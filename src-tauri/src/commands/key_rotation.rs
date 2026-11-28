@@ -1525,6 +1525,25 @@ mod tests {
                 .with_key(|k| (k.user_id.clone(), k.data_key, k.key_epoch))
                 .await
                 .unwrap();
+            // This calls the engine directly, so do first what the commands that
+            // change a credential do: drain. While the guard is held no new Sweep
+            // lease is admitted; then wait for those already held. Waiting alone is
+            // not enough (it failed, items.id=966): sign-in starts two
+            // background tasks, and entity_purge_reconcile takes its lease
+            // INSIDE its task, so it may not hold one yet when the count is
+            // read, and takes it before the engine checks. The guard is held while
+            // the engine runs. The wait checks the condition every millisecond
+            // (a bare yield would spin a pinned CPU if a lease leaked).
+            let _drain = writer_gate::begin_drain(&user_id).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while writer_gate::live_leases(&user_id) > 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "run_with: {} writer lease(s) still live after 10 s",
+                    writer_gate::live_leases(&user_id)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
             let pool = self.pool();
             let mut env = RotationEnv::new(&pool, &user_id, user_dir(&user_id));
             env.faults = faults;
