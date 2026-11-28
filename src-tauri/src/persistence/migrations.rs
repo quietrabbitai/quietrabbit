@@ -150,6 +150,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_006.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 7,
+        sql: include_str!("../../schema/keys_007.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -4080,7 +4085,9 @@ mod tests {
         // tables and the calibration output sample count).
         // items.id=661: keys_006.sql added a sixth (persona registry, provider
         // preference and folder-sync settings moved out of plaintext shared.db).
-        assert_eq!(result.expect("migration must apply cleanly"), 6);
+        // items.id=966: keys_007.sql added a seventh (export events and Persona
+        // import aliases).
+        assert_eq!(result.expect("migration must apply cleanly"), 7);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -4504,9 +4511,13 @@ mod tests {
     #[tokio::test]
     async fn keys_006_applies_on_top_of_a_keys_005_database() {
         let mut conn = make_test_conn().await;
-        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 6);
+        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 7);
 
+        // Back to the shape of version 5: versions 6 and 7 undone.
         for table in [
+            "export_event_personas",
+            "export_events",
+            "persona_import_aliases",
             "persona_registry",
             "user_provider_preference",
             "group_sync_settings",
@@ -4518,7 +4529,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        sqlx::query("DELETE FROM schema_version WHERE version = 6")
+        sqlx::query("DELETE FROM schema_version WHERE version >= 6")
             .execute(&mut conn)
             .await
             .unwrap();
@@ -4531,7 +4542,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 1);
+        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 2);
         for table in [
             "persona_registry",
             "user_provider_preference",
@@ -6404,5 +6415,178 @@ mod tests {
                 .expect("an existing, unrelated violation must not block the step");
         assert_eq!(applied, 2);
         assert_eq!(foreign_keys_pragma(&mut conn).await, 1);
+    }
+
+    // -- items.id=966: keys_007 (export events, Persona import aliases) --------
+
+    const KEYS_007_TABLES: [&str; 3] = [
+        "export_events",
+        "export_event_personas",
+        "persona_import_aliases",
+    ];
+
+    fn keys_steps_up_to(version: u32) -> Vec<Step> {
+        get_migration_steps("keys")
+            .into_iter()
+            .filter(|s| s.version <= version)
+            .collect()
+    }
+
+    /// A version 6 database in a real encrypted file, with a Persona name and a
+    /// provider key in it.
+    async fn populated_keys_v6(path: &Path, key: &str) {
+        use sqlx::Connection;
+        let mut conn = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        run_migrations_with_steps(&mut conn, "keys", Some(key), None, &keys_steps_up_to(6))
+            .await
+            .expect("version 6");
+        exec_all(
+            &mut conn,
+            &[
+                "INSERT INTO persona_registry \
+                    (persona_id, display_name, persona_type, color, created_at) \
+                 VALUES ('p-1', 'Health', 'protected', '#112233', '2026-01-01T00:00:00Z')",
+                "INSERT INTO integration_keys \
+                    (id, provider, key_type, credential_label, credential, auth_type, created_at) \
+                 VALUES ('k-1', 'fixture-host', 'qr_hosted', 'fixture-host', 'secret', \
+                         'api_key', '2026-01-01T00:00:00Z')",
+            ],
+        )
+        .await;
+        assert_eq!(get_applied_version(&mut conn).await, 6);
+        for table in KEYS_007_TABLES {
+            assert!(!table_exists(&mut conn, table).await, "{table} before");
+        }
+        conn.close().await.unwrap();
+    }
+
+    async fn assert_old_rows_survive(conn: &mut SqliteConnection) {
+        let name: String = sqlx::query_scalar(
+            "SELECT display_name FROM persona_registry WHERE persona_id = 'p-1'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(name, "Health");
+        let credential: String =
+            sqlx::query_scalar("SELECT credential FROM integration_keys WHERE id = 'k-1'")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(credential, "secret");
+    }
+
+    #[tokio::test]
+    async fn keys_007_upgrades_a_populated_version_6_file_once() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("integration_keys.db");
+        populated_keys_v6(&db, TEST_KEY_HEX).await;
+
+        let mut conn = open_keyed_scratch(&db).await;
+        let applied = run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+            .await
+            .unwrap();
+        assert_eq!(applied, 1, "only version 7 was pending");
+        assert_eq!(get_applied_version(&mut conn).await, 7);
+        for table in KEYS_007_TABLES {
+            assert!(table_exists(&mut conn, table).await, "{table}");
+            assert_eq!(row_count(&mut conn, table).await, 0, "{table}");
+        }
+        assert_old_rows_survive(&mut conn).await;
+        conn.close().await.unwrap();
+
+        let mut again = open_keyed_scratch(&db).await;
+        let applied = run_migrations(&mut again, "keys", Some(TEST_KEY_HEX))
+            .await
+            .unwrap();
+        assert_eq!(applied, 0);
+        assert_old_rows_survive(&mut again).await;
+    }
+
+    /// A version 7 that fails at its very last statement, after every table, index
+    /// and its own version row, leaves nothing of itself and no lock. The real
+    /// file then applies.
+    #[tokio::test]
+    async fn a_failing_keys_007_leaves_version_6_and_a_free_lock() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("integration_keys.db");
+        populated_keys_v6(&db, TEST_KEY_HEX).await;
+
+        let mut steps = keys_steps_up_to(7);
+        let last = steps.last_mut().expect("version 7");
+        assert_eq!(last.version, 7);
+        last.sql = Box::leak(
+            format!("{}\nINSERT INTO no_such_table (id) VALUES (1);\n", last.sql).into_boxed_str(),
+        );
+        let mut conn = open_keyed_scratch(&db).await;
+        let result =
+            run_migrations_with_steps(&mut conn, "keys", Some(TEST_KEY_HEX), None, &steps).await;
+        match result {
+            Err(MigrationError::Failed { diagnostic, .. }) => {
+                assert!(diagnostic.unwrap_or_default().contains("no_such_table"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        conn.close().await.unwrap();
+
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 6);
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE name LIKE '%export_event%' OR name LIKE '%persona_import%'",
+        )
+        .fetch_one(&mut verify)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "no table or index of version 7 stays");
+        assert_eq!(migration_lock_row(&mut verify).await, (None, None));
+        assert_old_rows_survive(&mut verify).await;
+
+        let applied = run_migrations(&mut verify, "keys", Some(TEST_KEY_HEX))
+            .await
+            .expect("the real version 7 applies after the failure");
+        assert_eq!(applied, 1);
+        for table in KEYS_007_TABLES {
+            assert!(table_exists(&mut verify, table).await, "{table}");
+        }
+        assert_old_rows_survive(&mut verify).await;
+    }
+
+    /// The opener the app uses upgrades an old file the first time it opens it.
+    #[tokio::test]
+    async fn the_keys_opener_upgrades_an_old_file() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().unwrap();
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let user_id = "keys-007-user";
+        let dir = tempdir.path().join("users").join(user_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dk(user_id, DbPurpose::IntegrationKeys, subkeys::ACCOUNT_SCOPE);
+        populated_keys_v6(&dir.join("integration_keys.db"), &key).await;
+
+        let opened = crate::persistence::integration_keys_store::open_integration_keys_db(
+            user_id,
+            TEST_KEY_HEX,
+        )
+        .await;
+
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+        let mut conn = opened.expect("the opener");
+        assert_eq!(get_applied_version(&mut conn).await, 7);
+        for table in KEYS_007_TABLES {
+            assert!(table_exists(&mut conn, table).await, "{table}");
+        }
+        assert_old_rows_survive(&mut conn).await;
     }
 }

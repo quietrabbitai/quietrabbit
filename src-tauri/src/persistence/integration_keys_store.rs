@@ -1055,7 +1055,8 @@ mod tests {
             // all three must be re-applied together (the migrator applies
             // versions above the highest recorded one). keys_006 (items.id=661)
             // is recorded above them, so its version is forgotten too: its
-            // statements are all IF NOT EXISTS and re-apply harmlessly.
+            // statements are all IF NOT EXISTS and re-apply harmlessly. The same
+            // for keys_007 (items.id=966).
             for table in [
                 "provider_rate_snapshot",
                 "provider_live_models",
@@ -1066,7 +1067,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            sqlx::query("DELETE FROM schema_version WHERE version IN (3, 4, 5, 6)")
+            sqlx::query("DELETE FROM schema_version WHERE version IN (3, 4, 5, 6, 7)")
                 .execute(&mut conn)
                 .await
                 .unwrap();

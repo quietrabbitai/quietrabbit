@@ -1,7 +1,8 @@
 // src-tauri/src/persistence/persona_registry_store.rs
 //
 // The Persona registry in the user's encrypted integration_keys.db
-// (keys_006.sql): display name, type and colour per Persona id.
+// (keys_006.sql): display name, type and colour per Persona id. Deleting an
+// entry also removes the import aliases that point at it (keys_007.sql).
 //
 // WHY HERE, NOT IN shared.db (items.id=661, decisions.id=862): shared.db is
 // opened with no key so the login screen can read it. A Persona's name or
@@ -28,6 +29,8 @@ use sqlx::{Row, SqliteConnection};
 use crate::persistence::integration_keys_store::{
     open_integration_keys_db, IntegrationKeysStoreError,
 };
+use crate::persistence::persona_import_alias_store;
+use crate::persistence::savepoint::rollback_to_and_release;
 
 /// Shown for a Persona that has a shared.db row but no registry entry for this
 /// user (for example a member added from another session). Never an error: the
@@ -136,16 +139,37 @@ pub async fn all_conn(
     Ok(map)
 }
 
-/// Returns true if an entry was removed.
+/// Returns true if an entry was removed. The import aliases that point at this
+/// Persona go with it, all or nothing (items.id=966): otherwise a later import
+/// would be sent to a Persona that is gone.
 pub async fn delete_conn(
     conn: &mut SqliteConnection,
     persona_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM persona_registry WHERE persona_id = ?")
-        .bind(persona_id)
+    sqlx::query("SAVEPOINT delete_persona_registry")
         .execute(&mut *conn)
         .await?;
-    Ok(result.rows_affected() > 0)
+    let step: Result<bool, sqlx::Error> = async {
+        persona_import_alias_store::remove_for_target_conn(conn, persona_id).await?;
+        let result = sqlx::query("DELETE FROM persona_registry WHERE persona_id = ?")
+            .bind(persona_id)
+            .execute(&mut *conn)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+    .await;
+    match step {
+        Ok(removed) => {
+            sqlx::query("RELEASE delete_persona_registry")
+                .execute(&mut *conn)
+                .await?;
+            Ok(removed)
+        }
+        Err(e) => {
+            rollback_to_and_release(conn, "delete_persona_registry").await;
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

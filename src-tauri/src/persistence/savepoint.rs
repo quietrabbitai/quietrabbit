@@ -250,6 +250,8 @@ mod tests {
         ("persistence/source_registry_store.rs", "caller-supplied connection; the only production caller, import_record, passes a one-shot personal.db connection"),
         ("persistence/facts_stop_store.rs", "caller-supplied personal.db connection; the only production callers (commands/my_facts.rs, items.id=959) pass a one-shot open_personal_db connection"),
         ("persistence/owned_entity_store.rs", "caller-supplied personal.db connection; the production callers (items.id=891 stages 3 and 5) pass a one-shot open_personal_db connection"),
+        ("persistence/export_event_store.rs", "caller-supplied integration_keys.db connection, opened one-shot by persona_registry_store::open (items.id=966; the writing caller is items.id=971)"),
+        ("persistence/persona_registry_store.rs", "caller-supplied integration_keys.db connection; the production callers of delete_conn (persona_store, auth/persona_sharing) pass a one-shot persona_registry_store::open connection"),
         ("persistence/dedup_store.rs", "caller-supplied connection; the only production caller, resolve_candidate, passes a one-shot personal.db connection"),
         ("persistence/cloud_chat_cookie_store.rs", "caller-supplied connection; the only production caller, upsert_cookies, passes a one-shot cookies db connection"),
         ("persistence/group_store.rs", "caller-supplied connection; the only production caller, apply_synced_permissions, passes a one-shot group db connection"),

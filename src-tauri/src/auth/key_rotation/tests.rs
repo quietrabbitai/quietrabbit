@@ -2361,3 +2361,171 @@ fn encode_hex_is_what_the_stores_use() {
     // Guards the assumption the fixture relies on when it keys files by hand.
     assert_eq!(encode_hex(&[0xab, 0x01]).as_str(), "ab01");
 }
+
+// ---------------------------------------------------------------------------
+// items.id=966: the Moving Day records (keys_007.sql) go through a rotation.
+// They are tables inside integration_keys.db, which the inventory lists as one
+// file, so nothing in the engine changed: these show that they are carried.
+// This fixture never signs in, so no background task takes a writer lease.
+// ---------------------------------------------------------------------------
+
+mod moving_day_records {
+    use super::*;
+    use crate::auth::key_rotation_io::DbTarget;
+    use crate::auth::subkeys::{self, DbPurpose};
+    use crate::persistence::export_event_store::{self, ExportEvent};
+    use crate::persistence::persona_import_alias_store;
+    use crate::persistence::persona_registry_store::{self, PersonaRegistryEntry};
+
+    fn keys_target() -> DbTarget {
+        DbTarget {
+            purpose: DbPurpose::IntegrationKeys,
+            scope: subkeys::ACCOUNT_SCOPE.to_owned(),
+        }
+    }
+
+    async fn open_keys(fx: &Fixture, dek: &[u8; 32], epoch: u64) -> sqlx::SqliteConnection {
+        let key = io::db_key_for(&keys_target(), dek, USER, epoch).unwrap();
+        SqliteConnectOptions::new()
+            .filename(fx.user_dir.join("integration_keys.db"))
+            .create_if_missing(false)
+            .pragma("key", format!("\"x'{}'\"", key.as_str()))
+            .pragma("cipher_compatibility", "4")
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    /// Rows in all three tables, written by the stores under the first key.
+    async fn seed(fx: &Fixture) -> Vec<ExportEvent> {
+        let mut conn = open_keys(fx, &fx.dek, 1).await;
+        persona_registry_store::insert_conn(
+            &mut conn,
+            &PersonaRegistryEntry {
+                persona_id: "persona-local".to_owned(),
+                display_name: "Imported".to_owned(),
+                persona_type: "standard".to_owned(),
+                color: None,
+                created_at: "2026-11-28T10:00:00Z".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        persona_import_alias_store::set_conn(
+            &mut conn,
+            "persona-in-file",
+            "persona-local",
+            "2026-11-28T10:00:00Z",
+        )
+        .await
+        .unwrap();
+        for (id, at) in [
+            ("export-old", "2026-11-20T10:00:00Z"),
+            ("export-new", "2026-11-28T10:00:00.5Z"),
+        ] {
+            let export = crate::moving_day::payload::Export {
+                format_version: crate::moving_day::payload::FORMAT_VERSION,
+                export_id: id.to_owned(),
+                created_at: at.to_owned(),
+                personas: vec![crate::moving_day::payload::PersonaBlock {
+                    id: "persona-local".to_owned(),
+                    name: "Imported".to_owned(),
+                    persona_type: None,
+                    general: Vec::new(),
+                    sections: Vec::new(),
+                }],
+            };
+            export_event_store::record_conn(
+                &mut conn,
+                &export_event_store::NewExportEvent::from_export(&export, at),
+            )
+            .await
+            .unwrap();
+        }
+        let events = export_event_store::list_conn(&mut conn).await.unwrap();
+        assert_eq!(events.len(), 2);
+        conn.close().await.unwrap();
+        events
+    }
+
+    async fn assert_records(fx: &Fixture, dek: &[u8; 32], epoch: u64, events: &[ExportEvent]) {
+        let mut conn = open_keys(fx, dek, epoch).await;
+        assert_eq!(
+            export_event_store::list_conn(&mut conn).await.unwrap(),
+            events
+        );
+        assert_eq!(
+            persona_import_alias_store::lookup_conn(&mut conn, "persona-in-file")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("persona-local")
+        );
+        conn.close().await.unwrap();
+    }
+
+    async fn opens(fx: &Fixture, dek: &[u8; 32], epoch: u64) -> bool {
+        let key = io::db_key_for(&keys_target(), dek, USER, epoch).unwrap();
+        io::db_opens_under(&fx.user_dir.join("integration_keys.db"), &key).await
+    }
+
+    #[tokio::test]
+    async fn a_completed_rotation_carries_the_moving_day_records() {
+        let fx = Fixture::new().await;
+        let events = seed(&fx).await;
+        let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+        assert_completed(&fx, &outcome.new_dek).await;
+        assert_records(&fx, &outcome.new_dek, 2, &events).await;
+        assert!(!opens(&fx, &fx.dek, 1).await, "not under the old key");
+    }
+
+    /// The file is the first one re-keyed, so a failure after item 0 rolls back a
+    /// file that was already on the new key.
+    #[tokio::test]
+    async fn a_rolled_back_rotation_keeps_the_moving_day_records() {
+        let fx = Fixture::new().await;
+        let events = seed(&fx).await;
+        let first = io::inventory(&fx.user_dir).await.unwrap().items[0].clone();
+        assert_eq!(first.rel_path, "integration_keys.db");
+        let err = fx
+            .rotate_with_fault(
+                FaultPoint::FailAfterItemCommitted(0),
+                Fixture::change_password(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RotationError::RolledBack { .. }), "{err:?}");
+        assert_rolled_back(&fx).await;
+        assert_records(&fx, &fx.dek, 1, &events).await;
+    }
+
+    #[tokio::test]
+    async fn a_restore_from_the_recovery_phrase_carries_the_moving_day_records() {
+        let fx = Fixture::new().await;
+        let events = seed(&fx).await;
+        let state = fx.wrapper().await;
+        let (secret, _) = data_key::derive_recovery_keypair(&fx.recovery_entropy, USER);
+        let recovered = data_key::unseal_dek_with_recovery_key(
+            &secret,
+            &state.wrapper.recovery_seal,
+            USER,
+            1,
+            state.wrapper.format_version,
+        )
+        .unwrap();
+        let outcome = run_rotation(
+            &fx.env(),
+            &recovered,
+            1,
+            RotationRequest::Restore {
+                new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.kind, RotationKind::Restore);
+        assert_completed(&fx, &outcome.new_dek).await;
+        assert_records(&fx, &outcome.new_dek, 2, &events).await;
+        assert!(!opens(&fx, &fx.dek, 1).await, "not under the old key");
+    }
+}

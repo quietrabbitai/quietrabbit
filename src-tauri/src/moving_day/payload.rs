@@ -364,7 +364,9 @@ fn broken(rule: Rule, ids: &[&str]) -> Violation {
     }
 }
 
-fn narrow_id(id: &str) -> bool {
+/// The rule for a Persona id and an export id: 1 to 128 of `A-Z a-z 0-9 _ -`.
+/// Shared with the stores of keys_007.sql.
+pub(crate) fn narrow_id(id: &str) -> bool {
     (1..=MAX_ID_CHARS).contains(&id.len())
         && id
             .bytes()

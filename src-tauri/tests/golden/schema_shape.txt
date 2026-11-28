@@ -96,6 +96,14 @@ TABLE calibration
   sample_count INTEGER notnull=1 pk=0 default=Some("0")
   updated_at TEXT notnull=1 pk=0 default=None
   output_sample_count INTEGER notnull=1 pk=0 default=Some("0")
+TABLE export_event_personas
+  export_id TEXT notnull=1 pk=1 default=None
+  persona_id TEXT notnull=1 pk=2 default=None
+  section_count INTEGER notnull=1 pk=0 default=None
+  fact_count INTEGER notnull=1 pk=0 default=None
+TABLE export_events
+  export_id TEXT notnull=0 pk=1 default=None
+  exported_at TEXT notnull=1 pk=0 default=None
 TABLE group_sync_settings
   persona_id TEXT notnull=1 pk=1 default=None
   group_id TEXT notnull=1 pk=2 default=None
@@ -121,6 +129,10 @@ TABLE migration_lock
   id INTEGER notnull=0 pk=1 default=None
   locked_at TEXT notnull=0 pk=0 default=None
   locked_by TEXT notnull=0 pk=0 default=None
+TABLE persona_import_aliases
+  source_persona_id TEXT notnull=0 pk=1 default=None
+  persona_id TEXT notnull=1 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
 TABLE persona_registry
   persona_id TEXT notnull=0 pk=1 default=None
   display_name TEXT notnull=1 pk=0 default=None
