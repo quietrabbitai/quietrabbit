@@ -49,7 +49,6 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
   Never "Since you mentioned..." or "Based on your preference..."
 - Human in the loop: all auto-improvements require explicit approval.
   No silent changes.
-
 ## Dev Environment
 Repo root:
   /home/kulaga/QuietRabbit/06_GitRepos/quietrabbit-core/
@@ -106,6 +105,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [ipc](.claude/rules/ipc.md) — Tauri IPC command conventions
 - [writing-assistant](.claude/rules/writing-assistant.md) — Writing Assistant passes, document sessions and flag, one-document ceiling raise, document limit
 - [what-qr-shared](.claude/rules/what-qr-shared.md) — What QR shared view: read path, event deck, labels, consent-history purge
+- [moving-day](.claude/rules/moving-day.md) — Moving Day export file: container, payload, keys_007 stores, export password check
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

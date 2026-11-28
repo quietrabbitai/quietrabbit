@@ -48,6 +48,7 @@ use std::collections::HashMap;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::auth::export_password_slot::{ExportCheckGuard, ExportPasswordSlot, HeldExportPassword};
 use crate::auth::kdf;
 
 /// Hex-encode a resident master key for use as a store's `key_hex: &str`
@@ -142,6 +143,9 @@ pub struct KeyRegistry {
     /// persisted; cleared by clear(), by cancel, and after too many wrong
     /// confirmations.
     pending_new_phrase: tokio::sync::Mutex<Option<NewPhraseSlot>>,
+    /// The export file password, between its check and the export (items.id=966
+    /// unit 4). Emptied by clear() and by replace(): auth::export_password_slot.
+    export_password: ExportPasswordSlot,
 }
 
 /// The shown-but-unconfirmed new recovery phrase.
@@ -160,6 +164,8 @@ impl KeyRegistry {
         let mut guard = self.slot.lock().await;
         let previous_user = guard.as_ref().map(|k| k.user_id.clone());
         let new_user = new_value.user_id.clone();
+        // A new sign-in, of any account, holds no earlier export password.
+        self.export_password.discard();
         *guard = Some(new_value);
         // A same-account replace (a rotation swapping in the new key) is not a
         // key leaving: the account is still the one signed in.
@@ -237,6 +243,8 @@ impl KeyRegistry {
         *guard = None;
         *self.pending_recovery.lock().await = None;
         *self.pending_new_phrase.lock().await = None;
+        // Under the slot guard, so no check can install between the two.
+        self.export_password.discard();
         // After everything holding key material is gone, so an observer can
         // never delay or fail the clear (items.id=621).
         if let Some(user_id) = outgoing_user {
@@ -245,6 +253,69 @@ impl KeyRegistry {
                 reason: KeyLeaveReason::Cleared,
             });
         }
+    }
+
+    // -- The export file password (items.id=966 unit 4) -----------------------
+    //
+    // Each of these takes the main slot lock, which clear() and replace() hold
+    // while they empty the export slot, so none of them can fall between.
+
+    /// None while another export password check is running.
+    pub(crate) fn begin_export_check(&self) -> Option<ExportCheckGuard<'_>> {
+        self.export_password.begin_check()
+    }
+
+    /// Drop any held export password and start a new attempt: the signed-in
+    /// account and the generation an install must still match. None when nobody
+    /// is signed in.
+    pub(crate) async fn begin_export_attempt(&self) -> Option<(String, u64)> {
+        let guard = self.slot.lock().await;
+        let user_id = guard.as_ref()?.user_id.clone();
+        Some((user_id, self.export_password.discard()))
+    }
+
+    /// Hold `password` if the attempt `generation` is still the current one and
+    /// a session is still here. Otherwise the password is dropped.
+    pub(crate) async fn hold_export_password(
+        &self,
+        generation: u64,
+        password: zeroize::Zeroizing<String>,
+    ) -> bool {
+        let guard = self.slot.lock().await;
+        guard.is_some() && self.export_password.hold_if_current(generation, password)
+    }
+
+    /// True while nothing has ended the attempt `generation`: no lock, sign-out,
+    /// new sign-in, drop or later submit.
+    pub(crate) async fn is_export_attempt_current(&self, generation: u64) -> bool {
+        let guard = self.slot.lock().await;
+        guard.is_some() && self.export_password.is_current(generation)
+    }
+
+    /// Forget the export password: the user cancelled, left the step, or the
+    /// export failed. Also ends a check or an export still under way.
+    pub async fn drop_export_password(&self) {
+        let _guard = self.slot.lock().await;
+        self.export_password.discard();
+    }
+
+    /// Move the held password out, so an export starts at most once for each
+    /// accepted submit. The export asks [`Self::is_export_password_current`]
+    /// before each step that matters: a lock cannot reach the copy it holds.
+    pub async fn take_export_password(&self) -> Option<HeldExportPassword> {
+        let guard = self.slot.lock().await;
+        guard.as_ref()?;
+        self.export_password.take()
+    }
+
+    /// False once anything has ended the session or the attempt `held` came from.
+    pub async fn is_export_password_current(&self, held: &HeldExportPassword) -> bool {
+        self.is_export_attempt_current(held.generation()).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_holding_export_password(&self) -> bool {
+        self.export_password.is_holding()
     }
 
     /// Hold a new recovery phrase for confirmation, replacing any earlier one.

@@ -379,8 +379,10 @@ fn check_new_password(password: &str) -> Result<(), KeyRotationError> {
 
 /// Re-verify a password against the account's LIVE wrapper and return the
 /// DEK it opens, recording a wrong password as a failed attempt. A resident
-/// session alone is not enough authority to rotate.
-async fn verify_password(
+/// session alone is not enough authority to rotate. Also the account check of
+/// moving_day::export_password (items.id=966), which records the matching case
+/// itself.
+pub(crate) async fn verify_password(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     display_name: &str,
