@@ -474,6 +474,16 @@ pub(crate) async fn create_entity_conn(
 /// lowercase letters, digits, '-' and '_').
 const OWNER_FOCUS_MAX_CHARS: usize = 64;
 
+/// The owner_focus rule: a Focus slug. Shared with the Moving Day file
+/// (moving_day::payload), so a file carries exactly the owners the store takes.
+pub(crate) fn valid_owner_focus(owner_focus: &str) -> bool {
+    !owner_focus.is_empty()
+        && owner_focus.len() <= OWNER_FOCUS_MAX_CHARS
+        && owner_focus
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
 /// items.id=891: create an entity OWNED by a Focus (personal_011.sql). The one
 /// way an owner_focus is ever written: a persona share, a sync apply, a source
 /// import and a plain create_entity all leave it NULL. There is no top-level
@@ -487,12 +497,7 @@ pub(crate) async fn create_owned_entity_conn(
     aliases: &[String],
     extra_metadata: Option<serde_json::Value>,
 ) -> Result<String, PersonalStoreError> {
-    let valid = !owner_focus.is_empty()
-        && owner_focus.len() <= OWNER_FOCUS_MAX_CHARS
-        && owner_focus
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    if !valid {
+    if !valid_owner_focus(owner_focus) {
         return Err(PersonalStoreError::Validation(
             "owner_focus must be a Focus slug: lowercase letters, digits, '-' and '_', \
              1 to 64 characters."

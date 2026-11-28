@@ -16,6 +16,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use quietrabbit_lib::moving_day::container;
+use quietrabbit_lib::moving_day::payload::{
+    self, Export, Fact, PersonaBlock, StillActive, FORMAT_VERSION, MARKER_LINE,
+};
 
 const PREAMBLE: &[u8] = b"QRMEMORY 1\n";
 const PASSWORD_VAR: &str = "QR_TEST_AGE_PASSWORD";
@@ -166,4 +169,48 @@ fn we_open_what_stock_age_writes_behind_our_first_line() {
     file.extend(std::fs::read(&output).expect("read"));
     let opened = container::open(&file, PASSWORDS[1]).expect("open");
     assert!(opened.as_slice() == payload());
+}
+
+/// A real export, not just bytes: what `age -d` gives a user ends in the marker
+/// and one line of JSON holding their facts.
+#[test]
+fn stock_age_opens_a_real_export() {
+    if !stock_tools() {
+        return;
+    }
+    let export = Export {
+        format_version: FORMAT_VERSION,
+        export_id: "export-interop".to_owned(),
+        created_at: "2026-11-28T10:00:00+00:00".to_owned(),
+        personas: vec![PersonaBlock {
+            id: "persona-interop".to_owned(),
+            name: "Travel".to_owned(),
+            persona_type: None,
+            general: vec![Fact {
+                id: "fact-interop".to_owned(),
+                label: "home_airport".to_owned(),
+                value: "Z\u{fc}rich".to_owned(),
+                valid_from: "2026-01-02T03:04:05+00:00".to_owned(),
+                valid_until: StillActive,
+                source: "user_confirmed".to_owned(),
+                sensitivity: None,
+                copied_from: None,
+            }],
+            sections: Vec::new(),
+        }],
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = payload::write(&export, PASSWORDS[0]).expect("write");
+    let input = dir.path().join("export.age");
+    let output = dir.path().join("export.md");
+    std::fs::write(&input, file.strip_prefix(PREAMBLE).expect("preamble")).expect("write");
+    assert!(drive(DECRYPT, PASSWORDS[0], &input, &output));
+    let text = std::fs::read_to_string(&output).expect("UTF-8 text");
+    assert!(text.contains("## Travel\n"));
+    assert!(text.contains("- Home airport: Z\u{fc}rich\n"));
+    let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
+    assert_eq!(lines[lines.len() - 2], MARKER_LINE);
+    let data: serde_json::Value = serde_json::from_str(lines[lines.len() - 1]).expect("JSON");
+    assert_eq!(data["format_version"], 1);
+    assert_eq!(data["personas"][0]["general"][0]["value"], "Z\u{fc}rich");
 }
