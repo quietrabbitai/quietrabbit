@@ -1,0 +1,99 @@
+diff --git a/include/pf.h b/include/pf.h
+index 93e76784dc28f8258fd64c5160abcd0532b2e928..c6b350a0039f64362f4dbf1990444408011f1a67 100644
+--- a/include/pf.h
++++ b/include/pf.h
+@@ -29,6 +29,17 @@ typedef struct {
+ 
+ int pf_abi_version(void);
+ 
++// Override the directory ggml searches for dynamically-loadable backend
++// libraries (libggml-cpu-<isa>.so ISA variants, GPU backends, etc.). Must be
++// called before the FIRST pf_load() in the process — the search happens once,
++// lazily, on first load, and is cached for the process lifetime. Passing NULL
++// restores ggml's default search (compile-time GGML_BACKEND_DIR if set, then
++// the calling executable's directory, then the current working directory) —
++// which does not resolve correctly for an application bundled/installed
++// somewhere the caller does not control (e.g. a packaged desktop app), hence
++// this override.
++void pf_set_backend_dir(const char * dir_path);
++
+ // device: NULL or "cpu", "gpu", "cuda", "vulkan" (optionally ":N" to pick the
+ // Nth matching GPU). "gpu" = first GPU of whichever backend was compiled in.
+ // n_threads <= 0 picks a default (CPU only).
+diff --git a/src/backend.cpp b/src/backend.cpp
+index b713dc2f027b3b535ef3252f5e703338d230a01d..03317ade20afd2b13eb3f34ec3df7fc4c27e3715 100644
+--- a/src/backend.cpp
++++ b/src/backend.cpp
+@@ -40,16 +40,34 @@ void parse_device(const std::string & req, std::string & name, int & index) {
+     index = (colon != std::string::npos) ? std::atoi(req.c_str() + colon + 1) : 0;
+ }
+ 
++// Set by set_backend_dir() before the first init(); read once by
++// load_backends_once(). Empty = ggml's built-in default search (compile-time
++// GGML_BACKEND_DIR, then the executable's directory, then cwd) — none of
++// which resolve correctly for an app installed/bundled somewhere the caller
++// doesn't control, which is what set_backend_dir() is for.
++std::string g_backend_dir;
++
+ } // namespace
+ 
++void set_backend_dir(const char * dir_path) {
++    g_backend_dir = dir_path ? dir_path : "";
++}
++
+ // Discover dynamically-loadable backends once. For a GGML_BACKEND_DL +
+ // GGML_CPU_ALL_VARIANTS build this loads every libggml-cpu-<isa>.so and ggml
+ // scores them, so the host's best ISA (e.g. zen4/AVX-512) is selected at run
+ // time -- the portable way to ship SIMD without baking -march into one binary
+ // (and without Nix's wrapper silently dropping -march=native). No-op / harmless
+ // for a statically-linked build, where backends register at static-init.
++//
++// g_backend_dir (set via set_backend_dir(), typically from an FFI caller
++// that knows its own install/resource directory at runtime) takes priority
++// over ggml's built-in search when non-empty.
+ static void load_backends_once() {
+-    static const bool done = [] { ggml_backend_load_all(); return true; }();
++    static const bool done = [] {
++        ggml_backend_load_all_from_path(g_backend_dir.empty() ? nullptr : g_backend_dir.c_str());
++        return true;
++    }();
+     (void) done;
+ }
+ 
+diff --git a/src/backend.h b/src/backend.h
+index c5b347e9bece44fc3a1ebd0c21d4ca4d927e4cd4..595f5bbcb2ca870e244c6a6490eb3656e3baf935 100644
+--- a/src/backend.h
++++ b/src/backend.h
+@@ -12,6 +12,12 @@
+ 
+ namespace pf {
+ 
++// Override the directory the lazy ggml backend loader searches (see
++// backend.cpp: load_backends_once()). Must be called before the first
++// engine_backend::init() in the process. dir_path == nullptr restores
++// ggml's default search. Backs pf_set_backend_dir() in the public C API.
++void set_backend_dir(const char * dir_path);
++
+ struct engine_backend {
+     ggml_backend_t  be     = nullptr;
+     ggml_gallocr_t  galloc = nullptr;
+diff --git a/src/pf.cpp b/src/pf.cpp
+index d074f742478a0b46df4d1fa546f5926ad3188066..76aa1e103d82c3bd279068314eb69fa5690e7472 100644
+--- a/src/pf.cpp
++++ b/src/pf.cpp
+@@ -1,5 +1,6 @@
+ #include "pf.h"
+ 
++#include "backend.h"
+ #include "model.h"
+ #include "ner.h"
+ #include "tokenizer.h"
+@@ -19,6 +20,8 @@ struct pf_ctx {
+ 
+ int pf_abi_version(void) { return PF_ABI_VERSION; }
+ 
++void pf_set_backend_dir(const char * dir_path) { pf::set_backend_dir(dir_path); }
++
+ pf_ctx * pf_load(const char * gguf_path, const char * device, int n_threads) {
+     if (!gguf_path) return nullptr;
+     auto * ctx = new pf_ctx();

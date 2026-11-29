@@ -82,6 +82,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 ## Index of rule files (plain links; each loads when a matching file is read)
 - [ollama](.claude/rules/ollama.md) — Bundled Ollama sidecar: ports, ownership proof, no-cloud env, single instance
 - [privacy-model](.claude/rules/privacy-model.md) — Privacy Filter model: pin, install, marker, runtime, release asset
+- [privacy-filter-build](.claude/rules/privacy-filter-build.md) — privacy-filter.cpp pins and patch, ggml build settings, backend directory guard, ggml package check
 - [model-blocks](.claude/rules/model-blocks.md) — Model blocks (cb-12/13/14), block registry, draft_check, calibration harness
 - [focus-dev](.claude/rules/focus-dev.md) — Focus development tool: spec, validate, reseed, emit-migration, presets, dev-root guard
 - [model-resolver](.claude/rules/model-resolver.md) — Model resolver: requirement, capability cells and bars, readiness, network predicate

@@ -90,6 +90,9 @@ pub fn blocked_message() -> String {
      To fix, build privacy-filter.cpp and point PRIVACY_FILTER_LIB_DIR at the build root:\n\
      \x20 git clone https://github.com/localai-org/privacy-filter.cpp\n\
      \x20 cd privacy-filter.cpp\n\
+     then check out the commit in scripts/privacy_filter/pins.json, run\n\
+     git submodule update --init, and git apply this repo's\n\
+     scripts/privacy_filter/pf-set-backend-dir.patch. Then:\n\
      {PF_CMAKE_COMMANDS}\n\
      \x20 export PRIVACY_FILTER_LIB_DIR=/path/to/privacy-filter.cpp/build/release-portable\n\
      (libpf.a, ggml/src/libggml-base.so.0, ggml/src/libggml.so.0 and bin/libggml-cpu-*.so\n\

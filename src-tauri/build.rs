@@ -21,13 +21,11 @@ fn main() {
 
     // -- Privacy Filter (privacy-filter.cpp) --
     //
-    // Build the library once before setting this variable:
-    //   git clone https://github.com/localai-org/privacy-filter.cpp
-    //   cd privacy-filter.cpp
-    //   cmake --preset release-portable
-    //   cmake --build --preset release-portable -j
-    // A Linux release build also needs the settings in
-    // build_gate::PF_CMAKE_COMMANDS (items.id=998).
+    // Build the library once before setting this variable: the source pinned
+    // and patched by scripts/privacy_filter/, built as
+    // .claude/rules/privacy-filter-build.md says (the commands are also
+    // build_gate::PF_CMAKE_COMMANDS; a Linux release fails without their
+    // search path settings, items.id=998).
     //
     // Then point PRIVACY_FILTER_LIB_DIR at the build root:
     //   export PRIVACY_FILTER_LIB_DIR=/path/to/privacy-filter.cpp/build/release-portable

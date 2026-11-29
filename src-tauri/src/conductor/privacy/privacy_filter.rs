@@ -23,11 +23,8 @@
 // not retried on every scan, and reinitialize() clears that latch (after a
 // verified install) and tries again without a restart.
 //
-// Build setup (one-time on Garuda):
-//   git clone https://github.com/localai-org/privacy-filter.cpp
-//   cd privacy-filter.cpp
-//   cmake --preset release-portable
-//   cmake --build --preset release-portable -j
+// Build setup (one-time): the source pinned and patched by
+// scripts/privacy_filter/, built as .claude/rules/privacy-filter-build.md says.
 //   export PRIVACY_FILTER_LIB_DIR=<path>/build/release-portable
 //                                          ^^^^ build root, not lib/
 

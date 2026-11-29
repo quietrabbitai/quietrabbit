@@ -20,9 +20,13 @@
 #   1. Add TAURI_SIGNING_PRIVATE_KEY + TAURI_SIGNING_PRIVATE_KEY_PASSWORD to GitHub secrets
 #   2. Set correct node version and frontend build command
 #   3. Verify target triples: windows, macOS x86, macOS arm64, Linux
-#   4. Set PRIVACY_FILTER_LIB_DIR for the build (privacy-filter.cpp built with
-#      cmake --preset release-portable); shipped artifacts never set
-#      QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER (items.id=618)
+#   4. Set PRIVACY_FILTER_LIB_DIR for the build: the source pinned and patched
+#      by scripts/privacy_filter/, built with the commands in
+#      .claude/rules/privacy-filter-build.md (a Linux release fails on any ggml
+#      search path other than $ORIGIN, items.id=998); shipped artifacts never
+#      set QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER (items.id=618). Run
+#      scripts/ggml/check_package.py and scripts/cef/check_package.py on the
+#      built packages
 #   5. A release job must run only the release_ tests
 #      (cargo test --release --lib -- release_), not the full release suite
 #      (items.id=618)

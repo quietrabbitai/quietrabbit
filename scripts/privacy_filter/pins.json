@@ -1,0 +1,20 @@
+{
+  "_comment": "The privacy-filter.cpp source the app links (items.id=998). Recipe: .claude/rules/privacy-filter-build.md.",
+  "privacy_filter_cpp": {
+    "url": "https://github.com/localai-org/privacy-filter.cpp",
+    "commit": "98f52c5ef2250f207cc6b9a6aef05393a120cb7c",
+    "license": "MIT",
+    "license_file": "LICENSE.privacy-filter.cpp"
+  },
+  "ggml": {
+    "url": "https://github.com/ggml-org/ggml",
+    "submodule_path": "ggml",
+    "commit": "3af5f5760e19a96427f5f7a93b79cbdf3d4b265b",
+    "license": "MIT"
+  },
+  "patch": {
+    "file": "pf-set-backend-dir.patch",
+    "applies_to": "privacy_filter_cpp",
+    "sha256": "389051478db0e17ce6de294144f1c27151eef8e78f338e1578e1e2b86c0f3d86"
+  }
+}

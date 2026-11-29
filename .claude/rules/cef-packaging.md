@@ -96,7 +96,9 @@ which of these it needs.
   the host's system libraries into usr/lib (WebKitGTK, GTK, NSS without
   softokn3, freebl or nssckbi, SQLCipher, OpenSSL, libgomp) and copies of
   Ollama's libraries; it rewrites the RUNPATH of the Privacy Filter ggml
-  libraries and of CEF's libvulkan.so.1 and libvk_swiftshader.so; the Ollama
-  files under the resource directory stay byte-identical. AppRun's
+  libraries (these builds still had a build-machine path, which it kept; see
+  the privacy-filter-build rule file, items.id=998) and of CEF's libvulkan.so.1
+  and libvk_swiftshader.so; the Ollama files under the resource directory stay
+  byte-identical. AppRun's
   LD_LIBRARY_PATH would be inherited by the sidecar (it is on its allowlist),
   and its GTK hook sets GDK_BACKEND=x11. None of this was run.

@@ -146,6 +146,7 @@ fn the_messages_name_what_the_builder_needs() {
     assert!(blocked.contains("QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1"));
     assert!(blocked.contains("cmake --preset release-portable"));
     assert!(blocked.contains(PF_CMAKE_COMMANDS));
+    assert!(blocked.contains("scripts/privacy_filter/pf-set-backend-dir.patch"));
     assert!(opt_out_warning().starts_with("cargo:warning="));
     assert!(opt_out_warning().contains("NO Privacy Filter"));
 }
@@ -426,6 +427,47 @@ fn build_rs_stages_and_checks_through_these_functions() {
     }
     // Every library goes in through stage_library, which watches its source.
     assert_eq!(flat.matches("stage_library(&").count(), 2);
+}
+
+/// The pins name the patch by content, and the patch still adds the one symbol
+/// the app needs and upstream lacks. The rule file shows the commands the build
+/// errors print.
+#[test]
+fn the_pinned_privacy_filter_source_matches_what_the_build_asks_for() {
+    use sha2::{Digest, Sha256};
+
+    let pins: serde_json::Value =
+        serde_json::from_str(include_str!("../../scripts/privacy_filter/pins.json")).unwrap();
+    let patch = include_str!("../../scripts/privacy_filter/pf-set-backend-dir.patch");
+    assert_eq!(pins["patch"]["file"], "pf-set-backend-dir.patch");
+    let digest: String = Sha256::digest(patch.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(pins["patch"]["sha256"], digest.as_str());
+    for commit in ["privacy_filter_cpp", "ggml"] {
+        let hash = pins[commit]["commit"].as_str().unwrap();
+        assert_eq!(hash.len(), 40, "{commit}: a full commit hash");
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{commit}");
+    }
+    let touched: Vec<&str> = patch
+        .lines()
+        .filter_map(|l| l.strip_prefix("+++ b/"))
+        .collect();
+    assert_eq!(
+        touched,
+        [
+            "include/pf.h",
+            "src/backend.cpp",
+            "src/backend.h",
+            "src/pf.cpp"
+        ]
+    );
+    assert!(patch.contains("\n+void pf_set_backend_dir(const char * dir_path);"));
+
+    let rule = include_str!("../../.claude/rules/privacy-filter-build.md");
+    let squeeze = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(squeeze(rule).contains(&squeeze(PF_CMAKE_COMMANDS)));
 }
 
 // -- items.id=984: the bundled Ollama ------------------------------------------

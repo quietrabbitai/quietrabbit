@@ -29,6 +29,9 @@ release tag privacy-filter-q8-935d868), paths.rs, marker.rs, install.rs, runtime
   `.part`), record the marker, then privacy_filter::reinitialize() (no restart).
   A file of the pinned size and hash placed at the exact path is accepted without
   any download (offline sideload); click retry or log in again afterwards.
+- The library loads only with an absolute ggml backend directory: a release
+  gets it from the resource directory and has no fallback (the
+  privacy-filter-build rule file, items.id=998).
 - A release build loads the model only while the marker is valid
   (loadable_model_path); QR_PRIVACY_FILTER_MODEL and the $HOME legacy path exist
   in DEBUG builds only. A PF-enabled debug run (PRIVACY_FILTER_LIB_DIR set)
