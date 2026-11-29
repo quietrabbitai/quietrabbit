@@ -1,0 +1,1 @@
+The lines that pf-set-backend-dir.patch adds to include/pf.h, src/backend.cpp, src/backend.h and src/pf.cpp are offered under the MIT License, like the files they modify; the upstream copyright and permission notice stays in LICENSE.privacy-filter.cpp.

@@ -19,6 +19,7 @@ use build_gate::{
     check_runpaths, readelf_command, runpath_blocked_message, runpath_problems, stage_if_changed,
     unexpected_entries, unexpected_message, PF_CMAKE_COMMANDS,
 };
+use build_gate::{cpu_variants_block_build, no_cpu_variants_message};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -388,6 +389,21 @@ fn files_the_build_did_not_stage_are_named_and_kept() {
     assert!(message.contains("libggml-cpu-old.so"), "{message}");
 }
 
+#[test]
+fn a_release_with_no_cpu_variant_is_blocked() {
+    assert!(cpu_variants_block_build(true, 0));
+    // A partial set is not the build's to judge (the package check lists all).
+    for some in [1, 13, 14, 15] {
+        assert!(!cpu_variants_block_build(true, some), "{some}");
+    }
+    for any in [0, 1, 14] {
+        assert!(!cpu_variants_block_build(false, any), "debug, {any}");
+    }
+    let message = no_cpu_variants_message("/home/dev/pf/bin");
+    assert!(message.contains("/home/dev/pf/bin"), "{message}");
+    assert!(message.contains("GGML_CPU_ALL_VARIANTS"), "{message}");
+}
+
 /// build.rs has no test target and CI never links the library: read it.
 #[test]
 fn build_rs_stages_and_checks_through_these_functions() {
@@ -425,6 +441,15 @@ fn build_rs_stages_and_checks_through_these_functions() {
     ] {
         assert!(build_rs.contains(watched), "{watched}");
     }
+    // The variant count is what was staged, and none stops a release, before
+    // anything else is staged or checked.
+    assert!(flat.contains("letmutcpu_variants=0usize;"));
+    assert_eq!(flat.matches("cpu_variants+=1;").count(), 1);
+    assert!(flat.contains("staged.insert(name);cpu_variants+=1;"));
+    let gate = "ifbuild_gate::cpu_variants_block_build(release,cpu_variants){panic!(\
+                \"{}\",build_gate::no_cpu_variants_message(&backend_bin_dir));}";
+    assert!(flat.contains(gate), "the zero-variant gate");
+    assert!(flat.find(gate) < flat.find("build_gate::unexpected_entries("));
     // Every library goes in through stage_library, which watches its source.
     assert_eq!(flat.matches("stage_library(&").count(), 2);
 }

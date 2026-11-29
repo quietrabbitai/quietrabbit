@@ -124,7 +124,7 @@ fn main() {
         println!("cargo:rerun-if-changed={backend_bin_dir}");
         println!("cargo:rerun-if-changed={lib_dir}/lib{lib_name}.a");
 
-        let mut staged_any = false;
+        let mut cpu_variants = 0usize;
         if let Ok(entries) = std::fs::read_dir(&backend_bin_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -136,15 +136,19 @@ fn main() {
                     let name = entry.file_name();
                     stage_library(&path, &dest_dir.join(&name));
                     staged.insert(name);
-                    staged_any = true;
+                    cpu_variants += 1;
                 }
             }
         }
-        if !staged_any {
+        // items.id=998: none at all stops a release; a partial set is the
+        // package check's to notice.
+        if build_gate::cpu_variants_block_build(release, cpu_variants) {
+            panic!("{}", build_gate::no_cpu_variants_message(&backend_bin_dir));
+        }
+        if cpu_variants == 0 {
             println!(
-                "cargo:warning=no libggml-cpu-*.so variants found under \
-                 {backend_bin_dir} — CPU backend dispatch will fail at runtime. \
-                 Did you build the release-portable preset (GGML_CPU_ALL_VARIANTS=ON)?"
+                "cargo:warning={}",
+                build_gate::no_cpu_variants_message(&backend_bin_dir)
             );
         }
 

@@ -142,6 +142,26 @@ pub fn stage_if_changed(src: &Path, dest: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// A release build must stage at least one CPU backend variant
+/// (libggml-cpu-*.so): ggml loads its CPU backend from one of them, so a
+/// package without any ships a Privacy Filter that cannot run. There is no
+/// opt-out. Only none at all is refused here: which variants a package must
+/// hold is listed in one place, scripts/ggml/check_package.py. A debug or test
+/// build only warns.
+pub fn cpu_variants_block_build(release: bool, staged_variants: usize) -> bool {
+    release && staged_variants == 0
+}
+
+/// The panic text (release) and the debug cargo:warning body for a variant
+/// directory with no CPU variant in it.
+pub fn no_cpu_variants_message(backend_bin_dir: &str) -> String {
+    format!(
+        "no libggml-cpu-*.so variants found under {backend_bin_dir}, so CPU backend dispatch \
+         would fail at run time (items.id=998). Was privacy-filter.cpp built with the \
+         release-portable preset (GGML_CPU_ALL_VARIANTS=ON)?"
+    )
+}
+
 /// Everything in `dir` that this build did not stage, sorted. The whole
 /// directory is bundled (resources/ggml-backends/*), so each of these would
 /// ship. They are only named: nothing here removes a file.

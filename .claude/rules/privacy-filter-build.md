@@ -20,7 +20,10 @@ pf-set-backend-dir.patch beside it adds pf_set_backend_dir, which the app calls:
 upstream does not have it, so an unpatched build does not link. Both projects
 are MIT; the patch carries lines of privacy-filter.cpp, whose notice is
 LICENSE.privacy-filter.cpp in the same folder (no ggml code is carried). The
-app's combined notices are items.id=600.
+lines the patch adds are offered under MIT too (decisions.id=982), as
+PATCH-LICENSE.txt there says; the statement is outside the patch so the sha256
+in pins.json does not change with it. The app's combined notices are
+items.id=600.
 
     git clone https://github.com/localai-org/privacy-filter.cpp
     cd privacy-filter.cpp
@@ -58,8 +61,9 @@ A checkout that already has the patch skips these steps.
   or a readelf that is missing or fails. No entry at all passes this check; the
   package check's `ldd` is what catches it. No opt-out. Debug builds accept any
   search path.
-- Not checked by the build: that every CPU variant is present (it warns only
-  when there are none). The package check lists all of them by name.
+- A release fails when it stages no CPU variant (libggml-cpu-*.so) at all; a
+  debug build warns. A partial set is not checked by the build: the package
+  check holds the one list of the expected variants.
 
 ### The backend directory at run time (privacy_filter.rs)
 Given NULL or an empty string ggml searches the executable's directory and the
