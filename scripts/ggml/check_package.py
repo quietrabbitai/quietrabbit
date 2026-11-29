@@ -205,7 +205,8 @@ def check_tree(
         wanted = f"{pf_lib_dir.rstrip('/')}/bin"
         if os.fsencode(wanted) in binary.read_bytes():
             problems.append(f"{cef.BINARY} contains the build-time backend directory {wanted}")
-    return cef.summarise(problems, 40), notes
+    # Every problem: a cut list hid the last checks' results.
+    return problems, notes
 
 
 # -- self-test ---------------------------------------------------------------
@@ -368,6 +369,15 @@ def self_test(work: Path) -> int:
     binary(made / cef.BINARY, f"{installed}:/home/dev/pf/ggml/src")
     expect("a binary with an absolute search path fails", made, "deb",
            f"{cef.BINARY}: search path entry not under $ORIGIN")  # fmt: skip
+
+    # Every library bad, as in a package built before items.id=998: the binary's
+    # result, which is found last, must still be reported.
+    made = tree("all-bad")
+    for name in sorted(EXPECTED - {GGML_BASE}):
+        library(made / BACKENDS / name, "/home/dev/pf/ggml/src:")
+    binary(made / cef.BINARY, installed, f"x{pf_lib_dir}/bin")
+    expect("a long list of problems still ends with the binary's", made, "deb",
+           "contains the build-time backend directory")  # fmt: skip
 
     made = tree("no-binary")
     (made / cef.BINARY).rename(made / "moved.bin")
