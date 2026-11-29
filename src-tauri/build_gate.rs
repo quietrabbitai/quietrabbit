@@ -43,6 +43,13 @@ pub fn is_release_profile(profile: Option<&str>) -> bool {
     profile == Some("release")
 }
 
+/// The line that bakes the build machine's ggml backend directory into the app,
+/// for debug and test processes with no Tauri resource dir. A release build
+/// gets none (items.id=998): it must never search the build machine.
+pub fn dev_backend_dir_env(release: bool, backend_bin_dir: &str) -> Option<String> {
+    (!release).then(|| format!("cargo:rustc-env=PRIVACY_FILTER_BACKEND_DIR_DEV={backend_bin_dir}"))
+}
+
 /// The linker rpath line for the ggml libs. A release binary gets only the
 /// path relative to the installed executable; the absolute build-machine
 /// `ggml_src_dir` is for debug and test binaries, which run from target/.

@@ -152,11 +152,13 @@ fn main() {
             );
         }
 
-        // Compile-time fallback for contexts with no Tauri AppHandle/resource
-        // dir (the calibration harness, `cargo test`, `cargo run --example`).
-        // privacy_filter.rs uses this only when set_backend_dir() was never
-        // called at runtime.
-        println!("cargo:rustc-env=PRIVACY_FILTER_BACKEND_DIR_DEV={backend_bin_dir}");
+        // Compile-time fallback for debug contexts with no Tauri
+        // AppHandle/resource dir (`cargo test`, `cargo run --example`).
+        // privacy_filter.rs uses it only when set_backend_dir() was never
+        // called. Debug and test builds only (items.id=998).
+        if let Some(line) = build_gate::dev_backend_dir_env(release, &backend_bin_dir) {
+            println!("{line}");
+        }
 
         // -- ggml-base/ggml runtime dylib discovery (separate problem from the
         // CPU-ISA dlopen() dispatch above) --

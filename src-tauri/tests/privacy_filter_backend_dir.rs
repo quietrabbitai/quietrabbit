@@ -42,7 +42,7 @@ async fn classify_succeeds_from_arbitrary_cwd() {
             "pf_classify failed: {e} -- if this says 'CPU backend init failed', \
              the libggml-cpu-*.so variants were not found under the resolved \
              backend dir (see build.rs PRIVACY_FILTER_BACKEND_DIR_DEV and \
-             privacy_filter.rs BACKEND_DIR_DEV_FALLBACK)"
+             privacy_filter.rs BACKEND_DIR_DEV_FALLBACK, debug builds only)"
         ),
         Err(join_err) => panic!("run_classify_blocking task panicked: {join_err}"),
         Ok(Ok(_)) => {}

@@ -11,9 +11,9 @@ mod build_gate;
 
 use build_gate::{
     blocked_message, cef_blocked_message, cef_rpath_link_arg, config_without_resources,
-    is_release_profile, ollama_blocked_message, ollama_blocks_build, ollama_platform,
-    ollama_required_files, ollama_stage_problem, ollama_warning, opt_out_warning, release_gate,
-    rpath_link_arg, Gate,
+    dev_backend_dir_env, is_release_profile, ollama_blocked_message, ollama_blocks_build,
+    ollama_platform, ollama_required_files, ollama_stage_problem, ollama_warning, opt_out_warning,
+    release_gate, rpath_link_arg, Gate,
 };
 
 const LIB: Option<&str> = Some("/opt/privacy-filter.cpp/build/release-portable");
@@ -104,6 +104,20 @@ fn debug_rpath_keeps_the_absolute_build_path() {
         arg,
         "cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/Quiet Rabbit/ggml-backends:/home/dev/pf/ggml/src"
     );
+}
+
+#[test]
+fn a_release_build_gets_no_dev_backend_dir() {
+    assert_eq!(dev_backend_dir_env(true, "/home/dev/pf/bin"), None);
+    assert_eq!(
+        dev_backend_dir_env(false, "/home/dev/pf/bin").as_deref(),
+        Some("cargo:rustc-env=PRIVACY_FILTER_BACKEND_DIR_DEV=/home/dev/pf/bin")
+    );
+    // build.rs has no test target: read it, so the setting cannot come back
+    // around the function above.
+    let build_rs = include_str!("../build.rs");
+    assert!(!build_rs.contains("rustc-env=PRIVACY_FILTER_BACKEND_DIR_DEV"));
+    assert!(build_rs.contains("build_gate::dev_backend_dir_env(release, &backend_bin_dir)"));
 }
 
 #[test]

@@ -443,9 +443,12 @@ async fn async_main() {
             // latch-once; this call is cheap and must not race it.
             match app.path().resource_dir() {
                 Ok(dir) => privacy_filter::set_backend_dir(dir.join("ggml-backends")),
-                Err(e) => log::warn!(
-                    "main: could not resolve resource_dir for Privacy Filter \
-                     backend dir: {e} — falling back to build-time dev path"
+                // items.id=998: with no directory a release build does not
+                // load the filter (privacy_filter::backend_dir).
+                Err(e) => log::error!(
+                    "main: could not resolve resource_dir for the Privacy Filter \
+                     backend dir: {e} -- a release build reports the privacy check \
+                     as unavailable; a debug build uses its build directory"
                 ),
             }
 

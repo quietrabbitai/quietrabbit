@@ -242,6 +242,105 @@ impl<T> ReloadableSlot<T> {
 }
 
 // ---------------------------------------------------------------------------
+// Backend directory guard (always compiled -- items.id=998)
+// ---------------------------------------------------------------------------
+//
+// ggml loads its backend libraries from the directory pf_set_backend_dir names.
+// Given NULL or an empty string it falls back to its own search, which includes
+// the executable's directory and the current directory; a relative path also
+// resolves against the current directory. So the filter loads only with an
+// absolute directory, and otherwise stays unavailable (decisions.id=922, 864).
+// This code is compiled without the library too, so CI tests it.
+
+/// The build machine's ggml backend directory, for debug and test processes
+/// with no Tauri resource dir (`cargo test`, examples). build.rs sets the
+/// variable only for non-release builds, and a release build has None here
+/// whatever the environment says. `option_env!`, so a profile with the two out
+/// of step still compiles.
+#[cfg(debug_assertions)]
+#[cfg_attr(not(privacy_filter_available), allow(dead_code))]
+pub(crate) const BACKEND_DIR_DEV_FALLBACK: Option<&str> =
+    option_env!("PRIVACY_FILTER_BACKEND_DIR_DEV");
+#[cfg(not(debug_assertions))]
+#[cfg_attr(not(privacy_filter_available), allow(dead_code))]
+pub(crate) const BACKEND_DIR_DEV_FALLBACK: Option<&str> = None;
+
+/// Why there is no directory ggml may be given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(privacy_filter_available), allow(dead_code))]
+pub(crate) enum BackendDirRefusal {
+    /// set_backend_dir() was never called and there is no dev fallback.
+    NotSet,
+    Empty,
+    NotAbsolute,
+    InteriorNul,
+    /// Windows only: the path is not valid Unicode.
+    #[cfg(not(unix))]
+    NotUnicode,
+}
+
+impl std::fmt::Display for BackendDirRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotSet => "no backend directory was set",
+            Self::Empty => "the backend directory is empty",
+            Self::NotAbsolute => "the backend directory is not an absolute path",
+            Self::InteriorNul => "the backend directory contains a NUL byte",
+            #[cfg(not(unix))]
+            Self::NotUnicode => "the backend directory is not valid Unicode",
+        })
+    }
+}
+
+/// The one check on the directory handed to ggml. `configured` is what
+/// set_backend_dir() recorded; `dev_fallback` is used only when it is None, so
+/// a configured directory that is refused never falls through to the fallback.
+/// The same refusals apply in every build. Unix paths pass byte for byte.
+#[cfg_attr(not(privacy_filter_available), allow(dead_code))]
+pub(crate) fn backend_dir(
+    configured: Option<&std::path::Path>,
+    dev_fallback: Option<&str>,
+) -> Result<std::ffi::CString, BackendDirRefusal> {
+    let dir = configured
+        .or_else(|| dev_fallback.map(std::path::Path::new))
+        .ok_or(BackendDirRefusal::NotSet)?;
+    if dir.as_os_str().is_empty() {
+        return Err(BackendDirRefusal::Empty);
+    }
+    if !dir.is_absolute() {
+        return Err(BackendDirRefusal::NotAbsolute);
+    }
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        dir.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let bytes = dir
+        .to_str()
+        .ok_or(BackendDirRefusal::NotUnicode)?
+        .as_bytes();
+    std::ffi::CString::new(bytes).map_err(|_| BackendDirRefusal::InteriorNul)
+}
+
+/// The only way to the library: `load` runs with an accepted directory, and on a
+/// refusal it does not run at all, so neither pf_set_backend_dir nor pf_load is
+/// reached. The failure is latched like a failed pf_load.
+#[cfg_attr(not(privacy_filter_available), allow(dead_code))]
+pub(crate) fn load_with_backend_dir<T>(
+    dir: Result<std::ffi::CString, BackendDirRefusal>,
+    load: impl FnOnce(&std::ffi::CStr) -> Attempt<T>,
+) -> Attempt<T> {
+    match dir {
+        Ok(dir) => load(&dir),
+        Err(refusal) => {
+            log::error!("privacy_filter: not loading, so the check is unavailable: {refusal}");
+            Attempt::Failed
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Live path — compiled only when PRIVACY_FILTER_LIB_DIR was set at build time
 // ---------------------------------------------------------------------------
 
@@ -256,9 +355,10 @@ mod inner {
 
     // Directory ggml should search for backend .so files (CPU-ISA variants,
     // GPU backends). Set once via set_backend_dir() — from main.rs's setup()
-    // hook, using Tauri's resource dir — before the first pf_load(). Falls
-    // back to the build-time-baked dev bin/ dir (see build.rs) for contexts
-    // with no Tauri AppHandle, e.g. `cargo test` or a standalone harness.
+    // hook, using Tauri's resource dir — before the first pf_load(). Debug
+    // contexts with no Tauri AppHandle (`cargo test`, an example) use
+    // BACKEND_DIR_DEV_FALLBACK; a release build has none and does not load
+    // (see backend_dir above).
     //
     // ggml's own default search (compile-time GGML_BACKEND_DIR, then the
     // running executable's directory, then cwd — see privacy-filter.cpp's
@@ -282,11 +382,6 @@ mod inner {
             );
         }
     }
-
-    /// Compile-time fallback for dev/test/example contexts that never call
-    /// set_backend_dir() (no Tauri AppHandle to resolve a resource dir from).
-    /// Baked by build.rs from PRIVACY_FILTER_LIB_DIR/bin at compile time.
-    const BACKEND_DIR_DEV_FALLBACK: &str = env!("PRIVACY_FILTER_BACKEND_DIR_DEV");
 
     // ABI version this wrapper was written against.
     // Matches PF_ABI_VERSION in pf.h. Initialisation fails if the runtime
@@ -432,74 +527,67 @@ mod inner {
             return Attempt::Failed;
         }
 
-        // Must happen before the first pf_load — see BACKEND_DIR doc comment.
-        // BACKEND_DIR is populated by set_backend_dir() (called from
-        // main.rs's setup() hook with Tauri's resolved resource dir)
-        // if this process has a Tauri AppHandle; otherwise fall back
-        // to the build-time-baked dev bin/ dir (calibration harness,
-        // `cargo test`, etc).
-        BACKEND_DIR_APPLIED.call_once(|| {
-            let backend_dir = BACKEND_DIR
-                .get()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| BACKEND_DIR_DEV_FALLBACK.to_owned());
-            match CString::new(backend_dir.clone()) {
-                Ok(c_dir) => unsafe { pf_set_backend_dir(c_dir.as_ptr()) },
-                Err(e) => log::warn!(
-                    "privacy_filter: backend dir {backend_dir:?} has interior \
-                     null byte, cannot set ({e}) — falling back to ggml's \
-                     built-in search"
-                ),
-            }
-        });
+        // BACKEND_DIR is populated by set_backend_dir(), called from main.rs's
+        // setup() hook with Tauri's resolved resource dir.
+        let dir = super::backend_dir(
+            BACKEND_DIR.get().map(PathBuf::as_path),
+            super::BACKEND_DIR_DEV_FALLBACK,
+        );
+        // Everything that reaches ggml stays inside this closure: it does not
+        // run when the directory is refused (items.id=998, pinned by a scan).
+        super::load_with_backend_dir(dir, |dir| {
+            // Must happen before the first pf_load — see BACKEND_DIR doc comment.
+            // Safety: dir is a valid null-terminated C string.
+            BACKEND_DIR_APPLIED.call_once(|| unsafe { pf_set_backend_dir(dir.as_ptr()) });
 
-        let Some(model_path) = model_path_cstring() else {
-            log::info!("privacy_filter: no verified model to load yet");
-            return Attempt::NotYet;
-        };
+            let Some(model_path) = model_path_cstring() else {
+                log::info!("privacy_filter: no verified model to load yet");
+                return Attempt::NotYet;
+            };
 
-        // Safety: model_path is a valid null-terminated C string.
-        let ctx = unsafe {
-            pf_load(
-                model_path.as_ptr(),
-                std::ptr::null(), // device: NULL → library default (cpu)
-                0,                // n_threads: 0 → library default
-            )
-        };
+            // Safety: model_path is a valid null-terminated C string.
+            let ctx = unsafe {
+                pf_load(
+                    model_path.as_ptr(),
+                    std::ptr::null(), // device: NULL → library default (cpu)
+                    0,                // n_threads: 0 → library default
+                )
+            };
 
-        // pf_load returns a non-NULL context carrying an error for a missing or
-        // corrupt model (see LoadDecision), so the error text decides.
-        let last_error = if ctx.is_null() {
-            None
-        } else {
-            // Safety: ctx is a live context from pf_load; the returned pointer
-            // is valid until the next call on it and is copied here.
-            let p = unsafe { pf_last_error(ctx as *const PfCtx) };
-            if p.is_null() {
+            // pf_load returns a non-NULL context carrying an error for a missing or
+            // corrupt model (see LoadDecision), so the error text decides.
+            let last_error = if ctx.is_null() {
                 None
             } else {
-                Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+                // Safety: ctx is a live context from pf_load; the returned pointer
+                // is valid until the next call on it and is copied here.
+                let p = unsafe { pf_last_error(ctx as *const PfCtx) };
+                if p.is_null() {
+                    None
+                } else {
+                    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+                }
+            };
+            match load_decision(ctx.is_null(), last_error.as_deref()) {
+                LoadDecision::Use => {
+                    log::info!("privacy_filter: initialised successfully");
+                    Attempt::Loaded(Mutex::new(PrivacyFilter { ctx }))
+                }
+                LoadDecision::Fail => {
+                    log::warn!("privacy_filter: pf_load returned null");
+                    Attempt::Failed
+                }
+                LoadDecision::FailAndFree => {
+                    log::warn!(
+                        "privacy_filter: pf_load failed: {}",
+                        last_error.as_deref().unwrap_or_default()
+                    );
+                    // Safety: ctx came from pf_load and has not been freed or shared.
+                    unsafe { pf_free(ctx) };
+                    Attempt::Failed
+                }
             }
-        };
-        match load_decision(ctx.is_null(), last_error.as_deref()) {
-            LoadDecision::Use => {
-                log::info!("privacy_filter: initialised successfully");
-                Attempt::Loaded(Mutex::new(PrivacyFilter { ctx }))
-            }
-            LoadDecision::Fail => {
-                log::warn!("privacy_filter: pf_load returned null");
-                Attempt::Failed
-            }
-            LoadDecision::FailAndFree => {
-                log::warn!(
-                    "privacy_filter: pf_load failed: {}",
-                    last_error.as_deref().unwrap_or_default()
-                );
-                // Safety: ctx came from pf_load and has not been freed or shared.
-                unsafe { pf_free(ctx) };
-                Attempt::Failed
-            }
-        }
+        })
     }
 
     fn get_or_init() -> Option<&'static Mutex<PrivacyFilter>> {
@@ -1040,6 +1128,201 @@ pub(crate) fn fail_closed_when_unavailable() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- items.id=998: the backend directory guard ---------------------------
+
+    fn refusal(configured: Option<&str>, dev: Option<&str>) -> Option<BackendDirRefusal> {
+        backend_dir(configured.map(std::path::Path::new), dev).err()
+    }
+
+    #[test]
+    fn an_unset_backend_dir_is_refused() {
+        assert_eq!(refusal(None, None), Some(BackendDirRefusal::NotSet));
+    }
+
+    #[test]
+    fn an_empty_backend_dir_is_refused() {
+        // pf_set_backend_dir("") means ggml's own search, cwd included.
+        assert_eq!(refusal(Some(""), None), Some(BackendDirRefusal::Empty));
+        assert_eq!(refusal(None, Some("")), Some(BackendDirRefusal::Empty));
+        // A refused configured dir never falls through to the dev fallback.
+        assert_eq!(
+            refusal(Some(""), Some("/dev/bin")),
+            Some(BackendDirRefusal::Empty)
+        );
+    }
+
+    #[test]
+    fn a_relative_backend_dir_is_refused() {
+        for relative in [".", "ggml-backends", "./ggml-backends", "../lib"] {
+            for (configured, dev) in [(Some(relative), None), (None, Some(relative))] {
+                assert_eq!(
+                    refusal(configured, dev),
+                    Some(BackendDirRefusal::NotAbsolute),
+                    "{relative:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_backend_dir_with_a_nul_byte_is_refused() {
+        let nul = "/opt/qr\0/ggml-backends";
+        assert_eq!(
+            refusal(Some(nul), None),
+            Some(BackendDirRefusal::InteriorNul)
+        );
+        assert_eq!(
+            refusal(None, Some(nul)),
+            Some(BackendDirRefusal::InteriorNul)
+        );
+    }
+
+    #[test]
+    fn an_absolute_backend_dir_is_passed_on() {
+        let configured = "/usr/lib/Quiet Rabbit/ggml-backends";
+        let path = std::path::Path::new(configured);
+        let got = backend_dir(Some(path), Some("/dev/bin")).unwrap();
+        assert_eq!(
+            got.as_bytes(),
+            configured.as_bytes(),
+            "the configured dir wins"
+        );
+        let got = backend_dir(None, Some("/dev/bin")).unwrap();
+        assert_eq!(got.as_bytes(), b"/dev/bin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_backend_dir_is_passed_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes: &[u8] = b"/opt/qr\xff/ggml-backends";
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(bytes));
+        assert_eq!(backend_dir(Some(path), None).unwrap().as_bytes(), bytes);
+    }
+
+    #[test]
+    fn a_refused_backend_dir_never_reaches_the_loader() {
+        use BackendDirRefusal as R;
+        for refused in [R::NotSet, R::Empty, R::NotAbsolute, R::InteriorNul] {
+            let attempt: Attempt<()> =
+                load_with_backend_dir(Err(refused), |_| panic!("the loader ran after {refused:?}"));
+            assert!(matches!(attempt, Attempt::Failed), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_accepted_backend_dir_reaches_the_loader() {
+        let attempt = load_with_backend_dir(Ok(c"/dev/bin".to_owned()), |dir| {
+            Attempt::Loaded(dir.to_bytes().to_vec())
+        });
+        assert!(matches!(attempt, Attempt::Loaded(d) if d == b"/dev/bin"));
+    }
+
+    /// The live code is not compiled in CI, so this reads its source: both
+    /// library calls sit inside the guard's closure and nowhere else.
+    #[test]
+    fn the_library_is_reached_only_through_the_backend_dir_guard() {
+        let source = include_str!("privacy_filter.rs");
+        let production = &source[..source.find("\nmod tests {").expect("the test module")];
+        let code: String = production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // The same code with string contents blanked: log messages name the
+        // calls too.
+        let mut bare_code = String::new();
+        let (mut in_string, mut escaped) = (false, false);
+        for c in code.chars() {
+            if !in_string || (!escaped && c == '"') {
+                bare_code.push(c);
+            }
+            if c == '"' && !escaped {
+                in_string = !in_string;
+            }
+            escaped = in_string && !escaped && c == '\\';
+        }
+        assert!(
+            !in_string,
+            "an unmatched quote would hide code from this scan"
+        );
+
+        let call = "super::load_with_backend_dir(dir, |dir| {";
+        assert_eq!(bare_code.matches(call).count(), 1);
+        let open = bare_code.find(call).unwrap() + call.len() - 1;
+        let mut depth = 0usize;
+        let close = bare_code[open..]
+            .char_indices()
+            .find_map(|(i, c)| {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(open + i)
+            })
+            .expect("the closure closes");
+
+        for name in ["pf_set_backend_dir", "pf_load"] {
+            // Every mention but the extern declaration is inside the closure.
+            let declaration = format!("pub fn {name}(");
+            assert_eq!(bare_code.matches(&declaration).count(), 1, "{name}");
+            let uses: Vec<usize> = bare_code
+                .match_indices(&format!("{name}("))
+                .map(|(i, _)| i)
+                .filter(|i| !bare_code[..*i].ends_with("pub fn "))
+                .collect();
+            assert_eq!(uses.len(), 1, "{name} is called once");
+            assert!(
+                open < uses[0] && uses[0] < close,
+                "{name} is outside the guard"
+            );
+            // Nor is it taken as a value and called under another name.
+            let bare = bare_code
+                .match_indices(name)
+                .filter(|(i, _)| !bare_code[i + name.len()..].starts_with('('))
+                .count();
+            assert_eq!(bare, 0, "{name} is mentioned without being called");
+        }
+
+        // The directory comes from the checked inputs only.
+        let flat: String = code.split_whitespace().collect();
+        assert!(flat.contains(
+            "letdir=super::backend_dir(BACKEND_DIR.get().map(PathBuf::as_path),\
+             super::BACKEND_DIR_DEV_FALLBACK,);"
+        ));
+        // The dev variable is read once, by the debug-only constant.
+        assert_eq!(flat.matches("PRIVACY_FILTER_BACKEND_DIR_DEV").count(), 1);
+        assert!(flat.contains(
+            "#[cfg(debug_assertions)]#[cfg_attr(not(privacy_filter_available),allow(dead_code))]\
+             pub(crate)constBACKEND_DIR_DEV_FALLBACK:Option<&str>=\
+             option_env!(\"PRIVACY_FILTER_BACKEND_DIR_DEV\");"
+        ));
+        assert!(
+            !code.contains("built-in search"),
+            "the fallback branch is back"
+        );
+    }
+
+    /// Run with PRIVACY_FILTER_BACKEND_DIR_DEV set in the environment to make
+    /// this able to fail on a lost cfg gate (build.rs does not set it here).
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_backend_dir_has_no_dev_fallback() {
+        assert_eq!(BACKEND_DIR_DEV_FALLBACK, None);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_an_unset_backend_dir_never_loads() {
+        let dir = backend_dir(None, BACKEND_DIR_DEV_FALLBACK);
+        assert_eq!(dir.as_ref().err(), Some(&BackendDirRefusal::NotSet));
+        let attempt: Attempt<()> =
+            load_with_backend_dir(dir, |_| panic!("a release build reached the loader"));
+        assert!(matches!(attempt, Attempt::Failed));
+    }
 
     #[cfg(not(privacy_filter_available))]
     #[test]

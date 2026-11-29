@@ -16,7 +16,11 @@
 // Usage (requires PRIVACY_FILTER_LIB_DIR set at BUILD time, same as the app):
 //   export PRIVACY_FILTER_LIB_DIR=/home/kulaga/privacy-filter.cpp/build/release-portable
 //   export LD_LIBRARY_PATH=$PRIVACY_FILTER_LIB_DIR/ggml/src:$LD_LIBRARY_PATH
-//   cargo run --example privacy_filter_calibration --release
+//   export QR_PRIVACY_FILTER_MODEL=$HOME/.local/share/quietrabbit/models/privacy-filter-q8.gguf
+//   cargo run --example privacy_filter_calibration
+// Debug only: a release build reads neither QR_PRIVACY_FILTER_MODEL
+// (items.id=678) nor the build-time backend directory (items.id=998), so with
+// --release the filter is unavailable.
 
 use quietrabbit_lib::conductor::privacy::privacy_filter::{self, PfEntityDecoded};
 
