@@ -285,4 +285,11 @@ fn the_linux_config_ships_the_stage_where_the_rpath_looks() {
         conf["bundle"]["resources"][cef_stage::RESOURCE_ENTRY],
         format!("{STAGE_DIR}/")
     );
+    // An AppImage also carries the stage flat in usr/lib: linuxdeploy points
+    // the binary at usr/lib, and AppRun puts it first on LD_LIBRARY_PATH, so
+    // that libcef.so is the one loaded and its data must be beside it.
+    assert_eq!(
+        conf["bundle"]["linux"]["appimage"]["files"]["usr/lib"],
+        format!("resources/{STAGE_DIR}")
+    );
 }

@@ -16,6 +16,10 @@ hidden, and checks that:
     release stage (src-tauri/resources/cef/), and the libraries are stripped;
   * the package carries no chrome-sandbox.
 
+An AppImage is checked twice. Its AppRun puts the package's own library
+folders first on LD_LIBRARY_PATH, which beats the binary's RUNPATH, so what
+`ldd` finds with an empty environment is not what loads when it is started.
+
 Nothing from the package is launched. An AppImage is unpacked by its own
 runtime (--appimage-extract), which does not start the application.
 
@@ -62,6 +66,12 @@ DATA = (
 )
 REQUIRED_LOCALE = "locales/en-US.pak"
 MUST_NOT_SHIP = ("chrome-sandbox",)
+# The folders the AppImage's AppRun puts on LD_LIBRARY_PATH, in its order
+# (read from the strings of the AppRun binary the bundler downloads).
+APPRUN_LIBRARY_DIRS = (
+    "usr/lib/", "usr/lib/i386-linux-gnu/", "usr/lib/x86_64-linux-gnu/", "usr/lib32/",
+    "usr/lib64/", "lib/", "lib/i386-linux-gnu/", "lib/x86_64-linux-gnu/", "lib32/", "lib64/",
+)  # fmt: skip
 
 
 def sha256(path: Path) -> str:
@@ -101,14 +111,17 @@ def hidden_dirs(extra: list[str]) -> list[Path]:
     return [p.resolve() for p in candidates if p.is_dir()]
 
 
-def isolated_ldd(binary: Path, hidden: list[Path]) -> str:
+def isolated_ldd(binary: Path, hidden: list[Path], library_path: str | None = None) -> str:
     command = ["bwrap", "--dev-bind", "/", "/"]
     for directory in hidden:
         command += ["--tmpfs", str(directory)]
-    # An empty environment: no LD_LIBRARY_PATH. The leading test proves each
-    # hidden directory is empty in here.
+    # An empty environment, so no LD_LIBRARY_PATH unless one is passed. The
+    # leading test proves each hidden directory is empty in here.
     script = 'for d in "$@"; do [ -z "$(ls -A "$d")" ] || exit 97; done; exec /usr/bin/ldd "$0"'
-    command += ["--chdir", "/", "--", "/usr/bin/env", "-i", "/bin/sh", "-c", script, str(binary)]
+    command += ["--chdir", "/", "--", "/usr/bin/env", "-i"]
+    if library_path is not None:
+        command.append(f"LD_LIBRARY_PATH={library_path}")
+    command += ["/bin/sh", "-c", script, str(binary)]
     command += [str(d) for d in hidden]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
@@ -259,6 +272,17 @@ def check_tree(
     found, loaded = check_loaded_libcef(tree, resolved, manifest)
     problems += found
 
+    if kind == "appimage":
+        apprun = ":".join(f"{tree}/{d}" for d in APPRUN_LIBRARY_DIRS)
+        started, gone = parse_ldd(isolated_ldd(binary, hidden, apprun))
+        if gone:
+            problems.append(f"ldd, AppRun library path: not found: {', '.join(gone)}")
+        found, as_started = check_loaded_libcef(tree, started, manifest)
+        problems += [f"AppRun library path: {p}" for p in found]
+        if as_started is not None and inside(as_started, tree):
+            where = as_started.resolve().relative_to(tree.resolve())
+            notes.append(f"loaded under AppRun's library path: {where}")
+
     expected_dirs = [APPIMAGE_FLAT, RESOURCE_CEF] if kind == "appimage" else [RESOURCE_CEF]
     if loaded is not None and inside(loaded, tree):
         where = str(loaded.parent.resolve().relative_to(tree.resolve()))
@@ -352,6 +376,13 @@ def self_test(work: Path) -> int:
     shutil.copytree(stage, flat / "usr/lib", dirs_exist_ok=True)
     expect("the flat AppImage layout passes", flat, "appimage", None)
     expect("the flat layout is not a deb layout", flat, "deb", "expected one of")
+
+    # The binary's own RUNPATH finds the complete copy, so ldd with an empty
+    # environment is satisfied; AppRun's path puts the bare one first.
+    shadow = tree("shadow", installed)
+    shutil.copyfile(stripped, shadow / "usr/lib/libcef.so")
+    expect("a bare libcef.so that only AppRun's path finds fails", shadow, "appimage",
+           "AppRun library path: not beside the loaded libcef.so")  # fmt: skip
 
     expect("a libcef.so outside the package fails", tree("outside", str(root / "stage")), "deb",
            "resolved outside the package")  # fmt: skip

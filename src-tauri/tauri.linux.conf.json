@@ -3,6 +3,13 @@
   "bundle": {
     "resources": {
       "resources/cef/": "cef/"
+    },
+    "linux": {
+      "appimage": {
+        "files": {
+          "usr/lib": "resources/cef"
+        }
+      }
     }
   }
 }
