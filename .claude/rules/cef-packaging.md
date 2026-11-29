@@ -24,9 +24,11 @@ Verified here by file layout and `ldd` only; a packaged run is items.id=985 and
   (`strip --strip-unneeded -o`, so binutils is a release build need); cargo's
   CEF directory is never written.
 - No opt-out. The build panics on a missing listed file, a missing
-  locales/en-US.pak, a failed or empty strip, or any file on neither the
-  shipped nor the NOT_SHIPPED list. Other locales are not listed by name, so a
-  single locale that disappears upstream does not fail the build.
+  locales/en-US.pak, fewer than 220 locale .pak files (MIN_LOCALES), a failed
+  or empty strip, or any file on neither the shipped nor the NOT_SHIPPED list.
+  Locales other than en-US are not listed by name: the floor is what notices a
+  bump that drops languages (decide, then change MIN_LOCALES). A larger set is
+  fine, and a set that swaps names while keeping the count passes.
 - resources/cef-stage.json (beside the stage, so never packaged) records the
   source sizes and times, the strip version and the staged sizes; a match skips
   the work.

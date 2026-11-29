@@ -15,8 +15,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use cef_stage::{
-    shipped_files, stage, Outcome, COPIED, NOT_SHIPPED, STAGE_DIR, STAMP_FILE, STRIPPED,
+    shipped_files, stage, Outcome, COPIED, MIN_LOCALES, NOT_SHIPPED, STAGE_DIR, STAMP_FILE,
+    STRIPPED,
 };
+
+/// en-US, two named locales and fillers: as many as the floor asks for.
+fn fixture_locales() -> Vec<String> {
+    let named = ["en-US.pak", "de.pak", "de_FEMININE.pak"].map(str::to_owned);
+    let fillers = (named.len()..220).map(|n| format!("x{n:03}.pak"));
+    named.into_iter().chain(fillers).collect()
+}
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -58,8 +66,8 @@ fn fixture() -> Fixture {
             write(&cef.join(name), name);
         }
     }
-    for locale in ["en-US.pak", "de.pak", "de_FEMININE.pak"] {
-        write(&cef.join("locales").join(locale), locale);
+    for locale in fixture_locales() {
+        write(&cef.join("locales").join(&locale), &locale);
     }
     let resources = root.path().join("resources");
     fs::create_dir_all(&resources).unwrap();
@@ -108,8 +116,11 @@ fn tree(dir: &Path) -> Vec<String> {
 fn the_stage_holds_exactly_the_approved_files() {
     let f = fixture();
     assert_eq!(f.stage(), Ok(Outcome::Staged));
+    let (locales, others): (Vec<String>, Vec<String>) = tree(&f.resources.join(STAGE_DIR))
+        .into_iter()
+        .partition(|file| file.starts_with("locales/"));
     assert_eq!(
-        tree(&f.resources.join(STAGE_DIR)),
+        others,
         [
             "CREDITS.html",
             "chrome_100_percent.pak",
@@ -118,14 +129,17 @@ fn the_stage_holds_exactly_the_approved_files() {
             "libcef.so",
             "libvk_swiftshader.so",
             "libvulkan.so.1",
-            "locales/de.pak",
-            "locales/de_FEMININE.pak",
-            "locales/en-US.pak",
             "resources.pak",
             "v8_context_snapshot.bin",
             "vk_swiftshader_icd.json",
         ]
     );
+    let mut wanted: Vec<String> = fixture_locales()
+        .iter()
+        .map(|name| format!("locales/{name}"))
+        .collect();
+    wanted.sort();
+    assert_eq!(locales, wanted);
     // The stamp is beside the stage, so it is not packaged.
     assert!(f.resources.join(STAMP_FILE).is_file());
 }
@@ -162,6 +176,28 @@ fn every_missing_file_fails_the_stage() {
         assert!(!f.resources.join(STAGE_DIR).exists());
         assert!(!f.resources.join(STAMP_FILE).exists());
     }
+}
+
+#[test]
+fn fewer_locales_than_the_floor_fail_the_stage_and_more_are_fine() {
+    assert_eq!(MIN_LOCALES, 220);
+
+    let f = fixture();
+    fs::remove_file(f.cef.join("locales/de.pak")).unwrap();
+    let problem = f.stage().expect_err("one locale short");
+    assert!(problem.contains("219 locale files"), "{problem}");
+    assert!(
+        problem.contains("a CEF bump changed the locale set"),
+        "{problem}"
+    );
+    assert!(problem.contains("Decide"), "{problem}");
+    assert!(!f.resources.join(STAGE_DIR).exists());
+    assert!(!f.resources.join(STAMP_FILE).exists());
+
+    let f = fixture();
+    write(&f.cef.join("locales/zz.pak"), "zz.pak");
+    assert_eq!(f.stage(), Ok(Outcome::Staged));
+    assert!(f.staged("locales/zz.pak").is_file());
 }
 
 #[test]

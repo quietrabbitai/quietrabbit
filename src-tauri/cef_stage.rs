@@ -43,6 +43,10 @@ pub const COPIED: [&str; 7] = [
 pub const LOCALES_DIR: &str = "locales";
 /// The one locale Chromium falls back to.
 pub const REQUIRED_LOCALE: &str = "en-US.pak";
+/// The fewest *.pak files LOCALES_DIR may hold: the count CEF 156.0.15 carries.
+/// Locales are not listed by name, so this is what notices a CEF bump that
+/// drops languages. More is fine.
+pub const MIN_LOCALES: usize = 220;
 /// What the distribution also holds and QR does not ship: build inputs, and
 /// the SUID sandbox helper (items.id=647 owns the sandbox).
 pub const NOT_SHIPPED: [&str; 6] = [
@@ -101,11 +105,13 @@ pub fn shipped_files(cef_dir: &Path) -> Result<Vec<String>, String> {
     }
 
     let locales = cef_dir.join(LOCALES_DIR);
+    let mut locale_count = 0;
     if locales.join(REQUIRED_LOCALE).is_file() {
         for name in names_in(&locales)? {
             let relative = format!("{LOCALES_DIR}/{name}");
             if name.ends_with(".pak") && locales.join(&name).is_file() {
                 files.push(relative);
+                locale_count += 1;
             } else {
                 unexpected.push(relative);
             }
@@ -122,6 +128,13 @@ pub fn shipped_files(cef_dir: &Path) -> Result<Vec<String>, String> {
             "unexpected in {cef_dir:?}: {}. A new CEF runtime file must be added to the \
              shipped or the not-shipped list in cef_stage.rs",
             unexpected.join(", ")
+        ));
+    }
+    if locale_count < MIN_LOCALES {
+        return Err(format!(
+            "{locale_count} locale files in {locales:?}, fewer than {MIN_LOCALES}: a CEF bump \
+             changed the locale set. Decide whether to ship the smaller set, then change \
+             MIN_LOCALES in cef_stage.rs"
         ));
     }
     Ok(files)
