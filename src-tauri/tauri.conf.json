@@ -35,11 +35,9 @@
     "active": true,
     "targets": "all",
     "icon": [],
-    "externalBin": [
-      "binaries/qr-ollama"
-    ],
     "resources": {
       "resources/ggml-backends/*": "ggml-backends/",
+      "resources/ollama/": "ollama/",
       "../app/core_artifacts/focuses/*.focus": "core_artifacts/focuses/"
     }
   }

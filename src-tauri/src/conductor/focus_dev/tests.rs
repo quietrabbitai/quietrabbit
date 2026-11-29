@@ -542,10 +542,11 @@ fn the_app_bundle_is_unchanged_and_names_no_dev_tool_file() {
         v["bundle"]["resources"],
         json!({
             "resources/ggml-backends/*": "ggml-backends/",
+            "resources/ollama/": "ollama/",
             "../app/core_artifacts/focuses/*.focus": "core_artifacts/focuses/"
         })
     );
-    assert_eq!(v["bundle"]["externalBin"], json!(["binaries/qr-ollama"]));
+    assert_eq!(v["bundle"]["externalBin"], json!(null));
     for banned in ["focus_dev", "focus_specs", "focus_presets", "examples"] {
         assert!(!text.contains(banned), "tauri.conf.json names {banned}");
     }

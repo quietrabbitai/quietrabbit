@@ -46,3 +46,7 @@ src-tauri/resources/ggml-backends/
 # Local Claude Code tooling state (not project source)
 .claude/*
 !.claude/rules/
+
+# The pinned Ollama baseline, staged by scripts/ollama/stage_ollama.py
+src-tauri/resources/ollama/
+src-tauri/resources/ollama.tmp-*/

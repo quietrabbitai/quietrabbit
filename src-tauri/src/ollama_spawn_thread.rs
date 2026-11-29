@@ -58,6 +58,10 @@
 //! The one `OLLAMA_*` value QR always passes besides the host and models
 //! directory is `OLLAMA_NO_CLOUD=1` (items.id=848, `ollama_sidecar::sidecar_env`);
 //! it is not on the allowlist, so only the caller's explicit value can set it.
+//! `HOME` is handled the same way (items.id=984): the caller supplies the
+//! sidecar's own, and neither the user's `HOME` nor an `XDG_*_HOME` pointing
+//! into it is inherited. Per-user Vulkan layers and driver files under the
+//! user's home are therefore not seen by the sidecar.
 
 use std::ffi::OsString;
 use std::io;
@@ -67,7 +71,7 @@ use std::sync::OnceLock;
 
 /// Variables the sidecar may inherit from QR's own environment. Everything
 /// else is dropped (items.id=616). Sources: Ollama's docs/gpu.mdx, docs/faq.mdx
-/// and envconfig/config.go for the GPU, `HOME` and proxy entries; the Vulkan
+/// and envconfig/config.go for the GPU and proxy entries; the Vulkan
 /// loader (`VK_*`, `XDG_DATA_DIRS`) and Go's TLS stack (`SSL_CERT_*`) entries
 /// are not from Ollama's docs. `LD_LIBRARY_PATH` is not mentioned by Ollama's
 /// docs either; it stays so a user's own CUDA/ROCm library path keeps working.
@@ -75,7 +79,6 @@ use std::sync::OnceLock;
 const INHERITED_ENV: &[&str] = &[
     // Process basics.
     "PATH",
-    "HOME",
     "USER",
     "LOGNAME",
     "LANG",
@@ -84,9 +87,6 @@ const INHERITED_ENV: &[&str] = &[
     "TMPDIR",
     "XDG_RUNTIME_DIR",
     "XDG_DATA_DIRS",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_CONFIG_HOME",
     // Shared-library lookup.
     "LD_LIBRARY_PATH",
     // NVIDIA.
@@ -370,7 +370,8 @@ mod tests {
     fn allowlist_admits_gpu_and_basics_and_rejects_the_rest() {
         for yes in [
             "PATH",
-            "HOME",
+            "XDG_RUNTIME_DIR",
+            "XDG_DATA_DIRS",
             "LD_LIBRARY_PATH",
             "CUDA_VISIBLE_DEVICES",
             "ROCR_VISIBLE_DEVICES",
@@ -384,6 +385,10 @@ mod tests {
             assert!(is_inherited_allowed(yes), "{yes}");
         }
         for no in [
+            "HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
             "GROQ_API_KEY",
             "MISTRAL_API_KEY",
             "AWS_SECRET_ACCESS_KEY",
@@ -431,6 +436,7 @@ mod tests {
             "OLLAMA_VULKAN",
             "OLLAMA_NO_CLOUD",
             "HSA_OVERRIDE_GFX_VERSION",
+            "XDG_CONFIG_HOME",
         ];
         let _restore = Restore(names.iter().map(|n| (*n, std::env::var_os(n))).collect());
         std::env::set_var("GROQ_API_KEY", "secret-for-test");
@@ -438,6 +444,7 @@ mod tests {
         std::env::set_var("OLLAMA_VULKAN", "1");
         std::env::set_var("OLLAMA_NO_CLOUD", "0");
         std::env::set_var("HSA_OVERRIDE_GFX_VERSION", "10.3.0");
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/qr-env-test-user-config");
 
         // Succeeds only if: the secret and the user's OLLAMA_* are absent,
         // QR's explicit OLLAMA_HOST wins, the allowlisted variables
@@ -452,6 +459,8 @@ mod tests {
             test "$HSA_OVERRIDE_GFX_VERSION" = "10.3.0" || exit 15
             test -n "$PATH" || exit 16
             test "$OLLAMA_NO_CLOUD" = "1" || exit 17
+            test -z "${XDG_CONFIG_HOME+x}" || exit 18
+            test "$HOME" = "/tmp/qr-env-test-home" || exit 19
         "#;
         let child = spawn_with_pdeathsig(
             "/bin/sh",
@@ -460,6 +469,7 @@ mod tests {
                 ("OLLAMA_HOST".into(), "127.0.0.1:1".into()),
                 ("OLLAMA_MODELS".into(), "/tmp/qr-env-test".into()),
                 ("OLLAMA_NO_CLOUD".into(), "1".into()),
+                ("HOME".into(), "/tmp/qr-env-test-home".into()),
             ],
         )
         .await
@@ -472,7 +482,8 @@ mod tests {
             status.success(),
             "child environment check failed with {status} (11 secret leaked, 12 user OLLAMA_* \
              leaked, 13 explicit OLLAMA_HOST lost, 14 OLLAMA_MODELS lost, 15 GPU override \
-             dropped, 16 PATH dropped, 17 explicit OLLAMA_NO_CLOUD lost)"
+             dropped, 16 PATH dropped, 17 explicit OLLAMA_NO_CLOUD lost, 18 XDG_CONFIG_HOME \
+             inherited, 19 explicit HOME lost)"
         );
     }
 

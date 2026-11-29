@@ -26,6 +26,9 @@
 #   5. A release job must run only the release_ tests
 #      (cargo test --release --lib -- release_), not the full release suite
 #      (items.id=618)
+#   6. Stage the bundled Ollama before the build:
+#      python3 scripts/ollama/stage_ollama.py. A release build fails without it
+#      (items.id=984). The jobs above never stage it.
 
 name: Tauri CI
 

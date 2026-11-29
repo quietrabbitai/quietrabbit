@@ -47,7 +47,9 @@ Shards share 4 vCPUs, so a test must not assert a pool size or a tight
 wall-clock bound that a starved CPU can break: the idle_timeout leak test
 detects a leak by pool exhaustion for that reason (items.id=844).
 
-Release builds (`cargo build --release`, `cargo tauri build`, any profile inheriting release) fail in build.rs unless PRIVACY_FILTER_LIB_DIR is set; QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 is the explicit local opt-out and is never for a shipped artifact (items.id=618). `cargo test --release` is not a supported gate: tests rely on debug-only fallbacks (the source-tree Focus path and the legacy privacy path). Release-only behaviour is covered by tests named release_*, run by name with `cargo test --release --lib -- release_` (a substring filter, so it also runs other tests that have release_ in their name; they pass in release).
+The bundled Ollama is staged by `python3 scripts/ollama/stage_ollama.py` (see the ollama rule file; items.id=984). CI never runs it: debug builds and tests work without it and only warn.
+
+Release builds (`cargo build --release`, `cargo tauri build`, any profile inheriting release) fail in build.rs unless PRIVACY_FILTER_LIB_DIR is set; QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 is the explicit local opt-out and is never for a shipped artifact (items.id=618). They also fail unless the pinned Ollama is staged, with no opt-out (items.id=984), so the local `cargo test --release` runs below need it staged too. `cargo test --release` is not a supported gate: tests rely on debug-only fallbacks (the source-tree Focus path and the legacy privacy path). Release-only behaviour is covered by tests named release_*, run by name with `cargo test --release --lib -- release_` (a substring filter, so it also runs other tests that have release_ in their name; they pass in release).
 
 The Rust toolchain is pinned (rust-toolchain.toml at repo root, version
 matched in the CI workflow's Install Rust step) rather than left on
@@ -66,8 +68,9 @@ removal before release: find_focus_file's compile-time CARGO_MANIFEST_DIR path
 (items.id=617), the privacy-filter dev paths (QR_PRIVACY_FILTER_MODEL and the
 $HOME/.local/share/quietrabbit/models/ fallback used only when no data root is
 set, privacy_model/paths.rs, items.id=678: compiled in but never read by a
-release build, pinned by release_ tests; see "Privacy model" below), and the
-debug-only PATH lookup of `ollama` (items.id=583), and focus_dev's schema-directory path
+release build, pinned by release_ tests; see "Privacy model" below), the
+calibration examples' CARGO_MANIFEST_DIR path to src-tauri/resources
+(examples/support/mod.rs, items.id=984), and focus_dev's schema-directory path
 (examples/focus_dev.rs and its use of CARGO_MANIFEST_DIR for emit-migration, items.id=898).
 
 ## Rust/Tauri Architecture

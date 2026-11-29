@@ -26,14 +26,18 @@ Requirements:
 - Node.js and npm (the frontend dev server starts automatically)
 - Linux system libraries: see the "Install Linux dependencies" step in `.github/workflows/tauri-ci.yml`
 - SQLCipher built with FTS5 (`sqlcipher` on Arch; Ubuntu's apt package lacks FTS5, so CI builds v4.14.0 from source)
+- Python 3.12 or newer and `zstd`, to stage the bundled Ollama (about 1.65 GB downloaded once per pinned version on Linux)
 
 Quiet Rabbit works on Linux only for now, and Linux is the verified development platform (CI runs on Ubuntu). Windows and macOS are planned for the first release (items.id=608 to 611; their CI jobs are items.id=700).
 
 ```bash
 git clone https://github.com/quietrabbitai/quietrabbit.git
-cd quietrabbit/frontend && npm install
+cd quietrabbit && python3 scripts/ollama/stage_ollama.py
+cd frontend && npm install
 cd ../src-tauri && cargo tauri dev
 ```
+
+Without the staging step a debug build and the tests still work, but the app has no local model sidecar. A release build refuses to build.
 
 Before opening a pull request, all of these must pass from `src-tauri/`:
 `cargo build`, `cargo fmt --check`, `cargo clippy --tests -- -D warnings`, `cargo deny check`, and `cargo test` (plain, not `--lib`).

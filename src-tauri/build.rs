@@ -54,6 +54,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER");
     println!("cargo:rustc-check-cfg=cfg(privacy_filter_available)");
 
+    // bundle.resources entries whose source files are not there.
+    let mut absent_resources: Vec<&str> = Vec::new();
+
     // cargo sets PROFILE for the target profile: "release", or "debug" for
     // every profile that inherits dev (dev, test, cargo tauri dev/--debug).
     let profile = std::env::var("PROFILE").ok();
@@ -251,18 +254,98 @@ fn main() {
         // resource-glob validation panics on tauri.conf.json's
         // "resources/ggml-backends/*" entry (path doesn't exist) — on a
         // fresh checkout, in CI, or on any machine without Privacy Filter
-        // built locally. TAURI_CONFIG is tauri-build's own supported config
-        // override: it's parsed and RFC 7386 merge-patched into the config
-        // before resources are globbed (tauri-build 2.6.2 lib.rs:487-489),
-        // and a null value there removes the key entirely (json-patch 3.0.1
-        // lib.rs:661-678). Must be std::env::set_var, not cargo:rustc-env=
-        // — this needs to affect tauri_build::build() in this same process,
-        // not the compiled binary.
-        std::env::set_var(
-            "TAURI_CONFIG",
-            r#"{"bundle":{"resources":{"resources/ggml-backends/*":null}}}"#,
-        );
+        // built locally. The entry is removed through TAURI_CONFIG below.
+        absent_resources.push("resources/ggml-backends/*");
+    }
+
+    if let Some(resource) = bundled_ollama(release) {
+        absent_resources.push(resource);
+    }
+
+    // TAURI_CONFIG is tauri-build's own supported config override: it's parsed
+    // and RFC 7386 merge-patched into the config before resources are globbed
+    // (tauri-build 2.6.2 lib.rs:487-489), and a null value there removes the
+    // key entirely (json-patch 3.0.1 lib.rs:661-678). Must be
+    // std::env::set_var, not cargo:rustc-env= — this needs to affect
+    // tauri_build::build() in this same process, not the compiled binary. Set
+    // once, with every absent entry: a second set would drop the first.
+    if !absent_resources.is_empty() {
+        let existing = std::env::var("TAURI_CONFIG").ok();
+        let config = build_gate::config_without_resources(existing.as_deref(), &absent_resources)
+            .unwrap_or_else(|e| panic!("TAURI_CONFIG is not valid JSON: {e}"));
+        std::env::set_var("TAURI_CONFIG", config);
     }
 
     tauri_build::build()
+}
+
+/// The bundled Ollama (items.id=984, decisions.id=977). scripts/ollama/
+/// stage_ollama.py fills resources/ollama/; tauri-build copies it into the
+/// cargo output directory, which is the resource directory of a dev build.
+/// Returns the bundle.resources entry to drop when there is nothing usable.
+fn bundled_ollama(release: bool) -> Option<&'static str> {
+    use std::path::Path;
+
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
+    let manifest_dir = Path::new(&manifest_dir);
+    let pin_path = manifest_dir.join("../scripts/ollama/pin.json");
+    println!("cargo:rerun-if-changed={}", pin_path.display());
+    // The whole resources/ directory, which always exists: watching the stage
+    // stamp itself would rebuild on every run while it is absent.
+    let resources = manifest_dir.join("resources");
+    std::fs::create_dir_all(&resources).expect("failed to create resources/");
+    println!("cargo:rerun-if-changed={}", resources.display());
+
+    remove_old_ollama_copies();
+
+    let pin = std::fs::read_to_string(&pin_path)
+        .unwrap_or_else(|e| panic!("failed to read {pin_path:?}: {e}"));
+    let staged = resources.join("ollama");
+    let stamp = std::fs::read_to_string(staged.join("qr-stage.json")).ok();
+    let platform = build_gate::ollama_platform(
+        &std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+        &std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default(),
+    );
+    let files_present = platform.is_some_and(|p| {
+        build_gate::ollama_required_files(p)
+            .iter()
+            .all(|f| staged.join(f).is_file())
+    });
+
+    let problem =
+        build_gate::ollama_stage_problem(&pin, stamp.as_deref(), platform, files_present)?;
+    if build_gate::ollama_blocks_build(release, Some(&problem)) {
+        panic!("{}", build_gate::ollama_blocked_message(&problem));
+    }
+    println!("{}", build_gate::ollama_warning(&problem));
+    Some("resources/ollama/")
+}
+
+/// Removes what earlier builds left in the cargo output directory, before
+/// tauri-build copies the resources there:
+/// - `ollama/`, so a file dropped by a new pin, or a copy that is no longer
+///   staged, cannot be left behind and launched. Removing (not overwriting) also
+///   works while a sidecar from this directory is still running.
+/// - the old externalBin copies: a file named `ollama`, which stands where the
+///   directory now goes, and `qr-ollama`.
+fn remove_old_ollama_copies() {
+    let out_dir = std::env::var("OUT_DIR").expect("set by cargo");
+    // target/<profile>/build/<package>-<hash>/out, as tauri-build derives it.
+    let Some(profile_dir) = std::path::Path::new(&out_dir).ancestors().nth(3) else {
+        return;
+    };
+    for name in ["ollama", "qr-ollama"] {
+        let path = profile_dir.join(name);
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        let removed = if meta.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = removed {
+            panic!("failed to remove the old {path:?}: {e}");
+        }
+    }
 }

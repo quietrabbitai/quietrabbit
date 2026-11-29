@@ -82,3 +82,120 @@ pub fn opt_out_warning() -> &'static str {
     "cargo:warning=QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1: this RELEASE build has NO Privacy \
      Filter. Do not ship it. Set PRIVACY_FILTER_LIB_DIR for a shippable build."
 }
+
+// -- items.id=984: the bundled Ollama ------------------------------------------
+
+/// The platform key pin.json uses for this target, or None when no Ollama
+/// build is pinned for it.
+pub fn ollama_platform(target_os: &str, target_arch: &str) -> Option<&'static str> {
+    match (target_os, target_arch) {
+        ("linux", "x86_64") => Some("linux-amd64"),
+        ("windows", "x86_64") => Some("windows-amd64"),
+        // The macOS archive holds both architectures.
+        ("macos", "x86_64" | "aarch64") => Some("darwin"),
+        _ => None,
+    }
+}
+
+/// The two files that must be present, relative to resources/ollama/: the
+/// sidecar and its runner. Without the runner the sidecar still answers its
+/// health check but cannot load a model.
+pub fn ollama_required_files(platform: &str) -> [&'static str; 2] {
+    if platform == "windows-amd64" {
+        ["bin/qr-ollama.exe", "lib/ollama/llama-server.exe"]
+    } else {
+        ["bin/qr-ollama", "lib/ollama/llama-server"]
+    }
+}
+
+/// Why resources/ollama/ cannot be bundled, or None when it holds the pinned
+/// build for `platform`. `pin_json` is scripts/ollama/pin.json, `stamp_json`
+/// the stage script's qr-stage.json, `files_present` whether both
+/// [`ollama_required_files`] exist.
+pub fn ollama_stage_problem(
+    pin_json: &str,
+    stamp_json: Option<&str>,
+    platform: Option<&str>,
+    files_present: bool,
+) -> Option<String> {
+    let Some(platform) = platform else {
+        return Some("no Ollama build is pinned for this target".to_owned());
+    };
+    let Some(stamp_json) = stamp_json else {
+        return Some("resources/ollama/ has not been staged".to_owned());
+    };
+    let (Ok(pin), Ok(stamp)) = (
+        serde_json::from_str::<serde_json::Value>(pin_json),
+        serde_json::from_str::<serde_json::Value>(stamp_json),
+    ) else {
+        return Some("pin.json or qr-stage.json is not valid JSON".to_owned());
+    };
+    let pinned_sha = &pin["platforms"][platform]["sha256"];
+    if !pin["version"].is_string() || !pinned_sha.is_string() {
+        return Some(format!("pin.json has no entry for {platform}"));
+    }
+    if stamp["platform"] != platform {
+        return Some(format!("resources/ollama/ was not staged for {platform}"));
+    }
+    if stamp["version"] != pin["version"] || &stamp["sha256"] != pinned_sha {
+        return Some("resources/ollama/ was staged from a different pin".to_owned());
+    }
+    if !files_present {
+        return Some("resources/ollama/ is missing the sidecar or llama-server".to_owned());
+    }
+    None
+}
+
+/// A release build must carry the pinned Ollama; there is no opt-out. A debug
+/// or test build only warns, and the app reports the local tier unavailable.
+pub fn ollama_blocks_build(release: bool, problem: Option<&str>) -> bool {
+    release && problem.is_some()
+}
+
+/// The panic text (release) and, via [`ollama_warning`], the debug warning.
+pub fn ollama_blocked_message(problem: &str) -> String {
+    format!(
+        "refusing to build a release without the bundled Ollama (items.id=984): {problem}.\n\
+         Run: python3 scripts/ollama/stage_ollama.py"
+    )
+}
+
+pub fn ollama_warning(problem: &str) -> String {
+    format!(
+        "cargo:warning=bundled Ollama not included: {problem}. The local model tier will be \
+         unavailable. Run: python3 scripts/ollama/stage_ollama.py"
+    )
+}
+
+/// The TAURI_CONFIG value that removes `resources` from bundle.resources,
+/// merged into any value already set (the Tauri CLI sets one for `--config`).
+/// tauri-build applies it as an RFC 7386 merge patch, where null removes a key.
+pub fn config_without_resources(
+    existing: Option<&str>,
+    resources: &[&str],
+) -> Result<String, serde_json::Error> {
+    use serde_json::{Map, Value};
+
+    fn object(value: &mut Value) -> &mut Map<String, Value> {
+        if !value.is_object() {
+            *value = Value::Object(Map::new());
+        }
+        value.as_object_mut().expect("just made an object")
+    }
+
+    let mut config: Value = match existing.filter(|e| !e.trim().is_empty()) {
+        Some(existing) => serde_json::from_str(existing)?,
+        None => Value::Object(Map::new()),
+    };
+    let bundle = object(&mut config).entry("bundle").or_insert(Value::Null);
+    let map = object(bundle).entry("resources").or_insert(Value::Null);
+    // A list here replaces the whole map from tauri.conf.json, so none of our
+    // map entries is left to remove.
+    if !map.is_array() {
+        let map = object(map);
+        for resource in resources {
+            map.insert((*resource).to_owned(), Value::Null);
+        }
+    }
+    Ok(config.to_string())
+}

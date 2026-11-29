@@ -37,23 +37,28 @@
 //! QR never signals the holder of a port. The port that won lives in
 //! [`port()`], which `OllamaClient` reads.
 //!
-//! # Binary bundling (build pipeline note -- D6-353)
-//! `tauri.conf.json` `externalBin` lists `binaries/qr-ollama`; the source
-//! file is `src-tauri/binaries/qr-ollama-{target-triple}` (on Garuda:
-//! `qr-ollama-x86_64-unknown-linux-gnu`). Tauri copies it next to the app
-//! executable with the triple stripped, i.e. `<exe dir>/qr-ollama` (verified
-//! in dev: `target/debug/qr-ollama`). It is NOT placed in the resource
-//! directory. The packaged-build layout has not been verified, so
-//! `candidate_paths()` also tries the legacy `<resource_dir>/qr-ollama-{triple}`
-//! name from D6-353. The name `qr-ollama` is also how QR recognises its own
+//! # The bundled binary (items.id=984, decisions.id=977)
+//! `scripts/ollama/stage_ollama.py` stages the pinned Ollama baseline into
+//! `src-tauri/resources/ollama/`, which `tauri.conf.json` bundles as the
+//! resource `ollama/`. The sidecar is `<resource_dir>/ollama/bin/qr-ollama` and
+//! nothing else: no other location is searched, and no `ollama` from PATH is
+//! ever launched. Ollama finds its libraries and its runner only relative to
+//! its own executable (no environment override exists), here in
+//! `<resource_dir>/ollama/lib/ollama`; it must not move to a `bin/` whose
+//! `../lib/ollama` is `/usr/lib/ollama`, which a user's own package owns.
+//! In a dev build the resource directory is the cargo output directory
+//! (`target/debug`). The name `qr-ollama` is also how QR recognises its own
 //! sidecar when it reclaims one (`ollama_ownership::member_is_provable`).
 //!
-//! The checked-in binary is currently a placeholder script that exits 1
-//! (real binary comes in the packaging pass, items.id=583). In debug builds
-//! only, `candidate_paths()` therefore ends with a PATH lookup of `ollama` so
-//! `cargo tauri dev` still gets a QR-owned instance: same dedicated ports,
-//! same QR-private model directory, never the user's 11434 instance.
-//! Release builds never take that fallback.
+//! `serve` answers `/api/tags` even with no libraries beside it, so readiness
+//! alone would trust a sidecar that cannot load a model. `start_sidecar`
+//! therefore requires `llama-server` to be present and executable before it
+//! spawns anything.
+//!
+//! # Its own HOME (items.id=984)
+//! `serve` writes under `HOME` (it creates `.ollama/id_ed25519` even with cloud
+//! features off), so every launch points `HOME` at `<data root>/ollama_home`.
+//! `HOME` and the `XDG_*_HOME` variables are not inherited.
 //!
 //! # Leak prevention and client trust (items.id=586, items.id=668)
 //! `ensure_available()` reclaims any leftover sidecar group a dead QR
@@ -205,15 +210,20 @@ enum DetectionResult {
 /// Why `start_sidecar` found no sidecar to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartFailure {
-    /// No candidate binary exists, or none could be spawned.
+    /// The bundled binary is not there or could not be spawned.
     NoBinary,
-    /// A candidate spawned but did not come up on any of these ports: each
+    /// The binary is there but its runner is not (or is not executable).
+    /// Nothing was spawned.
+    MissingRunner { runner: PathBuf },
+    /// The sidecar's own HOME could not be created. Nothing was spawned.
+    HomeUnavailable,
+    /// The binary spawned but did not come up on any of these ports: each
     /// was busy (its child exited on the bind failure) or the binary exits
     /// at start. Nothing was signalled.
     PortsExhausted { tried: Vec<u16> },
-    /// A candidate spawned and stayed alive on `port` but never answered
+    /// The binary spawned and stayed alive on `port` but never answered
     /// within the readiness window (a slow start, e.g. GPU discovery). It
-    /// was released and no further port was tried for that binary.
+    /// was released and no further port was tried.
     TimedOut { port: u16 },
 }
 
@@ -240,7 +250,7 @@ enum Attempt {
     Exited,
     /// Spawned, still alive, but never answered within the window. The port
     /// may well be ours; a slow start is not a reason to restart the binary
-    /// on every other port, so the loop moves to the next binary instead.
+    /// on every other port, so the loop ends.
     TimedOut,
     /// The binary could not be spawned at all; no port will change that.
     SpawnFailed,
@@ -434,8 +444,22 @@ impl OllamaSidecar {
                 withdraw_trust();
                 OllamaSource::Unavailable
             }
+            Err(StartFailure::MissingRunner { runner }) => {
+                log::error!(
+                    "ollama_sidecar: the bundled runner is missing or not executable at {} -- \
+                     not starting the sidecar, which would answer but could not load a model. \
+                     The local tier is unavailable.",
+                    runner.display()
+                );
+                withdraw_trust();
+                OllamaSource::Unavailable
+            }
+            Err(StartFailure::HomeUnavailable) => {
+                withdraw_trust();
+                OllamaSource::Unavailable
+            }
             Err(StartFailure::NoBinary) => {
-                log::warn!("ollama_sidecar: no candidate binary started");
+                log::warn!("ollama_sidecar: the bundled binary did not start");
                 withdraw_trust();
                 OllamaSource::Unavailable
             }
@@ -549,8 +573,8 @@ impl OllamaSidecar {
         }
     }
 
-    /// Start QR's own Ollama, trying each candidate from `candidate_paths()`
-    /// in order until one becomes ready. Returns the port it is bound to.
+    /// Start QR's own bundled Ollama from `resource_dir`. Returns the port it
+    /// is bound to. Checks the binary and its runner before spawning.
     ///
     /// `OLLAMA_MODELS` is set to a QR-owned directory
     /// (`<QR_DATA_ROOT>/ollama_models`), fully separate from any system
@@ -565,86 +589,63 @@ impl OllamaSidecar {
         resource_dir: &Path,
         models_dir: &Path,
     ) -> Result<u16, StartFailure> {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
-        let candidates = candidate_paths(exe_dir.as_deref(), resource_dir, cfg!(debug_assertions));
-        self.start_with_candidates(candidates, models_dir).await
+        let bundled = BundledOllama::under(resource_dir);
+        if !bundled.binary.is_file() {
+            log::warn!(
+                "ollama_sidecar: no bundled binary at {} (in a source checkout, run \
+                 python3 scripts/ollama/stage_ollama.py and rebuild)",
+                bundled.binary.display()
+            );
+            return Err(StartFailure::NoBinary);
+        }
+        if !is_executable_file(&bundled.runner) {
+            return Err(StartFailure::MissingRunner {
+                runner: bundled.runner,
+            });
+        }
+        self.start_binary(&bundled.binary, models_dir).await
     }
 
-    /// The candidate × port loop. Separate from `start_sidecar` so a test can
-    /// supply its own candidates and never reach the debug PATH fallback
-    /// (which would launch the machine's real `ollama`).
-    async fn start_with_candidates(
+    /// The port loop for one binary. Separate from `start_sidecar` so a test
+    /// can supply a stand-in binary.
+    async fn start_binary(
         &mut self,
-        candidates: Vec<SidecarCandidate>,
+        binary: &Path,
         models_dir: &Path,
     ) -> Result<u16, StartFailure> {
+        let home = sidecar_home(models_dir);
+        if let Err(e) = prepare_home(&home) {
+            log::error!(
+                "ollama_sidecar: could not prepare the sidecar's HOME at {}: {e} -- not \
+                 starting it. The local tier is unavailable.",
+                home.display()
+            );
+            return Err(StartFailure::HomeUnavailable);
+        }
+
         let ports = self.ports.clone();
-        let mut exhausted = false;
-        let mut timed_out = None;
-
-        for candidate in candidates {
-            let program: OsString = match &candidate {
-                SidecarCandidate::File(path) => {
-                    if !path.exists() {
-                        log::debug!(
-                            "ollama_sidecar: no binary at {} — trying next candidate",
-                            path.display()
-                        );
-                        continue;
-                    }
-                    path.clone().into_os_string()
-                }
-                SidecarCandidate::SystemPath => {
-                    log::warn!(
-                        "ollama_sidecar: DEV-ONLY fallback in use — QR's bundled Ollama \
-                         binary was not found or did not start, so `ollama` from PATH is \
-                         being launched on 127.0.0.1 (ports {ports:?}) with QR's own model \
-                         directory. Packaging must replace the placeholder binary; release \
-                         builds never take this path."
+        for &port in &ports {
+            match self.try_start(binary.as_os_str(), models_dir, port).await {
+                Attempt::Ready => return Ok(port),
+                Attempt::Exited => {}
+                Attempt::TimedOut => {
+                    // Alive but silent: trying the other ports would not help.
+                    log::error!(
+                        "ollama_sidecar: {} stayed alive on port {port} for the whole \
+                         readiness window without answering -- stopped it; not trying the \
+                         remaining ports",
+                        binary.display()
                     );
-                    OsString::from(system_binary_name())
+                    return Err(StartFailure::TimedOut { port });
                 }
-            };
-
-            let mut spawned = true;
-            for &port in &ports {
-                match self.try_start(&program, models_dir, port).await {
-                    Attempt::Ready => return Ok(port),
-                    Attempt::Exited => {}
-                    Attempt::TimedOut => {
-                        // Alive but silent: stop trying ports for this
-                        // binary and go on to the next one.
-                        log::error!(
-                            "ollama_sidecar: {} stayed alive on port {port} for the whole \
-                             readiness window without answering -- stopped it; not trying \
-                             the remaining ports for it",
-                            program.to_string_lossy()
-                        );
-                        timed_out = Some(port);
-                        spawned = false;
-                        break;
-                    }
-                    Attempt::SpawnFailed => {
-                        spawned = false;
-                        break;
-                    }
-                }
-            }
-            if spawned && !ports.is_empty() {
-                exhausted = true;
+                Attempt::SpawnFailed => return Err(StartFailure::NoBinary),
             }
         }
 
-        log::warn!("ollama_sidecar: no candidate binary started successfully");
-        if exhausted {
-            Err(StartFailure::PortsExhausted { tried: ports })
-        } else if let Some(port) = timed_out {
-            Err(StartFailure::TimedOut { port })
-        } else {
-            Err(StartFailure::NoBinary)
+        if ports.is_empty() {
+            return Err(StartFailure::NoBinary);
         }
+        Err(StartFailure::PortsExhausted { tried: ports })
     }
 
     /// Spawn `program serve` on `port` and wait for readiness.
@@ -712,7 +713,7 @@ impl OllamaSidecar {
     /// (5 s in production), checking that the child is still running every 100 ms in
     /// between. This is the sidecar's own readiness check — separate from
     /// `detect()`'s 11434 contention probe. Bails out immediately if the
-    /// child has exited (a busy port, or the placeholder binary) -- that is
+    /// child has exited (a busy port, or a binary that fails) -- that is
     /// [`ReadyOutcome::Exited`], which moves on to the next port. A child
     /// still alive when the window ends is [`ReadyOutcome::TimedOut`], which
     /// does not: our rule is that a child that EXITS means the port is not
@@ -763,18 +764,22 @@ impl OllamaSidecar {
 }
 
 /// The explicit environment of every sidecar launch, applied on top of the
-/// scrubbed inheritance in `ollama_spawn_thread` (explicit values win, and
-/// `OLLAMA_NO_CLOUD` is not on the inherited allowlist, so a user's own value
-/// can neither reach nor override it).
+/// scrubbed inheritance in `ollama_spawn_thread` (explicit values win; neither
+/// `OLLAMA_NO_CLOUD` nor `HOME` is on the inherited allowlist, so a user's own
+/// value can neither reach nor override it).
 ///
 /// `OLLAMA_NO_CLOUD=1` is Ollama's documented switch for its cloud features
 /// (cloud models and web search; the log then says "Ollama cloud disabled:
 /// true"). It is set so the sidecar makes no unrequested connection to
-/// ollama.com (items.id=848, privacy floor member 2). Behaviour verified
-/// on Ollama 0.40.13 only; items.id=583/619 must assert it again on the
-/// packaged binary.
+/// ollama.com (items.id=848, privacy floor member 2). The idle capture that
+/// proves it was run on Ollama 0.40.13; items.id=985 repeats it on the
+/// packaged bundle.
+///
+/// `HOME` is the sidecar's own directory (see [`sidecar_home`]). Ollama is a Go
+/// program and reads `USERPROFILE` for the home directory on Windows.
 fn sidecar_env(port: u16, models_dir: &Path) -> Vec<(OsString, OsString)> {
-    vec![
+    let home = sidecar_home(models_dir).into_os_string();
+    let mut envs = vec![
         (
             OsString::from("OLLAMA_HOST"),
             OsString::from(format!("127.0.0.1:{port}")),
@@ -784,7 +789,30 @@ fn sidecar_env(port: u16, models_dir: &Path) -> Vec<(OsString, OsString)> {
             models_dir.as_os_str().to_owned(),
         ),
         (OsString::from("OLLAMA_NO_CLOUD"), OsString::from("1")),
-    ]
+    ];
+    if cfg!(target_os = "windows") {
+        envs.push((OsString::from("USERPROFILE"), home.clone()));
+    }
+    envs.push((OsString::from("HOME"), home));
+    envs
+}
+
+/// The sidecar's HOME: `ollama_home`, beside the models directory, so both sit
+/// under QR's data root.
+fn sidecar_home(models_dir: &Path) -> PathBuf {
+    models_dir.with_file_name("ollama_home")
+}
+
+/// Creates the sidecar's HOME, readable by this user only on unix (it holds the
+/// key pair Ollama generates).
+fn prepare_home(home: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Waits up to 2 s for a child to have exited, then reaps it. Returns whether
@@ -834,73 +862,41 @@ async fn wait_for_port_free(port: u16, timeout: Duration) -> bool {
 // Platform helpers
 // ---------------------------------------------------------------------------
 
-/// Construct the Tauri-bundled binary filename for the current platform.
-///
-/// `cfg!()` is evaluated at compile time — each build produces exactly
-/// the right filename for its target triple. `target_env` distinguishes
-/// glibc (`gnu`) from musl on Linux.
-fn sidecar_binary_name() -> String {
-    let arch = std::env::consts::ARCH;
-    if cfg!(all(target_os = "linux", target_env = "musl")) {
-        format!("qr-ollama-{arch}-unknown-linux-musl")
-    } else if cfg!(target_os = "linux") {
-        format!("qr-ollama-{arch}-unknown-linux-gnu")
-    } else if cfg!(target_os = "macos") {
-        format!("qr-ollama-{arch}-apple-darwin")
-    } else if cfg!(target_os = "windows") {
-        format!("qr-ollama-{arch}-pc-windows-msvc.exe")
-    } else {
-        format!("qr-ollama-{arch}")
-    }
-}
-
-/// Filename Tauri gives an `externalBin` next to the app executable: the
-/// configured name with the target triple stripped.
-fn bundled_binary_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "qr-ollama.exe"
-    } else {
-        "qr-ollama"
-    }
-}
-
-/// Name resolved through PATH for the debug-only fallback: the machine's own
-/// `ollama`, not QR's bundled binary.
-fn system_binary_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "ollama.exe"
-    } else {
-        "ollama"
-    }
-}
-
-/// Where the sidecar binary may be launched from.
+/// The two files of the staged bundle the sidecar cannot run without.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SidecarCandidate {
-    /// A file on disk; skipped if it does not exist.
-    File(PathBuf),
-    /// `ollama` resolved through PATH. Debug builds only.
-    SystemPath,
+struct BundledOllama {
+    binary: PathBuf,
+    /// The llama.cpp server `serve` runs for every model it loads.
+    runner: PathBuf,
 }
 
-/// Ordered launch candidates. Pure so the release/debug difference is
-/// unit-testable: `SystemPath` appears only when `allow_dev_fallback`.
-fn candidate_paths(
-    exe_dir: Option<&Path>,
-    resource_dir: &Path,
-    allow_dev_fallback: bool,
-) -> Vec<SidecarCandidate> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = exe_dir {
-        candidates.push(SidecarCandidate::File(dir.join(bundled_binary_name())));
+impl BundledOllama {
+    fn under(resource_dir: &Path) -> Self {
+        let root = resource_dir.join("ollama");
+        let exe = std::env::consts::EXE_SUFFIX;
+        Self {
+            binary: root.join("bin").join(format!("qr-ollama{exe}")),
+            runner: root
+                .join("lib")
+                .join("ollama")
+                .join(format!("llama-server{exe}")),
+        }
     }
-    candidates.push(SidecarCandidate::File(
-        resource_dir.join(sidecar_binary_name()),
-    ));
-    if allow_dev_fallback {
-        candidates.push(SidecarCandidate::SystemPath);
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
-    candidates
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 #[cfg(test)]
@@ -911,43 +907,17 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn candidates_prefer_exe_dir_then_legacy_resource_name() {
-        let got = candidate_paths(Some(Path::new("/app/bin")), Path::new("/app/res"), false);
+    fn the_sidecar_and_runner_sit_under_the_resource_ollama_directory() {
+        let got = BundledOllama::under(Path::new("/app/res"));
+        let exe = std::env::consts::EXE_SUFFIX;
         assert_eq!(
-            got,
-            vec![
-                SidecarCandidate::File(Path::new("/app/bin").join(bundled_binary_name())),
-                SidecarCandidate::File(Path::new("/app/res").join(sidecar_binary_name())),
-            ]
+            got.binary,
+            Path::new("/app/res/ollama/bin").join(format!("qr-ollama{exe}"))
         );
-    }
-
-    #[test]
-    fn the_bundled_binary_is_named_qr_ollama() {
-        assert!(bundled_binary_name().starts_with("qr-ollama"));
-        assert!(sidecar_binary_name().starts_with("qr-ollama-"));
-        assert_eq!(system_binary_name().trim_end_matches(".exe"), "ollama");
-    }
-
-    #[test]
-    fn release_candidates_never_include_path_fallback() {
-        for exe_dir in [Some(Path::new("/app/bin")), None] {
-            let got = candidate_paths(exe_dir, Path::new("/app/res"), false);
-            assert!(!got.contains(&SidecarCandidate::SystemPath));
-        }
-    }
-
-    #[test]
-    fn dev_candidates_end_with_path_fallback() {
-        let got = candidate_paths(Some(Path::new("/app/bin")), Path::new("/app/res"), true);
-        assert_eq!(got.last(), Some(&SidecarCandidate::SystemPath));
-        assert_eq!(got.len(), 3);
-    }
-
-    #[test]
-    fn missing_exe_dir_still_yields_legacy_candidate() {
-        let got = candidate_paths(None, Path::new("/app/res"), false);
-        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got.runner,
+            Path::new("/app/res/ollama/lib/ollama").join(format!("llama-server{exe}"))
+        );
     }
 
     #[test]
@@ -959,10 +929,11 @@ mod tests {
         assert!(!PORT_CANDIDATES.contains(&11434));
     }
 
-    /// items.id=848: every launch gets exactly these three variables, with
-    /// OLLAMA_HOST following the port being tried.
+    /// items.id=848 and items.id=984: every launch gets exactly these
+    /// variables (plus USERPROFILE on Windows), with OLLAMA_HOST following the
+    /// port being tried and HOME beside the models directory.
     #[test]
-    fn sidecar_env_is_host_models_and_no_cloud_for_every_port() {
+    fn sidecar_env_is_host_models_no_cloud_and_home_for_every_port() {
         let models = Path::new("/data/ollama_models");
         for port in PORT_CANDIDATES {
             let got: Vec<(String, String)> = sidecar_env(port, models)
@@ -973,6 +944,7 @@ mod tests {
                         v.to_string_lossy().into_owned(),
                     )
                 })
+                .filter(|(k, _)| !(cfg!(windows) && k == "USERPROFILE"))
                 .collect();
             assert_eq!(
                 got,
@@ -980,6 +952,7 @@ mod tests {
                     ("OLLAMA_HOST".to_owned(), format!("127.0.0.1:{port}")),
                     ("OLLAMA_MODELS".to_owned(), "/data/ollama_models".to_owned()),
                     ("OLLAMA_NO_CLOUD".to_owned(), "1".to_owned()),
+                    ("HOME".to_owned(), "/data/ollama_home".to_owned()),
                 ]
             );
         }
@@ -1033,7 +1006,7 @@ mod tests {
 
     // -- try_start --------------------------------------------------------------
 
-    /// A binary that exits immediately (like the checked-in placeholder)
+    /// A binary that exits immediately
     /// must fail fast, well inside the 5 s readiness window.
     #[cfg(unix)]
     #[tokio::test]
@@ -1063,24 +1036,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_failure_stops_the_port_loop_for_that_candidate() {
+    async fn a_spawn_failure_stops_the_port_loop() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let root = DataRoot::isolated();
+        let models = root.path().join("ollama_models");
         let mut sidecar = OllamaSidecar::with_ports(vec![free_port(), free_port()]);
 
         let got = sidecar
-            .start_with_candidates(
-                vec![SidecarCandidate::File(root.path().join("does-not-exist"))],
-                root.path(),
-            )
+            .start_binary(&root.path().join("does-not-exist"), &models)
             .await;
         assert_eq!(got, Err(StartFailure::NoBinary));
 
         let not_executable = root.path().join("not-executable");
         std::fs::write(&not_executable, "plain text").unwrap();
-        let got = sidecar
-            .start_with_candidates(vec![SidecarCandidate::File(not_executable)], root.path())
-            .await;
+        let got = sidecar.start_binary(&not_executable, &models).await;
         assert_eq!(got, Err(StartFailure::NoBinary), "spawn error, not a port");
     }
 
@@ -1271,7 +1240,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let got = sidecar
-            .start_with_candidates(vec![SidecarCandidate::File(script)], root.path())
+            .start_binary(&script, &root.path().join("ollama_models"))
             .await;
         let (_kill, launched) = kill_launched(&launches);
 
@@ -1291,36 +1260,110 @@ mod tests {
         );
     }
 
-    /// After a timeout the loop goes on to the next candidate binary (on the
-    /// same first port, which the silent one never held).
+    // -- the staged layout (items.id=984) --------------------------------------
+
+    /// A resource directory laid out like the bundle, with `binary` copied in
+    /// as the sidecar and, if `runner_mode` is given, a runner with that mode.
+    #[cfg(unix)]
+    fn staged_layout(resource_dir: &Path, binary: &Path, runner_mode: Option<u32>) {
+        use std::os::unix::fs::PermissionsExt;
+        let bundled = BundledOllama::under(resource_dir);
+        std::fs::create_dir_all(bundled.binary.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled.runner.parent().unwrap()).unwrap();
+        std::fs::copy(binary, &bundled.binary).unwrap();
+        if let Some(mode) = runner_mode {
+            std::fs::write(&bundled.runner, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&bundled.runner, std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+    }
+
+    /// `serve` answers its health check with no libraries beside it, so a
+    /// bundle without a usable runner must never be spawned.
     #[cfg(unix)]
     #[tokio::test]
-    async fn after_a_timeout_the_next_binary_is_tried_on_the_first_port() {
+    async fn without_a_usable_runner_nothing_is_spawned() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let root = DataRoot::isolated();
-        let launches = root.path().join("launches");
-        let silent_dir = root.path().join("silent");
-        std::fs::create_dir_all(&silent_dir).unwrap();
-        let silent = silent_dir.join("qr-ollama");
-        write_silent_stub(&silent, &launches);
         let working = write_stub_server(root.path());
-        let ports = vec![free_port(), free_port()];
-        let mut sidecar = OllamaSidecar::with_ports(ports.clone()).with_ready_probes(1);
+        for (name, mode) in [("missing", None), ("not-executable", Some(0o644))] {
+            let resources = root.path().join(name);
+            staged_layout(&resources, &working, mode);
+            let mut sidecar = OllamaSidecar::with_ports(vec![free_port()]);
+
+            let got = sidecar
+                .start_sidecar(&resources, &root.path().join("ollama_models"))
+                .await;
+
+            assert_eq!(
+                got,
+                Err(StartFailure::MissingRunner {
+                    runner: BundledOllama::under(&resources).runner
+                }),
+                "{name}"
+            );
+            assert!(sidecar.child.is_none());
+            assert!(crate::ollama_ownership::recorded_groups_for_test().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_bundled_binary_there_is_no_fallback() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let mut sidecar = OllamaSidecar::with_ports(vec![free_port()]);
 
         let got = sidecar
-            .start_with_candidates(
-                vec![
-                    SidecarCandidate::File(silent),
-                    SidecarCandidate::File(working),
-                ],
-                root.path(),
+            .start_sidecar(
+                &root.path().join("no-resources"),
+                &root.path().join("ollama_models"),
             )
             .await;
-        let (_kill_silent, launched) = kill_launched(&launches);
-        let _kill_ready = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
 
-        assert_eq!(got, Ok(ports[0]));
-        assert_eq!(launched, 1);
+        assert_eq!(got, Err(StartFailure::NoBinary));
+        assert!(crate::ollama_ownership::recorded_groups_for_test().is_empty());
+    }
+
+    /// A complete bundle comes up, with a private HOME beside the models.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_complete_bundle_starts_with_a_private_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let working = write_stub_server(root.path());
+        let resources = root.path().join("resources");
+        staged_layout(&resources, &working, Some(0o755));
+        let port = free_port();
+        let mut sidecar = OllamaSidecar::with_ports(vec![port]);
+
+        let got = sidecar
+            .start_sidecar(&resources, &root.path().join("ollama_models"))
+            .await;
+        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
+
+        assert_eq!(got, Ok(port));
+        let home = std::fs::metadata(root.path().join("ollama_home")).unwrap();
+        assert!(home.is_dir());
+        assert_eq!(home.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_home_stops_the_start() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        std::fs::write(root.path().join("ollama_home"), "a file, not a directory").unwrap();
+        let mut sidecar = OllamaSidecar::with_ports(vec![free_port()]);
+
+        let got = sidecar
+            .start_binary(
+                &root.path().join("never-spawned"),
+                &root.path().join("ollama_models"),
+            )
+            .await;
+
+        assert_eq!(got, Err(StartFailure::HomeUnavailable));
+        assert!(crate::ollama_ownership::recorded_groups_for_test().is_empty());
     }
 
     // -- wait_for_ready re-check (items.id=616) ------------------------------
@@ -1477,7 +1520,7 @@ server.serve_forever()
         let mut sidecar = OllamaSidecar::with_ports(vec![busy, free]);
 
         let got = sidecar
-            .start_with_candidates(vec![SidecarCandidate::File(stub)], root.path())
+            .start_binary(&stub, &root.path().join("ollama_models"))
             .await;
         let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
 
@@ -1502,7 +1545,7 @@ server.serve_forever()
         let mut sidecar = OllamaSidecar::with_ports(vec![p1, p2, p3]);
 
         let got = sidecar
-            .start_with_candidates(vec![SidecarCandidate::File(stub)], root.path())
+            .start_binary(&stub, &root.path().join("ollama_models"))
             .await;
 
         assert_eq!(
@@ -1570,7 +1613,7 @@ server.serve_forever()
         let mut sidecar = OllamaSidecar::with_ports(vec![foreign.port, free]);
 
         let got = sidecar
-            .start_with_candidates(vec![SidecarCandidate::File(stub)], root.path())
+            .start_binary(&stub, &root.path().join("ollama_models"))
             .await;
         let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
 

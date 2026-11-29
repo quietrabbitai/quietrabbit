@@ -1,0 +1,22 @@
+{
+  "version": "0.40.19",
+  "base_url": "https://github.com/ollama/ollama/releases/download/v0.40.19",
+  "sums_file": "sha256sum.txt",
+  "platforms": {
+    "linux-amd64": {
+      "asset": "ollama-linux-amd64.tar.zst",
+      "size": 1649689331,
+      "sha256": "8eb99f9dd91c82f4c51a2c891415bfbdf07bd43f627d82514c47dfd613d2070f"
+    },
+    "windows-amd64": {
+      "asset": "ollama-windows-amd64.zip",
+      "size": 1718318809,
+      "sha256": "0114b9f103d783b96f14390cf7f11d0fa360040b3ee9941f370fdee503cca308"
+    },
+    "darwin": {
+      "asset": "ollama-darwin.tgz",
+      "size": 189225505,
+      "sha256": "c335802128e9ac33fc0599fa9da661c3d44fbe0dc0176bb6a2f4134386205942"
+    }
+  }
+}

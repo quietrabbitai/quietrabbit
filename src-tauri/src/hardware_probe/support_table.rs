@@ -3,11 +3,18 @@
 // items.id=606: curated "can the pinned Ollama use this GPU" table, keyed by
 // GPU ARCHITECTURE (gfx target / CUDA compute capability), never product name.
 //
-// REVISIT WHEN items.id=583 PINS A REAL OLLAMA BINARY. This table was written
-// against the Ollama version seen in the dev log (0.34.4) and Ollama's GPU
-// docs page (https://docs.ollama.com/gpu, read 2026-10-06). Ollama's support
-// list moves between releases; re-check the page for the pinned version and
-// update OLLAMA_SUPPORT_TABLE_VERSION with it.
+// OLLAMA_SUPPORT_TABLE_VERSION is the pinned version in scripts/ollama/pin.json
+// (a test keeps them equal). A pin change means re-checking this table and
+// Ollama's GPU docs page (https://docs.ollama.com/gpu, which carries no version
+// number; last read 2026-11-29: its NVIDIA floor and Linux ROCm gfx list match
+// the constants below, and it does not mention gfx1032).
+//
+// WHAT THE BUNDLE CAN ACTUALLY USE (items.id=984, decisions.id=977): QR ships
+// the baseline only, with no CUDA and no ROCm libraries. On Linux and Windows a
+// GPU is reached through Vulkan. The docs describe CUDA and ROCm support, so
+// the NVIDIA floor and the AMD ROCm list below have NOT been verified on this
+// baseline (NVIDIA on Vulkan: items.id=701; GPU packs: items.id=986). The one
+// verdict with a test behind it on the pinned bundle is AMD_TESTED_VULKAN.
 //
 // Verdict policy (decisions.id=852, Jason's conditions on items.id=606):
 //   - Usable   only with direct evidence of support.
@@ -16,29 +23,31 @@
 //     CPU; Unknown is never an error.
 // Direct "Unusable" evidence today:
 //   - NVIDIA compute capability below 5.0 (the docs' stated floor).
-//   - AMD gfx1032: observed on Jason's machine, Ollama dropped it with
-//     "no rocblas support for gfx target" and ran CPU-only.
-// Other AMD targets absent from the docs list are Unknown, not Unusable:
-// Vulkan can cover more AMD hardware depending on version, and absence from a
-// docs list is not proof of failure.
+// AMD targets absent from both lists are Unknown, not Unusable: Vulkan may
+// cover more AMD hardware, and absence from a list is not proof of failure.
 
 use super::{GpuVendor, OllamaUsability};
 
-/// Ollama version this table was written against. See header: revisit when
-/// items.id=583 pins a real binary.
-pub const OLLAMA_SUPPORT_TABLE_VERSION: &str = "0.34.4";
+/// Ollama version this table was written against: the pin in
+/// scripts/ollama/pin.json.
+pub const OLLAMA_SUPPORT_TABLE_VERSION: &str = "0.40.19";
 
 /// AMD LLVM gfx targets the Ollama GPU docs list for ROCm on Linux
-/// (https://docs.ollama.com/gpu, 2026-10-06). Only targets confirmed on that
+/// (https://docs.ollama.com/gpu, 2026-11-29). Only targets confirmed on that
 /// page are listed; gfx900/gfx906 etc. are deliberately absent (not listed
-/// there, so Unknown here).
+/// there, so Unknown here). Not verified on the baseline bundle, which has no
+/// ROCm.
 const AMD_ROCM_LISTED: &[&str] = &[
     "gfx908", "gfx90a", "gfx942", "gfx950", "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1150",
     "gfx1151", "gfx1200", "gfx1201",
 ];
 
-/// AMD targets with direct evidence of being dropped by Ollama.
-const AMD_KNOWN_UNSUPPORTED: &[&str] = &["gfx1032"];
+/// AMD targets seen working on the pinned bundle through VULKAN ONLY.
+/// gfx1032: Radeon RX 6600 on Linux, Ollama 0.40.19, all layers on the GPU
+/// (items.id=984). ROCm was NOT tested on this version; on an earlier Ollama
+/// its ROCm path crashed on this card without HSA_OVERRIDE_GFX_VERSION
+/// (items.id=583, 2026-11-13), so a ROCm pack must not inherit this verdict.
+const AMD_TESTED_VULKAN: &[&str] = &["gfx1032"];
 
 /// Minimum NVIDIA compute capability (major, minor) per the Ollama docs.
 const NVIDIA_MIN_CC: (u32, u32) = (5, 0);
@@ -65,10 +74,8 @@ pub fn usability(vendor: GpuVendor, architecture: Option<&str>) -> OllamaUsabili
             None => OllamaUsability::Unknown,
         },
         GpuVendor::Amd => {
-            if AMD_ROCM_LISTED.contains(&arch) {
+            if AMD_ROCM_LISTED.contains(&arch) || AMD_TESTED_VULKAN.contains(&arch) {
                 OllamaUsability::Usable
-            } else if AMD_KNOWN_UNSUPPORTED.contains(&arch) {
-                OllamaUsability::Unusable
             } else {
                 OllamaUsability::Unknown
             }
@@ -108,14 +115,14 @@ mod tests {
     }
 
     #[test]
-    fn amd_listed_known_bad_and_unlisted() {
+    fn amd_listed_tested_and_unlisted() {
         assert_eq!(
             usability(GpuVendor::Amd, Some("gfx1030")),
             OllamaUsability::Usable
         );
         assert_eq!(
             usability(GpuVendor::Amd, Some("gfx1032")),
-            OllamaUsability::Unusable
+            OllamaUsability::Usable
         );
         // Unlisted, no direct evidence: Unknown, not Unusable.
         assert_eq!(
@@ -132,6 +139,13 @@ mod tests {
             OllamaUsability::Unknown
         );
         assert_eq!(usability(GpuVendor::Other, None), OllamaUsability::Unknown);
+    }
+
+    #[test]
+    fn the_table_version_is_the_pinned_ollama_version() {
+        let pin: serde_json::Value =
+            serde_json::from_str(include_str!("../../../scripts/ollama/pin.json")).unwrap();
+        assert_eq!(pin["version"], OLLAMA_SUPPORT_TABLE_VERSION);
     }
 
     #[test]

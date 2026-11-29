@@ -48,10 +48,11 @@
 // models live in QuietRabbit's own ollama_models directory. To avoid writing
 // ollama_sidecar.pid and reclaim state into the real app data directory, the
 // example sets a scratch data root, <run-root>/dataroot/, whose ollama_models is a
-// SYMLINK to the real directory (override: --models-dir). Debug builds only: the
-// debug PATH fallback launches the machine's `ollama` binary, because the bundled
-// binary is a stub (items.id=583). OLLAMA_NO_CLOUD and the environment allowlist
-// come from the shipped sidecar code. Release builds cannot run this example.
+// SYMLINK to the real directory (override: --models-dir). The binary is the
+// bundled one in src-tauri/resources/ollama/ (run scripts/ollama/stage_ollama.py
+// first). OLLAMA_NO_CLOUD, the sidecar's own HOME (here <run-root>/dataroot/
+// ollama_home) and the environment allowlist come from the shipped sidecar code.
+// Debug builds only: release builds cannot run this example.
 //
 // The suppress list below is an INTERIM, example-local list of common AI-tell
 // phrases. It is NOT the QR floor: language-defaults.guide (decisions.id=441) is

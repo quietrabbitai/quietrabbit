@@ -40,9 +40,8 @@
 //! pid may later be recycled by an unrelated process that becomes a group
 //! leader and then exits while leaving members behind; those members would
 //! then sit in a group with the recorded number. They are still signalled
-//! only if their executable is named `qr-ollama` or `llama-server` (or
-//! `ollama` in a debug build, which is the PATH fallback). Reaching that
-//! needs the group to die, the pid counter to wrap, the pid to be reused as
+//! only if their executable is named `qr-ollama` or `llama-server`. Reaching
+//! that needs the group to die, the pid counter to wrap, the pid to be reused as
 //! a group leader and exit, all between two QR starts. There is no signalling
 //! race-free primitive on every platform (a pid can also be recycled between
 //! the membership check and the `kill`), so this is a bound, not a proof.
@@ -67,22 +66,17 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System}
 // ---------------------------------------------------------------------------
 
 /// Executable file names QR's own sidecar and runners may have. The bundled
-/// binary is `qr-ollama` (decisions.id=863); its runner is `llama-server` in
-/// the layouts observed so far, or `qr-ollama runner`, which already matches.
-/// items.id=583 owns the packaged layout and must revisit this list if the
-/// runner is named differently there.
+/// binary is `qr-ollama` (decisions.id=863); its runner is
+/// `lib/ollama/llama-server` (observed on the pinned 0.40.19 bundle,
+/// items.id=984), and the binary also re-runs itself, which `qr-ollama` covers.
+/// A plain `ollama` is a user's own and is never signalled.
 const MEMBER_EXE_NAMES: &[&str] = &["qr-ollama", "llama-server"];
-
-/// Additionally accepted in debug builds, where the debug-only PATH fallback
-/// launches the system `ollama` as QR's sidecar (items.id=583 retires it).
-/// Never accepted in a release build.
-const DEV_MEMBER_EXE_NAMES: &[&str] = &["ollama"];
 
 /// True iff a process whose executable is `exe` may be signalled as a member
 /// of a recorded sidecar group. `None` (the executable could not be read:
 /// permission, timing, a vanished process) is **not provable and never
 /// signalled**.
-pub fn member_is_provable(exe: Option<&Path>, dev_names: bool) -> bool {
+pub fn member_is_provable(exe: Option<&Path>) -> bool {
     let Some(name) = exe.and_then(Path::file_name).and_then(|n| n.to_str()) else {
         return false;
     };
@@ -91,14 +85,11 @@ pub fn member_is_provable(exe: Option<&Path>, dev_names: bool) -> bool {
     } else {
         name
     };
-    MEMBER_EXE_NAMES.contains(&name) || (dev_names && DEV_MEMBER_EXE_NAMES.contains(&name))
+    MEMBER_EXE_NAMES.contains(&name)
 }
 
 fn member_exe_ok(pid: Pid, sys: &System) -> bool {
-    member_is_provable(
-        sys.process(pid).and_then(|p| p.exe()),
-        cfg!(debug_assertions),
-    )
+    member_is_provable(sys.process(pid).and_then(|p| p.exe()))
 }
 
 /// True iff `pid`'s environment has `OLLAMA_MODELS` equal to `models_dir`
@@ -580,7 +571,7 @@ mod tests {
     #[test]
     fn member_names_are_the_sidecar_and_its_runner() {
         for yes in ["/opt/qr/qr-ollama", "/opt/qr/llama-server", "qr-ollama"] {
-            assert!(member_is_provable(Some(Path::new(yes)), false), "{yes}");
+            assert!(member_is_provable(Some(Path::new(yes))), "{yes}");
         }
         for no in [
             "/usr/bin/ollama",
@@ -592,21 +583,13 @@ mod tests {
             "/opt/qr/llama-server-extra",
             "/",
         ] {
-            assert!(!member_is_provable(Some(Path::new(no)), false), "{no}");
+            assert!(!member_is_provable(Some(Path::new(no))), "{no}");
         }
     }
 
     #[test]
-    fn plain_ollama_is_provable_only_in_a_debug_build() {
-        let ollama = Some(Path::new("/usr/bin/ollama"));
-        assert!(!member_is_provable(ollama, false));
-        assert!(member_is_provable(ollama, true));
-    }
-
-    #[test]
     fn unreadable_exe_is_never_provable() {
-        assert!(!member_is_provable(None, false));
-        assert!(!member_is_provable(None, true));
+        assert!(!member_is_provable(None));
     }
 
     // -- leader_environ_matches ----------------------------------------------

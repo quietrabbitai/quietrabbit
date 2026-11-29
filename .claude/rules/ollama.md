@@ -2,7 +2,11 @@
 paths:
   - "src-tauri/src/ollama_*.rs"
   - "src-tauri/src/main.rs"
-  - "src-tauri/binaries/**"
+  - "scripts/ollama/**"
+  - "licenses/ollama/**"
+  - "src-tauri/build.rs"
+  - "src-tauri/build_gate.rs"
+  - "src-tauri/src/hardware_probe/support_table.rs"
   - "src-tauri/deny.toml"
 ---
 
@@ -14,7 +18,7 @@ Services:
   (DHCP-assigned, changes). Manual experiments against some other Ollama are
   run by hand and are never configured into QR.
 
-## Ollama (decisions.id=840, 863)
+## Ollama (decisions.id=840, 863, 977)
 QR always runs its own bundled Ollama sidecar and never uses a user-installed
 Ollama (decisions.id=840). No detect-and-reuse: a user's own Ollama is invisible
 to QR's model registry, Focus eligibility and Cloud Chat, and the sidecar uses
@@ -29,8 +33,8 @@ Built today (ollama_sidecar.rs, ollama_ownership.rs; items.id=668):
   alive; a child that exits means the port is not ours, so the next is tried,
   and a 2xx that arrives after the child died is rejected. Only an EXIT moves
   to the next port: a child still alive after the 5 s window without answering
-  (a slow start, e.g. GPU discovery) is stopped (provable members only), no
-  other port is tried for that binary, and the next candidate binary is tried.
+  (a slow start, e.g. GPU discovery) is stopped (provable members only) and no
+  other port is tried.
   A child that is alive but not provably QR's is never waited on indefinitely:
   it is left alone and its record is kept. All ten ports failing gives
   Unavailable and an error in the log naming the ports tried; nothing is killed
@@ -38,12 +42,26 @@ Built today (ollama_sidecar.rs, ollama_ownership.rs; items.id=668):
   The winning port is ACTIVE_PORT, published (Release) before the trust flag and
   read through ollama_sidecar::port(). The port list is a field on
   OllamaSidecar so tests inject their own; no test binds 21434-21443.
-- Name: the bundled binary is qr-ollama (externalBin binaries/qr-ollama, stub
-  src-tauri/binaries/qr-ollama-<triple>). The debug-only PATH fallback still
-  launches the system `ollama` (items.id=583 retires it).
+- Binary (items.id=984): exactly one location,
+  <resource_dir>/ollama/bin/qr-ollama, with libraries and the runner in
+  <resource_dir>/ollama/lib/ollama. No other candidate and no PATH lookup, in
+  any build. In a dev build the resource directory is target/debug. Ollama finds
+  its libraries only relative to its executable (no environment override at
+  0.40.19; OLLAMA_LIBRARY_PATH and OLLAMA_RUNNERS_DIR were tried and ignored).
+  Never move it to a bin/ whose ../lib/ollama is /usr/lib/ollama.
+- Runner check: `serve` answers /api/tags with no libraries at all, so
+  start_sidecar requires lib/ollama/llama-server to be present and executable
+  BEFORE spawning (StartFailure::MissingRunner). Presence is checked, not that
+  it runs.
+- Own HOME: every launch sets HOME=<QR_DATA_ROOT>/ollama_home (0700, created
+  first; USERPROFILE too on Windows). `serve` creates .ollama/id_ed25519 there
+  even with cloud off, and the GPU shader caches land in it. HOME,
+  XDG_DATA_HOME, XDG_CACHE_HOME and XDG_CONFIG_HOME are not inherited, so a
+  user's ~/.ollama/server.json and per-user Vulkan layers or ICD files are not
+  seen. Tested with Vulkan on Linux (RX 6600) only.
 - Ownership proof: QR signals a process only if it is a live, non-zombie member
   of a process group QR recorded itself AND its exe file name is qr-ollama or
-  llama-server (plus `ollama` in debug builds only); an unreadable exe() is not
+  llama-server (never a plain `ollama`); an unreadable exe() is not
   provable and is never signalled. Nothing matched by command-line argument or
   environment alone is ever signalled, and the broad sweep over all processes is
   gone. The group is recorded at spawn, before readiness, in
@@ -65,16 +83,17 @@ Built today (ollama_sidecar.rs, ollama_ownership.rs; items.id=668):
   action, and read the user's ~/.ollama/id_ed25519 while doing so. With it:
   no non-loopback connection and no key read in idle, model load or chat. The
   variable is not on the inherited allowlist, so a user's own value cannot reach or
-  override it; a user's ~/.ollama/server.json can only add to it (HOME is inherited).
-  Verified on 0.40.13 only; the packaged binary's version is unknown, so
-  items.id=583/619 must assert the variable and the capture on it.
+  override it. The capture was run on 0.40.13; on the pinned 0.40.19 the log line
+  "Ollama cloud disabled: true" is verified in a dev build, and the 15-minute idle
+  capture is items.id=985.
 OllamaClient::base_url() is always http://127.0.0.1:{ollama_sidecar::port()}
 and never reads OLLAMA_HOST or OLLAMA_PORT (items.id=616); take the port from
 ollama_sidecar::port(), never a literal. The sidecar does not inherit QR's
 environment: ollama_spawn_thread.rs clears it and passes only the INHERITED_ENV
-allowlist (PATH, HOME, locale/XDG, LD_LIBRARY_PATH, the CUDA/ROCm/HIP/HSA/Vulkan
-device-selection variables, HTTPS_PROXY/NO_PROXY/SSL_CERT_*) plus QR's own
-OLLAMA_HOST and OLLAMA_MODELS. No user OLLAMA_* variable reaches the sidecar in
+allowlist (PATH, locale, XDG_RUNTIME_DIR, XDG_DATA_DIRS, LD_LIBRARY_PATH, the
+CUDA/ROCm/HIP/HSA/Vulkan device-selection variables,
+HTTPS_PROXY/NO_PROXY/SSL_CERT_*) plus QR's own OLLAMA_HOST, OLLAMA_MODELS,
+OLLAMA_NO_CLOUD and HOME. No user OLLAMA_* variable reaches the sidecar in
 R1, so a user's OLLAMA_VULKAN or OLLAMA_IGPU_ENABLE has no effect on it until
 QR has its own setting. wait_for_ready counts a 2xx only if the sidecar child
 is still running when it arrives. Tests aim OllamaClient at a mock listener with
@@ -97,9 +116,41 @@ DBUS_SESSION_BUS_ADDRESS panics plugin 2.4.5 at launch. Wayland may only flag
 the window as demanding attention. Windows and macOS are unverified
 (items.id=700, 701). deny.toml ignores RUSTSEC-2026-0370/0371/0372 (zbus 5 pin).
 
-Related and still open: the bundled binary is a stub and the runner layout of a
-packaged build is unverified, so the member name list in ollama_ownership.rs
-must be revisited there (items.id=583, ready). Where the guard does not apply
+## The pinned bundle (items.id=984, decisions.id=977)
+- Pin: scripts/ollama/pin.json (version, and per platform the asset, size and
+  SHA-256). scripts/ollama/stage_ollama.py (Python 3.12+, `zstd` for Linux)
+  accepts an archive only if it matches BOTH that hash and upstream's
+  sha256sum.txt, and stages the gitignored src-tauri/resources/ollama/
+  (bin/, lib/ollama/, licenses/, THIRD_PARTY_NOTICES.md, qr-stage.json).
+- Left out: CUDA and ROCm (GPU packs, items.id=986), macOS mlx_metal_*, and
+  Linux libgomp (at 0.40.19 no retained ELF needs it; CPU-only and Vulkan runs
+  passed without it; the script fails if a retained file names it). Baseline GPU
+  access on Linux and Windows is Vulkan only. An unknown directory under
+  lib/ollama stops the script, so a new backend is looked at.
+- Build: tauri.conf.json bundles resources/ollama/ as ollama/ (there is no
+  externalBin). build.rs checks the stamp against the pin: a release build fails
+  without a match, with no opt-out; a debug build warns and drops the resource
+  (CI never stages, so CI builds this way). Both absent-resource overrides go
+  into ONE TAURI_CONFIG merged with any value already set. build.rs also removes
+  target/<profile>/ollama and qr-ollama before tauri-build copies.
+- tauri-build copies with fs::copy, so the SONAME symlinks become full copies
+  (about +26 MB on Linux). Exec bits, symlinks and signing in a packaged build
+  are unverified (items.id=985).
+- Notices: licenses/ollama/ (copied into the bundle). Ollama's own MIT text is a
+  section of lib/ollama/GO_LICENSE; the script asserts it. The Microsoft VC++
+  DLLs' redistribution terms are unchecked (before the Windows release,
+  items.id=951).
+- Bumping the pin: new hashes from upstream's list, re-check the libgomp and
+  directory rules, THIRD_PARTY_NOTICES.md, MEMBER_EXE_NAMES against the running
+  process names, OLLAMA_SUPPORT_TABLE_VERSION (a test keeps it equal to the pin),
+  and the "Ollama cloud disabled: true" log line and idle capture
+  (decisions.id=931).
+- In a dev build the sidecar inherits cargo's LD_LIBRARY_PATH, so llama-server
+  loads CEF's libvulkan.so.1 from the build directory instead of the system
+  loader (observed, works; packaged behaviour is items.id=985).
+
+Related and still open: the packaged layout is unverified (items.id=985). Where
+the guard does not apply
 (debug builds, no session bus, another OS user or bus) a second QR instance on
 the same data directory starts a second sidecar on the next free port and its
 record is kept apart from the first's (neither is signalled).

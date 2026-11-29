@@ -321,7 +321,7 @@ mod tests {
         assert!(!dgpu.is_integrated);
         assert_eq!(dgpu.vram_mb, Some(8_573));
         assert_eq!(dgpu.architecture.as_deref(), Some("gfx1032"));
-        assert_eq!(dgpu.usable_by_ollama, OllamaUsability::Unusable);
+        assert_eq!(dgpu.usable_by_ollama, OllamaUsability::Usable);
     }
 
     #[test]
@@ -378,7 +378,7 @@ mod tests {
     }
 
     /// Reads this machine's real sysfs. Run manually: on the dev AMD box it
-    /// expects the 8 GiB gfx1032 dGPU to be Unusable.
+    /// expects the 8 GiB gfx1032 dGPU to be Usable.
     #[test]
     #[ignore]
     fn live_probe_prints_this_machine() {

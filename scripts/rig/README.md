@@ -305,4 +305,4 @@ With no user action, nothing leaves the machine.
 1. `scratch-run.sh DIR` in the background; take the pid from `DIR/app.pid`.
 2. `ss-sample.sh SS.txt 1 <pid> 300`: the tree covers the sidecar and its runner processes.
 3. `node scripts/rig/ss-report.mjs SS.txt`: remote addresses by owning process name
-   (`qr-ollama`, `ollama` in a debug build, `llama-server`).
+   (`qr-ollama`, `llama-server`).

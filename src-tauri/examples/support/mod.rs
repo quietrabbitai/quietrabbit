@@ -138,18 +138,21 @@ pub async fn start_sidecar(
         std::os::unix::fs::symlink(&real_models, &link).expect("symlink ollama_models");
     }
     set_data_root(scratch_root.clone());
-    // An empty resource dir so only the debug PATH fallback is tried, not the
-    // bundled stub script (which exits at once and would burn the port list).
-    let empty_resources = scratch_root.join("no-resources");
-    fs::create_dir_all(&empty_resources).expect("resources dir");
+    // QR's own bundled Ollama, from where scripts/ollama/stage_ollama.py stages
+    // it. DEV-ONLY path (CARGO_MANIFEST_DIR, compile time): examples are never
+    // part of a release.
+    let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
     println!(
         "sidecar: scratch data root {}, models {} (symlink)",
         scratch_root.display(),
         real_models.display()
     );
-    let startup = sidecar.ensure_available(&empty_resources).await;
+    let startup = sidecar.ensure_available(&resources).await;
     if startup.source != OllamaSource::Sidecar {
-        eprintln!("QR's sidecar did not start; nothing was run");
+        eprintln!(
+            "QR's sidecar did not start; nothing was run. Is the bundle staged? \
+             python3 scripts/ollama/stage_ollama.py"
+        );
         std::process::exit(1);
     }
     let base = format!("http://127.0.0.1:{}", ollama_sidecar::port());

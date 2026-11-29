@@ -10,7 +10,9 @@
 mod build_gate;
 
 use build_gate::{
-    blocked_message, is_release_profile, opt_out_warning, release_gate, rpath_link_arg, Gate,
+    blocked_message, config_without_resources, is_release_profile, ollama_blocked_message,
+    ollama_blocks_build, ollama_platform, ollama_required_files, ollama_stage_problem,
+    ollama_warning, opt_out_warning, release_gate, rpath_link_arg, Gate,
 };
 
 const LIB: Option<&str> = Some("/opt/privacy-filter.cpp/build/release-portable");
@@ -111,4 +113,142 @@ fn the_messages_name_what_the_builder_needs() {
     assert!(blocked.contains("cmake --preset release-portable"));
     assert!(opt_out_warning().starts_with("cargo:warning="));
     assert!(opt_out_warning().contains("NO Privacy Filter"));
+}
+
+// -- items.id=984: the bundled Ollama ------------------------------------------
+
+const PIN: &str = include_str!("../../scripts/ollama/pin.json");
+
+fn stamp_for(platform: &str) -> serde_json::Value {
+    let pin: serde_json::Value = serde_json::from_str(PIN).unwrap();
+    serde_json::json!({
+        "version": pin["version"],
+        "platform": platform,
+        "asset": pin["platforms"][platform]["asset"],
+        "sha256": pin["platforms"][platform]["sha256"],
+    })
+}
+
+#[test]
+fn every_supported_target_has_a_complete_pin_entry() {
+    let pin: serde_json::Value = serde_json::from_str(PIN).unwrap();
+    let version = pin["version"].as_str().unwrap();
+    assert!(pin["base_url"].as_str().unwrap().ends_with(version));
+    for (os, arch) in [
+        ("linux", "x86_64"),
+        ("windows", "x86_64"),
+        ("macos", "x86_64"),
+        ("macos", "aarch64"),
+    ] {
+        let platform = ollama_platform(os, arch).unwrap();
+        let entry = &pin["platforms"][platform];
+        let sha = entry["sha256"].as_str().unwrap();
+        assert_eq!(sha.len(), 64, "{platform}");
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "{platform}");
+        assert!(entry["size"].as_u64().unwrap() > 0, "{platform}");
+        assert_eq!(
+            ollama_stage_problem(
+                PIN,
+                Some(&stamp_for(platform).to_string()),
+                Some(platform),
+                true
+            ),
+            None
+        );
+    }
+    assert_eq!(ollama_platform("linux", "aarch64"), None);
+}
+
+#[test]
+fn a_stage_that_does_not_match_the_pin_is_a_problem() {
+    let good = stamp_for("linux-amd64");
+    let linux = Some("linux-amd64");
+    let problem = |stamp: Option<&serde_json::Value>, platform, files| {
+        ollama_stage_problem(
+            PIN,
+            stamp.map(|s| s.to_string()).as_deref(),
+            platform,
+            files,
+        )
+    };
+
+    assert!(problem(None, linux, true).is_some(), "never staged");
+    assert!(
+        problem(Some(&good), None, true).is_some(),
+        "unpinned target"
+    );
+    assert!(
+        problem(Some(&good), linux, false).is_some(),
+        "files missing"
+    );
+    assert!(
+        problem(Some(&stamp_for("windows-amd64")), linux, true).is_some(),
+        "staged for another platform"
+    );
+    for (key, value) in [("version", "0.0.1"), ("sha256", "00")] {
+        let mut stale = good.clone();
+        stale[key] = value.into();
+        assert!(problem(Some(&stale), linux, true).is_some(), "{key}");
+    }
+    assert!(ollama_stage_problem(PIN, Some("not json"), linux, true).is_some());
+    assert!(ollama_stage_problem("{}", Some(&good.to_string()), linux, true).is_some());
+}
+
+#[test]
+fn only_a_release_build_is_blocked_and_there_is_no_opt_out() {
+    assert!(ollama_blocks_build(true, Some("x")));
+    assert!(!ollama_blocks_build(false, Some("x")));
+    assert!(!ollama_blocks_build(true, None));
+    for text in [ollama_blocked_message("why"), ollama_warning("why")] {
+        assert!(text.contains("why"));
+        assert!(text.contains("scripts/ollama/stage_ollama.py"));
+    }
+    assert!(ollama_warning("why").starts_with("cargo:warning="));
+}
+
+#[test]
+fn the_required_files_are_the_sidecar_and_its_runner() {
+    assert_eq!(
+        ollama_required_files("linux-amd64"),
+        ["bin/qr-ollama", "lib/ollama/llama-server"]
+    );
+    assert_eq!(
+        ollama_required_files("darwin"),
+        ollama_required_files("linux-amd64")
+    );
+    assert_eq!(
+        ollama_required_files("windows-amd64"),
+        ["bin/qr-ollama.exe", "lib/ollama/llama-server.exe"]
+    );
+}
+
+#[test]
+fn both_absent_resources_go_into_one_override() {
+    let got = config_without_resources(None, &["a/*", "b/"]).unwrap();
+    let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+    assert_eq!(
+        got,
+        serde_json::json!({"bundle": {"resources": {"a/*": null, "b/": null}}})
+    );
+}
+
+#[test]
+fn an_existing_override_is_kept() {
+    let existing = r#"{"identifier":"x","bundle":{"active":false,"resources":{"c":"d"}}}"#;
+    let got = config_without_resources(Some(existing), &["a/*"]).unwrap();
+    let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+    assert_eq!(
+        got,
+        serde_json::json!({
+            "identifier": "x",
+            "bundle": {"active": false, "resources": {"c": "d", "a/*": null}}
+        })
+    );
+
+    // A resource list replaces the whole map, so it is left as it is.
+    let list = r#"{"bundle":{"resources":["z"]}}"#;
+    let got = config_without_resources(Some(list), &["a/*"]).unwrap();
+    assert_eq!(got, list);
+
+    assert!(config_without_resources(Some("{"), &["a/*"]).is_err());
 }
