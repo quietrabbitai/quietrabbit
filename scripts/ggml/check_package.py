@@ -164,6 +164,16 @@ def check_resolution(tree: Path, kind: str, hidden: list[Path]) -> list[str]:
     return problems
 
 
+def hidden_for(extra: list[str]) -> list[Path]:
+    """The CEF check's folders to hide, plus `extra`, less any inside another.
+    Hiding the inner one would recreate it in the emptied outer one, and the
+    check that every hidden folder is empty would then fail. A --pf-lib-dir
+    inside the filter's checkout does exactly that. Hiding the outer one hides
+    both."""
+    found = list(dict.fromkeys(cef.hidden_dirs(extra)))
+    return [d for d in found if not any(d != o and d.is_relative_to(o) for o in found)]
+
+
 def check_tree(
     tree: Path, kind: str, pf_lib_dir: str, hidden: list[Path]
 ) -> tuple[list[str], list[str]]:
@@ -255,15 +265,35 @@ def self_test(work: Path) -> int:
     failures = 0
     cases = 0
 
+    # A real --pf-lib-dir sits inside a folder that is hidden too
+    # (<checkout>/build/<preset>), so every case runs with one nested so.
+    nested = source / "build/preset"
+    nested.mkdir(parents=True)
+
     def expect(label: str, made: Path, kind: str, wanted: str | None) -> None:
         nonlocal failures, cases
-        problems, _ = check_tree(made, kind, pf_lib_dir, cef.hidden_dirs([str(source)]))
+        # Outer before inner, the order of a real run and the one that failed.
+        hidden = hidden_for([str(source), str(nested), str(source)])
+        problems, _ = check_tree(made, kind, pf_lib_dir, hidden)
         ok = not problems if wanted is None else any(wanted in p for p in problems)
         failures += not ok
         cases += 1
         print(f"{'ok  ' if ok else 'FAIL'} {label}" + ("" if ok else f": {problems}"))
 
     expect("a good deb tree passes", tree("good-deb"), "deb", None)
+
+    # Whatever the order and repeats: each folder asked for stays hidden, and
+    # no hidden folder is inside another.
+    for order in ([source, nested, source], [nested, source]):
+        got = hidden_for([str(p) for p in order])
+        covered = all(any(p.resolve().is_relative_to(h) for h in got) for p in order)
+        flat = len(got) == len(set(got)) and not any(
+            a != b and a.is_relative_to(b) for a in got for b in got
+        )
+        failures += not (covered and flat)
+        cases += 1
+        label = f"hidden folders, {order[0].name} first, are covered and not nested"
+        print(f"{'ok  ' if covered and flat else 'FAIL'} {label}")
 
     victim = "libggml-cpu-zen4.so"
     for name, label, rpath, dtags, wanted in (
@@ -367,7 +397,7 @@ def main() -> int:
         parser.error("--pf-lib-dir must be the build's absolute PRIVACY_FILTER_LIB_DIR")
     if not (Path(args.pf_lib_dir) / "bin").is_dir():
         parser.error(f"--pf-lib-dir has no bin/ folder: {args.pf_lib_dir}")
-    hidden = cef.hidden_dirs([*args.hide, args.pf_lib_dir])
+    hidden = hidden_for([*args.hide, args.pf_lib_dir])
     print(f"hidden during ldd: {[str(d) for d in hidden]}")
 
     failed = False
