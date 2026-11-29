@@ -1,10 +1,16 @@
 // src-tauri/build_gate.rs
 //
 // items.id=618: the build-script decisions about the Privacy Filter, kept as
-// pure functions so tests/build_gate.rs can run them under plain `cargo test`
-// (a build script has no test target of its own). build.rs pulls this file in
+// functions over their arguments so tests/build_gate.rs can run them under
+// plain `cargo test` (a build script has no test target of its own). build.rs pulls this file in
 // with `mod build_gate;` and the integration test with `#[path]`; keep it free
 // of anything that needs the build-script environment.
+
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// What build.rs does about the Privacy Filter for this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +81,8 @@ pub fn cef_blocked_message(problem: &str) -> String {
 
 /// The panic text for Gate::ReleaseBlocked.
 pub fn blocked_message() -> String {
-    "refusing to build a release without the Privacy Filter (items.id=618).\n\
+    format!(
+        "refusing to build a release without the Privacy Filter (items.id=618).\n\
      \n\
      PRIVACY_FILTER_LIB_DIR is not set (or is empty), so the Privacy Filter would be\n\
      compiled out and the shipped app would run its Focus-run privacy review without it.\n\
@@ -83,8 +90,7 @@ pub fn blocked_message() -> String {
      To fix, build privacy-filter.cpp and point PRIVACY_FILTER_LIB_DIR at the build root:\n\
      \x20 git clone https://github.com/localai-org/privacy-filter.cpp\n\
      \x20 cd privacy-filter.cpp\n\
-     \x20 cmake --preset release-portable\n\
-     \x20 cmake --build --preset release-portable -j\n\
+     {PF_CMAKE_COMMANDS}\n\
      \x20 export PRIVACY_FILTER_LIB_DIR=/path/to/privacy-filter.cpp/build/release-portable\n\
      (libpf.a, ggml/src/libggml-base.so.0, ggml/src/libggml.so.0 and bin/libggml-cpu-*.so\n\
      are expected under it; PRIVACY_FILTER_LIB_NAME overrides the library name.)\n\
@@ -92,13 +98,162 @@ pub fn blocked_message() -> String {
      For a local release build that deliberately has no Privacy Filter (never for a shipped\n\
      artifact), set QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1. The app then reports the\n\
      privacy check as unavailable."
-        .to_owned()
+    )
 }
 
 /// The cargo:warning text for Gate::ReleaseOptOut.
 pub fn opt_out_warning() -> &'static str {
     "cargo:warning=QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1: this RELEASE build has NO Privacy \
      Filter. Do not ship it. Set PRIVACY_FILTER_LIB_DIR for a shippable build."
+}
+
+// -- items.id=998: the staged ggml libraries -----------------------------------
+
+/// How privacy-filter.cpp is configured and built, run from its checkout. The
+/// two install-rpath settings give every ggml library the search path
+/// `$ORIGIN`, so none carries a build-machine directory or an empty entry;
+/// the prefix maps keep the checkout's path out of compiled-in source paths.
+/// Tools and tests are off: with that search path they would not find the ggml
+/// libraries.
+pub const PF_CMAKE_COMMANDS: &str = "  cmake --preset release-portable \\\n\
+\x20   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN' \\\n\
+\x20   -DPF_BUILD_TOOLS=OFF -DPF_BUILD_TESTS=OFF \\\n\
+\x20   \"-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=.\" \\\n\
+\x20   \"-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=.\"\n\
+\x20 cmake --build --preset release-portable --clean-first -j";
+
+/// Copies `src` to `dest` unless `dest` already holds the same bytes, and says
+/// whether it wrote. Identical content must not be written: the Tauri file
+/// watcher would see resources/ change and rebuild, which runs build.rs again
+/// (items.id=227). Different content must be: a rebuilt library has to replace
+/// the one staged before it.
+pub fn stage_if_changed(src: &Path, dest: &Path) -> io::Result<bool> {
+    let wanted = std::fs::read(src)?;
+    match std::fs::read(dest) {
+        Ok(staged) if staged == wanted => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::copy(src, dest)?;
+    Ok(true)
+}
+
+/// Everything in `dir` that this build did not stage, sorted. The whole
+/// directory is bundled (resources/ggml-backends/*), so each of these would
+/// ship. They are only named: nothing here removes a file.
+pub fn unexpected_entries(dir: &Path, staged: &BTreeSet<OsString>) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if !staged.contains(&name) {
+            found.push(name.to_string_lossy().into_owned());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+pub fn unexpected_message(dir: &Path, names: &[String]) -> String {
+    format!(
+        "{} holds files this build did not stage: {}. Everything in it is bundled. \
+         Check each one and move it out of the directory (items.id=998).",
+        dir.display(),
+        names.join(", ")
+    )
+}
+
+/// What is wrong with one library's search path, from the output of
+/// `LC_ALL=C readelf -d`. Allowed: no entry at all, or a DT_RUNPATH whose
+/// every entry is `$ORIGIN` or starts `$ORIGIN/`. Anything else is a problem,
+/// and so is output that cannot be read.
+pub fn runpath_problems(readelf_output: &str) -> Vec<String> {
+    if !readelf_output.contains("Dynamic section at offset") {
+        return vec!["readelf showed no dynamic section".to_owned()];
+    }
+    let mut problems = Vec::new();
+    for line in readelf_output.lines() {
+        if line.contains("(RPATH)") {
+            problems.push(format!("has DT_RPATH: {}", line.trim()));
+        }
+        if !line.contains("(RUNPATH)") {
+            continue;
+        }
+        let value = line
+            .split_once('[')
+            .and_then(|(_, rest)| rest.rsplit_once(']'))
+            .map(|(value, _)| value);
+        let Some(value) = value else {
+            problems.push(format!("unreadable RUNPATH line: {}", line.trim()));
+            continue;
+        };
+        // An empty entry is the current directory to the loader.
+        for entry in value.split(':') {
+            if entry.is_empty() {
+                problems.push(format!("empty RUNPATH entry in [{value}]"));
+            } else if entry != "$ORIGIN" && !entry.starts_with("$ORIGIN/") {
+                problems.push(format!("RUNPATH entry not under $ORIGIN: {entry}"));
+            }
+        }
+    }
+    problems
+}
+
+/// The readelf call [`check_runpaths`] makes. LC_ALL=C: the parser reads the
+/// untranslated output.
+pub fn readelf_command(readelf: &OsStr, library: &Path) -> Command {
+    let mut command = Command::new(readelf);
+    command.arg("-d").arg(library).env("LC_ALL", "C");
+    command
+}
+
+/// Reads every library's search path and fails on any problem, on a readelf
+/// that cannot be run or exits with an error, and on an empty list. It never
+/// rewrites a library.
+pub fn check_runpaths(readelf: &OsStr, libraries: &[PathBuf]) -> Result<(), String> {
+    if libraries.is_empty() {
+        return Err("there are no staged libraries to check".to_owned());
+    }
+    let mut problems = Vec::new();
+    for library in libraries {
+        let output = readelf_command(readelf, library).output().map_err(|e| {
+            format!(
+                "{} could not be run (install binutils): {e}",
+                readelf.to_string_lossy()
+            )
+        })?;
+        if !output.status.success() {
+            return Err(format!(
+                "readelf failed on {} ({}): {}",
+                library.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let name = library.file_name().unwrap_or_default().to_string_lossy();
+        problems.extend(
+            runpath_problems(&String::from_utf8_lossy(&output.stdout))
+                .into_iter()
+                .map(|problem| format!("{name}: {problem}")),
+        );
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+/// The panic text when a Linux release build's staged libraries fail the check.
+/// There is no opt-out.
+pub fn runpath_blocked_message(problem: &str) -> String {
+    format!(
+        "refusing to build a release with these Privacy Filter ggml libraries (items.id=998):\n\
+         {problem}\n\
+         \n\
+         Rebuild privacy-filter.cpp from its checkout with these settings:\n\
+         {PF_CMAKE_COMMANDS}"
+    )
 }
 
 // -- items.id=984: the bundled Ollama ------------------------------------------

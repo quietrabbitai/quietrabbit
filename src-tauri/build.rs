@@ -26,6 +26,8 @@ fn main() {
     //   cd privacy-filter.cpp
     //   cmake --preset release-portable
     //   cmake --build --preset release-portable -j
+    // A Linux release build also needs the settings in
+    // build_gate::PF_CMAKE_COMMANDS (items.id=998).
     //
     // Then point PRIVACY_FILTER_LIB_DIR at the build root:
     //   export PRIVACY_FILTER_LIB_DIR=/path/to/privacy-filter.cpp/build/release-portable
@@ -115,6 +117,15 @@ fn main() {
             .join("resources/ggml-backends");
         std::fs::create_dir_all(&dest_dir).expect("failed to create resources/ggml-backends");
 
+        // Everything this build puts there; anything else in dest_dir is not
+        // ours (items.id=998).
+        let mut staged: std::collections::BTreeSet<std::ffi::OsString> = Default::default();
+        // Rebuilding privacy-filter.cpp must rerun this script, or the old
+        // copies stay staged and the checks below do not run again. The
+        // directory covers a variant being added or removed.
+        println!("cargo:rerun-if-changed={backend_bin_dir}");
+        println!("cargo:rerun-if-changed={lib_dir}/lib{lib_name}.a");
+
         let mut staged_any = false;
         if let Ok(entries) = std::fs::read_dir(&backend_bin_dir) {
             for entry in entries.flatten() {
@@ -124,22 +135,9 @@ fn main() {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("libggml-cpu-") && n.ends_with(".so"));
                 if is_backend_so {
-                    let dest = dest_dir.join(path.file_name().unwrap());
-                    // Skip the copy if dest already exists (dev-loop fix,
-                    // items.id=227 physical-test session): tauri's file
-                    // watcher sees resources/ change on every unconditional
-                    // copy, which re-triggers `cargo tauri dev`'s rebuild,
-                    // which re-runs build.rs, which copies again -- an
-                    // infinite rebuild loop. These are static build
-                    // artifacts from PRIVACY_FILTER_LIB_DIR; they don't
-                    // change between runs on the same machine, so existence
-                    // is a sufficient check (not content-hashing -- same
-                    // amend-in-place idempotency reasoning as items.id=228,
-                    // just for files instead of SQL).
-                    if !dest.exists() {
-                        std::fs::copy(&path, &dest)
-                            .unwrap_or_else(|e| panic!("failed to copy {path:?} to {dest:?}: {e}"));
-                    }
+                    let name = entry.file_name();
+                    stage_library(&path, &dest_dir.join(&name));
+                    staged.insert(name);
                     staged_any = true;
                 }
             }
@@ -209,12 +207,31 @@ fn main() {
         let ggml_src_dir = format!("{lib_dir}/ggml/src");
         for soname in ["libggml-base.so.0", "libggml.so.0"] {
             let src = std::path::Path::new(&ggml_src_dir).join(soname);
-            let dest = dest_dir.join(soname);
-            // Same dev-loop fix as the CPU-variant copy above -- skip if
-            // already staged.
-            if !dest.exists() {
-                std::fs::copy(&src, &dest)
-                    .unwrap_or_else(|e| panic!("failed to copy {src:?} to {dest:?}: {e}"));
+            stage_library(&src, &dest_dir.join(soname));
+            staged.insert(soname.into());
+        }
+
+        // items.id=998: the whole directory is bundled, so a release build
+        // takes only what it just staged.
+        let unexpected = build_gate::unexpected_entries(&dest_dir, &staged)
+            .unwrap_or_else(|e| panic!("failed to read {dest_dir:?}: {e}"));
+        if !unexpected.is_empty() {
+            let message = build_gate::unexpected_message(&dest_dir, &unexpected);
+            if release {
+                panic!("{message}");
+            }
+            println!("cargo:warning={message}");
+        }
+
+        // items.id=998: no shipped ggml library may search a build-machine
+        // directory or the current one. Checked, never rewritten, on what was
+        // staged. Debug builds take any search path.
+        if release && target_os == "linux" {
+            let libraries: Vec<_> = staged.iter().map(|name| dest_dir.join(name)).collect();
+            if let Err(problem) =
+                build_gate::check_runpaths(std::ffi::OsStr::new("readelf"), &libraries)
+            {
+                panic!("{}", build_gate::runpath_blocked_message(&problem));
             }
         }
 
@@ -275,6 +292,14 @@ fn main() {
     }
 
     tauri_build::build()
+}
+
+/// Stages one ggml library and has cargo rerun this script when its source
+/// changes.
+fn stage_library(src: &std::path::Path, dest: &std::path::Path) {
+    println!("cargo:rerun-if-changed={}", src.display());
+    build_gate::stage_if_changed(src, dest)
+        .unwrap_or_else(|e| panic!("failed to stage {src:?} to {dest:?}: {e}"));
 }
 
 /// productName from tauri.conf.json, falling back to the package name, as

@@ -15,6 +15,14 @@ use build_gate::{
     ollama_platform, ollama_required_files, ollama_stage_problem, ollama_warning, opt_out_warning,
     release_gate, rpath_link_arg, Gate,
 };
+use build_gate::{
+    check_runpaths, readelf_command, runpath_blocked_message, runpath_problems, stage_if_changed,
+    unexpected_entries, unexpected_message, PF_CMAKE_COMMANDS,
+};
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 const LIB: Option<&str> = Some("/opt/privacy-filter.cpp/build/release-portable");
 
@@ -137,8 +145,287 @@ fn the_messages_name_what_the_builder_needs() {
     assert!(blocked.contains("PRIVACY_FILTER_LIB_DIR"));
     assert!(blocked.contains("QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1"));
     assert!(blocked.contains("cmake --preset release-portable"));
+    assert!(blocked.contains(PF_CMAKE_COMMANDS));
     assert!(opt_out_warning().starts_with("cargo:warning="));
     assert!(opt_out_warning().contains("NO Privacy Filter"));
+}
+
+// -- items.id=998: the staged ggml libraries -----------------------------------
+
+/// `readelf -d` output with these lines in its dynamic section.
+fn dynamic(lines: &[&str]) -> String {
+    format!(
+        "\nDynamic section at offset 0xc000 contains 3 entries:\n  Tag        Type  Name/Value\n \
+         0x0000000000000001 (NEEDED)             Shared library: [libggml-base.so.0]\n{}\n",
+        lines.join("\n")
+    )
+}
+
+fn runpath_line(value: &str) -> String {
+    format!(" 0x000000000000001d (RUNPATH)            Library runpath: [{value}]")
+}
+
+#[test]
+fn an_origin_relative_or_absent_search_path_is_accepted() {
+    assert!(runpath_problems(&dynamic(&[])).is_empty());
+    for good in [
+        "$ORIGIN",
+        "$ORIGIN/sub",
+        "$ORIGIN/../lib",
+        "$ORIGIN:$ORIGIN/../x y",
+    ] {
+        let found = runpath_problems(&dynamic(&[&runpath_line(good)]));
+        assert!(found.is_empty(), "{good}: {found:?}");
+    }
+}
+
+#[test]
+fn an_empty_search_path_entry_is_refused() {
+    // The first is what today's CMake build tree writes.
+    for value in [
+        "/home/dev/pf/ggml/src:",
+        "$ORIGIN:",
+        ":$ORIGIN",
+        "$ORIGIN::$ORIGIN/x",
+        "",
+    ] {
+        let found = runpath_problems(&dynamic(&[&runpath_line(value)]));
+        assert!(
+            found.iter().any(|p| p.starts_with("empty RUNPATH entry")),
+            "{value:?}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn an_entry_not_under_origin_is_refused() {
+    for value in [
+        "/home/dev/pf/ggml/src",
+        "/usr/lib",
+        "lib",
+        ".",
+        "../lib",
+        "$ORIGINAL",
+        "${ORIGIN}",
+        "$LIB",
+        "$ORIGIN:/home/dev",
+        "/home/dev:$ORIGIN",
+    ] {
+        let found = runpath_problems(&dynamic(&[&runpath_line(value)]));
+        assert!(
+            found.iter().any(|p| p.contains("not under $ORIGIN")),
+            "{value:?}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn dt_rpath_is_refused_whatever_it_holds() {
+    let line = " 0x000000000000000f (RPATH)              Library rpath: [$ORIGIN]";
+    let found = runpath_problems(&dynamic(&[line]));
+    assert!(
+        found.iter().any(|p| p.starts_with("has DT_RPATH")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn output_that_cannot_be_read_is_a_problem() {
+    for output in ["", "There is no dynamic section in this file.\n"] {
+        assert!(!runpath_problems(output).is_empty(), "{output:?}");
+    }
+    let cut = " 0x000000000000001d (RUNPATH)            Library runpath: [/x";
+    assert!(!runpath_problems(&dynamic(&[cut])).is_empty());
+}
+
+#[test]
+fn readelf_runs_untranslated() {
+    let command = readelf_command(OsStr::new("readelf"), Path::new("/x/lib.so"));
+    let lc_all = command.get_envs().find(|(name, _)| *name == "LC_ALL");
+    assert_eq!(lc_all, Some((OsStr::new("LC_ALL"), Some(OsStr::new("C")))));
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(args, ["-d", "/x/lib.so"]);
+}
+
+#[test]
+fn a_missing_or_failing_readelf_fails_the_check() {
+    let libraries = [PathBuf::from("/x/libggml.so.0")];
+    let missing = check_runpaths(OsStr::new("/nonexistent/qr-readelf"), &libraries);
+    assert!(missing.unwrap_err().contains("could not be run"));
+    let failing = check_runpaths(OsStr::new("false"), &libraries);
+    assert!(failing
+        .unwrap_err()
+        .contains("readelf failed on /x/libggml.so.0"));
+    // Succeeds and says nothing: still not a pass.
+    assert!(check_runpaths(OsStr::new("true"), &libraries).is_err());
+    assert!(check_runpaths(OsStr::new("true"), &[]).is_err());
+}
+
+/// Real libraries through the real readelf, so the parser is held to the
+/// format this binutils writes.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_libraries_are_judged_by_their_search_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("empty.c");
+    std::fs::write(&source, "int qr_marker(void) { return 1; }\n").unwrap();
+    let library = |name: &str, args: &[&str]| {
+        let out = dir.path().join(name);
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&out)
+            .arg(&source)
+            .args(args)
+            .status()
+            .expect("cc is needed to build the fixtures");
+        assert!(status.success(), "cc failed for {name}");
+        out
+    };
+    const NEW: &str = "-Wl,--enable-new-dtags";
+    let check = |libs: &[PathBuf]| check_runpaths(OsStr::new("readelf"), libs);
+
+    let origin = library("liborigin.so", &[NEW, "-Wl,-rpath,$ORIGIN"]);
+    let none = library("libnone.so", &[]);
+    check(&[origin.clone(), none]).unwrap();
+
+    for (name, args, wanted) in [
+        (
+            "libabs.so",
+            [NEW, "-Wl,-rpath,/home/dev/pf"],
+            "not under $ORIGIN",
+        ),
+        (
+            "libtrail.so",
+            [NEW, "-Wl,-rpath,$ORIGIN:"],
+            "empty RUNPATH entry",
+        ),
+        ("librel.so", [NEW, "-Wl,-rpath,lib"], "not under $ORIGIN"),
+        (
+            "libold.so",
+            ["-Wl,--disable-new-dtags", "-Wl,-rpath,$ORIGIN"],
+            "has DT_RPATH",
+        ),
+    ] {
+        // One bad library among good ones is enough, and is named.
+        let problem = check(&[origin.clone(), library(name, &args)]).unwrap_err();
+        assert!(problem.contains(wanted), "{name}: {problem}");
+        assert!(problem.contains(name), "{name}: {problem}");
+        assert!(!problem.contains("liborigin.so"), "{problem}");
+    }
+}
+
+#[test]
+fn the_search_path_failure_gives_the_cmake_settings() {
+    let message = runpath_blocked_message("libggml.so.0: why");
+    assert!(message.contains("libggml.so.0: why"));
+    for setting in [
+        "cmake --preset release-portable",
+        "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
+        "'-DCMAKE_INSTALL_RPATH=$ORIGIN'",
+        "-DPF_BUILD_TOOLS=OFF",
+        "-DPF_BUILD_TESTS=OFF",
+        "\"-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=.\"",
+        "\"-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=.\"",
+        "cmake --build --preset release-portable --clean-first -j",
+    ] {
+        assert!(message.contains(setting), "{setting}\n{message}");
+    }
+}
+
+#[test]
+fn staging_writes_only_when_the_content_differs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dest) = (dir.path().join("src.so"), dir.path().join("dest.so"));
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let age = |path: &Path| {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(old).unwrap();
+    };
+    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+
+    std::fs::write(&src, b"first").unwrap();
+    assert!(stage_if_changed(&src, &dest).unwrap(), "absent: written");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+
+    age(&dest);
+    assert!(
+        !stage_if_changed(&src, &dest).unwrap(),
+        "identical: left alone"
+    );
+    assert_eq!(
+        modified(&dest),
+        old,
+        "an identical file must not be touched"
+    );
+
+    // A rebuilt library, at the same size and at another.
+    for rebuilt in [&b"later"[..], &b"rebuilt, longer"[..]] {
+        std::fs::write(&src, rebuilt).unwrap();
+        assert!(stage_if_changed(&src, &dest).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), rebuilt);
+    }
+
+    assert!(stage_if_changed(&dir.path().join("gone.so"), &dest).is_err());
+}
+
+#[test]
+fn files_the_build_did_not_stage_are_named_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged: BTreeSet<OsString> = ["libggml.so.0".into()].into();
+    std::fs::write(dir.path().join("libggml.so.0"), b"x").unwrap();
+    assert!(unexpected_entries(dir.path(), &staged).unwrap().is_empty());
+
+    std::fs::write(dir.path().join("libggml-cpu-old.so"), b"x").unwrap();
+    std::fs::write(dir.path().join(".hidden"), b"x").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let found = unexpected_entries(dir.path(), &staged).unwrap();
+    assert_eq!(found, [".hidden", "libggml-cpu-old.so", "sub"]);
+    for name in &found {
+        assert!(dir.path().join(name).exists(), "{name} was removed");
+    }
+    let message = unexpected_message(dir.path(), &found);
+    assert!(message.contains("libggml-cpu-old.so"), "{message}");
+}
+
+/// build.rs has no test target and CI never links the library: read it.
+#[test]
+fn build_rs_stages_and_checks_through_these_functions() {
+    let build_rs: String = include_str!("../build.rs")
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let flat: String = build_rs.split_whitespace().collect();
+    assert!(flat.contains("build_gate::stage_if_changed(src,dest)"));
+    assert!(
+        !flat.contains("fs::copy("),
+        "a copy around stage_if_changed"
+    );
+    assert!(
+        !flat.contains("dest.exists()"),
+        "the copy-if-absent rule is back"
+    );
+    assert!(flat.contains("if!unexpected.is_empty(){"));
+    assert!(flat.contains("ifrelease{panic!(\"{message}\");}"));
+    assert!(flat.contains(
+        "ifrelease&&target_os==\"linux\"{letlibraries:Vec<_>=\
+         staged.iter().map(|name|dest_dir.join(name)).collect();"
+    ));
+    for part in [
+        "build_gate::check_runpaths(std::ffi::OsStr::new(\"readelf\"),&libraries)",
+        "panic!(\"{}\",build_gate::runpath_blocked_message(&problem));",
+    ] {
+        assert!(flat.contains(part), "{part}");
+    }
+    for watched in [
+        "cargo:rerun-if-changed={backend_bin_dir}",
+        "cargo:rerun-if-changed={lib_dir}/lib{lib_name}.a",
+        "println!(\"cargo:rerun-if-changed={}\", src.display());",
+    ] {
+        assert!(build_rs.contains(watched), "{watched}");
+    }
+    // Every library goes in through stage_library, which watches its source.
+    assert_eq!(flat.matches("stage_library(&").count(), 2);
 }
 
 // -- items.id=984: the bundled Ollama ------------------------------------------
