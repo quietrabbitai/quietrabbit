@@ -233,6 +233,12 @@ specta-typescript = "0.0.12"
 # older than 8 weeks. After every bump re-verify the feature and switch names in
 # cloud_chat_gpu_pane/bootstrap.rs against the new libcef strings.
 cef = { version = "156.3.1", features = ["accelerated_osr"] }
+# items.id=996 (decisions.id=981): direct only so cargo hands build.rs the CEF
+# directory the binary links against (DEP_CEF_DLL_WRAPPER_CEF_DIR comes from this
+# crate's `links` key, and reaches direct dependents only). Nothing in src/ uses
+# it. Bump it together with `cef`: a version `cef` does not accept fails
+# dependency resolution.
+cef-dll-sys = "156.3.1"
 # OSR render pipeline + single-window GTK/wgpu compositing (items.id=202
 # piece 5 real fix, 2026-08-07 -- replaces the separate-winit-window-per-pane
 # architecture, which depended on tauri::Window::inner_position()/inner_size(),

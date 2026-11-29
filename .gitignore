@@ -47,6 +47,11 @@ src-tauri/resources/ggml-backends/
 .claude/*
 !.claude/rules/
 
+# The stripped CEF that a Linux release build stages (build.rs, cef_stage.rs)
+src-tauri/resources/cef/
+src-tauri/resources/cef.tmp-*/
+src-tauri/resources/cef-stage.json
+
 # The pinned Ollama baseline, staged by scripts/ollama/stage_ollama.py
 src-tauri/resources/ollama/
 src-tauri/resources/ollama.tmp-*/

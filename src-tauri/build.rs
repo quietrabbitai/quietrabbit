@@ -1,6 +1,9 @@
 // The release gate and rpath decisions live in build_gate.rs so
 // tests/build_gate.rs can run them (items.id=618).
 mod build_gate;
+// The CEF staging for Linux release packages; tests/cef_stage.rs runs it
+// (items.id=996).
+mod cef_stage;
 
 fn main() {
     // -- SQLCipher (existing) --
@@ -49,6 +52,7 @@ fn main() {
     // cmake build produces a differently-named output (e.g. "privacy_filter").
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_gate.rs");
+    println!("cargo:rerun-if-changed=cef_stage.rs");
     println!("cargo:rerun-if-env-changed=PRIVACY_FILTER_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PRIVACY_FILTER_LIB_NAME");
     println!("cargo:rerun-if-env-changed=QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER");
@@ -213,18 +217,7 @@ fn main() {
         }
 
         if target_os == "linux" {
-            let product_name = {
-                let conf_path = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
-                    .join("tauri.conf.json");
-                let conf_text = std::fs::read_to_string(&conf_path)
-                    .unwrap_or_else(|e| panic!("failed to read {conf_path:?}: {e}"));
-                let conf: serde_json::Value = serde_json::from_str(&conf_text)
-                    .unwrap_or_else(|e| panic!("failed to parse {conf_path:?}: {e}"));
-                conf.get("productName")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| std::env::var("CARGO_PKG_NAME").unwrap())
-            };
+            let product_name = product_name();
 
             // Plain rustc-link-arg (not the -bins-only variant): the
             // regression test at tests/privacy_filter_backend_dir.rs links
@@ -261,6 +254,9 @@ fn main() {
     if let Some(resource) = bundled_ollama(release) {
         absent_resources.push(resource);
     }
+    if let Some(resource) = bundled_cef(release) {
+        absent_resources.push(resource);
+    }
 
     // TAURI_CONFIG is tauri-build's own supported config override: it's parsed
     // and RFC 7386 merge-patched into the config before resources are globbed
@@ -277,6 +273,53 @@ fn main() {
     }
 
     tauri_build::build()
+}
+
+/// productName from tauri.conf.json, falling back to the package name, as
+/// tauri-codegen resolves PackageInfo.name. It names usr/lib/<productName>/.
+fn product_name() -> String {
+    let conf_path =
+        std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("tauri.conf.json");
+    let conf_text = std::fs::read_to_string(&conf_path)
+        .unwrap_or_else(|e| panic!("failed to read {conf_path:?}: {e}"));
+    let conf: serde_json::Value = serde_json::from_str(&conf_text)
+        .unwrap_or_else(|e| panic!("failed to parse {conf_path:?}: {e}"));
+    conf.get("productName")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| std::env::var("CARGO_PKG_NAME").unwrap())
+}
+
+/// CEF in the Linux packages (items.id=996, decisions.id=981). The binary
+/// NEEDs libcef.so, so every Linux build gets the rpath to
+/// <resource_dir>/cef/, with or without the Privacy Filter. A release build
+/// stages the stripped runtime into resources/cef/ and fails if it cannot; a
+/// debug build ships none (it runs from cargo's own copy, which cargo puts on
+/// LD_LIBRARY_PATH). Returns the bundle.resources entry to drop. Other targets
+/// have no such entry: it is in tauri.linux.conf.json.
+fn bundled_cef(release: bool) -> Option<&'static str> {
+    if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "linux" {
+        return None;
+    }
+    println!("{}", build_gate::cef_rpath_link_arg(&product_name()));
+    if !release {
+        return Some(cef_stage::RESOURCE_ENTRY);
+    }
+
+    // The directory cef-dll-sys linked against.
+    let cef_dir = std::env::var("DEP_CEF_DLL_WRAPPER_CEF_DIR")
+        .expect("set by cargo from cef-dll-sys, a direct dependency");
+    println!("cargo:rerun-if-changed={cef_dir}");
+    let resources =
+        std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("resources");
+    if let Err(problem) = cef_stage::stage(
+        std::path::Path::new(&cef_dir),
+        &resources,
+        std::ffi::OsStr::new("strip"),
+    ) {
+        panic!("{}", build_gate::cef_blocked_message(&problem));
+    }
+    None
 }
 
 /// The bundled Ollama (items.id=984, decisions.id=977). scripts/ollama/

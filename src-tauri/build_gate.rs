@@ -55,6 +55,17 @@ pub fn rpath_link_arg(release: bool, product_name: &str, ggml_src_dir: &str) -> 
     }
 }
 
+/// The linker rpath line for the packaged CEF (items.id=996). Every Linux
+/// profile gets it; the linker adds it to the same RUNPATH as the ggml entry.
+pub fn cef_rpath_link_arg(product_name: &str) -> String {
+    format!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/{product_name}/cef")
+}
+
+/// The panic text when a release build cannot stage CEF. There is no opt-out.
+pub fn cef_blocked_message(problem: &str) -> String {
+    format!("refusing to build a release without a complete CEF runtime (items.id=996): {problem}.")
+}
+
 /// The panic text for Gate::ReleaseBlocked.
 pub fn blocked_message() -> String {
     "refusing to build a release without the Privacy Filter (items.id=618).\n\

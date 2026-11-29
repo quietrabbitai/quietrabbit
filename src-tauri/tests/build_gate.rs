@@ -10,9 +10,10 @@
 mod build_gate;
 
 use build_gate::{
-    blocked_message, config_without_resources, is_release_profile, ollama_blocked_message,
-    ollama_blocks_build, ollama_platform, ollama_required_files, ollama_stage_problem,
-    ollama_warning, opt_out_warning, release_gate, rpath_link_arg, Gate,
+    blocked_message, cef_blocked_message, cef_rpath_link_arg, config_without_resources,
+    is_release_profile, ollama_blocked_message, ollama_blocks_build, ollama_platform,
+    ollama_required_files, ollama_stage_problem, ollama_warning, opt_out_warning, release_gate,
+    rpath_link_arg, Gate,
 };
 
 const LIB: Option<&str> = Some("/opt/privacy-filter.cpp/build/release-portable");
@@ -103,6 +104,17 @@ fn debug_rpath_keeps_the_absolute_build_path() {
         arg,
         "cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/Quiet Rabbit/ggml-backends:/home/dev/pf/ggml/src"
     );
+}
+
+#[test]
+fn the_cef_rpath_is_only_the_installed_relative_path() {
+    let arg = cef_rpath_link_arg("Quiet Rabbit");
+    assert_eq!(
+        arg,
+        "cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/Quiet Rabbit/cef"
+    );
+    assert!(!arg["cargo:".len()..].contains(':'), "{arg}");
+    assert!(cef_blocked_message("why").contains("why"));
 }
 
 #[test]
