@@ -223,6 +223,39 @@ ignore = [
     # the passphrase functions.
     { id = "RUSTSEC-2026-0387", reason = "vulnerability: crypto-bigint 0.5.5 timing, reached only via age 0.12.1 -> p256 0.13.2 (also via hpke) -> elliptic-curve 0.13.8. Not reachable from our use: moving_day calls only age's scrypt passphrase functions (source scan), and age's passphrase path does not name p256 or hpke (source reading, not a binary check). No upgrade path in age 0.12.1. Accepted by Jason 2026-11-28 (decisions.id=972). Recheck on any age bump or any new use of crypto-bigint 0.5.5." },
     { id = "RUSTSEC-2026-0374", reason = "unmaintained: basic-toml 0.1.10, reached only via age 0.12.1 -> i18n-embed(-fl) -> proc macros i18n-embed-impl 0.8.4 / i18n-embed-fl 0.10.1 -> i18n-config 0.4.8. No CVE, build-time only, no upgrade path in age 0.12.1 (decisions.id=972). Recheck on any age bump or any new use of basic-toml." },
+
+    # --- curve25519-dalek 4.1.3 via age 0.12.1 (items.id=1004) ---
+    # RUSTSEC-2026-0620 (2026-11-29): the AVX-512 backend can compute a wrong
+    # result when it multiplies an attacker-chosen Edwards or Ristretto point.
+    # Patched in curve25519-dalek >= 5.1.0. The other copy in the tree, under
+    # the direct x25519-dalek 3.0.0, is on 5.1.0. No release of 4.x is patched
+    # and `cargo update` locks nothing: `cargo tree --target all -i
+    # curve25519-dalek@4.1.3` gives only age 0.12.1 (pinned, the newest age on
+    # 2026-11-29) -> x25519-dalek 2.0.1 -> curve25519-dalek 4.1.3.
+    #
+    # NOT REACHABLE, for two separate reasons:
+    # 1. The backend is not compiled. In 4.0.0-4.1.3 it needs a nightly
+    #    compiler (every AVX-512 path is cfg(all(... "simd", nightly))). QR
+    #    builds on the pinned stable toolchain (rust-toolchain.toml), and no
+    #    RUSTFLAGS or cargo config setting is in the repo, CI or the
+    #    development machine, whose CPU does have AVX-512.
+    # 2. The affected operation is not used. The copy is reached only through
+    #    x25519-dalek, and no ed25519-dalek or Ristretto user is in the tree.
+    #    x25519-dalek's key agreement is x-only multiplication, which the
+    #    advisory names as unaffected; its public-key derivation multiplies on
+    #    Edwards, but only the fixed base point, never a chosen one (source
+    #    reading of 2.0.1, not a binary check).
+    #
+    # This ignore is by advisory id, so it would also hide ANY other affected
+    # copy, including the direct one falling back below 5.1.0. On any change
+    # near these crates, run `cargo tree --target all -i` on each
+    # curve25519-dalek version.
+    #
+    # Drop this entry when an age release is on curve25519-dalek >= 5.1.0, or
+    # at once if the advisory widens beyond the AVX-512 backend. Recheck it if
+    # the toolchain leaves stable or anything starts using ed25519-dalek or
+    # Ristretto.
+    { id = "RUSTSEC-2026-0620", reason = "vulnerability: curve25519-dalek AVX-512 backend scalar-multiplication bug. This ignore is for the 4.1.3 copy only, reached only via age 0.12.1 -> x25519-dalek 2.0.1; the direct copy is on the patched 5.1.0. Not reachable: in 4.x the backend needs a nightly compiler and QR builds on stable with no RUSTFLAGS, and the copy is used only through x25519-dalek (x-only key agreement, plus fixed-base-point public keys). No cargo-update path. Drop when an age release is on curve25519-dalek >= 5.1.0, or at once if the advisory widens beyond the AVX-512 backend (items.id=1004)." },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
