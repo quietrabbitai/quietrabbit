@@ -165,13 +165,9 @@ def check_resolution(tree: Path, kind: str, hidden: list[Path]) -> list[str]:
 
 
 def hidden_for(extra: list[str]) -> list[Path]:
-    """The CEF check's folders to hide, plus `extra`, less any inside another.
-    Hiding the inner one would recreate it in the emptied outer one, and the
-    check that every hidden folder is empty would then fail. A --pf-lib-dir
-    inside the filter's checkout does exactly that. Hiding the outer one hides
-    both."""
-    found = list(dict.fromkeys(cef.hidden_dirs(extra)))
-    return [d for d in found if not any(d != o and d.is_relative_to(o) for o in found)]
+    """The folders to hide: the CEF check's, plus `extra`. A --pf-lib-dir inside
+    the filter's checkout is nested; cef.hidden_dirs handles that."""
+    return cef.hidden_dirs(extra)
 
 
 def check_tree(

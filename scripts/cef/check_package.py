@@ -98,7 +98,11 @@ def stage_manifest(stage: Path) -> dict[str, str]:
 
 
 def hidden_dirs(extra: list[str]) -> list[Path]:
-    """Where a libcef.so or its data could come from outside the package."""
+    """Where a libcef.so or its data could come from outside the package, plus
+    `extra`, less any folder inside another. Hiding the inner one would
+    recreate it in the emptied outer one, and the proof that every hidden folder
+    is empty would then fail. Hiding the outer one hides both. The ggml check
+    uses this too (items.id=998)."""
     home = Path.home()
     candidates = [
         REPO,  # target/ (cargo's CEF copies) and resources/cef/
@@ -108,7 +112,8 @@ def hidden_dirs(extra: list[str]) -> list[Path]:
         *(Path(p) for p in (os.environ.get("CEF_PATH"), os.environ.get("CARGO_TARGET_DIR")) if p),
         *(Path(p) for p in extra),
     ]
-    return [p.resolve() for p in candidates if p.is_dir()]
+    found = list(dict.fromkeys(p.resolve() for p in candidates if p.is_dir()))
+    return [d for d in found if not any(d != o and d.is_relative_to(o) for o in found)]
 
 
 def isolated_ldd(binary: Path, hidden: list[Path], library_path: str | None = None) -> str:
@@ -357,9 +362,12 @@ def self_test(work: Path) -> int:
     installed = f"$ORIGIN/../lib/{PRODUCT}/cef"
     failures = 0
 
-    def expect(label: str, base: Path, kind: str, wanted: str | None) -> None:
+    def expect(
+        label: str, base: Path, kind: str, wanted: str | None, also: tuple[Path, ...] = ()
+    ) -> None:
         nonlocal failures
-        problems, _ = check_tree(base, kind, manifest, hidden_dirs([str(root / "src")]))
+        hidden = hidden_dirs([str(root / "src"), *(str(p) for p in also)])
+        problems, _ = check_tree(base, kind, manifest, hidden)
         ok = not problems if wanted is None else any(wanted in p for p in problems)
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {label}" + ("" if ok else f": {problems}"))
@@ -400,6 +408,47 @@ def self_test(work: Path) -> int:
     sandbox = tree("sandbox", installed)
     (sandbox / RESOURCE_CEF / "chrome-sandbox").write_text("x")
     expect("chrome-sandbox fails", sandbox, "deb", "must not ship")
+
+    # Hidden folders inside one another: a --hide inside another, or inside the
+    # repo, which is always hidden. Whatever the order and repeats, each folder
+    # asked for stays hidden and no hidden folder is inside another.
+    outer = root / "src"
+    inner = outer / "build/preset"
+    inner.mkdir(parents=True)
+    link = root / "link-to-inner"
+    link.symlink_to(inner)
+    for label, asked in (
+        ("outer first", [outer, inner, outer]),
+        ("through a link", [outer, link]),
+        ("inner first", [inner, outer]),
+        ("inside the repo", [REPO / "scripts", REPO / "scripts/cef"]),
+    ):
+        got = hidden_dirs([str(p) for p in asked])
+        covered = all(any(p.resolve().is_relative_to(h) for h in got) for p in [*asked, REPO])
+        # Judged on real paths: a link into a hidden folder is inside it.
+        real = [d.resolve() for d in got]
+        flat = len(real) == len(set(real)) and not any(
+            a != b and a.is_relative_to(b) for a in real for b in real
+        )
+        failures += not (covered and flat)
+        print(f"{'ok  ' if covered and flat else 'FAIL'} hidden folders, {label}: "
+              "covered and not nested")  # fmt: skip
+    # And ldd still runs, with its proof that every hidden folder is empty.
+    expect("a hidden folder inside another does not stop the check",
+           tree("nested-hide", installed), "deb", None, (inner, outer, REPO / "scripts"))  # fmt: skip
+
+    # A work directory inside a hidden folder cannot be checked (hiding the
+    # folder would hide the package): it must say so, not fail inside ldd.
+    blocked = tree("hidden-tree", installed)
+    try:
+        check_tree(blocked, "deb", manifest, hidden_dirs([str(root), str(outer)]))
+        said = "nothing"
+    except SystemExit as stop:
+        said = str(stop)
+    ok = said.startswith("the work directory is inside a hidden folder")
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} a work directory inside a hidden folder is refused by name"
+          + ("" if ok else f": {said}"))  # fmt: skip
 
     print(f"self-test: {failures} failure(s); trees left in {root}")
     return 1 if failures else 0
