@@ -4,7 +4,8 @@
 Area knowledge lives in path-scoped rule files under `.claude/rules/`, which load only when a session
 reads a file their `paths:` match (index below). Subsystem knowledge is updated IN PLACE in its rule
 file; never add a new CLAUDE.md section per item. A new area gets a new rule file with `paths:` and one
-index line here. Keep this file under 200 lines.
+index line here. About 200 lines is a review trigger, not a cap: never delete or shorten content only to hit
+the count; report a crossing in the hold message.
 
 ## How to work
 The starter governs each task. Work in stages at the starter's checkpoints, run the local gate after
@@ -149,6 +150,7 @@ Design sessions must all complete before shared infrastructure build begins.
 - not_permitted enforces at Tier 2+ only. Raw values permitted at Tier 1.
 
 ## Rust/Tauri Architecture
+
 ### Branch rule (standing)
 ALL commits → main. Only branch: main. rust-migration branch is retired.
 Verify before every commit: `git branch --show-current` must show main.
