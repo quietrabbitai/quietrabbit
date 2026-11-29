@@ -1,0 +1,100 @@
+---
+paths:
+  - "src-tauri/cef_stage.rs"
+  - "src-tauri/tests/cef_stage.rs"
+  - "src-tauri/build.rs"
+  - "src-tauri/build_gate.rs"
+  - "src-tauri/Cargo.toml"
+  - "src-tauri/tauri.linux.conf.json"
+  - "scripts/cef/**"
+---
+
+## CEF in the Linux packages (items.id=996, decisions.id=981)
+
+The binary NEEDs libcef.so. CEF reads icudtl.dat, the V8 snapshot, the paks and
+locales/ from the directory of the libcef.so that was loaded, so they always
+travel together. A package can pass `ldd` and still be unable to start CEF.
+Verified here by file layout and `ldd` only; a packaged run is items.id=985 and
+218.
+
+### Staging (release builds)
+- build.rs calls cef_stage::stage() in a Linux release build. It fills the
+  gitignored src-tauri/resources/cef/: the files in cef_stage.rs (STRIPPED,
+  COPIED) plus every locales/*.pak. Only the three libraries are stripped
+  (`strip --strip-unneeded -o`, so binutils is a release build need); cargo's
+  CEF directory is never written.
+- No opt-out. The build panics on a missing listed file, a missing
+  locales/en-US.pak, a failed or empty strip, or any file on neither the
+  shipped nor the NOT_SHIPPED list. Other locales are not listed by name, so a
+  single locale that disappears upstream does not fail the build.
+- resources/cef-stage.json (beside the stage, so never packaged) records the
+  source sizes and times, the strip version and the staged sizes; a match skips
+  the work.
+- Debug builds drop the bundle entry and ship no CEF. `cargo tauri dev` loads
+  cargo's own copy through LD_LIBRARY_PATH. A `--debug` package is not
+  supported.
+- Not shipped: chrome-sandbox and build inputs. The sandbox is items.id=647
+  (bootstrap.rs still sets no_sandbox: 1).
+- CREDITS.html from the same CEF download ships in the stage. It does not hold
+  CEF's own licence text; that and the combined notices are items.id=600.
+
+### Version bumps (decisions.id=935)
+`cef` and the direct `cef-dll-sys` dependency are bumped together; no path is
+edited by hand. cef-dll-sys is direct only so that build.rs receives
+DEP_CEF_DLL_WRAPPER_CEF_DIR, the directory the binary links against. A version
+`cef` does not accept fails resolution on the crate's `links` key. If a bump
+adds or drops a runtime file, the release build says which: decide, then change
+the lists in cef_stage.rs, the spelled-out list in tests/cef_stage.rs and the
+one in scripts/cef/check_package.py.
+
+### Layout and library path
+- The bundle settings are in tauri.linux.conf.json, which Tauri merges over
+  tauri.conf.json; the removal build.rs makes through TAURI_CONFIG applies on
+  top of the merged result.
+- .deb and .rpm: usr/lib/Quiet Rabbit/cef/. Every Linux build has the RUNPATH
+  entry $ORIGIN/../lib/<productName>/cef, with or without the Privacy Filter.
+- AppImage (accepted exception): linuxdeploy replaces the binary's RUNPATH with
+  $ORIGIN/../lib and AppRun puts usr/lib first on LD_LIBRARY_PATH, so
+  appimage.files also copies the stage flat into usr/lib/. That copy is the one
+  loaded; the one under the resource directory is unused.
+- The binary's RUNPATH reaches cef/, so a dlopen of "libvulkan.so.1" made by
+  code in the binary gets CEF's loader, not the system's (measured with a probe
+  program, not the app; on the development machine both listed the same
+  devices). hardware_probe's wgpu enumeration loads it by that name.
+
+### Package check
+After building, from the repo root:
+
+    python3 scripts/cef/check_package.py --work-dir <new dir> <package>...
+    python3 scripts/cef/check_package.py --work-dir <dir> --self-test
+
+It compares with resources/cef/ from the same release build, hides the repo and
+the local CEF folders during `ldd`, and for an AppImage also resolves with
+AppRun's library path. It launches nothing from a package. Not run by CI.
+
+### Building the AppImage on the development machine (Garuda)
+Local packages prove file layout only and are never distributed
+(decisions.id=980). The Debian 12 release job (items.id=1000) must find out
+which of these it needs.
+- The bundler downloads unpinned tools into ~/.cache/tauri/ and runs them, with
+  no checksum check. Ask Jason before downloading any. If the AppImage type2
+  runtime is there too (runtime-x86_64), LDAI_RUNTIME_FILE=<its path> stops the
+  packing step fetching it. Running the build under
+  `bwrap --dev-bind / / --unshare-net` shows nothing else is fetched.
+- LD_LIBRARY_PATH=<repo>/src-tauri/resources/ollama/lib/ollama: without it
+  linuxdeploy stops on Ollama's vulkan/libggml-vulkan.so, whose
+  libggml-base.so.1 is one directory up. The linuxdeploy build in use ignores
+  LINUXDEPLOY_EXCLUDED_LIBRARIES.
+- NO_STRIP=true: linuxdeploy's bundled strip cannot read this host's system
+  libraries.
+- The bundler needs a square icon and bundle.icon is empty until items.id=654.
+  The check builds passed the placeholder for one run:
+  --config '{"bundle":{"icon":["icons/icon.png"]}}'
+- Measured on these builds, for items.id=985, 218 and 1000: linuxdeploy copies
+  the host's system libraries into usr/lib (WebKitGTK, GTK, NSS without
+  softokn3, freebl or nssckbi, SQLCipher, OpenSSL, libgomp) and copies of
+  Ollama's libraries; it rewrites the RUNPATH of the Privacy Filter ggml
+  libraries and of CEF's libvulkan.so.1 and libvk_swiftshader.so; the Ollama
+  files under the resource directory stay byte-identical. AppRun's
+  LD_LIBRARY_PATH would be inherited by the sidecar (it is on its allowlist),
+  and its GTK hook sets GDK_BACKEND=x11. None of this was run.

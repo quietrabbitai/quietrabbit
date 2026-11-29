@@ -106,6 +106,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [writing-assistant](.claude/rules/writing-assistant.md) — Writing Assistant passes, document sessions and flag, one-document ceiling raise, document limit
 - [what-qr-shared](.claude/rules/what-qr-shared.md) — What QR shared view: read path, event deck, labels, consent-history purge
 - [moving-day](.claude/rules/moving-day.md) — Moving Day export file: container, payload, keys_007 stores, export password check
+- [cef-packaging](.claude/rules/cef-packaging.md) — CEF in the Linux packages: release staging, layout, AppImage build settings, package check
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every
@@ -148,7 +149,6 @@ Design sessions must all complete before shared infrastructure build begins.
 - not_permitted enforces at Tier 2+ only. Raw values permitted at Tier 1.
 
 ## Rust/Tauri Architecture
-
 ### Branch rule (standing)
 ALL commits → main. Only branch: main. rust-migration branch is retired.
 Verify before every commit: `git branch --show-current` must show main.
