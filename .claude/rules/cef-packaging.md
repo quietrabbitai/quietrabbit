@@ -73,6 +73,8 @@ After building, from the repo root:
 It compares with resources/cef/ from the same release build, hides the repo and
 the local CEF folders during `ldd`, and for an AppImage also resolves with
 AppRun's library path. It launches nothing from a package. Not run by CI.
+Its list of folders hidden during `ldd`, which the ggml check shares, drops any
+folder inside another. A --work-dir inside a hidden folder is refused.
 
 ### Building the AppImage on the development machine (Garuda)
 Local packages prove file layout only and are never distributed
@@ -96,8 +98,9 @@ which of these it needs.
   the host's system libraries into usr/lib (WebKitGTK, GTK, NSS without
   softokn3, freebl or nssckbi, SQLCipher, OpenSSL, libgomp) and copies of
   Ollama's libraries; it rewrites the RUNPATH of the Privacy Filter ggml
-  libraries (these builds still had a build-machine path, which it kept; see
-  the privacy-filter-build rule file, items.id=998) and of CEF's libvulkan.so.1
+  libraries (these builds still had a build-machine path, which it kept;
+  libraries built with `$ORIGIN` reach the AppImage unchanged, see the
+  privacy-filter-build rule file, items.id=998) and of CEF's libvulkan.so.1
   and libvk_swiftshader.so; the Ollama files under the resource directory stay
   byte-identical. AppRun's
   LD_LIBRARY_PATH would be inherited by the sidecar (it is on its allowlist),

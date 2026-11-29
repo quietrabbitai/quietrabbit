@@ -96,8 +96,9 @@ names are written out in the script. Ollama's libraries under the resource
 directory's ollama/ are exempt from the search path rule: unmodified upstream
 files pinned by hash, some with a build path and an empty entry (items.id=985).
 Not run by CI. linuxdeploy keeps a library's search path and adds `$ORIGIN`
-when that exact entry is absent, so libraries built as above should reach the
-AppImage unchanged (read in linuxdeploy's source; not yet seen on a package).
+when that exact entry is absent (read in its source). In a Garuda AppImage of
+libraries built as above, the 16 in ggml-backends/ and the copies it placed flat
+in usr/lib were byte-identical to the build (2026-11-29).
 
 ### For the Debian 12 release job (items.id=1000, decisions.id=980)
 - Build the pinned, patched source with the commands above, in the container.
@@ -107,6 +108,10 @@ AppImage unchanged (read in linuxdeploy's source; not yet seen on a package).
 - Run both package checks, and include the ggml libraries in the glibc 2.36
   symbol check.
 - libgomp.so.1 is a runtime dependency of the packages (items.id=1002).
-- Not verified: that Debian 12's CMake reads the preset file (version 6 needs
-  CMake 3.25 or later), that the pinned commits can still be fetched, and the
-  build commands themselves, which have not yet been run.
+- The build commands have been run only on the development machine (Garuda,
+  CMake 4.5, on an existing patched checkout): all 16 libraries came out with
+  RUNPATH `$ORIGIN`, and neither they nor libpf.a held a home-directory path.
+- Not verified: the commands in Debian 12, that its CMake reads the preset file
+  (version 6 needs CMake 3.25 or later), that the pinned commits can still be
+  fetched, and that the patch applies to a fresh clone (it does apply to the
+  pinned commit's four files).
