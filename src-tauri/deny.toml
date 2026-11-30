@@ -177,10 +177,16 @@ ignore = [
     # page-cache memory when a process opens a database file together with a
     # sibling -wal file whose page size differs from the database's. The
     # advisory is written against the crate's BUNDLED SQLite (the `bundled`
-    # features). QR does not use that copy: libsqlite3-sys 0.30.1 is built with
-    # the sqlcipher feature, not bundled, so QR links the system SQLCipher and
-    # its exposure is that library's SQLite (3.53.4 in SQLCipher 4.18.0 locally,
-    # CI builds v4.14.0), not the crate's bundled source.
+    # features). The app does not use that copy: its libsqlite3-sys unit has the
+    # sqlcipher feature, which overrides `bundled`. The bundled copy is
+    # compiled only into the host proc-macro unit (sqlx-macros, without
+    # sqlcipher), which is not part of the app. So the app's exposure is the
+    # SQLite inside the SQLCipher it links:
+    # - Linux releases link the pinned SQLCipher v4.14.0 statically
+    #   (scripts/release/build_sqlcipher.sh, items.id=1001). That is SQLite
+    #   3.51.3, below 3.54.0, so the shipped app is exposed and this stays.
+    # - Development builds link the system's library (SQLCipher 4.18.0, SQLite
+    #   3.53.4, on the development machine). CI builds the pinned v4.14.0.
     #
     # Exposure: local only. The attack needs a crafted database plus a sibling
     # -wal file written where QR opens it. A code search found no import,
@@ -188,11 +194,11 @@ ignore = [
     # proof). No fix is available without the sqlx 0.9 upgrade: sqlx 0.8.6 pins
     # libsqlite3-sys 0.30.x.
     #
-    # Revisit trigger: drop this entry when a SQLCipher release embeds SQLite
-    # 3.54.0 or later (and local and CI builds move to it), or when sqlx moves
-    # to 0.9.
+    # Revisit trigger: bumping the recipe pin in build_sqlcipher.sh; drop this
+    # entry when the pinned SQLCipher embeds SQLite 3.54.0 or later (and local
+    # builds are on one too), or when sqlx moves to 0.9.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained: chrono 0.4.45, a DIRECT dependency (about 97 uses in 60 files under src-tauri/src); no CVE and no safe upgrade (0.4.45 is the newest release). Recommended alternatives are jiff or time; migrating is out of scope here and is tracked on items.id=928, which is also where this entry is revisited. Parsing exposure: chrono only parses fixed, strict formats (DateTime::parse_from_rfc3339 and NaiveDate::parse_from_str with %Y-%m-%d) of timestamps QR wrote into its own databases, a price document's as_of date (spend/price.rs) and the dates of a provider catalog body (provider_catalog/apply.rs parse_date, which rejects any string that is not 10 bytes first); no call parses a user-typed or network-supplied free-form date outside those, and there is no from_rfc2822, no custom strftime pattern and no parse of chat or document text. Unlike the ttf-parser entry above this is not a parser of uploaded files. Accepted as a forward-looking maintenance risk, not a proven-safe case." },
-    { id = "RUSTSEC-2026-0459", reason = "SQLite before 3.54.0 can return uninitialized page-cache memory for a database opened with a sibling -wal file of a different page size. libsqlite3-sys 0.30.1 is built with the sqlcipher feature (not bundled), so QR links the system SQLCipher and its exposure is that library's SQLite (3.53.4 in SQLCipher 4.18.0 locally, CI builds v4.14.0), not the crate's bundled copy. The attack needs a crafted database plus sibling -wal file written where QR opens it; a code search found no import, restore or attach path (not an exhaustive proof). No fix without the sqlx 0.9 upgrade (sqlx 0.8.6 pins libsqlite3-sys 0.30.x). Revisit when a SQLCipher release embeds SQLite 3.54.0 or later, or when sqlx moves to 0.9." },
+    { id = "RUSTSEC-2026-0459", reason = "SQLite before 3.54.0 can return uninitialized page-cache memory for a database opened with a sibling -wal file of a different page size. The app's libsqlite3-sys unit has the sqlcipher feature, so the crate's bundled SQLite is compiled only into the host proc-macro unit, not the app. Linux releases statically link the pinned SQLCipher v4.14.0, SQLite 3.51.3, below 3.54.0, so the shipped app stays exposed; development builds link the system's SQLCipher (SQLite 3.53.4 locally; CI builds v4.14.0). The attack needs a crafted database plus sibling -wal file written where QR opens it; a code search found no import, restore or attach path (not an exhaustive proof). No fix without the sqlx 0.9 upgrade (sqlx 0.8.6 pins libsqlite3-sys 0.30.x). Revisit on bumping the recipe pin (scripts/release/build_sqlcipher.sh), when a SQLCipher release embeds SQLite 3.54.0 or later, or when sqlx moves to 0.9." },
 
     # --- age 0.12.1 (items.id=966, decisions.id=972) ---
     # The Moving Day file (moving_day::container) is an age v1 PASSPHRASE file,
