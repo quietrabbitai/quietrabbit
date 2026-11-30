@@ -54,6 +54,8 @@ The bundled Ollama is staged by `python3 scripts/ollama/stage_ollama.py` (see th
 
 Release builds (`cargo build --release`, `cargo tauri build`, any profile inheriting release) fail in build.rs unless PRIVACY_FILTER_LIB_DIR is set; QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 is the explicit local opt-out and is never for a shipped artifact (items.id=618). They also fail unless the pinned Ollama is staged, with no opt-out (items.id=984), so the local `cargo test --release` runs below need it staged too. `cargo test --release` is not a supported gate: tests rely on debug-only fallbacks (the source-tree Focus path and the legacy privacy path). Release-only behaviour is covered by tests named release_*, run by name with `cargo test --release --lib -- release_` (a substring filter, so it also runs other tests that have release_ in their name; they pass in release).
 
+A Linux release build also fails unless it links SQLCipher and OpenSSL statically (items.id=1001, below); the local opt-out is QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1, never for a shipped artifact, so the local `cargo test --release` runs below need it (or a static prefix) on a development machine.
+
 A Linux release that links the Privacy Filter also fails unless the ggml libraries were built with only `$ORIGIN` search paths (binutils `readelf` needed; the privacy-filter-build rule file, items.id=998).
 
 A Linux release build also stages a stripped CEF and fails if it cannot (binutils `strip` needed; no opt-out), so the local `cargo test --release` runs above pay for it once. Debug builds and the test jobs ship no CEF. Staging, package layout, AppImage build settings and the package check: the cef-packaging rule file (items.id=996).
@@ -109,8 +111,9 @@ by commit. The container runs with SYS_ADMIN and seccomp and AppArmor
 unconfined, for bwrap and `unshare --net`; third-party build scripts run with
 that too, which is acceptable only while the job has no secret and a read-only
 token. Debian 12's SQLCipher (3.4.1) and Node (18) are too old for the app:
-scripts/release/build_sqlcipher.sh builds SQLCipher (the job still uses
---shared) and setup-node provides Node 24. Debian's Python 3.11 runs the scripts.
+scripts/release/build_sqlcipher.sh --static builds SQLCipher and OpenSSL and
+setup-node provides Node 24. Debian's Python 3.11 runs the scripts. Nothing is
+added to the loader's path, so WebKitGTK sees Debian's own plain SQLite.
 Observed in the two full runs (46358118928, 46368070809): about 30 minutes of
 a 150-minute limit.
 
@@ -125,8 +128,8 @@ block and linux-release.yml call it, and the CI cache keys hash the file.
   no-tests, hash-checked before it is unpacked), then lib/libsqlcipher.a
   compiled against its headers (the script fails on any other OpenSSL header),
   with its own sqlcipher.pc. Its probe needs FTS5, cipher_version, OpenSSL's
-  version as cipher_provider_version and no shared SQLite or OpenSSL. Not yet
-  used by any job: the static release link is the next unit of items.id=1001.
+  version as cipher_provider_version and no shared SQLite or OpenSSL. The
+  release job's build.
 - Either writes <prefix>/build.env, the variables a cargo build needs.
 - OpenSSL's prefix and openssldir are under /nonexistent (staged with DESTDIR):
   no system openssl.cnf or module is loaded by default (OPENSSL_CONF still is).
@@ -141,10 +144,41 @@ block and linux-release.yml call it, and the CI cache keys hash the file.
 - Building --static or running either mode on a development machine downloads
   sources: ask first.
 
+### Static link and symbol hiding (items.id=1001, decisions.id=983)
+GATE-CRITICAL. Linux only: other targets are built as before (items.id=700).
+- build.rs link_sqlcipher(), decisions in build_gate.rs (tests/build_gate.rs).
+  SQLCIPHER_STATIC may only be unset or "1": libsqlite3-sys links statically
+  for anything but "0", pkg-config for any value at all. A Linux RELEASE
+  profile without static mode fails (opt-out above, exact value "1").
+- Static mode: no pkg-config probe in build.rs; the prefix must hold
+  libsqlcipher.a and no libsqlcipher.so* or libsqlite3.so*, with
+  SQLCIPHER_INCLUDE_DIR, OPENSSL_DIR and OPENSSL_STATIC=1; then
+  `-Wl,--exclude-libs,ALL`. No Cargo feature or Cargo.lock change.
+- WHY THE FLAG: WebKitGTK, libsoup and tinysparql need the system's plain
+  SQLite in the same process. Without it the full release app exported 51
+  sqlite3_* symbols (their calls would be rebound to QR's copy); with it, 0.
+  Measured on Garuda: exports went from 58 to 5 (C++ library tables). The 53
+  removed: 51 sqlite3_*, imported only by those three, all also in the system
+  libsqlite3, and 2 C++ instantiations nothing imports (libggml-base defines
+  them too). `ldd -r` left nothing unresolved in the app, the 16 ggml files or
+  the 3 CEF libraries. Libraries loaded by name at run time (GTK and GIO
+  modules, NSS, GPU drivers) were not enumerated, and the app was not
+  launched. If one ever needs a hidden symbol, replace ALL with a version
+  script that hides named patterns.
+- ALL is what works: naming libsqlcipher.a does nothing, because rustc puts it
+  inside an rlib. rustc's lld accepts the hidden references; GNU ld stops the
+  link with "hidden symbol ... is referenced by DSO", so a change of linker
+  fails loudly.
+- A static build on a development machine: build_sqlcipher.sh --static into a
+  directory on a disk (/tmp is memory on Garuda, and a second target
+  directory takes many GB), export every line of its build.env, and use a
+  separate CARGO_TARGET_DIR.
+
 ### Guards (.github/scripts/release-guards.sh)
 Any tag: of one of the two forms, on the checked-out commit, that commit on
-origin/main, QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER and
-PRIVACY_FILTER_BACKEND_DIR_DEV unset, CI_RUST_TOOLCHAIN equal to
+origin/main, QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER,
+PRIVACY_FILTER_BACKEND_DIR_DEV and QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER
+unset, CI_RUST_TOOLCHAIN equal to
 rust-toolchain.toml. A release tag also: `v` + the version in tauri.conf.json,
 a non-empty bundle.icon (items.id=654; a dry run passes the placeholder with
 --config for that run), and an empty RELEASE_BLOCKERS list in the script. It
@@ -173,14 +207,15 @@ under `unshare --net`, with the settings in the cef-packaging rule file. If the
 AppImage cannot be built with CEF, that goes to Jason (decisions.id=980): the
 job does not drop it.
 
-### The four package checks
+### The five package checks
 Each has a --self-test, which the job runs before the long build. They run on
 whatever was built, and a separate step requires all three packages. None
 installs or starts anything.
 
 | Check | Shows | Does NOT show |
 |---|---|---|
-| scripts/cef/check_package.py | libcef.so resolves inside the package with its data beside it; the expected stripped files | that CEF starts; that dependencies are declared or the package carries them: its `ldd` runs in the build container, and the built SQLCipher is on that loader's path |
+| scripts/cef/check_package.py | libcef.so resolves inside the package with its data beside it; the expected stripped files | that CEF starts; that dependencies are declared or the package carries them: its `ldd` runs in the build container |
+| scripts/release/check_crypto_linkage.py | in usr/bin/quietrabbit of each package: no NEEDED libsqlite3*, libsqlcipher*, libssl* or libcrypto*; no defined sqlite3_*, sqlcipher_*, SSL_*, EVP_* or OPENSSL_* dynamic symbol; fails when readelf cannot show it. Prints NEEDED, and notes (does not fail on) imports of those names | that the shipped binary starts, opens an encrypted database or completes an HTTPS call (items.id=985); other ELF files, whose own SQLite and OpenSSL are legitimate |
 | scripts/ggml/check_package.py | the expected ggml set, search paths under $ORIGIN, ggml-base resolved inside the package, no build-time backend directory in the binary | that the Privacy Filter loads (items.id=985); anything about Ollama's own libraries |
 | scripts/release/check_glibc.py | no ELF file (and not the AppImage runtime) needs more than GLIBC 2.36, GLIBCXX 3.4.30, CXXABI 1.3.13 | that anything loads or runs on another system |
 | scripts/release/check_ollama_files.py | <resource_dir>/ollama equals the staged, hash-pinned tree | the staging itself (stage_ollama.py does that); copies linuxdeploy puts elsewhere in an AppImage |
@@ -189,15 +224,12 @@ installs or starts anything.
 Not releases, not installable products, never distributed; no package from the
 job has been installed or started. Unsigned, placeholder icon, package metadata
 not complete (items.id=1002), no combined licence notices (items.id=600).
-- SQLCIPHER: the binary asks for the SQLCipher built in the job under plain
-  SQLite's name, libsqlite3.so, which the .deb and .rpm do not carry. Without a
-  libsqlite3.so on the system the app will not start; with a plain SQLite
-  present a database could be created unencrypted. INFERRED from the logs of
-  run 46358118928 (the library is linked with no soname, and linuxdeploy
-  resolved the binary's dependency to it); the shipped binary was not read and
-  nothing was tested. The AppImage carries the built library as libsqlite3.so
-  and libsqlite3.so.0. items.id=1001 owns static linking, the NEEDED check and
-  a runtime check that the library is SQLCipher.
+- SQLCIPHER AND OPENSSL are inside the app binary since items.id=1001. The
+  release job also runs tests/sqlcipher_linkage.rs and
+  tests/migration_on_disk_encrypted.rs in release (each must pass some tests):
+  test binaries linked like the app, not the shipped file. The dry runs before
+  items.id=1001 (46358118928, 46368070809) used a shared SQLCipher installed as
+  libsqlite3.so, which the .deb and .rpm did not carry.
 - OLLAMA LINKS: the 10 staged library links ship as identical copies, because
   the bundler copies resources by value (run 46368070809: 10 of 10 in each
   package). That is 27.9 MB more unpacked per package; items.id=985 decides.

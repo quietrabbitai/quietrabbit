@@ -13,11 +13,14 @@
 # checksums with release artifacts is items.id=1003, signing items.id=987.
 # Linux is unsigned for R1.
 #
-# NOT FOR USE: the binary needs the SQLCipher built here, installed under plain
-# SQLite's name (libsqlite3.so), which the .deb and .rpm do not carry. Without
-# a libsqlite3.so on the system the app will not start; with a plain SQLite
-# present a database could be created unencrypted (inferred from build logs,
-# not tested). Static linking and the library check are items.id=1001.
+# SQLCipher and OpenSSL are inside the app binary (items.id=1001,
+# decisions.id=983): build_sqlcipher.sh --static builds both, and
+# check_crypto_linkage.py reads the binary in each package.
+#
+# NOT FOR USE: no package from this job is a release, and none has been
+# installed or started. They have a placeholder icon (items.id=654) and
+# incomplete package metadata (items.id=1002), and nothing has run the shipped
+# binary (items.id=985).
 
 name: Linux release
 
@@ -43,7 +46,7 @@ env:
   APT_PACKAGES: >-
     ca-certificates curl git build-essential dpkg-dev pkg-config cmake
     ninja-build binutils file wget xz-utils zstd python3 libarchive-tools
-    bubblewrap util-linux xdg-utils tcl
+    bubblewrap util-linux xdg-utils tcl perl
     libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
     librsvg2-dev librsvg2-common libssl-dev libxdo-dev
     libgirepository1.0-dev libglib2.0-dev-bin glib-networking
@@ -114,6 +117,7 @@ jobs:
           {
             .github/scripts/release-guards.sh self-test
             python3 scripts/release/check_openssl_current.py --self-test
+            python3 scripts/release/check_crypto_linkage.py --self-test --work-dir "$WORK/selftest-crypto"
             python3 scripts/release/fetch_appimage_tools.py --self-test --work-dir "$WORK/selftest-fetch"
             python3 scripts/release/check_glibc.py --self-test --work-dir "$WORK/selftest-glibc"
             python3 scripts/release/check_ollama_files.py --self-test --work-dir "$WORK/selftest-ollama"
@@ -123,7 +127,7 @@ jobs:
           rm -rf "$WORK"/selftest-*
 
       # The rebuild trigger (items.id=1001, decisions.id=983 point 3): the app
-      # will carry its own OpenSSL, so a newer 3.5.x stops the job until the pin
+      # carries its own OpenSSL, so a newer 3.5.x stops the job until the pin
       # in build_sqlcipher.sh moves. Needs openssl-library.org; it fails closed.
       - name: Check the pinned OpenSSL is the newest 3.5.x
         run: python3 scripts/release/check_openssl_current.py 2>&1 | tee "$REPORTS/check-openssl.txt"
@@ -141,22 +145,17 @@ jobs:
       - name: Install the pinned tauri-cli
         run: cargo install tauri-cli --version "$TAURI_CLI_VERSION" --locked
 
-      # Debian 12's SQLCipher is 3.4.1. The one built here has plain SQLite's
-      # name, libsqlite3.so, and the binary asks for it by that name. ldconfig
-      # puts it on the loader's default path in this container, so that the
-      # package checks' `ldd`, with an empty environment, finds it for the .deb
-      # and .rpm too. That therefore does not show a package carries it, and
-      # those two do not: without a libsqlite3.so on a user's system the app
-      # will not start, and with a plain SQLite present a database could be
-      # created unencrypted (inferred from build logs, not tested). Static
-      # linking and the library check are items.id=1001.
-      - name: Build SQLCipher
+      # SQLCipher and the pinned OpenSSL, both static, into one prefix. Debian
+      # 12's SQLCipher is 3.4.1 and its OpenSSL is 3.0. Every later cargo build
+      # in this job reads build.env: build.rs fails a release without it, and
+      # in static mode keeps both libraries' symbols out of the app's dynamic
+      # symbol table. Nothing is installed on the loader's path, so WebKitGTK
+      # and the packages' own checks see Debian's plain SQLite.
+      - name: Build SQLCipher and OpenSSL (static)
         run: |
           prefix="$WORK/sqlcipher"
-          scripts/release/build_sqlcipher.sh --shared "$prefix"
-          echo "$prefix/lib" > /etc/ld.so.conf.d/qr-sqlcipher.conf
-          ldconfig
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+          scripts/release/build_sqlcipher.sh --static "$prefix"
+          cat "$prefix/build.env" >> "$GITHUB_ENV"
 
       - name: Build privacy-filter.cpp and its ggml libraries
         run: |
@@ -171,7 +170,11 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      # Only the release_ tests, never the whole release suite (items.id=618).
+      # Only the release_ tests and the two encrypted-database test targets,
+      # never the whole release suite (items.id=618). The two targets show that
+      # the statically linked SQLCipher encrypts, refuses a wrong key and no
+      # key, and runs the migrations (items.id=1001). They test test binaries
+      # built like the app, not the shipped file.
       # The variable is for this step alone: with it set, the backend directory
       # test fails if its debug-only gate is ever lost.
       - name: Release tests
@@ -183,6 +186,12 @@ jobs:
             cargo test --release --lib -- release_ 2>&1 | tee "$REPORTS/release-tests.txt"
           # A filter that matches nothing also passes.
           grep -qE '^test result: ok\. [1-9][0-9]* passed' "$REPORTS/release-tests.txt"
+          # One run and one report each, so that each must pass some tests.
+          for target in sqlcipher_linkage migration_on_disk_encrypted; do
+            LD_LIBRARY_PATH="$PRIVACY_FILTER_LIB_DIR/ggml/src" \
+              cargo test --release --test "$target" 2>&1 | tee "$REPORTS/release-$target.txt"
+            grep -qE '^test result: ok\. [1-9][0-9]* passed' "$REPORTS/release-$target.txt"
+          done
           df -h /
 
       # A dry run uses the placeholder icon for this one run: bundle.icon is
@@ -279,6 +288,17 @@ jobs:
             2>&1 | tee "$REPORTS/check-ollama.txt"
           rm -rf "$WORK/check-ollama"
 
+      # The app binary in each package: no shared SQLite, SQLCipher or OpenSSL
+      # among its dependencies, and none of their symbols exported
+      # (items.id=1001). Prints each NEEDED list.
+      - name: Check SQLCipher and OpenSSL linkage in the packages
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          mapfile -t packages < "$WORK/packages.txt"
+          python3 scripts/release/check_crypto_linkage.py --work-dir "$WORK/check-crypto" "${packages[@]}" \
+            2>&1 | tee "$REPORTS/check-crypto.txt"
+          rm -rf "$WORK/check-crypto"
+
       - name: Checksums, sizes and versions
         if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
         run: |
@@ -306,6 +326,9 @@ jobs:
             cat "$REPORTS/SHA256SUMS" "$REPORTS/versions.txt"
             if [ -f "$REPORTS/check-glibc.txt" ]; then
               grep -E '^(==|limits)|note: |PASS$|FAIL$' "$REPORTS/check-glibc.txt"
+            fi
+            if [ -f "$REPORTS/check-crypto.txt" ]; then
+              grep -E '^(==|   NEEDED|   note:|   PROBLEM|   PASS|   FAIL)' "$REPORTS/check-crypto.txt"
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

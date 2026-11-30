@@ -88,7 +88,9 @@ build-and-ci rule file, "Linux releases".
 - The CEF check passed on all three. The AppImage loads usr/lib/libcef.so, and
   packaging changed libvk_swiftshader.so and libvulkan.so.1 there.
 - linuxdeploy copied the container's libraries into the AppImage, WebKitGTK
-  (Debian's 2.50.6-1~deb12u2) among them, and the job's SQLCipher build as
+  (Debian's 2.50.6-1~deb12u2) among them, and the job's SQLCipher build of the
+  time (shared; static since items.id=1001, so an AppImage should now carry
+  Debian's plain libsqlite3 for WebKit: not yet seen in a run) as
   libsqlite3.so and libsqlite3.so.0. The logs show no copy of NSS's softokn3,
   freebl or nssckbi modules.
 - The pinned GTK plugin installed its AppRun hook, whose script sets
@@ -111,7 +113,8 @@ Local packages prove file layout only and are never distributed
 - The bundler needs a square icon and bundle.icon is empty until items.id=654.
   The check builds passed the placeholder for one run:
   --config '{"bundle":{"icon":["icons/icon.png"]}}'
-- Measured on these builds, for items.id=985 and 218: linuxdeploy copies
+- Measured on these builds (dynamic SQLCipher and OpenSSL, before
+  items.id=1001), for items.id=985 and 218: linuxdeploy copies
   the host's system libraries into usr/lib (WebKitGTK, GTK, NSS without
   softokn3, freebl or nssckbi, SQLCipher, OpenSSL, libgomp) and copies of
   Ollama's libraries; it rewrites the RUNPATH of the Privacy Filter ggml

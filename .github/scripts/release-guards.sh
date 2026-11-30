@@ -20,9 +20,11 @@ RELEASE_BLOCKERS=(
   "no decision yet on distributing the AppImage, which carries Debian 12's WebKitGTK (no security support since 2026-04-28, DSA-6232-1)"
 )
 
-# Neither may be set on a release build: the first drops the Privacy Filter, the
-# second gives a test a build-machine backend directory.
-MUST_BE_UNSET=(QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER PRIVACY_FILTER_BACKEND_DIR_DEV)
+# None may be set on a release build: the first drops the Privacy Filter, the
+# second gives a test a build-machine backend directory, and the third links
+# the system's SQLCipher dynamically (items.id=1001).
+MUST_BE_UNSET=(QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER PRIVACY_FILTER_BACKEND_DIR_DEV
+  QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER)
 
 check() {
   local failed=0 kind="" tag name pinned commit
@@ -115,7 +117,8 @@ self_test() {
     local label=$1 dir=$2 run=$3 tag=$4 wanted=$5 said status=0
     shift 5
     said=$(cd "$dir" && env -u QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER \
-      -u PRIVACY_FILTER_BACKEND_DIR_DEV -u GITHUB_OUTPUT \
+      -u PRIVACY_FILTER_BACKEND_DIR_DEV -u QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER \
+      -u GITHUB_OUTPUT \
       CI_RUST_TOOLCHAIN=1.0.0 GITHUB_REF="refs/tags/$tag" "$@" bash "$run" check 2>&1) || status=$?
     cases=$((cases + 1))
     if { [ -z "$wanted" ] && [ "$status" -eq 0 ]; } ||
@@ -147,6 +150,12 @@ self_test() {
     "QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER is set" QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1
   expect "an empty dev backend variable is still set" "$repo" "$script" linux-dryrun-1 \
     "PRIVACY_FILTER_BACKEND_DIR_DEV is set" PRIVACY_FILTER_BACKEND_DIR_DEV=
+  expect "the system SQLCipher opt-out is refused" "$repo" "$script" linux-dryrun-1 \
+    "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER is set" QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1
+  expect "an empty system SQLCipher opt-out is still set" "$repo" "$script" linux-dryrun-1 \
+    "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER is set" QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=
+  expect "and on a release tag" "$repo" "$root/unblocked.sh" v1.2.3 \
+    "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER is set" QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1
   expect "another toolchain is refused" "$repo" "$script" linux-dryrun-1 \
     "is not rust-toolchain.toml's" CI_RUST_TOOLCHAIN=9.9.9
   expect "a release tag meets the blockers" "$repo" "$script" v1.2.3 "release blocked: items.id=1001"
