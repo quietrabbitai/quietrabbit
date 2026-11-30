@@ -111,6 +111,12 @@ fn main() {
     // process was started in parse mode, in which case it never returns.
     quietrabbit_lib::doc_parse::dispatch_parse_mode();
 
+    // items.id=647: the sandbox probe child (cloud_chat_gpu_pane::sandbox).
+    // Before any thread: it creates user namespaces, as Chromium will. Returns
+    // at once unless this process was started as the probe.
+    #[cfg(target_os = "linux")]
+    quietrabbit_lib::cloud_chat_gpu_pane::sandbox::dispatch_probe_mode();
+
     // Diagnostic-only for Phase A verification -- pre-existing log:: calls
     // in this codebase (e.g. ollama_sidecar.rs) had no registered backend
     // before this, confirmed by an empty log file during the first Phase A

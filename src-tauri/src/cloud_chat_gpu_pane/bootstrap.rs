@@ -29,6 +29,9 @@
 
 use cef::{self, args::Args, *};
 
+#[cfg(target_os = "linux")]
+use super::sandbox;
+
 /// Runs CEF's own subprocess entry point if this invocation of the QR
 /// binary is a CEF-spawned helper process (renderer, GPU, utility, etc).
 ///
@@ -106,8 +109,10 @@ pub fn dispatch_cef_subprocess() -> bool {
 /// with "already borrowed" under real cross-thread contention).
 ///
 /// Returns `Err` when `cef::initialize` reports failure (items.id=646), e.g.
-/// the cache directory is held by another process. The caller must then treat
-/// CEF as unavailable: `cef_available()` stays false, and neither
+/// the cache directory is held by another process, and on Linux, without
+/// calling it, when the Chromium sandbox cannot be used or a switch that
+/// disables it was passed (items.id=647, see `sandbox`). The caller must then
+/// treat CEF as unavailable: `cef_available()` stays false, and neither
 /// `cef::shutdown()` nor any other CEF call is safe.
 pub fn initialize_cef(root_cache_path: &std::path::Path) -> Result<CefInitResult, CefInitError> {
     initialize_cef_with_pump_setting(root_cache_path, true)
@@ -118,7 +123,30 @@ pub fn initialize_cef(root_cache_path: &std::path::Path) -> Result<CefInitResult
 pub enum CefInitError {
     #[error("cef::initialize failed (returned {0})")]
     InitializeFailed(i32),
+    #[error("the command-line switch --{0} turns off or weakens the browser sandbox")]
+    SandboxSwitch(&'static str),
+    #[cfg(target_os = "linux")]
+    #[error("the browser sandbox cannot start on this system: {0}")]
+    SandboxUnavailable(#[from] sandbox::ProbeFailure),
 }
+
+/// What has to hold before `cef::initialize` may be called on Linux: Chromium
+/// aborts the process where this fails (items.id=647, decisions.id=984).
+#[cfg(target_os = "linux")]
+fn sandbox_preflight(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    probe: impl FnOnce() -> Result<(), sandbox::ProbeFailure>,
+) -> Result<(), CefInitError> {
+    if let Some(name) = sandbox::refused_switch(args) {
+        return Err(CefInitError::SandboxSwitch(name));
+    }
+    probe()?;
+    Ok(())
+}
+
+/// `CefSettings.no_sandbox`. Linux runs sandboxed (decisions.id=860); Windows
+/// and macOS keep the old value until items.id=648 builds their sandbox.
+const NO_SANDBOX: i32 = if cfg!(target_os = "linux") { 0 } else { 1 };
 
 /// True only after `initialize_cef*` returned `Ok` in this process, so a
 /// failed or never-run init reads as unavailable. Process-wide, like
@@ -223,6 +251,19 @@ pub fn initialize_cef_with_pump_setting(
     // left wired for now rather than torn out, in case testing reveals
     // multi_threaded_message_loop doesn't fully eliminate the need for
     // it on this CEF version.
+    // items.id=647: fail closed. cef::initialize is not reached, and the
+    // sandbox is never turned off instead.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = sandbox_preflight(std::env::args_os(), || {
+        sandbox::check_user_namespaces(
+            &sandbox::ProbeCommand::this_executable(),
+            sandbox::PROBE_TIMEOUT,
+        )
+    }) {
+        log::error!("cloud_chat_gpu_pane::bootstrap: {e} -- Cloud Chat is unavailable this run");
+        return Err(e);
+    }
+
     let args = Args::new();
     let pending_work: std::sync::Arc<std::sync::Mutex<Option<i64>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -233,7 +274,7 @@ pub fn initialize_cef_with_pump_setting(
     let settings = Settings {
         windowless_rendering_enabled: true as _,
         multi_threaded_message_loop: 1,
-        no_sandbox: 1,
+        no_sandbox: NO_SANDBOX,
         root_cache_path: cef::CefString::from(root_cache_path_str.as_str()),
         ..Default::default()
     };
@@ -669,6 +710,56 @@ mod tests {
                     > DISK_CACHE_SIZE_BYTES + MEDIA_CACHE_SIZE_BYTES
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn os_args(args: &[&str]) -> Vec<std::ffi::OsString> {
+        args.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_asks_cef_for_the_sandbox() {
+        assert_eq!(NO_SANDBOX, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandbox_switch_refuses_cef_without_running_the_probe() {
+        let result = sandbox_preflight(os_args(&["quietrabbit", "--no-sandbox"]), || {
+            panic!("the probe must not run")
+        });
+        assert!(matches!(
+            result,
+            Err(CefInitError::SandboxSwitch("no-sandbox"))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_preflight_passes_only_when_the_probe_does() {
+        assert!(sandbox_preflight(os_args(&["quietrabbit"]), || Ok(())).is_ok());
+        let result = sandbox_preflight(os_args(&["quietrabbit"]), || {
+            Err(sandbox::ProbeFailure::Timeout)
+        });
+        assert!(matches!(
+            result,
+            Err(CefInitError::SandboxUnavailable(
+                sandbox::ProbeFailure::Timeout
+            ))
+        ));
+    }
+
+    /// The real `initialize_cef`. Here /proc/self/exe is the test harness,
+    /// which has no probe mode, so the probe fails: the items.id=646
+    /// unavailable path, reached before any CEF call.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_probe_leaves_cef_unavailable() {
+        let result = initialize_cef(std::path::Path::new("/nonexistent"));
+        assert!(matches!(result, Err(CefInitError::SandboxUnavailable(_))));
+        assert!(!cef_available());
+        assert_eq!(ensure_cef_available().unwrap_err(), CEF_UNAVAILABLE_MESSAGE);
     }
 
     #[test]

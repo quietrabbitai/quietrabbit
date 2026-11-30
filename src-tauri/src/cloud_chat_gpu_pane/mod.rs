@@ -148,6 +148,7 @@ pub mod nav_hosts;
 pub mod pane_host;
 pub mod profile_dir;
 pub mod render;
+pub mod sandbox;
 pub mod session_hygiene;
 pub mod site_data;
 
