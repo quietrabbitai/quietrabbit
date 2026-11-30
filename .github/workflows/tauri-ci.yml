@@ -36,7 +36,6 @@ on:
 # CLAUDE.md and the pin history in the setup comment below.
 env:
   CI_RUST_TOOLCHAIN: "1.97.1"
-  CI_SQLCIPHER_VERSION: "v4.14.0"
   # age and expect (items.id=966) are for `check`'s stock-age interop test. They
   # sit in the shared list so clippy and check need the same .deb set and do not
   # replace each other's apt cache entry.
@@ -169,52 +168,28 @@ jobs:
 
       # Ubuntu 24.04's apt libsqlcipher-dev (4.5.6-1build2) is not compiled with
       # SQLITE_ENABLE_FTS5, which outputs_001.sql's outputs_fts virtual table
-      # requires. No FTS5-enabled PPA exists for noble, so build SQLCipher from
-      # source here instead -- CI only; local development uses the system's
-      # package. v4.14.0 is the declared LOWER BOUND (decisions.id=924): local
-      # SQLCipher is newer and need not match, new SQL is written for this older
-      # build, and a SQL change counts only once it is green here. How the
-      # shipped app links SQLCipher is items.id=1001.
-      # scripts/release/build_sqlcipher.sh repeats this version and these
-      # configure flags for the release build: change both.
-      # Flags mirror Debian's own sqlcipher packaging
-      # (salsa.debian.org debian/rules) so this build exposes the same symbol
-      # set sqlx-sqlite links against (column-metadata, unlock-notify, etc.),
-      # translated to this version's autosetup-based ./configure --help options.
+      # requires, so SQLCipher is built from source: CI only; local development
+      # uses the system's package. THE RECIPE HAS ONE HOME,
+      # scripts/release/build_sqlcipher.sh (items.id=1001): the version (the
+      # declared LOWER BOUND, decisions.id=924: a SQL change counts only once it
+      # is green here), the pinned commit and the configure flags. --shared is
+      # this build; the static build the shipped app will link is --static of
+      # the same script. The cache key is a hash of the script, so any change
+      # to it rebuilds.
       - name: Cache SQLCipher (FTS5-enabled) build
         id: sqlcipher-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/sqlcipher-fts5
-          key: sqlcipher-fts5-${{ env.CI_SQLCIPHER_VERSION }}-${{ runner.os }}-v2
+          key: sqlcipher-shared-${{ runner.os }}-${{ hashFiles('scripts/release/build_sqlcipher.sh') }}
 
       - name: Build SQLCipher with FTS5 from source
         if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch "$CI_SQLCIPHER_VERSION" https://github.com/sqlcipher/sqlcipher.git /tmp/sqlcipher-src
-          cd /tmp/sqlcipher-src
-          ./configure --prefix="$HOME/.cache/sqlcipher-fts5" \
-            --with-tempstore=yes --fts3 --fts4 --fts5 --rtree --update-limit \
-            --column-metadata --disable-tcl \
-            CFLAGS="-fno-strict-aliasing -DSQLITE_HAS_CODEC \
-              -DSQLITE_EXTRA_INIT=sqlcipher_extra_init \
-              -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown \
-              -DSQLITE_SECURE_DELETE -DSQLITE_ENABLE_UNLOCK_NOTIFY \
-              -DSQLITE_SOUNDEX=1 -DSQLITE_OMIT_LOOKASIDE=1 \
-              -DSQLITE_MAX_SCHEMA_RETRY=25 -DHAVE_USLEEP=1" \
-            LDFLAGS="-lcrypto"
-          make -j"$(nproc)" install-dll install-headers install-pc
-          # build.rs probes pkg-config for a package literally named "sqlcipher";
-          # upstream's plain build only produces sqlite3.pc, so alias it.
-          sed -e 's/^Name: SQLite$/Name: SQLCipher/' \
-              -e 's/^Description: SQL database engine$/Description: SQLCipher - SQL database engine with encryption/' \
-              "$HOME/.cache/sqlcipher-fts5/lib/pkgconfig/sqlite3.pc" \
-              > "$HOME/.cache/sqlcipher-fts5/lib/pkgconfig/sqlcipher.pc"
+        run: scripts/release/build_sqlcipher.sh --shared "$HOME/.cache/sqlcipher-fts5"
 
+      # PKG_CONFIG_PATH and LD_LIBRARY_PATH, as the script wrote them.
       - name: Point pkg-config / the linker at the FTS5-enabled SQLCipher build
-        run: |
-          echo "PKG_CONFIG_PATH=$HOME/.cache/sqlcipher-fts5/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$HOME/.cache/sqlcipher-fts5/lib" >> "$GITHUB_ENV"
+        run: cat "$HOME/.cache/sqlcipher-fts5/build.env" >> "$GITHUB_ENV"
 
       - name: Clippy
         working-directory: src-tauri
@@ -338,52 +313,28 @@ jobs:
 
       # Ubuntu 24.04's apt libsqlcipher-dev (4.5.6-1build2) is not compiled with
       # SQLITE_ENABLE_FTS5, which outputs_001.sql's outputs_fts virtual table
-      # requires. No FTS5-enabled PPA exists for noble, so build SQLCipher from
-      # source here instead -- CI only; local development uses the system's
-      # package. v4.14.0 is the declared LOWER BOUND (decisions.id=924): local
-      # SQLCipher is newer and need not match, new SQL is written for this older
-      # build, and a SQL change counts only once it is green here. How the
-      # shipped app links SQLCipher is items.id=1001.
-      # scripts/release/build_sqlcipher.sh repeats this version and these
-      # configure flags for the release build: change both.
-      # Flags mirror Debian's own sqlcipher packaging
-      # (salsa.debian.org debian/rules) so this build exposes the same symbol
-      # set sqlx-sqlite links against (column-metadata, unlock-notify, etc.),
-      # translated to this version's autosetup-based ./configure --help options.
+      # requires, so SQLCipher is built from source: CI only; local development
+      # uses the system's package. THE RECIPE HAS ONE HOME,
+      # scripts/release/build_sqlcipher.sh (items.id=1001): the version (the
+      # declared LOWER BOUND, decisions.id=924: a SQL change counts only once it
+      # is green here), the pinned commit and the configure flags. --shared is
+      # this build; the static build the shipped app will link is --static of
+      # the same script. The cache key is a hash of the script, so any change
+      # to it rebuilds.
       - name: Cache SQLCipher (FTS5-enabled) build
         id: sqlcipher-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/sqlcipher-fts5
-          key: sqlcipher-fts5-${{ env.CI_SQLCIPHER_VERSION }}-${{ runner.os }}-v2
+          key: sqlcipher-shared-${{ runner.os }}-${{ hashFiles('scripts/release/build_sqlcipher.sh') }}
 
       - name: Build SQLCipher with FTS5 from source
         if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch "$CI_SQLCIPHER_VERSION" https://github.com/sqlcipher/sqlcipher.git /tmp/sqlcipher-src
-          cd /tmp/sqlcipher-src
-          ./configure --prefix="$HOME/.cache/sqlcipher-fts5" \
-            --with-tempstore=yes --fts3 --fts4 --fts5 --rtree --update-limit \
-            --column-metadata --disable-tcl \
-            CFLAGS="-fno-strict-aliasing -DSQLITE_HAS_CODEC \
-              -DSQLITE_EXTRA_INIT=sqlcipher_extra_init \
-              -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown \
-              -DSQLITE_SECURE_DELETE -DSQLITE_ENABLE_UNLOCK_NOTIFY \
-              -DSQLITE_SOUNDEX=1 -DSQLITE_OMIT_LOOKASIDE=1 \
-              -DSQLITE_MAX_SCHEMA_RETRY=25 -DHAVE_USLEEP=1" \
-            LDFLAGS="-lcrypto"
-          make -j"$(nproc)" install-dll install-headers install-pc
-          # build.rs probes pkg-config for a package literally named "sqlcipher";
-          # upstream's plain build only produces sqlite3.pc, so alias it.
-          sed -e 's/^Name: SQLite$/Name: SQLCipher/' \
-              -e 's/^Description: SQL database engine$/Description: SQLCipher - SQL database engine with encryption/' \
-              "$HOME/.cache/sqlcipher-fts5/lib/pkgconfig/sqlite3.pc" \
-              > "$HOME/.cache/sqlcipher-fts5/lib/pkgconfig/sqlcipher.pc"
+        run: scripts/release/build_sqlcipher.sh --shared "$HOME/.cache/sqlcipher-fts5"
 
+      # PKG_CONFIG_PATH and LD_LIBRARY_PATH, as the script wrote them.
       - name: Point pkg-config / the linker at the FTS5-enabled SQLCipher build
-        run: |
-          echo "PKG_CONFIG_PATH=$HOME/.cache/sqlcipher-fts5/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$HOME/.cache/sqlcipher-fts5/lib" >> "$GITHUB_ENV"
+        run: cat "$HOME/.cache/sqlcipher-fts5/build.env" >> "$GITHUB_ENV"
 
       # items.id=800 / items.id=566: a SIGSEGV at test-binary exit has hit CI 5
       # times with no stack. Capture a core to /tmp/cores so the failure-only

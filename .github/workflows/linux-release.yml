@@ -113,6 +113,7 @@ jobs:
         run: |
           {
             .github/scripts/release-guards.sh self-test
+            python3 scripts/release/check_openssl_current.py --self-test
             python3 scripts/release/fetch_appimage_tools.py --self-test --work-dir "$WORK/selftest-fetch"
             python3 scripts/release/check_glibc.py --self-test --work-dir "$WORK/selftest-glibc"
             python3 scripts/release/check_ollama_files.py --self-test --work-dir "$WORK/selftest-ollama"
@@ -120,6 +121,12 @@ jobs:
             python3 scripts/ggml/check_package.py --self-test --work-dir "$WORK/selftest-ggml"
           } 2>&1 | tee "$REPORTS/self-tests.txt"
           rm -rf "$WORK"/selftest-*
+
+      # The rebuild trigger (items.id=1001, decisions.id=983 point 3): the app
+      # will carry its own OpenSSL, so a newer 3.5.x stops the job until the pin
+      # in build_sqlcipher.sh moves. Needs openssl-library.org; it fails closed.
+      - name: Check the pinned OpenSSL is the newest 3.5.x
+        run: python3 scripts/release/check_openssl_current.py 2>&1 | tee "$REPORTS/check-openssl.txt"
 
       - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-29
@@ -146,7 +153,7 @@ jobs:
       - name: Build SQLCipher
         run: |
           prefix="$WORK/sqlcipher"
-          scripts/release/build_sqlcipher.sh "$prefix"
+          scripts/release/build_sqlcipher.sh --shared "$prefix"
           echo "$prefix/lib" > /etc/ld.so.conf.d/qr-sqlcipher.conf
           ldconfig
           echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"

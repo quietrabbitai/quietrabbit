@@ -109,10 +109,37 @@ by commit. The container runs with SYS_ADMIN and seccomp and AppArmor
 unconfined, for bwrap and `unshare --net`; third-party build scripts run with
 that too, which is acceptable only while the job has no secret and a read-only
 token. Debian 12's SQLCipher (3.4.1) and Node (18) are too old for the app:
-scripts/release/build_sqlcipher.sh builds SQLCipher and setup-node provides
-Node 24. Debian's Python 3.11 runs the scripts.
+scripts/release/build_sqlcipher.sh builds SQLCipher (the job still uses
+--shared) and setup-node provides Node 24. Debian's Python 3.11 runs the scripts.
 Observed in the two full runs (46358118928, 46368070809): about 30 minutes of
 a 150-minute limit.
+
+### The SQLCipher and OpenSSL recipe (items.id=1001, decisions.id=983)
+GATE-CRITICAL (crypto source). scripts/release/build_sqlcipher.sh is the ONLY
+home of the SQLCipher version, commit and configure flags and of the OpenSSL
+pin; no workflow repeats any of them. Both copies of the tauri-ci.yml setup
+block and linux-release.yml call it, and the CI cache keys hash the file.
+- `--shared <prefix>`: SQLCipher against the system libcrypto, as libsqlite3.so.
+  The test jobs. v4.14.0 stays the declared lower bound (decisions.id=924).
+- `--static <prefix>`: the pinned OpenSSL 3.5 LTS (no-shared no-module
+  no-tests, hash-checked before it is unpacked), then lib/libsqlcipher.a
+  compiled against its headers (the script fails on any other OpenSSL header),
+  with its own sqlcipher.pc. Its probe needs FTS5, cipher_version, OpenSSL's
+  version as cipher_provider_version and no shared SQLite or OpenSSL. Not yet
+  used by any job: the static release link is the next unit of items.id=1001.
+- Either writes <prefix>/build.env, the variables a cargo build needs.
+- OpenSSL's prefix and openssldir are under /nonexistent (staged with DESTDIR):
+  no system openssl.cnf or module is loaded by default (OPENSSL_CONF still is).
+  HTTPS roots come from openssl-probe through native-tls.
+- OpenSSL publishes the hash only as the release's .sha256 file; the
+  announcement states none. No PGP signature is checked.
+- REBUILD TRIGGER: scripts/release/check_openssl_current.py (release job, before
+  the long build; has --self-test) fails unless the pin is the newest 3.5.x
+  linked from openssl-library.org/source/. It fails closed: no network, a
+  changed page, or 3.5 leaving the page (end of life 2030-04-08) stop a build.
+  Nothing runs it between releases.
+- Building --static or running either mode on a development machine downloads
+  sources: ask first.
 
 ### Guards (.github/scripts/release-guards.sh)
 Any tag: of one of the two forms, on the checked-out commit, that commit on
