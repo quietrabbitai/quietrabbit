@@ -65,6 +65,8 @@ use crate::persistence::group_store::{self, DocumentRecord, GroupStoreError, Per
 
 #[derive(Debug, Error)]
 pub enum GroupSyncError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     #[error("group_store error: {0}")]
     Store(#[from] GroupStoreError),
     #[error("group_sync_settings error: {0}")]
@@ -132,7 +134,7 @@ async fn write_sync_file(
 ) -> Result<(), GroupSyncError> {
     use sqlx::ConnectOptions;
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)
+    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)?
         .connect()
         .await?;
 
@@ -191,7 +193,7 @@ async fn read_sync_file(
     use sqlx::ConnectOptions;
     use sqlx::Row;
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)
+    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)?
         .create_if_missing(false)
         .connect()
         .await?;
@@ -226,7 +228,7 @@ async fn write_permissions_sync_file(
 ) -> Result<(), GroupSyncError> {
     use sqlx::ConnectOptions;
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)
+    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)?
         .connect()
         .await?;
 
@@ -281,7 +283,7 @@ async fn read_permissions_sync_file(
     use sqlx::ConnectOptions;
     use sqlx::Row;
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)
+    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)?
         .create_if_missing(false)
         .connect()
         .await?;

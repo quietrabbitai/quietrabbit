@@ -335,6 +335,11 @@ mod tests {
             "key applied only inside #[cfg(test)] code",
         ),
         (
+            "persistence/sqlcipher_guard.rs",
+            "the key choke point itself, opens no account database",
+        ),
+        ("persistence/sqlcipher_guard_tests.rs", "tests only"),
+        (
             "auth/key_rotation_io.rs",
             "rotation primitives: the engine owns the account and checks the epoch itself",
         ),
@@ -364,8 +369,15 @@ mod tests {
                 .to_string_lossy()
                 .replace('\\', "/");
             let text = std::fs::read_to_string(&path).unwrap();
-            let applies_key =
-                text.contains("pragma(\"key\"") || text.contains("connect_options_encrypted(");
+            // Every way to key a connection goes through one of these
+            // (persistence/sqlcipher_guard.rs; its scan test pins that).
+            let applies_key = [
+                "connect_options_encrypted(",
+                "sqlcipher_guard::keyed(",
+                "sqlcipher_guard::key_statements",
+            ]
+            .iter()
+            .any(|needle| text.contains(needle));
             if !applies_key || EXEMPT.iter().any(|(f, _)| *f == rel) {
                 continue;
             }

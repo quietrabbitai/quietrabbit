@@ -105,6 +105,8 @@ impl ReplyStatus {
 
 #[derive(Debug, Error)]
 pub enum MessageStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -198,7 +200,7 @@ pub(crate) async fn open_messages_db(
         persona_id,
     )?;
 
-    let conn = crate::providers::utils::connect_options_encrypted(&db_path, &db_key)
+    let conn = crate::providers::utils::connect_options_encrypted(&db_path, &db_key)?
         .create_if_missing(false)
         .pragma("busy_timeout", "5000")
         .connect()
@@ -871,6 +873,7 @@ mod tests {
                     persona_id,
                 ),
             )
+            .unwrap()
             .create_if_missing(true)
             .connect()
             .await
@@ -967,6 +970,7 @@ mod tests {
                     persona_id,
                 ),
             )
+            .unwrap()
             .create_if_missing(true)
             .connect()
             .await

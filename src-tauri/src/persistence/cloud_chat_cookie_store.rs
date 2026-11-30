@@ -38,6 +38,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CloudChatCookieStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -123,7 +125,7 @@ async fn open_tier3_cookies_db(
         crate::auth::subkeys::ACCOUNT_SCOPE,
     )?;
 
-    let conn = crate::providers::utils::connect_options_encrypted(&db_path, &db_key)
+    let conn = crate::providers::utils::connect_options_encrypted(&db_path, &db_key)?
         .create_if_missing(false)
         .connect()
         .await?;

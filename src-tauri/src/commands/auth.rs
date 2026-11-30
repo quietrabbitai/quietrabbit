@@ -2915,6 +2915,7 @@ mod tests {
             );
             let mut conn =
                 crate::providers::utils::connect_options_encrypted(&db_path, &outputs_key)
+                    .unwrap()
                     .create_if_missing(false)
                     .connect()
                     .await
@@ -2970,6 +2971,7 @@ mod tests {
                 &persona_id,
             ),
         )
+        .unwrap()
         .create_if_missing(false)
         .connect()
         .await
@@ -3071,6 +3073,7 @@ mod tests {
                 persona_id,
             ),
         )
+        .unwrap()
         .create_if_missing(false)
         .connect()
         .await

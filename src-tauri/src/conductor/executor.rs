@@ -4373,6 +4373,7 @@ mod tests {
                     crate::auth::subkeys::ACCOUNT_SCOPE,
                 ),
             )
+            .unwrap()
             .create_if_missing(false)
             .connect()
             .await

@@ -30,6 +30,7 @@
 //     sidecars handled by hand and twice the disk, and is no faster.
 // The openers set journal_mode=WAL again on the next ordinary open.
 
+use crate::persistence::sqlcipher_guard::{self, SqlcipherUnavailable};
 use std::path::{Path, PathBuf};
 
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection};
@@ -429,6 +430,8 @@ pub enum RekeyError {
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sqlcipher(#[from] SqlcipherUnavailable),
     /// The old key does not open the file.
     #[error("the file does not open under the old key")]
     WrongOldKey,
@@ -500,16 +503,18 @@ fn keyed_options_with(
     path: &Path,
     key_hex: &str,
     busy_timeout_ms: u32,
-) -> sqlx::sqlite::SqliteConnectOptions {
-    crate::providers::utils::quiet_connect_options()
+) -> Result<sqlx::sqlite::SqliteConnectOptions, SqlcipherUnavailable> {
+    let options = crate::providers::utils::quiet_connect_options()
         .filename(path)
-        .create_if_missing(false)
-        .pragma("key", format!("\"x'{key_hex}'\""))
-        .pragma("cipher_compatibility", "4")
-        .pragma("busy_timeout", busy_timeout_ms.to_string())
+        .create_if_missing(false);
+    Ok(sqlcipher_guard::keyed(options, key_hex)?
+        .pragma("busy_timeout", busy_timeout_ms.to_string()))
 }
 
-fn keyed_options(path: &Path, key_hex: &str) -> sqlx::sqlite::SqliteConnectOptions {
+fn keyed_options(
+    path: &Path,
+    key_hex: &str,
+) -> Result<sqlx::sqlite::SqliteConnectOptions, SqlcipherUnavailable> {
     // Waiting for a lock a long time is only worth it in production.
     let wait = if cfg!(test) { 250 } else { 5000 };
     keyed_options_with(path, key_hex, wait)
@@ -526,7 +531,12 @@ fn sidecar_paths(path: &Path) -> [PathBuf; 3] {
 /// Open under `key_hex` and say what happened, keeping "wrong key" apart from
 /// "someone else has the file". Probes wait only briefly for a lock.
 pub async fn probe_open(path: &Path, key_hex: &str) -> OpenProbe {
-    let mut conn = match keyed_options_with(path, key_hex, 250).connect().await {
+    let options = match keyed_options_with(path, key_hex, 250) {
+        Ok(o) => o,
+        // Never NotADatabase: that one lets settle_stale_sidecars move files.
+        Err(e) => return OpenProbe::Failed(e.to_string()),
+    };
+    let mut conn = match options.connect().await {
         Ok(c) => c,
         Err(e) => return probe_from_error(&e),
     };
@@ -673,7 +683,7 @@ async fn user_version(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
 /// `quick_check` must say ok, and sqlite_master must be readable. Returns the
 /// database's `user_version`.
 pub async fn verify_db_key(path: &Path, key_hex: &str) -> Result<i64, RekeyError> {
-    let mut conn = keyed_options(path, key_hex)
+    let mut conn = keyed_options(path, key_hex)?
         .connect()
         .await
         .map_err(|e| RekeyError::Verification(format!("open: {e}")))?;
@@ -722,7 +732,7 @@ pub async fn rekey_db_file(
     old_key_hex: &str,
     new_key_hex: &str,
 ) -> Result<(), RekeyError> {
-    let mut conn = keyed_options(path, old_key_hex).connect().await?;
+    let mut conn = keyed_options(path, old_key_hex)?.connect().await?;
     let step = async {
         if let Err(e) = sqlx::query("SELECT count(*) FROM sqlite_master")
             .execute(&mut conn)
@@ -763,7 +773,7 @@ pub async fn rekey_db_file(
         // replayed over the database the next time it is opened in WAL mode.
         remove_leftover_sidecars(path)?;
 
-        sqlx::query(&format!("PRAGMA rekey = \"x'{new_key_hex}'\""))
+        sqlx::query(&sqlcipher_guard::rekey_statement(new_key_hex)?)
             .execute(&mut conn)
             .await
             .map_err(busy_or)?;
@@ -1008,7 +1018,7 @@ mod tests {
     }
 
     async fn row_count(path: &Path, key: &str) -> i64 {
-        let mut conn = keyed_options(path, key).connect().await.unwrap();
+        let mut conn = keyed_options(path, key).unwrap().connect().await.unwrap();
         let n = sqlx::query_scalar("SELECT count(*) FROM t")
             .fetch_one(&mut conn)
             .await
@@ -1265,7 +1275,7 @@ mod tests {
         rekey_db_file(&path, K1, K2).await.unwrap();
 
         // The next ordinary open (WAL mode, as the stores do) is clean.
-        let mut conn = keyed_options(&path, K2).connect().await.unwrap();
+        let mut conn = keyed_options(&path, K2).unwrap().connect().await.unwrap();
         sqlx::query("PRAGMA journal_mode=WAL")
             .execute(&mut conn)
             .await
@@ -1298,7 +1308,7 @@ mod tests {
     /// A rollback-journal database held under an EXCLUSIVE lock by another
     /// connection, which the returned connection keeps.
     async fn lock_exclusively(path: &Path, key: &str) -> SqliteConnection {
-        let mut conn = keyed_options(path, key).connect().await.unwrap();
+        let mut conn = keyed_options(path, key).unwrap().connect().await.unwrap();
         sqlx::query("BEGIN EXCLUSIVE")
             .execute(&mut conn)
             .await

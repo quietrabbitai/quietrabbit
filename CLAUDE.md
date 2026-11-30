@@ -27,8 +27,12 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
 - Self-hosted: runs entirely on user hardware
 - No telemetry: QR never sends usage data anywhere
 - SQLCipher required: system libsqlcipher.so at /usr/lib/ on Garuda.
-  Linked via libsqlite3-sys feature flag. PRAGMA key fires before journal_mode
-  via SqliteConnectOptions::pragma() insertion order — enforced in every opener.
+  Linked via libsqlite3-sys feature flag. A plain SQLite takes PRAGMA key with
+  no error and writes plaintext, so persistence/sqlcipher_guard.rs FAILS CLOSED
+  (decisions.id=983): main.rs refuses to start unless PRAGMA cipher_version
+  answers, and that module alone builds key and rekey pragmas (keyed,
+  key_statements, rekey_statement), checking first; a scan test enforces it.
+  Order: check, key, cipher_compatibility, journal_mode.
   Never use sqlx::query!() macros — no static DATABASE_URL in many-small-encrypted-DB topology.
 - Data key: never written in the clear to the app's databases or files, and never
   in IPC responses. It lives in Rust AppState/KeyRegistry for the duration of the

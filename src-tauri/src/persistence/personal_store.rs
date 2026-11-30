@@ -110,6 +110,8 @@ fn phone_pattern() -> &'static Regex {
 
 #[derive(Debug, Error)]
 pub enum PersonalStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -194,16 +196,15 @@ pub(crate) async fn open_personal_db(
         .unwrap_or(false);
     let journal_mode = if network_storage { "DELETE" } else { "WAL" };
 
-    let conn = crate::providers::utils::quiet_connect_options()
+    let options = crate::providers::utils::quiet_connect_options()
         .filename(&db_path)
-        .create_if_missing(false)
-        // SQLCipher's PRAGMA key blob-literal syntax requires the x'...'
-        // form itself wrapped in an outer pair of double quotes -- see
-        // commands/auth.rs::verify_integration_keys_db, which isolated
-        // this exact failure via a standalone diagnostic test
-        // (items.id=206, 2026-08-02).
-        .pragma("key", format!("\"x'{}'\"", db_key.as_str()))
-        .pragma("cipher_compatibility", "4")
+        .create_if_missing(false);
+    // SQLCipher's PRAGMA key blob-literal syntax requires the x'...'
+    // form itself wrapped in an outer pair of double quotes -- see
+    // commands/auth.rs::verify_integration_keys_db, which isolated
+    // this exact failure via a standalone diagnostic test
+    // (items.id=206, 2026-08-02).
+    let conn = crate::persistence::sqlcipher_guard::keyed(options, db_key.as_str())?
         .pragma("journal_mode", journal_mode)
         .connect()
         .await

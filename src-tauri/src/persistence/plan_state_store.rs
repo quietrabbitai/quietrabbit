@@ -160,6 +160,8 @@ pub struct StateCeilingStatus {
 
 #[derive(Debug, Error)]
 pub enum PlanStateStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -217,11 +219,10 @@ async fn open_plan_state_db(
         .unwrap_or(false);
     let journal_mode = if network_storage { "DELETE" } else { "WAL" };
 
-    let conn = crate::providers::utils::quiet_connect_options()
+    let options = crate::providers::utils::quiet_connect_options()
         .filename(&db_path)
-        .create_if_missing(false)
-        .pragma("key", format!("\"x'{}'\"", db_key.as_str()))
-        .pragma("cipher_compatibility", "4")
+        .create_if_missing(false);
+    let conn = crate::persistence::sqlcipher_guard::keyed(options, db_key.as_str())?
         .pragma("journal_mode", journal_mode)
         .pragma("busy_timeout", "5000")
         .connect()

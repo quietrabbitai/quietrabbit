@@ -143,6 +143,18 @@ fn main() {
         return;
     }
 
+    // items.id=1001, decisions.id=983 point 5. FAIL CLOSED: a plain SQLite
+    // would take a key without an error and write plaintext, so the app does
+    // not start unless the linked library says it is SQLCipher. Here no
+    // database has been opened yet (the first is migrate_shared_db() in
+    // setup()), the process is still single-threaded, and a CEF helper has
+    // already returned above. One line, no dialog, nonzero exit. eprintln!,
+    // not log::, because a release build logs nothing unless RUST_LOG is set.
+    if let Err(e) = quietrabbit_lib::persistence::sqlcipher_guard::ensure_sqlcipher() {
+        eprintln!("quietrabbit: {e} -- Quiet Rabbit cannot start");
+        std::process::exit(1);
+    }
+
     tokio::runtime::Runtime::new()
         .expect("quietrabbit: failed to build Tokio runtime")
         .block_on(async_main());
@@ -1220,6 +1232,41 @@ fn install_exit_signal_handlers(app_handle: tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    /// items.id=1001: the SQLCipher check runs once the CEF helper processes
+    /// have returned, and before the runtime, so before any database is
+    /// opened; a failure exits nonzero with one line and no dialog. A textual
+    /// check of this file: it catches a move or a removal, not behaviour.
+    #[test]
+    fn the_sqlcipher_check_precedes_the_runtime_and_every_database() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+
+        let cef = at("if quietrabbit_lib::cloud_chat_gpu_pane::dispatch_cef_subprocess() {");
+        let check = at("sqlcipher_guard::ensure_sqlcipher() {");
+        let runtime = at("tokio::runtime::Runtime::new()");
+        let first_database = at("quietrabbit_lib::persistence::migrations::migrate_shared_db(),");
+        assert!(cef < check && check < runtime && runtime < first_database);
+        assert!(
+            !production[..check].contains("connect_with("),
+            "nothing may open a database before the check"
+        );
+        let on_failure = &production[check..runtime];
+        assert!(on_failure.contains("std::process::exit(1);"));
+        assert_eq!(on_failure.matches("println!(").count(), 1, "one plain line");
+        assert!(
+            !on_failure.contains("dialog"),
+            "no dialog (decisions.id=983)"
+        );
+    }
+
     /// items.id=667: the single-instance plugin must be registered after both
     /// re-invocation dispatches (the document parse child and CEF's helper
     /// processes are this same binary and must never be mistaken for a second

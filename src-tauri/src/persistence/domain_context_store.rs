@@ -39,6 +39,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum DomainContextStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -200,11 +202,10 @@ async fn open_domain_context_db(
     // PRAGMA key MUST be registered before journal_mode (D6-346).
     // SqliteConnectOptions.pragma() fires pragmas in insertion order after
     // sqlite3_open_v2 — key is first, journal_mode second.
-    let conn = crate::providers::utils::quiet_connect_options()
+    let options = crate::providers::utils::quiet_connect_options()
         .filename(&db_path)
-        .create_if_missing(false)
-        .pragma("key", format!("\"x'{}'\"", db_key.as_str()))
-        .pragma("cipher_compatibility", "4")
+        .create_if_missing(false);
+    let conn = crate::persistence::sqlcipher_guard::keyed(options, db_key.as_str())?
         .pragma("journal_mode", journal_mode)
         .connect()
         .await?;

@@ -187,11 +187,11 @@ async fn open_outputs_db(
     )
     .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
 
-    crate::providers::utils::quiet_connect_options()
+    let options = crate::providers::utils::quiet_connect_options()
         .filename(&db_path)
-        .create_if_missing(false)
-        .pragma("key", format!("\"x'{}'\"", db_key.as_str()))
-        .pragma("cipher_compatibility", "4")
+        .create_if_missing(false);
+    crate::persistence::sqlcipher_guard::keyed(options, db_key.as_str())
+        .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?
         .pragma("journal_mode", journal_mode)
         .pragma("busy_timeout", "5000")
         .connect()

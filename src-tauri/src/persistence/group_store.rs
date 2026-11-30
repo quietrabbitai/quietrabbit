@@ -69,6 +69,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum GroupStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
@@ -120,7 +122,7 @@ pub(crate) async fn open_group_db(
         crate::persistence::migrations::migrate_group_db(persona_id, group_id, key_hex).await?;
     }
 
-    let conn = crate::providers::utils::connect_options_encrypted(&db_path, key_hex)
+    let conn = crate::providers::utils::connect_options_encrypted(&db_path, key_hex)?
         .create_if_missing(false)
         .connect()
         .await?;
@@ -153,14 +155,16 @@ pub(crate) async fn rekey_group_db(
 ) -> Result<(), GroupStoreError> {
     let db_path = get_group_db_path(persona_id, group_id);
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(&db_path, old_key_hex)
+    let mut conn = crate::providers::utils::connect_options_encrypted(&db_path, old_key_hex)?
         .create_if_missing(false)
         .connect()
         .await?;
 
-    sqlx::query(&format!("PRAGMA rekey = \"x'{new_key_hex}'\""))
-        .execute(&mut conn)
-        .await?;
+    sqlx::query(&crate::persistence::sqlcipher_guard::rekey_statement(
+        new_key_hex,
+    )?)
+    .execute(&mut conn)
+    .await?;
 
     Ok(())
 }

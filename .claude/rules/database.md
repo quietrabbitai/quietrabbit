@@ -9,7 +9,8 @@ paths:
 ### SQLCipher + sqlx connection pattern
 sqlx with SQLCipher-linked libsqlite3-sys. Not bundled vanilla SQLite.
 PRAGMA key MUST be set before PRAGMA journal_mode on every connection.
-Enforce via sqlx after_connect hook.
+sqlx sends a connection's pragmas inside connect(), from fixed slots that put
+key and cipher_compatibility ahead of journal_mode (no after_connect hook).
 Connection topology: open single connections on demand per DB file.
 Do not use a keyed pool — many small per-scope encrypted DBs. Reaffirmed
 with full reasoning by items.id=475 (2026-09-11): PRAGMA key uses a raw
@@ -21,6 +22,33 @@ KeyRegistry's clear() at logout/idle-timeout, silently extending decrypted
 access beyond the window that boundary exists to enforce. shared.db is the
 one exception — genuinely unencrypted, pooled via items.id=483.
 SQLCipher linkage: libsqlite3-sys sqlcipher feature (D6-346).
+
+## SQLCipher check and the key choke point (items.id=1001, decisions.id=983)
+GATE-CRITICAL. A plain SQLite (tested: 3.54.1) accepts PRAGMA key with no error,
+writes plaintext, and returns no rows for PRAGMA cipher_version. A dynamic
+build can be bound to one at load time.
+- persistence/sqlcipher_guard.rs ensure_sqlcipher(): an unkeyed :memory:
+  connection through libsqlite3_sys; passes only on a non-empty cipher_version
+  (no rows, NULL, blank, open error and query error fail). A pass is cached, a
+  failure never is.
+- It is a PROCESS gate: no query can run on a connection before its key.
+- FAIL CLOSED TWICE. main.rs runs it after the CEF helper dispatch and before
+  the runtime, so before any database: one line on stderr, exit 1, no dialog.
+  The choke point runs it again.
+- THE ONLY NON-TEST CODE THAT BUILDS A KEY: keyed(options, key_hex),
+  key_statements(key_hex), rekey_statement(new_key_hex), all returning Result.
+  providers::utils::connect_options_encrypted goes through keyed() and returns
+  Result. A new opener uses these, on quiet_connect_options(), and adds
+  journal_mode after. The scan only_this_module_builds_a_key_or_rekey_pragma
+  fails on anything else in src/ or examples/ (textual: a pragma name built at
+  run time would pass it). The epoch-guard, subkeys and pool scans look for
+  these names: a new helper goes into all three.
+- A failed check must never look like a wrong key: key rotation moves sidecar
+  files only on "not a database", so probe_open reports Failed.
+- migrate_db_file checks before it creates an encrypted file.
+- Try the startup refusal on Linux: LD_PRELOAD=/usr/lib/libsqlite3.so.0 on a
+  debug build, with a throwaway XDG_DATA_HOME.
+- It does not show that encryption works; tests/sqlcipher_linkage.rs does.
 
 ## Schema Authoring Rule
 Do not use semicolons inside string literals in .sql files.

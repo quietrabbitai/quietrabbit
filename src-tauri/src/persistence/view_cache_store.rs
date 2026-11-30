@@ -27,6 +27,8 @@ use crate::persistence::entity_store::Entity;
 
 #[derive(Debug, Error)]
 pub enum ViewCacheStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -122,11 +124,10 @@ pub(crate) async fn open_view_cache_db(
         .unwrap_or(false);
     let journal_mode = if network_storage { "DELETE" } else { "WAL" };
 
-    let conn = crate::providers::utils::quiet_connect_options()
+    let options = crate::providers::utils::quiet_connect_options()
         .filename(&db_path)
-        .create_if_missing(false)
-        .pragma("key", format!("\"x'{}'\"", db_key.as_str()))
-        .pragma("cipher_compatibility", "4")
+        .create_if_missing(false);
+    let conn = crate::persistence::sqlcipher_guard::keyed(options, db_key.as_str())?
         .pragma("journal_mode", journal_mode)
         .connect()
         .await?;

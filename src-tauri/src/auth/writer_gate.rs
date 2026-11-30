@@ -1778,7 +1778,10 @@ mod tests {
                 let window_end = (window_end..=prod.len())
                     .find(|i| prod.is_char_boundary(*i))
                     .unwrap_or(prod.len());
-                if prod[m.start()..window_end].contains("connect_options_encrypted") {
+                let window = &prod[m.start()..window_end];
+                if window.contains("connect_options_encrypted")
+                    || window.contains("sqlcipher_guard::keyed")
+                {
                     bad.push(rel.clone());
                 }
             }

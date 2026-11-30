@@ -139,6 +139,8 @@ pub struct OutputRecord {
 
 #[derive(Debug, Error)]
 pub enum OutputStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -298,7 +300,7 @@ async fn open_outputs_db_with(
         persona_id,
     )?;
 
-    let conn = crate::providers::utils::connect_options_encrypted(&db_path, &db_key)
+    let conn = crate::providers::utils::connect_options_encrypted(&db_path, &db_key)?
         .create_if_missing(false)
         .pragma("busy_timeout", "5000")
         .connect()

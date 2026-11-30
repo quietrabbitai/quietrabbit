@@ -53,6 +53,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum IntegrationKeysStoreError {
+    #[error(transparent)]
+    Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -186,7 +188,7 @@ pub(crate) async fn open_integration_keys_db(
         crate::auth::subkeys::ACCOUNT_SCOPE,
     )?;
 
-    let conn = crate::providers::utils::connect_options_encrypted(&db_path, &db_key)
+    let conn = crate::providers::utils::connect_options_encrypted(&db_path, &db_key)?
         .create_if_missing(false)
         .connect()
         .await?;
@@ -1034,6 +1036,7 @@ mod tests {
                     crate::auth::subkeys::ACCOUNT_SCOPE,
                 ),
             )
+            .unwrap()
             .create_if_missing(false)
             .connect()
             .await
@@ -1084,6 +1087,7 @@ mod tests {
                 crate::auth::subkeys::ACCOUNT_SCOPE,
             ),
         )
+        .unwrap()
         .create_if_missing(false)
         .connect()
         .await

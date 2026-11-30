@@ -365,6 +365,11 @@ mod tests {
             "mentions the patterns only inside its own scan test",
         ),
         ("auth/subkeys.rs", "this scan test"),
+        (
+            "persistence/sqlcipher_guard.rs",
+            "the key choke point itself, opens no account database",
+        ),
+        ("persistence/sqlcipher_guard_tests.rs", "tests only"),
     ];
 
     fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -399,8 +404,15 @@ mod tests {
             };
             // The patterns are built with concat! so this file's own source
             // never contains them (other scan tests read this file too).
-            let applies_key = production.contains(concat!("pragma(\"", "key\""))
-                || production.contains(concat!("connect_options_", "encrypted("));
+            // Every way to key a connection goes through one of these
+            // (persistence/sqlcipher_guard.rs; its scan test pins that).
+            let applies_key = [
+                concat!("connect_options_", "encrypted("),
+                concat!("sqlcipher_", "guard::keyed("),
+                concat!("sqlcipher_", "guard::key_statements"),
+            ]
+            .iter()
+            .any(|needle| production.contains(needle));
             if !applies_key || EXEMPT.iter().any(|(f, _)| *f == rel) {
                 continue;
             }

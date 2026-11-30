@@ -30,6 +30,7 @@
 // via OnceLock). The UUID component eliminates PID-reuse false ownership.
 
 use crate::persistence::savepoint::rollback_to_and_release;
+use crate::persistence::sqlcipher_guard::{self, SqlcipherUnavailable};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
@@ -60,6 +61,8 @@ pub enum MigrationError {
     Locked,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
+    #[error(transparent)]
+    Sqlcipher(#[from] SqlcipherUnavailable),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     /// A database key could not be derived from the data key
@@ -1140,22 +1143,18 @@ pub async fn schema_version_exists(db_path: &Path, key_hex: Option<&str>) -> boo
     if !db_path.exists() {
         return false;
     }
+    // The SQLCipher check (items.id=1001) comes before the file is opened.
+    let key_pragmas = match key_hex.map(sqlcipher_guard::key_statements).transpose() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
     let mut conn = match open_raw(db_path).await {
         Ok(c) => c,
         Err(_) => return false,
     };
-    if let Some(key) = key_hex {
-        // PRAGMA key MUST be the first statement on an encrypted connection.
-        let pragma = format!("PRAGMA key = \"x'{key}'\"");
-        if sqlx::query(&pragma).execute(&mut conn).await.is_err() {
-            return false;
-        }
-        // Pin SQLCipher 4.x KDF/page/HMAC defaults, right after key.
-        if sqlx::query("PRAGMA cipher_compatibility = 4")
-            .execute(&mut conn)
-            .await
-            .is_err()
-        {
+    // PRAGMA key MUST be the first statement on an encrypted connection.
+    for pragma in key_pragmas.iter().flatten() {
+        if sqlx::query(pragma).execute(&mut conn).await.is_err() {
             return false;
         }
     }
@@ -1282,12 +1281,9 @@ async fn run_migrations_with_steps(
 ) -> Result<u32, MigrationError> {
     // PRAGMA key MUST precede journal_mode — non-negotiable (CLAUDE.md).
     if let Some(key) = key_hex {
-        let pragma = format!("PRAGMA key = \"x'{key}'\"");
-        sqlx::query(&pragma).execute(&mut *conn).await?;
-        // Pin SQLCipher 4.x KDF/page/HMAC defaults, right after key.
-        sqlx::query("PRAGMA cipher_compatibility = 4")
-            .execute(&mut *conn)
-            .await?;
+        for pragma in sqlcipher_guard::key_statements(key)? {
+            sqlx::query(&pragma).execute(&mut *conn).await?;
+        }
     }
 
     let network_storage = std::env::var("QR_NETWORK_STORAGE")
@@ -1738,6 +1734,11 @@ async fn migrate_db_file(
     prefix: &str,
     key_hex: Option<&str>,
 ) -> Result<u32, MigrationError> {
+    // open_raw() below creates the file, so an encrypted database is checked
+    // here first: a failed check leaves nothing on disk (items.id=1001).
+    if key_hex.is_some() {
+        sqlcipher_guard::ensure_sqlcipher()?;
+    }
     std::fs::create_dir_all(db_path.parent().unwrap())?;
     let lock = path_lock(db_path);
     let _guard = lock.lock().await;
