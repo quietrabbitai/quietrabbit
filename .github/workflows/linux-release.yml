@@ -79,7 +79,9 @@ jobs:
         run: |
           bwrap --dev-bind / / --tmpfs /mnt true
           unshare --net true
-          ldd --version | head -n 1
+          # sed reads to the end. `head` would close the pipe early and, under
+          # pipefail, fail the step when ldd is still writing (exit 141).
+          ldd --version | sed -n 1p
           df -h /
 
       - name: Checkout
