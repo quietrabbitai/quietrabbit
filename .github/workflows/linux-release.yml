@@ -288,9 +288,9 @@ jobs:
             2>&1 | tee "$REPORTS/check-ollama.txt"
           rm -rf "$WORK/check-ollama"
 
-      # The app binary in each package: no shared SQLite, SQLCipher or OpenSSL
-      # among its dependencies, and none of their symbols exported
-      # (items.id=1001). Prints each NEEDED list.
+      # The app binary in each package fails the job with a shared SQLite,
+      # SQLCipher or OpenSSL among its dependencies, or with any of their
+      # symbols exported or imported (items.id=1001). Prints each NEEDED list.
       - name: Check SQLCipher and OpenSSL linkage in the packages
         if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
         run: |
@@ -328,7 +328,7 @@ jobs:
               grep -E '^(==|limits)|note: |PASS$|FAIL$' "$REPORTS/check-glibc.txt"
             fi
             if [ -f "$REPORTS/check-crypto.txt" ]; then
-              grep -E '^(==|   NEEDED|   note:|   PROBLEM|   PASS|   FAIL)' "$REPORTS/check-crypto.txt"
+              grep -E '^(==|   NEEDED|   PROBLEM|   PASS|   FAIL)' "$REPORTS/check-crypto.txt"
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

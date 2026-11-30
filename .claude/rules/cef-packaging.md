@@ -88,11 +88,15 @@ build-and-ci rule file, "Linux releases".
 - The CEF check passed on all three. The AppImage loads usr/lib/libcef.so, and
   packaging changed libvk_swiftshader.so and libvulkan.so.1 there.
 - linuxdeploy copied the container's libraries into the AppImage, WebKitGTK
-  (Debian's 2.50.6-1~deb12u2) among them, and the job's SQLCipher build of the
-  time (shared; static since items.id=1001, so an AppImage should now carry
-  Debian's plain libsqlite3 for WebKit: not yet seen in a run) as
-  libsqlite3.so and libsqlite3.so.0. The logs show no copy of NSS's softokn3,
-  freebl or nssckbi modules.
+  (Debian's 2.50.6-1~deb12u2) among them. The logs show no copy of NSS's
+  softokn3, freebl or nssckbi modules.
+- SQLite and OpenSSL in that AppImage. In these two runs, before
+  items.id=1001, linuxdeploy copied the job's own SQLCipher build, then shared,
+  as libsqlite3.so and libsqlite3.so.0. Since items.id=1001 SQLCipher and
+  OpenSSL are inside the app binary: in run 46480859592 the one library of
+  these that the bundle log shows being copied is Debian's plain
+  libsqlite3.so.0, with no libssl, libcrypto or SQLCipher file. That run's
+  AppImage was not unpacked to list its contents.
 - The pinned GTK plugin installed its AppRun hook, whose script sets
   GDK_BACKEND=x11.
 
@@ -113,8 +117,13 @@ Local packages prove file layout only and are never distributed
 - The bundler needs a square icon and bundle.icon is empty until items.id=654.
   The check builds passed the placeholder for one run:
   --config '{"bundle":{"icon":["icons/icon.png"]}}'
-- Measured on these builds (dynamic SQLCipher and OpenSSL, before
-  items.id=1001), for items.id=985 and 218: linuxdeploy copies
+- Measured on these builds, for items.id=985 and 218. They were made before
+  items.id=1001, with SQLCipher and OpenSSL linked dynamically, so SQLCipher
+  and OpenSSL are in the list for that reason. A local release build now links
+  both statically, or dynamically with
+  QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1 (the build-and-ci rule file); no
+  local AppImage has been built either way since, and nothing else in this
+  paragraph has been measured again. linuxdeploy copies
   the host's system libraries into usr/lib (WebKitGTK, GTK, NSS without
   softokn3, freebl or nssckbi, SQLCipher, OpenSSL, libgomp) and copies of
   Ollama's libraries; it rewrites the RUNPATH of the Privacy Filter ggml

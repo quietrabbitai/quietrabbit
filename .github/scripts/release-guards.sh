@@ -15,7 +15,6 @@ set -euo pipefail
 
 # Each of these stops a release tag. Whoever resolves one removes its line.
 RELEASE_BLOCKERS=(
-  "items.id=1001: SQLCipher and OpenSSL are not linked statically, and the release binary is not checked for a libsqlite3 dependency or at runtime for SQLCipher"
   "items.id=1002: package metadata and declared dependencies are not complete"
   "no decision yet on distributing the AppImage, which carries Debian 12's WebKitGTK (no security support since 2026-04-28, DSA-6232-1)"
 )
@@ -158,7 +157,7 @@ self_test() {
     "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER is set" QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1
   expect "another toolchain is refused" "$repo" "$script" linux-dryrun-1 \
     "is not rust-toolchain.toml's" CI_RUST_TOOLCHAIN=9.9.9
-  expect "a release tag meets the blockers" "$repo" "$script" v1.2.3 "release blocked: items.id=1001"
+  expect "a release tag meets the blockers" "$repo" "$script" v1.2.3 "release blocked: items.id=1002"
   expect "and the WebKitGTK decision is one" "$repo" "$script" v1.2.3 "WebKitGTK"
   expect "with no blockers it passes" "$repo" "$root/unblocked.sh" v1.2.3 ""
   expect "a release tag must match the version" "$repo" "$root/unblocked.sh" v1.2.4 "is not v1.2.3"

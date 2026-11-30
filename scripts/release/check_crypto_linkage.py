@@ -10,7 +10,11 @@ package it prints the NEEDED list and FAILS on:
    OPENSSL_*: WebKitGTK and libsoup load the system's SQLite into the same
    process, and an exported symbol rebinds their calls to the app's copy
    (build.rs hides them with -Wl,--exclude-libs,ALL);
-3. a readelf that fails, a file without a dynamic section or dynamic symbol
+3. any UNDEFINED (imported) dynamic symbol with one of those names, weak ones
+   too: the binary would take it from an outside library. With no forbidden
+   NEEDED, that is one another library pulls in, as WebKitGTK pulls in the
+   system's plain SQLite;
+4. a readelf that fails, a file without a dynamic section or dynamic symbol
    table, and output that cannot be read in full.
 
 SCOPE: the app binary only. WebKit's libsqlite3.so.0, and whatever system
@@ -113,6 +117,10 @@ def parse_symbols(output: str) -> list[tuple[str, str]]:
     return rows
 
 
+def summary(names: list[str]) -> str:
+    return ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")
+
+
 def judge(needed: list[str], symbols: list[tuple[str, str]]) -> list[str]:
     problems = [
         f"NEEDED {name}: must be linked into the binary"
@@ -123,32 +131,33 @@ def judge(needed: list[str], symbols: list[tuple[str, str]]) -> list[str]:
         {name for section, name in symbols if section != "UND" and name.startswith(FORBIDDEN_SYMBOLS)}
     )
     if exported:
-        shown = ", ".join(exported[:8]) + (" ..." if len(exported) > 8 else "")
-        problems.append(f"defines {len(exported)} dynamic symbol(s) that must stay hidden: {shown}")
+        problems.append(
+            f"defines {len(exported)} dynamic symbol(s) that must stay hidden: {summary(exported)}"
+        )
+    imported = sorted(
+        {name for section, name in symbols if section == "UND" and name.startswith(FORBIDDEN_SYMBOLS)}
+    )
+    if imported:
+        problems.append(
+            f"imports {len(imported)} symbol(s) that must come from inside the binary: "
+            f"{summary(imported)}"
+        )
     return problems
 
 
-def check_binary(binary: Path, program: str = "readelf") -> tuple[list[str], list[str], list[str]]:
-    """(NEEDED, problems, forbidden names the binary imports) for one file."""
+def check_binary(binary: Path, program: str = "readelf") -> tuple[list[str], list[str]]:
+    """(NEEDED, problems) for one file."""
     try:
         needed = parse_needed(readelf(["-d", "--wide"], binary, program))
         symbols = parse_symbols(readelf(["--dyn-syms", "--wide"], binary, program))
     except Unreadable as error:
-        return [], [str(error)], []
-    imported = sorted(
-        {name for section, name in symbols if section == "UND" and name.startswith(FORBIDDEN_SYMBOLS)}
-    )
-    return needed, judge(needed, symbols), imported
+        return [], [str(error)]
+    return needed, judge(needed, symbols)
 
 
-def report(label: str, needed: list[str], problems: list[str], imported: list[str]) -> None:
+def report(label: str, needed: list[str], problems: list[str]) -> None:
     print(f"\n== {label}")
     print(f"   NEEDED ({len(needed)}): {' '.join(needed)}")
-    if imported:
-        # Not a failure by itself (decisions.id=983 names what fails), but with
-        # no forbidden NEEDED, an import can only be met by a library that
-        # another one pulls in.
-        print(f"   note: imports {len(imported)} such name(s): {', '.join(imported[:8])}")
     for problem in problems:
         print(f"   PROBLEM: {problem}")
     print(f"   {'FAIL' if problems else 'PASS'}  ({len(problems)} problem(s))")
@@ -218,6 +227,24 @@ def self_test(work: Path) -> int:
     )
     cc(main_c, near, "-o", "near", "-rdynamic")
 
+    def importing(label: str, names: list[str], weak: bool = False, versioned: bool = False) -> Path:
+        """A binary that takes `names` from a library whose own name is
+        allowed, as it would from one that another library pulls in."""
+        library = f"libqrprovider_{label}.so"
+        code = source(f"{label}_p.c", "".join(f"int {n}(void) {{ return 0; }}\n" for n in names))
+        script = ["-Wl,--version-script=versions.map"] if versioned else []
+        cc("-shared", "-fPIC", code, "-o", library, f"-Wl,-soname,{library}", *script)
+        attribute = " __attribute__((weak))" if weak else ""
+        declared = "".join(f"int {n}(void){attribute};\n" for n in names)
+        called = " + ".join(f"{n}()" for n in names)
+        user = source(f"{label}.c", f"{declared}int main(void) {{ return {called}; }}\n")
+        cc(user, "-o", label, "-L.", "-Wl,--no-as-needed", f"-l:{library}")
+        return work / label
+
+    def only_imports(*names: str) -> str:
+        wanted = ", ".join(sorted(names))
+        return f"imports {len(names)} symbol(s) that must come from inside the binary: {wanted}"
+
     # label, file, text wanted in the problems ("" for a pass)
     cases: list[tuple[str, Path, str]] = [
         ("an ordinary binary passes", work / "plain", ""),
@@ -251,15 +278,45 @@ def self_test(work: Path) -> int:
         ("a defined EVP_ symbol", exporting("e_evp", "EVP_sha1"), "hidden: EVP_sha1"),
         ("a defined OPENSSL_ symbol", exporting("e_openssl", "OPENSSL_init_ssl"), "OPENSSL_init_ssl"),
         ("a versioned defined symbol", work / "versioned", "hidden: EVP_sha256"),
+        (
+            "importing look-alike names passes",
+            importing("i_near", ["mysqlite3_open", "SSLeay"]),
+            "",
+        ),
+        (
+            "an imported sqlite3_ symbol",
+            importing("i_sqlite", ["sqlite3_open"]),
+            only_imports("sqlite3_open"),
+        ),
+        (
+            "an imported name of each other family",
+            importing("i_others", ["sqlcipher_version", "SSL_new", "EVP_sha1", "OPENSSL_init"]),
+            only_imports("OPENSSL_init", "EVP_sha1", "SSL_new", "sqlcipher_version"),
+        ),
+        (
+            "a weak import",
+            importing("i_weak", ["sqlite3_close"], weak=True),
+            only_imports("sqlite3_close"),
+        ),
+        (
+            "a versioned import",
+            importing("i_versioned", ["EVP_sha256"], versioned=True),
+            only_imports("EVP_sha256"),
+        ),
         ("a file that is not ELF", work / "text", "failed"),
         ("a file that is not there", work / "absent", "failed"),
         ("a file with no dynamic section", work / "object.o", "no dynamic section"),
     ]
     failures = 0
     for label, path, wanted in cases:
-        _, problems, _ = check_binary(path)
+        _, problems = check_binary(path)
         said = " | ".join(problems)
-        passed = (said == "") if wanted == "" else wanted in said
+        # A pass says nothing; a failing file has exactly the one problem the
+        # case is about, so that a check reporting more than that fails here.
+        if wanted == "":
+            passed = not problems
+        else:
+            passed = len(problems) == 1 and wanted in said
         failures += not passed
         print(f"{'ok  ' if passed else 'FAIL'} {label}" + ("" if passed else f": {said!r}"))
 
@@ -306,10 +363,10 @@ def main() -> int:
         cef.unpack(package, into)
         binary = into / "tree" / cef.BINARY
         if binary.is_file() and not binary.is_symlink():
-            needed, problems, imported = check_binary(binary)
+            needed, problems = check_binary(binary)
         else:
-            needed, problems, imported = [], [f"no {cef.BINARY} file"], []
-        report(f"{package.name}  ({cef.BINARY})", needed, problems, imported)
+            needed, problems = [], [f"no {cef.BINARY} file"]
+        report(f"{package.name}  ({cef.BINARY})", needed, problems)
         failed = failed or bool(problems)
     return 1 if failed else 0
 

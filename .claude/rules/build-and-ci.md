@@ -114,8 +114,9 @@ token. Debian 12's SQLCipher (3.4.1) and Node (18) are too old for the app:
 scripts/release/build_sqlcipher.sh --static builds SQLCipher and OpenSSL and
 setup-node provides Node 24. Debian's Python 3.11 runs the scripts. Nothing is
 added to the loader's path, so WebKitGTK sees Debian's own plain SQLite.
-Observed in the two full runs (46358118928, 46368070809): about 30 minutes of
-a 150-minute limit.
+Observed, of a 150-minute limit: about 30 minutes in runs 46358118928 and
+46368070809 (shared SQLCipher), about 45 in run 46480859592 (static; 101 s of
+it to build SQLCipher and OpenSSL, 18 minutes in the release tests).
 
 ### The SQLCipher and OpenSSL recipe (items.id=1001, decisions.id=983)
 GATE-CRITICAL (crypto source). scripts/release/build_sqlcipher.sh is the ONLY
@@ -161,7 +162,9 @@ GATE-CRITICAL. Linux only: other targets are built as before (items.id=700).
   removed: 51 sqlite3_*, imported only by those three, all also in the system
   libsqlite3, and 2 C++ instantiations nothing imports (libggml-base defines
   them too). `ldd -r` left nothing unresolved in the app, the 16 ggml files or
-  the 3 CEF libraries. Libraries loaded by name at run time (GTK and GIO
+  the 3 CEF libraries. In Debian 12 (run 46480859592) the app binary in all
+  three packages had the same 19 NEEDED libraries, none of them SQLite,
+  SQLCipher or OpenSSL, and neither exported nor imported any of their names. Libraries loaded by name at run time (GTK and GIO
   modules, NSS, GPU drivers) were not enumerated, and the app was not
   launched. If one ever needs a hidden symbol, replace ALL with a version
   script that hides named patterns.
@@ -182,13 +185,12 @@ unset, CI_RUST_TOOLCHAIN equal to
 rust-toolchain.toml. A release tag also: `v` + the version in tauri.conf.json,
 a non-empty bundle.icon (items.id=654; a dry run passes the placeholder with
 --config for that run), and an empty RELEASE_BLOCKERS list in the script. It
-holds items.id=1001, items.id=1002 and the decision on distributing the
-AppImage with Debian 12's WebKitGTK (no security support since 2026-04-28,
-DSA-6232-1). A blocker is removed by the change that resolves it (for
-WebKitGTK, once the decision is recorded). The self-test expects the
-items.id=1001 and WebKitGTK lines, so removing either means changing its cases
-in the same commit. `release-guards.sh self-test` runs locally. No release tag
-has been tried.
+holds items.id=1002 and the decision on distributing the AppImage with Debian
+12's WebKitGTK (no security support since 2026-04-28, DSA-6232-1). A blocker is
+removed by the change that resolves it (for WebKitGTK, once the decision is
+recorded). The self-test expects the items.id=1002 and WebKitGTK lines, so
+removing either means changing its case in the same commit.
+`release-guards.sh self-test` runs locally. No release tag has been tried.
 
 ### AppImage tools and offline bundling
 The bundler downloads a tool only when its cache lacks it and checks no hash.
@@ -215,7 +217,7 @@ installs or starts anything.
 | Check | Shows | Does NOT show |
 |---|---|---|
 | scripts/cef/check_package.py | libcef.so resolves inside the package with its data beside it; the expected stripped files | that CEF starts; that dependencies are declared or the package carries them: its `ldd` runs in the build container |
-| scripts/release/check_crypto_linkage.py | in usr/bin/quietrabbit of each package: no NEEDED libsqlite3*, libsqlcipher*, libssl* or libcrypto*; no defined sqlite3_*, sqlcipher_*, SSL_*, EVP_* or OPENSSL_* dynamic symbol; fails when readelf cannot show it. Prints NEEDED, and notes (does not fail on) imports of those names | that the shipped binary starts, opens an encrypted database or completes an HTTPS call (items.id=985); other ELF files, whose own SQLite and OpenSSL are legitimate |
+| scripts/release/check_crypto_linkage.py | in usr/bin/quietrabbit of each package: no NEEDED libsqlite3*, libsqlcipher*, libssl* or libcrypto*; no sqlite3_*, sqlcipher_*, SSL_*, EVP_* or OPENSSL_* dynamic symbol, neither defined (exported) nor undefined (imported, weak ones too: it would come from a library another one pulls in); fails when readelf cannot show it. Prints NEEDED | that the shipped binary starts, opens an encrypted database or completes an HTTPS call (items.id=985); other ELF files, whose own SQLite and OpenSSL are legitimate |
 | scripts/ggml/check_package.py | the expected ggml set, search paths under $ORIGIN, ggml-base resolved inside the package, no build-time backend directory in the binary | that the Privacy Filter loads (items.id=985); anything about Ollama's own libraries |
 | scripts/release/check_glibc.py | no ELF file (and not the AppImage runtime) needs more than GLIBC 2.36, GLIBCXX 3.4.30, CXXABI 1.3.13 | that anything loads or runs on another system |
 | scripts/release/check_ollama_files.py | <resource_dir>/ollama equals the staged, hash-pinned tree | the staging itself (stage_ollama.py does that); copies linuxdeploy puts elsewhere in an AppImage |
@@ -227,7 +229,8 @@ not complete (items.id=1002), no combined licence notices (items.id=600).
 - SQLCIPHER AND OPENSSL are inside the app binary since items.id=1001. The
   release job also runs tests/sqlcipher_linkage.rs and
   tests/migration_on_disk_encrypted.rs in release (each must pass some tests):
-  test binaries linked like the app, not the shipped file. The dry runs before
+  test binaries linked like the app, not the shipped file. In run 46480859592
+  each passed 4 tests, beside 31 release_ lib tests. The dry runs before
   items.id=1001 (46358118928, 46368070809) used a shared SQLCipher installed as
   libsqlite3.so, which the .deb and .rpm did not carry.
 - OLLAMA LINKS: the 10 staged library links ship as identical copies, because
