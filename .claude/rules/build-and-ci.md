@@ -1,6 +1,8 @@
 ---
 paths:
   - ".github/**"
+  - ".github/scripts/**"
+  - "scripts/release/**"
   - "rust-toolchain.toml"
   - "src-tauri/Cargo.toml"
   - "src-tauri/build.rs"
@@ -48,13 +50,13 @@ Shards share 4 vCPUs, so a test must not assert a pool size or a tight
 wall-clock bound that a starved CPU can break: the idle_timeout leak test
 detects a leak by pool exhaustion for that reason (items.id=844).
 
-The bundled Ollama is staged by `python3 scripts/ollama/stage_ollama.py` (see the ollama rule file; items.id=984). CI never runs it: debug builds and tests work without it and only warn.
+The bundled Ollama is staged by `python3 scripts/ollama/stage_ollama.py` (see the ollama rule file; items.id=984). The test jobs never run it (debug builds and tests work without it and only warn); the Linux release job does.
 
 Release builds (`cargo build --release`, `cargo tauri build`, any profile inheriting release) fail in build.rs unless PRIVACY_FILTER_LIB_DIR is set; QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 is the explicit local opt-out and is never for a shipped artifact (items.id=618). They also fail unless the pinned Ollama is staged, with no opt-out (items.id=984), so the local `cargo test --release` runs below need it staged too. `cargo test --release` is not a supported gate: tests rely on debug-only fallbacks (the source-tree Focus path and the legacy privacy path). Release-only behaviour is covered by tests named release_*, run by name with `cargo test --release --lib -- release_` (a substring filter, so it also runs other tests that have release_ in their name; they pass in release).
 
 A Linux release that links the Privacy Filter also fails unless the ggml libraries were built with only `$ORIGIN` search paths (binutils `readelf` needed; the privacy-filter-build rule file, items.id=998).
 
-A Linux release build also stages a stripped CEF and fails if it cannot (binutils `strip` needed; no opt-out), so the local `cargo test --release` runs above pay for it once. Debug builds and CI ship no CEF. Staging, package layout, AppImage build settings and the package check: the cef-packaging rule file (items.id=996).
+A Linux release build also stages a stripped CEF and fails if it cannot (binutils `strip` needed; no opt-out), so the local `cargo test --release` runs above pay for it once. Debug builds and the test jobs ship no CEF. Staging, package layout, AppImage build settings and the package check: the cef-packaging rule file (items.id=996).
 
 The Rust toolchain is pinned (rust-toolchain.toml at repo root, version
 matched in the CI workflow's Install Rust step) rather than left on
@@ -64,9 +66,11 @@ fail CI on lints that never fired locally (commit dbae287, 2026-10-03,
 closed under items.id=586: a
 `double_must_use` lint against `#[async_trait]`-generated methods, new
 or tightened on a newer stable, failed CI on pre-existing code the same
-day a local `cargo clippy -- -D warnings` run passed clean). Bump the
-version in both places together, deliberately, and re-run the full local
-gate above (including clippy -D warnings) before pushing a bump.
+day a local `cargo clippy -- -D warnings` run passed clean). The version is
+in three places: rust-toolchain.toml, tauri-ci.yml and linux-release.yml (the
+release guards compare the last with rust-toolchain.toml, on a tag only). Bump
+them together, deliberately, and re-run the full local gate above (including
+clippy -D warnings) before pushing a bump.
 
 Dev-only paths must be flagged in a comment where added and tracked for
 removal before release: find_focus_file's compile-time CARGO_MANIFEST_DIR path
@@ -77,6 +81,106 @@ release build, pinned by release_ tests; see "Privacy model" below), the
 calibration examples' CARGO_MANIFEST_DIR path to src-tauri/resources
 (examples/support/mod.rs, items.id=984), and focus_dev's schema-directory path
 (examples/focus_dev.rs and its use of CARGO_MANIFEST_DIR for emit-migration, items.id=898).
+
+## Linux releases (items.id=1000, decisions.id=980)
+
+`.github/workflows/linux-release.yml` builds the .deb, .rpm and AppImage. The
+test jobs stay on ubuntu-24.04.
+
+### Trigger
+- Only two tag patterns: `linux-dryrun-N` (dry run) and `vX.Y.Z` (release).
+  A tag runs the workflow file of the tagged commit.
+- A tag is pushed only on Chat-PM's verdict naming the tag and the full sha, of
+  a commit that is on main with a green Tauri CI run (the job does not check
+  that run; items.id=987). One tag at a time, never `--tags`:
+
+      git tag linux-dryrun-N <full sha>
+      git push origin refs/tags/linux-dryrun-N
+
+- `permissions: contents: read`, no secrets, no caches. NO RELEASE IS CREATED
+  for either kind of tag and no package is uploaded: the one artifact is the
+  reports and SHA256SUMS, kept one day. The repo is public, so never add a
+  package to it. Publishing checksums is items.id=1003, signing items.id=987;
+  Linux is unsigned for R1.
+
+### The container
+debian:12, pinned by digest, on an ubuntu-24.04 runner. Every action is pinned
+by commit. The container runs with SYS_ADMIN and seccomp and AppArmor
+unconfined, for bwrap and `unshare --net`; third-party build scripts run with
+that too, which is acceptable only while the job has no secret and a read-only
+token. Debian 12's SQLCipher (3.4.1) and Node (18) are too old for the app:
+scripts/release/build_sqlcipher.sh builds SQLCipher and setup-node provides
+Node 24. Debian's Python 3.11 runs the scripts.
+Observed in the two full runs (46358118928, 46368070809): about 30 minutes of
+a 150-minute limit.
+
+### Guards (.github/scripts/release-guards.sh)
+Any tag: of one of the two forms, on the checked-out commit, that commit on
+origin/main, QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER and
+PRIVACY_FILTER_BACKEND_DIR_DEV unset, CI_RUST_TOOLCHAIN equal to
+rust-toolchain.toml. A release tag also: `v` + the version in tauri.conf.json,
+a non-empty bundle.icon (items.id=654; a dry run passes the placeholder with
+--config for that run), and an empty RELEASE_BLOCKERS list in the script. It
+holds items.id=1001, items.id=1002 and the decision on distributing the
+AppImage with Debian 12's WebKitGTK (no security support since 2026-04-28,
+DSA-6232-1). A blocker is removed by the change that resolves it (for
+WebKitGTK, once the decision is recorded). The self-test expects the
+items.id=1001 and WebKitGTK lines, so removing either means changing its cases
+in the same commit. `release-guards.sh self-test` runs locally. No release tag
+has been tried.
+
+### AppImage tools and offline bundling
+The bundler downloads a tool only when its cache lacks it and checks no hash.
+scripts/release/appimage_tools.json pins six files (fixed tags or commits, size
+and SHA-256), and fetch_appimage_tools.py places them in
+$XDG_CACHE_HOME/tauri BEFORE bundling (the bundler rewrites three bytes of
+linuxdeploy, so a cache no longer verifies afterwards). TWO ARE TRUSTED ON
+FIRST USE, because upstream publishes no digest: linuxdeploy and
+linuxdeploy-plugin-appimage. The six belong to the bundler inside
+TAURI_CLI_VERSION: on a tauri-cli bump, read the new bundler's AppImage
+download code, then update the list (never a `continuous`, `master` or `main`
+URL; the script refuses them) and say which hashes are first-use. Downloading a
+tool by hand needs Jason's approval.
+`cargo tauri build --no-bundle` runs online; `cargo tauri bundle` then runs
+under `unshare --net`, with the settings in the cef-packaging rule file. If the
+AppImage cannot be built with CEF, that goes to Jason (decisions.id=980): the
+job does not drop it.
+
+### The four package checks
+Each has a --self-test, which the job runs before the long build. They run on
+whatever was built, and a separate step requires all three packages. None
+installs or starts anything.
+
+| Check | Shows | Does NOT show |
+|---|---|---|
+| scripts/cef/check_package.py | libcef.so resolves inside the package with its data beside it; the expected stripped files | that CEF starts; that dependencies are declared or the package carries them: its `ldd` runs in the build container, and the built SQLCipher is on that loader's path |
+| scripts/ggml/check_package.py | the expected ggml set, search paths under $ORIGIN, ggml-base resolved inside the package, no build-time backend directory in the binary | that the Privacy Filter loads (items.id=985); anything about Ollama's own libraries |
+| scripts/release/check_glibc.py | no ELF file (and not the AppImage runtime) needs more than GLIBC 2.36, GLIBCXX 3.4.30, CXXABI 1.3.13 | that anything loads or runs on another system |
+| scripts/release/check_ollama_files.py | <resource_dir>/ollama equals the staged, hash-pinned tree | the staging itself (stage_ollama.py does that); copies linuxdeploy puts elsewhere in an AppImage |
+
+### What the dry-run packages are NOT
+Not releases, not installable products, never distributed; no package from the
+job has been installed or started. Unsigned, placeholder icon, package metadata
+not complete (items.id=1002), no combined licence notices (items.id=600).
+- SQLCIPHER: the binary asks for the SQLCipher built in the job under plain
+  SQLite's name, libsqlite3.so, which the .deb and .rpm do not carry. Without a
+  libsqlite3.so on the system the app will not start; with a plain SQLite
+  present a database could be created unencrypted. INFERRED from the logs of
+  run 46358118928 (the library is linked with no soname, and linuxdeploy
+  resolved the binary's dependency to it); the shipped binary was not read and
+  nothing was tested. The AppImage carries the built library as libsqlite3.so
+  and libsqlite3.so.0. items.id=1001 owns static linking, the NEEDED check and
+  a runtime check that the library is SQLCipher.
+- OLLAMA LINKS: the 10 staged library links ship as identical copies, because
+  the bundler copies resources by value (run 46368070809: 10 of 10 in each
+  package). That is 27.9 MB more unpacked per package; items.id=985 decides.
+- PATCHELF ON qr-ollama: linuxdeploy sets library search paths on Ollama's
+  files in the AppImage. For 34 of the 35 it logged in run 46358118928 the
+  value was the one the file already had; qr-ollama has none, and patchelf
+  fails on it ("maximum file size exceeded", both full runs) while bundling
+  goes on. check_ollama_files.py showed the shipped file intact in run
+  46368070809 (run 46358118928's packages were never compared). A tool update
+  that made that call succeed would fail the check.
 
 ## Rust/Tauri Architecture
 

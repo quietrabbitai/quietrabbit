@@ -118,7 +118,7 @@ the window as demanding attention. Windows and macOS are unverified
 
 ## The pinned bundle (items.id=984, decisions.id=977)
 - Pin: scripts/ollama/pin.json (version, and per platform the asset, size and
-  SHA-256). scripts/ollama/stage_ollama.py (Python 3.12+, `zstd` for Linux)
+  SHA-256). scripts/ollama/stage_ollama.py (Python 3.11+, `zstd` for Linux)
   accepts an archive only if it matches BOTH that hash and upstream's
   sha256sum.txt, and stages the gitignored src-tauri/resources/ollama/
   (bin/, lib/ollama/, licenses/, THIRD_PARTY_NOTICES.md, qr-stage.json).
@@ -130,12 +130,15 @@ the window as demanding attention. Windows and macOS are unverified
 - Build: tauri.conf.json bundles resources/ollama/ as ollama/ (there is no
   externalBin). build.rs checks the stamp against the pin: a release build fails
   without a match, with no opt-out; a debug build warns and drops the resource
-  (CI never stages, so CI builds this way). Both absent-resource overrides go
-  into ONE TAURI_CONFIG merged with any value already set. build.rs also removes
+  (the test jobs never stage, so they build this way). Both absent-resource
+  overrides go into ONE TAURI_CONFIG merged with any value already set. build.rs also removes
   target/<profile>/ollama and qr-ollama before tauri-build copies.
-- tauri-build copies with fs::copy, so the SONAME symlinks become full copies
-  (about +26 MB on Linux). Exec bits, symlinks and signing in a packaged build
-  are unverified (items.id=985).
+- tauri-build copies with fs::copy, so the SONAME symlinks become full copies.
+  The packages do the same: the 10 staged links ship as identical regular files,
+  27.9 MB more unpacked per package on Linux (items.id=985 decides).
+  scripts/release/check_ollama_files.py holds each package to the staged tree
+  (the build-and-ci rule file, "Linux releases"). Exec bits and signing in a
+  packaged build are unverified (items.id=985).
 - Notices: licenses/ollama/ (copied into the bundle). Ollama's own MIT text is a
   section of lib/ollama/GO_LICENSE; the script asserts it. The Microsoft VC++
   DLLs' redistribution terms are unchecked (before the Windows release,

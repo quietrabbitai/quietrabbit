@@ -95,23 +95,33 @@ After building, from the repo root, with the CEF check:
 names are written out in the script. Ollama's libraries under the resource
 directory's ollama/ are exempt from the search path rule: unmodified upstream
 files pinned by hash, some with a build path and an empty entry (items.id=985).
-Not run by CI. linuxdeploy keeps a library's search path and adds `$ORIGIN`
-when that exact entry is absent (read in its source). In a Garuda AppImage of
+The Linux release job runs it (the test jobs do not). linuxdeploy keeps a
+library's search path and adds `$ORIGIN` when that exact entry is absent (read in its source). In a Garuda AppImage of
 libraries built as above, the 16 in ggml-backends/ and the copies it placed flat
 in usr/lib were byte-identical to the build (2026-11-29).
 
-### For the Debian 12 release job (items.id=1000, decisions.id=980)
-- Build the pinned, patched source with the commands above, in the container.
-- PRIVACY_FILTER_LIB_DIR is the preset's build folder: libpf.a,
-  ggml/src/libggml-base.so.0, ggml/src/libggml.so.0, bin/libggml-cpu-*.so.
-- Needs binutils (readelf, and strip for CEF). No patchelf.
-- Run both package checks, and include the ggml libraries in the glibc 2.36
-  symbol check.
-- libgomp.so.1 is a runtime dependency of the packages (items.id=1002).
-- The build commands have been run only on the development machine (Garuda,
-  CMake 4.5, on an existing patched checkout): all 16 libraries came out with
-  RUNPATH `$ORIGIN`, and neither they nor libpf.a held a home-directory path.
-- Not verified: the commands in Debian 12, that its CMake reads the preset file
-  (version 6 needs CMake 3.25 or later), that the pinned commits can still be
-  fetched, and that the patch applies to a fresh clone (it does apply to the
-  pinned commit's four files).
+### In the Debian 12 release job (items.id=1000, decisions.id=980)
+scripts/release/build_privacy_filter.sh clones the pinned source outside the
+repo, checks both pins and the patch's sha256, applies the patch and runs the
+commands above, with `-j "$(nproc)"` for the bare `-j` (so that make does not
+start every compile at once). PRIVACY_FILTER_LIB_DIR is the preset's build
+folder: libpf.a, ggml/src/libggml-base.so.0, ggml/src/libggml.so.0,
+bin/libggml-cpu-*.so. The commands are written in three places
+(build_gate::PF_CMAKE_COMMANDS, this file, the script; tests/build_gate.rs
+compares them): change them together. The job needs binutils (readelf, and
+strip for CEF), no patchelf of its own.
+
+What runs 46358118928 and 46368070809 show:
+- CMake 3.25.1 read the version-6 preset, and GCC 12.2.0 linked all 14 CPU
+  variants.
+- A fresh clone from GitHub had both pinned commits and took the patch.
+- The release build passed build.rs's search path check, and the ggml package
+  check passed on all three packages: the 16 expected files in ggml-backends/,
+  search paths under $ORIGIN (20 files held to that rule in the AppImage),
+  ggml-base resolved inside the package, and no build-time backend directory in
+  the binary. The glibc check passed with these libraries included.
+
+Not verified in Debian 12: whether the libraries or libpf.a hold other build
+paths, whether the AppImage's copies equal the build byte for byte, and that
+the filter loads from a package (items.id=985). libgomp.so.1 is a runtime
+dependency of the packages (items.id=1002).

@@ -72,14 +72,31 @@ After building, from the repo root:
 
 It compares with resources/cef/ from the same release build, hides the repo and
 the local CEF folders during `ldd`, and for an AppImage also resolves with
-AppRun's library path. It launches nothing from a package. Not run by CI.
+AppRun's library path. It launches nothing from a package. The Linux release
+job runs it (the test jobs do not).
 Its list of folders hidden during `ldd`, which the ggml check shares, drops any
 folder inside another. A --work-dir inside a hidden folder is refused.
 
+### The Debian 12 release job (runs 46358118928 and 46368070809)
+What the two logs show; nothing from a package was launched. The job is in the
+build-and-ci rule file, "Linux releases".
+- The bundle step set LD_LIBRARY_PATH (Ollama's lib/ollama), NO_STRIP=true and
+  LDAI_RUNTIME_FILE, ran under `unshare --net` with the six pinned tools and
+  tauri-cli 2.11.2, and built all three packages. No run left one of the three
+  settings out, so which of them bookworm needs is not verified. NO_STRIP only
+  stops stripping: linuxdeploy still set search paths.
+- The CEF check passed on all three. The AppImage loads usr/lib/libcef.so, and
+  packaging changed libvk_swiftshader.so and libvulkan.so.1 there.
+- linuxdeploy copied the container's libraries into the AppImage, WebKitGTK
+  (Debian's 2.50.6-1~deb12u2) among them, and the job's SQLCipher build as
+  libsqlite3.so and libsqlite3.so.0. The logs show no copy of NSS's softokn3,
+  freebl or nssckbi modules.
+- The pinned GTK plugin installed its AppRun hook, whose script sets
+  GDK_BACKEND=x11.
+
 ### Building the AppImage on the development machine (Garuda)
 Local packages prove file layout only and are never distributed
-(decisions.id=980). The Debian 12 release job (items.id=1000) must find out
-which of these it needs.
+(decisions.id=980).
 - The bundler downloads unpinned tools into ~/.cache/tauri/ and runs them, with
   no checksum check. Ask Jason before downloading any. If the AppImage type2
   runtime is there too (runtime-x86_64), LDAI_RUNTIME_FILE=<its path> stops the
@@ -94,7 +111,7 @@ which of these it needs.
 - The bundler needs a square icon and bundle.icon is empty until items.id=654.
   The check builds passed the placeholder for one run:
   --config '{"bundle":{"icon":["icons/icon.png"]}}'
-- Measured on these builds, for items.id=985, 218 and 1000: linuxdeploy copies
+- Measured on these builds, for items.id=985 and 218: linuxdeploy copies
   the host's system libraries into usr/lib (WebKitGTK, GTK, NSS without
   softokn3, freebl or nssckbi, SQLCipher, OpenSSL, libgomp) and copies of
   Ollama's libraries; it rewrites the RUNPATH of the Privacy Filter ggml
