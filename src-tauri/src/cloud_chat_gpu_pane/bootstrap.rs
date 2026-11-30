@@ -192,6 +192,19 @@ pub fn initialize_cef_with_pump_setting(
     root_cache_path: &std::path::Path,
     _external_message_pump_ignored: bool,
 ) -> Result<CefInitResult, CefInitError> {
+    // items.id=647: fail closed. cef::initialize is not reached, and the
+    // sandbox is never turned off instead.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = sandbox_preflight(std::env::args_os(), || {
+        sandbox::check_user_namespaces(
+            &sandbox::ProbeCommand::this_executable(),
+            sandbox::PROBE_TIMEOUT,
+        )
+    }) {
+        log::error!("cloud_chat_gpu_pane::bootstrap: {e} -- Cloud Chat is unavailable this run");
+        return Err(e);
+    }
+
     // ROOT CAUSE + FIX HISTORY (2026-08-01, items.id=3 Phase A) --
     // read this before touching this function again.
     //
@@ -251,19 +264,6 @@ pub fn initialize_cef_with_pump_setting(
     // left wired for now rather than torn out, in case testing reveals
     // multi_threaded_message_loop doesn't fully eliminate the need for
     // it on this CEF version.
-    // items.id=647: fail closed. cef::initialize is not reached, and the
-    // sandbox is never turned off instead.
-    #[cfg(target_os = "linux")]
-    if let Err(e) = sandbox_preflight(std::env::args_os(), || {
-        sandbox::check_user_namespaces(
-            &sandbox::ProbeCommand::this_executable(),
-            sandbox::PROBE_TIMEOUT,
-        )
-    }) {
-        log::error!("cloud_chat_gpu_pane::bootstrap: {e} -- Cloud Chat is unavailable this run");
-        return Err(e);
-    }
-
     let args = Args::new();
     let pending_work: std::sync::Arc<std::sync::Mutex<Option<i64>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
