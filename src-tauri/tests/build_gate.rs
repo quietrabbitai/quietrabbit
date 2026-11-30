@@ -20,6 +20,11 @@ use build_gate::{
     unexpected_entries, unexpected_message, PF_CMAKE_COMMANDS,
 };
 use build_gate::{cpu_variants_block_build, no_cpu_variants_message};
+use build_gate::{
+    exclude_libs_link_arg, sqlcipher_blocked_message, sqlcipher_gate, sqlcipher_opt_out_warning,
+    sqlcipher_static_value_message, static_sqlcipher_message, static_sqlcipher_problems,
+    SqlcipherGate, StaticSqlcipherEnv, SYSTEM_SQLCIPHER_OPT_OUT,
+};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -646,4 +651,238 @@ fn an_existing_override_is_kept() {
     assert_eq!(got, list);
 
     assert!(config_without_resources(Some("{"), &["a/*"]).is_err());
+}
+
+// -- items.id=1001: SQLCipher and OpenSSL linkage ------------------------------
+
+const PROFILES: [Option<&str>; 3] = [Some("release"), Some("debug"), None];
+
+#[test]
+fn a_linux_release_without_static_mode_is_blocked() {
+    for opt_out in [None, Some(""), Some("0"), Some("true"), Some("1 ")] {
+        assert_eq!(
+            sqlcipher_gate("linux", Some("release"), None, opt_out),
+            SqlcipherGate::ReleaseBlocked,
+            "{opt_out:?}"
+        );
+    }
+}
+
+#[test]
+fn only_the_exact_string_1_opts_out_of_static_sqlcipher() {
+    assert_eq!(
+        sqlcipher_gate("linux", Some("release"), None, Some("1")),
+        SqlcipherGate::SystemReleaseOptOut
+    );
+}
+
+#[test]
+fn debug_and_test_builds_use_the_system_sqlcipher() {
+    for profile in [Some("debug"), None] {
+        for opt_out in [None, Some("1")] {
+            assert_eq!(
+                sqlcipher_gate("linux", profile, None, opt_out),
+                SqlcipherGate::System
+            );
+        }
+    }
+}
+
+#[test]
+fn static_mode_is_static_in_every_linux_profile_whatever_the_opt_out() {
+    for profile in PROFILES {
+        for opt_out in [None, Some("1")] {
+            assert_eq!(
+                sqlcipher_gate("linux", profile, Some("1"), opt_out),
+                SqlcipherGate::Static
+            );
+        }
+    }
+}
+
+#[test]
+fn any_other_static_value_fails_the_build() {
+    // libsqlite3-sys and pkg-config disagree about each of these.
+    for value in ["0", "", "yes", "true", "1 "] {
+        for profile in PROFILES {
+            assert_eq!(
+                sqlcipher_gate("linux", profile, Some(value), Some("1")),
+                SqlcipherGate::BadStaticValue,
+                "{value:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn windows_and_macos_are_built_as_before() {
+    for os in ["windows", "macos", ""] {
+        for profile in PROFILES {
+            for static_env in [None, Some("1"), Some("0")] {
+                assert_eq!(
+                    sqlcipher_gate(os, profile, static_env, None),
+                    SqlcipherGate::System,
+                    "{os} {profile:?} {static_env:?}"
+                );
+            }
+        }
+    }
+}
+
+fn prefix(files: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for file in files {
+        std::fs::write(dir.path().join(file), b"x").unwrap();
+    }
+    dir
+}
+
+fn static_env(lib_dir: &str) -> StaticSqlcipherEnv<'_> {
+    StaticSqlcipherEnv {
+        lib_dir: Some(lib_dir),
+        include_dir: Some("/p/include"),
+        openssl_dir: Some("/p/openssl"),
+        openssl_static: Some("1"),
+    }
+}
+
+#[test]
+fn a_prefix_with_only_the_static_archive_is_accepted() {
+    let dir = prefix(&["libsqlcipher.a"]);
+    std::fs::create_dir(dir.path().join("pkgconfig")).unwrap();
+    let problems = static_sqlcipher_problems(static_env(dir.path().to_str().unwrap()));
+    assert_eq!(problems, Vec::<String>::new());
+}
+
+#[test]
+fn a_prefix_without_the_archive_is_refused() {
+    for files in [&[][..], &["libsqlite3.a"][..]] {
+        let dir = prefix(files);
+        let problems = static_sqlcipher_problems(static_env(dir.path().to_str().unwrap()));
+        assert!(
+            problems.join("|").contains("no libsqlcipher.a"),
+            "{problems:?}"
+        );
+    }
+    // A directory by that name is not an archive.
+    let dir = prefix(&[]);
+    std::fs::create_dir(dir.path().join("libsqlcipher.a")).unwrap();
+    let problems = static_sqlcipher_problems(static_env(dir.path().to_str().unwrap()));
+    assert!(
+        problems.join("|").contains("no libsqlcipher.a"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_shared_sqlcipher_or_sqlite_beside_the_archive_is_refused() {
+    for shared in [
+        "libsqlcipher.so",
+        "libsqlcipher.so.0",
+        "libsqlite3.so",
+        "libsqlite3.so.3.51.3",
+    ] {
+        let dir = prefix(&["libsqlcipher.a", shared]);
+        let problems = static_sqlcipher_problems(static_env(dir.path().to_str().unwrap()));
+        assert_eq!(problems.len(), 1, "{shared}: {problems:?}");
+        assert!(problems[0].ends_with(shared), "{problems:?}");
+    }
+    // A dangling link is still something the linker is told to look at.
+    let dir = prefix(&["libsqlcipher.a"]);
+    std::os::unix::fs::symlink("/nowhere", dir.path().join("libsqlite3.so")).unwrap();
+    let problems = static_sqlcipher_problems(static_env(dir.path().to_str().unwrap()));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+#[test]
+fn a_static_build_needs_every_variable() {
+    let all = static_sqlcipher_problems(StaticSqlcipherEnv::default()).join("|");
+    for name in [
+        "SQLCIPHER_LIB_DIR",
+        "SQLCIPHER_INCLUDE_DIR",
+        "OPENSSL_DIR",
+        "OPENSSL_STATIC",
+    ] {
+        assert!(all.contains(name), "{name}: {all}");
+    }
+    let dir = prefix(&["libsqlcipher.a"]);
+    let lib = dir.path().to_str().unwrap();
+    for openssl_static in [None, Some("0"), Some("")] {
+        let env = StaticSqlcipherEnv {
+            openssl_static,
+            ..static_env(lib)
+        };
+        assert_eq!(static_sqlcipher_problems(env), ["OPENSSL_STATIC is not 1"]);
+    }
+    let env = StaticSqlcipherEnv {
+        include_dir: Some(""),
+        openssl_dir: Some(""),
+        ..static_env(lib)
+    };
+    assert_eq!(static_sqlcipher_problems(env).len(), 2);
+    let gone = static_sqlcipher_problems(static_env("/qr-1001-no-such-dir"));
+    assert!(gone.join("|").contains("cannot be read"), "{gone:?}");
+}
+
+#[test]
+fn the_static_build_hides_every_archives_symbols() {
+    assert_eq!(
+        exclude_libs_link_arg(),
+        "cargo:rustc-link-arg=-Wl,--exclude-libs,ALL"
+    );
+}
+
+#[test]
+fn the_sqlcipher_messages_name_what_the_builder_needs() {
+    let blocked = sqlcipher_blocked_message();
+    assert!(blocked.contains("build_sqlcipher.sh --static"));
+    assert!(blocked.contains("build.env"));
+    assert!(blocked.contains(&format!("{SYSTEM_SQLCIPHER_OPT_OUT}=1")));
+    assert_eq!(
+        SYSTEM_SQLCIPHER_OPT_OUT,
+        "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER"
+    );
+    let warning = sqlcipher_opt_out_warning();
+    assert!(warning.starts_with("cargo:warning=") && warning.contains("Do not ship"));
+    assert!(sqlcipher_static_value_message("yes").contains("'yes'"));
+    assert!(static_sqlcipher_message(&["one".to_owned(), "two".to_owned()]).contains("one\ntwo"));
+}
+
+/// What build.rs does with the answers, checked as text (it has no test target).
+#[test]
+fn build_rs_gates_sqlcipher_through_these_functions() {
+    let build_rs =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")).unwrap();
+    let body = &build_rs[build_rs.find("fn link_sqlcipher() {").unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(
+        build_rs.contains("\n    link_sqlcipher();\n"),
+        "main must call it"
+    );
+    for needle in [
+        "build_gate::sqlcipher_gate(",
+        "var(\"CARGO_CFG_TARGET_OS\")",
+        "SqlcipherGate::ReleaseBlocked => panic!(",
+        "SqlcipherGate::BadStaticValue => panic!(",
+        "build_gate::static_sqlcipher_problems(",
+        "panic!(\"{}\", build_gate::static_sqlcipher_message(&problems))",
+        "build_gate::exclude_libs_link_arg()",
+        "cargo:rerun-if-env-changed={name}",
+        "\"SQLCIPHER_STATIC\",",
+        "\"SQLCIPHER_LIB_DIR\",",
+        "\"OPENSSL_STATIC\",",
+        "build_gate::SYSTEM_SQLCIPHER_OPT_OUT,",
+    ] {
+        assert!(
+            body.contains(needle),
+            "link_sqlcipher no longer has `{needle}`"
+        );
+    }
+    // The one pkg-config probe is in the system arm, after the static arm.
+    assert_eq!(build_rs.matches(".probe(\"sqlcipher\")").count(), 1);
+    let static_arm = body.find("SqlcipherGate::Static => {").unwrap();
+    let system_arm = body.find("gate @ (SqlcipherGate::System").unwrap();
+    let hide = body.find("build_gate::exclude_libs_link_arg()").unwrap();
+    let probe = body.find(".probe(\"sqlcipher\")").unwrap();
+    assert!(static_arm < hide && hide < system_arm && system_arm < probe);
 }

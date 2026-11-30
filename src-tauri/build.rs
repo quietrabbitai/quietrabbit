@@ -6,18 +6,8 @@ mod build_gate;
 mod cef_stage;
 
 fn main() {
-    // -- SQLCipher (existing) --
-    // Verify libsqlcipher is installed and discoverable before the build proceeds.
-    // Minimum version 3.0 required for hex-key PRAGMA syntax used by all QR openers.
-    pkg_config::Config::new()
-        .atleast_version("3.0")
-        .probe("sqlcipher")
-        .expect(
-            "libsqlcipher not found. Install the development package:\n  \
-             Arch/Garuda: sudo pacman -S sqlcipher\n  \
-             Debian/Ubuntu: sudo apt install libsqlcipher-dev\n  \
-             Then retry the build.",
-        );
+    // -- SQLCipher --
+    link_sqlcipher();
 
     // -- Privacy Filter (privacy-filter.cpp) --
     //
@@ -294,6 +284,79 @@ fn main() {
     }
 
     tauri_build::build()
+}
+
+/// SQLCipher and, in a static build, OpenSSL (items.id=1001, decisions.id=983).
+/// The decisions are build_gate::sqlcipher_gate and its neighbours. The linking
+/// itself is done by libsqlite3-sys and openssl-sys, which read the same
+/// variables; this script checks them, and in a static build hides the
+/// archives' symbols.
+fn link_sqlcipher() {
+    use build_gate::SqlcipherGate;
+
+    for name in [
+        "SQLCIPHER_STATIC",
+        "SQLCIPHER_LIB_DIR",
+        "SQLCIPHER_INCLUDE_DIR",
+        "OPENSSL_DIR",
+        "OPENSSL_STATIC",
+        build_gate::SYSTEM_SQLCIPHER_OPT_OUT,
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let var = |name: &str| std::env::var(name).ok();
+    let static_env = var("SQLCIPHER_STATIC");
+    match build_gate::sqlcipher_gate(
+        &var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+        var("PROFILE").as_deref(),
+        static_env.as_deref(),
+        var(build_gate::SYSTEM_SQLCIPHER_OPT_OUT).as_deref(),
+    ) {
+        SqlcipherGate::ReleaseBlocked => panic!("{}", build_gate::sqlcipher_blocked_message()),
+        SqlcipherGate::BadStaticValue => panic!(
+            "{}",
+            build_gate::sqlcipher_static_value_message(&static_env.unwrap_or_default())
+        ),
+        SqlcipherGate::Static => {
+            let lib_dir = var("SQLCIPHER_LIB_DIR");
+            let include_dir = var("SQLCIPHER_INCLUDE_DIR");
+            let openssl_dir = var("OPENSSL_DIR");
+            let openssl_static = var("OPENSSL_STATIC");
+            let problems = build_gate::static_sqlcipher_problems(build_gate::StaticSqlcipherEnv {
+                lib_dir: lib_dir.as_deref(),
+                include_dir: include_dir.as_deref(),
+                openssl_dir: openssl_dir.as_deref(),
+                openssl_static: openssl_static.as_deref(),
+            });
+            if !problems.is_empty() {
+                panic!("{}", build_gate::static_sqlcipher_message(&problems));
+            }
+            // A rebuilt archive, or a shared library appearing beside it.
+            if let Some(dir) = lib_dir {
+                println!("cargo:rerun-if-changed={dir}");
+                println!("cargo:rerun-if-changed={dir}/libsqlcipher.a");
+            }
+            // No pkg-config probe here: libsqlite3-sys finds the prefix itself.
+            println!("{}", build_gate::exclude_libs_link_arg());
+        }
+        gate @ (SqlcipherGate::System | SqlcipherGate::SystemReleaseOptOut) => {
+            if gate == SqlcipherGate::SystemReleaseOptOut {
+                println!("{}", build_gate::sqlcipher_opt_out_warning());
+            }
+            // Verify libsqlcipher is installed and discoverable before the build
+            // proceeds. Minimum version 3.0 required for hex-key PRAGMA syntax
+            // used by all QR openers.
+            pkg_config::Config::new()
+                .atleast_version("3.0")
+                .probe("sqlcipher")
+                .expect(
+                    "libsqlcipher not found. Install the development package:\n  \
+                     Arch/Garuda: sudo pacman -S sqlcipher\n  \
+                     Debian/Ubuntu: sudo apt install libsqlcipher-dev\n  \
+                     Then retry the build.",
+                );
+        }
+    }
 }
 
 /// Stages one ggml library and has cargo rerun this script when its source

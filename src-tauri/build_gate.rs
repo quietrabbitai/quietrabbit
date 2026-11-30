@@ -110,6 +110,162 @@ pub fn opt_out_warning() -> &'static str {
      Filter. Do not ship it. Set PRIVACY_FILTER_LIB_DIR for a shippable build."
 }
 
+// -- items.id=1001: SQLCipher and OpenSSL linkage ------------------------------
+//
+// Linux only (decisions.id=980 is the Linux baseline; Windows and macOS are
+// items.id=700, and are built as before). Dev, test and CI builds link the
+// system's SQLCipher. A Linux release links the static prefix that
+// scripts/release/build_sqlcipher.sh --static builds (decisions.id=983).
+
+/// Lets a local release build link the system's SQLCipher. Only the exact
+/// string "1" opts out. Never for a shipped artifact: the release job's guards
+/// refuse a tag with it set.
+pub const SYSTEM_SQLCIPHER_OPT_OUT: &str = "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER";
+
+/// What build.rs does about SQLCipher for this build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlcipherGate {
+    /// The system's SQLCipher, found with pkg-config.
+    System,
+    /// A Linux static build: check the prefix and hide the archives' symbols.
+    Static,
+    /// A Linux release with the system's SQLCipher and the explicit opt-out.
+    SystemReleaseOptOut,
+    /// A Linux release without static mode and no opt-out: the build must fail.
+    ReleaseBlocked,
+    /// SQLCIPHER_STATIC is set to something other than "1": the build must fail.
+    BadStaticValue,
+}
+
+/// `target_os` is CARGO_CFG_TARGET_OS (the target, not the build script's
+/// host), `profile` cargo's PROFILE, `static_env` SQLCIPHER_STATIC.
+///
+/// Only an unset SQLCIPHER_STATIC and "1" are accepted, because the two crates
+/// that read it disagree: libsqlite3-sys links statically for anything but
+/// "0", pkg-config for any value at all. Any other value could link statically
+/// while this script saw a system build and hid no symbol.
+pub fn sqlcipher_gate(
+    target_os: &str,
+    profile: Option<&str>,
+    static_env: Option<&str>,
+    opt_out: Option<&str>,
+) -> SqlcipherGate {
+    if target_os != "linux" {
+        return SqlcipherGate::System;
+    }
+    match static_env {
+        Some("1") => SqlcipherGate::Static,
+        Some(_) => SqlcipherGate::BadStaticValue,
+        None if !is_release_profile(profile) => SqlcipherGate::System,
+        None if opt_out == Some("1") => SqlcipherGate::SystemReleaseOptOut,
+        None => SqlcipherGate::ReleaseBlocked,
+    }
+}
+
+/// The variables a static build reads, as build.env writes them. An empty
+/// value counts as unset.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StaticSqlcipherEnv<'a> {
+    pub lib_dir: Option<&'a str>,
+    pub include_dir: Option<&'a str>,
+    pub openssl_dir: Option<&'a str>,
+    pub openssl_static: Option<&'a str>,
+}
+
+/// Everything wrong with a static build's prefix. The linker must find
+/// libsqlcipher.a in SQLCIPHER_LIB_DIR and no shared SQLCipher or SQLite
+/// beside it. OpenSSL must be the static one SQLCipher was compiled against.
+pub fn static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String> {
+    let set = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);
+    let mut problems = Vec::new();
+    match set(env.lib_dir) {
+        None => problems.push("SQLCIPHER_LIB_DIR is not set".to_owned()),
+        Some(dir) => match file_names(Path::new(&dir)) {
+            Err(e) => problems.push(format!("SQLCIPHER_LIB_DIR {dir} cannot be read: {e}")),
+            Ok(names) => {
+                if !(names.contains(OsStr::new("libsqlcipher.a"))
+                    && Path::new(&dir).join("libsqlcipher.a").is_file())
+                {
+                    problems.push(format!("{dir} holds no libsqlcipher.a"));
+                }
+                for name in names {
+                    let name = name.to_string_lossy();
+                    if name.starts_with("libsqlcipher.so") || name.starts_with("libsqlite3.so") {
+                        problems.push(format!("{dir} holds a shared library: {name}"));
+                    }
+                }
+            }
+        },
+    }
+    if set(env.include_dir).is_none() {
+        problems.push("SQLCIPHER_INCLUDE_DIR is not set".to_owned());
+    }
+    if set(env.openssl_dir).is_none() {
+        problems.push("OPENSSL_DIR is not set".to_owned());
+    }
+    if env.openssl_static != Some("1") {
+        problems.push("OPENSSL_STATIC is not 1".to_owned());
+    }
+    problems
+}
+
+fn file_names(dir: &Path) -> io::Result<BTreeSet<OsString>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect()
+}
+
+/// The linker line of a static build. Every symbol that comes from a static
+/// archive stays out of the executable's dynamic symbol table. Without it the
+/// executable exports each sqlite3_* that a shared library on the link line
+/// uses, and WebKitGTK and libsoup, which need the system's plain SQLite, are
+/// rebound to the app's SQLCipher. It names ALL because rustc puts
+/// libsqlcipher.a inside an rlib, so naming the archive does nothing.
+pub fn exclude_libs_link_arg() -> &'static str {
+    "cargo:rustc-link-arg=-Wl,--exclude-libs,ALL"
+}
+
+/// The panic text for SqlcipherGate::ReleaseBlocked.
+pub fn sqlcipher_blocked_message() -> String {
+    format!(
+        "refusing to build a Linux release against the system's SQLCipher (items.id=1001).\n\
+         \n\
+         A release links SQLCipher and OpenSSL statically (decisions.id=983). To do that:\n\
+         \x20 scripts/release/build_sqlcipher.sh --static <new directory>\n\
+         then set every variable in <new directory>/build.env.\n\
+         \n\
+         For a local release build against the system's SQLCipher (never for a shipped\n\
+         artifact), set {SYSTEM_SQLCIPHER_OPT_OUT}=1."
+    )
+}
+
+/// The panic text for SqlcipherGate::BadStaticValue.
+pub fn sqlcipher_static_value_message(value: &str) -> String {
+    format!(
+        "SQLCIPHER_STATIC is '{value}' (items.id=1001): set it to 1, as build.env does, or \
+         unset it. libsqlite3-sys and pkg-config read other values differently."
+    )
+}
+
+/// The panic text when a static build's prefix fails the check. No opt-out.
+pub fn static_sqlcipher_message(problems: &[String]) -> String {
+    format!(
+        "refusing this static SQLCipher build (items.id=1001):\n\
+         {}\n\
+         Build the prefix with scripts/release/build_sqlcipher.sh --static and set every\n\
+         variable in its build.env.",
+        problems.join("\n")
+    )
+}
+
+/// The cargo:warning text for SqlcipherGate::SystemReleaseOptOut.
+pub fn sqlcipher_opt_out_warning() -> String {
+    format!(
+        "cargo:warning={SYSTEM_SQLCIPHER_OPT_OUT}=1: this RELEASE build links the system's \
+         SQLCipher dynamically. Do not ship it."
+    )
+}
+
 // -- items.id=998: the staged ggml libraries -----------------------------------
 
 /// How privacy-filter.cpp is configured and built, run from its checkout. The
