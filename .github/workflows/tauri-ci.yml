@@ -1,8 +1,8 @@
 # Quiet Rabbit — Tauri CI
 # Status: `check` job ACTIVE on push/pull_request to main (items.id=207,
-# 2026-08-02). The commented-out `build-tauri` release job below remains a
-# stub -- it needs signing secrets, a real frontend build command, and
-# target-triple verification, none of which this item covers.
+# 2026-08-02). These are the test jobs. The Linux release build is
+# linux-release.yml (tags only, items.id=1000).
+# The Windows and macOS release jobs are items.id=700 and signing is items.id=987.
 # Traces to: D6-339 (Rust migration), item 16d-setup, items.id=207
 #
 # Job layout (items.id=787): `lint` (fmt + cargo-deny), `clippy` and `check`
@@ -15,24 +15,6 @@
 # TOGETHER. Values that must not drift between jobs live once in the
 # workflow-level `env` below. CARGO_PROFILE_DEV_DEBUG (items.id=865) is set in
 # `check` only, on purpose, so it is not part of the duplicated setup block.
-#
-# Before activating build-tauri for release:
-#   1. Add TAURI_SIGNING_PRIVATE_KEY + TAURI_SIGNING_PRIVATE_KEY_PASSWORD to GitHub secrets
-#   2. Set correct node version and frontend build command
-#   3. Verify target triples: windows, macOS x86, macOS arm64, Linux
-#   4. Set PRIVACY_FILTER_LIB_DIR for the build: the source pinned and patched
-#      by scripts/privacy_filter/, built with the commands in
-#      .claude/rules/privacy-filter-build.md (a Linux release fails on any ggml
-#      search path other than $ORIGIN, items.id=998); shipped artifacts never
-#      set QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER (items.id=618). Run
-#      scripts/ggml/check_package.py and scripts/cef/check_package.py on the
-#      built packages
-#   5. A release job must run only the release_ tests
-#      (cargo test --release --lib -- release_), not the full release suite
-#      (items.id=618)
-#   6. Stage the bundled Ollama before the build:
-#      python3 scripts/ollama/stage_ollama.py. A release build fails without it
-#      (items.id=984). The jobs above never stage it.
 
 name: Tauri CI
 
@@ -188,9 +170,14 @@ jobs:
       # Ubuntu 24.04's apt libsqlcipher-dev (4.5.6-1build2) is not compiled with
       # SQLITE_ENABLE_FTS5, which outputs_001.sql's outputs_fts virtual table
       # requires. No FTS5-enabled PPA exists for noble, so build SQLCipher from
-      # source here instead -- CI only, local dev (Garuda/pacman, sqlcipher
-      # 4.14.0) already has FTS5 and is unaffected. Pinned to v4.14.0 to match
-      # Garuda exactly. Flags mirror Debian's own sqlcipher packaging
+      # source here instead -- CI only; local development uses the system's
+      # package. v4.14.0 is the declared LOWER BOUND (decisions.id=924): local
+      # SQLCipher is newer and need not match, new SQL is written for this older
+      # build, and a SQL change counts only once it is green here. How the
+      # shipped app links SQLCipher is items.id=1001.
+      # scripts/release/build_sqlcipher.sh repeats this version and these
+      # configure flags for the release build: change both.
+      # Flags mirror Debian's own sqlcipher packaging
       # (salsa.debian.org debian/rules) so this build exposes the same symbol
       # set sqlx-sqlite links against (column-metadata, unlock-notify, etc.),
       # translated to this version's autosetup-based ./configure --help options.
@@ -352,9 +339,14 @@ jobs:
       # Ubuntu 24.04's apt libsqlcipher-dev (4.5.6-1build2) is not compiled with
       # SQLITE_ENABLE_FTS5, which outputs_001.sql's outputs_fts virtual table
       # requires. No FTS5-enabled PPA exists for noble, so build SQLCipher from
-      # source here instead -- CI only, local dev (Garuda/pacman, sqlcipher
-      # 4.14.0) already has FTS5 and is unaffected. Pinned to v4.14.0 to match
-      # Garuda exactly. Flags mirror Debian's own sqlcipher packaging
+      # source here instead -- CI only; local development uses the system's
+      # package. v4.14.0 is the declared LOWER BOUND (decisions.id=924): local
+      # SQLCipher is newer and need not match, new SQL is written for this older
+      # build, and a SQL change counts only once it is green here. How the
+      # shipped app links SQLCipher is items.id=1001.
+      # scripts/release/build_sqlcipher.sh repeats this version and these
+      # configure flags for the release build: change both.
+      # Flags mirror Debian's own sqlcipher packaging
       # (salsa.debian.org debian/rules) so this build exposes the same symbol
       # set sqlx-sqlite links against (column-metadata, unlock-notify, etc.),
       # translated to this version's autosetup-based ./configure --help options.
@@ -478,30 +470,3 @@ jobs:
 
       - name: Lint
         run: npm run lint
-
-
-  # Release builds — uncomment and configure before first release
-  # build-tauri:
-  #   needs: check
-  #   strategy:
-  #     fail-fast: false
-  #     matrix:
-  #       platform:
-  #         - { os: ubuntu-24.04,   target: x86_64-unknown-linux-gnu }
-  #         - { os: windows-latest, target: x86_64-pc-windows-msvc   }
-  #         - { os: macos-latest,   target: x86_64-apple-darwin       }
-  #         - { os: macos-latest,   target: aarch64-apple-darwin      }
-  #   runs-on: ${{ matrix.platform.os }}
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - name: Install Rust stable
-  #       uses: dtolnay/rust-toolchain@stable
-  #       with:
-  #         targets: ${{ matrix.platform.target }}
-  #     - name: Build frontend
-  #       run: echo "TODO: add frontend build command"
-  #     - uses: tauri-apps/tauri-action@v2
-  #       env:
-  #         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  #       with:
-  #         args: --target ${{ matrix.platform.target }}
