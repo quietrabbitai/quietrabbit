@@ -495,6 +495,21 @@ fn the_pinned_privacy_filter_source_matches_what_the_build_asks_for() {
     assert!(squeeze(rule).contains(&squeeze(PF_CMAKE_COMMANDS)));
 }
 
+/// The release job's script (items.id=1000) is the third place the build
+/// commands are written; it must run these ones.
+#[test]
+fn the_release_script_builds_privacy_filter_with_the_same_commands() {
+    let script = include_str!("../../scripts/release/build_privacy_filter.sh");
+    // Comment lines do not count: the commands have to be run.
+    let code: String = script
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let squeeze = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(squeeze(&code).contains(&squeeze(PF_CMAKE_COMMANDS)));
+}
+
 // -- items.id=984: the bundled Ollama ------------------------------------------
 
 const PIN: &str = include_str!("../../scripts/ollama/pin.json");
