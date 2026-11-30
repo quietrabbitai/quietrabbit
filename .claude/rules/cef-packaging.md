@@ -79,6 +79,22 @@ sandbox-disabling switch is the exception, which only the comparison finds.
 - A passing probe does not prove the zygote's later namespaces and seccomp
   start. Ubuntu 24.04's AppArmor restriction is not verified: items.id=985
   Pass B. The .deb install script and AppArmor profile are items.id=1002.
+- Measured on the development machine (debug build, AMD, AppArmor off,
+  156.0.8078.80): renderer processes run with seccomp 2 on every thread in
+  their own user, PID and network namespaces, and no process has
+  --no-sandbox. **The GPU process has NO seccomp filter and no namespaces of
+  its own:** Chromium logs "InitializeSandbox() called with multiple threads
+  in process gpu-process", treats it as non-fatal and goes on unsandboxed. It
+  uses the hardware Mesa driver. With --gpu-sandbox-start-early the GPU
+  process exited during initialization. The network service utility runs with
+  --service-sandbox-type=none (set by Chromium, not by QR).
+- For items.id=619: assert on the renderers (no --no-sandbox on any process;
+  /proc status Seccomp 2; ns/user and ns/pid differ from the browser's). The
+  GPU process fails that today. Renderers keep `--type=zygote` in
+  /proc/<pid>/cmdline, so do not select them by --type=renderer.
+- A script that stops the app signals the browser process only. SIGTERM to
+  every `quietrabbit` process kills the zygotes, and the browser then aborts
+  with "GPU process isn't usable".
 
 ### Layout and library path
 - The bundle settings are in tauri.linux.conf.json, which Tauri merges over
