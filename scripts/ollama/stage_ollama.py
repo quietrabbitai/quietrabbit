@@ -13,7 +13,7 @@ GPU packs (CUDA, ROCm) and the macOS MLX libraries are left out. The archive is
 accepted only if its SHA-256 equals BOTH the hash committed in pin.json and the
 entry in upstream's sha256sum.txt.
 
-Needs Python 3.12 or newer, and the `zstd` command for the Linux archive.
+Needs Python 3.11 or newer, and the `zstd` command for the Linux archive.
 Run:  python3 scripts/ollama/stage_ollama.py
 """
 
@@ -384,8 +384,8 @@ def main() -> int:
     parser.add_argument("--sums", help="use this copy of upstream's sha256sum.txt")
     parser.add_argument("--force", action="store_true", help="stage again even if up to date")
     args = parser.parse_args()
-    if sys.version_info < (3, 12):
-        print("error: Python 3.12 or newer is needed", file=sys.stderr)
+    if sys.version_info < (3, 11):
+        print("error: Python 3.11 or newer is needed", file=sys.stderr)
         return 1
     try:
         stage(args)
