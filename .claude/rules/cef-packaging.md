@@ -6,6 +6,9 @@ paths:
   - "src-tauri/build_gate.rs"
   - "src-tauri/Cargo.toml"
   - "src-tauri/tauri.linux.conf.json"
+  - "src-tauri/src/cloud_chat_gpu_pane/sandbox.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/bootstrap.rs"
+  - "src-tauri/tests/sandbox_probe.rs"
   - "scripts/cef/**"
 ---
 
@@ -35,8 +38,8 @@ Verified here by file layout and `ldd` only; a packaged run is items.id=985 and
 - Debug builds drop the bundle entry and ship no CEF. `cargo tauri dev` loads
   cargo's own copy through LD_LIBRARY_PATH. A `--debug` package is not
   supported.
-- Not shipped: chrome-sandbox and build inputs. The sandbox is items.id=647
-  (bootstrap.rs still sets no_sandbox: 1).
+- Not shipped: chrome-sandbox and build inputs. QR never ships or uses that
+  setuid helper (decisions.id=984, "The Linux sandbox" below).
 - CREDITS.html from the same CEF download ships in the stage. It does not hold
   CEF's own licence text; that and the combined notices are items.id=600.
 
@@ -48,6 +51,34 @@ DEP_CEF_DLL_WRAPPER_CEF_DIR, the directory the binary links against. A version
 adds or drops a runtime file, the release build says which: decide, then change
 the lists in cef_stage.rs, the spelled-out list in tests/cef_stage.rs and the
 one in scripts/cef/check_package.py.
+
+**Re-compare the sandbox probe and switch list with the new Chromium tag on
+every bump** (decisions.id=984): cloud_chat_gpu_pane/sandbox.rs copies
+`CanCreateProcessInNewUserNS` (sandbox/linux/services/credentials.cc), the id
+map writes (namespace_utils.cc), the selection order
+(zygote_host_impl_linux.cc) and the sandbox switch names (the two switches.cc
+files its module doc names). Last compared: 156.0.8078.80. Drift should end in
+an abort or a needless refusal, not in an unsandboxed browser; a NEW
+sandbox-disabling switch is the exception, which only the comparison finds.
+
+### The Linux sandbox (items.id=647, decisions.id=860 and 984)
+- CEF runs with no_sandbox 0 and Chromium's user-namespace sandbox only.
+  Windows and macOS keep 1 until items.id=648.
+- Chromium aborts the app when it has no usable sandbox, so initialize_cef
+  first refuses sandbox-disabling command-line switches, then runs this binary
+  as a probe (`--qr-probe-userns`, dispatched in main() before any thread).
+  Either failure leaves CEF unavailable (items.id=646); nothing turns the
+  sandbox off. The reason is logged (a release build logs only with RUST_LOG).
+- Any binary that calls initialize_cef must call dispatch_probe_mode() first;
+  without it the probe fails and CEF stays unavailable.
+- tests/sandbox_probe.rs: where the host restricts user namespaces the pass
+  case is not asserted, and without a usable bwrap the real refusal case does
+  not run; both say so on stderr. It runs both on the development machine.
+- `target/<profile>/` holds cargo's chrome-sandbox copy, not root-owned setuid.
+  If Chromium ever picked it, it would abort; the probe does not look at it.
+- A passing probe does not prove the zygote's later namespaces and seccomp
+  start. Ubuntu 24.04's AppArmor restriction is not verified: items.id=985
+  Pass B. The .deb install script and AppArmor profile are items.id=1002.
 
 ### Layout and library path
 - The bundle settings are in tauri.linux.conf.json, which Tauri merges over

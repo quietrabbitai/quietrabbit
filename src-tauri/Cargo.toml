@@ -237,7 +237,8 @@ specta-typescript = "0.0.12"
 # at least every 8 weeks and within 7 days of a Chrome fix marked exploited in
 # the wild; .github/workflows/cef-currency.yml warns when the pinned crate is
 # older than 8 weeks. After every bump re-verify the feature and switch names in
-# cloud_chat_gpu_pane/bootstrap.rs against the new libcef strings.
+# cloud_chat_gpu_pane/bootstrap.rs against the new libcef strings, and re-compare
+# cloud_chat_gpu_pane/sandbox.rs with the new Chromium tag (its module doc).
 cef = { version = "156.3.1", features = ["accelerated_osr"] }
 # items.id=996 (decisions.id=981): direct only so cargo hands build.rs the CEF
 # directory the binary links against (DEP_CEF_DLL_WRAPPER_CEF_DIR comes from this

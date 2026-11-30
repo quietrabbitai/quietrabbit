@@ -48,7 +48,8 @@ pub const REQUIRED_LOCALE: &str = "en-US.pak";
 /// drops languages. More is fine.
 pub const MIN_LOCALES: usize = 220;
 /// What the distribution also holds and QR does not ship: build inputs, and
-/// the SUID sandbox helper (items.id=647 owns the sandbox).
+/// the SUID sandbox helper (QR uses the user-namespace sandbox only,
+/// decisions.id=984).
 pub const NOT_SHIPPED: [&str; 6] = [
     "chrome-sandbox",
     "CMakeLists.txt",
