@@ -1,0 +1,302 @@
+# Quiet Rabbit -- Linux release build (items.id=1000, decisions.id=980)
+#
+# Builds the app, the Privacy Filter ggml libraries and the .deb, .rpm and
+# AppImage in a debian:12 container (glibc floor 2.36), with the pinned Ollama
+# and CEF, and checks them. The test jobs (tauri-ci.yml) stay on ubuntu-24.04.
+#
+# FROM A TAG ONLY. linux-dryrun-N is a dry run; vX.Y.Z is a release and is
+# refused until .github/scripts/release-guards.sh says nothing blocks one.
+#
+# THIS WORKFLOW CREATES NO RELEASE AND PUBLISHES NO PACKAGE. The token can only
+# read, and there is no secret. The one artifact holds the check reports and
+# SHA256SUMS for one day; the packages are not uploaded. Publishing the
+# checksums with release artifacts is items.id=1003, signing items.id=987.
+# Linux is unsigned for R1.
+#
+# NOT YET INSTALLABLE: the binary needs the SQLCipher built here, which the
+# .deb and .rpm do not carry (static linking is items.id=1001).
+
+name: Linux release
+
+on:
+  push:
+    tags:
+      - "linux-dryrun-*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+env:
+  # Must equal rust-toolchain.toml and tauri-ci.yml (the guards check the first).
+  CI_RUST_TOOLCHAIN: "1.97.1"
+  # The bundler this version contains is what the pinned AppImage tools were
+  # chosen for: scripts/release/appimage_tools.json.
+  TAURI_CLI_VERSION: "2.11.2"
+  CARGO_TERM_COLOR: never
+  # Debian 12 package names. The last two lines are what libcef.so needs at
+  # link time; libgirepository1.0-dev and libglib2.0-dev-bin are for the
+  # AppImage's GTK plugin.
+  APT_PACKAGES: >-
+    ca-certificates curl git build-essential dpkg-dev pkg-config cmake
+    ninja-build binutils file wget xz-utils zstd python3 libarchive-tools
+    bubblewrap util-linux xdg-utils tcl
+    libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
+    librsvg2-dev librsvg2-common libssl-dev libxdo-dev
+    libgirepository1.0-dev libglib2.0-dev-bin glib-networking
+    libglib2.0-0 libnspr4 libnss3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0
+    libdbus-1-3 libcups2 libx11-6 libxcomposite1 libxdamage1 libxext6
+    libxfixes3 libxrandr2 libxcb1 libgbm1 libexpat1 libxkbcommon0 libcairo2
+    libpango-1.0-0 libudev1 libasound2
+
+jobs:
+  linux-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    container:
+      # debian:12, the multi-platform index digest read on 2026-11-29.
+      image: debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+      # bwrap (both package checks) and `unshare --net` (bundling offline) need
+      # these. Third-party build scripts run with them too: acceptable only
+      # while this job has no secret and a read-only token. Add neither.
+      options: --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+    defaults:
+      run:
+        shell: bash
+    # No caches anywhere: a release build starts clean.
+    steps:
+      # git comes first, so that the checkout below is a real clone.
+      - name: Install Debian packages
+        timeout-minutes: 20
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          read -ra packages <<< "$APT_PACKAGES"
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y "${packages[@]}"
+
+      # A container that cannot do these fails here, not an hour in.
+      - name: Check the container can isolate
+        run: |
+          bwrap --dev-bind / / --tmpfs /mnt true
+          unshare --net true
+          ldd --version | head -n 1
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag
+        id: tag
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          .github/scripts/release-guards.sh check
+
+      - name: Working directories (outside the repo)
+        run: |
+          work="$RUNNER_TEMP/qr-release"
+          mkdir -p "$work/reports"
+          {
+            echo "WORK=$work"
+            echo "REPORTS=$work/reports"
+          } >> "$GITHUB_ENV"
+
+      # Every check proves it can fail before the long build relies on it.
+      - name: Self-tests of the guards and checks
+        run: |
+          {
+            .github/scripts/release-guards.sh self-test
+            python3 scripts/release/fetch_appimage_tools.py --self-test --work-dir "$WORK/selftest-fetch"
+            python3 scripts/release/check_glibc.py --self-test --work-dir "$WORK/selftest-glibc"
+            python3 scripts/cef/check_package.py --self-test --work-dir "$WORK/selftest-cef"
+            python3 scripts/ggml/check_package.py --self-test --work-dir "$WORK/selftest-ggml"
+          } 2>&1 | tee "$REPORTS/self-tests.txt"
+          rm -rf "$WORK"/selftest-*
+
+      - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-29
+        with:
+          toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
+
+      - name: Install Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - name: Install the pinned tauri-cli
+        run: cargo install tauri-cli --version "$TAURI_CLI_VERSION" --locked
+
+      # Debian 12's SQLCipher is 3.4.1. ldconfig puts the built one on the
+      # loader's default path in this container, so that the package checks'
+      # `ldd`, with an empty environment, finds it for the .deb and .rpm too.
+      # That therefore does not show a package carries it (items.id=1001).
+      - name: Build SQLCipher
+        run: |
+          prefix="$WORK/sqlcipher"
+          scripts/release/build_sqlcipher.sh "$prefix"
+          echo "$prefix/lib" > /etc/ld.so.conf.d/qr-sqlcipher.conf
+          ldconfig
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Build privacy-filter.cpp and its ggml libraries
+        run: |
+          scripts/release/build_privacy_filter.sh "$WORK/privacy-filter.cpp"
+          echo "PRIVACY_FILTER_LIB_DIR=$WORK/privacy-filter.cpp/build/release-portable" >> "$GITHUB_ENV"
+          df -h /
+
+      - name: Stage the pinned Ollama
+        run: python3 scripts/ollama/stage_ollama.py
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      # Only the release_ tests, never the whole release suite (items.id=618).
+      # The variable is for this step alone: with it set, the backend directory
+      # test fails if its debug-only gate is ever lost.
+      - name: Release tests
+        working-directory: src-tauri
+        env:
+          PRIVACY_FILTER_BACKEND_DIR_DEV: /nonexistent/release-test
+        run: |
+          LD_LIBRARY_PATH="$PRIVACY_FILTER_LIB_DIR/ggml/src" \
+            cargo test --release --lib -- release_ 2>&1 | tee "$REPORTS/release-tests.txt"
+          # A filter that matches nothing also passes.
+          grep -qE '^test result: ok\. [1-9][0-9]* passed' "$REPORTS/release-tests.txt"
+          df -h /
+
+      # A dry run uses the placeholder icon for this one run: bundle.icon is
+      # empty until items.id=654, and the AppImage needs a square one. A release
+      # tag gets no override, and the guards require a real icon.
+      - name: Build the app
+        env:
+          KIND: ${{ steps.tag.outputs.kind }}
+        run: |
+          override=()
+          if [ "$KIND" = dryrun ]; then
+            override=(--config '{"bundle":{"icon":["icons/icon.png"]}}')
+          fi
+          cargo tauri build --no-bundle "${override[@]}"
+          df -h /
+
+      # Before the bundler runs: it rewrites three bytes of linuxdeploy, and
+      # downloads whatever its cache lacks.
+      - name: Fetch and verify the AppImage tools
+        run: python3 scripts/release/fetch_appimage_tools.py --dest "$WORK/cache/tauri"
+
+      # With no network, so nothing unpinned can be fetched. LD_LIBRARY_PATH:
+      # linuxdeploy otherwise stops on Ollama's vulkan/libggml-vulkan.so, whose
+      # libggml-base is one directory up. NO_STRIP keeps linuxdeploy from
+      # rewriting libraries, the hash-pinned Ollama ones among them.
+      # If the AppImage cannot be built with CEF, that goes to Jason
+      # (decisions.id=980 point 3): do not drop it here.
+      - name: Bundle the .deb, .rpm and AppImage, offline
+        id: bundle
+        env:
+          KIND: ${{ steps.tag.outputs.kind }}
+        run: |
+          override=()
+          if [ "$KIND" = dryrun ]; then
+            override=(--config '{"bundle":{"icon":["icons/icon.png"]}}')
+          fi
+          export XDG_CACHE_HOME="$WORK/cache"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/src-tauri/resources/ollama/lib/ollama"
+          export NO_STRIP=true
+          export LDAI_RUNTIME_FILE="$XDG_CACHE_HOME/tauri/runtime-x86_64"
+          export CARGO_NET_OFFLINE=true
+          unshare --net cargo tauri bundle --verbose --bundles deb,rpm,appimage "${override[@]}" \
+            2>&1 | tee "$REPORTS/bundle.txt"
+          df -h /
+
+      # The checks run on whatever was built, so one run shows every problem;
+      # a failed bundle step keeps the job red.
+      - name: List the packages
+        id: packages
+        if: ${{ !cancelled() && steps.bundle.conclusion != 'skipped' }}
+        run: |
+          bundle=src-tauri/target/release/bundle
+          shopt -s nullglob
+          found=("$PWD/$bundle"/deb/*.deb "$PWD/$bundle"/rpm/*.rpm "$PWD/$bundle"/appimage/*.AppImage)
+          if [ "${#found[@]}" -gt 0 ]; then
+            printf '%s\n' "${found[@]}" | tee "$WORK/packages.txt"
+          fi
+          echo "count=${#found[@]}" >> "$GITHUB_OUTPUT"
+
+      - name: Check CEF in the packages
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          mapfile -t packages < "$WORK/packages.txt"
+          python3 scripts/cef/check_package.py --work-dir "$WORK/check-cef" "${packages[@]}" \
+            2>&1 | tee "$REPORTS/check-cef.txt"
+
+      - name: Check the ggml libraries in the packages
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          rm -rf "$WORK/check-cef"
+          mapfile -t packages < "$WORK/packages.txt"
+          python3 scripts/ggml/check_package.py --work-dir "$WORK/check-ggml" \
+            --pf-lib-dir "$PRIVACY_FILTER_LIB_DIR" "${packages[@]}" \
+            2>&1 | tee "$REPORTS/check-ggml.txt"
+
+      - name: Check glibc and libstdc++ versions in the packages
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          rm -rf "$WORK/check-ggml"
+          mapfile -t packages < "$WORK/packages.txt"
+          python3 scripts/release/check_glibc.py --work-dir "$WORK/check-glibc" "${packages[@]}" \
+            2>&1 | tee "$REPORTS/check-glibc.txt"
+          rm -rf "$WORK/check-glibc"
+
+      - name: Checksums, sizes and versions
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          mapfile -t packages < "$WORK/packages.txt"
+          for package in "${packages[@]}"; do
+            (cd "$(dirname "$package")" && sha256sum "$(basename "$package")")
+          done | tee "$REPORTS/SHA256SUMS"
+          {
+            echo "commit $(git rev-parse HEAD)  ref $GITHUB_REF"
+            echo
+            echo "package bytes"
+            for package in "${packages[@]}"; do
+              stat -c '%s  %n' "$package" | sed "s|$(dirname "$package")/||"
+            done
+            echo
+            rustc --version
+            cargo tauri --version
+            echo "node $(node --version)"
+            dpkg-query -W -f='${Package} ${Version}\n' libc6 libstdc++6 g++ cmake ninja-build binutils \
+              libwebkit2gtk-4.1-0 libgtk-3-0 libssl3 python3 bubblewrap
+          } > "$REPORTS/versions.txt"
+          {
+            echo '### Packages'
+            echo '```'
+            cat "$REPORTS/SHA256SUMS" "$REPORTS/versions.txt"
+            if [ -f "$REPORTS/check-glibc.txt" ]; then
+              grep -E '^(==|limits)|note: |PASS$|FAIL$' "$REPORTS/check-glibc.txt"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require all three packages
+        if: ${{ !cancelled() && steps.bundle.conclusion != 'skipped' }}
+        env:
+          COUNT: ${{ steps.packages.outputs.count }}
+        run: |
+          for kind in deb rpm AppImage; do
+            grep -q "\.$kind\$" "$WORK/packages.txt" || { echo "::error::no .$kind was built"; exit 1; }
+          done
+          [ "$COUNT" = 3 ] || { echo "::error::expected 3 packages, found $COUNT"; exit 1; }
+
+      # Reports and checksums only. Never add a package to this path: the repo
+      # is public, and signed-in GitHub users can download its artifacts.
+      - name: Keep the reports and SHA256SUMS for one day
+        if: ${{ !cancelled() && env.REPORTS != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-release-reports
+          path: ${{ env.REPORTS }}
+          retention-days: 1
+          if-no-files-found: warn
