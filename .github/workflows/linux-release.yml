@@ -13,8 +13,11 @@
 # checksums with release artifacts is items.id=1003, signing items.id=987.
 # Linux is unsigned for R1.
 #
-# NOT YET INSTALLABLE: the binary needs the SQLCipher built here, which the
-# .deb and .rpm do not carry (static linking is items.id=1001).
+# NOT FOR USE: the binary needs the SQLCipher built here, installed under plain
+# SQLite's name (libsqlite3.so), which the .deb and .rpm do not carry. Without
+# a libsqlite3.so on the system the app will not start; with a plain SQLite
+# present a database could be created unencrypted (inferred from build logs,
+# not tested). Static linking and the library check are items.id=1001.
 
 name: Linux release
 
@@ -112,6 +115,7 @@ jobs:
             .github/scripts/release-guards.sh self-test
             python3 scripts/release/fetch_appimage_tools.py --self-test --work-dir "$WORK/selftest-fetch"
             python3 scripts/release/check_glibc.py --self-test --work-dir "$WORK/selftest-glibc"
+            python3 scripts/release/check_ollama_files.py --self-test --work-dir "$WORK/selftest-ollama"
             python3 scripts/cef/check_package.py --self-test --work-dir "$WORK/selftest-cef"
             python3 scripts/ggml/check_package.py --self-test --work-dir "$WORK/selftest-ggml"
           } 2>&1 | tee "$REPORTS/self-tests.txt"
@@ -130,10 +134,15 @@ jobs:
       - name: Install the pinned tauri-cli
         run: cargo install tauri-cli --version "$TAURI_CLI_VERSION" --locked
 
-      # Debian 12's SQLCipher is 3.4.1. ldconfig puts the built one on the
-      # loader's default path in this container, so that the package checks'
-      # `ldd`, with an empty environment, finds it for the .deb and .rpm too.
-      # That therefore does not show a package carries it (items.id=1001).
+      # Debian 12's SQLCipher is 3.4.1. The one built here has plain SQLite's
+      # name, libsqlite3.so, and the binary asks for it by that name. ldconfig
+      # puts it on the loader's default path in this container, so that the
+      # package checks' `ldd`, with an empty environment, finds it for the .deb
+      # and .rpm too. That therefore does not show a package carries it, and
+      # those two do not: without a libsqlite3.so on a user's system the app
+      # will not start, and with a plain SQLite present a database could be
+      # created unencrypted (inferred from build logs, not tested). Static
+      # linking and the library check are items.id=1001.
       - name: Build SQLCipher
         run: |
           prefix="$WORK/sqlcipher"
@@ -190,8 +199,10 @@ jobs:
 
       # With no network, so nothing unpinned can be fetched. LD_LIBRARY_PATH:
       # linuxdeploy otherwise stops on Ollama's vulkan/libggml-vulkan.so, whose
-      # libggml-base is one directory up. NO_STRIP keeps linuxdeploy from
-      # rewriting libraries, the hash-pinned Ollama ones among them.
+      # libggml-base is one directory up. NO_STRIP stops linuxdeploy stripping
+      # the files it handles, and nothing else: it still sets library search
+      # paths, on Ollama's files too. What verifies the shipped Ollama files is
+      # check_ollama_files.py, in its own step below.
       # If the AppImage cannot be built with CEF, that goes to Jason
       # (decisions.id=980 point 3): do not drop it here.
       - name: Bundle the .deb, .rpm and AppImage, offline
@@ -250,6 +261,16 @@ jobs:
           python3 scripts/release/check_glibc.py --work-dir "$WORK/check-glibc" "${packages[@]}" \
             2>&1 | tee "$REPORTS/check-glibc.txt"
           rm -rf "$WORK/check-glibc"
+
+      # Against the tree stage_ollama.py staged and verified above
+      # (decisions.id=977).
+      - name: Check the Ollama files in the packages
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          mapfile -t packages < "$WORK/packages.txt"
+          python3 scripts/release/check_ollama_files.py --work-dir "$WORK/check-ollama" "${packages[@]}" \
+            2>&1 | tee "$REPORTS/check-ollama.txt"
+          rm -rf "$WORK/check-ollama"
 
       - name: Checksums, sizes and versions
         if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}

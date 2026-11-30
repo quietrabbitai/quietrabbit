@@ -15,7 +15,7 @@ set -euo pipefail
 
 # Each of these stops a release tag. Whoever resolves one removes its line.
 RELEASE_BLOCKERS=(
-  "items.id=1001: SQLCipher and OpenSSL are not linked statically"
+  "items.id=1001: SQLCipher and OpenSSL are not linked statically, and the release binary is not checked for a libsqlite3 dependency or at runtime for SQLCipher"
   "items.id=1002: package metadata and declared dependencies are not complete"
   "no decision yet on distributing the AppImage, which carries Debian 12's WebKitGTK (no security support since 2026-04-28, DSA-6232-1)"
 )
