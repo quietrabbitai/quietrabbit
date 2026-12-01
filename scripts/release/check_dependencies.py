@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Checks what the Linux packages declare against what their files need.
+
+items.id=1002, decisions.id=980 point 6. The one home of the declarations is
+linux_dependencies.json; tauri.linux.conf.json is rendered from it.
+
+--config (no package, runs on every push): the merged Tauri configuration
+declares exactly the table's lists. --write renders them into
+tauri.linux.conf.json.
+
+With packages (the Linux release job): for the .deb and the .rpm it reads every
+ELF file in the unpacked package. A NEEDED name counts as shipped only when a
+file of that name is on THAT FILE'S OWN search path ($ORIGIN entries of its
+RUNPATH), apart from the table's loaded_by_parent entries. A name match anywhere
+in the package would not do: CEF ships a libvulkan.so.1 that Ollama's Vulkan
+library cannot reach. It FAILS on:
+
+1. a system NEEDED with no table row;
+2. a table row that no file in the package needs;
+3. a .deb Depends/Recommends or .rpm requires/recommends that is not exactly the
+   table plus what tauri-cli injects;
+4. anything it cannot read.
+
+--debian-host (in the debian:12 release container, whose libraries the table's
+first Debian names describe): the package that owns each system library there is
+one the row names, and apt accepts the whole Depends line.
+
+An AppImage declares nothing and is skipped.
+
+WHAT IT DOES NOT SHOW: that a clean system installs the package or that the app
+starts (items.id=985); libraries loaded by name at run time, which only the
+table's by-name entries cover; that the Ubuntu or Fedora names resolve.
+
+Needs Linux, readelf and bsdtar; rpm for an .rpm (and gcc for the self-test).
+
+Run:
+    python3 scripts/release/check_dependencies.py --config [--write]
+    python3 scripts/release/check_dependencies.py --work-dir <new dir> [--debian-host] <package>...
+    python3 scripts/release/check_dependencies.py --work-dir <dir> --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # no __pycache__ in the repo
+
+
+def _load(name: str, relative: str):
+    """A sibling check, loaded by path."""
+    path = Path(__file__).resolve().parents[1] / relative
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# The packages' one unpacker and readelf's one reader.
+cef = _load("qr_cef_check_package", "cef/check_package.py")
+elf = _load("qr_check_crypto_linkage", "release/check_crypto_linkage.py")
+
+REPO = Path(__file__).resolve().parents[2]
+TABLE = Path(__file__).resolve().parent / "linux_dependencies.json"
+BASE_CONFIG = REPO / "src-tauri/tauri.conf.json"
+LINUX_CONFIG = REPO / "src-tauri/tauri.linux.conf.json"
+RPM_SUFFIX = "()(64bit)"
+
+
+class Unreadable(Exception):
+    pass
+
+
+def load_table(path: Path = TABLE) -> dict:
+    table = json.loads(path.read_text())
+    names = [s for row in table["libraries"] for s in row["sonames"]]
+    repeated = sorted({n for n in names if names.count(n) > 1})
+    if repeated:
+        raise SystemExit(f"{path.name}: sonames in more than one row: {repeated}")
+    return table
+
+
+def unique(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def render(table: dict) -> dict[str, dict[str, list[str]]]:
+    """What tauri.linux.conf.json must say."""
+    sonames = [s for row in table["libraries"] for s in row["sonames"]]
+    return {
+        "deb": {
+            "depends": unique([row["deb"] for row in table["libraries"]]),
+            "recommends": [row["deb"] for row in table["recommends"]],
+        },
+        "rpm": {
+            "depends": table["rpm_floors"]
+            + [s + RPM_SUFFIX for s in sonames]
+            + [row["requires"] for row in table["rpm_by_name"]],
+            "recommends": [row["rpm"] for row in table["recommends"]],
+        },
+    }
+
+
+def declared(table: dict, kind: str) -> dict[str, set[str]]:
+    """What a built package must declare: the table plus tauri-cli's own."""
+    wanted = render(table)[kind]
+    return {
+        "depends": set(wanted["depends"]) | set(table["bundler_injected"][kind]),
+        "recommends": set(wanted["recommends"]),
+    }
+
+
+# -- the Tauri configuration -------------------------------------------------
+
+
+def merge(base, over):
+    """JSON merge patch (RFC 7396), which Tauri applies to a platform file."""
+    if not isinstance(over, dict):
+        return copy.deepcopy(over)
+    result = copy.deepcopy(base) if isinstance(base, dict) else {}
+    for key, value in over.items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = merge(result.get(key), value)
+    return result
+
+
+def merged_config(base: Path, linux: Path) -> dict:
+    return merge(json.loads(base.read_text()), json.loads(linux.read_text()))
+
+
+def compare(label: str, found: set[str], wanted: set[str]) -> list[str]:
+    problems = [f"{label}: missing {name!r}" for name in sorted(wanted - found)]
+    return problems + [f"{label}: not in the table {name!r}" for name in sorted(found - wanted)]
+
+
+def check_config(config: dict, table: dict) -> list[str]:
+    problems = []
+    linux = config.get("bundle", {}).get("linux", {})
+    for kind, lists in render(table).items():
+        for field, wanted in lists.items():
+            found = linux.get(kind, {}).get(field) or []
+            label = f"bundle.linux.{kind}.{field}"
+            problems += compare(label, set(found), set(wanted))
+            if set(found) == set(wanted) and found != wanted:
+                problems.append(f"{label}: not in the table's order or repeats an entry")
+    return problems
+
+
+def write_config(path: Path, table: dict) -> None:
+    config = json.loads(path.read_text())
+    linux = config.setdefault("bundle", {}).setdefault("linux", {})
+    for kind, lists in render(table).items():
+        linux.setdefault(kind, {}).update(lists)
+    path.write_text(json.dumps(config, indent=2) + "\n")
+
+
+# -- the files in a package --------------------------------------------------
+
+
+def is_elf(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as handle:
+        return handle.read(4) == b"\x7fELF"
+
+
+def dynamic_entries(path: Path) -> tuple[list[str], list[str]]:
+    """(NEEDED names, RUNPATH or RPATH entries) of one ELF file."""
+    # Not elf.readelf: on a cut file readelf says "no dynamic section", exits 0
+    # and reports the damage on stderr only, which would read as "needs nothing".
+    result = subprocess.run(
+        ["readelf", "-d", "--wide", str(path)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    if result.returncode != 0 or "readelf: Error" in result.stderr:
+        raise Unreadable(f"{path.name}: readelf: {result.stderr.strip()[:300]}")
+    output = result.stdout
+    if "There is no dynamic section in this file" in output:
+        return [], []
+    try:
+        needed = elf.parse_needed(output)
+    except elf.Unreadable as error:
+        raise Unreadable(f"{path.name}: {error}") from error
+    search = re.findall(r"\((?:RUNPATH|RPATH)\)\s+Library r(?:un)?path: \[(.*)\]\s*$", output, re.M)
+    return needed, [entry for value in search for entry in value.split(":")]
+
+
+def shipped_for(tree: Path, user: Path, name: str, search: list[str]) -> bool:
+    """Whether `user`'s own $ORIGIN search entries reach a packaged `name`."""
+    for entry in search:
+        for token in ("$ORIGIN", "${ORIGIN}"):
+            if entry == token or entry.startswith(token + "/"):
+                found = Path(os.path.normpath(f"{user.parent}{entry[len(token):]}")) / name
+                if found.is_file() and found.resolve().is_relative_to(tree.resolve()):
+                    return True
+    return False
+
+
+def system_needs(tree: Path, table: dict) -> tuple[dict[str, list[str]], int]:
+    """(system soname -> the packaged files that NEED it, ELF files read)."""
+    parents = {(row["file"], row["soname"]) for row in table["loaded_by_parent"]}
+    needs: dict[str, list[str]] = {}
+    count = 0
+    for path in sorted(tree.rglob("*")):
+        if not is_elf(path):
+            continue
+        count += 1
+        relative = path.relative_to(tree).as_posix()
+        needed, search = dynamic_entries(path)
+        for name in needed:
+            if (relative, name) in parents or shipped_for(tree, path, name, search):
+                continue
+            needs.setdefault(name, []).append(relative)
+    return needs, count
+
+
+def judge_needs(needs: dict[str, list[str]], table: dict) -> list[str]:
+    rows = {s for row in table["libraries"] for s in row["sonames"]}
+    problems = [
+        f"NEEDED {name} has no table row (needed by {', '.join(needs[name][:3])})"
+        for name in sorted(set(needs) - rows)
+    ]
+    return problems + [
+        f"table row {name} is needed by no file in the package"
+        for name in sorted(rows - set(needs))
+    ]
+
+
+# -- what a package declares -------------------------------------------------
+
+
+def parse_control(text: str) -> dict[str, str]:
+    """The fields of a Debian control file; continuation lines are kept."""
+    fields: dict[str, str] = {}
+    key = None
+    for line in text.splitlines():
+        if line[:1] in (" ", "\t"):
+            if key is None:
+                raise Unreadable(f"control file: unreadable line {line!r}")
+            fields[key] += "\n" + line.strip()
+        elif line.strip():
+            key, sep, value = line.partition(":")
+            if not sep or key in fields:
+                raise Unreadable(f"control file: unreadable line {line!r}")
+            fields[key] = value.strip()
+    return fields
+
+
+def relations(value: str) -> set[str]:
+    return {part.strip() for part in value.split(",") if part.strip()}
+
+
+def deb_control_dir(package: Path, into: Path) -> Path:
+    """The control members, from the .deb that cef.unpack() unpacked."""
+    members = list((into / "outer").glob("control.tar*"))
+    if len(members) != 1:
+        raise Unreadable(f"{package.name}: expected one control.tar, found {len(members)}")
+    control = into / "control"
+    control.mkdir()
+    subprocess.run(["bsdtar", "-xf", str(members[0]), "-C", str(control)], check=True)
+    return control
+
+
+def rpm_query(package: Path, options: list[str]) -> str:
+    try:
+        result = subprocess.run(
+            ["rpm", "-qp", *options, str(package)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except OSError as error:
+        raise Unreadable(f"rpm could not be run: {error}") from error
+    if result.returncode != 0:
+        raise Unreadable(f"rpm -qp {' '.join(options)} failed: {result.stderr.strip()[:300]}")
+    return result.stdout
+
+
+def rpm_relations(output: str) -> set[str]:
+    """`rpm -qp --requires` lines, less rpm's own feature requirements."""
+    lines = (line.strip() for line in output.splitlines())
+    return {line for line in lines if line and not line.startswith("rpmlib(")}
+
+
+def package_declarations(package: Path, into: Path, kind: str) -> dict[str, set[str]]:
+    if kind == "deb":
+        control = deb_control_dir(package, into) / "control"
+        fields = parse_control(control.read_text())
+        return {
+            "depends": relations(fields.get("Depends", "")),
+            "recommends": relations(fields.get("Recommends", "")),
+        }
+    return {
+        "depends": rpm_relations(rpm_query(package, ["--requires"])),
+        "recommends": rpm_relations(rpm_query(package, ["--recommends"])),
+    }
+
+
+def check_declarations(found: dict[str, set[str]], table: dict, kind: str) -> list[str]:
+    wanted = declared(table, kind)
+    return [p for field in wanted for p in compare(field, found[field], wanted[field])]
+
+
+# -- the Debian release host -------------------------------------------------
+
+
+def clause_names(clause: str) -> list[str]:
+    """'a (>= 1) | b' -> ['a', 'b']."""
+    return [part.split("(")[0].strip() for part in clause.split("|")]
+
+
+def host_library(name: str, cache: str) -> str | None:
+    for line in cache.splitlines():
+        parts = line.split()
+        if parts and parts[0] == name and "x86-64" in line:
+            return parts[-1]
+    return None
+
+
+def host_owner(path: str) -> str | None:
+    """The package that owns `path`, also under its pre-merged-/usr name."""
+    candidates = [path, os.path.realpath(path)]
+    candidates += [c.removeprefix("/usr") for c in candidates if c.startswith("/usr/")]
+    for candidate in unique(candidates):
+        result = subprocess.run(["dpkg", "-S", candidate], capture_output=True, text=True)
+        if result.returncode == 0:
+            return result.stdout.split(":", 1)[0].strip()
+    return None
+
+
+def judge_owners(owners: dict[str, str | None], table: dict) -> list[str]:
+    problems = []
+    for row in table["libraries"]:
+        for soname in row["sonames"]:
+            if soname not in owners:
+                continue
+            if owners[soname] not in clause_names(row["deb"]):
+                problems.append(
+                    f"{soname}: this host's owner is {owners[soname]}, the row says {row['deb']}"
+                )
+    return problems
+
+
+def check_debian_host(sonames: list[str], depends: set[str], table: dict) -> list[str]:
+    cache = subprocess.run(
+        ["/sbin/ldconfig", "-p"], capture_output=True, text=True, check=True
+    ).stdout
+    rows = {s for row in table["libraries"] for s in row["sonames"]}
+    owners = {}
+    for soname in sorted(set(sonames) & rows):
+        path = host_library(soname, cache)
+        owners[soname] = host_owner(path) if path else None
+    problems = judge_owners(owners, table)
+    simulated = subprocess.run(
+        ["apt-get", "satisfy", "--simulate", ", ".join(sorted(depends))],
+        capture_output=True,
+        text=True,
+    )
+    if simulated.returncode != 0:
+        problems.append(f"apt cannot satisfy Depends: {simulated.stderr.strip()[:400]}")
+    return problems
+
+
+# -- one package -------------------------------------------------------------
+
+
+def report(label: str, notes: list[str], problems: list[str]) -> None:
+    print(f"\n== {label}")
+    for note in notes:
+        print(f"   note: {note}")
+    for problem in problems:
+        print(f"   PROBLEM: {problem}")
+    print(f"   {'FAIL' if problems else 'PASS'}  ({len(problems)} problem(s))")
+
+
+def check_package(
+    package: Path, work: Path, table: dict, debian_host: bool
+) -> tuple[list[str], list[str]]:
+    kind = cef.kind_of(package)
+    into = Path(tempfile.mkdtemp(prefix=f"{kind}-", dir=work))
+    cef.unpack(package, into)
+    try:
+        needs, files = system_needs(into / "tree", table)
+        found = package_declarations(package, into, kind)
+    except Unreadable as error:
+        return [], [str(error)]
+    notes = [f"ELF files: {files}; system libraries needed: {len(needs)}"]
+    problems = [] if (into / "tree" / cef.BINARY).is_file() else [f"no {cef.BINARY}"]
+    problems += judge_needs(needs, table)
+    problems += check_declarations(found, table, kind)
+    if debian_host and kind == "deb":
+        problems += check_debian_host(list(needs), found["depends"], table)
+        notes.append("owners and Depends checked against this host")
+    return notes, problems
+
+
+# -- self-test ---------------------------------------------------------------
+
+
+def self_test(work: Path) -> int:
+    root = Path(tempfile.mkdtemp(prefix="selftest-", dir=work))
+    failures = 0
+    cases = 0
+
+    def expect(label: str, problems: list[str], wanted: str | None) -> None:
+        """A pass says nothing; a failing case has exactly its one problem."""
+        nonlocal failures, cases
+        cases += 1
+        ok = not problems if wanted is None else len(problems) == 1 and wanted in problems[0]
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {label}" + ("" if ok else f": {problems}"))
+
+    # Real ELF files: a program, a library beside it, and one it cannot reach.
+    src = root / "src"
+    src.mkdir()
+    (src / "lib.c").write_text("int qr_one(void) { return 1; }\n")
+    (src / "main.c").write_text("int qr_one(void); int main(void) { return !qr_one(); }\n")
+
+    def gcc(*args: str) -> None:
+        subprocess.run(["gcc", *args], check=True, cwd=src)
+
+    gcc("-shared", "-fPIC", "lib.c", "-o", "libqrdep.so.1", "-Wl,-soname,libqrdep.so.1")
+
+    def tree(name: str, rpath: str | None, library_dir: str) -> Path:
+        base = root / name
+        (base / "usr/bin").mkdir(parents=True)
+        (base / library_dir).mkdir(parents=True, exist_ok=True)
+        (base / library_dir / "libqrdep.so.1").write_bytes((src / "libqrdep.so.1").read_bytes())
+        flags = ["-Wl,--enable-new-dtags", f"-Wl,-rpath,{rpath}"] if rpath else []
+        gcc("main.c", "libqrdep.so.1", "-o", str(base / cef.BINARY), *flags)
+        return base
+
+    table = {
+        "libraries": [{"deb": "libc6 (>= 2.36)", "sonames": ["libc.so.6"]}],
+        "rpm_floors": ["floor(64bit)"],
+        "rpm_by_name": [{"requires": "byname()(64bit)"}],
+        "recommends": [{"deb": "rec-d", "rpm": "rec-r"}],
+        "bundler_injected": {"deb": ["inj-d"], "rpm": ["inj-r"]},
+        "loaded_by_parent": [],
+    }
+
+    def needs_of(base: Path, using: dict = table) -> list[str]:
+        needs, _ = system_needs(base, using)
+        return judge_needs({n: f for n, f in needs.items() if not n.startswith("ld-linux")}, using)
+
+    good = tree("reached", "$ORIGIN/../lib/q r", "usr/lib/q r")
+    expect("a library on the user's own search path is shipped", needs_of(good), None)
+    expect(
+        "the same library off its search path is a system need",
+        needs_of(tree("elsewhere", "$ORIGIN/../lib/q r", "usr/lib/other")),
+        "NEEDED libqrdep.so.1 has no table row",
+    )
+    expect(
+        "a user with no search path reaches nothing",
+        needs_of(tree("nopath", None, "usr/bin")),
+        "NEEDED libqrdep.so.1 has no table row",
+    )
+    expect(
+        "an absolute search entry is not a shipped one",
+        needs_of(tree("absolute", str(src), "usr/lib/other")),
+        "NEEDED libqrdep.so.1 has no table row",
+    )
+    parent = dict(table, loaded_by_parent=[{"file": cef.BINARY, "soname": "libqrdep.so.1"}])
+    expect(
+        "a loaded_by_parent entry covers its one file",
+        needs_of(root / "nopath", parent),
+        None,
+    )
+    other = dict(table, loaded_by_parent=[{"file": "usr/bin/x", "soname": "libqrdep.so.1"}])
+    expect(
+        "and no other file",
+        needs_of(root / "nopath", other),
+        "NEEDED libqrdep.so.1 has no table row",
+    )
+    stale = dict(
+        table,
+        libraries=table["libraries"] + [{"deb": "gone", "sonames": ["libgone.so.1"]}],
+    )
+    expect(
+        "a row nothing needs", needs_of(good, stale), "libgone.so.1 is needed by no file"
+    )
+    broken = root / "broken"
+    (broken / "usr/bin").mkdir(parents=True)
+    (broken / "usr/bin/cut").write_bytes((good / cef.BINARY).read_bytes()[:100])
+    try:
+        system_needs(broken, table)
+        expect("a truncated ELF file is unreadable", ["accepted"], None)
+    except Unreadable:
+        expect("a truncated ELF file is unreadable", [], None)
+
+    control = (
+        "Package: p\nDepends: libc6 (>= 2.36), inj-d\nRecommends: rec-d\nDescription: s\n l\n"
+    )
+    fields = parse_control(control)
+    found = {k: relations(fields[k.capitalize()]) for k in ("depends", "recommends")}
+    expect("a deb declaring the table passes", check_declarations(found, table, "deb"), None)
+    expect(
+        "a missing deb dependency",
+        check_declarations(dict(found, depends={"inj-d"}), table, "deb"),
+        "depends: missing 'libc6 (>= 2.36)'",
+    )
+    expect(
+        "a deb dependency from nowhere",
+        check_declarations(dict(found, depends=found["depends"] | {"x"}), table, "deb"),
+        "depends: not in the table 'x'",
+    )
+    expect(
+        "a missing recommends",
+        check_declarations(dict(found, recommends=set()), table, "deb"),
+        "recommends: missing 'rec-d'",
+    )
+    requires = rpm_relations(
+        "rpmlib(FileDigests) <= 4.6.0-1\nfloor(64bit)\nlibc.so.6()(64bit)\n"
+        "byname()(64bit)\ninj-r\ninj-r\n"
+    )
+    rpm_found = {"depends": requires, "recommends": {"rec-r"}}
+    expect("an rpm declaring the table passes", check_declarations(rpm_found, table, "rpm"), None)
+    expect(
+        "an rpm without its floor",
+        check_declarations(
+            dict(rpm_found, depends=requires - {"floor(64bit)"}), table, "rpm"
+        ),
+        "depends: missing 'floor(64bit)'",
+    )
+
+    row = {"libraries": [{"deb": "a (>= 1) | b", "sonames": ["liba.so"]}]}
+    expect("either alternative may own a library", judge_owners({"liba.so": "b"}, row), None)
+    expect("another owner fails", judge_owners({"liba.so": "c"}, row), "owner is c")
+    expect("no owner fails", judge_owners({"liba.so": None}, row), "owner is None")
+
+    config = {"bundle": {"linux": {k: dict(v) for k, v in render(table).items()}}}
+    expect("a rendered config passes", check_config(config, table), None)
+    short = copy.deepcopy(config)
+    short["bundle"]["linux"]["rpm"]["depends"].remove("byname()(64bit)")
+    expect("a config short of one entry", check_config(short, table), "missing 'byname()(64bit)'")
+    expect(
+        "the platform file wins over the base file",
+        check_config(merge({"bundle": {"linux": {"deb": {"depends": ["old"]}}}}, config), table),
+        None,
+    )
+    written = root / "linux.json"
+    written.write_text(json.dumps({"bundle": {"resources": {"a": "b"}}}))
+    write_config(written, table)
+    expect("--write renders a config that passes", check_config(json.loads(written.read_text()), table), None)
+    kept = json.loads(written.read_text())["bundle"].get("resources")
+    expect("--write keeps the other settings", [] if kept == {"a": "b"} else ["lost"], None)
+
+    print(f"self-test: {cases} cases, {failures} failure(s); files left in {root}")
+    return 1 if failures else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("packages", nargs="*", type=Path)
+    parser.add_argument("--work-dir", type=Path, help="where packages are unpacked")
+    parser.add_argument("--config", action="store_true", help="check the Tauri configuration")
+    parser.add_argument("--write", action="store_true", help="with --config: render the lists")
+    parser.add_argument("--debian-host", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+
+    if args.write and not args.config:
+        parser.error("--write needs --config")
+    table = load_table()
+    if args.config:
+        if args.packages or args.self_test:
+            parser.error("--config takes no packages and no --self-test")
+        if args.write:
+            write_config(LINUX_CONFIG, table)
+        problems = check_config(merged_config(BASE_CONFIG, LINUX_CONFIG), table)
+        report("Tauri configuration", [], problems)
+        return 1 if problems else 0
+
+    if args.work_dir is None:
+        parser.error("--work-dir is required")
+    work = args.work_dir.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    if args.self_test:
+        return self_test(work)
+    if not args.packages:
+        parser.error("no packages given")
+
+    failed = False
+    checked = 0
+    for package in args.packages:
+        package = package.resolve()
+        if cef.kind_of(package) == "appimage":
+            print(f"\n== {package.name}\n   skipped: an AppImage declares no dependencies")
+            continue
+        checked += 1
+        notes, problems = check_package(package, work, table, args.debian_host)
+        report(package.name, notes, problems)
+        failed = failed or bool(problems)
+    if not checked:
+        print("no .deb or .rpm was checked")
+        return 1
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

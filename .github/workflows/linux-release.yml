@@ -40,9 +40,11 @@ env:
   # chosen for: scripts/release/appimage_tools.json.
   TAURI_CLI_VERSION: "2.11.2"
   CARGO_TERM_COLOR: never
-  # Debian 12 package names. The last two lines are what libcef.so needs at
-  # link time; libgirepository1.0-dev and libglib2.0-dev-bin are for the
-  # AppImage's GTK plugin.
+  # Debian 12 package names. libgirepository1.0-dev and libglib2.0-dev-bin are
+  # for the AppImage's GTK plugin; the lines from libglib2.0-0 to libvulkan1
+  # are what libcef.so and Ollama's Vulkan library need, so that the
+  # dependency check can ask this host who owns each of them. rpm is for the
+  # .rpm checks.
   APT_PACKAGES: >-
     ca-certificates curl git build-essential dpkg-dev pkg-config cmake
     ninja-build binutils file wget xz-utils zstd python3 libarchive-tools
@@ -53,7 +55,8 @@ env:
     libglib2.0-0 libnspr4 libnss3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0
     libdbus-1-3 libcups2 libx11-6 libxcomposite1 libxdamage1 libxext6
     libxfixes3 libxrandr2 libxcb1 libgbm1 libexpat1 libxkbcommon0 libcairo2
-    libpango-1.0-0 libudev1 libasound2
+    libpango-1.0-0 libudev1 libasound2 libvulkan1
+    rpm
 
 jobs:
   linux-packages:
@@ -121,6 +124,8 @@ jobs:
             python3 scripts/release/fetch_appimage_tools.py --self-test --work-dir "$WORK/selftest-fetch"
             python3 scripts/release/check_glibc.py --self-test --work-dir "$WORK/selftest-glibc"
             python3 scripts/release/check_ollama_files.py --self-test --work-dir "$WORK/selftest-ollama"
+            python3 scripts/release/check_dependencies.py --config
+            python3 scripts/release/check_dependencies.py --self-test --work-dir "$WORK/selftest-deps"
             python3 scripts/cef/check_package.py --self-test --work-dir "$WORK/selftest-cef"
             python3 scripts/ggml/check_package.py --self-test --work-dir "$WORK/selftest-ggml"
           } 2>&1 | tee "$REPORTS/self-tests.txt"
@@ -298,6 +303,16 @@ jobs:
           python3 scripts/release/check_crypto_linkage.py --work-dir "$WORK/check-crypto" "${packages[@]}" \
             2>&1 | tee "$REPORTS/check-crypto.txt"
           rm -rf "$WORK/check-crypto"
+
+      # The .deb's and .rpm's declared dependencies against every ELF file they
+      # hold, and each Debian name against this bookworm host (items.id=1002).
+      - name: Check the declared dependencies
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          mapfile -t packages < "$WORK/packages.txt"
+          python3 scripts/release/check_dependencies.py --work-dir "$WORK/check-deps" --debian-host \
+            "${packages[@]}" 2>&1 | tee "$REPORTS/check-dependencies.txt"
+          rm -rf "$WORK/check-deps"
 
       - name: Checksums, sizes and versions
         if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}

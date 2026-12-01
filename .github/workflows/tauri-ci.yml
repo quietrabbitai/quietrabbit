@@ -65,6 +65,13 @@ jobs:
         working-directory: src-tauri
         run: cargo fmt --check
 
+      # items.id=1002: what the Linux packages declare comes from one table. No
+      # package is built here: the check on built packages is the release job's.
+      - name: Linux package dependency table and configuration
+        run: |
+          python3 scripts/release/check_dependencies.py --config
+          python3 scripts/release/check_dependencies.py --self-test --work-dir "$RUNNER_TEMP/selftest-deps"
+
       - name: cargo-deny (advisories, licenses, bans, sources)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:

@@ -1,0 +1,94 @@
+{
+  "about": "THE ONE HOME of what the .deb and .rpm declare (items.id=1002). tauri.linux.conf.json is rendered from it: python3 scripts/release/check_dependencies.py --config --write. See .claude/rules/linux-packaging.md.",
+  "libraries": [
+    {
+      "deb": "libc6 (>= 2.36)",
+      "fedora": "glibc",
+      "sonames": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libm.so.6",
+        "libdl.so.2",
+        "libpthread.so.0",
+        "libresolv.so.2"
+      ]
+    },
+    { "deb": "libgcc-s1", "fedora": "libgcc", "sonames": ["libgcc_s.so.1"] },
+    { "deb": "libstdc++6 (>= 12)", "fedora": "libstdc++", "sonames": ["libstdc++.so.6"] },
+    { "deb": "libgomp1", "fedora": "libgomp", "sonames": ["libgomp.so.1"] },
+    {
+      "deb": "libglib2.0-0t64 | libglib2.0-0",
+      "fedora": "glib2",
+      "sonames": ["libglib-2.0.so.0", "libgobject-2.0.so.0", "libgio-2.0.so.0"]
+    },
+    { "deb": "libnspr4", "fedora": "nspr", "sonames": ["libnspr4.so"] },
+    { "deb": "libnss3", "fedora": "nss", "sonames": ["libnss3.so", "libsmime3.so"] },
+    { "deb": "libnss3", "fedora": "nss-util", "sonames": ["libnssutil3.so"] },
+    { "deb": "libatk1.0-0t64 | libatk1.0-0", "fedora": "atk", "sonames": ["libatk-1.0.so.0"] },
+    {
+      "deb": "libatk-bridge2.0-0t64 | libatk-bridge2.0-0",
+      "fedora": "at-spi2-atk",
+      "sonames": ["libatk-bridge-2.0.so.0"]
+    },
+    { "deb": "libatspi2.0-0t64 | libatspi2.0-0", "fedora": "at-spi2-core", "sonames": ["libatspi.so.0"] },
+    { "deb": "libdbus-1-3", "fedora": "dbus-libs", "sonames": ["libdbus-1.so.3"] },
+    { "deb": "libcups2t64 | libcups2", "fedora": "cups-libs", "sonames": ["libcups.so.2"] },
+    { "deb": "libx11-6", "fedora": "libX11", "sonames": ["libX11.so.6"] },
+    { "deb": "libxcomposite1", "fedora": "libXcomposite", "sonames": ["libXcomposite.so.1"] },
+    { "deb": "libxdamage1", "fedora": "libXdamage", "sonames": ["libXdamage.so.1"] },
+    { "deb": "libxext6", "fedora": "libXext", "sonames": ["libXext.so.6"] },
+    { "deb": "libxfixes3", "fedora": "libXfixes", "sonames": ["libXfixes.so.3"] },
+    { "deb": "libxrandr2", "fedora": "libXrandr", "sonames": ["libXrandr.so.2"] },
+    { "deb": "libxcb1", "fedora": "libxcb", "sonames": ["libxcb.so.1"] },
+    { "deb": "libgbm1", "fedora": "mesa-libgbm", "sonames": ["libgbm.so.1"] },
+    { "deb": "libexpat1", "fedora": "expat", "sonames": ["libexpat.so.1"] },
+    { "deb": "libxkbcommon0", "fedora": "libxkbcommon", "sonames": ["libxkbcommon.so.0"] },
+    { "deb": "libcairo2", "fedora": "cairo", "sonames": ["libcairo.so.2"] },
+    { "deb": "libpango-1.0-0", "fedora": "pango", "sonames": ["libpango-1.0.so.0"] },
+    { "deb": "libudev1", "fedora": "systemd-libs", "sonames": ["libudev.so.1"] },
+    { "deb": "libasound2t64 | libasound2", "fedora": "alsa-lib", "sonames": ["libasound.so.2"] },
+    {
+      "deb": "libgtk-3-0t64 | libgtk-3-0",
+      "fedora": "gtk3",
+      "sonames": ["libgtk-3.so.0", "libgdk-3.so.0"]
+    },
+    { "deb": "libgdk-pixbuf-2.0-0", "fedora": "gdk-pixbuf2", "sonames": ["libgdk_pixbuf-2.0.so.0"] },
+    { "deb": "libwebkit2gtk-4.1-0", "fedora": "webkit2gtk4.1", "sonames": ["libwebkit2gtk-4.1.so.0"] },
+    {
+      "deb": "libjavascriptcoregtk-4.1-0",
+      "fedora": "javascriptcoregtk4.1",
+      "sonames": ["libjavascriptcoregtk-4.1.so.0"]
+    },
+    { "deb": "libsoup-3.0-0", "fedora": "libsoup3", "sonames": ["libsoup-3.0.so.0"] },
+    { "deb": "libvulkan1", "fedora": "vulkan-loader", "sonames": ["libvulkan.so.1"] }
+  ],
+  "rpm_floors": [
+    "libc.so.6(GLIBC_2.36)(64bit)",
+    "libstdc++.so.6(GLIBCXX_3.4.30)(64bit)"
+  ],
+  "rpm_by_name": [
+    {
+      "requires": "libsoftokn3.so()(64bit)",
+      "why": "NSS loads its software token module by name, so nothing NEEDs it. Debian and Ubuntu ship it inside libnss3; Fedora's provider is nss-softokn."
+    }
+  ],
+  "recommends": [
+    {
+      "deb": "xdg-utils",
+      "rpm": "xdg-utils",
+      "why": "Opening a link in the user's browser runs xdg-open (the open crate)."
+    }
+  ],
+  "bundler_injected": {
+    "why": "tauri-cli appends these to the configured lists itself (interface/rust.rs, 2.11.2). The check expects exactly the table plus these.",
+    "deb": ["libwebkit2gtk-4.1-0", "libgtk-3-0"],
+    "rpm": ["libwebkit2gtk-4.1.so.0()(64bit)", "libgtk-3.so.0()(64bit)"]
+  },
+  "loaded_by_parent": [
+    {
+      "file": "usr/lib/Quiet Rabbit/ollama/lib/ollama/vulkan/libggml-vulkan.so",
+      "soname": "libggml-base.so.1",
+      "why": "One directory up from the file's $ORIGIN search path; the Ollama process that loads this file has already loaded it."
+    }
+  ]
+}
