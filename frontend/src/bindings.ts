@@ -659,12 +659,12 @@ export const commands = {
 	 *  to.
 	 * 
 	 *  `x`/`y` arrive already pane-local, in the pane hit-div's own CSS pixel
-	 *  space (`PointerEvent.offsetX`/`offsetY`) -- CSS pixels are the DOM's
-	 *  device-independent unit, the same logical-pixel convention CEF's
-	 *  `MouseEvent` expects, so no origin-subtraction or scale-factor division
-	 *  is needed here the way the deleted GDK-path `cef_mouse_event` required:
+	 *  space (`PointerEvent.offsetX`/`offsetY`). No origin subtraction is needed:
 	 *  the browser's own hit-testing already did the pane-scoping a GDK-side
-	 *  `hit_test_pane` used to be needed for.
+	 *  `hit_test_pane` used to be needed for. These are not CEF's units: the pane
+	 *  host multiplies them by the pane scale `k` to get view coordinates
+	 *  (`PaneHost::dom_pixels_to_cef`, items.id=1006), and does the same for the
+	 *  move, wheel and popup commands.
 	 * 
 	 *  A no-op (not an error) if `provider_id` names a pane that has already
 	 *  closed by the time this arrives -- an event racing a close is expected,

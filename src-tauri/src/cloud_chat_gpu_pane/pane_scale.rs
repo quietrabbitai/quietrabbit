@@ -45,6 +45,19 @@ pub(crate) fn current_scale(gtk_scale_factor: i32) -> f64 {
     resolve(REPORTED.load(Ordering::Relaxed), gtk_scale_factor)
 }
 
+/// A position or distance in QR's webview CSS pixels, as the frontend
+/// forwards it from a pane's or popup's hit layer, in view coordinates (pane
+/// buffer pixels). Page zoom does not change view coordinates.
+pub(crate) fn css_to_view(x: f64, y: f64, k: f64) -> (f64, f64) {
+    (x * k, y * k)
+}
+
+/// A popup's width or height in view pixels, from a size in CSS pixels (the
+/// unit of `window.open`'s features).
+pub(crate) fn popup_extent(css: u32, k: f64) -> u32 {
+    (f64::from(css) * k).round() as u32
+}
+
 /// Chromium's page zoom factor is `1.2 ^ level`.
 const ZOOM_FACTOR_PER_LEVEL: f64 = 1.2;
 /// Chromium 156.0.8078.80's page zoom limits, `kMinimumBrowserZoomFactor` and
@@ -170,6 +183,26 @@ mod tests {
     fn with_no_report_the_gtk_factor_is_used() {
         assert_eq!(resolve(0, 2), 2.0);
         assert_eq!(resolve(0, 0), 1.0);
+    }
+
+    #[test]
+    fn a_css_position_maps_to_view_pixels_by_k() {
+        assert_eq!(css_to_view(100.0, 40.0, 1.0), (100.0, 40.0));
+        assert_eq!(css_to_view(100.0, 40.0, 2.0), (200.0, 80.0));
+        // XWayland at 110%: GTK's factor is 1, the webview's is 1.1.
+        let (x, y) = css_to_view(703.0, 178.0, 1.1);
+        close(x, 773.3);
+        close(y, 195.8);
+        // A scroll delta keeps its sign.
+        assert_eq!(css_to_view(0.0, -120.0, 2.0), (0.0, -240.0));
+    }
+
+    #[test]
+    fn a_popup_extent_is_scaled_and_rounded() {
+        assert_eq!(popup_extent(480, 1.0), 480);
+        assert_eq!(popup_extent(480, 2.0), 960);
+        assert_eq!(popup_extent(641, 1.1), 705);
+        assert_eq!(popup_extent(u32::MAX, 2.0), u32::MAX);
     }
 
     /// pane_host's user zoom range.

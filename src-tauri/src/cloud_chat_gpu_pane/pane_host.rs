@@ -85,7 +85,9 @@ use cef::{
 };
 
 use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
-use crate::cloud_chat_gpu_pane::pane_scale::{effective_zoom_level, step_user_level, ZoomSync};
+use crate::cloud_chat_gpu_pane::pane_scale::{
+    css_to_view, effective_zoom_level, popup_extent, step_user_level, ZoomSync,
+};
 use crate::cloud_chat_gpu_pane::render::{
     ClientBuilder, ContextMenuRequested, ContextMenuSurface, LoadSignals, LogicalSize, PaneNav,
     PaneRenderHandler, PopupLifecycleEvent, PopupRequested, RenderState,
@@ -267,7 +269,7 @@ pub enum PaneCommand {
     },
     /// DOM-forwarded mouse press/release (items.id=257 Path B -- see the
     /// "Pane content click/mouse forwarding" section doc above). `x`/`y`
-    /// arrive already pane-local, in CEF-logical pixels -- see
+    /// arrive pane-local, in QR's webview CSS pixels -- see
     /// `forward_pane_mouse_click`'s own doc (commands/cloud_chat_pane.rs).
     MouseClick {
         key: PaneKey,
@@ -1114,7 +1116,8 @@ impl PaneManager {
             let parent_pixel_rect = layout
                 .get(&req.parent_key)
                 .and_then(|frac| pane_pixel_rect(glarea_size, frac));
-            let rect = resolve_popup_rect(glarea_size, parent_pixel_rect, &req.features);
+            let rect =
+                resolve_popup_rect(glarea_size, parent_pixel_rect, &req.features, self.scale);
 
             self.popups.insert(
                 req.parent_key.clone(),
@@ -1321,14 +1324,14 @@ fn show_context_menu(
         return;
     };
     // items.id=379: `x`/`y` (ContextMenuParams::xcoord()/ycoord()) and
-    // `pane_offset` are both real physical pixels (items.id=328's
+    // `pane_offset` are both GLArea physical pixels (items.id=328's
     // established CEF-facing convention) -- but `popup_at_rect`'s `rect` is
     // in `window`'s own *logical* "application pixel" coordinate space (1
     // GTK pixel = `scale-factor` physical pixels), same as every other GTK3
     // widget-geometry/event-coordinate API. Confirmed live (2026-08-31):
     // skipping this divide landed the menu far past the actual click point
-    // on this 2x HiDPI display -- the inverse of `dom_pixels_to_cef`'s own
-    // logical-to-physical multiply.
+    // on this 2x HiDPI display. This divide is GTK's scale factor, not the
+    // pane scale `k`: both sides of it are GTK units.
     let scale = glarea.scale_factor().max(1);
     let rect_x = (pane_offset.0 as i32 + x) / scale;
     let rect_y = (pane_offset.1 as i32 + y) / scale;
@@ -1519,10 +1522,9 @@ fn popup_close_targets(
 /// resolvable -- centering over it (items.id=234 plan, Judgment call 6.4:
 /// backend-resolved and fixed at creation time, not frontend-measured,
 /// since a `window.open()` call has no corresponding DOM node in QR's own
-/// page to measure). `PopupFeatures`' width/height are treated as physical
-/// pixels directly, not divided by any scale factor -- an accepted
-/// simplification for this item's tunable, non-spec-derived default sizing,
-/// not a precision guarantee. `features.x`/`features.y` are intentionally
+/// page to measure). `PopupFeatures`' width/height and the default size are
+/// CSS pixels, scaled by the pane scale `k` into the view pixels the
+/// GLArea's rects are in (items.id=1006). `features.x`/`features.y` are intentionally
 /// unused: centering over the parent pane is this design's whole policy,
 /// not honoring a page-requested position.
 ///
@@ -1537,6 +1539,7 @@ fn resolve_popup_rect(
     glarea_size: (u32, u32),
     parent_pixel_rect: Option<(u32, u32, u32, u32)>,
     features: &crate::cloud_chat_gpu_pane::render::PopupFeatureInts,
+    k: f64,
 ) -> PaneRectFraction {
     const DEFAULT_WIDTH: u32 = 480;
     const DEFAULT_HEIGHT: u32 = 640;
@@ -1550,14 +1553,14 @@ fn resolve_popup_rect(
         .width
         .filter(|w| *w > 0)
         .map(|w| w as u32)
-        .unwrap_or(DEFAULT_WIDTH)
-        .min(max_w);
+        .unwrap_or(DEFAULT_WIDTH);
+    let width = popup_extent(width, k).min(max_w);
     let height = features
         .height
         .filter(|h| *h > 0)
         .map(|h| h as u32)
-        .unwrap_or(DEFAULT_HEIGHT)
-        .min(max_h);
+        .unwrap_or(DEFAULT_HEIGHT);
+    let height = popup_extent(height, k).min(max_h);
 
     let (center_x, center_y) = match parent_pixel_rect {
         Some((px, py, pw, ph)) => (px + pw / 2, py + ph / 2),
@@ -2983,29 +2986,18 @@ impl PaneHost {
         }
     }
 
-    /// items.id=328 left a coordinate-space mismatch behind: `sync_pane_sizes`
-    /// (and `render_state_for_open`) now report each pane's `GetViewRect` in
-    /// real physical pixels (that fix's own finding -- CEF's OSR paint buffer
-    /// comes back at exactly the reported size, not size x
-    /// `device_scale_factor`), but `forward_pane_mouse_click`/`_move`/`_wheel`
-    /// (commands/cloud_chat_pane.rs) still forward the DOM hit-div's
-    /// `PointerEvent.offsetX`/`offsetY` verbatim -- CSS pixels, per that
-    /// command's own (now-stale) doc comment claiming CSS pixels are "the
-    /// same logical-pixel convention CEF's `MouseEvent` expects". On any
-    /// display with `scale_factor() != 1` this under-reports every
-    /// coordinate by exactly that factor: a click meant for the visual
-    /// center of a pane lands near CEF's own top-left quadrant instead,
-    /// missing whatever DOM element was actually under the pointer --
-    /// confirmed live on Claude.ai's login page at scale=2 (2026-08-30): the
-    /// email field never received focus, so keyboard forwarding (which only
-    /// carries key codes, no coordinates, and was otherwise unchanged) had
-    /// nothing focused to type into. Scaling here, not in `commands::
-    /// cloud_chat_gpu_pane` or the frontend, matches this file's existing precedent
-    /// (`cef_modifiers_from_dom`'s own doc: "the one place that knows CEF's
-    /// actual flag constants stays in pane_host.rs").
+    /// The hit layers forward positions and scroll distances in QR's webview
+    /// CSS pixels (`PointerEvent.offsetX`/`offsetY`); CEF's mouse events want
+    /// view coordinates, which are pane buffer pixels (items.id=328). The
+    /// factor between them is the pane scale `k` (items.id=1006), not GTK's
+    /// integer scale factor: the two agree on native Wayland, but under
+    /// XWayland at 110% GTK says 1 and `k` is 1.1, and clicks landed at 1/1.1
+    /// of their position. Without any factor (items.id=362) a click at scale
+    /// 2 missed by half. Scaling here keeps CEF's conventions in this file, as
+    /// `cef_modifiers_from_dom` does.
     fn dom_pixels_to_cef(&self, x: f64, y: f64) -> (f64, f64) {
-        let scale = self.glarea.scale_factor().max(1) as f64;
-        (x * scale, y * scale)
+        let k = crate::cloud_chat_gpu_pane::pane_scale::current_scale(self.glarea.scale_factor());
+        css_to_view(x, y, k)
     }
 
     /// Dispatches one `PaneCommand` -- called from `commands::cloud_chat_pane`'s
@@ -3756,7 +3748,7 @@ mod popup_tests {
 
     #[test]
     fn huge_request_is_capped_to_the_parent_pane() {
-        let r = resolve_popup_rect(WINDOW, Some(PANE), &features(Some(3000), Some(3000)));
+        let r = resolve_popup_rect(WINDOW, Some(PANE), &features(Some(3000), Some(3000)), 1.0);
         let p = pixels(&r);
         assert_eq!((p.2, p.3), (800, 600));
         assert!(inside(p, PANE), "popup {p:?} escapes pane {PANE:?}");
@@ -3770,6 +3762,7 @@ mod popup_tests {
             WINDOW,
             Some(PANE),
             &features(Some(3000), Some(3000)),
+            1.0,
         ));
         assert!(
             p.1 >= head.1 + head.3,
@@ -3784,6 +3777,7 @@ mod popup_tests {
             WINDOW,
             Some(small),
             &features(None, None),
+            1.0,
         ));
         // 480x640 default, capped to the 300x300 pane.
         assert_eq!((p.2, p.3), (300, 300));
@@ -3796,6 +3790,7 @@ mod popup_tests {
             WINDOW,
             Some(PANE),
             &features(Some(300), Some(200)),
+            1.0,
         ));
         assert_eq!((p.2, p.3), (300, 200));
         assert!(inside(p, PANE));
@@ -3811,12 +3806,48 @@ mod popup_tests {
             WINDOW,
             None,
             &features(Some(3000), Some(3000)),
+            1.0,
         ));
         assert_eq!((big.2, big.3), WINDOW);
-        let default = pixels(&resolve_popup_rect(WINDOW, None, &features(None, None)));
+        let default = pixels(&resolve_popup_rect(
+            WINDOW,
+            None,
+            &features(None, None),
+            1.0,
+        ));
         assert_eq!((default.2, default.3), (480, 640));
         assert_eq!(default.0 + default.2 / 2, WINDOW.0 / 2);
         assert_eq!(default.1 + default.3 / 2, WINDOW.1 / 2);
+    }
+
+    #[test]
+    fn the_default_and_requested_sizes_are_css_pixels() {
+        let default = pixels(&resolve_popup_rect(
+            WINDOW,
+            None,
+            &features(None, None),
+            1.5,
+        ));
+        assert_eq!((default.2, default.3), (720, 960));
+        let asked = pixels(&resolve_popup_rect(
+            WINDOW,
+            Some(PANE),
+            &features(Some(300), Some(200)),
+            2.0,
+        ));
+        assert_eq!((asked.2, asked.3), (600, 400));
+    }
+
+    #[test]
+    fn a_scaled_popup_is_still_capped_to_the_parent_pane() {
+        let p = pixels(&resolve_popup_rect(
+            WINDOW,
+            Some(PANE),
+            &features(None, None),
+            2.0,
+        ));
+        assert_eq!((p.2, p.3), (800, 600));
+        assert!(inside(p, PANE), "popup {p:?} escapes pane {PANE:?}");
     }
 
     #[test]
@@ -3829,14 +3860,14 @@ mod popup_tests {
                 features(Some(1), Some(1)),
                 features(Some(-5), Some(0)),
             ] {
-                let p = pixels(&resolve_popup_rect(WINDOW, parent, &f));
+                let p = pixels(&resolve_popup_rect(WINDOW, parent, &f, 1.0));
                 assert!(p.0 + p.2 <= WINDOW.0 && p.1 + p.3 <= WINDOW.1, "{p:?}");
             }
         }
         // A tiny window: the popup is never larger than the window.
         let p = pane_pixel_rect(
             (200, 150),
-            &resolve_popup_rect((200, 150), None, &features(Some(3000), Some(3000))),
+            &resolve_popup_rect((200, 150), None, &features(Some(3000), Some(3000)), 1.0),
         )
         .unwrap();
         assert_eq!((p.2, p.3), (200, 150));
