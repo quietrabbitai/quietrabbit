@@ -113,6 +113,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [what-qr-shared](.claude/rules/what-qr-shared.md) — What QR shared view: read path, event deck, labels, consent-history purge
 - [moving-day](.claude/rules/moving-day.md) — Moving Day export file: container, payload, keys_007 stores, export password check
 - [cef-packaging](.claude/rules/cef-packaging.md) — CEF in the Linux packages: release staging, layout, AppImage build settings, package check
+- [cloud-chat-pane-scale](.claude/rules/cloud-chat-pane-scale.md) — Cloud Chat pane scale: view pixels and k, page zoom, why CEF's device scale and creation-time zoom do not work, re-check steps
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

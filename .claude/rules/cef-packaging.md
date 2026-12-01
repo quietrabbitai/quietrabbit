@@ -61,6 +61,10 @@ files its module doc names). Last compared: 156.0.8078.80. Drift should end in
 an abort or a needless refusal, not in an unsandboxed browser; a NEW
 sandbox-disabling switch is the exception, which only the comparison finds.
 
+**Re-check the pane scale behaviour on every bump** (items.id=1006): whether
+GetScreenInfo's device scale factor still has no effect, and Chromium's page
+zoom limits (the cloud-chat-pane-scale rule file, "Re-checking").
+
 ### The Linux sandbox (items.id=647, decisions.id=860 and 984)
 - CEF runs with no_sandbox 0 and Chromium's user-namespace sandbox only.
   Windows and macOS keep 1 until items.id=648.

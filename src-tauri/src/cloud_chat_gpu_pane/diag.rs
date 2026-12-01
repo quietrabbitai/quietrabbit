@@ -1,4 +1,4 @@
-//! Debug-only diagnostics for the two still-open Cloud Chat pane investigations
+//! Debug-only diagnostics for the Cloud Chat pane
 //! (items.id=649). Mounted in `mod.rs` under `#[cfg(debug_assertions)]`, so a
 //! release build compiles none of this and none of its call sites.
 //!
@@ -7,6 +7,7 @@
 //! - items.id=486 (resize-desync race, deferred): `sync_pane_sizes`'
 //!   `last_applied_size` cache hits and applies, with a shared sequence number
 //!   and millisecond clock so they can be ordered across handlers.
+//! - items.id=1006: the pane scale and its GTK inputs, on each change.
 //!
 //! Opt-in: `QR_CEF_PANE_DIAG` (debug builds only, separate from
 //! `QR_CEF_GPU_DIAG`, which turns on Chromium's own verbose stderr logging).
