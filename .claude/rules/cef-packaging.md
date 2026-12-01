@@ -61,6 +61,14 @@ files its module doc names). Last compared: 156.0.8078.80. Drift should end in
 an abort or a needless refusal, not in an unsandboxed browser; a NEW
 sandbox-disabling switch is the exception, which only the comparison finds.
 
+**Re-check the GPU process on every bump** (decisions.id=986): whether
+`FilePermissionsForGpu` (content/common/gpu_pre_sandbox_hook_linux.cc) or the
+allow-threads policy changed (`ShouldAllowThreadsDuringSandboxInit` in
+sandbox/policy/linux/sandbox_linux.cc, and whether `StartSandboxLinux` in
+content/gpu/gpu_main.cc now sets `allow_threads_during_sandbox_init`), and, on
+a hardware run, whether the GPU process now shows seccomp 2 with WebGL working
+("The GPU process" below). Last compared: 156.0.8078.80.
+
 **Re-check the pane scale behaviour on every bump** (items.id=1006): whether
 GetScreenInfo's device scale factor still has no effect, and Chromium's page
 zoom limits (the cloud-chat-pane-scale rule file, "Re-checking").
@@ -86,19 +94,97 @@ zoom limits (the cloud-chat-pane-scale rule file, "Re-checking").
 - Measured on the development machine (debug build, AMD, AppArmor off,
   156.0.8078.80): renderer processes run with seccomp 2 on every thread in
   their own user, PID and network namespaces, and no process has
-  --no-sandbox. **The GPU process has NO seccomp filter and no namespaces of
-  its own:** Chromium logs "InitializeSandbox() called with multiple threads
-  in process gpu-process", treats it as non-fatal and goes on unsandboxed. It
-  uses the hardware Mesa driver. With --gpu-sandbox-start-early the GPU
-  process exited during initialization. The network service utility runs with
-  --service-sandbox-type=none (set by Chromium, not by QR).
-- For items.id=619: assert on the renderers (no --no-sandbox on any process;
-  /proc status Seccomp 2; ns/user and ns/pid differ from the browser's). The
-  GPU process fails that today. Renderers keep `--type=zygote` in
-  /proc/<pid>/cmdline, so do not select them by --type=renderer.
+  --no-sandbox. The GPU process does not run sandboxed ("The GPU process"
+  below, with what items.id=619 asserts).
 - A script that stops the app signals the browser process only. SIGTERM to
   every `quietrabbit` process kills the zygotes, and the browser then aborts
   with "GPU process isn't usable".
+
+### The GPU process (items.id=1007, decisions.id=986)
+**On Linux the GPU process runs unsandboxed for R1, by decision
+(decisions.id=986).** It has no seccomp filter and shares the browser's user,
+PID and network namespaces. Stock Chromium (158.0.8127.88, the distribution's
+build) on the development machine shows the same. That is context, not
+protection: do not describe the GPU process as sandboxed or as safe. Public and
+product wording may claim no more than that the page-rendering processes are
+sandboxed.
+
+Measurements here are from one development machine (KDE Wayland, AMD RX 6600,
+Mesa 26.3.1, debug build, CEF at 156.0.8078.80), one run per configuration,
+unless said otherwise. Source citations are at Chromium tag 156.0.8078.80.
+
+**Cause.** Mesa's radeonsi driver starts threads during GL initialization,
+which Chromium runs before it starts the GPU sandbox
+(gpu/ipc/service/gpu_init.cc, `GpuInit::InitializeAndStartSandbox`).
+`StartSandboxLinux` (content/gpu/gpu_main.cc) stops Chromium's own watchdog and
+trace threads, then calls `InitializeSandbox`
+(sandbox/policy/linux/sandbox_linux.cc) without setting
+`allow_threads_during_sandbox_init`. With more than one thread, for the GPU
+process it logs "InitializeSandbox() called with multiple threads in process
+gpu-process" as a warning and skips the sandbox, unless
+--gpu-sandbox-failures-fatal makes that fatal.
+- At that check there were the main thread and 15 Mesa threads: cs0, disk$0,
+  sh0, sh_opt0, traceq0, gdrv0, gl0 and sh1 to sh8.
+- Setting mesa_glthread=false, GALLIUM_THREAD=0, MESA_SHADER_CACHE_DISABLE=true,
+  RADEON_THREAD=false and an empty MESA_GPU_TRACES together took the whole
+  process from 25 threads to 22, still unsandboxed. In the Mesa 26.3.1 source
+  read, the "cs", "sh" and "sh_opt" queues are created with no option around
+  them.
+- X11 and ANGLE on Vulkan also ran unsandboxed, with WebGL working.
+- --gpu-sandbox-failures-fatal=yes: the GPU process crashed three times, then
+  ran with GL disabled and WebGL off.
+
+**--gpu-sandbox-start-early is no fix.** It gave seccomp 2, then ANGLE failed
+to get the EGL display and Chromium went on with GL disabled and WebGL off, the
+app still running; also with X11, with ANGLE on Vulkan (a Vulkan "incompatible
+driver" error) and with libEGL_mesa preloaded. WebGL is needed
+(items.id=327).
+- In source (content/common/gpu_pre_sandbox_hook_linux.cc),
+  `FilePermissionsForGpu` adds the AMD, Mesa and EGL paths only inside its
+  `IsChromeOS()` branch, and radeonsi is preloaded only there. Desktop Linux
+  gets /etc/drirc, fixed Vulkan ICD file names, /dev/shm, /dev/dri/card0 to 9,
+  NVIDIA device files and the SwiftShader library: no /dev/dri/renderD* and no
+  glvnd directory.
+- **Inference:** those denials cause the failure. Measured: under the switch,
+  strace shows the seccomp filter trapping opens of /dev/dri/renderD128,
+  /etc/glvnd/egl_vendor.d and /usr/share/glvnd/egl_vendor.d, and stock
+  Chromium logs "Could not dlopen native EGL: libEGL.so.1: cannot open shared
+  object file: Permission denied". The results returned for the trapped opens
+  were not captured.
+- Also inference, for the Vulkan error: the list names
+  radeon_icd.x86_64.json and this system has radeon_icd.json.
+
+**Finding it in CEF.** The GPU process's cmdline has --no-zygote-sandbox and
+its parent's does too. It keeps --type=zygote; --type=gpu-process never appears
+(stock Chromium does use it).
+
+**What items.id=619 asserts:**
+- a. Renderers: /proc status Seccomp 2 on every thread, and ns/user and ns/pid
+  differ from the browser's. Renderers keep --type=zygote in
+  /proc/<pid>/cmdline, so do not select them by --type=renderer.
+- b. No process carries --no-sandbox, --disable-gpu-sandbox or another switch
+  that sandbox.rs refuses, except the two that Chromium itself puts on child
+  processes: --service-sandbox-type=none on utility processes (seen on the
+  network service), and --no-zygote-sandbox on the unsandboxed zygote and on
+  the GPU process forked from it. decisions.id=986 names only the first; the
+  second is also on the refused list, so without it this check always fails.
+  Both were the only hits in a scan of the app's child processes with no pane
+  open.
+- c. On a run with a hardware GPU: CDP SystemInfo.getInfo reports featureStatus
+  webgl and webgl2 enabled, and glRenderer is not empty, Disabled, SwiftShader
+  or llvmpipe (on the development machine it contains "ANGLE (AMD" and "AMD
+  Radeon RX 6600"). This catches a GPU process that is sandboxed only because
+  GL was dropped. A VM without a GPU must say that it cannot assert this.
+- d. The GPU process's seccomp value: recorded and printed on each run, with no
+  pass or fail. 2 with c passing means the process is sandboxed on that setup:
+  report it, because decisions.id=986 is then to be revisited.
+- **Never assert GPU namespaces, and never assert that the GPU process's
+  seccomp is 0 or 2.** Even with seccomp 2 under --gpu-sandbox-start-early it
+  shared the browser's namespaces.
+
+Not verified: other GPUs and drivers, other distributions, VMs, packaged
+builds, official Google Chrome, a provider login under any of these switches,
+and whether a CEF built to allow threads at sandbox start would work.
 
 ### Layout and library path
 - The bundle settings are in tauri.linux.conf.json, which Tauri merges over
