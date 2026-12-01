@@ -78,6 +78,42 @@ jobs:
         with:
           manifest-path: src-tauri/Cargo.toml
 
+  # items.id=1002: the .deb's AppArmor profile and maintainer scripts, installed
+  # around a stub package on this throwaway runner, and the Depends line asked
+  # of this release's apt. apparmor_parser missing fails the job, never skips
+  # it; whether a profile is loaded is asserted only where the runner's
+  # AppArmor is live, and the log says which. No Rust and no cache.
+  package-scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: AppArmor profile and package scripts
+        timeout-minutes: 5
+        run: QR_THROWAWAY_HOST=1 .github/scripts/ci-package-scripts.sh
+
+      # Bounded like the apt step below (items.id=813): a slow mirror retries.
+      - name: apt accepts the .deb's Depends line
+        timeout-minutes: 12
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout --kill-after=10 200 apt-get update; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::apt-get update failed or timed out 3 times"
+              exit 1
+            fi
+            echo "::warning::apt attempt $attempt failed or timed out, retrying in 15 s"
+            sleep 15
+          done
+          depends=$(python3 scripts/release/check_dependencies.py --print-depends)
+          echo "$depends"
+          apt-get satisfy --simulate "$depends"
+
   # Clippy (items.id=787): split from `check` so it runs beside the tests.
   # Setup block is a copy of `check`'s -- keep both in sync.
   clippy:

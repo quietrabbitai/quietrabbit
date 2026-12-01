@@ -48,7 +48,12 @@
         ],
         "recommends": [
           "xdg-utils"
-        ]
+        ],
+        "files": {
+          "/usr/lib/Quiet Rabbit/apparmor/quietrabbit": "../packaging/linux/apparmor/quietrabbit"
+        },
+        "postInstallScript": "../packaging/linux/deb/postinst",
+        "postRemoveScript": "../packaging/linux/deb/postrm"
       },
       "rpm": {
         "depends": [

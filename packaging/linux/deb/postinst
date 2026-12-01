@@ -1,0 +1,63 @@
+#!/bin/sh
+# Quiet Rabbit (items.id=1002, decisions.id=984 point 4): install the AppArmor
+# profile only where this system's parser accepts it.
+#
+# NOTHING HERE MAY FAIL THE PACKAGE INSTALL. No `set -e`: every failure is
+# handled, and the script ends with exit 0. Each run that configures the
+# package prints exactly one "quiet-rabbit:" line saying what happened.
+
+SOURCE="/usr/lib/Quiet Rabbit/apparmor/quietrabbit"
+TARGET=/etc/apparmor.d/quietrabbit
+
+log() { printf 'quiet-rabbit: %s\n' "$(printf '%s' "$*" | tr '\n' ' ')"; }
+
+# Whether loading a profile into the running kernel means anything here.
+live() {
+    [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ] || return 1
+    if command -v ischroot >/dev/null 2>&1 && ischroot; then return 1; fi
+    return 0
+}
+
+# A profile from an earlier version must not stay when this one is not wanted:
+# neither loaded in the kernel nor on disk. Unload first, while the file that
+# names the profile is still there. Prints only what it could not do.
+drop_stale() {
+    [ -e "$TARGET" ] || return 0
+    if live && command -v apparmor_parser >/dev/null 2>&1 &&
+        [ ! -e /etc/apparmor.d/disable/quietrabbit ] &&
+        ! apparmor_parser -R "$TARGET" >/dev/null 2>&1; then
+        printf ' (an older profile could not be unloaded and is gone after a reboot)'
+    fi
+    rm -f "$TARGET" 2>/dev/null || printf ' (an older %s could not be deleted)' "$TARGET"
+}
+
+install_profile() {
+    PATH="$PATH:/usr/sbin:/sbin"
+    if ! command -v apparmor_parser >/dev/null 2>&1; then
+        log "AppArmor profile not installed: no apparmor_parser on this system$(drop_stale)"
+        return
+    fi
+    # A dry run: skip the kernel load and both caches.
+    if ! why=$(apparmor_parser -QTK "$SOURCE" 2>&1); then
+        log "AppArmor profile not installed: this AppArmor does not accept it: $why$(drop_stale)"
+        return
+    fi
+    if ! why=$(install -D -m 0644 "$SOURCE" "$TARGET" 2>&1); then
+        log "AppArmor profile not installed: could not write $TARGET: $why"
+        return
+    fi
+    if [ -e /etc/apparmor.d/disable/quietrabbit ]; then
+        log "AppArmor profile installed, not loaded: disabled by the administrator"
+    elif ! live; then
+        log "AppArmor profile installed, not loaded: AppArmor is not active here"
+    elif why=$(apparmor_parser -r -T -W "$TARGET" 2>&1); then
+        log "AppArmor profile installed and loaded"
+    else
+        log "AppArmor profile installed but loading failed, so Cloud Chat may be unavailable: $why"
+    fi
+}
+
+case "$1" in
+configure) install_profile ;;
+esac
+exit 0

@@ -1,0 +1,50 @@
+#!/bin/sh
+# Quiet Rabbit (items.id=1002): unload and delete the AppArmor profile postinst
+# created, and its cache. On remove as well as purge: the binary is gone.
+#
+# NOTHING HERE MAY FAIL THE REMOVAL. No `set -e`: every failure is handled, and
+# the script ends with exit 0. Each remove or purge run prints exactly one
+# "quiet-rabbit:" line. An upgrade does nothing.
+#
+# Not touched: /etc/apparmor.d/local/quietrabbit and
+# /etc/apparmor.d/disable/quietrabbit, which only an administrator creates.
+
+TARGET=/etc/apparmor.d/quietrabbit
+
+log() { printf 'quiet-rabbit: %s\n' "$(printf '%s' "$*" | tr '\n' ' ')"; }
+
+remove_profile() {
+    PATH="$PATH:/usr/sbin:/sbin"
+    note=""
+    found=no
+    if [ -f "$TARGET" ]; then
+        found=yes
+        # Unload first: the parser reads the profile's name from the file.
+        if [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ] &&
+            command -v apparmor_parser >/dev/null 2>&1 &&
+            ! { command -v ischroot >/dev/null 2>&1 && ischroot; }; then
+            # A disabled profile was never loaded.
+            if [ ! -e /etc/apparmor.d/disable/quietrabbit ] &&
+                ! why=$(apparmor_parser -R "$TARGET" 2>&1); then
+                note="; it could not be unloaded and is gone after a reboot: $why"
+            fi
+        fi
+        if ! why=$(rm -f "$TARGET" 2>&1); then
+            log "could not delete the AppArmor profile $TARGET: $why$note"
+            return
+        fi
+    fi
+    if ! why=$(rm -f /var/cache/apparmor/quietrabbit /var/cache/apparmor/*/quietrabbit 2>&1); then
+        note="$note; a cached copy could not be deleted: $why"
+    fi
+    if [ "$found" = yes ]; then
+        log "AppArmor profile removed$note"
+    else
+        log "no AppArmor profile to remove$note"
+    fi
+}
+
+case "$1" in
+remove | purge) remove_profile ;;
+esac
+exit 0

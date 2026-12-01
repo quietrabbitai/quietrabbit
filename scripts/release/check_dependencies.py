@@ -26,13 +26,18 @@ library cannot reach. It FAILS on:
    Tauri configuration says; a homepage (none is set, and an empty one must not
    be written either); or any sandbox, safety or security claim in them
    (decisions.id=986: the GPU process is not sandboxed);
-6. anything it cannot read.
+6. a .deb whose maintainer scripts are not exactly packaging/linux/deb's
+   postinst and postrm, byte for byte, with the AppArmor profile source as in
+   the repo; an .rpm with any scriptlet or trigger; an AppArmor file in an .rpm
+   or an AppImage (decisions.id=984);
+7. anything it cannot read.
 
 --debian-host (in the debian:12 release container, whose libraries the table's
 first Debian names describe): the package that owns each system library there is
 one the row names, and apt accepts the whole Depends line.
 
-An AppImage declares nothing and is skipped.
+An AppImage declares nothing; it is unpacked only to show that it carries no
+AppArmor file.
 
 WHAT IT DOES NOT SHOW: that a clean system installs the package or that the app
 starts (items.id=985); libraries loaded by name at run time, which only the
@@ -42,6 +47,7 @@ Needs Linux, readelf and bsdtar; rpm for an .rpm (and gcc for the self-test).
 
 Run:
     python3 scripts/release/check_dependencies.py --config [--write]
+    python3 scripts/release/check_dependencies.py --print-depends
     python3 scripts/release/check_dependencies.py --work-dir <new dir> [--debian-host] <package>...
     python3 scripts/release/check_dependencies.py --work-dir <dir> --self-test
 """
@@ -81,6 +87,9 @@ rpm = _load("qr_repack_rpm", "release/repack_rpm.py")
 REPO = Path(__file__).resolve().parents[2]
 RESOURCE_ROOT = "/usr/lib/Quiet Rabbit"
 BINARY_NAME = Path(cef.BINARY).name
+PACKAGING = REPO / "packaging/linux"
+DEB_SCRIPTS = ("postinst", "postrm")
+PROFILE_IN_PACKAGE = "usr/lib/Quiet Rabbit/apparmor/quietrabbit"
 CARGO_MANIFEST = REPO / "src-tauri/Cargo.toml"
 # What Tauri writes into a desktop entry for bundle.category.
 DESKTOP_CATEGORIES = {"Productivity": "Office;"}
@@ -423,6 +432,84 @@ def package_metadata(package: Path, into: Path, kind: str, wanted: dict[str, str
     return problems + check_desktop(entry.read_text(), wanted)
 
 
+# -- the maintainer scripts and the AppArmor profile -------------------------
+
+
+def apparmor_files(tree: Path) -> list[str]:
+    """Anything under a folder named for AppArmor. A library whose name holds
+    the word (libapparmor.so.1) is not one."""
+    found = []
+    for path in sorted(tree.rglob("*")):
+        relative = path.relative_to(tree)
+        if not path.is_dir() and {"apparmor", "apparmor.d"} & set(relative.parts[:-1]):
+            found.append(relative.as_posix())
+    return found
+
+
+def same_bytes(label: str, packaged: Path, repo: Path) -> list[str]:
+    if not packaged.is_file():
+        return [f"{label}: not in the package"]
+    if packaged.read_bytes() != repo.read_bytes():
+        return [f"{label}: not the repository's {repo.name}"]
+    return []
+
+
+def check_deb_scripts(control: Path, tree: Path, packaging: Path) -> list[str]:
+    members = sorted(p.name for p in control.iterdir())
+    wanted = sorted({"control", "md5sums", *DEB_SCRIPTS})
+    problems = [] if members == wanted else [f"control members {members}, expected {wanted}"]
+    for name in DEB_SCRIPTS:
+        problems += same_bytes(name, control / name, packaging / "deb" / name)
+        if (control / name).is_file() and not os.access(control / name, os.X_OK):
+            problems.append(f"{name}: not executable")
+    source = PROFILE_IN_PACKAGE
+    problems += same_bytes(source, tree / source, packaging / "apparmor/quietrabbit")
+    extra = [f for f in apparmor_files(tree) if f != source]
+    return problems + [f"another AppArmor file: {f}" for f in extra]
+
+
+def check_no_apparmor(tree: Path, scripts: str = "") -> list[str]:
+    """For an .rpm (with `scripts`, its scriptlets and triggers) or AppImage."""
+    problems = [f"carries an AppArmor file: {f}" for f in apparmor_files(tree)]
+    if scripts.strip():
+        problems.append(f"has a scriptlet or trigger: {scripts.strip()[:80]!r}")
+    return problems
+
+
+def package_scripts(package: Path, into: Path, kind: str) -> list[str]:
+    if kind == "deb":
+        return check_deb_scripts(into / "control", into / "tree", PACKAGING)
+    return check_no_apparmor(into / "tree", rpm_query(package, ["--scripts", "--triggers"]))
+
+
+def check_script_config(config: dict) -> list[str]:
+    """Only the .deb gets the profile and the scripts."""
+    linux = config.get("bundle", {}).get("linux", {})
+    deb = linux.get("deb", {})
+    wanted = {
+        "postInstallScript": "../packaging/linux/deb/postinst",
+        "postRemoveScript": "../packaging/linux/deb/postrm",
+        "files": {f"/{PROFILE_IN_PACKAGE}": "../packaging/linux/apparmor/quietrabbit"},
+    }
+    problems = []
+    for key, value in wanted.items():
+        problems += [] if deb.get(key) == value else [f"bundle.linux.deb.{key}: not {value!r}"]
+    for key in ("preInstallScript", "preRemoveScript"):
+        problems += [f"bundle.linux.deb.{key} is set"] if deb.get(key) else []
+    rpm_scripts = sorted(k for k in linux.get("rpm", {}) if k.endswith("Script"))
+    problems += [f"bundle.linux.rpm.{key} is set" for key in rpm_scripts]
+    for kind, files in (
+        ("rpm", linux.get("rpm", {}).get("files", {})),
+        ("appimage", linux.get("appimage", {}).get("files", {})),
+    ):
+        problems += [
+            f"bundle.linux.{kind}.files carries an AppArmor file: {k}"
+            for k, v in files.items()
+            if "apparmor" in f"{k} {v}"
+        ]
+    return problems
+
+
 # -- directory ownership -----------------------------------------------------
 
 
@@ -542,6 +629,7 @@ def check_package(
         found = package_declarations(package, into, kind)
         entries = package_entries(package, into, kind)
         described = package_metadata(package, into, kind, wanted)
+        described += package_scripts(package, into, kind)
     except rpm.Refused as error:
         return [], [str(error)]
     except Unreadable as error:
@@ -794,6 +882,68 @@ def self_test(work: Path) -> int:
     )
     expect("a claim added to the entry", check_desktop(entry + "Keywords=secure;\n", wanted), "claim")
 
+    packaging = root / "packaging"
+    for relative in ("deb/postinst", "deb/postrm", "apparmor/quietrabbit"):
+        (packaging / relative).parent.mkdir(parents=True, exist_ok=True)
+        (packaging / relative).write_text(relative)
+
+    def scripted(name: str) -> tuple[Path, Path]:
+        control, files = root / name / "control", root / name / "tree"
+        control.mkdir(parents=True)
+        (files / PROFILE_IN_PACKAGE).parent.mkdir(parents=True)
+        (files / PROFILE_IN_PACKAGE).write_text("apparmor/quietrabbit")
+        for member in ("control", "md5sums", *DEB_SCRIPTS):
+            (control / member).write_text(f"deb/{member}")
+            (control / member).chmod(0o755)
+        return control, files
+
+    control, files = scripted("exact")
+    expect("the repo's scripts and profile pass", check_deb_scripts(control, files, packaging), None)
+    control, files = scripted("edited")
+    (control / "postinst").write_text("deb/postinst\ncurl x\n")
+    expect("an edited postinst", check_deb_scripts(control, files, packaging), "postinst: not the")
+    control, files = scripted("preinst")
+    (control / "preinst").write_text("x")
+    expect("an extra script", check_deb_scripts(control, files, packaging), "control members")
+    control, files = scripted("mode")
+    (control / "postrm").chmod(0o644)
+    expect("a script not executable", check_deb_scripts(control, files, packaging), "executable")
+    control, files = scripted("profile")
+    (files / PROFILE_IN_PACKAGE).write_text("flags=(complain)")
+    expect("another profile", check_deb_scripts(control, files, packaging), "not the repository's")
+    control, files = scripted("two")
+    (files / "etc/apparmor.d").mkdir(parents=True)
+    (files / "etc/apparmor.d/x").write_text("x")
+    expect("a second AppArmor file", check_deb_scripts(control, files, packaging), "another")
+    clean = root / "clean/usr/lib"
+    clean.mkdir(parents=True)
+    (clean / "libapparmor.so.1").write_text("x")
+    expect("libapparmor is not a profile", check_no_apparmor(root / "clean"), None)
+    expect("an AppArmor file elsewhere", check_no_apparmor(root / "exact/tree"), "carries")
+    expect("a scriptlet", check_no_apparmor(root / "clean", "postinstall scriptlet"), "scriptlet")
+
+    scripts_config = {
+        "bundle": {
+            "linux": {
+                "deb": {
+                    "postInstallScript": "../packaging/linux/deb/postinst",
+                    "postRemoveScript": "../packaging/linux/deb/postrm",
+                    "files": {
+                        f"/{PROFILE_IN_PACKAGE}": "../packaging/linux/apparmor/quietrabbit"
+                    },
+                }
+            }
+        }
+    }
+    expect("the .deb-only script settings pass", check_script_config(scripts_config), None)
+    for label, change, wanted_text in (
+        ("an rpm script", {"rpm": {"postInstallScript": "x"}}, "rpm.postInstallScript"),
+        ("a preinst", {"deb": {"preInstallScript": "x"}}, "deb.preInstallScript"),
+        ("no postrm", {"deb": {"postRemoveScript": None}}, "deb.postRemoveScript"),
+        ("the profile in the AppImage", {"appimage": {"files": {"etc/apparmor.d/q": "y"}}}, "appimage"),
+    ):
+        expect(label, check_script_config(merge(scripts_config, {"bundle": {"linux": change}})), wanted_text)
+
     print(f"self-test: {cases} cases, {failures} failure(s); files left in {root}")
     return 1 if failures else 0
 
@@ -805,12 +955,17 @@ def main() -> int:
     parser.add_argument("--config", action="store_true", help="check the Tauri configuration")
     parser.add_argument("--write", action="store_true", help="with --config: render the lists")
     parser.add_argument("--debian-host", action="store_true")
+    parser.add_argument("--print-depends", action="store_true", help="the .deb's Depends line")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     if args.write and not args.config:
         parser.error("--write needs --config")
     table = load_table()
+    if args.print_depends:
+        wanted_lists = render(table)["deb"]["depends"] + table["bundler_injected"]["deb"]
+        print(", ".join(wanted_lists))
+        return 0
     if args.config:
         if args.packages or args.self_test:
             parser.error("--config takes no packages and no --self-test")
@@ -819,6 +974,7 @@ def main() -> int:
         config = merged_config(BASE_CONFIG, LINUX_CONFIG)
         problems = check_config(config, table)
         problems += check_metadata_config(config, tomllib.loads(CARGO_MANIFEST.read_text()))
+        problems += check_script_config(config)
         report("Tauri configuration", [], problems)
         return 1 if problems else 0
 
@@ -837,7 +993,11 @@ def main() -> int:
     for package in args.packages:
         package = package.resolve()
         if cef.kind_of(package) == "appimage":
-            print(f"\n== {package.name}\n   skipped: an AppImage declares no dependencies")
+            into = Path(tempfile.mkdtemp(prefix="appimage-", dir=work))
+            cef.unpack(package, into)
+            problems = check_no_apparmor(into / "tree")
+            report(package.name, ["an AppImage declares no dependencies"], problems)
+            failed = failed or bool(problems)
             continue
         checked += 1
         notes, problems = check_package(package, work, table, wanted, args.debian_host)

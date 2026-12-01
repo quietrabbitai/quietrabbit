@@ -1,0 +1,11 @@
+# AppArmor profile for Quiet Rabbit, installed by the quiet-rabbit package.
+# It confines nothing. It lets this one binary create user namespaces, which
+# Chromium's sandbox needs for Cloud Chat.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile quietrabbit /usr/bin/quietrabbit flags=(unconfined) {
+  userns,
+
+  include if exists <local/quietrabbit>
+}
