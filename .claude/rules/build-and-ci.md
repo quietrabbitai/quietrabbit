@@ -185,11 +185,11 @@ unset, CI_RUST_TOOLCHAIN equal to
 rust-toolchain.toml. A release tag also: `v` + the version in tauri.conf.json,
 a non-empty bundle.icon (items.id=654; a dry run passes the placeholder with
 --config for that run), and an empty RELEASE_BLOCKERS list in the script. It
-holds items.id=1002 and the decision on distributing the AppImage with Debian
+holds the decision on distributing the AppImage with Debian
 12's WebKitGTK (no security support since 2026-04-28, DSA-6232-1). A blocker is
 removed by the change that resolves it (for WebKitGTK, once the decision is
-recorded). The self-test expects the items.id=1002 and WebKitGTK lines, so
-removing either means changing its case in the same commit.
+recorded). The self-test expects the WebKitGTK line, so
+removing it means changing its case in the same commit.
 `release-guards.sh self-test` runs locally. No release tag has been tried.
 
 ### AppImage tools and offline bundling
@@ -233,8 +233,9 @@ installs or starts anything.
 ### What the dry-run packages are NOT
 Not releases, not installable products, never distributed; no package from the
 job has been installed or started. Unsigned, placeholder icon, no combined
-licence notices (items.id=600). Package metadata is built (items.id=1002) but
-no tag has run it yet; its release blocker stays until a dry run is green.
+licence notices (items.id=600). The package metadata checks and the .rpm
+rebuild (items.id=1002) first ran green on a tag in linux-dryrun-5 (run
+46584015411). That run installs and starts nothing; items.id=985 carries that.
 - SQLCIPHER AND OPENSSL are inside the app binary since items.id=1001. The
   release job also runs tests/sqlcipher_linkage.rs and
   tests/migration_on_disk_encrypted.rs in release (each must pass some tests):
