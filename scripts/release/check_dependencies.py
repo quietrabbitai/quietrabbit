@@ -22,7 +22,11 @@ library cannot reach. It FAILS on:
 4. a directory at or under the resource root without its own entry in the
    package, which removal would leave behind (the .rpm is rebuilt by
    repack_rpm.py for this);
-5. anything it cannot read.
+5. a description, maintainer, licence or desktop entry that is not what the
+   Tauri configuration says; a homepage (none is set, and an empty one must not
+   be written either); or any sandbox, safety or security claim in them
+   (decisions.id=986: the GPU process is not sandboxed);
+6. anything it cannot read.
 
 --debian-host (in the debian:12 release container, whose libraries the table's
 first Debian names describe): the package that owns each system library there is
@@ -54,6 +58,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # no __pycache__ in the repo
@@ -68,12 +73,20 @@ def _load(name: str, relative: str):
     return module
 
 
-# The packages' one unpacker and readelf's one reader.
+# The packages' one unpacker, readelf's one reader and rpm header's.
 cef = _load("qr_cef_check_package", "cef/check_package.py")
 elf = _load("qr_check_crypto_linkage", "release/check_crypto_linkage.py")
+rpm = _load("qr_repack_rpm", "release/repack_rpm.py")
 
 REPO = Path(__file__).resolve().parents[2]
 RESOURCE_ROOT = "/usr/lib/Quiet Rabbit"
+BINARY_NAME = Path(cef.BINARY).name
+CARGO_MANIFEST = REPO / "src-tauri/Cargo.toml"
+# What Tauri writes into a desktop entry for bundle.category.
+DESKTOP_CATEGORIES = {"Productivity": "Office;"}
+# No package text claims anything about a sandbox, safety or security: the
+# substrings catch "sandboxed", "safely", "unsafe", "secure" and "security".
+CLAIM = re.compile(r"sandbox|safe|secur", re.IGNORECASE)
 TABLE = Path(__file__).resolve().parent / "linux_dependencies.json"
 BASE_CONFIG = REPO / "src-tauri/tauri.conf.json"
 LINUX_CONFIG = REPO / "src-tauri/tauri.linux.conf.json"
@@ -141,6 +154,35 @@ def merge(base, over):
 
 def merged_config(base: Path, linux: Path) -> dict:
     return merge(json.loads(base.read_text()), json.loads(linux.read_text()))
+
+
+def claims(label: str, text: str) -> list[str]:
+    found = sorted({m.lower() for m in CLAIM.findall(text)})
+    return [f"{label}: makes a {'/'.join(found)} claim (decisions.id=986)"] if found else []
+
+
+def metadata_of(config: dict) -> dict[str, str]:
+    """What the packages must say, as the configuration has it."""
+    bundle = config.get("bundle", {})
+    keys = ("shortDescription", "longDescription", "license", "category", "publisher")
+    return {key: bundle.get(key) or "" for key in keys} | {"name": config.get("productName", "")}
+
+
+def check_metadata_config(config: dict, manifest: dict) -> list[str]:
+    wanted = metadata_of(config)
+    problems = [f"bundle.{key} is empty" for key, value in wanted.items() if not value.strip()]
+    for key in ("shortDescription", "longDescription"):
+        problems += claims(f"bundle.{key}", wanted[key])
+        if "\n" in wanted[key]:
+            problems.append(f"bundle.{key} is more than one line")
+    if wanted["category"] and wanted["category"] not in DESKTOP_CATEGORIES:
+        problems.append(f"bundle.category {wanted['category']!r} has no desktop category here")
+    # Either would give the packages a Homepage and a URL.
+    if "homepage" in config.get("bundle", {}):
+        problems.append("bundle.homepage is set; the decision is to leave it unset")
+    if "homepage" in manifest.get("package", {}):
+        problems.append("Cargo.toml sets a homepage; the decision is to leave it unset")
+    return problems
 
 
 def compare(label: str, found: set[str], wanted: set[str]) -> list[str]:
@@ -319,6 +361,68 @@ def check_declarations(found: dict[str, set[str]], table: dict, kind: str) -> li
     return [p for field in wanted for p in compare(field, found[field], wanted[field])]
 
 
+def equal(label: str, found: str | None, wanted: str) -> list[str]:
+    return [] if found == wanted else [f"{label}: {found!r}, expected {wanted!r}"]
+
+
+def check_deb_metadata(fields: dict[str, str], wanted: dict[str, str]) -> list[str]:
+    description = f"{wanted['shortDescription']}\n{wanted['longDescription']}"
+    problems = equal("Description", fields.get("Description"), description)
+    problems += equal("Maintainer", fields.get("Maintainer"), wanted["publisher"])
+    if "Homepage" in fields:
+        problems.append(f"has a Homepage field: {fields['Homepage']!r}")
+    return problems + claims("Description", fields.get("Description", ""))
+
+
+def check_rpm_metadata(header: dict[str, list[str]], wanted: dict[str, str]) -> list[str]:
+    """`header` as repack_rpm.parse_xml reads it: an absent tag is absent."""
+    problems = []
+    for tag, key in (
+        ("Summary", "shortDescription"),
+        ("Description", "longDescription"),
+        ("License", "license"),
+    ):
+        value = header.get(tag, [None])[0]
+        problems += equal(tag, value, wanted[key]) + claims(tag, value or "")
+    if "Url" in header:
+        problems.append(f"has a URL tag: {header['Url']!r}")
+    return problems
+
+
+def check_desktop(text: str, wanted: dict[str, str]) -> list[str]:
+    lines = text.splitlines()
+    if not lines or lines[0] != "[Desktop Entry]":
+        return ["desktop entry: no [Desktop Entry] header"]
+    found = dict(line.partition("=")[::2] for line in lines[1:] if line.strip())
+    expected = {
+        "Name": wanted["name"],
+        "Comment": wanted["shortDescription"],
+        "Categories": DESKTOP_CATEGORIES.get(wanted["category"], ""),
+        "Exec": BINARY_NAME,
+        "Icon": BINARY_NAME,
+        "StartupWMClass": BINARY_NAME,
+        "Terminal": "false",
+        "Type": "Application",
+    }
+    problems = []
+    for key, value in expected.items():
+        problems += equal(f"desktop entry {key}", found.get(key), value)
+    return problems + claims("desktop entry", text)
+
+
+def package_metadata(package: Path, into: Path, kind: str, wanted: dict[str, str]) -> list[str]:
+    if kind == "deb":
+        fields = parse_control((into / "control/control").read_text())
+        problems = check_deb_metadata(fields, wanted)
+    else:
+        header = rpm.parse_xml(rpm_query(package, ["--xml"]))
+        problems = check_rpm_metadata(header, wanted)
+    entry = into / "tree/usr/share/applications" / f"{wanted['name']}.desktop"
+    if not entry.is_file():
+        return problems + [f"no desktop entry {entry.name!r}"]
+    return problems + check_desktop(entry.read_text(), wanted)
+
+
 # -- directory ownership -----------------------------------------------------
 
 
@@ -428,7 +532,7 @@ def report(label: str, notes: list[str], problems: list[str]) -> None:
 
 
 def check_package(
-    package: Path, work: Path, table: dict, debian_host: bool
+    package: Path, work: Path, table: dict, wanted: dict[str, str], debian_host: bool
 ) -> tuple[list[str], list[str]]:
     kind = cef.kind_of(package)
     into = Path(tempfile.mkdtemp(prefix=f"{kind}-", dir=work))
@@ -437,13 +541,16 @@ def check_package(
         needs, files = system_needs(into / "tree", table)
         found = package_declarations(package, into, kind)
         entries = package_entries(package, into, kind)
+        described = package_metadata(package, into, kind, wanted)
+    except rpm.Refused as error:
+        return [], [str(error)]
     except Unreadable as error:
         return [], [str(error)]
     notes = [f"ELF files: {files}; system libraries needed: {len(needs)}"]
     problems = [] if (into / "tree" / cef.BINARY).is_file() else [f"no {cef.BINARY}"]
     problems += judge_needs(needs, table)
     problems += check_declarations(found, table, kind)
-    problems += unowned_directories(entries)
+    problems += unowned_directories(entries) + described
     if debian_host and kind == "deb":
         problems += check_debian_host(list(needs), found["depends"], table)
         notes.append("owners and Depends checked against this host")
@@ -618,6 +725,75 @@ def self_test(work: Path) -> int:
     kept = json.loads(written.read_text())["bundle"].get("resources")
     expect("--write keeps the other settings", [] if kept == {"a": "b"} else ["lost"], None)
 
+    wanted = {
+        "shortDescription": "Short text",
+        "longDescription": "Long text.",
+        "license": "L",
+        "category": "Productivity",
+        "publisher": "P <p@example.invalid>",
+        "name": "N",
+    }
+    named = {k: v for k, v in wanted.items() if k != "name"}
+    good_config = {"productName": "N", "bundle": named}
+    expect("good metadata in the config", check_metadata_config(good_config, {}), None)
+
+    def with_bundle(**changes) -> dict:
+        return {"productName": "N", "bundle": dict(named, **changes)}
+
+    expect("an empty field", check_metadata_config(with_bundle(license=""), {}), "license is empty")
+    for word in ("Sandboxed pages.", "Runs SAFELY.", "Your data is secure.", "Security first."):
+        expect(
+            f"a claim: {word}",
+            check_metadata_config(with_bundle(longDescription=word), {}),
+            "claim",
+        )
+    expect(
+        "a claim in the summary",
+        check_metadata_config(with_bundle(shortDescription="Safe AI"), {}),
+        "bundle.shortDescription",
+    )
+    expect(
+        "a homepage in the config",
+        check_metadata_config(with_bundle(homepage=""), {}),
+        "bundle.homepage",
+    )
+    expect(
+        "a homepage in Cargo.toml",
+        check_metadata_config(good_config, {"package": {"homepage": "x"}}),
+        "Cargo.toml",
+    )
+
+    fields = parse_control(
+        "Maintainer: P <p@example.invalid>\nDescription: Short text\n Long text.\n"
+    )
+    expect("a good control file", check_deb_metadata(fields, wanted), None)
+    expect(
+        "another maintainer",
+        check_deb_metadata(dict(fields, Maintainer="quietrabbit"), wanted),
+        "Maintainer",
+    )
+    expect("an empty Homepage field", check_deb_metadata(dict(fields, Homepage=""), wanted), "Homepage")
+    expect(
+        "another description",
+        check_deb_metadata(dict(fields, Description="(none)\n(none)"), wanted),
+        "Description",
+    )
+    header = {"Summary": ["Short text"], "Description": ["Long text."], "License": ["L"]}
+    expect("a good rpm header", check_rpm_metadata(header, wanted), None)
+    expect("an empty URL tag", check_rpm_metadata(dict(header, Url=[""]), wanted), "URL tag")
+    expect("another summary", check_rpm_metadata(dict(header, Summary=["x"]), wanted), "Summary")
+    entry = (
+        "[Desktop Entry]\nCategories=Office;\nComment=Short text\nExec=quietrabbit\n"
+        "StartupWMClass=quietrabbit\nIcon=quietrabbit\nName=N\nTerminal=false\nType=Application\n"
+    )
+    expect("a good desktop entry", check_desktop(entry, wanted), None)
+    expect(
+        "an empty category",
+        check_desktop(entry.replace("Office;", ""), wanted),
+        "Categories",
+    )
+    expect("a claim added to the entry", check_desktop(entry + "Keywords=secure;\n", wanted), "claim")
+
     print(f"self-test: {cases} cases, {failures} failure(s); files left in {root}")
     return 1 if failures else 0
 
@@ -640,7 +816,9 @@ def main() -> int:
             parser.error("--config takes no packages and no --self-test")
         if args.write:
             write_config(LINUX_CONFIG, table)
-        problems = check_config(merged_config(BASE_CONFIG, LINUX_CONFIG), table)
+        config = merged_config(BASE_CONFIG, LINUX_CONFIG)
+        problems = check_config(config, table)
+        problems += check_metadata_config(config, tomllib.loads(CARGO_MANIFEST.read_text()))
         report("Tauri configuration", [], problems)
         return 1 if problems else 0
 
@@ -653,6 +831,7 @@ def main() -> int:
     if not args.packages:
         parser.error("no packages given")
 
+    wanted = metadata_of(merged_config(BASE_CONFIG, LINUX_CONFIG))
     failed = False
     checked = 0
     for package in args.packages:
@@ -661,7 +840,7 @@ def main() -> int:
             print(f"\n== {package.name}\n   skipped: an AppImage declares no dependencies")
             continue
         checked += 1
-        notes, problems = check_package(package, work, table, args.debian_host)
+        notes, problems = check_package(package, work, table, wanted, args.debian_host)
         report(package.name, notes, problems)
         failed = failed or bool(problems)
     if not checked:

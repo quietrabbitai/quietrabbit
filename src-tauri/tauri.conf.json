@@ -35,6 +35,10 @@
     "active": true,
     "targets": "all",
     "icon": [],
+    "shortDescription": "Personal AI that runs on your own computer",
+    "longDescription": "Quiet Rabbit is a self-hosted personal AI app. It keeps your work in separate Personas and Focuses and runs local AI models on your own computer. Cloud AI services are used only when you choose them. Quiet Rabbit sends no usage data.",
+    "category": "Productivity",
+    "license": "BUSL-1.1",
     "resources": {
       "resources/ggml-backends/*": "ggml-backends/",
       "resources/ollama/": "ollama/",
