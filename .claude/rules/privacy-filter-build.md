@@ -124,4 +124,5 @@ What runs 46358118928 and 46368070809 show:
 Not verified in Debian 12: whether the libraries or libpf.a hold other build
 paths, whether the AppImage's copies equal the build byte for byte, and that
 the filter loads from a package (items.id=985). libgomp.so.1 is a runtime
-dependency of the packages (items.id=1002).
+dependency, which the packages declare (linux-packaging rule file,
+items.id=1002).

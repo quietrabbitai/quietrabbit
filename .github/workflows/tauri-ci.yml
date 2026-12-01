@@ -8,7 +8,8 @@
 # Job layout (items.id=787): `lint` (fmt + cargo-deny), `clippy` and `check`
 # (the tests: lib binary as 3 shards plus the other targets, items.id=844; kept
 # under its old id so its rust-cache key and history stay valid) run in
-# parallel, as does `frontend`. The `clippy` and
+# parallel, as do `frontend` and `package-scripts` (items.id=1002: the .deb's
+# AppArmor profile and scripts; it compiles nothing). The `clippy` and
 # `check` jobs share one setup block (apt, SQLCipher, toolchain): GitHub
 # Actions cannot share steps between jobs, and a composite action cannot carry
 # the per-step timeout-minutes, so the block is duplicated -- EDIT BOTH COPIES

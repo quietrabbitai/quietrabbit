@@ -203,13 +203,20 @@ linuxdeploy-plugin-appimage. The six belong to the bundler inside
 TAURI_CLI_VERSION: on a tauri-cli bump, read the new bundler's AppImage
 download code, then update the list (never a `continuous`, `master` or `main`
 URL; the script refuses them) and say which hashes are first-use. Downloading a
-tool by hand needs Jason's approval.
+tool by hand needs Jason's approval. The same bump RE-RUNS THE .RPM REPACK
+CHECK (linux-packaging rule file).
 `cargo tauri build --no-bundle` runs online; `cargo tauri bundle` then runs
 under `unshare --net`, with the settings in the cef-packaging rule file. If the
 AppImage cannot be built with CEF, that goes to Jason (decisions.id=980): the
 job does not drop it.
 
-### The five package checks
+### The .rpm rebuild
+Right after bundling, scripts/release/repack_rpm.py replaces Tauri's .rpm with
+one that owns its directories (items.id=1002), so every check below and
+SHA256SUMS read the rebuilt file. It fails closed and then leaves Tauri's file;
+the job stays red. Details: the linux-packaging rule file.
+
+### The six package checks
 Each has a --self-test, which the job runs before the long build. They run on
 whatever was built, and a separate step requires all three packages. None
 installs or starts anything.
@@ -221,11 +228,13 @@ installs or starts anything.
 | scripts/ggml/check_package.py | the expected ggml set, search paths under $ORIGIN, ggml-base resolved inside the package, no build-time backend directory in the binary | that the Privacy Filter loads (items.id=985); anything about Ollama's own libraries |
 | scripts/release/check_glibc.py | no ELF file (and not the AppImage runtime) needs more than GLIBC 2.36, GLIBCXX 3.4.30, CXXABI 1.3.13 | that anything loads or runs on another system |
 | scripts/release/check_ollama_files.py | <resource_dir>/ollama equals the staged, hash-pinned tree | the staging itself (stage_ollama.py does that); copies linuxdeploy puts elsewhere in an AppImage |
+| scripts/release/check_dependencies.py | .deb and .rpm: every system NEEDED has a table row and the declarations are exactly the table; directory entries under the resource root; description, desktop entry, no homepage, no sandbox or security claim; the .deb's two scripts and profile byte for byte, none in .rpm or AppImage; in bookworm, each library's owner and that apt accepts Depends | that a clean system installs or starts anything (items.id=985); libraries loaded by name beyond the table's own entries |
 
 ### What the dry-run packages are NOT
 Not releases, not installable products, never distributed; no package from the
-job has been installed or started. Unsigned, placeholder icon, package metadata
-not complete (items.id=1002), no combined licence notices (items.id=600).
+job has been installed or started. Unsigned, placeholder icon, no combined
+licence notices (items.id=600). Package metadata is built (items.id=1002) but
+no tag has run it yet; its release blocker stays until a dry run is green.
 - SQLCIPHER AND OPENSSL are inside the app binary since items.id=1001. The
   release job also runs tests/sqlcipher_linkage.rs and
   tests/migration_on_disk_encrypted.rs in release (each must pass some tests):

@@ -90,7 +90,8 @@ zoom limits (the cloud-chat-pane-scale rule file, "Re-checking").
   If Chromium ever picked it, it would abort; the probe does not look at it.
 - A passing probe does not prove the zygote's later namespaces and seccomp
   start. Ubuntu 24.04's AppArmor restriction is not verified: items.id=985
-  Pass B. The .deb install script and AppArmor profile are items.id=1002.
+  Pass B. The .deb install script and AppArmor profile are in the
+  linux-packaging rule file (items.id=1002).
 - Measured on the development machine (debug build, AMD, AppArmor off,
   156.0.8078.80): renderer processes run with seccomp 2 on every thread in
   their own user, PID and network namespaces, and no process has

@@ -17,10 +17,12 @@
 # decisions.id=983): build_sqlcipher.sh --static builds both, and
 # check_crypto_linkage.py reads the binary in each package.
 #
+# The packages' declared dependencies, descriptions and the .deb's scripts are
+# checked, and the .rpm is rebuilt to own its directories (items.id=1002).
+#
 # NOT FOR USE: no package from this job is a release, and none has been
-# installed or started. They have a placeholder icon (items.id=654) and
-# incomplete package metadata (items.id=1002), and nothing has run the shipped
-# binary (items.id=985).
+# installed or started. They have a placeholder icon (items.id=654), and
+# nothing has run the shipped binary (items.id=985).
 
 name: Linux release
 

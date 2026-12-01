@@ -74,7 +74,7 @@ Key commands:
   git branch --show-current                            — verify branch (must show main)
   git log --oneline main | head -10                    — commit verification
 
-The cargo commands above run from src-tauri/. CI (.github/workflows/tauri-ci.yml) splits the gate over parallel jobs: `lint` (fmt, deny), `clippy`, `check` (the tests) and `frontend` (items.id=787). A change is not verified until build, fmt, clippy, deny and plain test all pass locally. Build plus test alone has let both a compile break and a fmt failure reach unpushed main undetected (items.id=532).
+The cargo commands above run from src-tauri/. CI (.github/workflows/tauri-ci.yml) splits the gate over parallel jobs: `lint` (fmt, deny, the Linux package table), `clippy`, `check` (the tests), `frontend` (items.id=787) and `package-scripts` (the .deb's scripts and AppArmor profile; linux-packaging rule file). A change is not verified until build, fmt, clippy, deny and plain test all pass locally. Build plus test alone has let both a compile break and a fmt failure reach unpushed main undetected (items.id=532).
 
 Frontend gate (items.id=588): CI also runs a separate `frontend` job in
 tauri-ci.yml, in parallel with `check` (Node 24: npm ci, npx tsc -b, npm test,
@@ -113,6 +113,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [what-qr-shared](.claude/rules/what-qr-shared.md) — What QR shared view: read path, event deck, labels, consent-history purge
 - [moving-day](.claude/rules/moving-day.md) — Moving Day export file: container, payload, keys_007 stores, export password check
 - [cef-packaging](.claude/rules/cef-packaging.md) — CEF in the Linux packages: release staging, layout, AppImage build settings, package check
+- [linux-packaging](.claude/rules/linux-packaging.md) — Linux package metadata: dependency table and check, .rpm repack, description, .deb AppArmor profile and scripts
 - [cloud-chat-pane-scale](.claude/rules/cloud-chat-pane-scale.md) — Cloud Chat pane scale: view pixels and k, page zoom, why CEF's device scale and creation-time zoom do not work, re-check steps
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses

@@ -1,0 +1,147 @@
+---
+paths:
+  - "scripts/release/linux_dependencies.json"
+  - "scripts/release/check_dependencies.py"
+  - "scripts/release/repack_rpm.py"
+  - "packaging/linux/**"
+  - ".github/scripts/ci-package-scripts.sh"
+  - "src-tauri/tauri.linux.conf.json"
+---
+
+## Linux package metadata (items.id=1002, decisions.id=980 and 984)
+
+What the .deb and .rpm declare, own and install. The release job is in the
+build-and-ci rule file, "Linux releases"; CEF's layout in cef-packaging.
+
+THE APP BINARY IS /usr/bin/quietrabbit; the AppArmor profile attaches to that
+path. `/usr/lib/Quiet Rabbit/` holds resources only.
+
+### Declared dependencies
+- ONE HOME: scripts/release/linux_dependencies.json. tauri.linux.conf.json's
+  lists are rendered from it; edit the table, then
+  `python3 scripts/release/check_dependencies.py --config --write`. `--config`
+  runs on every push (lint job).
+- The inputs are the NEEDED names of every ELF file in a package: the app, CEF,
+  Ollama and the ggml libraries. WebKitGTK is declared by the packages that own
+  what the app links; its own needs are the distribution's dependencies.
+- A NEEDED counts as shipped only if THE USING FILE'S OWN search path reaches a
+  packaged file of that name. A match anywhere in the package would hide a real
+  dependency: CEF ships a libvulkan.so.1 that Ollama's
+  vulkan/libggml-vulkan.so cannot reach, hence libvulkan1 / vulkan-loader as a
+  hard dependency. The one exception, listed in the table (loaded_by_parent):
+  that file's libggml-base.so.1, loaded by its parent.
+- .deb: where Ubuntu 24.04 renamed a library (t64) the clause is
+  `<new> | <old>`, new first. On noble `apt-get install libasound2` alone has
+  no installation candidate, and Ubuntu's virtual-package page lists an OSS
+  compatibility package as a provider. Version floors on libc6 and libstdc++6
+  ONLY: they refuse Ubuntu 22.04, which cannot start the binary.
+- .rpm: requires the sonames themselves (`libx.so.1()(64bit)`), no Fedora
+  package names (the table's "fedora" is information only), plus the glibc and
+  libstdc++ symbol-version floors.
+- Loaded by name, so listed by hand: Fedora's NSS softoken
+  (libsoftokn3.so()(64bit); Debian and Ubuntu ship it inside libnss3).
+  xdg-utils is Recommends (opening links). The name was checked on 2026-11-30
+  in the file lists on packages.debian.org (bookworm, trixie) and
+  packages.ubuntu.com (noble) and in Fedora 45's mdapi.fedoraproject.org.
+- Other libraries that CEF names for loading at run time (libEGL, libGL,
+  libpulse, libpipewire, libpci and more) are NOT declared and were not
+  examined one by one.
+- tauri-cli appends libwebkit2gtk-4.1-0 and libgtk-3-0 (.rpm: the two sonames)
+  itself. The check wants exactly the table plus these.
+- No crypto package: SQLCipher and OpenSSL are in the binary (decisions.id=983).
+- A CEF or Ollama bump that adds a NEEDED fails the release job's check, not
+  an ordinary push: `--config` reads no package.
+
+### Verified names (2026-11-30)
+42 system sonames, all with a row. Each Debian name's file is in that package's
+file list on packages.debian.org (bookworm, trixie) and packages.ubuntu.com
+(noble); in Debian 12 and Ubuntu 24.04 VMs `dpkg -S` named the same owners; on
+Fedora 45 every soname capability had a provider. The release job repeats the
+bookworm half on each tag (`--debian-host`: owners, and apt accepts the Depends
+line); the package-scripts CI job asks Ubuntu 24.04's apt the second half.
+
+### The .rpm owns its directories
+- Tauri's .rpm gives a directory entry to the resource root only, so removal
+  on Fedora 45 left all 12 folders, the root included (it was not empty). No
+  Tauri setting adds one (bundler 2.9.2: rpm.files takes files only).
+- repack_rpm.py rebuilds it with rpmbuild, under the same name, after bundling
+  and BEFORE every package check and the checksums. Only directories at or
+  under `/usr/lib/Quiet Rabbit` are claimed.
+- It fails closed on any header or payload difference. Every tag of Tauri's
+  header must be compared or listed as build-tool output (GENERATED): a new
+  scriptlet, conflict or other tag stops the build. Add a tag to GENERATED only
+  after finding what it holds.
+- **RE-RUN THE REPACK CHECK ON EVERY tauri-cli BUMP** (TAURI_CLI_VERSION,
+  linux-release.yml): a new bundler may write another tag, compression or
+  relationship. The first real proof is a dry-run tag.
+- rpm2cpio 4.18.0 (Debian 12) exits 1 on Tauri's package although the archive
+  it writes is complete (cause not established). Its status is therefore not
+  the test: every file is compared with Tauri's header after the rebuild.
+- check_dependencies.py separately requires the directory entries on the final
+  .deb and .rpm, so a repack that did not run fails.
+
+### Description and desktop entry
+Summary, description, category (Productivity, written as `Office;`) and licence
+are in tauri.conf.json; the maintainer (`publisher`) is in
+tauri.linux.conf.json so that it is not another platform's publisher. Tauri's
+default desktop entry takes them; there is no template. NO HOMEPAGE is set, in
+either config or Cargo.toml, so neither a Homepage field nor a URL tag is
+written. The check refuses any `sandbox`, `safe` or `secur` text in the
+summary, description or desktop entry (decisions.id=986): the GPU process is
+not sandboxed, and no product text may claim more than that page-rendering
+processes are. The icon is items.id=654 (bundle.icon).
+
+### AppArmor profile and scripts (.deb only)
+- packaging/linux/apparmor/quietrabbit: `abi <abi/4.0>`, `flags=(unconfined)`,
+  `userns`, attached to /usr/bin/quietrabbit. Ubuntu 24.04 restricts
+  unprivileged user namespaces, which Cloud Chat's sandbox needs. The probe in
+  sandbox.rs runs /proc/self/exe, so the profile covers it by path; nothing in
+  how Cloud Chat starts depends on these files.
+- postinst (configure): a dry run (`apparmor_parser -QTK`) decides. Rejected or
+  no parser: nothing installed, and an older profile is unloaded and deleted.
+  Accepted: installed to /etc/apparmor.d/quietrabbit, and loaded unless the
+  administrator disabled it, AppArmor is off or it is a chroot.
+- postrm (remove and purge): unload, delete the file and its cache.
+- RULES: always exit 0; one `quiet-rabbit:` line per run that configures,
+  removes or purges; no network; nothing outside the profile, its cache and the
+  package. /etc/apparmor.d/local/quietrabbit and .../disable/quietrabbit are
+  the administrator's and are never touched. Edits to the installed profile
+  are overwritten on upgrade and deleted on removal.
+- RESIDUAL (inference, not tested): the grant is by path, so a local user who
+  runs /usr/bin/quietrabbit with injected code (LD_PRELOAD, for one) gets the
+  permission the restriction withholds. The chrome and firefox profiles that
+  Ubuntu 24.04 ships have the same shape.
+- No script and no profile in the .rpm or AppImage (decisions.id=984); the
+  check enforces it, and the .deb's two scripts byte for byte.
+- Debian 12 ships no abi/4.0 and its dry run rejected the profile (VM).
+  Ubuntu 22.04's file list has none either, so the same is expected there (not
+  run). Debian 13 and Ubuntu 24.04 ship it.
+
+### Tests
+- Every push: `check_dependencies.py --config` and both self-tests (lint job;
+  repack_rpm.py's without rpm tools judges made-up headers only).
+- Every push, job package-scripts: .github/scripts/ci-package-scripts.sh puts
+  the real scripts and profile in a stub package on the runner and installs,
+  upgrades, removes and purges it, including a rejected profile, a failed load
+  and unload and a missing parser. It FAILS, never skips, without
+  apparmor_parser, and prints whether AppArmor is live; loaded state, and the
+  failed load and unload cases, run only where it is. It changes the system, so
+  it needs QR_THROWAWAY_HOST=1: never set that on a machine you keep.
+- Release job: `repack_rpm.py --self-test --require-rpm`, the repack, then
+  `check_dependencies.py --debian-host` on the three packages.
+
+### Seen in VMs while building (2026-11-30), with locally bundled packages
+Packages bundled on the development machine (its binary and Privacy Filter
+libraries, which do not run on these systems):
+- .deb on a fresh Ubuntu 24.04: apt pulled every dependency, the profile loaded,
+  CEF's libraries all resolved, remove and purge left nothing.
+- repacked .rpm on Fedora 45: installed, `rpm -qf` knew every directory, the
+  desktop entry validated, `dnf remove` left nothing.
+- The profile's effect was shown with a COPY OF unshare at /usr/bin/quietrabbit,
+  not with Quiet Rabbit: blocked without the profile, allowed with it.
+
+NOT VERIFIED (items.id=985): any Debian 12 release package installed or
+started; the real binary under the profile, so that Cloud Chat starts on Ubuntu
+24.04; Ubuntu 22.04 and Debian 13; Fedora before 45, openSUSE and RHEL; the
+desktop entry's window matching (StartupWMClass) and the icon (items.id=654).
+The release job uploads no package, so items.id=985 needs its own source.
