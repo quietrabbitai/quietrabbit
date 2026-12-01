@@ -19,7 +19,10 @@ library cannot reach. It FAILS on:
 2. a table row that no file in the package needs;
 3. a .deb Depends/Recommends or .rpm requires/recommends that is not exactly the
    table plus what tauri-cli injects;
-4. anything it cannot read.
+4. a directory at or under the resource root without its own entry in the
+   package, which removal would leave behind (the .rpm is rebuilt by
+   repack_rpm.py for this);
+5. anything it cannot read.
 
 --debian-host (in the debian:12 release container, whose libraries the table's
 first Debian names describe): the package that owns each system library there is
@@ -49,6 +52,7 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -69,6 +73,7 @@ cef = _load("qr_cef_check_package", "cef/check_package.py")
 elf = _load("qr_check_crypto_linkage", "release/check_crypto_linkage.py")
 
 REPO = Path(__file__).resolve().parents[2]
+RESOURCE_ROOT = "/usr/lib/Quiet Rabbit"
 TABLE = Path(__file__).resolve().parent / "linux_dependencies.json"
 BASE_CONFIG = REPO / "src-tauri/tauri.conf.json"
 LINUX_CONFIG = REPO / "src-tauri/tauri.linux.conf.json"
@@ -314,6 +319,42 @@ def check_declarations(found: dict[str, set[str]], table: dict, kind: str) -> li
     return [p for field in wanted for p in compare(field, found[field], wanted[field])]
 
 
+# -- directory ownership -----------------------------------------------------
+
+
+def unowned_directories(entries: dict[str, bool], root: str = RESOURCE_ROOT) -> list[str]:
+    """`entries` is {path: is a directory entry}. Every directory from the
+    resource root down to a packaged entry must have its own entry, or removing
+    the package leaves it behind. Checked on the final file, so a rebuild that
+    did not happen is caught here."""
+    needed = set()
+    for path, directory in entries.items():
+        current = path if directory else os.path.dirname(path)
+        while current == root or current.startswith(root + "/"):
+            needed.add(current)
+            current = os.path.dirname(current)
+    if not needed:
+        return [f"nothing is packaged under {root}"]
+    return [f"no directory entry: {path}" for path in sorted(needed) if not entries.get(path)]
+
+
+def package_entries(package: Path, into: Path, kind: str) -> dict[str, bool]:
+    if kind == "deb":
+        members = list((into / "outer").glob("data.tar*"))
+        if len(members) != 1:
+            raise Unreadable(f"{package.name}: expected one data.tar, found {len(members)}")
+        with tarfile.open(members[0]) as archive:
+            return {"/" + m.name.removeprefix("./").strip("/"): m.isdir() for m in archive}
+    output = rpm_query(package, ["--qf", "[%{FILEMODES:perms}\\t%{FILENAMES}\\n]"])
+    entries = {}
+    for line in output.splitlines():
+        permissions, tab, path = line.partition("\t")
+        if not tab or not path.startswith("/"):
+            raise Unreadable(f"unreadable file line: {line!r}")
+        entries[path] = permissions.startswith("d")
+    return entries
+
+
 # -- the Debian release host -------------------------------------------------
 
 
@@ -395,12 +436,14 @@ def check_package(
     try:
         needs, files = system_needs(into / "tree", table)
         found = package_declarations(package, into, kind)
+        entries = package_entries(package, into, kind)
     except Unreadable as error:
         return [], [str(error)]
     notes = [f"ELF files: {files}; system libraries needed: {len(needs)}"]
     problems = [] if (into / "tree" / cef.BINARY).is_file() else [f"no {cef.BINARY}"]
     problems += judge_needs(needs, table)
     problems += check_declarations(found, table, kind)
+    problems += unowned_directories(entries)
     if debian_host and kind == "deb":
         problems += check_debian_host(list(needs), found["depends"], table)
         notes.append("owners and Depends checked against this host")
@@ -535,6 +578,23 @@ def self_test(work: Path) -> int:
         ),
         "depends: missing 'floor(64bit)'",
     )
+
+    base = "/usr/lib/R S"
+    owned = {base: True, f"{base}/a": True, f"{base}/a/b": True, f"{base}/a/b/f": False}
+    owned["/usr/bin/p"] = False
+    expect("every directory under the root owned", unowned_directories(owned, base), None)
+    for gone in (base, f"{base}/a"):
+        expect(
+            f"a directory without its entry: {gone}",
+            unowned_directories({k: v for k, v in owned.items() if k != gone}, base),
+            f"no directory entry: {gone}",
+        )
+    expect(
+        "a file entry where a directory entry belongs",
+        unowned_directories(dict(owned, **{f"{base}/a": False}), base),
+        f"no directory entry: {base}/a",
+    )
+    expect("nothing under the root", unowned_directories({"/usr/bin/p": False}, base), "nothing")
 
     row = {"libraries": [{"deb": "a (>= 1) | b", "sonames": ["liba.so"]}]}
     expect("either alternative may own a library", judge_owners({"liba.so": "b"}, row), None)

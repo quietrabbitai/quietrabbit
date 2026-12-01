@@ -43,8 +43,8 @@ env:
   # Debian 12 package names. libgirepository1.0-dev and libglib2.0-dev-bin are
   # for the AppImage's GTK plugin; the lines from libglib2.0-0 to libvulkan1
   # are what libcef.so and Ollama's Vulkan library need, so that the
-  # dependency check can ask this host who owns each of them. rpm is for the
-  # .rpm checks.
+  # dependency check can ask this host who owns each of them. rpm (with
+  # rpmbuild), rpm2cpio and cpio are for the .rpm rebuild and checks.
   APT_PACKAGES: >-
     ca-certificates curl git build-essential dpkg-dev pkg-config cmake
     ninja-build binutils file wget xz-utils zstd python3 libarchive-tools
@@ -56,7 +56,7 @@ env:
     libdbus-1-3 libcups2 libx11-6 libxcomposite1 libxdamage1 libxext6
     libxfixes3 libxrandr2 libxcb1 libgbm1 libexpat1 libxkbcommon0 libcairo2
     libpango-1.0-0 libudev1 libasound2 libvulkan1
-    rpm
+    rpm rpm2cpio cpio
 
 jobs:
   linux-packages:
@@ -126,6 +126,7 @@ jobs:
             python3 scripts/release/check_ollama_files.py --self-test --work-dir "$WORK/selftest-ollama"
             python3 scripts/release/check_dependencies.py --config
             python3 scripts/release/check_dependencies.py --self-test --work-dir "$WORK/selftest-deps"
+            python3 scripts/release/repack_rpm.py --self-test --require-rpm --work-dir "$WORK/selftest-repack"
             python3 scripts/cef/check_package.py --self-test --work-dir "$WORK/selftest-cef"
             python3 scripts/ggml/check_package.py --self-test --work-dir "$WORK/selftest-ggml"
           } 2>&1 | tee "$REPORTS/self-tests.txt"
@@ -243,6 +244,19 @@ jobs:
           unshare --net cargo tauri bundle --verbose --bundles deb,rpm,appimage "${override[@]}" \
             2>&1 | tee "$REPORTS/bundle.txt"
           df -h /
+
+      # Tauri's .rpm owns only the resource root, so removing it would leave the
+      # folders below. Rebuilt under the same name BEFORE the checks, which then
+      # read the file that counts, as do the checksums (items.id=1002). A
+      # refusal keeps Tauri's file and the job red.
+      - name: Rebuild the .rpm so that it owns its directories
+        if: ${{ !cancelled() && steps.bundle.conclusion != 'skipped' }}
+        run: |
+          shopt -s nullglob
+          for package in src-tauri/target/release/bundle/rpm/*.rpm; do
+            python3 scripts/release/repack_rpm.py --work-dir "$WORK/repack" "$package" \
+              2>&1 | tee -a "$REPORTS/repack-rpm.txt"
+          done
 
       # The checks run on whatever was built, so one run shows every problem;
       # a failed bundle step keeps the job red.

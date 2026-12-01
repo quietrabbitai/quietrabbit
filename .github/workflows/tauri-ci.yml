@@ -71,6 +71,7 @@ jobs:
         run: |
           python3 scripts/release/check_dependencies.py --config
           python3 scripts/release/check_dependencies.py --self-test --work-dir "$RUNNER_TEMP/selftest-deps"
+          python3 scripts/release/repack_rpm.py --self-test --work-dir "$RUNNER_TEMP/selftest-repack"
 
       - name: cargo-deny (advisories, licenses, bans, sources)
         uses: EmbarkStudios/cargo-deny-action@v2
