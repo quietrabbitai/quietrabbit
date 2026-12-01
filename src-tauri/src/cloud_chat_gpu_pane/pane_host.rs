@@ -85,8 +85,9 @@ use cef::{
 };
 
 use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
+use crate::cloud_chat_gpu_pane::pane_scale::{effective_zoom_level, step_user_level, ZoomSync};
 use crate::cloud_chat_gpu_pane::render::{
-    ClientBuilder, ContextMenuRequested, ContextMenuSurface, LogicalSize, PaneNav,
+    ClientBuilder, ContextMenuRequested, ContextMenuSurface, LoadSignals, LogicalSize, PaneNav,
     PaneRenderHandler, PopupLifecycleEvent, PopupRequested, RenderState,
 };
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
@@ -133,10 +134,9 @@ enum PendingAction {
     /// stays reachable to reactivate without reloading.
     SetHidden(bool),
     /// items.id=364: absolute CEF zoom level (Chromium's own `1.2^level`
-    /// convention, 0.0 = 100%) -- `PaneManager::dispatch`'s `AdjustZoom` arm
-    /// computes the new absolute value from the pane's tracked
-    /// `PaneState.zoom_level` before enqueueing this, so this variant itself
-    /// carries no notion of "in"/"out"/"reset".
+    /// convention, 0.0 = 100%). It is the effective level, which includes the
+    /// pane scale (items.id=1006); `PaneManager::apply_zoom` is the one place
+    /// that computes it.
     SetZoomLevel(f64),
 }
 
@@ -235,14 +235,10 @@ const ZOOM_LEVEL_STEP: f64 = 0.5;
 const ZOOM_LEVEL_MIN: f64 = -6.0;
 /// `1.2^6 ~= 299%` -- symmetric ceiling, same reasoning as `ZOOM_LEVEL_MIN`.
 const ZOOM_LEVEL_MAX: f64 = 6.0;
-/// Every newly-opened pane starts here rather than at 0.0 (100%) -- Jason's
-/// own manual verification this session (items.id=364) found 5 Ctrl+= steps
-/// (5 * `ZOOM_LEVEL_STEP`) a comfortable default reading size across the
-/// providers tried. `open_pane` seeds `PaneState.zoom_level` with this value
-/// directly and enqueues the matching `SetZoomLevel`, rather than routing
-/// through `adjust_zoom`'s in/out stepping -- there is no prior zoom_level to
-/// step from at creation time.
-const DEFAULT_ZOOM_LEVEL: f64 = 5.0 * ZOOM_LEVEL_STEP;
+/// The user zoom level a new pane starts at and Ctrl+0 returns to. 0.0 is
+/// 100%: the same CSS pixel as QR's own interface (items.id=1006). This is the
+/// user's level; CEF is given `pane_scale::effective_zoom_level` of it.
+const DEFAULT_ZOOM_LEVEL: f64 = 0.0;
 
 /// The two operations `PaneHost::open_pane`/`close_pane` perform, dispatched
 /// via `AppHandle::run_on_main_thread` from `commands::cloud_chat_pane`'s async
@@ -429,8 +425,9 @@ struct PaneState {
     /// than a timer: there is no external window-manager gesture to
     /// coalesce here, just this app's own layout math re-running each tick.
     last_applied_size: Option<(u32, u32)>,
-    /// items.id=364: this pane's current absolute CEF zoom level (0.0 =
-    /// 100%, Chromium's own `1.2^level` convention) -- tracked here rather
+    /// items.id=364: this pane's user zoom level (0.0 = 100% of QR's own
+    /// interface, Chromium's `1.2^level` convention), without the pane scale
+    /// (items.id=1006) -- tracked here rather
     /// than read back from CEF, since `AdjustZoom`'s in/out/reset steps need
     /// a value to compute *from* even while `browser_lifecycle` is still
     /// `Creating`/`Uninitialized` (mirrors why `active_pane` is tracked on
@@ -574,6 +571,13 @@ struct PaneManager {
     /// per GTK render tick (`drain_popup_close_requests`).
     popup_close_tx: std::sync::mpsc::Sender<PaneKey>,
     popup_close_rx: std::sync::mpsc::Receiver<PaneKey>,
+    /// items.id=1006: fed by the pane and popup load handlers (CEF's UI
+    /// thread) with the pane's key; drained by `sync_zoom` each render tick.
+    page_loaded_tx: std::sync::mpsc::Sender<PaneKey>,
+    page_loaded_rx: std::sync::mpsc::Receiver<PaneKey>,
+    zoom_sync: ZoomSync,
+    /// items.id=1006: the pane scale as of the last render tick.
+    scale: f64,
     /// items.id=379: mirrors `popup_requested_tx/rx` exactly -- fed by
     /// `PaneContextMenuHandler`/`PopupContextMenuHandler::run_context_menu`
     /// (render.rs, CEF's UI thread) via this sender's paired clone, threaded
@@ -679,7 +683,10 @@ impl PaneManager {
                 render_handler,
                 tx,
                 self.popup_requested_tx.clone(),
-                self.popup_close_tx.clone(),
+                LoadSignals {
+                    popup_close: self.popup_close_tx.clone(),
+                    page_loaded: self.page_loaded_tx.clone(),
+                },
                 self.context_menu_requested_tx.clone(),
                 self.app_handle.clone(),
                 PaneNav::new(key.clone(), login_hosts),
@@ -705,9 +712,8 @@ impl PaneManager {
             // Navigate is -- applied immediately if the browser is already
             // Ready, deferred otherwise.
             browser_lifecycle.enqueue(PendingAction::SetHidden(true));
-            // items.id=364: see DEFAULT_ZOOM_LEVEL's own doc -- queued the
-            // same deferred-if-not-Ready way as Navigate/SetHidden above.
-            browser_lifecycle.enqueue(PendingAction::SetZoomLevel(DEFAULT_ZOOM_LEVEL));
+            // items.id=1006: no zoom here. Chromium drops a level set before
+            // a page has committed; the load handlers ask for it instead.
         } else {
             browser_lifecycle.fail(
                 "browser_host_create_browser returned false (async creation dispatch failed)",
@@ -902,23 +908,54 @@ impl PaneManager {
     }
 
     /// items.id=364: `ZOOM_LEVEL_STEP`/`ZOOM_LEVEL_MIN`/`ZOOM_LEVEL_MAX` are
-    /// this method's own tuning constants (module-level consts below) --
+    /// this method's own tuning constants (module-level consts above) --
     /// Chromium's `1.2^level` convention means +-1.0 level is roughly a
     /// +-20% step, so +-0.5 (this method's step) lands close to a normal
     /// browser's own Ctrl+= granularity. A no-op if `key` isn't an open
     /// pane.
     fn adjust_zoom(&mut self, key: &PaneKey, direction: ZoomDirection) {
+        let k = self.scale;
         let Some(pane) = self.panes.get_mut(key) else {
             return;
         };
-        let new_level = match direction {
-            ZoomDirection::In => (pane.zoom_level + ZOOM_LEVEL_STEP).min(ZOOM_LEVEL_MAX),
-            ZoomDirection::Out => (pane.zoom_level - ZOOM_LEVEL_STEP).max(ZOOM_LEVEL_MIN),
-            ZoomDirection::Reset => 0.0,
+        let range = (ZOOM_LEVEL_MIN, ZOOM_LEVEL_MAX);
+        pane.zoom_level = match direction {
+            ZoomDirection::In => step_user_level(pane.zoom_level, ZOOM_LEVEL_STEP, k, range),
+            ZoomDirection::Out => step_user_level(pane.zoom_level, -ZOOM_LEVEL_STEP, k, range),
+            ZoomDirection::Reset => DEFAULT_ZOOM_LEVEL,
         };
-        pane.zoom_level = new_level;
+        self.apply_zoom(key);
+    }
+
+    /// items.id=1006: gives `key`'s pane, and its popup if one is open, the
+    /// effective zoom level. The popup takes the pane's user level: Chromium
+    /// keeps zoom per host, so two levels on one host would fight.
+    fn apply_zoom(&mut self, key: &PaneKey) {
+        let Some(pane) = self.panes.get_mut(key) else {
+            return;
+        };
+        let level = effective_zoom_level(pane.zoom_level, self.scale);
         pane.browser_lifecycle
-            .enqueue(PendingAction::SetZoomLevel(new_level));
+            .enqueue(PendingAction::SetZoomLevel(level));
+        if let Some(host) = self
+            .popups
+            .get(key)
+            .and_then(|popup| popup.lifecycle.browser())
+            .and_then(|browser| browser.host())
+        {
+            host.set_zoom_level(level);
+        }
+    }
+
+    /// items.id=1006: records this tick's pane scale and applies page zoom to
+    /// every pane that needs it.
+    fn sync_zoom(&mut self, scale: f64) {
+        self.scale = scale;
+        let loaded: Vec<PaneKey> = self.page_loaded_rx.try_iter().collect();
+        let open: Vec<PaneKey> = self.panes.keys().cloned().collect();
+        for key in self.zoom_sync.due(scale, &loaded, &open) {
+            self.apply_zoom(&key);
+        }
     }
 
     /// Drains any browser CEF's UI thread finished constructing since the
@@ -1105,6 +1142,7 @@ impl PaneManager {
     /// events are infrequent enough that a queued second event simply
     /// resolves on the next tick.
     fn drain_popup_events(&mut self) -> Vec<PopupNotification> {
+        let mut ready_keys = Vec::new();
         let mut closed_keys = Vec::new();
         for (key, popup) in self.popups.iter_mut() {
             let Ok(event) = popup.events_rx.try_recv() else {
@@ -1113,18 +1151,17 @@ impl PaneManager {
             match event {
                 PopupLifecycleEvent::Ready(browser) => {
                     log::info!("cloud_chat_gpu_pane::pane_host: popup delivered for pane={key}");
-                    // items.id=364/366: applied once, right here, rather
-                    // than via BrowserLifecycle's pending-queue mechanism --
-                    // popups have no such queue (see PopupState's own doc),
-                    // and this is the one point a popup's Browser is known
-                    // to exist, so there is nothing to defer.
-                    if let Some(host) = browser.host() {
-                        host.set_zoom_level(DEFAULT_ZOOM_LEVEL);
-                    }
                     popup.lifecycle = PopupLifecycleState::Ready(browser);
+                    // items.id=1006: zoom is applied below, and again on
+                    // each of the popup's page loads.
+                    ready_keys.push(key.clone());
                 }
                 PopupLifecycleEvent::Closed => closed_keys.push(key.clone()),
             }
+        }
+
+        for key in ready_keys {
+            self.apply_zoom(&key);
         }
 
         let mut notifications = Vec::new();
@@ -2330,6 +2367,7 @@ fn build_overlay_and_glarea(webview_widget: gtk::Widget) -> (gtk::Overlay, gtk::
 fn build_pane_manager(app_handle: tauri::AppHandle) -> Rc<RefCell<PaneManager>> {
     let (popup_requested_tx, popup_requested_rx) = std::sync::mpsc::channel();
     let (popup_close_tx, popup_close_rx) = std::sync::mpsc::channel();
+    let (page_loaded_tx, page_loaded_rx) = std::sync::mpsc::channel();
     let (context_menu_requested_tx, context_menu_requested_rx) = std::sync::mpsc::channel();
     Rc::new(RefCell::new(PaneManager {
         panes: IndexMap::new(),
@@ -2340,6 +2378,10 @@ fn build_pane_manager(app_handle: tauri::AppHandle) -> Rc<RefCell<PaneManager>> 
         popup_requested_rx,
         popup_close_tx,
         popup_close_rx,
+        page_loaded_tx,
+        page_loaded_rx,
+        zoom_sync: ZoomSync::default(),
+        scale: 1.0,
         context_menu_requested_tx,
         context_menu_requested_rx,
         active_pane: None,
@@ -2901,6 +2943,11 @@ impl PaneHost {
                 );
 
                 sync_frame_sizes(&manager, glarea_size_physical, &layout);
+                // items.id=1006: after the sizes, which also deliver newly
+                // created browsers.
+                manager.borrow_mut().sync_zoom(
+                    crate::cloud_chat_gpu_pane::pane_scale::current_scale(area.scale_factor()),
+                );
                 drain_and_emit_popup_notifications(&manager, &app_handle, glarea_size, &layout);
                 drain_and_show_context_menus(
                     &manager,

@@ -1341,7 +1341,7 @@ impl ClientBuilder {
         render_handler: PaneRenderHandler,
         browser_ready_tx: std::sync::mpsc::Sender<cef::Browser>,
         popup_requested_tx: std::sync::mpsc::Sender<PopupRequested>,
-        popup_close_tx: std::sync::mpsc::Sender<PaneKey>,
+        load_signals: LoadSignals,
         context_menu_tx: std::sync::mpsc::Sender<ContextMenuRequested>,
         app_handle: tauri::AppHandle,
         nav: PaneNav,
@@ -1357,8 +1357,9 @@ impl ClientBuilder {
                 context_menu_tx.clone(),
                 app_handle,
                 nav.clone(),
+                load_signals.page_loaded.clone(),
             )),
-            LoadHandlerBuilder::build(PaneLoadHandler::new(pane_key.clone(), popup_close_tx)),
+            LoadHandlerBuilder::build(PaneLoadHandler::new(pane_key.clone(), load_signals)),
             ContextMenuHandlerBuilder::build(PaneContextMenuHandler::new(
                 pane_key,
                 context_menu_tx,
@@ -1417,11 +1418,15 @@ impl PopupClientBuilder {
         parent_key: PaneKey,
         context_menu_tx: std::sync::mpsc::Sender<ContextMenuRequested>,
         nav: PaneNav,
+        page_loaded_tx: std::sync::mpsc::Sender<PaneKey>,
     ) -> Client {
         Self::new(
             PopupRenderHandlerBuilder::build(render_handler),
             PopupLifeSpanHandlerBuilder::build(PopupLifeSpanHandler::new(events_tx, nav.clone())),
-            PopupLoadHandlerBuilder::build(PopupLoadHandler),
+            PopupLoadHandlerBuilder::build(PopupLoadHandler {
+                pane_key: parent_key.clone(),
+                page_loaded_tx,
+            }),
             PopupContextMenuHandlerBuilder::build(PopupContextMenuHandler::new(
                 parent_key,
                 context_menu_tx,
@@ -1659,6 +1664,8 @@ pub struct PaneLifeSpanHandler {
     app_handle: tauri::AppHandle,
     /// items.id=873: rule 3, a new tab from a user click goes to the system browser.
     nav: PaneNav,
+    /// items.id=1006: handed to a popup's own load handler.
+    page_loaded_tx: std::sync::mpsc::Sender<PaneKey>,
 }
 
 impl PaneLifeSpanHandler {
@@ -1669,8 +1676,10 @@ impl PaneLifeSpanHandler {
         context_menu_tx: std::sync::mpsc::Sender<ContextMenuRequested>,
         app_handle: tauri::AppHandle,
         nav: PaneNav,
+        page_loaded_tx: std::sync::mpsc::Sender<PaneKey>,
     ) -> Self {
         Self {
+            page_loaded_tx,
             browser_ready_tx,
             pane_key,
             popup_requested_tx,
@@ -1799,6 +1808,7 @@ wrap_life_span_handler! {
                     self.handler.pane_key.clone(),
                     self.handler.context_menu_tx.clone(),
                     self.handler.nav.clone(),
+                    self.handler.page_loaded_tx.clone(),
                 ));
             }
 
@@ -1932,15 +1942,36 @@ impl PopupLifeSpanHandlerBuilder {
 #[derive(Clone)]
 pub struct PaneLoadHandler {
     pane_key: PaneKey,
-    popup_close_tx: std::sync::mpsc::Sender<PaneKey>,
+    signals: LoadSignals,
 }
 
 impl PaneLoadHandler {
-    fn new(pane_key: PaneKey, popup_close_tx: std::sync::mpsc::Sender<PaneKey>) -> Self {
-        Self {
-            pane_key,
-            popup_close_tx,
-        }
+    fn new(pane_key: PaneKey, signals: LoadSignals) -> Self {
+        Self { pane_key, signals }
+    }
+}
+
+/// What a pane's load handler tells `pane_host`, each message carrying the
+/// pane's key.
+#[derive(Clone)]
+pub struct LoadSignals {
+    /// items.id=234: the pane navigated, so its popup closes. Never given to a
+    /// popup's load handler.
+    pub popup_close: std::sync::mpsc::Sender<PaneKey>,
+    /// items.id=1006: a main frame started or finished loading, so page zoom
+    /// has to be applied. A popup sends its parent's key here too.
+    pub page_loaded: std::sync::mpsc::Sender<PaneKey>,
+}
+
+/// items.id=1006: tells `pane_host` to apply page zoom if `frame` is the main
+/// frame.
+fn signal_main_frame_load(
+    frame: Option<&mut cef::Frame>,
+    key: &PaneKey,
+    page_loaded: &std::sync::mpsc::Sender<PaneKey>,
+) {
+    if frame.is_some_and(|f| f.is_main() != 0) {
+        let _ = page_loaded.send(key.clone());
     }
 }
 
@@ -1979,6 +2010,11 @@ wrap_load_handler! {
                     &self.handler.pane_key,
                     &url.to_string(),
                 );
+                signal_main_frame_load(
+                    Some(frame),
+                    &self.handler.pane_key,
+                    &self.handler.signals.page_loaded,
+                );
             }
         }
 
@@ -1995,7 +2031,9 @@ wrap_load_handler! {
         ) {
             let is_main = frame.map(|f| f.is_main() != 0).unwrap_or(false);
             if is_main {
-                let _ = self.handler.popup_close_tx.send(self.handler.pane_key.clone());
+                let key = &self.handler.pane_key;
+                let _ = self.handler.signals.popup_close.send(key.clone());
+                let _ = self.handler.signals.page_loaded.send(key.clone());
             }
         }
     }
@@ -2023,7 +2061,12 @@ impl LoadHandlerBuilder {
 /// sites (`PaneManager::open_pane` vs. `PaneLifeSpanHandler::on_before_popup`),
 /// so the close-trigger code path simply does not exist here.
 #[derive(Clone)]
-pub struct PopupLoadHandler;
+pub struct PopupLoadHandler {
+    /// The parent pane's key.
+    pane_key: PaneKey,
+    /// items.id=1006: the popup's one signal. It has no popup-close sender.
+    page_loaded_tx: std::sync::mpsc::Sender<PaneKey>,
+}
 
 wrap_load_handler! {
     pub(crate) struct PopupLoadHandlerBuilder {
@@ -2048,10 +2091,20 @@ wrap_load_handler! {
         fn on_load_end(
             &self,
             _browser: Option<&mut cef::Browser>,
-            _frame: Option<&mut cef::Frame>,
+            frame: Option<&mut cef::Frame>,
             http_status_code: ::std::os::raw::c_int,
         ) {
             log::info!("cloud_chat_gpu_pane::render: popup on_load_end: status={http_status_code}");
+            signal_main_frame_load(frame, &self.handler.pane_key, &self.handler.page_loaded_tx);
+        }
+
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut cef::Browser>,
+            frame: Option<&mut cef::Frame>,
+            _transition_type: cef::TransitionType,
+        ) {
+            signal_main_frame_load(frame, &self.handler.pane_key, &self.handler.page_loaded_tx);
         }
     }
 }

@@ -45,6 +45,67 @@ pub(crate) fn current_scale(gtk_scale_factor: i32) -> f64 {
     resolve(REPORTED.load(Ordering::Relaxed), gtk_scale_factor)
 }
 
+/// Chromium's page zoom factor is `1.2 ^ level`.
+const ZOOM_FACTOR_PER_LEVEL: f64 = 1.2;
+/// Chromium 156.0.8078.80's page zoom limits, `kMinimumBrowserZoomFactor` and
+/// `kMaximumBrowserZoomFactor` (third_party/blink/common/page/page_zoom.cc).
+/// The renderer clamps the level to them (`WebViewImpl::ClampZoomLevel`);
+/// `SetZoomLevel` in the browser process does not. Re-check on a CEF bump.
+const MIN_PAGE_ZOOM_FACTOR: f64 = 0.25;
+const MAX_PAGE_ZOOM_FACTOR: f64 = 5.0;
+
+fn level_of(factor: f64) -> f64 {
+    factor.ln() / ZOOM_FACTOR_PER_LEVEL.ln()
+}
+
+/// The zoom level CEF is given: the user's own level plus the level that
+/// carries `k`, held inside Chromium's limits.
+pub(crate) fn effective_zoom_level(user_level: f64, k: f64) -> f64 {
+    (user_level + level_of(k)).clamp(
+        level_of(MIN_PAGE_ZOOM_FACTOR),
+        level_of(MAX_PAGE_ZOOM_FACTOR),
+    )
+}
+
+/// One user zoom step. The result stays inside both the caller's range and
+/// what Chromium can show at this `k`, so no key press is spent on a level
+/// that looks the same as the one before. A level left outside that range by a
+/// change of `k` is pulled in first.
+pub(crate) fn step_user_level(
+    current: f64,
+    delta: f64,
+    k: f64,
+    (user_min, user_max): (f64, f64),
+) -> f64 {
+    let lowest = user_min.max(level_of(MIN_PAGE_ZOOM_FACTOR) - level_of(k));
+    let highest = user_max.min(level_of(MAX_PAGE_ZOOM_FACTOR) - level_of(k));
+    (current.clamp(lowest, highest) + delta).clamp(lowest, highest)
+}
+
+/// Which panes need their page zoom applied. Applying is needed when a pane
+/// (or its popup) has loaded a page, because Chromium keeps zoom per host and
+/// drops a level set before a page has committed, and for every pane when `k`
+/// changes.
+#[derive(Default)]
+pub(crate) struct ZoomSync {
+    applied_k: Option<f64>,
+}
+
+impl ZoomSync {
+    /// The keys to apply now: all of `open` if `k` changed since the last
+    /// call, otherwise the open ones among `loaded`, each once.
+    pub(crate) fn due<K: Clone + PartialEq>(&mut self, k: f64, loaded: &[K], open: &[K]) -> Vec<K> {
+        if self.applied_k != Some(k) {
+            self.applied_k = Some(k);
+            return open.to_vec();
+        }
+        open.iter()
+            .filter(|key| loaded.contains(key))
+            .cloned()
+            .collect()
+    }
+}
+
 /// How many recent view sizes a paint may match. Paints trail `view_rect` by a
 /// few sizes during an interactive resize.
 const SIZE_HISTORY: usize = 64;
@@ -109,6 +170,85 @@ mod tests {
     fn with_no_report_the_gtk_factor_is_used() {
         assert_eq!(resolve(0, 2), 2.0);
         assert_eq!(resolve(0, 0), 1.0);
+    }
+
+    /// pane_host's user zoom range.
+    const USER: (f64, f64) = (-6.0, 6.0);
+
+    fn factor(level: f64) -> f64 {
+        ZOOM_FACTOR_PER_LEVEL.powf(level)
+    }
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
+    #[test]
+    fn the_effective_factor_is_k_times_the_user_factor() {
+        for k in [1.0, 1.1, 2.0, 3.0] {
+            close(factor(effective_zoom_level(0.0, k)), k);
+        }
+        close(factor(effective_zoom_level(2.5, 2.0)), 2.0 * factor(2.5));
+    }
+
+    #[test]
+    fn at_k_1_the_effective_level_is_the_user_level() {
+        close(effective_zoom_level(0.0, 1.0), 0.0);
+        close(effective_zoom_level(-3.5, 1.0), -3.5);
+    }
+
+    #[test]
+    fn the_effective_level_stops_at_chromiums_limits() {
+        close(factor(effective_zoom_level(6.0, 2.0)), 5.0);
+        close(factor(effective_zoom_level(6.0, 3.0)), 5.0);
+        close(factor(effective_zoom_level(-20.0, 1.0)), 0.25);
+    }
+
+    #[test]
+    fn a_step_never_goes_past_what_k_can_show() {
+        let mut level = 0.0;
+        for _ in 0..30 {
+            level = step_user_level(level, 0.5, 2.0, USER);
+        }
+        close(factor(level), 2.5);
+        // One press back from the top is visible straight away.
+        let back = step_user_level(level, -0.5, 2.0, USER);
+        close(level - back, 0.5);
+    }
+
+    #[test]
+    fn at_k_1_the_users_own_range_applies() {
+        close(step_user_level(5.8, 0.5, 1.0, USER), 6.0);
+        close(step_user_level(-5.8, -0.5, 1.0, USER), -6.0);
+    }
+
+    #[test]
+    fn a_level_left_out_of_range_by_a_new_k_is_pulled_in_before_the_step() {
+        // 6.0 was reachable at k=1; at k=2 the top is 2.5x.
+        let level = step_user_level(6.0, -0.5, 2.0, USER);
+        close(level, level_of(2.5) - 0.5);
+    }
+
+    #[test]
+    fn the_first_sync_covers_every_open_pane() {
+        let mut sync = ZoomSync::default();
+        assert_eq!(sync.due(2.0, &[], &["a", "b"]), ["a", "b"]);
+    }
+
+    #[test]
+    fn an_unchanged_k_covers_only_loaded_panes() {
+        let mut sync = ZoomSync::default();
+        sync.due(2.0, &[], &["a", "b"]);
+        assert!(sync.due(2.0, &[], &["a", "b"]).is_empty());
+        assert_eq!(sync.due(2.0, &["b", "b", "gone"], &["a", "b"]), ["b"]);
+    }
+
+    #[test]
+    fn a_new_k_covers_every_open_pane_again() {
+        let mut sync = ZoomSync::default();
+        sync.due(2.0, &[], &["a", "b"]);
+        assert_eq!(sync.due(1.0, &["a"], &["a", "b"]), ["a", "b"]);
+        assert_eq!(sync.due(2.0, &[], &["a", "b"]), ["a", "b"]);
     }
 
     #[test]
