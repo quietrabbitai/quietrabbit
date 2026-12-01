@@ -146,6 +146,7 @@ mod diag;
 pub mod gl_loader;
 pub mod nav_hosts;
 pub mod pane_host;
+mod pane_scale;
 pub mod profile_dir;
 pub mod render;
 pub mod sandbox;

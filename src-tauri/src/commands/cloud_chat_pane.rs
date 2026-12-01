@@ -1034,7 +1034,12 @@ pub async fn set_active_pane(
 /// GLArea's own `render` callback (pane_host.rs) picks up the new layout on
 /// its very next tick. Called whenever the frontend's pane-dock region
 /// resizes or `openPaneIds` changes (a different pane count changes the
-/// column split even at the same dock size).
+/// column split even at the same dock size), and when the webview's
+/// `devicePixelRatio` changes.
+///
+/// `device_pixel_ratio` is that value (items.id=1006): the pane scale every
+/// pane's page zoom, input position and popup size follow. See
+/// `cloud_chat_gpu_pane/pane_scale.rs`.
 ///
 /// No window-geometry query here anymore. The old version queried
 /// `window.inner_position()`/`inner_size()` to build an absolute
@@ -1048,10 +1053,13 @@ pub async fn set_active_pane(
 #[specta::specta]
 pub async fn set_pane_layout(
     layout: Vec<PaneLayoutEntry>,
+    device_pixel_ratio: f64,
     layout_state: State<'_, PaneLayoutState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     ensure_cef_available()?;
+    // items.id=1006: stored before the redraw below, which reads it.
+    pane_host::report_webview_scale(device_pixel_ratio);
     {
         let mut map = layout_state.0.lock().unwrap();
         map.clear();

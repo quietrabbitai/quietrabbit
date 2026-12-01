@@ -11,7 +11,7 @@
 //! Opt-in: `QR_CEF_PANE_DIAG` (debug builds only, separate from
 //! `QR_CEF_GPU_DIAG`, which turns on Chromium's own verbose stderr logging).
 //! `1` or `all` turns everything on; otherwise a comma-separated topic list
-//! (`input`, `resize`). Anything else, or unset, is off.
+//! (`input`, `resize`, `scale`). Anything else, or unset, is off.
 //!
 //! Every `DIAG` log string in the crate lives in this file, and every call
 //! into it from another file is preceded by `#[cfg(debug_assertions)]`;
@@ -30,6 +30,8 @@ pub(crate) enum Topic {
     Input,
     /// items.id=486
     Resize,
+    /// items.id=1006
+    Scale,
 }
 
 impl Topic {
@@ -37,6 +39,7 @@ impl Topic {
         match self {
             Topic::Input => "input",
             Topic::Resize => "resize",
+            Topic::Scale => "scale",
         }
     }
 }
@@ -63,6 +66,33 @@ fn tick() -> (u64, u128) {
         DIAG_SEQ.fetch_add(1, Ordering::Relaxed),
         DIAG_START.elapsed().as_millis(),
     )
+}
+
+/// items.id=1006: logs, on each change, the pane scale in use (`k`, from QR's
+/// webview once it has reported) beside what GTK alone would compute
+/// (`scale_factor x gtk-xft-dpi / 96`; `gtk-xft-dpi` is in 1024ths).
+pub(crate) fn scale_inputs(scale_factor: i32, xft_dpi_1024: Option<i32>, k: f64) {
+    if !enabled(Topic::Scale) {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<(i32, Option<i32>, u64)>> = std::sync::Mutex::new(None);
+    let now = (scale_factor, xft_dpi_1024, k.to_bits());
+    let mut last = crate::cloud_chat_gpu_pane::lock_recover(&LAST);
+    if *last == Some(now) {
+        return;
+    }
+    *last = Some(now);
+    let gtk = gtk_scale_estimate(scale_factor, xft_dpi_1024);
+    log::debug!(
+        "DIAG items.id=1006: webview_k={k} gtk_estimate={gtk:?} \
+         scale_factor={scale_factor} xft_dpi_1024={xft_dpi_1024:?}"
+    );
+}
+
+fn gtk_scale_estimate(scale_factor: i32, xft_dpi_1024: Option<i32>) -> Option<f64> {
+    xft_dpi_1024
+        .filter(|dpi| *dpi > 0)
+        .map(|dpi| f64::from(scale_factor) * f64::from(dpi) / (96.0 * 1024.0))
 }
 
 /// items.id=365: logs why an input event is about to be dropped. `applies`
@@ -131,6 +161,7 @@ mod tests {
     fn unset_is_off() {
         assert!(!requested(None, Topic::Input));
         assert!(!requested(None, Topic::Resize));
+        assert!(!requested(None, Topic::Scale));
     }
 
     #[test]
@@ -138,6 +169,7 @@ mod tests {
         for v in ["1", "all"] {
             assert!(on(v, Topic::Input));
             assert!(on(v, Topic::Resize));
+            assert!(on(v, Topic::Scale));
         }
     }
 
@@ -149,6 +181,8 @@ mod tests {
         assert!(!on("resize", Topic::Input));
         assert!(on("input,resize", Topic::Input));
         assert!(on("input,resize", Topic::Resize));
+        assert!(on("scale", Topic::Scale));
+        assert!(!on("resize", Topic::Scale));
     }
 
     #[test]
@@ -167,6 +201,14 @@ mod tests {
             Some(OsStr::from_bytes(&[0xff, 0xfe])),
             Topic::Input
         ));
+    }
+
+    #[test]
+    fn the_gtk_estimate_multiplies_the_factor_by_the_font_dpi() {
+        assert_eq!(gtk_scale_estimate(2, Some(96 * 1024)), Some(2.0));
+        assert_eq!(gtk_scale_estimate(1, Some(144 * 1024)), Some(1.5));
+        assert_eq!(gtk_scale_estimate(1, Some(-1)), None);
+        assert_eq!(gtk_scale_estimate(1, None), None);
     }
 
     #[test]

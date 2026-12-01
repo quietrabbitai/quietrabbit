@@ -49,7 +49,12 @@ import { CloudChatCollapsedStrip } from './CloudChatCollapsedStrip'
 import { useDominancePair } from './useDominancePair'
 import { keepActiveChatForPersona } from './keepActiveChatForPersona'
 import { createUnsentChat, returnStep, type ReturnStepState } from './unsentChat'
-import { computeActivePaneRect, pixelRectToFraction, type PanePixelRect } from '../cloudChatAccess/paneLayout'
+import {
+  computeActivePaneRect,
+  pixelRectToFraction,
+  type PanePixelRect,
+} from '../cloudChatAccess/paneLayout'
+import { watchDevicePixelRatio } from '../cloudChatAccess/paneScaleWatch'
 import { PaneHitLayer } from '../cloudChatAccess/PaneHitLayer'
 import { PopupHitLayer } from '../cloudChatAccess/PopupHitLayer'
 import { CloudChatSelector } from '../cloudChatAccess/CloudChatSelector'
@@ -269,7 +274,7 @@ export function CloudChatAccessPane({
       // same stale-rect risk as the effect's own early return just above
       // it, so the same fix applies here too.
       setPaneRects({})
-      void commands.setPaneLayout([])
+      void commands.setPaneLayout([], window.devicePixelRatio)
       return
     }
     const rects = computeActivePaneRect(body.getBoundingClientRect(), activeProviderId)
@@ -278,7 +283,7 @@ export function CloudChatAccessPane({
       provider_id: providerId,
       rect: pixelRectToFraction(rect, window.innerWidth, window.innerHeight),
     }))
-    commands.setPaneLayout(entries).then((result) => {
+    commands.setPaneLayout(entries, window.devicePixelRatio).then((result) => {
       if (result.status !== 'ok') {
         setOpenError(result.error)
       }
@@ -306,7 +311,7 @@ export function CloudChatAccessPane({
       // full-component-unmount case, just reached from this internal,
       // still-mounted transition too.
       setPaneRects({})
-      void commands.setPaneLayout([])
+      void commands.setPaneLayout([], window.devicePixelRatio)
       return
     }
     let frame: number | null = null
@@ -325,7 +330,11 @@ export function CloudChatAccessPane({
     // QR's own expand/collapse, which shifts the content pane's position
     // without necessarily changing its size) needs this too.
     window.addEventListener('resize', scheduleSync)
+    // items.id=1006: the same report carries devicePixelRatio, which can
+    // change (monitor move, display scale) with no size change at all.
+    const unwatchScale = watchDevicePixelRatio(window, scheduleSync)
     return () => {
+      unwatchScale()
       observer.disconnect()
       window.removeEventListener('resize', scheduleSync)
       if (frame !== null) cancelAnimationFrame(frame)
@@ -412,7 +421,7 @@ export function CloudChatAccessPane({
         // See this effect's own header comment: was_hidden alone doesn't
         // stop Rust from drawing the pane at its last-known rect. Clearing
         // the layout map is what actually does.
-        void commands.setPaneLayout([])
+        void commands.setPaneLayout([], window.devicePixelRatio)
       }
     }
   }, [])

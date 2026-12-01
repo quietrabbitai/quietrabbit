@@ -613,7 +613,6 @@ impl PaneManager {
         key: PaneKey,
         url: String,
         login_hosts: Arc<HostSet>,
-        device_scale_factor: f32,
         initial_logical_size: LogicalSize,
     ) {
         if self.panes.contains_key(&key) {
@@ -661,12 +660,8 @@ impl PaneManager {
             ..Default::default()
         };
 
-        let (render_handler, browser_size) = PaneRenderHandler::new(
-            device_scale_factor,
-            initial_logical_size,
-            key.clone(),
-            self.app_handle.clone(),
-        );
+        let (render_handler, browser_size) =
+            PaneRenderHandler::new(initial_logical_size, key.clone(), self.app_handle.clone());
 
         // No per-pane RequestContext (items.id=224 resolution,
         // decisions.id=711): CEF's Chrome-runtime ChromeBrowserContext
@@ -975,18 +970,14 @@ impl PaneManager {
             #[cfg(debug_assertions)]
             diag::sync_apply(key, pane.last_applied_size, size_px);
             // items.id=328: `LogicalSize` here feeds CEF's `GetViewRect`
-            // directly (render.rs's `view_rect`) -- confirmed live, via
-            // temporary DIAG logging, that CEF's actual OSR paint buffer
-            // comes back at exactly this reported size, NOT this size x
-            // `device_scale_factor`. Dividing by `scale_factor` before
-            // reporting (the previous behavior) told CEF to render at half
-            // (or 1/scale) the real physical pixel count, which this app's
-            // own draw step then stretched back up to the full destination
-            // rect -- the actual root cause of this item's blur, not a minor
-            // rounding gap. Report the real physical size directly; the
-            // separate `device_scale_factor` reported via `GetScreenInfo`
-            // is what tells the page's own layout/DPI math (not this
-            // buffer's pixel count) to treat it as a scaled display.
+            // directly (render.rs's `view_rect`), and CEF's paint buffer
+            // comes back at exactly this size, so it is the real pixel size
+            // of the pane's rect. Dividing it by GTK's scale factor made CEF
+            // paint fewer pixels than were drawn (that item's blur).
+            // items.id=1006: GetScreenInfo does not set the page's layout
+            // scale here (CEF 156 ignores its device scale factor on this
+            // path, so neither handler implements it). Page zoom carries the
+            // scale instead; see pane_scale.rs.
             *lock_recover(&pane.browser_size) = LogicalSize {
                 width: width as f32,
                 height: height as f32,
@@ -2901,6 +2892,14 @@ impl PaneHost {
                 let scale_u32 = area.scale_factor().max(1) as u32;
                 let glarea_size_physical = (glarea_size.0 * scale_u32, glarea_size.1 * scale_u32);
 
+                // items.id=1006: debug-only, opt-in diagnostics.
+                #[cfg(debug_assertions)]
+                diag::scale_inputs(
+                    area.scale_factor(),
+                    gtk::Settings::default().map(|s| s.gtk_xft_dpi()),
+                    crate::cloud_chat_gpu_pane::pane_scale::current_scale(area.scale_factor()),
+                );
+
                 sync_frame_sizes(&manager, glarea_size_physical, &layout);
                 drain_and_emit_popup_notifications(&manager, &app_handle, glarea_size, &layout);
                 drain_and_show_context_menus(
@@ -2988,7 +2987,7 @@ impl PaneHost {
                         return;
                     }
                 };
-                let (scale, size) = render_state;
+                let size = render_state;
                 // `open_pane`'s own already-open guard (below) handles a
                 // caller re-`Open`ing an already-open pane -- the frontend
                 // does this routinely, confirmed by hand this session, a
@@ -2998,7 +2997,7 @@ impl PaneHost {
                 // `open_pane` runs, so there's nothing left to orphan.
                 self.manager
                     .borrow_mut()
-                    .open_pane(key, url, login_hosts, scale, size);
+                    .open_pane(key, url, login_hosts, size);
                 self.queue_draw();
             }
             PaneCommand::Close { key } => {
@@ -3509,13 +3508,13 @@ impl PaneHost {
         }
     }
 
-    /// Pulls what `open_pane` needs: the GLArea's own current scale/size for
+    /// Pulls what `open_pane` needs: the GLArea's size in physical pixels for
     /// this new pane's initial `PaneRenderHandler` size. `None` if the
     /// GLArea hasn't realized yet (its GL context, and therefore the shared
     /// `RenderState`, doesn't exist until then) -- shouldn't happen in
     /// practice (the main window realizes long before any pane can be
     /// opened), but not assumed.
-    fn render_state_for_open(&self) -> Option<(f32, LogicalSize)> {
+    fn render_state_for_open(&self) -> Option<LogicalSize> {
         let scale = self.glarea.scale_factor().max(1) as f32;
         // items.id=328: the `LogicalSize` returned here becomes this pane's
         // *initial* `PaneRenderHandler.size`, which feeds CEF's
@@ -3533,7 +3532,7 @@ impl PaneHost {
         self.render_state
             .borrow()
             .is_some()
-            .then_some((scale, LogicalSize { width, height }))
+            .then_some(LogicalSize { width, height })
     }
 
     /// Every currently-open pane's key, in open order.
@@ -3622,6 +3621,12 @@ pub fn dispatch(command: PaneCommand) {
         Some(host) => host.dispatch(command),
         None => log::warn!("cloud_chat_gpu_pane::pane_host: dispatch called before install()"),
     });
+}
+
+/// items.id=1006: records QR's webview `devicePixelRatio` for this host.
+/// Callable from any thread; read on the main thread at the next redraw.
+pub fn report_webview_scale(device_pixel_ratio: f64) {
+    crate::cloud_chat_gpu_pane::pane_scale::report_webview_scale(device_pixel_ratio);
 }
 
 /// Requests a redraw on the process-wide pane host's GLArea. Same

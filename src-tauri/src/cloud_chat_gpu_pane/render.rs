@@ -49,6 +49,7 @@ use crate::cloud_chat_gpu_pane::nav_hosts::{
     classify, classify_new_window, log_host, BounceGuard, HostSet, NavDecision, NewWindowDecision,
     WindowKind,
 };
+use crate::cloud_chat_gpu_pane::pane_scale::ViewSizeCheck;
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
 use crate::commands::cloud_chat_pane::PaneRectFraction;
 use crate::provider_credentials::opener::{SystemOpener, UrlOpener};
@@ -904,7 +905,8 @@ pub struct PopupRequested {
 /// the result into `CEF_TEXTURE` for `RenderState::render` to draw.
 #[derive(Clone)]
 pub struct PaneRenderHandler {
-    device_scale_factor: f32,
+    /// items.id=1006: shared by CEF's clones of this handler.
+    size_check: Arc<Mutex<ViewSizeCheck>>,
     // Arc<Mutex<>>, not Rc<RefCell<>>: view_rect (CEF's UI thread) reads this
     // while PaneApp::apply_resize (main thread) writes it -- Rc's non-atomic
     // refcount would race across those two real OS threads under
@@ -921,7 +923,6 @@ pub struct PaneRenderHandler {
 
 impl PaneRenderHandler {
     pub fn new(
-        device_scale_factor: f32,
         initial_size: LogicalSize,
         pane_key: PaneKey,
         app_handle: tauri::AppHandle,
@@ -929,13 +930,24 @@ impl PaneRenderHandler {
         let size = std::sync::Arc::new(std::sync::Mutex::new(initial_size));
         (
             Self {
-                device_scale_factor,
+                size_check: Arc::default(),
                 size: size.clone(),
                 pane_key,
                 app_handle,
             },
             size,
         )
+    }
+}
+
+/// items.id=1006: see `ViewSizeCheck`. Neither handler implements
+/// `GetScreenInfo`, so CEF uses a device scale factor of 1.0.
+fn warn_on_view_size_mismatch(check: &Mutex<ViewSizeCheck>, width: i32, height: i32) {
+    if lock_recover(check).first_mismatch((width, height)) {
+        log::warn!(
+            "cloud_chat_gpu_pane::render: paint buffer {width}x{height} matches no recent \
+             view_rect size; CEF may be applying a device scale factor"
+        );
     }
 }
 
@@ -949,31 +961,18 @@ wrap_render_handler! {
             if let Some(rect) = rect {
                 let size = lock_recover(&self.handler.size);
                 if size.width > 0.0 && size.height > 0.0 {
-                    // items.id=328: round, not truncate -- CEF reconstructs
-                    // its actual pixel buffer size from this DIP value x
-                    // device_scale_factor, so truncating here (Rust's `as`
-                    // cast for f32->int) silently biases every non-integer
-                    // DIP size down, undersizing the buffer relative to the
-                    // physical pixel rect it gets drawn into. See
-                    // `resolve_bind_group`'s own doc for the belt-and-
-                    // suspenders fix on the draw side, which doesn't depend
-                    // on this rounding being exact.
+                    // items.id=328: round, not truncate. This size is the
+                    // paint buffer's size (items.id=1006: CEF runs at a
+                    // device scale factor of 1.0), so truncating (Rust's `as`
+                    // cast for f32->int) would undersize the buffer against
+                    // the pixel rect it is drawn into. See
+                    // `resolve_bind_group`'s own doc for the draw side, which
+                    // doesn't depend on this rounding being exact.
                     rect.width = size.width.round() as _;
                     rect.height = size.height.round() as _;
+                    lock_recover(&self.handler.size_check).reported((rect.width, rect.height));
                 }
             }
-        }
-
-        fn screen_info(
-            &self,
-            _browser: Option<&mut Browser>,
-            screen_info: Option<&mut ScreenInfo>,
-        ) -> ::std::os::raw::c_int {
-            if let Some(screen_info) = screen_info {
-                screen_info.device_scale_factor = self.handler.device_scale_factor;
-                return true as _;
-            }
-            false as _
         }
 
         fn screen_point(
@@ -1039,6 +1038,7 @@ wrap_render_handler! {
             if buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
+            warn_on_view_size_mismatch(&self.handler.size_check, width, height);
 
             let buffer_size = (width * height * 4) as usize;
             let buffer_slice = unsafe { std::slice::from_raw_parts(buffer, buffer_size) };
@@ -1101,7 +1101,7 @@ impl RenderHandlerBuilder {
 /// transition in `PopupLifecycleState`.
 #[derive(Clone)]
 pub struct PopupRenderHandler {
-    device_scale_factor: f32,
+    size_check: Arc<Mutex<ViewSizeCheck>>,
     size: Arc<Mutex<LogicalSize>>,
     /// The *parent* pane's key -- which `POPUP_TEXTURES` slot this popup's
     /// paint output belongs to.
@@ -1119,7 +1119,6 @@ pub struct PopupRenderHandler {
 
 impl PopupRenderHandler {
     pub fn new(
-        device_scale_factor: f32,
         initial_size: LogicalSize,
         pane_key: PaneKey,
         events_tx: std::sync::mpsc::Sender<PopupLifecycleEvent>,
@@ -1128,7 +1127,7 @@ impl PopupRenderHandler {
         let size = Arc::new(Mutex::new(initial_size));
         (
             Self {
-                device_scale_factor,
+                size_check: Arc::default(),
                 size: size.clone(),
                 pane_key,
                 events_tx,
@@ -1161,31 +1160,18 @@ wrap_render_handler! {
             if let Some(rect) = rect {
                 let size = lock_recover(&self.handler.size);
                 if size.width > 0.0 && size.height > 0.0 {
-                    // items.id=328: round, not truncate -- CEF reconstructs
-                    // its actual pixel buffer size from this DIP value x
-                    // device_scale_factor, so truncating here (Rust's `as`
-                    // cast for f32->int) silently biases every non-integer
-                    // DIP size down, undersizing the buffer relative to the
-                    // physical pixel rect it gets drawn into. See
-                    // `resolve_bind_group`'s own doc for the belt-and-
-                    // suspenders fix on the draw side, which doesn't depend
-                    // on this rounding being exact.
+                    // items.id=328: round, not truncate. This size is the
+                    // paint buffer's size (items.id=1006: CEF runs at a
+                    // device scale factor of 1.0), so truncating (Rust's `as`
+                    // cast for f32->int) would undersize the buffer against
+                    // the pixel rect it is drawn into. See
+                    // `resolve_bind_group`'s own doc for the draw side, which
+                    // doesn't depend on this rounding being exact.
                     rect.width = size.width.round() as _;
                     rect.height = size.height.round() as _;
+                    lock_recover(&self.handler.size_check).reported((rect.width, rect.height));
                 }
             }
-        }
-
-        fn screen_info(
-            &self,
-            _browser: Option<&mut Browser>,
-            screen_info: Option<&mut ScreenInfo>,
-        ) -> ::std::os::raw::c_int {
-            if let Some(screen_info) = screen_info {
-                screen_info.device_scale_factor = self.handler.device_scale_factor;
-                return true as _;
-            }
-            false as _
         }
 
         fn screen_point(
@@ -1246,6 +1232,7 @@ wrap_render_handler! {
             if buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
+            warn_on_view_size_mismatch(&self.handler.size_check, width, height);
 
             let buffer_size = (width * height * 4) as usize;
             let buffer_slice = unsafe { std::slice::from_raw_parts(buffer, buffer_size) };
@@ -1796,7 +1783,6 @@ wrap_life_span_handler! {
             // pane's initial `PaneRenderHandler` size is never load-bearing
             // for more than one frame.
             let (render_handler, size) = PopupRenderHandler::new(
-                1.0,
                 LogicalSize {
                     width: 480.0,
                     height: 640.0,
