@@ -33,17 +33,17 @@ SQLCIPHER_COMMIT=778ab890cfc30c3631212dcceb0295498abdcd3e # the commit tag v4.14
 SQLCIPHER_URL=${SQLCIPHER_CLONE_URL:-https://github.com/sqlcipher/sqlcipher.git}
 
 # OpenSSL 3.5 is the LTS line (supported until 2030-04-08).
-# 3.5.9, released 2026-09-29. Announced on openssl-announce as "OpenSSL Release
-# Announcement and Security Advisory - 29th Sep 2026"; the release it links is
-#   https://github.com/openssl/openssl/releases/tag/openssl-3.5.9
-# NEITHER STATES A CHECKSUM IN ITS TEXT. The SHA-256 below is the one that
-# release publishes as openssl-3.5.9.tar.gz.sha256 (read 2026-11-30), and the
-# tarball downloaded that day matched it. No PGP signature was checked.
+# 3.5.10, released 2026-12-01 (the GitHub release's published date):
+#   https://github.com/openssl/openssl/releases/tag/openssl-3.5.10
+# The SHA-256 below is the one that release publishes as
+# openssl-3.5.10.tar.gz.sha256 (read 2026-12-04). No announcement text was read
+# for this version, the tarball was not downloaded and no PGP signature was
+# checked: the release job's build is what checks the tarball against the hash.
 # THE REBUILD TRIGGER (decisions.id=983 point 3): the release job runs
 # check_openssl_current.py, which fails when this is not the newest 3.5.x. To
 # move: take the new version and hash from its release, and update this note.
-OPENSSL_VERSION=3.5.9
-OPENSSL_SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+OPENSSL_VERSION=3.5.10
+OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 OPENSSL_URL=https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz
 
 # Compiled into libcrypto: where it looks for openssl.cnf (openssldir) and for
