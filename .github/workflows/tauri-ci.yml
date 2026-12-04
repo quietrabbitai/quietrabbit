@@ -129,6 +129,14 @@ jobs:
           echo "$depends"
           apt-get satisfy --simulate "$depends"
 
+      # items.id=985: the release job's package encryption, on stub packages
+      # with a key made for the test. After the step above, for its apt lists.
+      - name: Self-test of the dry-run package encryption
+        timeout-minutes: 5
+        run: |
+          sudo timeout --kill-after=10 200 apt-get -o Acquire::Retries=5 install -y age
+          .github/scripts/release-encrypt.sh self-test
+
   # Clippy (items.id=787): split from `check` so it runs beside the tests.
   # Setup block is a copy of `check`'s -- keep both in sync.
   clippy:

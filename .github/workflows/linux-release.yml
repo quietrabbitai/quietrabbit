@@ -8,10 +8,14 @@
 # refused until .github/scripts/release-guards.sh says nothing blocks one.
 #
 # THIS WORKFLOW CREATES NO RELEASE AND PUBLISHES NO PACKAGE. The token can only
-# read, and there is no secret. The one artifact holds the check reports and
-# SHA256SUMS for one day; the packages are not uploaded. The job writes and
-# verifies SHA256SUMS (items.id=1003). Publishing it with release artifacts and
-# signing are items.id=987. Linux is unsigned for R1.
+# read, and there is no secret. Every run keeps the check reports and
+# SHA256SUMS for one day. A linux-dryrun-N run that passes everything also
+# keeps the three packages for one day, ENCRYPTED with age to the public
+# recipient in .github/pass-b-recipient.txt, so that they can be installed and
+# tested (items.id=985, decisions.id=980). A v-tag uploads no package, and no
+# plaintext package is ever uploaded. The job writes and verifies SHA256SUMS
+# (items.id=1003). Publishing it with release artifacts and signing are
+# items.id=987. Linux is unsigned for R1.
 #
 # SQLCipher and OpenSSL are inside the app binary (items.id=1001,
 # decisions.id=983): build_sqlcipher.sh --static builds both, and
@@ -50,7 +54,8 @@ env:
   # for the AppImage's GTK plugin; the lines from libglib2.0-0 to libvulkan1
   # are what libcef.so and Ollama's Vulkan library need, so that the
   # dependency check can ask this host who owns each of them. rpm (with
-  # rpmbuild), rpm2cpio and cpio are for the .rpm rebuild and checks.
+  # rpmbuild), rpm2cpio and cpio are for the .rpm rebuild and checks; age
+  # encrypts a dry run's packages.
   APT_PACKAGES: >-
     ca-certificates curl git build-essential dpkg-dev pkg-config cmake
     ninja-build binutils file wget xz-utils zstd python3 libarchive-tools
@@ -62,7 +67,7 @@ env:
     libdbus-1-3 libcups2 libx11-6 libxcomposite1 libxdamage1 libxext6
     libxfixes3 libxrandr2 libxcb1 libgbm1 libexpat1 libxkbcommon0 libcairo2
     libpango-1.0-0 libudev1 libasound2 libvulkan1
-    rpm rpm2cpio cpio
+    rpm rpm2cpio cpio age
 
 jobs:
   linux-packages:
@@ -126,6 +131,7 @@ jobs:
           {
             .github/scripts/release-guards.sh self-test
             .github/scripts/release-checksums.sh self-test
+            .github/scripts/release-encrypt.sh self-test
             python3 scripts/release/check_openssl_current.py --self-test
             python3 scripts/release/check_crypto_linkage.py --self-test --work-dir "$WORK/selftest-crypto"
             python3 scripts/release/fetch_appimage_tools.py --self-test --work-dir "$WORK/selftest-fetch"
@@ -379,7 +385,7 @@ jobs:
             cargo tauri --version
             echo "node $(node --version)"
             dpkg-query -W -f='${Package} ${Version}\n' libc6 libstdc++6 g++ cmake ninja-build binutils \
-              libwebkit2gtk-4.1-0 libgtk-3-0 libssl3 python3 bubblewrap
+              libwebkit2gtk-4.1-0 libgtk-3-0 libssl3 python3 bubblewrap age
           } > "$REPORTS/versions.txt"
           {
             echo '### Packages'
@@ -422,8 +428,19 @@ jobs:
           done
           [ "$COUNT" = 3 ] || { echo "::error::expected 3 packages, found $COUNT"; exit 1; }
 
-      # Reports and checksums only. Never add a package to this path: the repo
-      # is public, and signed-in GitHub users can download its artifacts.
+      # Dry runs only, and only when every step above passed. The ciphertext
+      # goes outside $REPORTS, which is uploaded on failures too.
+      - name: Encrypt the dry-run packages
+        id: encrypt
+        if: ${{ success() && steps.tag.outputs.kind == 'dryrun' && startsWith(github.ref, 'refs/tags/linux-dryrun-') }}
+        run: |
+          .github/scripts/release-encrypt.sh encrypt src-tauri/target/release/bundle \
+            "$REPORTS/SHA256SUMS" .github/pass-b-recipient.txt "$WORK/encrypted"
+
+      # Reports and checksums only, on every run. Never add a package to this
+      # path, and never upload a plaintext package anywhere: the repo is public,
+      # and signed-in GitHub users can download its artifacts. A passing dry
+      # run's packages go up encrypted, in the last step.
       - name: Keep the reports and SHA256SUMS for one day
         if: ${{ !cancelled() && env.REPORTS != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -432,3 +449,17 @@ jobs:
           path: ${{ env.REPORTS }}
           retention-days: 1
           if-no-files-found: warn
+
+      # Ciphertext and SHA256SUMS only (release-encrypt.sh self-test reads
+      # these paths). Skipped unless the encryption step succeeded.
+      - name: Keep the encrypted dry-run packages for one day
+        if: ${{ success() && steps.encrypt.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-dryrun-packages-encrypted
+          path: |
+            ${{ env.WORK }}/encrypted/*.age
+            ${{ env.WORK }}/encrypted/SHA256SUMS
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
