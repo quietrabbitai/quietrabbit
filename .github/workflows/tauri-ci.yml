@@ -92,6 +92,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # items.id=1003: the release job's checksum script, on stub packages.
+      - name: Self-test of the release checksums
+        timeout-minutes: 2
+        run: .github/scripts/release-checksums.sh self-test
+
       - name: AppArmor profile and package scripts
         timeout-minutes: 5
         run: QR_THROWAWAY_HOST=1 .github/scripts/ci-package-scripts.sh
