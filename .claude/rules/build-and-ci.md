@@ -177,6 +177,33 @@ GATE-CRITICAL. Linux only: other targets are built as before (items.id=700).
   directory takes many GB), export every line of its build.env, and use a
   separate CARGO_TARGET_DIR.
 
+### Build-machine paths (items.id=999)
+scripts/release/path_remap.py is the ONLY home of the mappings. It prints
+`RUSTFLAGS=--remap-path-prefix=...` for HOME, the repository, RUSTUP_HOME,
+CARGO_HOME (registry and git sources) and a target folder outside the
+repository, shortest first because rustc applies the last match, to
+/build/user-home, /build/src, /build/rustup, /build/cargo and /build/target
+(std is already /rustc/<hash>). Stable cargo 1.97.1 has no `trim-paths`, and a
+committed .cargo/config.toml cannot name paths that differ per machine.
+- The release job appends it to $GITHUB_ENV after installing tauri-cli, before
+  the release tests, so tests and app are built alike. The test jobs set no
+  RUSTFLAGS.
+- RUSTFLAGS replaces every other rustflags source, so the script refuses to run
+  when it or CARGO_ENCODED_RUSTFLAGS is set. Add any other release flag IN the
+  script, and check what it changes (deny.toml's curve25519 reason relies on
+  these being remap flags only).
+- A local release build (dev only, never distributed), when its paths matter:
+  `export "$(python3 scripts/release/path_remap.py)"`, then `unset RUSTFLAGS`.
+  Switching rebuilds target/release. build.rs does not require it.
+- Not rewritten: env!() values, included file contents, symlinks, and what a C
+  or C++ compiler records (the privacy-filter build has its own
+  -ffile-prefix-map). check_build_paths.py, below, reads the result.
+- ALLOWED, by exact name: the symlink .DirIcon at the top of the AppImage,
+  which the bundler points at the build folder with an absolute path (so it
+  also dangles on a user's machine; items.id=654). The check prints it.
+- Windows and macOS release jobs do not exist (items.id=700): the script is
+  Python so they can call it, but nothing was built or tried there.
+
 ### Guards (.github/scripts/release-guards.sh)
 Any tag: of one of the two forms, on the checked-out commit, that commit on
 origin/main, QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER,
@@ -240,7 +267,7 @@ check-sha256sums.txt. It shows nothing about a published or downloaded copy:
 none exists yet. `release-checksums.sh self-test` runs locally, in the release
 job and in tauri-ci.yml's package-scripts job.
 
-### The six package checks
+### The seven package checks
 Each has a --self-test, which the job runs before the long build. They run on
 whatever was built, and a separate step requires all three packages. None
 installs or starts anything.
@@ -252,6 +279,7 @@ installs or starts anything.
 | scripts/ggml/check_package.py | the expected ggml set, search paths under $ORIGIN, ggml-base resolved inside the package, no build-time backend directory in the binary | that the Privacy Filter loads (items.id=985); anything about Ollama's own libraries |
 | scripts/release/check_glibc.py | no ELF file (and not the AppImage runtime) needs more than GLIBC 2.36, GLIBCXX 3.4.30, CXXABI 1.3.13 | that anything loads or runs on another system |
 | scripts/release/check_ollama_files.py | <resource_dir>/ollama equals the staged, hash-pinned tree | the staging itself (stage_ollama.py does that); copies linuxdeploy puts elsewhere in an AppImage |
+| scripts/release/check_build_paths.py | in the packages (and the .deb's control archive), the built binary, the ggml libraries and the built frontend: none of this machine's own folders, in bytes (ASCII, UTF-16), names or link targets; in what QR builds, no /home/, /root/, /__w/ or /github/home at all; the app binary holds /build/cargo/registry/src/. The .DirIcon exception above. `--mutation` (release job) shows the real compiler's output is caught without the flags | paths inside data a file holds compressed (the binary's embedded frontend is read from frontend/dist instead); host names; upstream binaries' own paths; anything but the Linux formats |
 | scripts/release/check_dependencies.py | .deb and .rpm: every system NEEDED has a table row and the declarations are exactly the table; directory entries under the resource root; description, desktop entry, no homepage, no sandbox or security claim; the .deb's two scripts and profile byte for byte, none in .rpm or AppImage; in bookworm, each library's owner and that apt accepts Depends | that a clean system installs or starts anything (items.id=985); libraries loaded by name beyond the table's own entries |
 
 ### What the dry-run packages are NOT
