@@ -102,8 +102,8 @@ test jobs stay on ubuntu-24.04.
 - `permissions: contents: read`, no secrets, no caches. NO RELEASE IS CREATED
   for either kind of tag and no package is uploaded: the one artifact is the
   reports and SHA256SUMS, kept one day. The repo is public, so never add a
-  package to it. Publishing checksums is items.id=1003, signing items.id=987;
-  Linux is unsigned for R1.
+  package to it. Publishing the checksums and signing are items.id=987; Linux
+  is unsigned for R1.
 
 ### The container
 debian:12, pinned by digest, on an ubuntu-24.04 runner. Every action is pinned
@@ -215,6 +215,30 @@ Right after bundling, scripts/release/repack_rpm.py replaces Tauri's .rpm with
 one that owns its directories (items.id=1002), so every check below and
 SHA256SUMS read the rebuilt file. It fails closed and then leaves Tauri's file;
 the job stays red. Details: the linux-packaging rule file.
+
+### Checking a download against SHA256SUMS
+items.id=1003, decisions.id=980 point 4. Put the package and its release's
+SHA256SUMS in one directory and run there:
+
+    sha256sum -c --ignore-missing SHA256SUMS
+
+It passes only with exit status 0 and an `OK` line naming the package you
+downloaded. `--ignore-missing` skips the packages you did not download; with
+none verified it fails. A renamed file is not verified: keep the published
+name. The published file names are decided in items.id=987, and a name that
+differs from the SHA256SUMS line is not verified. The checksum shows the
+download matches the list, not who made either (Linux is unsigned for R1).
+User-facing wording: items.id=679.
+
+THE RELEASE JOB: .github/scripts/release-checksums.sh writes the file (plain
+file names) and its "Verify SHA256SUMS" step copies only the packages and the
+file into a clean directory, requires one .deb, .rpm and AppImage whose names
+are exactly the lines' names (`sha256sum -c` alone passes with a line
+missing), runs `sha256sum -c --strict`, then the command above on each package
+alone. The result and the coreutils version are in the job summary and
+check-sha256sums.txt. It shows nothing about a published or downloaded copy:
+none exists yet. `release-checksums.sh self-test` runs locally, in the release
+job and in tauri-ci.yml's package-scripts job.
 
 ### The six package checks
 Each has a --self-test, which the job runs before the long build. They run on
