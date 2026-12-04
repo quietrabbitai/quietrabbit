@@ -74,6 +74,15 @@ jobs:
           python3 scripts/release/check_dependencies.py --self-test --work-dir "$RUNNER_TEMP/selftest-deps"
           python3 scripts/release/repack_rpm.py --self-test --work-dir "$RUNNER_TEMP/selftest-repack"
 
+      # items.id=999: the release job's path remapping and the check for
+      # build-machine paths, on fixtures. Nothing is compiled. Without bsdtar
+      # here the two real-.deb cases print SKIP; the release job requires them.
+      - name: Release path remapping and path check
+        run: |
+          python3 scripts/release/path_remap.py --self-test
+          python3 scripts/release/check_build_paths.py --self-test \
+            --work-dir "$RUNNER_TEMP/selftest-paths"
+
       - name: cargo-deny (advisories, licenses, bans, sources)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:

@@ -20,6 +20,10 @@
 # The packages' declared dependencies, descriptions and the .deb's scripts are
 # checked, and the .rpm is rebuilt to own its directories (items.id=1002).
 #
+# The build machine's paths are rewritten (scripts/release/path_remap.py, set
+# as RUSTFLAGS before the first release compile) and check_build_paths.py reads
+# the packages for what is left (items.id=999).
+#
 # NOT FOR USE: no package from this job is a release, and none has been
 # installed or started. They have a placeholder icon (items.id=654), and
 # nothing has run the shipped binary (items.id=985).
@@ -132,6 +136,9 @@ jobs:
             python3 scripts/release/repack_rpm.py --self-test --require-rpm --work-dir "$WORK/selftest-repack"
             python3 scripts/cef/check_package.py --self-test --work-dir "$WORK/selftest-cef"
             python3 scripts/ggml/check_package.py --self-test --work-dir "$WORK/selftest-ggml"
+            python3 scripts/release/path_remap.py --self-test
+            python3 scripts/release/check_build_paths.py --self-test --require-bsdtar \
+              --work-dir "$WORK/selftest-paths"
           } 2>&1 | tee "$REPORTS/self-tests.txt"
           rm -rf "$WORK"/selftest-*
 
@@ -153,6 +160,18 @@ jobs:
 
       - name: Install the pinned tauri-cli
         run: cargo install tauri-cli --version "$TAURI_CLI_VERSION" --locked
+
+      # items.id=999: RUSTFLAGS for every later cargo build in this job, the
+      # release tests and the app alike. Then, with the real compiler on these
+      # paths: a scratch build without the flags must be caught and one with
+      # them must pass.
+      - name: Remap build-machine paths
+        run: python3 scripts/release/path_remap.py >> "$GITHUB_ENV"
+
+      - name: Show that the path check can fail
+        run: |
+          python3 scripts/release/check_build_paths.py --mutation --work-dir "$WORK/mutation-paths" \
+            2>&1 | tee "$REPORTS/check-build-paths-mutation.txt"
 
       # SQLCipher and the pinned OpenSSL, both static, into one prefix. Debian
       # 12's SQLCipher is 3.4.1 and its OpenSSL is 3.0. Every later cargo build
@@ -330,6 +349,17 @@ jobs:
           python3 scripts/release/check_dependencies.py --work-dir "$WORK/check-deps" --debian-host \
             "${packages[@]}" 2>&1 | tee "$REPORTS/check-dependencies.txt"
           rm -rf "$WORK/check-deps"
+
+      # items.id=999: no build-machine path in the packages, the built binary,
+      # the ggml libraries or the built frontend.
+      - name: Check for build-machine paths
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          mapfile -t packages < "$WORK/packages.txt"
+          python3 scripts/release/check_build_paths.py --work-dir "$WORK/check-paths" \
+            --pf-lib-dir "$PRIVACY_FILTER_LIB_DIR" "${packages[@]}" \
+            2>&1 | tee "$REPORTS/check-build-paths.txt"
+          rm -rf "$WORK/check-paths"
 
       - name: Checksums, sizes and versions
         if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
