@@ -9,9 +9,9 @@
 #
 # THIS WORKFLOW CREATES NO RELEASE AND PUBLISHES NO PACKAGE. The token can only
 # read, and there is no secret. The one artifact holds the check reports and
-# SHA256SUMS for one day; the packages are not uploaded. Publishing the
-# checksums with release artifacts is items.id=1003, signing items.id=987.
-# Linux is unsigned for R1.
+# SHA256SUMS for one day; the packages are not uploaded. The job writes and
+# verifies SHA256SUMS (items.id=1003). Publishing it with release artifacts and
+# signing are items.id=987. Linux is unsigned for R1.
 #
 # SQLCipher and OpenSSL are inside the app binary (items.id=1001,
 # decisions.id=983): build_sqlcipher.sh --static builds both, and
@@ -121,6 +121,7 @@ jobs:
         run: |
           {
             .github/scripts/release-guards.sh self-test
+            .github/scripts/release-checksums.sh self-test
             python3 scripts/release/check_openssl_current.py --self-test
             python3 scripts/release/check_crypto_linkage.py --self-test --work-dir "$WORK/selftest-crypto"
             python3 scripts/release/fetch_appimage_tools.py --self-test --work-dir "$WORK/selftest-fetch"
@@ -334,9 +335,8 @@ jobs:
         if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
         run: |
           mapfile -t packages < "$WORK/packages.txt"
-          for package in "${packages[@]}"; do
-            (cd "$(dirname "$package")" && sha256sum "$(basename "$package")")
-          done | tee "$REPORTS/SHA256SUMS"
+          .github/scripts/release-checksums.sh write src-tauri/target/release/bundle \
+            "$REPORTS/SHA256SUMS"
           {
             echo "commit $(git rev-parse HEAD)  ref $GITHUB_REF"
             echo
@@ -363,6 +363,24 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # SHA256SUMS against the packages, as a user would check a download
+      # (items.id=1003). The summary is written on a failure too.
+      - name: Verify SHA256SUMS
+        if: ${{ !cancelled() && steps.packages.outputs.count > 0 }}
+        run: |
+          status=0
+          .github/scripts/release-checksums.sh verify src-tauri/target/release/bundle \
+            "$REPORTS/SHA256SUMS" "$WORK/verify-checksums" \
+            2>&1 | tee "$REPORTS/check-sha256sums.txt" || status=$?
+          {
+            echo '### SHA256SUMS verification'
+            echo '```'
+            cat "$REPORTS/check-sha256sums.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -rf "$WORK/verify-checksums"
+          exit "$status"
 
       - name: Require all three packages
         if: ${{ !cancelled() && steps.bundle.conclusion != 'skipped' }}
