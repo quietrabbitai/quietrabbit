@@ -100,10 +100,30 @@ test jobs stay on ubuntu-24.04.
       git push origin refs/tags/linux-dryrun-N
 
 - `permissions: contents: read`, no secrets, no caches. NO RELEASE IS CREATED
-  for either kind of tag and no package is uploaded: the one artifact is the
-  reports and SHA256SUMS, kept one day. The repo is public, so never add a
-  package to it. Publishing the checksums and signing are items.id=987; Linux
-  is unsigned for R1.
+  for either kind of tag. Every run keeps `linux-release-reports` (reports and
+  SHA256SUMS, one day). The repo is public, so never upload a plaintext
+  package. Publishing the checksums and signing are items.id=987; Linux is
+  unsigned for R1.
+
+### Encrypted dry-run packages (items.id=985, decisions.id=980 addenda i, ii)
+- A linux-dryrun-N run in which EVERY earlier step passed also keeps
+  `linux-dryrun-packages-encrypted` for one day: the three packages as `*.age`,
+  and SHA256SUMS (of the plaintext). A v-tag uploads no package. If encryption
+  or any check fails, only the reports are kept.
+- .github/scripts/release-encrypt.sh does it and fails closed. The recipient's
+  only home is .github/pass-b-recipient.txt: public, classic X25519, because
+  Debian 12's age 1.1.1 cannot use post-quantum recipients. The private key
+  is on the development machine at ~/.config/quietrabbit/pass-b.key: never
+  read, printed, copied or committed.
+- `release-encrypt.sh self-test` (a key made for the test) runs in the release
+  job and in tauri-ci.yml's package-scripts job. It also fails if
+  linux-release.yml gains an upload path other than the reports and ciphertext.
+- age gives secrecy, NOT authorship: anyone with the public recipient can make
+  a file that decrypts. After `age -d -i <key> -o <name> <name>.age`, check
+  every package with `sha256sum -c --strict` against the SHA256SUMS in
+  `linux-release-reports` AND the one printed in the run's job summary, as well
+  as the copy beside the ciphertext. Use nothing unless all agree.
+- This step is removed when items.id=987 publishes real release artifacts.
 
 ### The container
 debian:12, pinned by digest, on an ubuntu-24.04 runner. Every action is pinned
@@ -283,8 +303,9 @@ installs or starts anything.
 | scripts/release/check_dependencies.py | .deb and .rpm: every system NEEDED has a table row and the declarations are exactly the table; directory entries under the resource root; description, desktop entry, no homepage, no sandbox or security claim; the .deb's two scripts and profile byte for byte, none in .rpm or AppImage; in bookworm, each library's owner and that apt accepts Depends | that a clean system installs or starts anything (items.id=985); libraries loaded by name beyond the table's own entries |
 
 ### What the dry-run packages are NOT
-Not releases, not installable products, never distributed; no package from the
-job has been installed or started. Unsigned, placeholder icon, no combined
+Not releases, not installable products, never distributed; they leave the job
+only encrypted, for testing (above). No package from the job has been installed
+or started. Unsigned, placeholder icon, no combined
 licence notices (items.id=600). The package metadata checks and the .rpm
 rebuild (items.id=1002) first ran green on a tag in linux-dryrun-5 (run
 46584015411). That run installs and starts nothing; items.id=985 carries that.

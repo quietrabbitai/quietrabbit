@@ -144,4 +144,5 @@ NOT VERIFIED (items.id=985): any Debian 12 release package installed or
 started; the real binary under the profile, so that Cloud Chat starts on Ubuntu
 24.04; Ubuntu 22.04 and Debian 13; Fedora before 45, openSUSE and RHEL; the
 desktop entry's window matching (StartupWMClass) and the icon (items.id=654).
-The release job uploads no package, so items.id=985 needs its own source.
+items.id=985 gets the release job's packages from a dry run's encrypted
+artifact (the build-and-ci rule file, "Encrypted dry-run packages").
