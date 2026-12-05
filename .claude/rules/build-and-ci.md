@@ -86,8 +86,32 @@ calibration examples' CARGO_MANIFEST_DIR path to src-tauri/resources
 
 ## Linux releases (items.id=1000, decisions.id=980)
 
-`.github/workflows/linux-release.yml` builds the .deb, .rpm and AppImage. The
-test jobs stay on ubuntu-24.04.
+`.github/workflows/linux-release.yml` builds the .deb and .rpm in debian:12 and
+the AppImage in ubuntu:24.04. The test jobs stay on ubuntu-24.04.
+
+### Jobs (items.id=1010)
+One matrix job, `linux-packages`, so that the recipe has one home, then `gate`.
+| Leg | Container | Builds | glibc limits |
+|---|---|---|---|
+| deb-rpm | debian:12 | .deb, .rpm; no AppImage | debian12 (2.36) |
+| appimage | ubuntu:24.04 | AppImage only | ubuntu2404 (2.39) |
+| tests | debian:12 | the release tests, no package | none |
+- All legs run on dry-run and release tags alike; release-guards.sh runs in each.
+- The AppImage is on ubuntu:24.04 so that the WebKitGTK it carries is maintained
+  (Debian 12's has had no security support since 2026-04-28). The appimage leg
+  records the bundled version in versions.txt, only after the build ids of the
+  bundled and the container's library agree. QR still has to rebuild to pick up
+  its security updates.
+- After bundling, the appimage leg runs repack_appimage.py (no libwayland)
+  before every check and checksum.
+- `gate` (.github/scripts/release-gate.sh, has self-test) runs always: it fails
+  unless the whole matrix passed, SHA256SUMS.deb-rpm names exactly one .deb and
+  .rpm, SHA256SUMS.appimage exactly one AppImage, both verifications passed, the
+  AppImage's WebKitGTK is Ubuntu 24.04's and the three release test reports
+  passed. It reads reports and moves ciphertext only.
+- tauri-cli is the release's prebuilt binary (scripts/release/tauri_cli.json,
+  size and SHA-256), checked against the leg's glibc limits. It joins the pin
+  audit (items.id=1009) and is re-checked with appimage_tools.json on a bump.
 
 ### Trigger
 - Only two tag patterns: `linux-dryrun-N` (dry run) and `vX.Y.Z` (release).
@@ -100,16 +124,17 @@ test jobs stay on ubuntu-24.04.
       git push origin refs/tags/linux-dryrun-N
 
 - `permissions: contents: read`, no secrets, no caches. NO RELEASE IS CREATED
-  for either kind of tag. Every run keeps `linux-release-reports` (reports and
-  SHA256SUMS, one day). The repo is public, so never upload a plaintext
+  for either kind of tag. Every run keeps `linux-release-reports-<leg>` (reports
+  and that leg's SHA256SUMS, one day). The repo is public, so never upload a plaintext
   package. Publishing the checksums and signing are items.id=987; Linux is
   unsigned for R1.
 
 ### Encrypted dry-run packages (items.id=985, decisions.id=980 addenda i, ii)
-- A linux-dryrun-N run in which EVERY earlier step passed also keeps
-  `linux-dryrun-packages-encrypted` for one day: the three packages as `*.age`,
-  and SHA256SUMS (of the plaintext). A v-tag uploads no package. If encryption
-  or any check fails, only the reports are kept.
+- On a linux-dryrun-N run each package leg whose steps all passed uploads
+  `unverified-encrypted-<leg>` (its `*.age` and `SHA256SUMS.<leg>`, of the
+  plaintext). Only when `gate` passes does it upload them together as
+  `linux-dryrun-packages-encrypted`. USE ONLY THAT ARTIFACT: the unverified ones
+  exist even when another leg failed. A v-tag uploads no package. One day each.
 - .github/scripts/release-encrypt.sh does it and fails closed. The recipient's
   only home is .github/pass-b-recipient.txt: public, classic X25519, because
   Debian 12's age 1.1.1 cannot use post-quantum recipients. The private key
@@ -119,14 +144,16 @@ test jobs stay on ubuntu-24.04.
   job and in tauri-ci.yml's package-scripts job. It also fails if
   linux-release.yml gains an upload path other than the reports and ciphertext.
 - age gives secrecy, NOT authorship: anyone with the public recipient can make
-  a file that decrypts. After `age -d -i <key> -o <name> <name>.age`, check
-  every package with `sha256sum -c --strict` against the SHA256SUMS in
-  `linux-release-reports` AND the one printed in the run's job summary, as well
-  as the copy beside the ciphertext. Use nothing unless all agree.
+  a file that decrypts. There are two checksum files. After
+  `age -d -i <key> -o <name> <name>.age`, check that each SHA256SUMS.<leg> beside
+  the ciphertext equals the one in that leg's reports artifact and the one in its
+  job summary, then `cat SHA256SUMS.deb-rpm SHA256SUMS.appimage > SHA256SUMS` and
+  `sha256sum -c --strict SHA256SUMS`. Use nothing unless all agree. One file over
+  all three packages is the publication step's (items.id=987).
 - This step is removed when items.id=987 publishes real release artifacts.
 
 ### The container
-debian:12, pinned by digest, on an ubuntu-24.04 runner. Every action is pinned
+debian:12 and ubuntu:24.04, each pinned by digest, on ubuntu-24.04 runners. Every action is pinned
 by commit. The container runs with SYS_ADMIN and seccomp and AppArmor
 unconfined, for bwrap and `unshare --net`; third-party build scripts run with
 that too, which is acceptable only while the job has no secret and a read-only
@@ -277,9 +304,9 @@ differs from the SHA256SUMS line is not verified. The checksum shows the
 download matches the list, not who made either (Linux is unsigned for R1).
 User-facing wording: items.id=679.
 
-THE RELEASE JOB: .github/scripts/release-checksums.sh writes the file (plain
-file names) and its "Verify SHA256SUMS" step copies only the packages and the
-file into a clean directory, requires one .deb, .rpm and AppImage whose names
+THE RELEASE JOB: in each package leg .github/scripts/release-checksums.sh writes
+SHA256SUMS.<leg> (plain file names) and its "Verify SHA256SUMS" step copies only the packages and the
+file into a clean directory, requires one package of each of that leg's kinds, none of another, whose names
 are exactly the lines' names (`sha256sum -c` alone passes with a line
 missing), runs `sha256sum -c --strict`, then the command above on each package
 alone. The result and the coreutils version are in the job summary and
@@ -289,7 +316,7 @@ job and in tauri-ci.yml's package-scripts job.
 
 ### The seven package checks
 Each has a --self-test, which the job runs before the long build. They run on
-whatever was built, and a separate step requires all three packages. None
+whatever was built, and a separate step requires exactly the leg's packages. None
 installs or starts anything.
 
 | Check | Shows | Does NOT show |
@@ -297,7 +324,7 @@ installs or starts anything.
 | scripts/cef/check_package.py | libcef.so resolves inside the package with its data beside it; the expected stripped files | that CEF starts; that dependencies are declared or the package carries them: its `ldd` runs in the build container |
 | scripts/release/check_crypto_linkage.py | in usr/bin/quietrabbit of each package: no NEEDED libsqlite3*, libsqlcipher*, libssl* or libcrypto*; no sqlite3_*, sqlcipher_*, SSL_*, EVP_* or OPENSSL_* dynamic symbol, neither defined (exported) nor undefined (imported, weak ones too: it would come from a library another one pulls in); fails when readelf cannot show it. Prints NEEDED | that the shipped binary starts, opens an encrypted database or completes an HTTPS call (items.id=985); other ELF files, whose own SQLite and OpenSSL are legitimate |
 | scripts/ggml/check_package.py | the expected ggml set, search paths under $ORIGIN, ggml-base resolved inside the package, no build-time backend directory in the binary | that the Privacy Filter loads (items.id=985); anything about Ollama's own libraries |
-| scripts/release/check_glibc.py | no ELF file (and not the AppImage runtime) needs more than GLIBC 2.36, GLIBCXX 3.4.30, CXXABI 1.3.13 | that anything loads or runs on another system |
+| scripts/release/check_glibc.py | no ELF file (and not the AppImage runtime) needs more than its leg's limits: GLIBC 2.36, GLIBCXX 3.4.30, CXXABI 1.3.13 (debian12) or 2.39, 3.4.33, 1.3.15 (ubuntu2404) | that anything loads or runs on another system |
 | scripts/release/check_ollama_files.py | <resource_dir>/ollama equals the staged, hash-pinned tree | the staging itself (stage_ollama.py does that); copies linuxdeploy puts elsewhere in an AppImage |
 | scripts/release/check_build_paths.py | in the packages (and the .deb's control archive), the built binary, the ggml libraries and the built frontend: none of this machine's own folders, in bytes (ASCII, UTF-16), names or link targets; in what QR builds, no /home/, /root/, /__w/ or /github/home at all; the app binary holds /build/cargo/registry/src/. The .DirIcon exception above. `--mutation` (release job) shows the real compiler's output is caught without the flags | paths inside data a file holds compressed (the binary's embedded frontend is read from frontend/dist instead); host names; upstream binaries' own paths; anything but the Linux formats |
 | scripts/release/check_dependencies.py | .deb and .rpm: every system NEEDED has a table row and the declarations are exactly the table; directory entries under the resource root; description, desktop entry, no homepage, no sandbox or security claim; the .deb's two scripts and profile byte for byte, none in .rpm or AppImage; in bookworm, each library's owner and that apt accepts Depends | that a clean system installs or starts anything (items.id=985); libraries loaded by name beyond the table's own entries |

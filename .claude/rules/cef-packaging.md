@@ -8,6 +8,9 @@ paths:
   - "src-tauri/tauri.linux.conf.json"
   - "src-tauri/src/cloud_chat_gpu_pane/sandbox.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/bootstrap.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/command_line.rs"
+  - "src-tauri/src/cef_helper.rs"
+  - "scripts/release/repack_appimage.py"
   - "src-tauri/tests/sandbox_probe.rs"
   - "scripts/cef/**"
 ---
@@ -20,19 +23,50 @@ travel together. A package can pass `ldd` and still be unable to start CEF.
 The checks read file layout and `ldd` only; packaged runs are recorded in the
 linux-packaging rule file (items.id=985).
 
-### WebKitGTK and the zygote (items.id=985, found 2026-12-05)
-CEF's zygote is the app binary, so it loads WebKitGTK too, and CEF requires the
-zygote to have one thread. Debian 12's WebKitGTK 2.50.6-1~deb12u2 starts a
-thread from a load-time constructor (strace -k on the AppImage on Fedora 45:
-libwebkit2gtk call_init, then JavaScriptCore pas_scavenger, pthread_create).
-Both zygotes then trap at libcef.so+0x89a3cbe (CEF 156.0.8078.80) and the app
-exits at start: "Zygote process exited prematurely" or "Failed to receive hello
-message from zygote". Seen with the Debian 12 .deb on Debian 12 (the extra
-thread traced; its creator not resolved there) and with the AppImage, which
-bundles that WebKitGTK, on Fedora 45 and Garuda. Not seen with the WebKitGTK of
-Ubuntu 24.04, Fedora 45 or Garuda (2.54.4). A refused sandbox hides it, because
-no zygote starts. NOT FIXED: items.id=1010 owns the fix. Untested idea: a CEF
-subprocess binary that does not link WebKitGTK.
+### The subprocess helper and WebKitGTK (items.id=985 found it, items.id=1010 fixed it)
+CEF requires its zygote to have one thread. Debian 12's WebKitGTK
+2.50.6-1~deb12u2 starts one from a load-time constructor (libwebkit2gtk
+call_init, then JavaScriptCore pas_scavenger, pthread_create; the same frames on
+Debian 12 with the .deb and with the AppImage, which bundled that library), so
+when the app binary was the zygote both zygotes trapped and the app exited at
+start. A refused sandbox hid it, because no zygote starts.
+
+- **CEF children run `qr-cef-helper`, not the app** (src/cef_helper.rs, a second
+  `[[bin]]`). It links CEF only. NEVER let it use quietrabbit_lib or anything
+  that brings in GTK or WebKit; the package check fails if its library closure
+  holds either.
+- It sits beside the app binary (tauri-cli packages every `[[bin]]`; usr/bin in
+  all three formats) with the app's RUNPATH. bootstrap.rs sets
+  `Settings.browser_subprocess_path` to it. A release build without the file
+  leaves CEF unavailable; a debug build falls back to the app binary with a
+  warning (`cargo tauri dev` builds the app binary alone: `cargo build` makes
+  the helper).
+- Command-line handling is cloud_chat_gpu_pane/command_line.rs, compiled into
+  both binaries (the helper includes it by path). Keep it free of `crate::` and
+  `super::` and of dependencies other than `cef`.
+- `--browser-subprocess-path` on the app's command line is on sandbox.rs's
+  refused list.
+- main() still calls dispatch_cef_subprocess(): it serves a debug build without
+  the helper.
+- Seen on the development machine (headless KWin, debug build and a local
+  AppImage): every CEF child ran the helper, zygotes had one thread, renderers
+  seccomp 2 in their own user, PID and network namespaces, hardware WebGL2.
+  Renderers keep `--type=zygote` in /proc/<pid>/cmdline, as before; their
+  EXECUTABLE is now qr-cef-helper, so a check that selects CEF processes by the
+  app's name misses them.
+- A run in which DevTools (`Target.createTarget`) opened an extra window exits
+  133 on SIGTERM, with or without the helper; without one it exits 0. A test
+  artifact: do not use that call before judging a clean exit.
+
+### libwayland in the AppImage (items.id=1010)
+A bundled libwayland-* stopped the CEF GPU process from getting an EGL display
+on Garuda, and WebGL was off; removing it restored hardware WebGL2 (removing
+libffi, libelf or libzstd instead did not). linuxdeploy ignores
+LINUXDEPLOY_EXCLUDED_LIBRARIES (tried again for items.id=1010), so
+scripts/release/repack_appimage.py removes the files after bundling and packs
+again with the pinned plugin and runtime, failing unless nothing else changed.
+The package check fails on any libwayland-* in an AppImage. The AppImage
+therefore needs the host's libwayland.
 
 ### Staging (release builds)
 - build.rs calls cef_stage::stage() in a Linux release build. It fills the
@@ -106,7 +140,7 @@ zoom limits (the cloud-chat-pane-scale rule file, "Re-checking").
   start ("WebKitGTK and the zygote" below). On Ubuntu 24.04 the installed .deb's
   renderers ran at seccomp 2 under the profile (items.id=985). The .deb install script and AppArmor profile are in the
   linux-packaging rule file (items.id=1002).
-- Measured on the development machine (debug build, AMD, AppArmor off,
+- Measured on the development machine, before items.id=1010 (debug build, AMD, AppArmor off,
   156.0.8078.80): renderer processes run with seccomp 2 on every thread in
   their own user, PID and network namespaces, and no process has
   --no-sandbox. The GPU process does not run sandboxed ("The GPU process"
@@ -174,6 +208,7 @@ its parent's does too. It keeps --type=zygote; --type=gpu-process never appears
 (stock Chromium does use it).
 
 **What items.id=619 asserts:**
+- Select CEF children by executable `qr-cef-helper` (items.id=1010).
 - a. Renderers: /proc status Seccomp 2 on every thread, and ns/user and ns/pid
   differ from the browser's. Renderers keep --type=zygote in
   /proc/<pid>/cmdline, so do not select them by --type=renderer.
@@ -222,6 +257,8 @@ After building, from the repo root:
     python3 scripts/cef/check_package.py --work-dir <new dir> <package>...
     python3 scripts/cef/check_package.py --work-dir <dir> --self-test
 
+It also checks qr-cef-helper: present, resolving the package's libcef.so, and
+loading no GTK or WebKitGTK (items.id=1010).
 It compares with resources/cef/ from the same release build, hides the repo and
 the local CEF folders during `ldd`, and for an AppImage also resolves with
 AppRun's library path. It launches nothing from a package. The Linux release
@@ -232,6 +269,8 @@ folder inside another. A --work-dir inside a hidden folder is refused.
 ### The Debian 12 release job (runs 46358118928 and 46368070809)
 What the two logs show; nothing from a package was launched. The job is in the
 build-and-ci rule file, "Linux releases".
+(These runs bundled the AppImage in Debian 12; since items.id=1010 it is built
+in ubuntu:24.04, the build-and-ci rule file.)
 - The bundle step set LD_LIBRARY_PATH (Ollama's lib/ollama), NO_STRIP=true and
   LDAI_RUNTIME_FILE, ran under `unshare --net` with the six pinned tools and
   tauri-cli 2.11.2, and built all three packages. No run left one of the three
