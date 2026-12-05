@@ -321,6 +321,10 @@ def check_tree(
             where = as_started.resolve().relative_to(tree.resolve())
             notes.append(f"loaded under AppRun's library path: {where}")
 
+    if kind == "appimage":
+        # items.id=1010: a bundled one breaks the host's Mesa (repack_appimage.py).
+        problems += [f"must not ship: {p.relative_to(tree)}" for p in sorted(tree.rglob("libwayland-*"))]
+
     expected_dirs = [APPIMAGE_FLAT, RESOURCE_CEF] if kind == "appimage" else [RESOURCE_CEF]
     if loaded is not None and inside(loaded, tree):
         where = str(loaded.parent.resolve().relative_to(tree.resolve()))
@@ -438,6 +442,12 @@ def self_test(work: Path) -> int:
     fat = tree("fat", installed)
     shutil.copyfile(library, fat / RESOURCE_CEF / "libvulkan.so.1")
     expect("an unstripped library fails", fat, "deb", "not stripped")
+
+    wayland = tree("wayland", "$ORIGIN/../lib")
+    shutil.copytree(stage, wayland / "usr/lib", dirs_exist_ok=True)
+    (wayland / "usr/lib/libwayland-client.so.0").write_text("x")
+    expect("libwayland in an AppImage fails", wayland, "appimage",
+           "must not ship: usr/lib/libwayland-client.so.0")  # fmt: skip
 
     sandbox = tree("sandbox", installed)
     (sandbox / RESOURCE_CEF / "chrome-sandbox").write_text("x")
