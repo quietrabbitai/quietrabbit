@@ -136,9 +136,9 @@ the window as demanding attention. Windows and macOS are unverified
   overrides go into ONE TAURI_CONFIG merged with any value already set. build.rs also removes
   target/<profile>/ollama and qr-ollama before tauri-build copies.
 - tauri-build copies with fs::copy, so the SONAME symlinks become full copies.
-  The packages do the same: the 10 staged links ship as identical regular files,
-  27.9 MB (27,907,280 B) more unpacked per package on Linux. Accepting it is
-  Code's recommendation (items.id=985); Chat-PM decides.
+  The packages do the same. ACCEPTED for R1 (items.id=985): the 10 symlinks
+  ship as identical copies, +27,907,280 B unpacked per package;
+  de-duplication is not planned.
   scripts/release/check_ollama_files.py holds each package to the staged tree
   (the build-and-ci rule file, "Linux releases"). Signing is unverified.
 - Notices: licenses/ollama/ (copied into the bundle). Ollama's own MIT text is a

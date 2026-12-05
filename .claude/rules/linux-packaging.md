@@ -144,10 +144,13 @@ libraries, which do not run on these systems):
 - Ubuntu 24.04 .deb: PASS. Dependencies pulled, profile loaded, renderers at
   seccomp 2, Cloud Chat loads; with the profile unloaded the app runs and Cloud
   Chat is unavailable; remove and purge left nothing in system paths.
-- Fedora 45 .rpm: PASS (SELinux enforcing). Removal left nothing.
+- Fedora 45 .rpm: PASS (SELinux enforcing). Removal left nothing. `rpm -qf` of
+  the mapped libraries was not completed (NOT VERIFIED below).
 - Debian 12 .deb: FAIL, crashes at every start (cef-packaging, "WebKitGTK and
-  the zygote"). Installs (the profile is rejected) and removes cleanly.
-- AppImage: FAIL for the same reason on Fedora 45 and Garuda. On Ubuntu 24.04 it
+  the zygote"; items.id=1010). Installs (the profile is rejected) and removes
+  cleanly.
+- AppImage: FAIL for the same reason on Fedora 45 and Garuda (items.id=1010).
+  On Ubuntu 24.04 it
   runs (FUSE) only because the sandbox is refused: Cloud Chat unavailable, no
   fallback; sidecar, generation, Privacy Filter and encrypted databases worked.
   There GIO's gvfs module failed to load against the bundled GLib, and on a
@@ -158,4 +161,5 @@ libraries, which do not run on these systems):
 NOT VERIFIED: Ubuntu 22.04 and Debian 13; Fedora before 45, openSUSE and RHEL;
 NSS modules and TLS in an AppImage's Cloud Chat (no run reached it); the pane on
 Wayland under AppRun's GDK_BACKEND=x11; the desktop entry's window matching
-(StartupWMClass) and the icon (items.id=654).
+(StartupWMClass) and the icon (items.id=654); `rpm -qf` of the mapped libraries
+was not completed on Fedora 45 (dnf pulled the dependencies and the app ran).

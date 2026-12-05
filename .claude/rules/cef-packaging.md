@@ -31,8 +31,8 @@ message from zygote". Seen with the Debian 12 .deb on Debian 12 (the extra
 thread traced; its creator not resolved there) and with the AppImage, which
 bundles that WebKitGTK, on Fedora 45 and Garuda. Not seen with the WebKitGTK of
 Ubuntu 24.04, Fedora 45 or Garuda (2.54.4). A refused sandbox hides it, because
-no zygote starts. NOT FIXED. Untested idea: a CEF subprocess binary that does
-not link WebKitGTK.
+no zygote starts. NOT FIXED: items.id=1010 owns the fix. Untested idea: a CEF
+subprocess binary that does not link WebKitGTK.
 
 ### Staging (release builds)
 - build.rs calls cef_stage::stage() in a Linux release build. It fills the
