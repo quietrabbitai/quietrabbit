@@ -1,0 +1,12 @@
+{
+  "_comment": "The prebuilt tauri-cli the release job unpacks instead of running cargo install (items.id=1010; Jason approved the download 2026-12-05). Fetched and checked by fetch_appimage_tools.py --manifest. The version must equal TAURI_CLI_VERSION in linux-release.yml; re-check with appimage_tools.json on every tauri-cli bump, and in the pin audit (items.id=1009). 'published' = the release API's own digest.",
+  "tools": [
+    {
+      "name": "cargo-tauri-x86_64-unknown-linux-gnu.tgz",
+      "url": "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.11.2/cargo-tauri-x86_64-unknown-linux-gnu.tgz",
+      "size": 8255677,
+      "sha256": "1da3864154731ca0c98436392d4793c70a3f151be7beb59d8aa17092aca53c1e",
+      "sha256_origin": "published"
+    }
+  ]
+}

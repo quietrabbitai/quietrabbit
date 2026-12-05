@@ -232,6 +232,8 @@ def main() -> int:
     parser.add_argument("--dest", type=Path, help="the bundler's tool cache")
     parser.add_argument("--from", dest="local", type=Path, help="take the files from here")
     parser.add_argument("--self-test", action="store_true")
+    # Another pin list handled the same way: tauri_cli.json (items.id=1010).
+    parser.add_argument("--manifest", type=Path, default=MANIFEST)
     parser.add_argument("--work-dir", type=Path, help="for --self-test")
     args = parser.parse_args()
 
@@ -243,7 +245,7 @@ def main() -> int:
     if args.dest is None:
         parser.error("--dest is needed")
     try:
-        fetch_all(load_manifest(MANIFEST), args.dest.resolve(), args.local)
+        fetch_all(load_manifest(args.manifest), args.dest.resolve(), args.local)
     except (FetchError, OSError, ValueError, KeyError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

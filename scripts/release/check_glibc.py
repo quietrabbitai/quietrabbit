@@ -4,6 +4,8 @@
 
 items.id=1000, decisions.id=980. Release packages are built in a debian:12
 container, so no shipped file may need anything newer than that release has.
+The AppImage alone is built in an ubuntu:24.04 container (items.id=1010):
+--base ubuntu2404 holds it to that release's versions.
 
 Every ELF file in each package is examined, found by its first four bytes, with
 no exemption (the bundled Ollama included), and for an AppImage the package file
@@ -58,6 +60,11 @@ cef = ggml.cef
 
 # The newest that Debian 12 provides: glibc 2.36, and the libstdc++ of gcc 12.
 LIMITS = {"GLIBC": (2, 36), "GLIBCXX": (3, 4, 30), "CXXABI": (1, 3, 13)}
+BASES = {
+    "debian12": LIMITS,
+    # glibc 2.39, and the libstdc++ of gcc 14 that noble ships.
+    "ubuntu2404": {"GLIBC": (2, 39), "GLIBCXX": (3, 4, 33), "CXXABI": (1, 3, 15)},
+}
 # Versions with a name in place of a number that a Debian 12 system has.
 # GLIBC_ABI_DT_RELR arrived in 2.36. Any other name fails: later glibc releases
 # add more of them, and GLIBC_PRIVATE ties a file to one exact glibc.
@@ -68,6 +75,7 @@ OLLAMA = ggml.EXEMPT
 # Each must be in every package, as an ELF file.
 REQUIRED = (
     cef.BINARY,
+    cef.HELPER,
     f"{cef.RESOURCE_CEF}/libcef.so",
     f"{OLLAMA}/bin/qr-ollama",
     f"{OLLAMA}/lib/ollama/llama-server",
@@ -362,6 +370,11 @@ def self_test(work: Path) -> int:
     package("a link out of the package is not followed", linked, None,
             limits={**open_limits, "GLIBC": (2, 0)})  # fmt: skip
 
+    noble = BASES["ubuntu2404"]
+    report("noble takes glibc 2.39, which bookworm refuses",
+           not judge(["GLIBC_2.39"], noble) and bool(judge(["GLIBC_2.39"], LIMITS)))  # fmt: skip
+    report("noble refuses glibc 2.40", bool(judge(["GLIBC_2.40"], noble)))
+
     failures = results.count(False)
     print(f"self-test: {len(results)} cases, {failures} failure(s); files left in {root}")
     return 1 if failures else 0
@@ -372,23 +385,33 @@ def main() -> int:
     parser.add_argument("packages", nargs="*", type=Path)
     parser.add_argument("--work-dir", required=True, type=Path, help="where packages are unpacked")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--base", choices=sorted(BASES), default="debian12")
+    parser.add_argument("--file", type=Path, help="check one ELF file, not a package")
     args = parser.parse_args()
 
     work = args.work_dir.resolve()
     work.mkdir(parents=True, exist_ok=True)
     if args.self_test:
         return self_test(work)
+    limits = BASES[args.base]
+    if args.file:
+        problems, notes = check_files([(args.file.name, args.file.resolve())], limits)
+        for line in [*notes, *(f"PROBLEM: {p}" for p in problems), "FAIL" if problems else "PASS"]:
+            print(line)
+        return 1 if problems else 0
     if not args.packages:
         parser.error("no packages given")
 
-    print("limits: " + ", ".join(f"{f} {dotted(v)}" for f, v in LIMITS.items()))
+    print(f"limits ({args.base}): " + ", ".join(f"{f} {dotted(v)}" for f, v in limits.items()))
     failed = False
     for package in args.packages:
         package = package.resolve()
         kind = cef.kind_of(package)
         into = Path(tempfile.mkdtemp(prefix=f"{kind}-", dir=work))
         cef.unpack(package, into)
-        problems, notes = check_tree(into / "tree", package if kind == "appimage" else None)
+        problems, notes = check_tree(
+            into / "tree", package if kind == "appimage" else None, limits
+        )
         print(f"\n== {package.name}  (in {into / 'tree'})")
         for note in notes:
             print(f"   note: {note}")

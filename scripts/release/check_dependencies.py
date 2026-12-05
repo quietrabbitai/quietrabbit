@@ -955,6 +955,8 @@ def main() -> int:
     parser.add_argument("--config", action="store_true", help="check the Tauri configuration")
     parser.add_argument("--write", action="store_true", help="with --config: render the lists")
     parser.add_argument("--debian-host", action="store_true")
+    parser.add_argument("--appimage-only", action="store_true",
+                        help="the job that builds no .deb or .rpm")  # fmt: skip
     parser.add_argument("--print-depends", action="store_true", help="the .deb's Depends line")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -1003,7 +1005,7 @@ def main() -> int:
         notes, problems = check_package(package, work, table, wanted, args.debian_host)
         report(package.name, notes, problems)
         failed = failed or bool(problems)
-    if not checked:
+    if not checked and not args.appimage_only:
         print("no .deb or .rpm was checked")
         return 1
     return 1 if failed else 0

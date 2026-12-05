@@ -1,5 +1,5 @@
 {
-  "_comment": "The six files the Tauri AppImage bundler would otherwise download with no hash check, or from rolling tags (items.id=1000; tauri-cli 2.11.2, tauri-bundler 2.9.2). fetch_appimage_tools.py puts them in the bundler's cache. 'name' is the file name the bundler looks for. sha256_origin: 'published' = the release's own API digest, which the download matched on 2026-11-29; 'first-use' = upstream publishes none, so this is the hash of that day's download (trust on first use); 'commit' = the file at a pinned commit, hashed that day. Re-check this list when tauri-cli changes.",
+  "_comment": "The six files the Tauri AppImage bundler would otherwise download with no hash check, or from rolling tags (items.id=1000; tauri-cli 2.11.2, tauri-bundler 2.9.2). fetch_appimage_tools.py puts them in the bundler's cache. 'name' is the file name the bundler looks for. sha256_origin: 'published' = the release's own API digest, which the download matched on 2026-11-29; 'first-use' = upstream publishes none, so this is the hash of that day's download (trust on first use); 'commit' = the file at a pinned commit, hashed that day. Re-check this list, and tauri_cli.json, when tauri-cli changes.",
   "tools": [
     {
       "name": "AppRun-x86_64",
