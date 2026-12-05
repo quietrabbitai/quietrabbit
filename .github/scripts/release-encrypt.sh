@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Encrypts a dry run's three packages for upload (items.id=985, decisions.id=980
+# Encrypts a dry run's packages for upload (items.id=985, decisions.id=980
 # addenda (i) and (ii)). The repo is public and its workflow artifacts can be
 # downloaded by any signed-in GitHub user, so no plaintext package leaves the
 # job. age hides the content; it does NOT show who made a file, so whoever
 # decrypts still checks SHA256SUMS from the run itself.
 #
-#   release-encrypt.sh encrypt <bundle dir> <SHA256SUMS> <recipient file> <out dir>
+#   release-encrypt.sh encrypt <bundle dir> <SHA256SUMS> <recipient file> <out dir> <kind>...
 #   release-encrypt.sh self-test   round trip with a key made for the test
 #
-# <out dir> must not exist. It appears only when all three packages are
-# encrypted, holding *.age and SHA256SUMS; any failure leaves nothing.
+# <kind> is deb, rpm or AppImage: the set this job builds (items.id=1010). There
+# must be exactly one package of each named kind and none of another.
+#
+# <out dir> must not exist. It appears only when every named package is
+# encrypted, holding *.age and the SHA256SUMS file under its own name; any
+# failure leaves nothing.
 #
 # Removed when items.id=987 publishes real release artifacts.
 set -euo pipefail
@@ -27,6 +31,14 @@ refuse() {
 # A subshell, so that the trap removes the staging directory on every exit.
 encrypt() (
   bundle=$1 sums=$2 recipient_file=$3 out=$4
+  shift 4
+  [ $# -gt 0 ] || refuse "no package kind was named"
+  for kind in "$@"; do
+    case $kind in
+    deb | rpm | AppImage) ;;
+    *) refuse "not a package kind: $kind" ;;
+    esac
+  done
   command -v age >/dev/null || refuse "age is not installed"
   [ -f "$recipient_file" ] || refuse "no recipient file: $recipient_file"
   mapfile -t lines <"$recipient_file"
@@ -36,10 +48,16 @@ encrypt() (
   [ ! -e "$out" ] || refuse "the output directory exists: $out"
 
   packages=()
-  for kind in deb:deb rpm:rpm appimage:AppImage; do
-    found=("$bundle/${kind%:*}"/*."${kind#*:}")
-    [ "${#found[@]}" -eq 1 ] || refuse "expected one .${kind#*:}, found ${#found[@]}"
-    packages+=("${found[0]}")
+  wanted=" $* "
+  for pair in deb:deb rpm:rpm appimage:AppImage; do
+    kind=${pair#*:}
+    found=("$bundle/${pair%:*}"/*."$kind")
+    if [[ $wanted == *" $kind "* ]]; then
+      [ "${#found[@]}" -eq 1 ] || refuse "expected one .$kind, found ${#found[@]}"
+      packages+=("${found[0]}")
+    else
+      [ "${#found[@]}" -eq 0 ] || refuse "unexpected .$kind in this job"
+    fi
   done
 
   staging=$(mktemp -d "$out.staging.XXXXXX")
@@ -56,7 +74,7 @@ encrypt() (
       refuse "not encrypted to one X25519 recipient: $name.age"
     echo "encrypted $name.age"
   done
-  cp -- "$sums" "$staging/SHA256SUMS"
+  cp -- "$sums" "$staging/${sums##*/}"
   mv -T -- "$staging" "$out"
 )
 
@@ -127,7 +145,8 @@ self_test() {
   refused() {
     local label=$1 wanted=$2 recipient=${3:-$root/recipient} said status=0
     local -a left
-    said=$(bash "$script" encrypt "$bundle" "$sums" "$recipient" "$out" 2>&1) || status=$?
+    said=$(bash "$script" encrypt "$bundle" "$sums" "$recipient" "$out" deb rpm AppImage 2>&1) ||
+      status=$?
     cases=$((cases + 1))
     left=("$dir"/encrypted*)
     if [ "$status" -ne 0 ] && [[ $said == *"$wanted"* ]] && [ "${#left[@]}" -eq 0 ]; then
@@ -140,7 +159,7 @@ self_test() {
 
   round_trip() {
     local name
-    bash "$script" encrypt "$bundle" "$sums" "$root/recipient" "$out" || return 1
+    bash "$script" encrypt "$bundle" "$sums" "$root/recipient" "$out" deb rpm AppImage || return 1
     [ "$(ls -A "$out")" = "$(printf '%s\n' "$rpm.age" "$image.age" "$deb.age" SHA256SUMS | sort)" ] ||
       return 1
     ! grep -r -a -q -- "$marker" "$out" || return 1
@@ -155,7 +174,7 @@ self_test() {
     ! age -d -i "$root/other-key" -o "$dir/other" "$out/$deb.age"
   }
   existing_output_refused() {
-    ! bash "$script" encrypt "$bundle" "$sums" "$root/recipient" "$out"
+    ! bash "$script" encrypt "$bundle" "$sums" "$root/recipient" "$out" deb rpm AppImage
   }
   fresh
   expect "round trip: only ciphertext and SHA256SUMS, and the sums verify" round_trip
@@ -184,6 +203,31 @@ self_test() {
   rm "${sums:?}"
   refused "no SHA256SUMS" "no SHA256SUMS"
 
+  # A job's own set (items.id=1010).
+  one_kind() {
+    bash "$script" encrypt "$bundle" "$sums" "$root/recipient" "$out" AppImage || return 1
+    [ "$(ls -A "$out")" = "$(printf '%s\n' "$image.age" SHA256SUMS | sort)" ]
+  }
+  # set_refused <label> <text wanted> [kind...]
+  set_refused() {
+    local label=$1 wanted=$2 said status=0
+    shift 2
+    said=$(bash "$script" encrypt "$bundle" "$sums" "$root/recipient" "$out" "$@" 2>&1) || status=$?
+    cases=$((cases + 1))
+    if [ "$status" -ne 0 ] && [[ $said == *"$wanted"* ]] && [ ! -e "$out" ]; then
+      echo "ok   $label"
+    else
+      echo "FAIL $label (exit $status): $said"
+      failures=$((failures + 1))
+    fi
+  }
+  fresh
+  set_refused "an empty set" "usage:"
+  set_refused "an unknown kind" "not a package kind" tar
+  set_refused "an unexpected package" "unexpected .AppImage" deb rpm
+  rm "${bundle:?}/deb/$deb" "${bundle:?}/rpm/$rpm"
+  expect "one kind alone is encrypted" one_kind
+
   # Stand-ins for age on PATH: one dies part way, one writes plaintext. Both
   # are called as: age -r <recipient> -o <target> <package>
   local real_path=$PATH
@@ -206,12 +250,14 @@ STUB
   # so encrypting a stub to it needs no secret.
   fresh
   expect "the committed recipient is accepted" \
-    bash "$script" encrypt "$bundle" "$sums" "$repo/.github/pass-b-recipient.txt" "$out"
+    bash "$script" encrypt "$bundle" "$sums" "$repo/.github/pass-b-recipient.txt" "$out" \
+      deb rpm AppImage
 
   # No package path may ever be added to an upload.
   local wanted workflow="$repo/.github/workflows/linux-release.yml"
   wanted=$(printf '%s\n' '${{ env.REPORTS }}' '${{ env.WORK }}/encrypted/*.age' \
-    '${{ env.WORK }}/encrypted/SHA256SUMS')
+    '${{ env.WORK }}/encrypted/SHA256SUMS.*' '${{ env.WORK }}/merged/*.age' \
+    '${{ env.WORK }}/merged/SHA256SUMS.*')
   expect "linux-release.yml uploads only reports and ciphertext" \
     test "$(upload_paths "$workflow")" = "$wanted"
   sed 's|encrypted/\*\.age|encrypted/*|' "$workflow" >"$dir/wider.yml"
@@ -223,14 +269,15 @@ STUB
 }
 
 usage() {
-  echo "usage: $0 encrypt <bundle> <sums> <recipient file> <out dir> | self-test" >&2
+  echo "usage: $0 encrypt <bundle> <sums> <recipient file> <out dir> <kind>... | self-test" >&2
   exit 2
 }
 
 case "${1:-}" in
 encrypt)
-  [ $# -eq 5 ] || usage
-  encrypt "$2" "$3" "$4" "$5"
+  [ $# -ge 6 ] || usage
+  shift
+  encrypt "$@"
   ;;
 self-test) self_test ;;
 *) usage ;;

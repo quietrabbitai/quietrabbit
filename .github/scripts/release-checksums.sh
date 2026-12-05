@@ -3,8 +3,13 @@
 # (items.id=1003, decisions.id=980 point 4).
 #
 #   release-checksums.sh write <bundle dir> <output file>
-#   release-checksums.sh verify <bundle dir> <SHA256SUMS> <empty work dir>
+#   release-checksums.sh verify <bundle dir> <SHA256SUMS> <empty work dir> <kind>...
 #   release-checksums.sh self-test   runs both on stub packages
+#
+# <kind> is deb, rpm or AppImage: the set this job builds (items.id=1010: the
+# Debian job builds .deb and .rpm, the Ubuntu job the AppImage). verify wants
+# exactly one package of each named kind and none of another, so each job's
+# SHA256SUMS covers its own packages and no others.
 #
 # The packages are <bundle dir>/{deb,rpm,appimage}/*, found here and not taken
 # from a list. Lines carry plain file names, so a user can verify in the
@@ -51,6 +56,8 @@ write() {
 
 verify() {
   local bundle=$1 sums=$2 work=$3 failed=0
+  shift 3
+  local -a wanted_kinds=("$@")
   local -a packages found
   local -A present=() listed=()
   local package name line kind said index=0
@@ -61,6 +68,21 @@ verify() {
   }
 
   coreutils_version
+  if [ "${#wanted_kinds[@]}" -eq 0 ]; then
+    problem "no package kind was named"
+    echo FAIL
+    return 1
+  fi
+  for kind in "${wanted_kinds[@]}"; do
+    case $kind in
+    deb | rpm | AppImage) ;;
+    *)
+      problem "not a package kind: $kind"
+      echo FAIL
+      return 1
+      ;;
+    esac
+  done
   if [ -n "$(ls -A "$work" 2>/dev/null)" ]; then
     problem "the work directory is not empty: $work"
     echo FAIL
@@ -78,7 +100,11 @@ verify() {
     for package in "${packages[@]}"; do
       [[ $package != *."$kind" ]] || found+=("$package")
     done
-    [ "${#found[@]}" -eq 1 ] || problem "expected one .$kind, found ${#found[@]}"
+    if [[ " ${wanted_kinds[*]} " == *" $kind "* ]]; then
+      [ "${#found[@]}" -eq 1 ] || problem "expected one .$kind, found ${#found[@]}"
+    else
+      [ "${#found[@]}" -eq 0 ] || problem "unexpected .$kind in this job"
+    fi
   done
 
   # Only the packages and SHA256SUMS, as in a download directory.
@@ -176,14 +202,19 @@ self_test() {
       failures=$((failures + 1))
     fi
   }
+  # checked [kind...]: verify of the current stubs, for all three by default.
+  checked() {
+    [ $# -gt 0 ] || set -- deb rpm AppImage
+    bash "$script" verify "$bundle" "$sums" "${sums%/*}/work" "$@"
+  }
   # refused <label> <text wanted>: verify of the current stubs must fail.
   refused() {
-    expect "$1" "$2" bash "$script" verify "$bundle" "$sums" "${sums%/*}/work"
+    expect "$1" "$2" checked
   }
 
   fresh
-  expect "three good packages pass" "" bash "$script" verify "$bundle" "$sums" "${sums%/*}/work"
-  said=$(bash "$script" verify "$bundle" "$sums" "${sums%/*}/work" 2>&1) || true
+  expect "three good packages pass" "" checked
+  said=$(checked 2>&1) || true
   expect "the documented command ran on each package alone" "" \
     test "$(grep -c "^== ${DOCUMENTED[*]} (only " <<<"$said")" -eq 3
   expect "the lines hold plain names" "" \
@@ -230,6 +261,16 @@ self_test() {
   : >"$sums"
   refused "an empty file" "no line for the package"
   fresh
+  rm "$bundle/appimage/$image"
+  bash "$script" write "$bundle" "$sums" >/dev/null
+  expect "a .deb and .rpm job passes" "" checked deb rpm
+  expect "and its packages are not an AppImage job's" "unexpected .deb" checked AppImage
+  fresh
+  expect "an AppImage in the .deb and .rpm job fails" "unexpected .AppImage" checked deb rpm
+  expect "an unknown kind is refused" "not a package kind" checked deb tar
+  expect "no kind is refused" "no package kind" \
+    bash "$script" verify "$bundle" "$sums" "${sums%/*}/work"
+  fresh
   rm "$sums"
   refused "no file" "no SHA256SUMS file"
   fresh
@@ -248,7 +289,7 @@ self_test() {
 }
 
 usage() {
-  echo "usage: $0 write <bundle> <out> | verify <bundle> <sums> <work> | self-test" >&2
+  echo "usage: $0 write <bundle> <out> | verify <bundle> <sums> <work> <kind>... | self-test" >&2
   exit 2
 }
 
@@ -258,8 +299,9 @@ write)
   write "$2" "$3"
   ;;
 verify)
-  [ $# -eq 4 ] || usage
-  verify "$2" "$3" "$4"
+  [ $# -ge 4 ] || usage
+  shift
+  verify "$@"
   ;;
 self-test) self_test ;;
 *) usage ;;
