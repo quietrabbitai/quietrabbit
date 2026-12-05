@@ -61,6 +61,9 @@ const SANDBOX_SWITCHES: &[&str] = &[
     "utility-cmd-prefix",
     "zygote-cmd-prefix",
     "gpu-launcher",
+    // Names the program every child starts from. QR sets it in
+    // `CefSettings` (bootstrap.rs, items.id=1010); a caller may not.
+    "browser-subprocess-path",
 ];
 
 /// Refused only with this value: it makes a sandbox that fails to start
@@ -449,6 +452,7 @@ mod tests {
         got.sort_unstable();
         let mut want = vec![
             "allow-sandbox-debugging",
+            "browser-subprocess-path",
             "disable-gpu-sandbox",
             "disable-namespace-sandbox",
             "disable-seccomp-filter-sandbox",

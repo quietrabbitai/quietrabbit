@@ -129,6 +129,33 @@ pub enum CefInitError {
     #[cfg(target_os = "linux")]
     #[error("the browser sandbox cannot start on this system: {0}")]
     SandboxUnavailable(#[from] sandbox::ProbeFailure),
+    #[cfg(target_os = "linux")]
+    #[error("the browser helper program {HELPER_NAME} is not beside the app")]
+    HelperMissing,
+}
+
+/// The CEF subprocess helper (src/cef_helper.rs, items.id=1010), which every
+/// package installs beside the app binary.
+#[cfg(target_os = "linux")]
+const HELPER_NAME: &str = "qr-cef-helper";
+
+/// What to set as `Settings.browser_subprocess_path`: the helper beside `exe`.
+/// A release build without it refuses CEF, because starting children from the
+/// app binary traps where WebKitGTK starts a thread at load. A debug build
+/// falls back to that (`None`): `cargo tauri dev` builds the app binary alone.
+#[cfg(target_os = "linux")]
+fn subprocess_helper(
+    exe: Option<&std::path::Path>,
+    release: bool,
+) -> Result<Option<std::path::PathBuf>, CefInitError> {
+    let helper = exe
+        .and_then(std::path::Path::parent)
+        .map(|dir| dir.join(HELPER_NAME))
+        .filter(|path| path.is_file());
+    match helper {
+        None if release => Err(CefInitError::HelperMissing),
+        found => Ok(found),
+    }
 }
 
 /// What has to hold before `cef::initialize` may be called on Linux: Chromium
@@ -206,6 +233,26 @@ pub fn initialize_cef_with_pump_setting(
         return Err(e);
     }
 
+    // items.id=1010: CEF's children run the helper, not this binary. The
+    // command-line switch of the same name is refused (sandbox.rs).
+    #[cfg(target_os = "linux")]
+    let helper = subprocess_helper(
+        std::env::current_exe().ok().as_deref(),
+        !cfg!(debug_assertions),
+    )
+    .inspect_err(|e| {
+        log::error!("cloud_chat_gpu_pane::bootstrap: {e} -- Cloud Chat is unavailable this run");
+    })?;
+    #[cfg(target_os = "linux")]
+    if helper.is_none() {
+        log::warn!(
+            "cloud_chat_gpu_pane::bootstrap: no {HELPER_NAME} beside this debug build (run \
+             `cargo build` to make it); CEF children run the app binary"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let helper: Option<std::path::PathBuf> = None;
+
     // ROOT CAUSE + FIX HISTORY (2026-08-01, items.id=3 Phase A) --
     // read this before touching this function again.
     //
@@ -277,6 +324,11 @@ pub fn initialize_cef_with_pump_setting(
         multi_threaded_message_loop: 1,
         no_sandbox: NO_SANDBOX,
         root_cache_path: cef::CefString::from(root_cache_path_str.as_str()),
+        // Empty means the app binary.
+        browser_subprocess_path: helper
+            .as_deref()
+            .map(|path| cef::CefString::from(path.to_string_lossy().as_ref()))
+            .unwrap_or_default(),
         ..Default::default()
     };
 
@@ -410,6 +462,37 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn os_args(args: &[&str]) -> Vec<std::ffi::OsString> {
         args.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_helper_is_the_one_beside_the_app_and_a_release_requires_it() {
+        let dir = std::env::temp_dir().join(format!("qr-helper-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("quietrabbit");
+
+        assert!(matches!(
+            subprocess_helper(Some(&exe), true),
+            Err(CefInitError::HelperMissing)
+        ));
+        assert!(matches!(
+            subprocess_helper(None, true),
+            Err(CefInitError::HelperMissing)
+        ));
+        assert!(matches!(subprocess_helper(Some(&exe), false), Ok(None)));
+        // A directory of that name is not a helper.
+        std::fs::create_dir(dir.join(HELPER_NAME)).unwrap();
+        assert!(subprocess_helper(Some(&exe), true).is_err());
+        std::fs::remove_dir(dir.join(HELPER_NAME)).unwrap();
+
+        std::fs::write(dir.join(HELPER_NAME), b"").unwrap();
+        for release in [true, false] {
+            assert_eq!(
+                subprocess_helper(Some(&exe), release).unwrap(),
+                Some(dir.join(HELPER_NAME))
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
