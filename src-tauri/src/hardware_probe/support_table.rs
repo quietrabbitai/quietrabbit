@@ -13,7 +13,9 @@
 // the baseline only, with no CUDA and no ROCm libraries. On Linux and Windows a
 // GPU is reached through Vulkan. The docs describe CUDA and ROCm support, so
 // the NVIDIA floor and the AMD ROCm list below have NOT been verified on this
-// baseline (NVIDIA on Vulkan: items.id=701; GPU packs: items.id=986). The one
+// baseline (NVIDIA on Vulkan: items.id=701; no GPU pack in R1, CUDA deferred to
+// items.id=1008: decisions.id=988, whose point 5, the free VRAM figure Vulkan
+// reports, is open). The one
 // verdict with a test behind it on the pinned bundle is AMD_TESTED_VULKAN.
 //
 // Verdict policy (decisions.id=852, Jason's conditions on items.id=606):

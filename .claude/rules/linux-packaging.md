@@ -140,9 +140,22 @@ libraries, which do not run on these systems):
 - The profile's effect was shown with a COPY OF unshare at /usr/bin/quietrabbit,
   not with Quiet Rabbit: blocked without the profile, allowed with it.
 
-NOT VERIFIED (items.id=985): any Debian 12 release package installed or
-started; the real binary under the profile, so that Cloud Chat starts on Ubuntu
-24.04; Ubuntu 22.04 and Debian 13; Fedora before 45, openSUSE and RHEL; the
-desktop entry's window matching (StartupWMClass) and the icon (items.id=654).
-items.id=985 gets the release job's packages from a dry run's encrypted
-artifact (the build-and-ci rule file, "Encrypted dry-run packages").
+### Release job packages (items.id=985, linux-dryrun-8, bcd7a11, 2026-12-05)
+- Ubuntu 24.04 .deb: PASS. Dependencies pulled, profile loaded, renderers at
+  seccomp 2, Cloud Chat loads; with the profile unloaded the app runs and Cloud
+  Chat is unavailable; remove and purge left nothing in system paths.
+- Fedora 45 .rpm: PASS (SELinux enforcing). Removal left nothing.
+- Debian 12 .deb: FAIL, crashes at every start (cef-packaging, "WebKitGTK and
+  the zygote"). Installs (the profile is rejected) and removes cleanly.
+- AppImage: FAIL for the same reason on Fedora 45 and Garuda. On Ubuntu 24.04 it
+  runs (FUSE) only because the sandbox is refused: Cloud Chat unavailable, no
+  fallback; sidecar, generation, Privacy Filter and encrypted databases worked.
+  There GIO's gvfs module failed to load against the bundled GLib, and on a
+  640x480 screen the window opened mostly off screen.
+- Garuda, extracted .deb (not an install): Cloud Chat loads, hardware WebGL and
+  WebGL2 in the pane, renderers at seccomp 2 in their own namespaces.
+
+NOT VERIFIED: Ubuntu 22.04 and Debian 13; Fedora before 45, openSUSE and RHEL;
+NSS modules and TLS in an AppImage's Cloud Chat (no run reached it); the pane on
+Wayland under AppRun's GDK_BACKEND=x11; the desktop entry's window matching
+(StartupWMClass) and the icon (items.id=654).

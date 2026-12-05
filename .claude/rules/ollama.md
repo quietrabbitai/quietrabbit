@@ -84,8 +84,10 @@ Built today (ollama_sidecar.rs, ollama_ownership.rs; items.id=668):
   no non-loopback connection and no key read in idle, model load or chat. The
   variable is not on the inherited allowlist, so a user's own value cannot reach or
   override it. The capture was run on 0.40.13; on the pinned 0.40.19 the log line
-  "Ollama cloud disabled: true" is verified in a dev build, and the 15-minute idle
-  capture is items.id=985.
+  "Ollama cloud disabled: true" is verified in a dev build and in the release
+  packages (items.id=985, 2026-12-05): idle captures on the Ubuntu 24.04 .deb,
+  Fedora 45 .rpm and Ubuntu 24.04 AppImage showed no non-loopback connection by
+  the sidecar.
 OllamaClient::base_url() is always http://127.0.0.1:{ollama_sidecar::port()}
 and never reads OLLAMA_HOST or OLLAMA_PORT (items.id=616); take the port from
 ollama_sidecar::port(), never a literal. The sidecar does not inherit QR's
@@ -122,7 +124,7 @@ the window as demanding attention. Windows and macOS are unverified
   accepts an archive only if it matches BOTH that hash and upstream's
   sha256sum.txt, and stages the gitignored src-tauri/resources/ollama/
   (bin/, lib/ollama/, licenses/, THIRD_PARTY_NOTICES.md, qr-stage.json).
-- Left out: CUDA and ROCm (GPU packs, items.id=986), macOS mlx_metal_*, and
+- Left out: CUDA and ROCm (no GPU pack in R1; decisions.id=988), macOS mlx_metal_*, and
   Linux libgomp (at 0.40.19 no retained ELF needs it; CPU-only and Vulkan runs
   passed without it; the script fails if a retained file names it). Baseline GPU
   access on Linux and Windows is Vulkan only. An unknown directory under
@@ -135,10 +137,10 @@ the window as demanding attention. Windows and macOS are unverified
   target/<profile>/ollama and qr-ollama before tauri-build copies.
 - tauri-build copies with fs::copy, so the SONAME symlinks become full copies.
   The packages do the same: the 10 staged links ship as identical regular files,
-  27.9 MB more unpacked per package on Linux (items.id=985 decides).
+  27.9 MB (27,907,280 B) more unpacked per package on Linux. Accepting it is
+  Code's recommendation (items.id=985); Chat-PM decides.
   scripts/release/check_ollama_files.py holds each package to the staged tree
-  (the build-and-ci rule file, "Linux releases"). Exec bits and signing in a
-  packaged build are unverified (items.id=985).
+  (the build-and-ci rule file, "Linux releases"). Signing is unverified.
 - Notices: licenses/ollama/ (copied into the bundle). Ollama's own MIT text is a
   section of lib/ollama/GO_LICENSE; the script asserts it. The Microsoft VC++
   DLLs' redistribution terms are unchecked (before the Windows release,
@@ -150,10 +152,18 @@ the window as demanding attention. Windows and macOS are unverified
   (decisions.id=931).
 - In a dev build the sidecar inherits cargo's LD_LIBRARY_PATH, so llama-server
   loads CEF's libvulkan.so.1 from the build directory instead of the system
-  loader (observed, works; packaged behaviour is items.id=985).
+  loader (observed, works). Packaged (items.id=985): the .deb and .rpm sidecar
+  has no LD_LIBRARY_PATH when the user has none. The AppImage's sidecar inherits
+  AppRun's LD_LIBRARY_PATH, PATH and XDG_DATA_DIRS; on Ubuntu 24.04 its CPU
+  runner still mapped only package and system libraries.
 
-Related and still open: the packaged layout is unverified (items.id=985). Where
-the guard does not apply
+Packaged layout (items.id=985, release job .deb, .rpm, AppImage): the sidecar
+runs <resource_dir>/ollama/bin/qr-ollama serve on 127.0.0.1:21434, nothing is
+under /usr/lib/ollama, and generation used the package's runner (CPU in VMs; on
+an RX 6600, from the extracted .deb, 29 of 29 layers on Vulkan through the
+system libvulkan.so.1, the integrated GPU dropped).
+
+Related: where the guard does not apply
 (debug builds, no session bus, another OS user or bus) a second QR instance on
 the same data directory starts a second sidecar on the next free port and its
 record is kept apart from the first's (neither is signalled).

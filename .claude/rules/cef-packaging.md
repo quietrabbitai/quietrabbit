@@ -17,8 +17,22 @@ paths:
 The binary NEEDs libcef.so. CEF reads icudtl.dat, the V8 snapshot, the paks and
 locales/ from the directory of the libcef.so that was loaded, so they always
 travel together. A package can pass `ldd` and still be unable to start CEF.
-Verified here by file layout and `ldd` only; a packaged run is items.id=985 and
-218.
+The checks read file layout and `ldd` only; packaged runs are recorded in the
+linux-packaging rule file (items.id=985).
+
+### WebKitGTK and the zygote (items.id=985, found 2026-12-05)
+CEF's zygote is the app binary, so it loads WebKitGTK too, and CEF requires the
+zygote to have one thread. Debian 12's WebKitGTK 2.50.6-1~deb12u2 starts a
+thread from a load-time constructor (strace -k on the AppImage on Fedora 45:
+libwebkit2gtk call_init, then JavaScriptCore pas_scavenger, pthread_create).
+Both zygotes then trap at libcef.so+0x89a3cbe (CEF 156.0.8078.80) and the app
+exits at start: "Zygote process exited prematurely" or "Failed to receive hello
+message from zygote". Seen with the Debian 12 .deb on Debian 12 (the extra
+thread traced; its creator not resolved there) and with the AppImage, which
+bundles that WebKitGTK, on Fedora 45 and Garuda. Not seen with the WebKitGTK of
+Ubuntu 24.04, Fedora 45 or Garuda (2.54.4). A refused sandbox hides it, because
+no zygote starts. NOT FIXED. Untested idea: a CEF subprocess binary that does
+not link WebKitGTK.
 
 ### Staging (release builds)
 - build.rs calls cef_stage::stage() in a Linux release build. It fills the
@@ -89,8 +103,8 @@ zoom limits (the cloud-chat-pane-scale rule file, "Re-checking").
 - `target/<profile>/` holds cargo's chrome-sandbox copy, not root-owned setuid.
   If Chromium ever picked it, it would abort; the probe does not look at it.
 - A passing probe does not prove the zygote's later namespaces and seccomp
-  start. Ubuntu 24.04's AppArmor restriction is not verified: items.id=985
-  Pass B. The .deb install script and AppArmor profile are in the
+  start ("WebKitGTK and the zygote" below). On Ubuntu 24.04 the installed .deb's
+  renderers ran at seccomp 2 under the profile (items.id=985). The .deb install script and AppArmor profile are in the
   linux-packaging rule file (items.id=1002).
 - Measured on the development machine (debug build, AMD, AppArmor off,
   156.0.8078.80): renderer processes run with seccomp 2 on every thread in

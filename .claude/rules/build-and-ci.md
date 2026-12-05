@@ -304,11 +304,11 @@ installs or starts anything.
 
 ### What the dry-run packages are NOT
 Not releases, not installable products, never distributed; they leave the job
-only encrypted, for testing (above). No package from the job has been installed
-or started. Unsigned, placeholder icon, no combined
+only encrypted, for testing (above). Installed and started once, linux-dryrun-8
+(items.id=985; results in the linux-packaging rule file). Unsigned, placeholder icon, no combined
 licence notices (items.id=600). The package metadata checks and the .rpm
 rebuild (items.id=1002) first ran green on a tag in linux-dryrun-5 (run
-46584015411). That run installs and starts nothing; items.id=985 carries that.
+46584015411). The job itself installs and starts nothing.
 - SQLCIPHER AND OPENSSL are inside the app binary since items.id=1001. The
   release job also runs tests/sqlcipher_linkage.rs and
   tests/migration_on_disk_encrypted.rs in release (each must pass some tests):
@@ -318,7 +318,7 @@ rebuild (items.id=1002) first ran green on a tag in linux-dryrun-5 (run
   libsqlite3.so, which the .deb and .rpm did not carry.
 - OLLAMA LINKS: the 10 staged library links ship as identical copies, because
   the bundler copies resources by value (run 46368070809: 10 of 10 in each
-  package). That is 27.9 MB more unpacked per package; items.id=985 decides.
+  package). That is 27.9 MB more unpacked per package (ollama rule file).
 - PATCHELF ON qr-ollama: linuxdeploy sets library search paths on Ollama's
   files in the AppImage. For 34 of the 35 it logged in run 46358118928 the
   value was the one the file already had; qr-ollama has none, and patchelf
