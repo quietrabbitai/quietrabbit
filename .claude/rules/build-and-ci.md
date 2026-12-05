@@ -159,9 +159,11 @@ unconfined, for bwrap and `unshare --net`; third-party build scripts run with
 that too, which is acceptable only while the job has no secret and a read-only
 token. Debian 12's SQLCipher (3.4.1) and Node (18) are too old for the app:
 scripts/release/build_sqlcipher.sh --static builds SQLCipher and OpenSSL and
-setup-node provides Node 24. Debian's Python 3.11 runs the scripts. Nothing is
+setup-node provides Node 24. Every leg, the noble one included, builds that
+static recipe. The container's own Python runs the scripts. Nothing is
 added to the loader's path, so WebKitGTK sees Debian's own plain SQLite.
-Observed, of a 150-minute limit: about 30 minutes in runs 46358118928 and
+Observed, of a 150-minute limit, for the single debian:12 job before the legs
+were split (items.id=1010; the legs have not run in CI): about 30 minutes in runs 46358118928 and
 46368070809 (shared SQLCipher), about 45 in run 46480859592 (static; 101 s of
 it to build SQLCipher and OpenSSL, 18 minutes in the release tests).
 
