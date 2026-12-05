@@ -16,6 +16,10 @@ hidden, and checks that:
     release stage (src-tauri/resources/cef/), and the libraries are stripped;
   * the package carries no chrome-sandbox.
 
+The CEF subprocess helper (usr/bin/qr-cef-helper, items.id=1010) is checked the
+same way, and nothing it loads may be WebKitGTK or GTK: the helper exists so
+that CEF's children do not load them.
+
 An AppImage is checked twice. Its AppRun puts the package's own library
 folders first on LD_LIBRARY_PATH, which beats the binary's RUNPATH, so what
 `ldd` finds with an empty environment is not what loads when it is started.
@@ -50,6 +54,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PRODUCT = "Quiet Rabbit"
 BINARY = "usr/bin/quietrabbit"
+HELPER = "usr/bin/qr-cef-helper"
+HELPER_MUST_NOT_LOAD = re.compile(r"lib(webkit2?gtk|javascriptcoregtk|gtk-|gdk-\d)")
 RESOURCE_CEF = f"usr/lib/{PRODUCT}/cef"
 APPIMAGE_FLAT = "usr/lib"
 
@@ -258,6 +264,30 @@ def tree_bytes(tree: Path) -> int:
     return sum(p.lstat().st_size for p in tree.rglob("*") if not p.is_dir())
 
 
+def check_helper(
+    tree: Path, kind: str, manifest: dict[str, str], hidden: list[Path]
+) -> tuple[list[str], list[str]]:
+    helper = tree / HELPER
+    if not helper.is_file():
+        return [f"no {HELPER}"], []
+    problems = [] if os.access(helper, os.X_OK) else [f"{HELPER} is not executable"]
+    paths: list[tuple[str, str | None]] = [("helper", None)]
+    if kind == "appimage":
+        paths.append(("helper, AppRun library path",
+                      ":".join(f"{tree}/{d}" for d in APPRUN_LIBRARY_DIRS)))  # fmt: skip
+    for label, library_path in paths:
+        resolved, missing = parse_ldd(isolated_ldd(helper, hidden, library_path))
+        if missing:
+            problems.append(f"{label}: not found: {', '.join(missing)}")
+        found, _ = check_loaded_libcef(tree, resolved, manifest)
+        problems += [f"{label}: {p}" for p in found]
+        # The whole closure, found or not.
+        banned = sorted(n for n in {*resolved, *missing} if HELPER_MUST_NOT_LOAD.match(n))
+        if banned:
+            problems.append(f"{label} loads what it exists to keep out: {', '.join(banned)}")
+    return problems, [f"helper RUNPATH: {runpath(helper)}"]
+
+
 def check_tree(
     tree: Path, kind: str, manifest: dict[str, str], hidden: list[Path]
 ) -> tuple[list[str], list[str]]:
@@ -271,6 +301,9 @@ def check_tree(
             raise SystemExit(f"the work directory is inside a hidden folder: {directory}")
 
     notes.append(f"RUNPATH: {runpath(binary)}")
+    found, said = check_helper(tree, kind, manifest, hidden)
+    problems += found
+    notes += said
     resolved, missing = parse_ldd(isolated_ldd(binary, hidden))
     if missing:
         problems.append(f"ldd, empty environment: not found: {', '.join(missing)}")
@@ -357,6 +390,7 @@ def self_test(work: Path) -> int:
             "-o", str(base / BINARY), str(root / "src/main.c"), str(library),
             "-Wl,--enable-new-dtags", f"-Wl,-rpath,{rpath}",
         )  # fmt: skip
+        shutil.copy2(base / BINARY, base / HELPER)
         return base
 
     installed = f"$ORIGIN/../lib/{PRODUCT}/cef"
@@ -408,6 +442,31 @@ def self_test(work: Path) -> int:
     sandbox = tree("sandbox", installed)
     (sandbox / RESOURCE_CEF / "chrome-sandbox").write_text("x")
     expect("chrome-sandbox fails", sandbox, "deb", "must not ship")
+
+    without = tree("no-helper", installed)
+    (without / HELPER).unlink()
+    expect("a missing helper fails", without, "deb", f"no {HELPER}")
+
+    def helper(base: Path, rpath: str, *libraries: Path) -> None:
+        gcc(
+            "-o", str(base / HELPER), str(root / "src/main.c"), str(library),
+            "-Wl,--no-as-needed", *(str(p) for p in libraries),
+            "-Wl,--enable-new-dtags", f"-Wl,-rpath,{rpath}",
+        )  # fmt: skip
+
+    lost = tree("lost-helper", installed)
+    helper(lost, "$ORIGIN/nowhere")
+    expect("a helper that cannot resolve libcef.so fails", lost, "deb",
+           "helper: not found: libcef.so")  # fmt: skip
+
+    for name in ("libwebkit2gtk-4.1.so.0", "libjavascriptcoregtk-4.1.so.0", "libgtk-3.so.0",
+                 "libgdk-3.so.0"):  # fmt: skip
+        stub = root / "src" / name
+        (root / "src/stub.c").write_text("int stub(void) { return 0; }\n")
+        gcc("-shared", "-fPIC", f"-Wl,-soname,{name}", "-o", str(stub), str(root / "src/stub.c"))
+        linked = tree(f"helper-{name}", installed)
+        helper(linked, installed, stub)
+        expect(f"a helper that needs {name} fails", linked, "deb", "exists to keep out")
 
     # Hidden folders inside one another: a --hide inside another, or inside the
     # repo, which is always hidden. Whatever the order and repeats, each folder
