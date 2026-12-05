@@ -152,6 +152,7 @@ pub mod profile_dir;
 pub mod render;
 pub mod sandbox;
 pub mod session_hygiene;
+mod signal_removal;
 pub mod site_data;
 
 pub use bootstrap::dispatch_cef_subprocess;

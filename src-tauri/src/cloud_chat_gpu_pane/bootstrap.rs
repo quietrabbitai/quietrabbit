@@ -193,9 +193,27 @@ pub fn cef_available() -> bool {
 pub const CEF_UNAVAILABLE_MESSAGE: &str = "Cloud Chat is unavailable: the embedded browser failed \
 to start. Restart Quiet Rabbit; if it keeps happening, check the log.";
 
-/// `Ok(())` when CEF initialised, otherwise `CEF_UNAVAILABLE_MESSAGE`.
+/// Set when CEF is up but the pane host could not be installed safely
+/// (items.id=1010). Separate from `CEF_AVAILABLE`: CEF still has to be shut
+/// down and the sign-out cleanup still runs.
+static PANE_HOST_SKIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_pane_host_skipped() {
+    PANE_HOST_SKIPPED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn pane_host_skipped() -> bool {
+    PANE_HOST_SKIPPED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub const PANE_HOST_SKIPPED_MESSAGE: &str = "Cloud Chat is unavailable: Quiet Rabbit could not \
+set it up safely on this system. Check the log.";
+
+/// `Ok(())` when panes can be used, otherwise the message saying why not.
 pub fn ensure_cef_available() -> Result<(), String> {
-    if cef_available() {
+    if pane_host_skipped() {
+        Err(PANE_HOST_SKIPPED_MESSAGE.to_string())
+    } else if cef_available() {
         Ok(())
     } else {
         Err(CEF_UNAVAILABLE_MESSAGE.to_string())
@@ -528,12 +546,34 @@ mod tests {
         ));
     }
 
+    /// Held by every test that reads `ensure_cef_available`'s message, because
+    /// one of them sets the process-wide skip flag.
+    static AVAILABILITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn availability() -> std::sync::MutexGuard<'static, ()> {
+        AVAILABILITY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_skipped_pane_host_makes_the_panes_unavailable() {
+        let _guard = availability();
+        mark_pane_host_skipped();
+        let result = ensure_cef_available();
+        PANE_HOST_SKIPPED.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            result.unwrap_err(),
+            "Cloud Chat is unavailable: Quiet Rabbit could not set it up safely on this \
+             system. Check the log."
+        );
+    }
+
     /// The real `initialize_cef`. Here /proc/self/exe is the test harness,
     /// which has no probe mode, so the probe fails: the items.id=646
     /// unavailable path, reached before any CEF call.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_probe_leaves_cef_unavailable() {
+        let _guard = availability();
         let result = initialize_cef(std::path::Path::new("/nonexistent"));
         assert!(matches!(result, Err(CefInitError::SandboxUnavailable(_))));
         assert!(!cef_available());
@@ -543,6 +583,7 @@ mod tests {
     #[test]
     fn cef_is_unavailable_until_initialised() {
         // No test in this binary initialises CEF, so the default must deny.
+        let _guard = availability();
         assert!(!cef_available());
         assert_eq!(ensure_cef_available().unwrap_err(), CEF_UNAVAILABLE_MESSAGE);
     }

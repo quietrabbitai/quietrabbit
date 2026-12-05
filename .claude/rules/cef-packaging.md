@@ -58,6 +58,17 @@ start. A refused sandbox hid it, because no zygote starts.
   133 on SIGTERM, with or without the helper; without one it exits 0. A test
   artifact: do not use that call before judging a clean exit.
 
+### wry's click handlers on QR's webview (items.id=227, 1010)
+The pane host moves QR's webview, after which tauri-runtime-wry's own
+button-press and touch handlers panic on a click. They are removed first
+(signal_removal.rs): `g_signal_handler_find` by signal id, then disconnect by
+handler id. NOT `g_signal_handlers_disconnect_matched` with
+`G_SIGNAL_MATCH_ID` alone: it matches nothing before GLib 2.78 (Debian 12 has
+2.74), which crashed linux-dryrun-9's .deb there. If a handler remains, the pane
+host is not installed, the webview is not moved and the pane commands answer
+"Cloud Chat is unavailable" (bootstrap.rs `PANE_HOST_SKIPPED`). The `release_`
+tests there run against GLib 2.74 only in the debian:12 `tests` leg.
+
 ### libwayland in the AppImage (items.id=1010)
 A bundled libwayland-* stopped the CEF GPU process from getting an EGL display
 on Garuda, and WebGL was off; removing it restored hardware WebGL2 (removing

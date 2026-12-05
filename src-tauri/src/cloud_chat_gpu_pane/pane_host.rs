@@ -2126,7 +2126,8 @@ pub struct PaneHost {
 /// Neither gtk-rs nor tauri-runtime-wry ever hands back the
 /// SignalHandlerId for either handler (both connected internally, opaque
 /// to our code), so the only way to remove them is
-/// g_signal_handlers_disconnect_matched() matched by signal alone.
+/// finding each handler by signal id and disconnecting it by handler id
+/// (signal_removal.rs, items.id=1010).
 /// touch-event has no other consumer sharing it, so it comes off clean.
 /// button-press-event does NOT: wry's own (not tauri-runtime-wry's)
 /// synthetic_mouse_events.rs shares that exact signal on this exact
@@ -2139,90 +2140,30 @@ pub struct PaneHost {
 /// that shares no code path, and in particular never touches window
 /// ancestry, with undecorated_resizing.rs's crashing handler.
 ///
-/// External review caught a real gap here (2026-08-09): a bare
-/// signal-only match is a promise about how many handlers exist *right
-/// now*, on this exact wry/tauri-runtime-wry version -- not a guarantee
-/// that stays true. A future WebKitGTK version, a different Tauri
-/// plugin, or anything else that ever connects to button-press-event/
-/// touch-event on this same widget would be swept up here too, silently,
-/// with no signal anything changed. Each disconnect call's own return
-/// value (the count actually disconnected) is checked against what this
-/// comment claims above -- 2 for button-press-event, 1 for touch-event
-/// -- and logged at error level, loud enough to notice, if that ever
-/// drifts. Not a hard panic/assert: a version bump silently adding a
-/// THIRD legitimate handler here shouldn't crash the whole app on
-/// startup, but it must be impossible to miss in the logs.
-fn fix_webview_click_handlers(webview_widget: &gtk::Widget) {
-    {
-        use gtk::glib::{gobject_ffi, translate::IntoGlib};
-        let obj = webview_widget.upcast_ref::<gtk::glib::Object>();
-        let widget_gtype = obj.type_().into_glib();
-        for (signal_name, expected_count) in [(c"button-press-event", 2u32), (c"touch-event", 1u32)]
-        {
-            // SAFETY:
-            // - obj.as_ptr() is valid and the referenced GObject is
-            //   alive for this entire call: `webview_widget` (and
-            //   `obj`, an upcast reference to it) is an owned,
-            //   reference-counted GTK widget held by the caller for at
-            //   least this whole call -- it cannot be dropped or
-            //   finalized out from under these calls.
-            // - `signal_id` is guaranteed to belong to (or be
-            //   inherited by) `obj`'s own type: it comes from
-            //   g_signal_lookup(name, widget_gtype), and widget_gtype
-            //   is obj.type_() -- this object's own runtime type, not
-            //   a different/unrelated one.
-            // - Both calls happen on the correct thread for GObject/
-            //   GTK signal APIs (never thread-safe to call off the
-            //   thread that owns the main loop): this runs from
-            //   `PaneHost::install`, called from main.rs's app.run(...)
-            //   closure on tauri::RunEvent::Ready -- Tauri/tao's own
-            //   main event-loop callback, which IS the GTK main
-            //   thread on this Linux backend.
-            // - No raw pointer obtained here escapes this block: the
-            //   `*mut GObject` from obj.as_ptr() is used only as an
-            //   argument to these two FFI calls below, never stored,
-            //   returned, or captured into anything longer-lived.
-            unsafe {
-                let signal_id = gobject_ffi::g_signal_lookup(signal_name.as_ptr(), widget_gtype);
-                if signal_id == 0 {
-                    log::warn!(
-                        "cloud_chat_gpu_pane::pane_host: g_signal_lookup found no {signal_name:?} \
-                         signal on the webview widget's type -- nothing disconnected"
-                    );
-                    continue;
-                }
-                let disconnected = gobject_ffi::g_signal_handlers_disconnect_matched(
-                    obj.as_ptr(),
-                    gobject_ffi::G_SIGNAL_MATCH_ID,
-                    signal_id,
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-                if disconnected == expected_count {
-                    log::info!(
-                        "cloud_chat_gpu_pane::pane_host: disconnected {disconnected} \
-                         {signal_name:?} handler(s) from the webview widget as \
-                         expected (removing tauri-runtime-wry's undecorated-resize \
-                         crash path -- items.id=227)"
-                    );
-                } else {
-                    log::error!(
-                        "cloud_chat_gpu_pane::pane_host: EXPECTED COUNT MISMATCH disconnecting \
-                         {signal_name:?} from the webview widget -- removed \
-                         {disconnected}, expected {expected_count}. items.id=227's \
-                         blanket disconnect assumed exactly the handlers known at the \
-                         time this was written (tauri-runtime-wry 2.11.2 / wry 0.55.1) \
-                         -- a different count means either a version bump changed \
-                         what's connected here, or a new consumer (another plugin?) \
-                         now shares this signal too, and it was just silently \
-                         disconnected along with the rest. Investigate before trusting \
-                         mouse/touch input on this widget."
-                    );
-                }
-            }
-        }
+/// External review caught a real gap here (2026-08-09): removing by signal
+/// alone is a promise about how many handlers exist *right now*, on this exact
+/// wry/tauri-runtime-wry version. Anything else that connects to these signals
+/// on this widget would be swept up too, so the count removed is checked
+/// against 2 for button-press-event and 1 for touch-event and logged at error
+/// level if it drifts. A drift with nothing left connected is not fatal.
+///
+/// items.id=1010: returns `false`, with the pane host marked skipped and
+/// nothing replaced, if a handler could not be removed. The caller must then
+/// leave the webview where it is, where the handler is harmless.
+fn fix_webview_click_handlers(webview_widget: &gtk::Widget) -> bool {
+    use gtk::glib::translate::ToGlibPtr;
+    let object = webview_widget.upcast_ref::<gtk::glib::Object>();
+    // SAFETY: `webview_widget` holds a reference for the whole call, and this
+    // runs from `PaneHost::install` on the GTK main thread.
+    let clear = unsafe {
+        super::signal_removal::clear_signals(
+            object.to_glib_none().0,
+            &[(c"button-press-event", 2), (c"touch-event", 1)],
+            crate::cloud_chat_gpu_pane::bootstrap::mark_pane_host_skipped,
+        )
+    };
+    if !clear {
+        return false;
     }
     // Reimplementation of wry's synthetic_mouse_events.rs mousedown half
     // (button 8/9 back/forward -> synthesized JS `mousedown`), ported
@@ -2322,6 +2263,7 @@ fn fix_webview_click_handlers(webview_widget: &gtk::Widget) {
              reimplementation was not installed"
         );
     }
+    true
 }
 
 /// Creates the `Overlay`/`GLArea` pair `PaneHost::install` composites: the
@@ -2819,7 +2761,10 @@ impl PaneHost {
     /// project's own review-before-trusting-a-first-attempt discipline.
     /// Manual verification (see the harness) must confirm the webview is
     /// still fully interactive after this, not just that it still paints.
-    pub fn install(window: &tauri::WebviewWindow, app_handle: tauri::AppHandle) -> Self {
+    ///
+    /// items.id=1010: `None`, with the webview left where it was, if wry's
+    /// click handlers could not be removed.
+    pub fn install(window: &tauri::WebviewWindow, app_handle: tauri::AppHandle) -> Option<Self> {
         let vbox = window
             .default_vbox()
             .expect("cloud_chat_gpu_pane::pane_host: could not get main window's default_vbox");
@@ -2827,9 +2772,15 @@ impl PaneHost {
         let webview_widget = vbox.children().into_iter().next().expect(
             "cloud_chat_gpu_pane::pane_host: main window's default_vbox has no child to overlay",
         );
+        // Before the move: the handlers are only dangerous once it has moved.
+        if !fix_webview_click_handlers(&webview_widget) {
+            log::error!(
+                "cloud_chat_gpu_pane::pane_host: not installed -- Cloud Chat is unavailable \
+                 this run"
+            );
+            return None;
+        }
         vbox.remove(&webview_widget);
-
-        fix_webview_click_handlers(&webview_widget);
 
         let (overlay, glarea) = build_overlay_and_glarea(webview_widget.clone());
 
@@ -2978,12 +2929,12 @@ impl PaneHost {
             webview_widget.is_realized(), webview_widget.is_mapped(), webview_widget.get_visible(),
         );
 
-        Self {
+        Some(Self {
             glarea,
             render_state,
             manager,
             open_pane_count,
-        }
+        })
     }
 
     /// The hit layers forward positions and scroll distances in QR's webview
@@ -3641,11 +3592,15 @@ thread_local! {
 /// after the main Tauri window exists (needs `WebviewWindow::gtk_window()`/
 /// `default_vbox()`). Returns the live open-pane-count handle so main.rs's
 /// GLib timeout can read it without reaching back into the thread-local.
-pub fn install(window: &tauri::WebviewWindow, app_handle: tauri::AppHandle) -> Arc<AtomicUsize> {
-    let host = PaneHost::install(window, app_handle);
+/// `None` when the host was skipped (items.id=1010).
+pub fn install(
+    window: &tauri::WebviewWindow,
+    app_handle: tauri::AppHandle,
+) -> Option<Arc<AtomicUsize>> {
+    let host = PaneHost::install(window, app_handle)?;
     let count = host.open_pane_count();
     HOST.with(|h| *h.borrow_mut() = Some(host));
-    count
+    Some(count)
 }
 
 /// Runs `command` against the process-wide pane host. Must be called from

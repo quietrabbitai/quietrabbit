@@ -959,7 +959,8 @@ async fn async_main() {
             // bare elsewhere in this file.
             // items.id=646: no pane host is installed when CEF is unavailable.
             tauri::WindowEvent::Focused(true)
-                if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() =>
+                if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available()
+                    && !quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::pane_host_skipped() =>
             {
                 quietrabbit_lib::cloud_chat_gpu_pane::pane_host::dispatch(
                     quietrabbit_lib::cloud_chat_gpu_pane::pane_host::PaneCommand::ReassertOsFocus,
@@ -1160,12 +1161,18 @@ async fn async_main() {
                 .expect("quietrabbit: main window not found on RunEvent::Ready");
             // items.id=646: with CEF unavailable there is nothing to composite,
             // so the pane host (GLArea, wgpu) and its redraw timer are skipped.
-            if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() {
-                let open_pane_count = quietrabbit_lib::cloud_chat_gpu_pane::pane_host::install(
-                    &main_window,
-                    app_handle.clone(),
-                );
-
+            // items.id=1010: a skipped host (None) gets neither the rig hooks
+            // nor the redraw timer.
+            let open_pane_count =
+                if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() {
+                    quietrabbit_lib::cloud_chat_gpu_pane::pane_host::install(
+                        &main_window,
+                        app_handle.clone(),
+                    )
+                } else {
+                    None
+                };
+            if let Some(open_pane_count) = open_pane_count {
                 // items.id=860: debug-only rig hooks (scratch runs); absent flags change
                 // nothing. DEV-ONLY: compiled out of release builds (tests/rig_gate.rs).
                 #[cfg(debug_assertions)]
