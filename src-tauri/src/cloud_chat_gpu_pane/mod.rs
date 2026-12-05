@@ -141,6 +141,7 @@
 //!   compositing) is Linux-only.
 
 pub mod bootstrap;
+mod command_line;
 #[cfg(debug_assertions)]
 mod diag;
 pub mod gl_loader;

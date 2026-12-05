@@ -3,10 +3,19 @@ name = "quietrabbit"
 version = "0.1.0"
 edition = "2021"
 publish = false
+# Two binaries since items.id=1010; `cargo run` and `cargo tauri dev` mean this one.
+default-run = "quietrabbit"
 
 [lib]
 name = "quietrabbit_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+# The CEF subprocess helper (items.id=1010): every CEF child process runs it
+# instead of the app, so that none of them loads WebKitGTK. It must not use
+# quietrabbit_lib. tauri-cli packages it beside the app binary.
+[[bin]]
+name = "qr-cef-helper"
+path = "src/cef_helper.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
