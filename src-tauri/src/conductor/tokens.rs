@@ -45,7 +45,7 @@ pub const SYSTEM_TOKENS: [&str; 5] = [
 
 /// O(1)-equivalent membership test for a 5-element static array.
 /// Equivalent to Python's `token in SYSTEM_TOKENS`.
-pub fn is_system_token(name: &str) -> bool {
+pub fn  is_system_token(name: &str) -> bool {
     SYSTEM_TOKENS.contains(&name)
 }
 
