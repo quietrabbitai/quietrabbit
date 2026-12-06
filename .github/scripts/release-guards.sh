@@ -15,7 +15,7 @@ set -euo pipefail
 
 # Each of these stops a release tag. Whoever resolves one removes its line.
 RELEASE_BLOCKERS=(
-  "no decision yet on distributing the AppImage, which carries Debian 12's WebKitGTK (no security support since 2026-04-28, DSA-6232-1)"
+  "the AppImage's WebKit processes crash and leave core dumps on every exit (items.id=1012)"
 )
 
 # None may be set on a release build: the first drops the Privacy Filter, the
@@ -156,7 +156,7 @@ self_test() {
     "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER is set" QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1
   expect "another toolchain is refused" "$repo" "$script" linux-dryrun-1 \
     "is not rust-toolchain.toml's" CI_RUST_TOOLCHAIN=9.9.9
-  expect "a release tag meets the WebKitGTK blocker" "$repo" "$script" v1.2.3 "WebKitGTK"
+  expect "a release tag meets the AppImage exit blocker" "$repo" "$script" v1.2.3 "items.id=1012"
   expect "with no blockers it passes" "$repo" "$root/unblocked.sh" v1.2.3 ""
   expect "a release tag must match the version" "$repo" "$root/unblocked.sh" v1.2.4 "is not v1.2.3"
 
