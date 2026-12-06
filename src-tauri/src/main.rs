@@ -117,6 +117,17 @@ fn main() {
     #[cfg(target_os = "linux")]
     quietrabbit_lib::cloud_chat_gpu_pane::sandbox::dispatch_probe_mode();
 
+    // items.id=1012 U2: release builds write no core dumps (core_limit.rs for
+    // why). Before any thread or child so every process of the app inherits it.
+    // Debug builds keep their cores: coredumpctl is the dev crash signal and CI
+    // test runs capture theirs (items.id=800).
+    #[cfg(not(debug_assertions))]
+    {
+        if let Err(error) = quietrabbit_lib::core_limit::disable_core_dumps() {
+            eprintln!("quietrabbit: could not disable core dumps: {error}");
+        }
+    }
+
     // Diagnostic-only for Phase A verification -- pre-existing log:: calls
     // in this codebase (e.g. ollama_sidecar.rs) had no registered backend
     // before this, confirmed by an empty log file during the first Phase A
