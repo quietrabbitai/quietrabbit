@@ -1167,7 +1167,14 @@ async fn async_main() {
             // never dropped anyway, no DB flush/close logic exists to skip,
             // key-zeroize-on-drop already doesn't run under tao's current
             // process::exit() either). Must be the last thing this handler
-            // does.
+            // does, except the AppImage detach just below, which is the last
+            // thing BEFORE it: nothing that could read the AppImage's files
+            // may run after the detach.
+            // items.id=1012 U3: the AppImage runtime's own unmount can lose a
+            // race with systemd's stop of the service and leave a dead mount;
+            // detach it here (lazy, bounded wait, only the mount this process
+            // runs from) so the dead mount cannot happen.
+            quietrabbit_lib::appimage_mount::detach_before_exit();
             unsafe {
                 libc::_exit(0);
             }
