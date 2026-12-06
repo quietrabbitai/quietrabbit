@@ -79,6 +79,26 @@ again with the pinned plugin and runtime, failing unless nothing else changed.
 The package check fails on any libwayland-* in an AppImage. The AppImage
 therefore needs the host's libwayland.
 
+### NSS and NSPR in the AppImage (items.id=1010)
+The AppImage needs the host's NSS and NSPR. NSS loads libsoftokn3 and its other
+modules from the host by name; linux-dryrun-10 bundled libnssutil3 but no
+softokn, so on Garuda the host's softokn3 asked for NSSUTIL_3.108, which the
+bundled file lacks, and the app aborted when Cloud Chat opened
+(crypto/nss_util.cc, nss_error=-5925). repack_appimage.py removes the whole
+family (libnss3, libnssutil3, libsmime3, libnspr4, libplc4, libplds4) at any
+depth, and the package check fails if one reappears. In dry run 10's AppImage
+only libcef.so needed them from outside the family (at most NSS_3.30 and
+NSSUTIL_3.12.3).
+- A host without libnss3 or libnspr4 (libsmime3, libnssutil3, libplc4 and
+  libplds4 likewise are NEEDED): the app does not start at all. The binary needs
+  libcef.so, so the dynamic loader exits 127 before main, naming the library on
+  stderr; a desktop launch shows nothing. The CEF-unavailable path
+  (items.id=646) cannot catch it. Measured on Garuda with libnss3 and libnspr4
+  each masked.
+- libsoftokn3 missing alone (a separate package on Fedora, nss-softokn): the
+  loader is satisfied. NSS_NoDB_Init failed with it masked on Garuda; that Cloud
+  Chat would then abort the app, not report unavailable, is inference.
+
 ### Staging (release builds)
 - build.rs calls cef_stage::stage() in a Linux release build. It fills the
   gitignored src-tauri/resources/cef/: the files in cef_stage.rs (STRIPPED,

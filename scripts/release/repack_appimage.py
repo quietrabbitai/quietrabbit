@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Rebuild the bundled AppImage without libwayland.
+"""Rebuild the bundled AppImage without libwayland, NSS and NSPR.
 
 items.id=1010. A bundled libwayland-* older than the host's Mesa stops the CEF
 GPU process from getting an EGL display, and Cloud Chat then has no WebGL
 (measured with the Debian 12 libraries on a Garuda host). The AppImage must use
-the host's. linuxdeploy offers the bundler no exclusion: the pinned one ignores
+the host's.
+
+NSS and NSPR: NSS loads its softoken and other modules from the HOST at run time,
+and a newer host module does not load against an older bundled libnssutil3, which
+aborts the app when Cloud Chat starts. The whole family must be the host's.
+
+linuxdeploy offers the bundler no exclusion: the pinned one ignores
 LINUXDEPLOY_EXCLUDED_LIBRARIES (tried), and tauri-cli passes no option. So the
 image is unpacked, the files removed, and packed again with the SAME pinned
 plugin and runtime the bundler used.
@@ -26,6 +32,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -42,10 +49,20 @@ class RepackError(Exception):
     pass
 
 
+NSS_FAMILY = ("libnss3", "libnssutil3", "libsmime3", "libnspr4", "libplc4", "libplds4")
+# What must not be in the package: group name -> pattern on the file name.
+# scripts/cef/check_package.py holds the same two groups.
+GROUPS = {
+    "libwayland": re.compile(r"libwayland-"),
+    "NSS or NSPR": re.compile(rf"(?:{'|'.join(NSS_FAMILY)})\.so(?:\.|$)"),
+}
+
+
 def removed(relative: str) -> bool:
-    """libwayland-client, -cursor, -egl, -server, at any depth. Not GTK's
-    im-wayland.so, which is no copy of the system's library."""
-    return Path(relative).name.startswith("libwayland-")
+    """libwayland-* and the NSS family, at any depth. Not GTK's im-wayland.so,
+    which is no copy of the system's library."""
+    name = Path(relative).name
+    return any(pattern.match(name) for pattern in GROUPS.values())
 
 
 def sha256(path: Path) -> str:
@@ -114,9 +131,10 @@ def repack(package: Path, work: Path, tools: Path, manifest: Path, packer=pack) 
     tree = extract(package, scratch / "old")
     before = entries(tree)
     doomed = sorted(r for r, e in before.items() if removed(r) and e[0] != "dir")
-    if not doomed:
-        # The bundler stopped adding it, or the pattern is wrong: look.
-        raise RepackError("the AppImage holds no libwayland file to remove")
+    for group, pattern in GROUPS.items():
+        if not any(pattern.match(Path(r).name) for r in doomed):
+            # The bundler stopped adding it, or the pattern is wrong: look.
+            raise RepackError(f"the AppImage holds no {group} file to remove")
     for relative in doomed:
         (tree / relative).unlink()
 
@@ -162,12 +180,20 @@ def self_test(work: Path) -> int:
         output.write_bytes(header.encode() + archive.read_bytes())
         archive.unlink()
 
-    def source(name: str, wayland: bool) -> Path:
+    nss = [f"usr/lib/{n}.so" for n in NSS_FAMILY] + ["usr/lib/x/y/libnss3.so.1"]
+    wayland_files = ["usr/lib/libwayland-client.so.0", "usr/lib/libwayland-egl.so.1"]
+    # Same beginnings as the family; none of them is in it.
+    kept = ["usr/lib/libnss_files.so.2", "usr/lib/libnssckbi.so", "usr/lib/libplc4extra.so"]
+
+    def source(name: str, wayland: bool, with_nss: bool = True) -> Path:
         tree = root / f"{name}-tree"
         (tree / "usr/lib").mkdir(parents=True)
         (tree / "usr/lib/libkeep.so.0").write_text("keep")
         (tree / "usr/lib/im-wayland.so").write_text("a GTK module")
         (tree / "AppRun").symlink_to("usr/lib/libkeep.so.0")
+        (tree / "usr/lib/x/y").mkdir(parents=True)
+        for relative in kept + (nss if with_nss else []):
+            (tree / relative).write_text(relative)
         if wayland:
             (tree / "usr/lib/libwayland-client.so.0").write_text("wayland")
             (tree / "usr/lib/libwayland-egl.so.1").symlink_to("libwayland-client.so.0")
@@ -203,8 +229,8 @@ def self_test(work: Path) -> int:
             left = entries(extract(package, Path(tempfile.mkdtemp(dir=root)) / "out"))
             ok = (
                 not said
-                and gone == ["usr/lib/libwayland-client.so.0", "usr/lib/libwayland-egl.so.1"]
-                and "usr/lib/im-wayland.so" in left
+                and gone == sorted(wayland_files + nss)
+                and all(r in left for r in ["usr/lib/im-wayland.so", *kept])
                 and not any(removed(r) for r in left)
             )
         else:
@@ -212,8 +238,9 @@ def self_test(work: Path) -> int:
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {label}" + ("" if ok else f": {said or gone}"))
 
-    expect("libwayland is removed and the rest kept", source("good", True), good, None)
+    expect("libwayland and the NSS family are removed and the rest kept", source("good", True), good, None)
     expect("an image without libwayland is refused", source("none", False), good, "no libwayland")
+    expect("an image without NSS is refused", source("no-nss", True, False), good, "no NSS or NSPR")
     expect("a packer that loses a file is refused", source("loses", True), loses, "differs")
     expect("a changed permission is refused", source("mode", True), changes_mode, "differs")
     expect("a packer that writes nothing is refused", source("empty", True), nothing, "no AppImage")

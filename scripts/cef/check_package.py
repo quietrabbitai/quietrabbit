@@ -72,6 +72,10 @@ DATA = (
 )
 REQUIRED_LOCALE = "locales/en-US.pak"
 MUST_NOT_SHIP = ("chrome-sandbox",)
+# The host's in an AppImage (repack_appimage.py removes the same two groups).
+APPIMAGE_HOST_LIBRARIES = re.compile(
+    r"libwayland-|(?:libnss3|libnssutil3|libsmime3|libnspr4|libplc4|libplds4)\.so(?:\.|$)"
+)
 # The folders the AppImage's AppRun puts on LD_LIBRARY_PATH, in its order
 # (read from the strings of the AppRun binary the bundler downloads).
 APPRUN_LIBRARY_DIRS = (
@@ -322,8 +326,13 @@ def check_tree(
             notes.append(f"loaded under AppRun's library path: {where}")
 
     if kind == "appimage":
-        # items.id=1010: a bundled one breaks the host's Mesa (repack_appimage.py).
-        problems += [f"must not ship: {p.relative_to(tree)}" for p in sorted(tree.rglob("libwayland-*"))]
+        # items.id=1010 (repack_appimage.py): a bundled libwayland breaks the
+        # host's Mesa; bundled NSS or NSPR clashes with the host's NSS modules.
+        problems += [
+            f"must not ship: {p.relative_to(tree)}"
+            for p in sorted(tree.rglob("*"))
+            if APPIMAGE_HOST_LIBRARIES.match(p.name)
+        ]
 
     expected_dirs = [APPIMAGE_FLAT, RESOURCE_CEF] if kind == "appimage" else [RESOURCE_CEF]
     if loaded is not None and inside(loaded, tree):
@@ -448,6 +457,14 @@ def self_test(work: Path) -> int:
     (wayland / "usr/lib/libwayland-client.so.0").write_text("x")
     expect("libwayland in an AppImage fails", wayland, "appimage",
            "must not ship: usr/lib/libwayland-client.so.0")  # fmt: skip
+
+    for name in ("libnss3", "libnssutil3", "libsmime3", "libnspr4", "libplc4", "libplds4"):
+        nss = tree(f"nss-{name}", "$ORIGIN/../lib")
+        shutil.copytree(stage, nss / "usr/lib", dirs_exist_ok=True)
+        (nss / "usr/lib/deep").mkdir()
+        (nss / f"usr/lib/deep/{name}.so").write_text("x")
+        expect(f"{name} in an AppImage fails", nss, "appimage",
+               f"must not ship: usr/lib/deep/{name}.so")  # fmt: skip
 
     sandbox = tree("sandbox", installed)
     (sandbox / RESOURCE_CEF / "chrome-sandbox").write_text("x")

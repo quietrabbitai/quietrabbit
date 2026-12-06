@@ -162,11 +162,14 @@ Since then (items.id=1010) CEF's children run /usr/bin/qr-cef-helper and the
 AppImage is built in ubuntu:24.04 (glibc floor 2.39: it no longer runs on
 Debian 12) and repacked without libwayland. No release-job package with these
 changes has been installed or started.
+- linux-dryrun-10 was installed and run (items.id=1010 Pass B); its AppImage
+  crashed on opening Cloud Chat over bundled NSS. Since then the AppImage ships
+  no NSS or NSPR and needs the host's (cef-packaging, "NSS and NSPR").
 - The AppArmor profile attaches to /usr/bin/quietrabbit; that its permission
   reaches the helper by inheritance is NOT VERIFIED on Ubuntu 24.04.
 
 NOT VERIFIED: Ubuntu 22.04 and Debian 13; Fedora before 45, openSUSE and RHEL;
-NSS modules and TLS in an AppImage's Cloud Chat (no run reached it); the pane on
+NSS modules and TLS in an AppImage's Cloud Chat (no run has passed); the pane on
 Wayland under AppRun's GDK_BACKEND=x11; the desktop entry's window matching
 (StartupWMClass) and the icon (items.id=654); `rpm -qf` of the mapped libraries
 was not completed on Fedora 45 (dnf pulled the dependencies and the app ran).
