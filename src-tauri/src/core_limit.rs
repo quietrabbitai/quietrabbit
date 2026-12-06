@@ -1,7 +1,7 @@
 // src-tauri/src/core_limit.rs
 //
-// items.id=1012 U2: no core dumps from a release build of the app or the
-// processes it starts.
+// items.id=1012 U2: no core file is stored for a release build of the app or
+// the processes it starts.
 //
 // A core dump of the process that renders QR's UI holds readable UI text
 // (verified in items.id=1012: a marker string from the login screen was found
@@ -13,9 +13,15 @@
 // RLIMIT_CORE is set to 0, soft AND hard, so nothing started later can raise
 // it, and it is inherited by every child: CEF's helpers, WebKit's processes
 // and the sidecar. main.rs calls this ONLY in release builds
-// (cfg(not(debug_assertions))): dev runs keep their cores because coredumpctl
-// is the dev crash signal, and CI test runs keep theirs (items.id=800).
+// (cfg(not(debug_assertions))): dev runs keep their cores, which hold the
+// backtrace coredumpctl shows, and CI test runs keep theirs (items.id=800).
 // The pattern is doc_parse.rs's set_limit.
+//
+// What the limit does NOT do: hide a crash. The kernel still hands the crash
+// to the system's handler. Verified on Garuda with systemd-coredump: it logs
+// "Resource limits disable core dumping" and coredumpctl lists the signal with
+// COREFILE none (no backtrace). NOT verified: apport, abrt, or a plain
+// core_pattern file (a plain file is not written at limit 0).
 
 use std::io;
 

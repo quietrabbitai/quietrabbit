@@ -201,9 +201,13 @@ connected" until reboot). Three units fix it, all in main.rs's RunEvent::Exit:
 - webkit_children.rs: SIGTERM the app's WebKit children, wait up to 3 s, SIGKILL,
   wait 1 s; logs "webkit_children: found N, sent SIGKILL to M, still running K".
 - core_limit.rs: RLIMIT_CORE 0/0 at the start of main, release builds only
-  (dev and test runs keep cores, items.id=800). Release builds therefore leave no
-  dump whatever happens, so coredumpctl or journal SIGBUS checks prove nothing
-  there: check process and mount state.
+  (dev and test runs keep cores, items.id=800). The limit means no core is
+  STORED, not that a crash goes unrecorded: the kernel still hands it to the
+  handler. Verified on Garuda with systemd-coredump: it logs "Resource limits
+  disable core dumping" and coredumpctl lists the signal with COREFILE none (no
+  backtrace). So coredumpctl and journal checks for a SIGBUS or SIGTRAP remain
+  valid on release builds. NOT verified: apport, abrt, a plain core_pattern file
+  (nothing is written at limit 0).
 - appimage_mount.rs, after remove_run_dir() and just before _exit(0): lazy
   `fusermount3|fusermount -u -z` of the AppImage's own mount, then remove_dir.
   Acts only if the running exe is under the canonical APPDIR and that is a FUSE
@@ -214,6 +218,15 @@ KillMode 12/12 clean on Garuda, shell 3/3, kioclient5 3/3, Fedora 45 guest 8/8;
 app, helpers and mount gone about 1.6 to 1.8 s after SIGTERM; no stale mount or
 leftover /tmp/.mount_* directory; core limit 0/0 on the app, WebKit and CEF
 helpers and qr-ollama; a foreign mount survived a run that was not its own.
+coredumpctl lists no WebKit SIGBUS since dry run 13's AppImage first ran (the
+old ones, 00:21 EST, are dry run 11's). The only QR entry in that window is a
+SIGTRAP from the ownership negative test's first attempt, run from the wrong
+working directory (extracted binary, not through AppRun): CEF could not spawn
+"././/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess" (relative path,
+needs cwd=$APPDIR/usr), and a fatal glib log trapped. A test artifact, not the
+product's launch path. The retry from usr/ without LD_LIBRARY_PATH also lacked
+working WebKit helpers (libicudata.so.74 not found), so that test proved only
+the ownership guard.
 Limit: the in-app detach does not cover an exit that skips it: SIGKILL or a
 crash, abort_startup's _exit(1), and a second instance's exit. items.id=1013 is
 the queued fix. A leftover-process check must match the WebKit names too.
