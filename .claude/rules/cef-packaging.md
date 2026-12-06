@@ -251,11 +251,15 @@ its parent's does too. It keeps --type=zygote; --type=gpu-process never appears
   second is also on the refused list, so without it this check always fails.
   Both were the only hits in a scan of the app's child processes with no pane
   open.
-- c. On a run with a hardware GPU: CDP SystemInfo.getInfo reports featureStatus
-  webgl and webgl2 enabled, and glRenderer is not empty, Disabled, SwiftShader
-  or llvmpipe (on the development machine it contains "ANGLE (AMD" and "AMD
-  Radeon RX 6600"). This catches a GPU process that is sandboxed only because
-  GL was dropped. A VM without a GPU must say that it cannot assert this.
+- c. On a run with a hardware GPU: in the pane page, over CDP, create a webgl2
+  context and read its renderer (WEBGL_debug_renderer_info,
+  UNMASKED_RENDERER_WEBGL). The context must exist and the string must name the
+  real GPU, never empty, Disabled, SwiftShader or llvmpipe (on the development
+  machine it contains "ANGLE (AMD" and "AMD Radeon RX 6600"). This catches a GPU
+  process that is sandboxed only because GL was dropped. CEF 156's
+  SystemInfo.getInfo featureStatus has no webgl2 key (items.id=1010), so it is
+  not the test. The Fedora guest has no GPU: "not assertable" there, and a VM
+  without a GPU must say so.
 - d. The GPU process's seccomp value: recorded and printed on each run, with no
   pass or fail. 2 with c passing means the process is sandboxed on that setup:
   report it, because decisions.id=986 is then to be revisited.

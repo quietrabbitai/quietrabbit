@@ -160,16 +160,47 @@ libraries, which do not run on these systems):
 
 Since then (items.id=1010) CEF's children run /usr/bin/qr-cef-helper and the
 AppImage is built in ubuntu:24.04 (glibc floor 2.39: it no longer runs on
-Debian 12) and repacked without libwayland. No release-job package with these
-changes has been installed or started.
+Debian 12) and repacked without libwayland.
 - linux-dryrun-10 was installed and run (items.id=1010 Pass B); its AppImage
   crashed on opening Cloud Chat over bundled NSS. Since then the AppImage ships
   no NSS or NSPR and needs the host's (cef-packaging, "NSS and NSPR").
 - The AppArmor profile attaches to /usr/bin/quietrabbit; that its permission
   reaches the helper by inheritance is NOT VERIFIED on Ubuntu 24.04.
 
+- linux-dryrun-11's AppImage passed (items.id=1010, Garuda and Fedora 45):
+  Cloud Chat loads with the host's NSS and TLS 1.3 in the pane, also under
+  AppRun's GDK_BACKEND=x11 on a Wayland session (Garuda; clicks inside the pane
+  were not exercised); renderers seccomp 2; no outside traffic when idle. On
+  Ubuntu 24.04 (cloud image, Xvfb) Cloud Chat is still refused.
+
+### What the AppImage needs from the host (items.id=1010, linux-dryrun-11)
+- glibc 2.39 or newer; libstdc++ GLIBCXX_3.4.30 and CXXABI_1.3.11; GCC_4.2.0;
+  NSS_3.30 and NSSUTIL_3.12.3 or newer.
+- Libraries its ELF files NEED and it does not ship: ld-linux-x86-64.so.2,
+  libc.so.6, libm.so.6, libdl.so.2, libpthread.so.0, libresolv.so.2,
+  libgcc_s.so.1, libstdc++.so.6, libz.so.1, libexpat.so.1, libcom_err.so.2,
+  libgmp.so.10, libgpg-error.so.0, libnss3.so, libnssutil3.so, libsmime3.so,
+  libnspr4.so, libasound.so.2, libEGL.so.1, libGL.so.1, libgbm.so.1,
+  libdrm.so.2, libX11.so.6, libX11-xcb.so.1, libxcb.so.1,
+  libwayland-client.so.0, libwayland-cursor.so.0, libwayland-egl.so.1,
+  libwayland-server.so.0, libfontconfig.so.1, libfreetype.so.6,
+  libfribidi.so.0, libharfbuzz.so.0.
+- Loaded by name: NSS's softokn and freebl; libGLESv2 (dry run 10's AppImage
+  aborted without it on a minimal Fedora). Not a complete audit of dlopen.
+- FUSE (fusermount), or extract-and-run; user namespaces for Cloud Chat.
+- Clean cloud images lack some of these (Fedora 45 without NSS and NSPR: exit
+  127, "libnspr4.so: cannot open shared object file").
+
+### Core dumps when the AppImage exits (items.id=1012, open)
+On every exit of the FUSE-mounted AppImage the bundled WebKitNetworkProcess and
+WebKitWebProcess die with SIGBUS 1 to 12 seconds after the app, leaving core
+dumps (Garuda and Fedora 45; dry run 10's AppImage too). An extract-and-run exit
+left none. Inference: the AppImage unmounts while they still run. Launches were
+through systemd-run; a desktop launch was not tested. A leftover-process check
+must match the WebKit names too. Release tags are blocked on this
+(release-guards.sh).
+
 NOT VERIFIED: Ubuntu 22.04 and Debian 13; Fedora before 45, openSUSE and RHEL;
-NSS modules and TLS in an AppImage's Cloud Chat (no run has passed); the pane on
-Wayland under AppRun's GDK_BACKEND=x11; the desktop entry's window matching
+the desktop entry's window matching
 (StartupWMClass) and the icon (items.id=654); `rpm -qf` of the mapped libraries
 was not completed on Fedora 45 (dnf pulled the dependencies and the app ran).

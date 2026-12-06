@@ -261,11 +261,10 @@ unset, CI_RUST_TOOLCHAIN equal to
 rust-toolchain.toml. A release tag also: `v` + the version in tauri.conf.json,
 a non-empty bundle.icon (items.id=654; a dry run passes the placeholder with
 --config for that run), and an empty RELEASE_BLOCKERS list in the script. It
-holds the decision on distributing the AppImage with Debian
-12's WebKitGTK (no security support since 2026-04-28, DSA-6232-1). A blocker is
-removed by the change that resolves it (for WebKitGTK, once the decision is
-recorded). The self-test expects the WebKitGTK line, so
-removing it means changing its case in the same commit.
+holds the AppImage's core dumps on exit
+(items.id=1012; linux-packaging rule file). A blocker is removed by the change
+that resolves it. The self-test expects the items.id=1012 line, so removing it
+means changing its case in the same commit.
 `release-guards.sh self-test` runs locally. No release tag has been tried.
 
 ### AppImage tools and offline bundling
