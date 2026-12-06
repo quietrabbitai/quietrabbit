@@ -2266,6 +2266,10 @@ pub async fn save_ingested_output(
 /// outputs_fts trigger fires on this UPDATE same as any other, so the row
 /// becomes FTS5-searchable with no extra work here. The `source` guard
 /// mirrors bump_ingested_document_version's own guard below.
+///
+/// A deleted row is left alone (items.id=643, decisions.id=859): OCR can
+/// finish after the user deleted the document, and its text must not come
+/// back. Matching no row is Ok.
 pub async fn backfill_ingested_content(
     user_id: &str,
     persona_id: &str,
@@ -2279,7 +2283,7 @@ pub async fn backfill_ingested_content(
     sqlx::query(
         "UPDATE outputs
          SET content = ?, updated_at = ?
-         WHERE id = ? AND source = 'external_ingested'",
+         WHERE id = ? AND source = 'external_ingested' AND deleted_at IS NULL",
     )
     .bind(content)
     .bind(&timestamp)

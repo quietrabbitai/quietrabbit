@@ -597,6 +597,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ocr_write_back_after_a_delete_restores_no_text() {
+        let _root = DataRoot::new().await;
+        let id = store(FOCUS, "a reply").await;
+        delete(&id).await.unwrap();
+
+        output_store::backfill_ingested_content(USER, PERSONA, &kh(), &id, "text read late")
+            .await
+            .expect("matching no row is Ok");
+
+        let mut c = conn().await;
+        let content: String = sqlx::query_scalar("SELECT content FROM outputs WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(content, "");
+    }
+
+    #[tokio::test]
     async fn two_replies_each_have_their_own_handle() {
         let _root = DataRoot::new().await;
         let a = store(FOCUS, "first").await;
