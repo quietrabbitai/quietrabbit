@@ -20,6 +20,8 @@
 // status column (decisions.id=421) -- deletion is an audit/visibility fact
 // layered on top of, not a value within, the lifecycle enum. See
 // delete_output_conn's own doc comment for the full reasoning.
+//   4. After the commit, remove the document's encrypted blob directory
+//      (decisions.id=859). 1 and 3 are one transaction.
 // Row is never hard-deleted — audit record preserved permanently.
 // deep_purge parameter accepted but not implemented — Some(true) returns
 // Err("deep_purge_not_implemented"). See delete_output's own doc comment.
@@ -32,6 +34,7 @@ use crate::persistence::savepoint::rollback_to_and_release;
 use std::path::PathBuf;
 
 use sqlx::ConnectOptions;
+use sqlx::Connection;
 use sqlx::Row;
 use sqlx::SqliteConnection;
 use thiserror::Error;
@@ -1018,6 +1021,10 @@ pub async fn find_predecessor(
 /// mutates status. The row's status at time of delete is left exactly as it
 /// was.
 ///
+/// 1 and 3 run in one transaction: both commit or neither does
+/// (items.id=643). Returns whether a row with this id exists, which is what
+/// permits delete_output to remove files for it.
+///
 /// Row is never hard-deleted — audit record preserved permanently. Both
 /// UPDATEs are unconditional on id match; deleting an already-deleted or
 /// nonexistent id is a no-op (0 rows affected), not an error — matches the
@@ -1026,25 +1033,36 @@ pub async fn find_predecessor(
 async fn delete_output_conn(
     conn: &mut SqliteConnection,
     output_id: &str,
-) -> Result<(), OutputStoreError> {
+) -> Result<bool, OutputStoreError> {
     let timestamp = crate::providers::utils::now();
+    // Dropped without commit on any error below, which rolls back.
+    let mut tx = conn.begin().await?;
 
     sqlx::query("UPDATE outputs SET content = '' WHERE id = ?")
         .bind(output_id)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
 
-    sqlx::query("UPDATE outputs SET deleted_at = ?, updated_at = ? WHERE id = ?")
+    let marked = sqlx::query("UPDATE outputs SET deleted_at = ?, updated_at = ? WHERE id = ?")
         .bind(&timestamp)
         .bind(&timestamp)
         .bind(output_id)
-        .execute(&mut *conn)
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
 
-    Ok(())
+    tx.commit().await?;
+    Ok(marked > 0)
 }
 
 /// Delete an output (items.id=91, part 2).
+///
+/// Delete is the irreversible stage (decisions.id=859): once the row change has
+/// committed, the document's whole blob directory (every version) is removed.
+/// A removal that fails is logged and does not fail the delete; deleting the
+/// same id again retries it. Files are removed only for an id that has a row:
+/// `output_id` comes from the caller and is joined into a path, so an empty or
+/// made-up id must never reach the removal.
 ///
 /// deep_purge: accepted for Tauri command-contract stability but NOT
 /// implemented. Passing Some(true) returns Err("deep_purge_not_implemented")
@@ -1072,7 +1090,14 @@ pub async fn delete_output(
     }
 
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
-    delete_output_conn(&mut conn, output_id).await
+    if delete_output_conn(&mut conn, output_id).await?
+        && crate::persistence::ingest_blob::remove_output_blobs(user_id, persona_id, output_id)
+            .await
+            .is_err()
+    {
+        log::warn!("output_store: a deleted document's stored files were not removed");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2625,6 +2650,30 @@ mod tests {
         let deleted_at: Option<String> = row.try_get("deleted_at").unwrap();
         assert_eq!(content, "", "content must be zeroed");
         assert!(deleted_at.is_some(), "deleted_at must be set");
+    }
+
+    #[tokio::test]
+    async fn delete_output_conn_changes_nothing_when_the_second_update_fails() {
+        let mut conn = test_db().await;
+        let output_id = seed_output(&mut conn, "sensitive output text").await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_delete_mark BEFORE UPDATE OF deleted_at ON outputs
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        assert!(delete_output_conn(&mut conn, &output_id).await.is_err());
+
+        let (content, deleted_at): (String, Option<String>) =
+            sqlx::query_as("SELECT content, deleted_at FROM outputs WHERE id = ?")
+                .bind(&output_id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(content, "sensitive output text");
+        assert!(deleted_at.is_none());
     }
 
     #[tokio::test]

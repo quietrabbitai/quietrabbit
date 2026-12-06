@@ -535,6 +535,67 @@ mod tests {
         ));
     }
 
+    // -- delete removes the bytes (items.id=643, decisions.id=859) -------------
+
+    fn blob_dir(id: &str) -> std::path::PathBuf {
+        let mut path = ingest_blob::ingest_blob_path(USER, PERSONA, id, 1);
+        path.pop();
+        path
+    }
+
+    async fn delete(id: &str) -> Result<(), output_store::OutputStoreError> {
+        output_store::delete_output(USER, PERSONA, &kh(), id, None).await
+    }
+
+    #[tokio::test]
+    async fn a_delete_removes_every_blob_of_that_output_and_only_that_one() {
+        let _root = DataRoot::new().await;
+        let gone = store(FOCUS, "first").await;
+        let kept = store(FOCUS, "second").await;
+        // A later version and an interrupted write beside version 1.
+        std::fs::write(blob_dir(&gone).join("v2.enc"), b"x").unwrap();
+        std::fs::write(blob_dir(&gone).join("v2.enc.tmp"), b"x").unwrap();
+
+        delete(&gone).await.unwrap();
+        assert!(!blob_dir(&gone).exists());
+        assert!(blob_dir(&kept).join("v1.enc").exists());
+
+        delete(&gone).await.expect("deleting twice is Ok");
+    }
+
+    /// The id is joined into a path: "" would name the whole
+    /// ingested_documents directory and ".." the persona's own.
+    #[tokio::test]
+    async fn a_delete_of_an_id_with_no_row_removes_no_files() {
+        let _root = DataRoot::new().await;
+        let kept = store(FOCUS, "a reply").await;
+        for id in ["", ".", "..", "no-such-id"] {
+            delete(id).await.expect("a no-op, not an error");
+        }
+        assert!(blob_dir(&kept).join("v1.enc").exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_does_not_fail_the_delete_and_a_repeat_retries() {
+        let _root = DataRoot::new().await;
+        let id = store(FOCUS, "a reply").await;
+        // A plain file where the directory belongs: remove_dir_all refuses it.
+        let dir = blob_dir(&id);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+
+        delete(&id).await.expect("the row change stands");
+        assert!(dir.exists());
+        let mut c = conn().await;
+        assert!(list_draft_ids(&mut c, FOCUS).await.unwrap().is_empty());
+
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("v1.enc"), b"x").unwrap();
+        delete(&id).await.unwrap();
+        assert!(!dir.exists());
+    }
+
     #[tokio::test]
     async fn two_replies_each_have_their_own_handle() {
         let _root = DataRoot::new().await;

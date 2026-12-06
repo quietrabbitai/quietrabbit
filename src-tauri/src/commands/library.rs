@@ -9,9 +9,9 @@
 //   filters, joined through focus_runs.
 // get_output: wired to output_store::get_output().
 // delete_output: wired to output_store::delete_output() (items.id=91 part 2,
-//   complete 2026-07-26). Soft-delete only -- see output_store::delete_output
-//   for the deletion sequence and deep_purge's deliberately-unimplemented
-//   status.
+//   complete 2026-07-26). The row is soft-deleted and its blob files are
+//   removed -- see output_store::delete_output for the deletion sequence and
+//   deep_purge's deliberately-unimplemented status.
 //
 // Focus profile visibility enforcement (items.id=230, fixed 2026-08-09):
 //   list_outputs/get_output now enforce focus_settings.focus_profile
@@ -329,8 +329,9 @@ pub async fn get_predecessor(
 }
 
 /// Deletes an output (items.id=91, part 2, complete 2026-07-26). Soft-delete
-/// only -- content is zeroed and status set to 'deleted'; the row is never
-/// hard-deleted (architecture Section 3.4, output_store::delete_output).
+/// only for the row -- content is zeroed and deleted_at set; the row is never
+/// hard-deleted (architecture Section 3.4). The document's encrypted blobs are
+/// removed from disk (decisions.id=859, output_store::delete_output).
 ///
 /// deep_purge: accepted for command-contract stability but NOT implemented.
 /// Passing Some(true) returns Err("deep_purge_not_implemented"). See
