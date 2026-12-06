@@ -14,8 +14,8 @@
 set -euo pipefail
 
 # Each of these stops a release tag. Whoever resolves one removes its line.
+# Empty now: items.id=1012, the last one, is resolved (linux-packaging rule file).
 RELEASE_BLOCKERS=(
-  "the AppImage's WebKit processes crash and leave core dumps on every exit (items.id=1012)"
 )
 
 # None may be set on a release build: the first drops the Privacy Filter, the
@@ -90,8 +90,10 @@ self_test() {
   root=$(mktemp -d)
   # shellcheck disable=SC2064 # expanded now, while root is in scope
   trap "rm -rf '$root'" EXIT
-  # The same script with the blocker list emptied, to see a release tag pass.
+  # The same script with the blocker list emptied, to see a release tag pass,
+  # and with a made-up blocker, to see a non-empty list stop one.
   sed '/^RELEASE_BLOCKERS=($/,/^)$/c\RELEASE_BLOCKERS=()' "$script" >"$root/unblocked.sh"
+  sed '/^RELEASE_BLOCKERS=($/,/^)$/c\RELEASE_BLOCKERS=("a made-up blocker (self-test)")' "$script" >"$root/blocked.sh"
 
   # make_repo <dir> <icon list>: one commit, which origin/main also names.
   make_repo() {
@@ -156,7 +158,10 @@ self_test() {
     "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER is set" QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1
   expect "another toolchain is refused" "$repo" "$script" linux-dryrun-1 \
     "is not rust-toolchain.toml's" CI_RUST_TOOLCHAIN=9.9.9
-  expect "a release tag meets the AppImage exit blocker" "$repo" "$script" v1.2.3 "items.id=1012"
+  expect "a non-empty blocker list stops a release tag" "$repo" "$root/blocked.sh" v1.2.3 \
+    "release blocked: a made-up blocker (self-test)"
+  expect "a non-empty blocker list does not stop a dry run" "$repo" "$root/blocked.sh" linux-dryrun-1 ""
+  expect "the shipped script lists no blockers" "$repo" "$script" v1.2.3 ""
   expect "with no blockers it passes" "$repo" "$root/unblocked.sh" v1.2.3 ""
   expect "a release tag must match the version" "$repo" "$root/unblocked.sh" v1.2.4 "is not v1.2.3"
 

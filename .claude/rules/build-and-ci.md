@@ -260,11 +260,10 @@ PRIVACY_FILTER_BACKEND_DIR_DEV and QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER
 unset, CI_RUST_TOOLCHAIN equal to
 rust-toolchain.toml. A release tag also: `v` + the version in tauri.conf.json,
 a non-empty bundle.icon (items.id=654; a dry run passes the placeholder with
---config for that run), and an empty RELEASE_BLOCKERS list in the script. It
-holds the AppImage's core dumps on exit
-(items.id=1012; linux-packaging rule file). A blocker is removed by the change
-that resolves it. The self-test expects the items.id=1012 line, so removing it
-means changing its case in the same commit.
+--config for that run), and an empty RELEASE_BLOCKERS list in the script (empty
+now). A blocker is removed by the change that resolves it. The self-test injects
+a made-up blocker to prove a non-empty list stops a release tag, and checks the
+shipped list is empty.
 `release-guards.sh self-test` runs locally. No release tag has been tried.
 
 ### AppImage tools and offline bundling

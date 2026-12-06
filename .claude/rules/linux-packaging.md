@@ -191,14 +191,33 @@ Debian 12) and repacked without libwayland.
 - Clean cloud images lack some of these (Fedora 45 without NSS and NSPR: exit
   127, "libnspr4.so: cannot open shared object file").
 
-### Core dumps when the AppImage exits (items.id=1012, open)
-On every exit of the FUSE-mounted AppImage the bundled WebKitNetworkProcess and
-WebKitWebProcess die with SIGBUS 1 to 12 seconds after the app, leaving core
-dumps (Garuda and Fedora 45; dry run 10's AppImage too). An extract-and-run exit
-left none. Inference: the AppImage unmounts while they still run. Launches were
-through systemd-run; a desktop launch was not tested. A leftover-process check
-must match the WebKit names too. Release tags are blocked on this
-(release-guards.sh).
+### The AppImage's exit (items.id=1012, resolved)
+Cause: the FUSE-mounted AppImage unmounted while the bundled WebKit helpers
+(WebKitWebProcess, WebKitNetworkProcess, WebKitGPUProcess) still ran from its
+pages, so they died with SIGBUS and left core dumps. A second fault: a systemd
+service stop (KillMode=control-group) SIGTERMs the FUSE server too, and its race
+with the runtime's own SIGTERM left a dead mount ("Transport endpoint is not
+connected" until reboot). Three units fix it, all in main.rs's RunEvent::Exit:
+- webkit_children.rs: SIGTERM the app's WebKit children, wait up to 3 s, SIGKILL,
+  wait 1 s; logs "webkit_children: found N, sent SIGKILL to M, still running K".
+- core_limit.rs: RLIMIT_CORE 0/0 at the start of main, release builds only
+  (dev and test runs keep cores, items.id=800). Release builds therefore leave no
+  dump whatever happens, so coredumpctl or journal SIGBUS checks prove nothing
+  there: check process and mount state.
+- appimage_mount.rs, after remove_run_dir() and just before _exit(0): lazy
+  `fusermount3|fusermount -u -z` of the AppImage's own mount, then remove_dir.
+  Acts only if the running exe is under the canonical APPDIR and that is a FUSE
+  mount point in /proc/self/mountinfo (logs "Detached" or "NotAnAppImageMount");
+  skips PATH entries under APPDIR; 1 s limit; LD_* cleared for the tool.
+Measured on the CI-built dry-run 13 AppImage (4303ddc): systemd-run with default
+KillMode 12/12 clean on Garuda, shell 3/3, kioclient5 3/3, Fedora 45 guest 8/8;
+app, helpers and mount gone about 1.6 to 1.8 s after SIGTERM; no stale mount or
+leftover /tmp/.mount_* directory; core limit 0/0 on the app, WebKit and CEF
+helpers and qr-ollama; a foreign mount survived a run that was not its own.
+Limit: the in-app detach does not cover an exit that skips it: SIGKILL or a
+crash, abort_startup's _exit(1), and a second instance's exit. items.id=1013 is
+the queued fix. A leftover-process check must match the WebKit names too.
+Not tested: a Plasma 6 menu or KRunner launch, or any Fedora desktop launch.
 
 NOT VERIFIED: Ubuntu 22.04 and Debian 13; Fedora before 45, openSUSE and RHEL;
 the desktop entry's window matching
