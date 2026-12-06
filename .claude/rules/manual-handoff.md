@@ -126,9 +126,11 @@ in a run, so nothing depends on resume. The legacy requires_user_handoff pause i
   names are rows of session_variables, so clear_chat and the 30-day sweep cover them with no
   change. The pasted reply is NOT chat scratch: it is a durable Library "Imported" document the
   user owns, removed only through the Library, so clear_chat does NOT delete it (a deliberate
-  ruling, items.id=387 plan Q1). The Library's soft delete zeroes `content` and sets deleted_at
-  but leaves the encrypted blob file on disk: items.id=643 (it now blocks the panel). It is
-  existing behaviour for every imported document and was left alone here.
+  ruling, items.id=387 plan Q1). The Library delete (output_store::delete_output) zeroes
+  `content` and sets deleted_at in one transaction, keeps the row, and after the commit removes
+  the document's whole `ingested_documents/<output_id>/` directory (items.id=643,
+  decisions.id=859). A removal that fails is logged, not returned; deleting again retries it.
+  Files are removed only for an id that has a row (the id is joined into a path).
 - SCHEMA: shared_046.sql (data only, the cb-15 mirror row; the migration tests re-pinned to 46).
   No new table or column. items.id=633 must absorb shared_046.sql with the other shared files.
 - NOT BUILT: the real Writing Assistant starter rows (see above: no selector for them yet), a

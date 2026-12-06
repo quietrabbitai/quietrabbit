@@ -426,10 +426,12 @@ pub fn stale_tmp_path(path: &Path) -> PathBuf {
 /// `ingested_documents/<output_id>` directory (all `v{n}.enc` and any leftover
 /// `.tmp`). A directory that is already gone is Ok. Idempotent.
 ///
-/// items.id=664: the failed-save cleanup of commands/ingest.rs, which calls it
-/// for an `output_id` it generated itself a moment earlier, so nothing else
-/// writes under that directory. Never call it for an output whose row exists
-/// without deciding that its bytes should leave the disk.
+/// Two callers. persistence/ingested_document_store.rs cleans up a failed save
+/// (items.id=664) for an `output_id` generated a moment earlier.
+/// output_store::delete_output removes a deleted document's bytes, the row
+/// staying as the audit record (decisions.id=859). `output_id` is joined into
+/// the path unchecked, so a caller must know it names one output: an empty
+/// string would name the whole `ingested_documents` directory.
 pub async fn remove_output_blobs(
     user_id: &str,
     persona_id: &str,

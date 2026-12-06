@@ -301,8 +301,9 @@ export const commands = {
 	getOutput: (outputId: string, userId: string, personaId: string) => typedError<OutputInfo, string>(__TAURI_INVOKE("get_output", { outputId, userId, personaId })),
 	/**
 	 *  Deletes an output (items.id=91, part 2, complete 2026-07-26). Soft-delete
-	 *  only -- content is zeroed and status set to 'deleted'; the row is never
-	 *  hard-deleted (architecture Section 3.4, output_store::delete_output).
+	 *  only for the row -- content is zeroed and deleted_at set; the row is never
+	 *  hard-deleted (architecture Section 3.4). The document's encrypted blobs are
+	 *  removed from disk (decisions.id=859, output_store::delete_output).
 	 * 
 	 *  deep_purge: accepted for command-contract stability but NOT implemented.
 	 *  Passing Some(true) returns Err("deep_purge_not_implemented"). See
