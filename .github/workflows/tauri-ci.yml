@@ -5,9 +5,18 @@
 # The Windows and macOS release jobs are items.id=700 and signing is items.id=987.
 # Traces to: D6-339 (Rust migration), item 16d-setup, items.id=207
 #
+# REQUIRED CHECKS (items.id=1011 U3): the repository ruleset requires exactly
+# these five check names, which are the job ids below (no job sets `name:`):
+#   lint, clippy, check, frontend, package-scripts
+# Renaming or removing a job, or adding a `name:` to one, changes its check name.
+# That change must also update the ruleset in the same sequence, or main's
+# protection waits on a check that no longer exists (or stops waiting on one
+# that does). `check` also keeps its id because rust-cache keys on it.
+#
 # Job layout (items.id=787): `lint` (fmt + cargo-deny), `clippy` and `check`
-# (the tests: lib binary as 3 shards plus the other targets, items.id=844; kept
-# under its old id so its rust-cache key and history stay valid) run in
+# (the tests: the lib binary as four single-thread lanes plus the other targets,
+# items.id=844, items.id=1014; kept under its old id so its rust-cache key and
+# history stay valid) run in
 # parallel, as do `frontend` and `package-scripts` (items.id=1002: the .deb's
 # AppArmor profile and scripts; it compiles nothing). The `clippy` and
 # `check` jobs share one setup block (apt, SQLCipher, toolchain): GitHub
@@ -30,6 +39,17 @@ on:
         description: "Deliberately crash a tiny binary after the tests to prove core/backtrace capture works (items.id=800). The run goes red on purpose."
         type: boolean
         default: false
+
+# items.id=1014 (decisions.id=991 D6): a newer push to a pull request cancels
+# that PR's older run. Every other event (push to main, workflow_dispatch) gets a
+# group of its own (its run id), so it is never queued behind, replaced by or
+# cancelled by another run. A shared group is NOT enough for that: even with
+# cancel-in-progress false, GitHub drops an older PENDING run of the same group
+# when a newer one arrives, which would lose the middle one of three quick pushes
+# to main. Pull requests: github.ref is refs/pull/N/merge, one group per PR.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Single source for values the jobs share (items.id=787). CI_RUST_TOOLCHAIN
 # must equal rust-toolchain.toml (repo root): bump both together, deliberately,
@@ -267,8 +287,9 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --tests -- -D warnings
 
-  # The tests (the lib binary as 3 shards plus the other targets, items.id=844;
-  # locally plain `cargo test`, never --lib), core-dump capture and its
+  # The tests (the lib binary as four single-thread lanes plus the other targets,
+  # items.id=844, items.id=1014; locally plain `cargo test`, never --lib),
+  # core-dump capture and its
   # failure-only backtrace. Keeps the id `check` (items.id=787): rust-cache keys
   # on the job id, so the existing cache entry stays valid. Setup block is a
   # copy of `clippy`'s -- keep both in sync.
@@ -417,14 +438,16 @@ jobs:
       - name: Enable core dumps
         run: .github/scripts/ci-core-dump.sh enable
 
-      # items.id=844: the lib unit-test binary runs as 3 parallel shards (own
-      # process, own ENV_MUTEX, own TMPDIR/XDG dirs), then every other target
-      # plain `cargo test` runs (bins, tests/*.rs, doc tests) runs once. The
-      # script fails the job on any red shard, on a shard that died on a signal,
-      # and on a count mismatch (shards must be disjoint and sum to the full
-      # --list). No retry. Shard definitions live in the script. Local
+      # items.id=844, items.id=1014: the lib unit-test binary runs as four
+      # parallel single-thread lanes (own process, own ENV_MUTEX, own TMPDIR/XDG
+      # dirs), then every other target plain `cargo test` runs (bins, tests/*.rs,
+      # doc tests) runs once. The script fails the job on any red lane, on a lane
+      # that died on a signal, on a count mismatch (the five lists must be disjoint
+      # and equal the full --list; checked beside the lanes) and on a target
+      # mismatch. Every cargo call is stamped with its seconds (phase lines and
+      # the step summary). No retry. List definitions live in the script. Local
       # verification stays plain `cargo test` (decisions.id=776). The core-dump
-      # limit set here is inherited by every shard.
+      # limit set here is inherited by every lane.
       - name: Test
         run: |
           ulimit -c 2097152 || echo "::warning::could not raise the core size limit"

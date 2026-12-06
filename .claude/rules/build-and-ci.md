@@ -33,22 +33,43 @@ dev-only limit). Windows and macOS equivalents are not built (items.id=700).
 
 `cargo tauri dev` does not enforce the CSP (tauri-2.11.2 source), so verify CSP changes with `cargo tauri build --debug --no-bundle` and the devtools console filtered on "Refused to".
 
-CI's `check` Test step does not run plain `cargo test` (items.id=844): it runs
-.github/scripts/ci-test-shards.sh, which builds once, runs the quietrabbit_lib
-unit-test binary as 3 parallel shards (own process, own ENV_MUTEX, own
-TMPDIR/XDG dirs; --test-threads 1/1/2), then runs the other targets (bins,
-src-tauri/tests/*.rs, doc tests) once. The shard definitions are in that script:
-A = ollama_ownership:: ollama_sidecar::, B = auth::key_rotation::
-commands::key_rotation:: auth::writer_gate::, C = everything else (skips every A
-and B filter, so a new test module lands in C). The trailing :: is mandatory.
-A count check fails the job unless the shards are disjoint and their union
-equals the full `--list`; a red shard, a signal exit or a missing target also
-fail it, and every failure is reported. There is no retry: a crash is
-investigated. Plain `cargo test` stays the local standard (decisions.id=776);
+CI's `check` Test step does not run plain `cargo test` (items.id=844, 1014): it runs
+.github/scripts/ci-test-shards.sh, which builds once (plain `cargo test --no-run`,
+which also compiles the examples), runs the quietrabbit_lib unit-test binary as five
+test lists on four parallel single-thread lanes (own process, own ENV_MUTEX, own
+TMPDIR/XDG dirs; --test-threads 1), then runs the other targets (bins,
+src-tauri/tests/*.rs, doc tests) once. The definitions are in that script:
+lane 1 = A (ollama_ownership:: ollama_sidecar::) then B (auth::key_rotation::
+commands::key_rotation:: auth::writer_gate::); lane 2 = C1 (commands:: auth::);
+lane 3 = C2 (moving_day:: persistence:: providers::); lane 4 = C3, everything
+else (skips every filter above, so a new test module lands in C3). C1 and C2 also
+skip every A and B filter. The trailing :: is mandatory, and filters are SUBSTRING
+matches: `auth::` also matches `commands::auth::...` (48 tests), so filters that
+collide sit in the same list. Measured locally, one thread each: lane 1 35+46 s,
+C1 42 s, C2 59 s, C3 64 s, all four at once on 4 CPUs 85 s (CI before: A 28 s,
+B 120 s, C 396 s). The count check runs BESIDE the lanes: it fails the job unless
+the five lists are disjoint, non-empty, every explicit filter selects a test, and
+their union equals the full `--list`; the job fails on it even when every lane is
+green, and the lane results are still printed and summarised. A red lane, a signal
+exit or a missing target also fail it, and every failure is reported. The target
+check is fail closed: the executables that RAN (lanes' lib binary plus the explicit
+selection) must equal the single `cargo test --no-run --message-format=json` set in
+both directions, and --doc must report Doc-tests. phase() stamps every cargo call
+(start offset and seconds) into the log and the step summary. There is no retry: a
+crash is investigated. Plain `cargo test` stays the local standard (decisions.id=776);
 `.github/scripts/ci-test-shards.sh check` runs only the count check locally.
-Shards share 4 vCPUs, so a test must not assert a pool size or a tight
-wall-clock bound that a starved CPU can break: the idle_timeout leak test
-detects a leak by pool exhaustion for that reason (items.id=844).
+Lanes share 4 vCPUs, so a test must not assert a pool size or a tight wall-clock
+bound that a starved CPU can break: the idle_timeout leak test detects a leak by
+pool exhaustion for that reason (items.id=844). The real-time bounds that exist
+(providers::hosted_stream_tests at 4 s, 5 s, 3 s and 1.4 s, `webkit_children`
+nothing_matching_is_a_quick_no_op at 500 ms) are watched under items.id=1011; a red
+on one goes to items.id=876 or 847, never a retry or a loosened bound.
+
+tauri-ci.yml names its five required checks in its header (lint, clippy, check,
+frontend, package-scripts); a job rename must also update the ruleset (items.id=1011
+U3). Its `concurrency` group cancels a superseded run for pull_request events only;
+every other event gets a group of its own (the run id), because a shared group would
+drop an older pending push run even without cancel-in-progress (items.id=1014).
 
 The bundled Ollama is staged by `python3 scripts/ollama/stage_ollama.py` (see the ollama rule file; items.id=984). The test jobs never run it (debug builds and tests work without it and only warn); the Linux release job does.
 
