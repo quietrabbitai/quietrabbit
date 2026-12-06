@@ -1132,6 +1132,12 @@ async fn async_main() {
                 quietrabbit_lib::cloud_chat_gpu_pane::pane_host::close_all_panes();
                 cef::shutdown();
             }
+            // items.id=1012: WebKitGTK's helper processes are children of this
+            // one and the `_exit` below does not wait for them. In a
+            // FUSE-mounted AppImage the mount goes away with this process and
+            // a helper that still runs dies with SIGBUS and leaves a core
+            // dump. Ask them to stop (bounded wait, then SIGKILL) first.
+            quietrabbit_lib::webkit_children::reap_before_exit();
             // items.id=622: the profile of this run goes with it.
             quietrabbit_lib::cloud_chat_gpu_pane::profile_dir::remove_run_dir();
             // items.id=315 (3rd attempt): tao's own event loop calls

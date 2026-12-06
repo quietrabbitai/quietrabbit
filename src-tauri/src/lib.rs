@@ -35,6 +35,7 @@ pub mod task_supervision;
 mod test_harness;
 #[cfg(test)]
 pub mod test_support;
+pub mod webkit_children;
 pub mod write_failure;
 
 /// items.id=860: the debug-only rig hooks (`rig_hooks.rs`) must not exist in a release build. The
