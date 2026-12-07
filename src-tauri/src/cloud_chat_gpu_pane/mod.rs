@@ -142,16 +142,29 @@
 
 pub mod bootstrap;
 mod command_line;
+// Only the Linux host calls into these two.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg(debug_assertions)]
 mod diag;
+#[cfg(target_os = "linux")]
 pub mod gl_loader;
 pub mod nav_hosts;
+mod pane_command;
+#[cfg(target_os = "linux")]
 pub mod pane_host;
+// items.id=706: SCAFFOLDING, must not ship in R1 (see the file).
+#[cfg(not(target_os = "linux"))]
+#[path = "pane_host_stub.rs"]
+pub mod pane_host;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod pane_scale;
+#[cfg(target_os = "linux")]
 pub mod profile_dir;
+#[cfg(target_os = "linux")]
 pub mod render;
 pub mod sandbox;
 pub mod session_hygiene;
+#[cfg(target_os = "linux")]
 mod signal_removal;
 pub mod site_data;
 

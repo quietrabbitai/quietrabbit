@@ -93,6 +93,13 @@ opt-out (build_gate::require_pane_host, items.id=706): Cloud Chat has no pane
 host there yet. Debug builds, `cargo check`, clippy and tests are unaffected.
 The change that builds a platform's pane host removes that platform from the gate.
 
+Off Linux, `cloud_chat_gpu_pane::pane_host` is `pane_host_stub.rs` (items.id=706,
+decisions.id=874): scaffolding that must not ship in R1. `pane_host`, `render`,
+`gl_loader`, `signal_removal` and `profile_dir` are Linux-only, main.rs starts no
+CEF there, and the pane commands answer "Cloud Chat is not available on this
+platform yet". `PaneCommand` is shared (pane_command.rs). This does not by itself
+make Windows compile (items.id=798, 707).
+
 A Linux release build also fails unless it links SQLCipher and OpenSSL statically (items.id=1001, below); the local opt-out is QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1, never for a shipped artifact, so the local `cargo test --release` runs below need it (or a static prefix) on a development machine.
 
 A Linux release that links the Privacy Filter also fails unless the ggml libraries were built with only `$ORIGIN` search paths (binutils `readelf` needed; the privacy-filter-build rule file, items.id=998).

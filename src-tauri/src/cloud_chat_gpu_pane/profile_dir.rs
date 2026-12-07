@@ -217,11 +217,6 @@ pub fn check_tmpfs_parent(parent: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn check_tmpfs_parent(_parent: &Path) -> Result<(), String> {
-    Err("per-run tmpfs profile directories are only implemented on Linux".into())
-}
-
 /// `(f_type, bytes available to an unprivileged user)` of the filesystem
 /// holding `path`.
 #[cfg(target_os = "linux")]
