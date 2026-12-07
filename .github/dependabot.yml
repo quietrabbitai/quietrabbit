@@ -14,3 +14,6 @@ updates:
       # Pinned to an untagged commit of its master branch, which Dependabot would
       # move to the newest commit rather than to a release. Moved by hand.
       - dependency-name: dtolnay/rust-toolchain
+      # Major bumps are taken by hand, in one reviewed batch, when Jason chooses.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
