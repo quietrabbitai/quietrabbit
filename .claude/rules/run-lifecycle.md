@@ -206,3 +206,19 @@ is deferred. The byte cap on the chat history window is not built and stays defe
   (m) The archive hook emits no run-status event for the parked runs it cancels (it has no app handle);
       the UI sees them cancelled when it next reads run state.
   (n) Not verified: archive_chat and resume through Tauri, the live app, Windows and macOS.
+
+## Deleted documents' stored files, swept at login (items.id=1015, decisions.id=859)
+Delete removes `ingested_documents/<output_id>/` (items.id=643). This retries the leftovers: documents
+deleted before that, and removals that failed or were cut off.
+- WHEN. Login only, not the hourly tick: a second loop in recover_interrupted_runs (commands/auth.rs),
+  after every persona's demote and expiry, in the same background task, Sweep lease and
+  recovery_stop_reason. A source test pins the order.
+- WHAT. output_store::sweep_deleted_blobs removes a directory only if a row with its id exists AND has
+  deleted_at set. Only a real directory named as a canonical UUID is considered. No row, any other name,
+  a file or a symlink: left alone and counted. A listing, open or query error removes nothing for that
+  persona. Nothing clears deleted_at; a restore of a deleted document would have to change this sweep.
+- BOUND. No per-pass cap. No database is opened without a candidate; rows are read 500 at a time; the stop
+  check runs before each persona and each removal. Login does not wait.
+- LOG. One line per login with counts only (removed, failed, left alone, personas not checked).
+- NOT VERIFIED: the time for thousands of documents, Windows and macOS removal.
+

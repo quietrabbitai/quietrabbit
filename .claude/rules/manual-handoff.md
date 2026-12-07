@@ -129,7 +129,8 @@ in a run, so nothing depends on resume. The legacy requires_user_handoff pause i
   ruling, items.id=387 plan Q1). The Library delete (output_store::delete_output) zeroes
   `content` and sets deleted_at in one transaction, keeps the row, and after the commit removes
   the document's whole `ingested_documents/<output_id>/` directory (items.id=643,
-  decisions.id=859). A removal that fails is logged, not returned; deleting again retries it.
+  decisions.id=859). A removal that fails is logged, not returned; deleting again retries it, as does the login
+  sweep (items.id=1015, the run-lifecycle rule file).
   Files are removed only for an id that has a row (the id is joined into a path).
 - SCHEMA: shared_046.sql (data only, the cb-15 mirror row; the migration tests re-pinned to 46).
   No new table or column. items.id=633 must absorb shared_046.sql with the other shared files.

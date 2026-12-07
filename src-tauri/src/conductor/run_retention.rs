@@ -1122,6 +1122,20 @@ mod tests {
         assert!(expire < settle);
     }
 
+    /// items.id=1015: the login pass sweeps deleted documents' files after the run and
+    /// store sweeps.
+    #[test]
+    fn the_login_pass_sweeps_deleted_documents_files_last() {
+        let auth = include_str!("../commands/auth.rs");
+        let stores = auth
+            .find("crate::persistence::store_sweep::sweep_stores(")
+            .expect("store sweep");
+        let blobs = auth
+            .find("crate::persistence::output_store::sweep_deleted_blobs(")
+            .expect("file sweep");
+        assert!(stores < blobs);
+    }
+
     /// The settle is one guarded UPDATE on the post-output set, and only when it changed
     /// exactly one row are the candidates, snapshots, park and pending review removed.
     #[test]
