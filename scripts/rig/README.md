@@ -48,7 +48,7 @@ All CDP scripts take `--port N` (else `RIG_CDP_PORT`, else 9222) and print names
 ### scratch-run.sh: isolated scratch run
 
 ```
-scripts/rig/scratch-run.sh [--ns SIZE] [--secs N] [--reuse] SCRATCH_DIR [-- APP_ARGS...]
+scripts/rig/scratch-run.sh [--ns SIZE] [--secs N] [--reuse [--overlap]] SCRATCH_DIR [-- APP_ARGS...]
 
 scripts/rig/scratch-run.sh --secs 60 "$TMPDIR/qr-rig" -- --remote-debugging-port=9333
 ```
@@ -64,6 +64,11 @@ boundary: the home/XDG refusals are what keep a run off the real data, and they 
 looked at. Without `--reuse`, a non-empty dir is refused as always. Passing `--reuse` for a new or empty
 dir is harmless (it is simply a first run). Editing a database under a running app is the alternative this
 replaces; do not do that when two phases will do.
+
+`--reuse --overlap` also accepts a previous app that is **still running**, to relaunch on the same data
+while it cleans up (items.id=1020). Use it only once the first app has been told to close: two debug
+builds have no single-instance guard and would otherwise run side by side on one data directory.
+Without `--secs`, the script prints `app exit status N`.
 
 Writes `app.log`, `net.json` (net log), `app.pid` into `SCRATCH_DIR`, and the app's data, cache and
 config under `SCRATCH_DIR/{data,cache,config}`. `--secs N` stops the app after N seconds; without it
@@ -238,6 +243,9 @@ variable; that rule is unchanged.
   look at the popup over CDP first), then call `close_cloud_chat_popup`, the command behind the popup-close
   button and Ctrl+W. With the same `RIG_RUST_LOG`, `app.log` gets `rig_hooks: closing the popup of provider=<id>`.
 
+- `--qr-rig-hang-exit` (no value): the main thread stops for good at the start of the exit cleanup, so
+  the 15 s limit has to end the process (items.id=1020).
+
 Flags absent: nothing changes. Unknown arguments (CEF's `--remote-debugging-port=...` and so on) are
 ignored, and a malformed rig flag is logged and ignored; neither stops the app. Logs carry provider ids
 and counts only.
@@ -282,15 +290,17 @@ Do not copy a flag name into code outside `rig_hooks.rs`.
 The earlier route to the main webview (the WebKitGTK inspector socket, `WEBKIT_INSPECTOR_HTTP_SERVER`,
 used once in items.id=855) is no longer needed for opening a pane. It was never a tested recipe.
 
-### close-check.sh: is the exit clean (items.id=1021)
+### close-check.sh: is the exit clean (items.id=1021, 1020)
 
 ```
-scripts/rig/close-check.sh [--sigterm] [--runs N] none|visible|away|hidden2|never OUT_DIR
+scripts/rig/close-check.sh [--sigterm] [--hang] [--runs N] none|visible|away|hidden2|never OUT_DIR
 ```
 
 Starts a scratch run per case (3 by default), closes the app's window through a KWin script (or sends
-SIGTERM), and passes only if the process is gone, systemd-coredump and the kernel have no crash record
-for its pid, the app logged `RunEvent::Exit`, and the run's CEF profile directory was removed. Needs a
+SIGTERM), and passes only if KWin removed the window within 500 ms, the process is gone with status 0,
+none of the processes it had started is left, systemd-coredump and the kernel have no crash record
+for its pid, the app logged `RunEvent::Exit`, and the run's CEF profile directory was removed.
+`--hang` expects the forced exit instead: status 1, 14 to 22 s after the close. Needs a
 KDE session, so CI does not run it. The pane cases need a debug build (rig flags) and load duck.ai (and
 Gemini) logged out. It deletes nothing (safety rule 4). KWin closing the window is not a pointer click.
 

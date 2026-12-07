@@ -3,7 +3,7 @@
 # (items.id=1021). Local only: needs a KDE session (KWin scripting over qdbus6), a debug build for
 # the pane cases, and systemd-coredump. CI does not run it.
 #
-#   close-check.sh [--sigterm] [--runs N] CASE OUT_DIR
+#   close-check.sh [--sigterm] [--hang] [--runs N] CASE OUT_DIR
 #
 #   CASE     none      no pane
 #            visible   one pane on screen
@@ -12,6 +12,10 @@
 #            never     one pane that is never put on screen
 #   OUT_DIR  parent of the scratch dirs (CASE-1, CASE-2, ...), which must not exist yet. Nothing is
 #            deleted: remove them yourself afterwards.
+#
+# --hang (debug build) hangs the exit cleanup on purpose: the run then passes only if the app forced
+# its own exit with status 1, between HANG_MIN_S and HANG_MAX_S after the close, with all of the
+# above otherwise holding.
 #
 # The pane cases load duck.ai (and Gemini), logged out. Core dumps are off for the runs.
 #
@@ -26,11 +30,15 @@ die() { echo "close-check: $*" >&2; exit "${2:-2}"; }
 
 how=window
 runs=3
+hang=""
+HANG_MIN_S=14
+HANG_MAX_S=22
 # A clean exit takes about 1.8 s, so a window that only goes with the process fails.
 WINDOW_LIMIT_MS=500
 while [ $# -gt 0 ]; do
   case $1 in
     --sigterm) how=sigterm; shift ;;
+    --hang) hang=1; shift ;;
     --runs) runs=${2:-}; shift 2 ;;
     -*) die "unknown option $1" 64 ;;
     *) break ;;
@@ -60,6 +68,11 @@ case $case_name in
     ready="pane open for" ;;
   *) die "unknown case $case_name" 64 ;;
 esac
+want_status=0
+if [ -n "$hang" ]; then
+  app_args+=(--qr-rig-hang-exit)
+  want_status=1
+fi
 
 for tool in qdbus6 journalctl; do
   command -v "$tool" >/dev/null || die "$tool not found" 69
@@ -151,13 +164,19 @@ for n in $(seq 1 "$runs"); do
   fi
 
   why=""
+  closed_at=$(date +%s)
   for _ in $(seq 1 60); do
     kill -0 "$pid" 2>/dev/null || break
     sleep 1
   done
   if kill -0 "$pid" 2>/dev/null; then
     why="$why still-running"
-    kill -TERM "$pid" 2>/dev/null
+    kill -KILL "$pid" 2>/dev/null
+  fi
+  took=$(($(date +%s) - closed_at))
+  if [ -n "$hang" ]; then
+    { [ "$took" -ge "$HANG_MIN_S" ] && [ "$took" -le "$HANG_MAX_S" ]; } || why="$why forced-after-${took}s"
+    grep -q "exit_deadline: the exit cleanup did not finish" "$dir/app.log" || why="$why not-forced"
   fi
   wait "$runner" 2>/dev/null
   # systemd-coredump writes its record after the process is gone.
@@ -172,7 +191,7 @@ for n in $(seq 1 "$runs"); do
     window_ms=$((removed - t0))
     [ "$window_ms" -le "$WINDOW_LIMIT_MS" ] || why="$why window-stayed-${window_ms}ms"
   fi
-  grep -q "app exit status 0\$" "$out/$case_name-$n.run" || why="$why exit-status"
+  grep -q "app exit status $want_status\$" "$out/$case_name-$n.run" || why="$why exit-status"
   left=$(still_alive "${children[@]}")
   [ -z "$left" ] || why="$why processes-left"
   record=$(journalctl -q --since "@$since" -o short 2>/dev/null |
@@ -182,7 +201,7 @@ for n in $(seq 1 "$runs"); do
   [ ! -e "$profile" ] || why="$why profile-left"
 
   if [ -z "$why" ]; then
-    echo "PASS $case_name run $n ($how): pid $pid gone, window gone in ${window_ms} ms, ${#children[@]} child processes gone, no crash record, profile removed"
+    echo "PASS $case_name run $n ($how): pid $pid gone, window gone in ${window_ms} ms, process after ~${took} s, ${#children[@]} child processes gone, no crash record, profile removed"
   else
     echo "FAIL $case_name run $n ($how): pid $pid:$why"
     [ -z "$record" ] || printf '%s\n' "$record" | head -3 | cut -c1-200

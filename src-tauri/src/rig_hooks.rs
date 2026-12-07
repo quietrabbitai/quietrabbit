@@ -23,11 +23,13 @@
 //!   through the same two commands, as when the user navigates away.
 //! - `--qr-rig-close-popup-after-ms=<N>`: after each `cloud-chat-popup-opened` event, waits N ms
 //!   (so the rig can look at the popup target first) and calls `close_cloud_chat_popup`.
+//! - `--qr-rig-hang-exit` (no value): the main thread stops for good at the start of the exit
+//!   cleanup, so a run can see the time limit force the exit (items.id=1020).
 //!
 //! Arguments, not environment variables, because `scratch-run.sh` unsets every `QR_*` variable
 //! and already passes app arguments through. Absent flags change nothing: unknown arguments
 //! (`--remote-debugging-port=...`, CEF's own) are ignored, a malformed rig flag is logged and
-//! ignored, and nothing here ever stops the app. Logs carry provider ids and counts only.
+//! ignored, and no flag but the last one above ever stops the app. Logs carry provider ids and counts only.
 //!
 //! Not covered, by construction: the popup-close button's own React `onClick` (the button lives in
 //! the frontend, which is behind the login screen), the frontend's own layout arithmetic and the
@@ -47,6 +49,7 @@ pub(crate) const OPEN_PANE_FLAG: &str = "--qr-rig-open-pane";
 pub(crate) const CLOSE_POPUP_FLAG: &str = "--qr-rig-close-popup-after-ms";
 pub(crate) const SHOW_PANE_FLAG: &str = "--qr-rig-show-pane";
 pub(crate) const HIDE_AFTER_FLAG: &str = "--qr-rig-hide-after-ms";
+pub(crate) const HANG_EXIT_FLAG: &str = "--qr-rig-hang-exit";
 
 /// How long one shown pane stays before the next is shown.
 const SHOW_DWELL: Duration = Duration::from_secs(5);
@@ -74,6 +77,7 @@ pub struct RigOptions {
     pub show_panes: Vec<String>,
     pub hide_after: Option<Duration>,
     pub close_popup_after: Option<Duration>,
+    pub hang_exit: bool,
 }
 
 impl RigOptions {
@@ -92,6 +96,10 @@ where
     let mut opts = RigOptions::default();
     for arg in args {
         let arg = arg.as_ref();
+        if arg == HANG_EXIT_FLAG {
+            opts.hang_exit = true;
+            continue;
+        }
         let Some((flag, value)) = arg.split_once('=') else {
             if arg.starts_with("--qr-rig-") {
                 log::warn!("rig_hooks: `{arg}` needs a value (flag=value), ignored");
@@ -128,6 +136,18 @@ where
         }
     }
     opts
+}
+
+/// Never returns when the process arguments ask for a hung exit. Call on the main thread at the
+/// start of the exit handler.
+pub fn hang_exit_if_asked() {
+    if !parse(std::env::args().skip(1)).hang_exit {
+        return;
+    }
+    log::warn!("rig_hooks: hanging RunEvent::Exit on purpose");
+    loop {
+        std::thread::park();
+    }
 }
 
 /// The flag's value as a provider id, or `None` with a warning.
@@ -336,6 +356,13 @@ mod tests {
         assert_eq!(o.open_panes, ["duckai", "gemini"]);
         assert_eq!(o.show_panes, ["gemini", "duckai"]);
         assert_eq!(o.hide_after, Some(Duration::from_millis(3000)));
+    }
+
+    #[test]
+    fn the_hang_flag_is_asked_only_by_its_exact_text() {
+        assert!(parse(["--qr-rig-hang-exit"]).hang_exit);
+        assert!(!parse(["--qr-rig-hang-exit=1"]).hang_exit);
+        assert!(!parse(["--qr-rig-hang"]).hang_exit);
     }
 
     #[test]

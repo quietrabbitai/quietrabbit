@@ -1114,9 +1114,15 @@ async fn async_main() {
     // existing. `.build()` returning is not the same milestone.
     app.run(move |app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            // items.id=1020: before any cleanup, so the close is seen at once.
+            // items.id=1020: first, the hard limit on everything below, then
+            // the window goes, so the close is seen at once.
+            #[cfg(target_os = "linux")]
+            quietrabbit_lib::exit_deadline::arm();
             #[cfg(target_os = "linux")]
             take_main_window_off_screen(app_handle);
+            // items.id=1020: a rig run can hang the cleanup here, on purpose.
+            #[cfg(debug_assertions)]
+            quietrabbit_lib::rig_hooks::hang_exit_if_asked();
             // items.id=586: the `CloseRequested` handler below spawns an
             // async `stop()` that races this very `RunEvent::Exit` ->
             // `_exit(0)` sequence (items.id=586's own source facts: that
@@ -1336,8 +1342,8 @@ mod tests {
         );
     }
 
-    /// items.id=1020: the window leaves the screen before the first cleanup
-    /// step of the exit handler. A textual check of this file: it catches a
+    /// items.id=1020: the time limit is armed and the window leaves the screen
+    /// before the first cleanup step of the exit handler. A textual check of this file: it catches a
     /// move or a removal, not behaviour (scripts/rig/close-check.sh does).
     #[test]
     fn the_exit_handler_takes_the_window_off_screen_first() {
@@ -1353,9 +1359,10 @@ mod tests {
         };
 
         let handler = at("if let tauri::RunEvent::Exit = event {");
+        let limit = at("quietrabbit_lib::exit_deadline::arm();");
         let off_screen = at("take_main_window_off_screen(app_handle);");
         let first_cleanup = at("quietrabbit_lib::privacy_model::runtime::cancel();");
-        assert!(handler < off_screen && off_screen < first_cleanup);
+        assert!(handler < limit && limit < off_screen && off_screen < first_cleanup);
         assert!(production.contains("display.flush();"));
     }
 
