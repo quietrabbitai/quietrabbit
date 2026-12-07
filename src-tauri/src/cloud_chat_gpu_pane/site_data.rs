@@ -26,6 +26,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use cef::rc::Rc as _;
@@ -60,9 +61,11 @@ static ORIGINS: Mutex<Option<HashMap<PaneKey, BTreeSet<String>>>> = Mutex::new(N
 /// already cleared and waited; app exit, which must not start new work).
 static CLEAR_ON_LAST_CLOSE: AtomicBool = AtomicBool::new(true);
 
+#[cfg(target_os = "linux")]
 /// How long a last pane's browser is kept alive for the clear to be answered.
 const CLOSE_WAIT: Duration = Duration::from_millis(1500);
 
+#[cfg(target_os = "linux")]
 /// How often the main loop checks whether the answers are in.
 const CLOSE_POLL: Duration = Duration::from_millis(25);
 
@@ -166,6 +169,7 @@ impl Drop for LastCloseClearSuppressed {
 /// (or after [`CLOSE_WAIT`]): the clear needs the browser alive, and closing it
 /// at once could drop calls still in flight. Main thread only. The pane is
 /// already gone from the UI; the browser lingers for milliseconds.
+#[cfg(target_os = "linux")]
 pub fn clear_all_then_close(host: BrowserHost) {
     let (tracker, mut done) = Tracker::new();
     let origins = all_origins();

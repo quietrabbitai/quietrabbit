@@ -209,14 +209,28 @@ pub fn pane_host_skipped() -> bool {
 pub const PANE_HOST_SKIPPED_MESSAGE: &str = "Cloud Chat is unavailable: Quiet Rabbit could not \
 set it up safely on this system. Check the log.";
 
+/// Returned on a platform with no pane host (items.id=706, decisions.id=874).
+pub const PLATFORM_UNAVAILABLE_MESSAGE: &str = "Cloud Chat is not available on this platform yet";
+
 /// `Ok(())` when panes can be used, otherwise the message saying why not.
 pub fn ensure_cef_available() -> Result<(), String> {
-    if pane_host_skipped() {
-        Err(PANE_HOST_SKIPPED_MESSAGE.to_string())
-    } else if cef_available() {
+    pane_availability(
+        cfg!(target_os = "linux"),
+        pane_host_skipped(),
+        cef_available(),
+    )
+    .map_err(str::to_string)
+}
+
+fn pane_availability(has_pane_host: bool, skipped: bool, cef: bool) -> Result<(), &'static str> {
+    if !has_pane_host {
+        Err(PLATFORM_UNAVAILABLE_MESSAGE)
+    } else if skipped {
+        Err(PANE_HOST_SKIPPED_MESSAGE)
+    } else if cef {
         Ok(())
     } else {
-        Err(CEF_UNAVAILABLE_MESSAGE.to_string())
+        Err(CEF_UNAVAILABLE_MESSAGE)
     }
 }
 
@@ -463,16 +477,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_platform_without_a_pane_host_says_so_whatever_cef_reports() {
+        for skipped in [false, true] {
+            for cef in [false, true] {
+                assert_eq!(
+                    pane_availability(false, skipped, cef),
+                    Err("Cloud Chat is not available on this platform yet")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn with_a_pane_host_the_reason_follows_what_failed() {
+        assert_eq!(pane_availability(true, false, true), Ok(()));
+        assert_eq!(
+            pane_availability(true, false, false),
+            Err(CEF_UNAVAILABLE_MESSAGE)
+        );
+        for cef in [false, true] {
+            assert_eq!(
+                pane_availability(true, true, cef),
+                Err(PANE_HOST_SKIPPED_MESSAGE)
+            );
+        }
+    }
+
+    #[test]
     fn cache_caps_are_64_and_16_mib() {
         assert_eq!(command_line::DISK_CACHE_SIZE_BYTES, 67_108_864);
         assert_eq!(command_line::MEDIA_CACHE_SIZE_BYTES, 16_777_216);
         // the tmpfs floor must leave room for both caches plus the profile
-        const {
-            assert!(
-                super::super::profile_dir::MIN_FREE_BYTES
-                    > command_line::DISK_CACHE_SIZE_BYTES + command_line::MEDIA_CACHE_SIZE_BYTES
-            );
-        }
+        #[cfg(target_os = "linux")]
+        const _: () = assert!(
+            super::super::profile_dir::MIN_FREE_BYTES
+                > command_line::DISK_CACHE_SIZE_BYTES + command_line::MEDIA_CACHE_SIZE_BYTES
+        );
     }
 
     #[cfg(target_os = "linux")]

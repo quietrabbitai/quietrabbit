@@ -67,8 +67,8 @@ popup-close one.
 Verified on KDE, native Wayland and XWayland. No decision says R1 supports X11
 sessions; native Xorg is untested and unclaimed. XWayland is checked because
 the AppImage's GTK hook sets `GDK_BACKEND=x11` (cef-packaging rule file).
-`render.rs` and `pane_host.rs` carry no `cfg` gate, but the only pane host is
-GTK. A Windows or macOS host (decisions.id=877, 933) has to establish its own
+`render.rs` and `pane_host.rs` are Linux-only (items.id=706): the only pane host
+is GTK. A Windows or macOS host (decisions.id=877, 933) has to establish its own
 scale behaviour.
 
 ### Re-checking

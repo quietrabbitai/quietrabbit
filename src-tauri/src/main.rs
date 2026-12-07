@@ -152,6 +152,7 @@ fn main() {
         env_logger::init();
     }
 
+    #[cfg(target_os = "linux")]
     if quietrabbit_lib::cloud_chat_gpu_pane::dispatch_cef_subprocess() {
         // This invocation was a CEF-spawned helper process (renderer, GPU,
         // utility, etc). CEF's own subprocess entry point has already run
@@ -1000,6 +1001,7 @@ async fn async_main() {
     // longer needs this path (items.id=224 resolution, decisions.id=711 --
     // no more per-pane cache_path built under it), but CEF's global context
     // still does.
+    #[cfg(target_os = "linux")]
     let app_data_dir = app.path().app_data_dir().unwrap_or_else(|e| {
         log::warn!(
             "main: could not resolve app_data_dir for cloud_chat_gpu_pane root_cache_path: {e} \
@@ -1014,6 +1016,7 @@ async fn async_main() {
     // usable tmpfs there is no CEF: Cloud Chat is unavailable, not
     // disk-backed. The sweep of what the persistent profile left behind runs off
     // the startup path (it can be a gigabyte) and cannot touch the new directory.
+    #[cfg(target_os = "linux")]
     let root_cache_path = match quietrabbit_lib::cloud_chat_gpu_pane::profile_dir::init_run_dir() {
         Ok(dir) => Some(dir),
         Err(e) => {
@@ -1021,6 +1024,7 @@ async fn async_main() {
             None
         }
     };
+    #[cfg(target_os = "linux")]
     {
         let app_data_dir = app_data_dir.clone();
         let sweep = std::thread::Builder::new()
@@ -1044,6 +1048,7 @@ async fn async_main() {
     // items.id=646: a failed init no longer aborts the app. Cloud Chat is then
     // unavailable for this run (the pane commands return a plain error) and
     // every other CEF touch point below is gated on cef_available().
+    #[cfg(target_os = "linux")]
     let _cef_init = root_cache_path.and_then(|root_cache_path| {
         match quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::initialize_cef(&root_cache_path) {
             Ok(init) => Some(init),
@@ -1151,6 +1156,7 @@ async fn async_main() {
             // dump. Ask them to stop (bounded wait, then SIGKILL) first.
             quietrabbit_lib::webkit_children::reap_before_exit();
             // items.id=622: the profile of this run goes with it.
+            #[cfg(target_os = "linux")]
             quietrabbit_lib::cloud_chat_gpu_pane::profile_dir::remove_run_dir();
             // items.id=315 (3rd attempt): tao's own event loop calls
             // std::process::exit() unconditionally right after this closure
@@ -1181,6 +1187,7 @@ async fn async_main() {
             }
         }
         if let tauri::RunEvent::Ready = event {
+            #[cfg(target_os = "linux")]
             let main_window = app_handle
                 .get_webview_window("main")
                 .expect("quietrabbit: main window not found on RunEvent::Ready");
@@ -1188,6 +1195,7 @@ async fn async_main() {
             // so the pane host (GLArea, wgpu) and its redraw timer are skipped.
             // items.id=1010: a skipped host (None) gets neither the rig hooks
             // nor the redraw timer.
+            #[cfg(target_os = "linux")]
             let open_pane_count =
                 if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() {
                     quietrabbit_lib::cloud_chat_gpu_pane::pane_host::install(
@@ -1197,6 +1205,7 @@ async fn async_main() {
                 } else {
                     None
                 };
+            #[cfg(target_os = "linux")]
             if let Some(open_pane_count) = open_pane_count {
                 // items.id=860: debug-only rig hooks (scratch runs); absent flags change
                 // nothing. DEV-ONLY: compiled out of release builds (tests/rig_gate.rs).
