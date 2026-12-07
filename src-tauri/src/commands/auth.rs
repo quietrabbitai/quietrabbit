@@ -974,6 +974,10 @@ struct RecoverySummary {
     /// Personas whose demote was deferred because a reply or Focus run was
     /// alive (items.id=794). They are demoted at the next login, not before.
     personas_deferred: usize,
+    /// Deleted documents' stored files, totalled across personas (items.id=1015).
+    blobs: crate::persistence::output_store::BlobSweep,
+    /// Personas whose file sweep returned an error, so nothing was removed.
+    blob_personas_unchecked: usize,
 }
 
 /// Why `recover_interrupted_runs` stops before the next persona, if it does.
@@ -1076,7 +1080,52 @@ async fn recover_interrupted_runs(
             log::debug!("finish_login: store sweep skipped for persona={persona_id}: {e}")
         }
     }
+    // items.id=1015: then the stored files of already-deleted documents. A loop of
+    // its own, after the one above, so removing files never delays any persona's
+    // demote or expiry. Best effort; the stop check also runs before each removal.
+    for persona_id in persona_ids {
+        let keep_going = || recovery_stop_reason(user_id, key_epoch).is_none();
+        if !keep_going() {
+            break;
+        }
+        match crate::persistence::output_store::sweep_deleted_blobs(
+            user_id, persona_id, key_hex, keep_going,
+        )
+        .await
+        {
+            Ok(sweep) => {
+                summary.blobs.removed += sweep.removed;
+                summary.blobs.failed += sweep.failed;
+                summary.blobs.left_alone += sweep.left_alone;
+            }
+            Err(_) => summary.blob_personas_unchecked += 1,
+        }
+    }
     summary
+}
+
+/// The file sweep's one log line: fixed text and counts, no path, id or name.
+/// Nothing is logged when there was nothing to report.
+fn log_blob_sweep(summary: &RecoverySummary) {
+    let blobs = summary.blobs;
+    let unchecked = summary.blob_personas_unchecked;
+    if blobs == Default::default() && unchecked == 0 {
+        return;
+    }
+    let level = if blobs.failed > 0 || unchecked > 0 {
+        log::Level::Warn
+    } else {
+        log::Level::Info
+    };
+    log::log!(
+        level,
+        "finish_login: stored files of deleted documents: {} removed, {} failed, {} left \
+         alone, {} personas not checked",
+        blobs.removed,
+        blobs.failed,
+        blobs.left_alone,
+        unchecked
+    );
 }
 
 /// Run the interrupted-run recovery for `persona_ids` in a background task
@@ -1124,6 +1173,7 @@ fn spawn_interrupted_run_recovery(
             summary.runs_demoted,
             summary.runs_expired
         );
+        log_blob_sweep(&summary);
     });
 }
 
@@ -3234,6 +3284,96 @@ mod tests {
         registry.clear().await;
         let summary = recover_interrupted_runs(&user_id, &key_hex, epoch, &ids).await;
         assert_eq!(summary.personas_skipped, 1);
+    }
+
+    /// A deleted document with a stored file. Returns its directory.
+    async fn seed_deleted_document(
+        user_id: &str,
+        persona_id: &str,
+        key_hex: &str,
+    ) -> std::path::PathBuf {
+        use crate::persistence::output_store;
+        let output_id = uuid::Uuid::new_v4().to_string();
+        let path =
+            crate::persistence::ingest_blob::ingest_blob_path(user_id, persona_id, &output_id, 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"x").unwrap();
+        let run = output_store::create_ingest_focus_run(user_id, persona_id, key_hex)
+            .await
+            .unwrap();
+        output_store::save_ingested_output(
+            user_id,
+            persona_id,
+            key_hex,
+            &output_id,
+            &run,
+            "document",
+            "personal",
+            "writing-assistant",
+            None,
+            &path.to_string_lossy(),
+            "a.txt",
+            None,
+        )
+        .await
+        .unwrap();
+        // Mark the row only, as a delete from before items.id=643 left it.
+        let mut conn = output_store::open_outputs_db(user_id, persona_id, key_hex)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE outputs SET deleted_at = updated_at WHERE id = ?")
+            .bind(&output_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        path.parent().unwrap().to_path_buf()
+    }
+
+    /// items.id=1015: a login removes a deleted document's stored files.
+    #[tokio::test]
+    async fn a_login_removes_a_deleted_documents_files() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        let (user_id, key_hex, _) = first_login(&app).await;
+        let (persona_id, _) =
+            seed_persona_with_stale_run(&_env.pool, &user_id, &key_hex, None).await;
+        wait_for_recovery(&user_id).await;
+        let dir = seed_deleted_document(&user_id, &persona_id, &key_hex).await;
+        registry.clear().await;
+
+        do_login(&app, "Alice", "password123").await.unwrap();
+        wait_for_recovery(&user_id).await;
+        assert!(!dir.exists());
+    }
+
+    /// items.id=1015: a removal that fails does not fail the login or the recovery.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_file_removal_does_not_fail_the_login() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        let (user_id, key_hex, epoch) = first_login(&app).await;
+        let (persona_id, _) =
+            seed_persona_with_stale_run(&_env.pool, &user_id, &key_hex, None).await;
+        wait_for_recovery(&user_id).await;
+        let dir = seed_deleted_document(&user_id, &persona_id, &key_hex).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        registry.clear().await;
+
+        let login = do_login(&app, "Alice", "password123").await;
+        wait_for_recovery(&user_id).await;
+        let resident = crate::auth::epoch_guard::resident_epoch(&user_id).unwrap_or(epoch);
+        let ids = vec![persona_id.clone()];
+        let summary = recover_interrupted_runs(&user_id, &key_hex, resident, &ids).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        login.expect("login must succeed");
+        assert!(dir.exists());
+        assert_eq!(summary.personas_done, 1);
+        assert_eq!(summary.blobs.failed, 1);
     }
 
     /// items.id=779 (a): a login while the gate is draining still succeeds and

@@ -104,16 +104,22 @@ pub enum IngestBlobError {
     Subkey(#[from] crate::auth::subkeys::SubkeyError),
 }
 
-/// Path to a specific version of an ingested document's encrypted blob.
-/// Mirrors the per-user-per-persona directory convention every
-/// migrate_*_db helper in persistence/migrations.rs already uses.
-pub fn ingest_blob_path(user_id: &str, persona_id: &str, output_id: &str, version: i32) -> PathBuf {
+/// The directory that holds one persona's ingested documents, one
+/// subdirectory per output id.
+pub fn ingested_documents_dir(user_id: &str, persona_id: &str) -> PathBuf {
     crate::persistence::migrations::get_data_root()
         .join("users")
         .join(user_id)
         .join("personas")
         .join(persona_id)
         .join("ingested_documents")
+}
+
+/// Path to a specific version of an ingested document's encrypted blob.
+/// Mirrors the per-user-per-persona directory convention every
+/// migrate_*_db helper in persistence/migrations.rs already uses.
+pub fn ingest_blob_path(user_id: &str, persona_id: &str, output_id: &str, version: i32) -> PathBuf {
+    ingested_documents_dir(user_id, persona_id)
         .join(output_id)
         .join(format!("v{version}.enc"))
 }
@@ -426,8 +432,10 @@ pub fn stale_tmp_path(path: &Path) -> PathBuf {
 /// `ingested_documents/<output_id>` directory (all `v{n}.enc` and any leftover
 /// `.tmp`). A directory that is already gone is Ok. Idempotent.
 ///
-/// Two callers. persistence/ingested_document_store.rs cleans up a failed save
+/// Three callers. persistence/ingested_document_store.rs cleans up a failed save
 /// (items.id=664) for an `output_id` generated a moment earlier.
+/// output_store::sweep_deleted_blobs retries deleted documents at login
+/// (items.id=1015), for canonical UUID names only.
 /// output_store::delete_output removes a deleted document's bytes, the row
 /// staying as the audit record (decisions.id=859). `output_id` is joined into
 /// the path unchecked, so a caller must know it names one output: an empty

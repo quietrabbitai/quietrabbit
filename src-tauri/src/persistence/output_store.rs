@@ -1100,6 +1100,88 @@ pub async fn delete_output(
     Ok(())
 }
 
+/// What one persona's sweep of deleted documents' files did (items.id=1015).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BlobSweep {
+    /// Directories of deleted documents removed.
+    pub removed: u64,
+    /// Directories of deleted documents whose removal failed.
+    pub failed: u64,
+    /// Entries kept because nothing shows they belong to a deleted document: no
+    /// row, a name that is not an output id, or not a directory.
+    pub left_alone: u64,
+}
+
+/// Remove the stored files of this persona's deleted documents (items.id=1015,
+/// decisions.id=859): those deleted before delete removed files, and those whose
+/// removal failed or was cut off.
+///
+/// A directory is removed only if a row with its id EXISTS and has deleted_at
+/// set. Nothing clears deleted_at, so the answer cannot go stale; a restore of a
+/// deleted document would have to change this. A save in progress has files and
+/// no row yet, so it is left alone. Only a real directory (a symlink is not
+/// followed) named as a canonical UUID is considered. An Err means nothing was
+/// removed. `keep_going` is asked before every removal.
+pub async fn sweep_deleted_blobs(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    keep_going: impl Fn() -> bool,
+) -> Result<BlobSweep, OutputStoreError> {
+    let io = |e: std::io::Error| OutputStoreError::Validation(e.to_string());
+    let mut sweep = BlobSweep::default();
+    let dir = crate::persistence::ingest_blob::ingested_documents_dir(user_id, persona_id);
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sweep),
+        Err(e) => return Err(io(e)),
+    };
+    let mut ids = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(io)? {
+        let is_dir = entry.file_type().await.map_err(io)?.is_dir();
+        match entry.file_name().into_string() {
+            Ok(name)
+                if is_dir && uuid::Uuid::parse_str(&name).is_ok_and(|u| u.to_string() == name) =>
+            {
+                ids.push(name)
+            }
+            _ => sweep.left_alone += 1,
+        }
+    }
+    if ids.is_empty() {
+        return Ok(sweep);
+    }
+
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let mut deleted = Vec::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql =
+            format!("SELECT id, deleted_at IS NOT NULL FROM outputs WHERE id IN ({placeholders})");
+        let mut query = sqlx::query_as::<_, (String, bool)>(&sql);
+        for id in chunk {
+            query = query.bind(id);
+        }
+        let rows = query.fetch_all(&mut conn).await?;
+        sweep.left_alone += (chunk.len() - rows.len()) as u64;
+        deleted.extend(
+            rows.into_iter()
+                .filter_map(|(id, is_deleted)| is_deleted.then_some(id)),
+        );
+    }
+
+    for id in deleted {
+        if !keep_going() {
+            break;
+        }
+        match crate::persistence::ingest_blob::remove_output_blobs(user_id, persona_id, &id).await {
+            Ok(()) => sweep.removed += 1,
+            Err(_) => sweep.failed += 1,
+        }
+    }
+    Ok(sweep)
+}
+
 // ---------------------------------------------------------------------------
 // Consent decisions (D6-352)
 // ---------------------------------------------------------------------------
@@ -4701,3 +4783,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "blob_sweep_tests.rs"]
+mod blob_sweep_tests;
