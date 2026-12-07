@@ -51,6 +51,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Least privilege for every job (items.id=645). The jobs' own blocks say the
+# same; this one covers a job that has none, today's `frontend` included.
+permissions:
+  contents: read
+
 # Single source for values the jobs share (items.id=787). CI_RUST_TOOLCHAIN
 # must equal rust-toolchain.toml (repo root): bump both together, deliberately,
 # and re-run the full local gate (including clippy -D warnings) first -- see
