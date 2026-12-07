@@ -84,7 +84,7 @@ jobs:
             apt: >-
               ca-certificates curl git build-essential dpkg-dev pkg-config cmake
               ninja-build binutils file wget xz-utils zstd python3 libarchive-tools
-              bubblewrap util-linux xdg-utils tcl perl
+              bubblewrap util-linux xdg-utils tcl perl gnupg
               libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
               librsvg2-dev librsvg2-common libssl-dev libxdo-dev
               libgirepository1.0-dev libglib2.0-dev-bin glib-networking
@@ -103,7 +103,7 @@ jobs:
             apt: >-
               ca-certificates curl git build-essential dpkg-dev pkg-config cmake
               ninja-build binutils file wget xz-utils zstd python3 libarchive-tools
-              bubblewrap util-linux xdg-utils tcl perl
+              bubblewrap util-linux xdg-utils tcl perl gnupg
               libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
               librsvg2-dev librsvg2-common libssl-dev libxdo-dev
               libgirepository1.0-dev libglib2.0-dev-bin glib-networking
@@ -121,7 +121,7 @@ jobs:
             apt: >-
               ca-certificates curl git build-essential dpkg-dev pkg-config cmake
               ninja-build binutils file wget xz-utils zstd python3 libarchive-tools
-              bubblewrap util-linux xdg-utils tcl perl
+              bubblewrap util-linux xdg-utils tcl perl gnupg
               libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
               librsvg2-dev librsvg2-common libssl-dev libxdo-dev
               libgirepository1.0-dev libglib2.0-dev-bin glib-networking
@@ -191,6 +191,7 @@ jobs:
         run: |
           {
             .github/scripts/release-guards.sh self-test
+            scripts/release/build_sqlcipher.sh --self-test-openssl-signature
             .github/scripts/release-checksums.sh self-test
             .github/scripts/release-encrypt.sh self-test
             .github/scripts/release-gate.sh self-test
