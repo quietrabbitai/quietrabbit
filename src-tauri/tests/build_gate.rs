@@ -25,6 +25,7 @@ use build_gate::{
     sqlcipher_static_value_message, static_sqlcipher_message, static_sqlcipher_problems,
     SqlcipherGate, StaticSqlcipherEnv, SYSTEM_SQLCIPHER_OPT_OUT,
 };
+use build_gate::{no_pane_host_message, require_pane_host};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -885,4 +886,48 @@ fn build_rs_gates_sqlcipher_through_these_functions() {
     let hide = body.find("build_gate::exclude_libs_link_arg()").unwrap();
     let probe = body.find(".probe(\"sqlcipher\")").unwrap();
     assert!(static_arm < hide && hide < system_arm && system_arm < probe);
+}
+
+// -- items.id=706: no release without a Cloud Chat pane host ----------------
+
+#[test]
+fn a_release_without_a_pane_host_is_refused() {
+    for target_os in ["windows", "macos"] {
+        let panic =
+            std::panic::catch_unwind(|| require_pane_host(target_os, Some("release"))).unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<String>(),
+            Some(&no_pane_host_message(target_os))
+        );
+    }
+}
+
+#[test]
+fn debug_builds_and_linux_builds_pass_the_pane_host_gate() {
+    for profile in [Some("debug"), None] {
+        for target_os in ["windows", "macos", "linux"] {
+            require_pane_host(target_os, profile);
+        }
+    }
+    require_pane_host("linux", Some("release"));
+}
+
+/// The decision is only worth something if build.rs asks for it.
+#[test]
+fn build_rs_runs_the_pane_host_gate_first() {
+    let code: Vec<&str> = include_str!("../build.rs")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect();
+    let main = code.iter().position(|l| *l == "fn main() {").unwrap();
+    assert_eq!(code[main + 1], "build_gate::require_pane_host(");
+    assert_eq!(
+        code[main + 2],
+        r#"&std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),"#
+    );
+    assert_eq!(
+        code[main + 3],
+        r#"std::env::var("PROFILE").ok().as_deref(),"#
+    );
 }

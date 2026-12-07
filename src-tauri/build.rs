@@ -6,6 +6,13 @@ mod build_gate;
 mod cef_stage;
 
 fn main() {
+    // -- Cloud Chat pane host (items.id=706) --
+    // First, so that this is the error a non-Linux release build shows.
+    build_gate::require_pane_host(
+        &std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+        std::env::var("PROFILE").ok().as_deref(),
+    );
+
     // -- SQLCipher --
     link_sqlcipher();
 
