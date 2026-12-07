@@ -110,6 +110,27 @@ pub fn opt_out_warning() -> &'static str {
      Filter. Do not ship it. Set PRIVACY_FILTER_LIB_DIR for a shippable build."
 }
 
+// -- items.id=706: no release without a Cloud Chat pane host ----------------
+
+/// Panics for a release build of any target but Linux. Only Linux has a Cloud
+/// Chat pane host; elsewhere the app is built with a stub that must not ship
+/// (decisions.id=874). There is no opt-out. Debug and test builds, and every
+/// Linux build, pass. Whoever builds a platform's pane host removes that
+/// platform from this gate.
+pub fn require_pane_host(target_os: &str, profile: Option<&str>) {
+    if target_os != "linux" && is_release_profile(profile) {
+        panic!("{}", no_pane_host_message(target_os));
+    }
+}
+
+/// The panic text of [`require_pane_host`].
+pub fn no_pane_host_message(target_os: &str) -> String {
+    format!(
+        "refusing to build a release for {target_os}: Cloud Chat has no pane host there yet, only \
+         a stub that must not ship (items.id=706, decisions.id=874). Build without --release."
+    )
+}
+
 // -- items.id=1001: SQLCipher and OpenSSL linkage ------------------------------
 //
 // Linux only (decisions.id=980 is the Linux baseline; Windows and macOS are
