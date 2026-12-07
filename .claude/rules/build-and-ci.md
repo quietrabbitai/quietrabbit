@@ -29,7 +29,20 @@ On Linux, SIGINT, SIGTERM and SIGHUP exit the app through the window-close path
 (glib unix signal sources installed in main.rs's RunEvent::Ready arm after
 initialize_cef; items.id=842), so Ctrl-C under `cargo tauri dev` stops the app
 and its sidecar. A kill of cargo-tauri alone never signals the app (accepted,
-dev-only limit). Windows and macOS equivalents are not built (items.id=700).
+dev-only limit). Windows and macOS equivalents are not built (items.id=843, deferred,
+trigger items.id=700).
+
+Every launch, `cargo tauri dev` included, prints two AT-SPI 'Connection refused' lines
+about the accessibility bus. They are not a QR, Ollama or database failure; a real one
+names the sidecar, Ollama, or port 21434 or 1420.
+
+On Linux CEF's profile is a per-run directory on a tmpfs,
+$XDG_RUNTIME_DIR/ai.quietrabbit.app/cef-<pid>-<random> (else
+/dev/shm/ai.quietrabbit.app-<uid>/cef-<pid>-<random>), removed at exit. With no usable
+tmpfs there is no CEF and Cloud Chat is unavailable for the run. Startup sweeps the old
+persistent profile directories from app data (cloud_chat_gpu_pane/profile_dir.rs)
+(decisions.id=959 changes this mechanism when items.id=850 lands; update this sentence
+then).
 
 `cargo tauri dev` does not enforce the CSP (tauri-2.11.2 source), so verify CSP changes with `cargo tauri build --debug --no-bundle` and the devtools console filtered on "Refused to".
 
@@ -100,10 +113,13 @@ removal before release: find_focus_file's compile-time CARGO_MANIFEST_DIR path
 (items.id=617), the privacy-filter dev paths (QR_PRIVACY_FILTER_MODEL and the
 $HOME/.local/share/quietrabbit/models/ fallback used only when no data root is
 set, privacy_model/paths.rs, items.id=678: compiled in but never read by a
-release build, pinned by release_ tests; see "Privacy model" below), the
+release build, pinned by release_ tests; see .claude/rules/privacy-model.md), the
 calibration examples' CARGO_MANIFEST_DIR path to src-tauri/resources
 (examples/support/mod.rs, items.id=984), and focus_dev's schema-directory path
 (examples/focus_dev.rs and its use of CARGO_MANIFEST_DIR for emit-migration, items.id=898).
+`QR_CEF_GPU_DIAG=1` turns on Chromium's verbose logging (enable-logging, v, vmodule).
+`QR_CEF_PANE_DIAG` turns on pane diagnostics: `1` or `all`, or a comma list of `input`,
+`resize`, `scale`. Both work in debug builds only.
 
 ## Linux releases (items.id=1000, decisions.id=980)
 

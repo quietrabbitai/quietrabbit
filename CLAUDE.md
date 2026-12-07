@@ -34,6 +34,9 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
   key_statements, rekey_statement), checking first; a scan test enforces it.
   Order: check, key, cipher_compatibility, journal_mode.
   Never use sqlx::query!() macros — no static DATABASE_URL in many-small-encrypted-DB topology.
+  CI builds SQLCipher v4.14.0, the declared lower bound (decisions.id=924); local may be
+  newer. Write SQL for the older build. CI is authoritative for SQL behaviour and a local
+  green run is not enough. The pin is re-evaluated at the items.id=700 STOP point.
 - Data key: never written in the clear to the app's databases or files, and never
   in IPC responses. It lives in Rust AppState/KeyRegistry for the duration of the
   session. At rest it exists only as the password wrap and the recovery seal in
@@ -64,6 +67,12 @@ mounted at /mnt/NAS -- the LXC and Docker stack are retired):
 
 Rust dev runs locally on Garuda via cargo.
 Docker and the LXC container are retired — do not reference them.
+
+Launch a dev run through scripts/rig/scratch-run.sh (see scripts/rig/README.md), never
+against the real data directory. It points XDG_DATA_HOME, XDG_CACHE_HOME and
+XDG_CONFIG_HOME at a scratch tree and unsets QR_* and OLLAMA_*, so exported .env values
+under those names do not leak in. QR_DATA_ROOT does not isolate the app.
+XDG_RUNTIME_DIR is not isolated.
 
 Key commands:
   cargo build                                          — compile check
@@ -169,8 +178,10 @@ indexmap (not HashMap) wherever gate policy dispatch requires insertion-order de
 
 ### Secrets (relocated from Chat-PM standing rule 50, D6-529)
 API keys and credentials are NEVER hardcoded in source or committed files.
-Values live in .env only (gitignored). This applies to every session touching
-this repo, human or AI.
+The app keeps provider keys in its encrypted database, entered through the UI; .env
+holds none, and nothing in the app loads .env. This applies to every session touching
+this repo, human or AI. The environment variables the app does read are listed in
+QUIET_RABBIT_ARCHITECTURE.md, Section 2.1.
 
 ## Ending a Session (write the handoff yourself)
 This project runs a multi-chat coordination system outside this repo (a
