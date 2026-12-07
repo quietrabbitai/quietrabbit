@@ -7,12 +7,20 @@
 //!
 //! Why: a scratch run (`scripts/rig/scratch-run.sh`) exposes no CDP page target until a Cloud Chat
 //! pane is open, and `open_cloud_chat_panes` is an IPC command only the main webview can call.
-//! These two app arguments let a rig open a named provider's pane, logged out, without the GUI,
-//! and close that pane's popup through the same command the popup-close button calls.
+//! These app arguments let a rig open named providers' panes, logged out, without the GUI, put one
+//! of them on screen and take it off again, and close a pane's popup through the same command the
+//! popup-close button calls.
 //!
 //! - `--qr-rig-open-pane=<provider_id>`: after startup, calls `open_cloud_chat_panes` (the real
 //!   command function, so the cookie-restore skip for a logged-out run, the session bookkeeping
-//!   and the `launch_url` lookup in `shared.db` are exactly the app's own) until a pane exists.
+//!   and the `launch_url` lookup in `shared.db` are exactly the app's own) until every asked pane
+//!   exists. Repeatable (items.id=1021).
+//! - `--qr-rig-show-pane=<provider_id>`: once the panes are open, puts that pane on screen with
+//!   the two commands the frontend uses, `set_active_pane` (a new pane starts hidden and paints
+//!   nothing until then) and `set_pane_layout` (that pane only). Repeatable: panes are shown in
+//!   the order given, 5 s apart, and the last one stays.
+//! - `--qr-rig-hide-after-ms=<N>`: N ms after the last show, no pane active and an empty layout,
+//!   through the same two commands, as when the user navigates away.
 //! - `--qr-rig-close-popup-after-ms=<N>`: after each `cloud-chat-popup-opened` event, waits N ms
 //!   (so the rig can look at the popup target first) and calls `close_cloud_chat_popup`.
 //!
@@ -22,7 +30,8 @@
 //! ignored, and nothing here ever stops the app. Logs carry provider ids and counts only.
 //!
 //! Not covered, by construction: the popup-close button's own React `onClick` (the button lives in
-//! the frontend, which is behind the login screen) and the Tauri IPC serialisation of the call.
+//! the frontend, which is behind the login screen), the frontend's own layout arithmetic and the
+//! Tauri IPC serialisation of the calls.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -30,21 +39,40 @@ use std::time::Duration;
 
 use tauri::{Listener, Manager};
 
+use crate::commands::cloud_chat_pane::{
+    set_active_pane, set_pane_layout, PaneLayoutEntry, PaneLayoutState, PaneRectFraction,
+};
+
 pub(crate) const OPEN_PANE_FLAG: &str = "--qr-rig-open-pane";
 pub(crate) const CLOSE_POPUP_FLAG: &str = "--qr-rig-close-popup-after-ms";
+pub(crate) const SHOW_PANE_FLAG: &str = "--qr-rig-show-pane";
+pub(crate) const HIDE_AFTER_FLAG: &str = "--qr-rig-hide-after-ms";
+
+/// How long one shown pane stays before the next is shown.
+const SHOW_DWELL: Duration = Duration::from_secs(5);
+
+/// Where a shown pane is put, as fractions of the window's content area.
+const SHOWN_RECT: PaneRectFraction = PaneRectFraction {
+    x: 0.25,
+    y: 0.1,
+    width: 0.7,
+    height: 0.8,
+};
 
 /// How often the open is retried while the pane host cannot take a pane yet (the GLArea is not
 /// realized), and for how long.
 const OPEN_RETRY_EVERY: Duration = Duration::from_millis(500);
 const OPEN_GIVE_UP_AFTER: u32 = 60;
 
-/// Upper bound for the popup hold so a typo cannot park the close for hours.
-const MAX_POPUP_HOLD_MS: u64 = 600_000;
+/// Upper bound for a rig delay so a typo cannot park it for hours.
+const MAX_HOLD_MS: u64 = 600_000;
 
 /// What the rig asked for. `Default` is "nothing".
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RigOptions {
-    pub open_pane: Option<String>,
+    pub open_panes: Vec<String>,
+    pub show_panes: Vec<String>,
+    pub hide_after: Option<Duration>,
     pub close_popup_after: Option<Duration>,
 }
 
@@ -72,21 +100,27 @@ where
         };
         match flag {
             OPEN_PANE_FLAG => {
-                let id = value.trim();
-                if id.is_empty() || !id.chars().all(is_provider_id_char) {
-                    log::warn!("rig_hooks: {flag} needs a provider id slug, ignored");
-                } else {
-                    opts.open_pane = Some(id.to_string());
+                if let Some(id) = provider_id(flag, value) {
+                    if !opts.open_panes.contains(&id) {
+                        opts.open_panes.push(id);
+                    }
                 }
             }
-            CLOSE_POPUP_FLAG => match value.trim().parse::<u64>() {
-                Ok(ms) if ms <= MAX_POPUP_HOLD_MS => {
-                    opts.close_popup_after = Some(Duration::from_millis(ms));
+            SHOW_PANE_FLAG => {
+                if let Some(id) = provider_id(flag, value) {
+                    opts.show_panes.push(id);
                 }
-                _ => log::warn!(
-                    "rig_hooks: {flag} needs whole milliseconds up to {MAX_POPUP_HOLD_MS}, ignored"
-                ),
-            },
+            }
+            HIDE_AFTER_FLAG => {
+                if let Some(hold) = hold(flag, value) {
+                    opts.hide_after = Some(hold);
+                }
+            }
+            CLOSE_POPUP_FLAG => {
+                if let Some(hold) = hold(flag, value) {
+                    opts.close_popup_after = Some(hold);
+                }
+            }
             f if f.starts_with("--qr-rig-") => {
                 log::warn!("rig_hooks: unknown rig flag `{f}`, ignored");
             }
@@ -94,6 +128,27 @@ where
         }
     }
     opts
+}
+
+/// The flag's value as a provider id, or `None` with a warning.
+fn provider_id(flag: &str, value: &str) -> Option<String> {
+    let id = value.trim();
+    if id.is_empty() || !id.chars().all(is_provider_id_char) {
+        log::warn!("rig_hooks: {flag} needs a provider id slug, ignored");
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// The flag's value as a delay, or `None` with a warning.
+fn hold(flag: &str, value: &str) -> Option<Duration> {
+    match value.trim().parse::<u64>() {
+        Ok(ms) if ms <= MAX_HOLD_MS => Some(Duration::from_millis(ms)),
+        _ => {
+            log::warn!("rig_hooks: {flag} needs whole milliseconds up to {MAX_HOLD_MS}, ignored");
+            None
+        }
+    }
 }
 
 /// A provider id is a plain slug (cloud_chat_pane.rs relies on the same shape).
@@ -135,11 +190,51 @@ pub fn spawn(app: &tauri::AppHandle, open_pane_count: Arc<AtomicUsize>, opts: Ri
         });
     }
 
-    if let Some(provider_id) = opts.open_pane {
+    if !opts.open_panes.is_empty() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            open_until_a_pane_exists(app, provider_id, open_pane_count).await;
+            if !open_until_every_pane_exists(&app, &opts.open_panes, open_pane_count).await {
+                return;
+            }
+            if opts.show_panes.is_empty() {
+                return;
+            }
+            for (i, provider_id) in opts.show_panes.iter().enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(SHOW_DWELL).await;
+                }
+                put_on_screen(&app, Some(provider_id)).await;
+            }
+            if let Some(after) = opts.hide_after {
+                tokio::time::sleep(after).await;
+                put_on_screen(&app, None).await;
+            }
         });
+    }
+}
+
+/// Does what the frontend does to change which pane is on screen: activates it (or none), then
+/// reports the layout, one entry for the shown pane and none when no pane is on screen.
+async fn put_on_screen(app: &tauri::AppHandle, shown: Option<&str>) {
+    if let Err(e) = set_active_pane(shown.map(str::to_string), app.clone()).await {
+        log::warn!("rig_hooks: set_active_pane failed: {e}");
+    }
+    let layout = shown
+        .map(|id| PaneLayoutEntry {
+            provider_id: id.to_string(),
+            rect: SHOWN_RECT,
+        })
+        .into_iter()
+        .collect();
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    let result = set_pane_layout(layout, scale, app.state::<PaneLayoutState>(), app.clone()).await;
+    match (result, shown) {
+        (Ok(()), Some(id)) => log::info!("rig_hooks: showing the pane of provider={id}"),
+        (Ok(()), None) => log::info!("rig_hooks: no pane on screen"),
+        (Err(e), _) => log::warn!("rig_hooks: set_pane_layout failed: {e}"),
     }
 }
 
@@ -150,15 +245,17 @@ fn popup_provider_id(payload: &str) -> Option<String> {
 }
 
 /// The pane host drops an open that arrives before its GLArea is realized (with a warning, no
-/// error), so the command is repeated until the open-pane counter moves.
-async fn open_until_a_pane_exists(
-    app: tauri::AppHandle,
-    provider_id: String,
+/// error), so the command is repeated until the open-pane counter reaches the number asked.
+async fn open_until_every_pane_exists(
+    app: &tauri::AppHandle,
+    provider_ids: &[String],
     open_pane_count: Arc<AtomicUsize>,
-) {
+) -> bool {
+    let wanted = provider_ids.len();
+    let names = provider_ids.join(",");
     for attempt in 1..=OPEN_GIVE_UP_AFTER {
         let result = crate::commands::cloud_chat_pane::open_cloud_chat_panes(
-            vec![provider_id.clone()],
+            provider_ids.to_vec(),
             app.state::<crate::auth::registry::KeyRegistry>(),
             app.clone(),
             app.state::<sqlx::SqlitePool>(),
@@ -166,21 +263,22 @@ async fn open_until_a_pane_exists(
         .await;
         match result {
             Ok(()) => {}
-            Err(e) => log::warn!("rig_hooks: open of provider={provider_id} failed: {e}"),
+            Err(e) => log::warn!("rig_hooks: open of provider={names} failed: {e}"),
         }
         tokio::time::sleep(OPEN_RETRY_EVERY).await;
         let panes = open_pane_count.load(Ordering::Relaxed);
-        if panes > 0 {
+        if panes >= wanted {
             log::info!(
-                "rig_hooks: pane open for provider={provider_id} (open panes: {panes}, \
+                "rig_hooks: pane open for provider={names} (open panes: {panes}, \
                  attempt {attempt})"
             );
-            return;
+            return true;
         }
     }
     log::error!(
-        "rig_hooks: no pane opened for provider={provider_id} after {OPEN_GIVE_UP_AFTER} attempts"
+        "rig_hooks: no pane opened for provider={names} after {OPEN_GIVE_UP_AFTER} attempts"
     );
+    false
 }
 
 #[cfg(test)]
@@ -208,8 +306,8 @@ mod tests {
         // predicate is what it branches on.
         assert!(RigOptions::default().is_empty());
         assert!(!RigOptions {
-            open_pane: Some("duckai".into()),
-            close_popup_after: None
+            open_panes: vec!["duckai".into()],
+            ..Default::default()
         }
         .is_empty());
     }
@@ -221,17 +319,32 @@ mod tests {
             "--qr-rig-open-pane=duckai",
             "--qr-rig-close-popup-after-ms=4000",
         ]);
-        assert_eq!(o.open_pane.as_deref(), Some("duckai"));
+        assert_eq!(o.open_panes, ["duckai"]);
         assert_eq!(o.close_popup_after, Some(Duration::from_millis(4000)));
+    }
+
+    #[test]
+    fn several_panes_one_shown_then_hidden() {
+        let o = parse([
+            "--qr-rig-open-pane=duckai",
+            "--qr-rig-open-pane=gemini",
+            "--qr-rig-open-pane=duckai",
+            "--qr-rig-show-pane=gemini",
+            "--qr-rig-show-pane=duckai",
+            "--qr-rig-hide-after-ms=3000",
+        ]);
+        assert_eq!(o.open_panes, ["duckai", "gemini"]);
+        assert_eq!(o.show_panes, ["gemini", "duckai"]);
+        assert_eq!(o.hide_after, Some(Duration::from_millis(3000)));
     }
 
     #[test]
     fn each_flag_works_alone() {
         let o = parse(["--qr-rig-open-pane=duckai"]);
-        assert_eq!(o.open_pane.as_deref(), Some("duckai"));
+        assert_eq!(o.open_panes, ["duckai"]);
         assert_eq!(o.close_popup_after, None);
         let o = parse(["--qr-rig-close-popup-after-ms=0"]);
-        assert_eq!(o.open_pane, None);
+        assert!(o.open_panes.is_empty());
         assert_eq!(o.close_popup_after, Some(Duration::ZERO));
     }
 
@@ -247,6 +360,8 @@ mod tests {
             "--qr-rig-close-popup-after-ms=-1",
             "--qr-rig-close-popup-after-ms=99999999999",
             "--qr-rig-close-popup-after-ms",
+            "--qr-rig-show-pane=a b",
+            "--qr-rig-hide-after-ms=later",
             "--qr-rig-unknown=1",
         ] {
             assert!(parse([bad]).is_empty(), "{bad} should be ignored");
@@ -259,7 +374,7 @@ mod tests {
             "--qr-rig-close-popup-after-ms=oops",
             "--qr-rig-open-pane=duckai",
         ]);
-        assert_eq!(o.open_pane.as_deref(), Some("duckai"));
+        assert_eq!(o.open_panes, ["duckai"]);
         assert_eq!(o.close_popup_after, None);
     }
 
