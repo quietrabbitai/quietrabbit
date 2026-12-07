@@ -136,6 +136,12 @@ jobs:
         timeout-minutes: 2
         run: .github/scripts/ci-toolchain-drift.sh self-test
 
+      # items.id=645: the release build checks OpenSSL's PGP signature. This job
+      # builds no OpenSSL, so the check is proven here with keys made for it.
+      - name: Self-test of the OpenSSL signature check
+        timeout-minutes: 2
+        run: scripts/release/build_sqlcipher.sh --self-test-openssl-signature
+
       # items.id=1003: the release job's checksum script, on stub packages.
       - name: Self-test of the release checksums
         timeout-minutes: 2

@@ -12,16 +12,21 @@
 #       lib/libsqlcipher.a compiled against it. No shared library of either.
 #   build_sqlcipher.sh --print-openssl-version
 #       For scripts/release/check_openssl_current.py.
+#   build_sqlcipher.sh --verify-openssl <tarball> <signature>
+#       Only the two checks --static makes on the tarball: hash and signature.
+#   build_sqlcipher.sh --self-test-openssl-signature
+#       The signature check against keys made for the test. Needs gpg.
 #
 # Either build writes <prefix>/build.env: the KEY=VALUE lines a cargo build
 # needs to use it (append them to $GITHUB_ENV).
 #
-# The SQLCipher commit and the OpenSSL hash are what is trusted, so
-# SQLCIPHER_CLONE_URL may name another copy of the repository, and
-# OPENSSL_TARBALL a tarball already on disk (it is hash-checked all the same).
+# The SQLCipher commit and the OpenSSL hash and signing key are what is trusted,
+# so SQLCIPHER_CLONE_URL may name another copy of the repository, and
+# OPENSSL_TARBALL and OPENSSL_SIGNATURE files already on disk (they are checked
+# all the same).
 #
 # Needs git, a C compiler, make, pkg-config; --shared also the OpenSSL headers;
-# --static also perl, curl and readelf.
+# --static also perl, curl, gpg and readelf.
 set -euo pipefail
 
 # v4.14.0 is the declared LOWER BOUND (decisions.id=924): local SQLCipher is
@@ -37,14 +42,24 @@ SQLCIPHER_URL=${SQLCIPHER_CLONE_URL:-https://github.com/sqlcipher/sqlcipher.git}
 #   https://github.com/openssl/openssl/releases/tag/openssl-3.5.10
 # The SHA-256 below is the one that release publishes as
 # openssl-3.5.10.tar.gz.sha256 (read 2026-12-04). No announcement text was read
-# for this version, the tarball was not downloaded and no PGP signature was
-# checked: the release job's build is what checks the tarball against the hash.
+# for this version.
 # THE REBUILD TRIGGER (decisions.id=983 point 3): the release job runs
 # check_openssl_current.py, which fails when this is not the newest 3.5.x. To
-# move: take the new version and hash from its release, and update this note.
+# move: take the new version and hash from its release, run --verify-openssl on
+# the new tarball and its .asc, and update this note.
 OPENSSL_VERSION=3.5.10
 OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 OPENSSL_URL=https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz
+
+# THE SIGNING KEY (items.id=645): the primary key's fingerprint, as
+# https://openssl-library.org/source/ states it (read 2026-12-06), and that one
+# public key beside this script, exported from
+# https://openssl-library.org/source/pubkeys.asc. Releases are signed by a
+# one-year subkey (the one in the file expires 2027-05-26). When a release is
+# signed by a newer subkey the check fails: export the key again from that page
+# and compare the fingerprint, which stays this one until 2031-05-26.
+OPENSSL_KEY_FINGERPRINT=B146647E45A7B33947AB226B2A2C87D161692D40
+OPENSSL_KEY_FILE=$(cd "$(dirname "$0")" && pwd)/openssl-release-key.asc
 
 # Compiled into libcrypto: where it looks for openssl.cnf (openssldir) and for
 # modules (under prefix). Only root can create /nonexistent and it normally does
@@ -74,12 +89,148 @@ die() {
   exit 1
 }
 usage() {
-  die "usage: $0 --shared|--static <new or empty prefix directory> | --print-openssl-version"
+  die "usage: $0 --shared|--static <new or empty prefix directory> | --print-openssl-version |
+       --verify-openssl <tarball> <signature> | --self-test-openssl-signature"
+}
+
+# --- Is this the pinned tarball, signed by the pinned key? -------------------
+
+verify_openssl_hash() {
+  echo "$OPENSSL_SHA256  $1" | sha256sum --check --status ||
+    die "the OpenSSL tarball's SHA-256 is $(sha256sum "$1" | cut -d' ' -f1), expected $OPENSSL_SHA256"
+}
+
+# verify_signature <file> <signature> <public key file> <primary fingerprint>
+#                  <scratch directory>
+# In a keyring of its own, so that no key of this machine's counts. An EXPIRED
+# SIGNING SUBKEY is accepted: the SHA-256 above still fixes the bytes, and the
+# subkeys last a year, so a pin would otherwise stop building with nothing
+# changed. A bad, unknown or revoked one is not, nor an expired primary key.
+verify_signature() {
+  local home status signer primary
+  command -v gpg >/dev/null || die "gpg is needed to check the OpenSSL signature"
+  [ -s "$2" ] || die "no signature at $2"
+  home=$(mktemp -d "$5/gnupg.XXXXXX")
+  gpg --homedir "$home" --batch --no-autostart --quiet --import "$3" 2>/dev/null ||
+    die "cannot import the public key $3"
+  # The status lines decide, not the exit status: gpg's says nothing about
+  # which key signed.
+  status=$(gpg --homedir "$home" --batch --no-autostart --status-fd 1 \
+    --verify "$2" "$1" 2>/dev/null) || true
+  if grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|REVKEYSIG) ' <<<"$status"; then
+    die "the signature on $1 is bad, expired, by a revoked key or by an unknown one:
+$status"
+  fi
+  grep -qE '^\[GNUPG:\] (GOODSIG|EXPKEYSIG) ' <<<"$status" ||
+    die "no good signature on $1:
+$status"
+  # VALIDSIG's last field is the primary key's fingerprint.
+  signer=$(awk '$2 == "VALIDSIG" { print $NF }' <<<"$status")
+  [ "$signer" = "$4" ] || die "$1 is signed by '$signer', expected $4"
+  primary=$(gpg --homedir "$home" --batch --no-autostart --with-colons --list-keys "$4" 2>/dev/null |
+    awk -F: '$1 == "pub" { print $2 }')
+  [[ $primary != [er] ]] || die "the signing key $4 has expired or is revoked"
+  echo "signature good, by $4"
+}
+
+self_test_signature() {
+  local root keys failures=0 cases=0
+  command -v gpg >/dev/null || die "gpg is needed for this self-test"
+  root=$(mktemp -d)
+  keys="$root/maker"
+  mkdir -m 700 "$keys"
+  # shellcheck disable=SC2064 # expanded now, while root is in scope
+  trap "gpgconf --homedir '$keys' --kill all 2>/dev/null || true; rm -rf '$root'" EXIT
+
+  g() {
+    gpg --homedir "$keys" --batch --quiet --pinentry-mode loopback --passphrase '' "$@" 2>/dev/null
+  }
+  fingerprint_of() {
+    g --with-colons --list-keys "=$1" | awk -F: '$1 == "fpr" { print $10; exit }'
+  }
+  # make_signer <name> <primary expiry> <subkey expiry> [gpg options for the time]
+  make_signer() {
+    local name=$1 primary=$2 sub=$3 fpr
+    shift 3
+    g "$@" --quick-generate-key "$name" ed25519 cert "$primary"
+    fpr=$(fingerprint_of "$name")
+    g "$@" --quick-add-key "$fpr" ed25519 sign "$sub"
+    g "$@" --local-user "$fpr" --armor --output "$root/$name.asc" --detach-sign "$root/file"
+    g "$@" --armor --output "$root/$name.pub" --export "$fpr"
+    echo "$fpr"
+  }
+  # expect <label> <text wanted, or "" to pass> <file> <signature> <key> <fpr>
+  expect() {
+    local label=$1 wanted=$2 said status=0
+    shift 2
+    said=$( (verify_signature "$@" "$root") 2>&1) || status=$?
+    cases=$((cases + 1))
+    if { [ -z "$wanted" ] && [ "$status" -eq 0 ]; } ||
+      { [ -n "$wanted" ] && [ "$status" -ne 0 ] && [[ $said == *"$wanted"* ]]; }; then
+      echo "ok   $label"
+    else
+      echo "FAIL $label (exit $status): $said"
+      failures=$((failures + 1))
+    fi
+  }
+
+  echo "the bytes that are signed" >"$root/file"
+  echo "other bytes" >"$root/tampered"
+  local good other old dead revoked past='20200101T000000!'
+  good=$(make_signer good never never)
+  other=$(make_signer other never never)
+  old=$(make_signer old never 1d --faked-system-time "$past")
+  dead=$(make_signer dead 1d never --faked-system-time "$past")
+  revoked=$(make_signer revoked never never)
+  # gpg made a revocation certificate with the key, disarmed by a colon.
+  sed 's/^:---/---/' "$keys/openpgp-revocs.d/$revoked.rev" | g --import
+  g --armor --yes --output "$root/revoked.pub" --export "$revoked"
+  cat "$root/good.pub" "$root/other.pub" >"$root/both.pub"
+
+  local file="$root/file"
+  expect "a good signature passes" "" "$file" "$root/good.asc" "$root/good.pub" "$good"
+  expect "a tampered file is refused" "BADSIG" "$root/tampered" "$root/good.asc" "$root/good.pub" "$good"
+  expect "an unknown key is refused" "ERRSIG" "$file" "$root/other.asc" "$root/good.pub" "$good"
+  expect "a known key that is not the pinned one is refused" "is signed by '$other'" \
+    "$file" "$root/other.asc" "$root/both.pub" "$good"
+  expect "a missing signature is refused" "no signature at" \
+    "$file" "$root/absent.asc" "$root/good.pub" "$good"
+  expect "an expired signing subkey passes" "" "$file" "$root/old.asc" "$root/old.pub" "$old"
+  expect "an expired primary key is refused" "has expired or is revoked" \
+    "$file" "$root/dead.asc" "$root/dead.pub" "$dead"
+  expect "a revoked key is refused" "REVKEYSIG" "$file" "$root/revoked.asc" "$root/revoked.pub" "$revoked"
+
+  # The committed key is the pinned one, and nothing else is in the file.
+  local committed
+  committed=$(gpg --homedir "$keys" --batch --with-colons --show-keys "$OPENSSL_KEY_FILE" 2>/dev/null |
+    awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }')
+  cases=$((cases + 1))
+  if [ "$committed" = "$OPENSSL_KEY_FINGERPRINT" ]; then
+    echo "ok   the committed key file holds the pinned key only"
+  else
+    echo "FAIL the committed key file holds '$committed'"
+    failures=$((failures + 1))
+  fi
+
+  echo "self-test: $cases cases, $failures failure(s)"
+  [ "$failures" -eq 0 ]
 }
 
 case "${1:-}" in
 --print-openssl-version)
   echo "$OPENSSL_VERSION"
+  exit 0
+  ;;
+--self-test-openssl-signature)
+  self_test_signature
+  exit
+  ;;
+--verify-openssl)
+  [ $# -eq 3 ] || usage
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  verify_openssl_hash "$2"
+  verify_signature "$2" "$3" "$OPENSSL_KEY_FILE" "$OPENSSL_KEY_FINGERPRINT" "$work"
   exit 0
   ;;
 --shared) mode=shared ;;
@@ -105,9 +256,15 @@ build_openssl() {
   else
     curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$tarball" "$OPENSSL_URL"
   fi
+  local signature="$work/openssl.tar.gz.asc"
+  if [ -n "${OPENSSL_SIGNATURE:-}" ]; then
+    cp "$OPENSSL_SIGNATURE" "$signature"
+  else
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$signature" "$OPENSSL_URL.asc"
+  fi
   # Before anything in it is unpacked or run.
-  echo "$OPENSSL_SHA256  $tarball" | sha256sum --check --status ||
-    die "the OpenSSL tarball's SHA-256 is $(sha256sum "$tarball" | cut -d' ' -f1), expected $OPENSSL_SHA256"
+  verify_openssl_hash "$tarball"
+  verify_signature "$tarball" "$signature" "$OPENSSL_KEY_FILE" "$OPENSSL_KEY_FINGERPRINT" "$work"
   mkdir "$work/openssl"
   tar -xzf "$tarball" -C "$work/openssl" --strip-components=1
   (
