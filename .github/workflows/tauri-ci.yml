@@ -81,6 +81,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # items.id=645: one toolchain version in rust-toolchain.toml and the
+      # workflows. Its self-test is in `package-scripts`.
+      - name: Toolchain version agrees
+        run: .github/scripts/ci-toolchain-drift.sh check
+
       - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -125,6 +130,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # items.id=645: the drift check in `lint` can still fail.
+      - name: Self-test of the toolchain drift check
+        timeout-minutes: 2
+        run: .github/scripts/ci-toolchain-drift.sh self-test
 
       # items.id=1003: the release job's checksum script, on stub packages.
       - name: Self-test of the release checksums
