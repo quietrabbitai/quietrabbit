@@ -80,8 +80,8 @@ Key commands:
   cargo clippy --tests -- -D warnings                  — lint (CI gate)
   cargo deny fetch && cargo deny check                 — advisories/licenses/bans/sources (CI gate; run `fetch` first: CI uses the advisory database of the day and a local copy that is days old passes advisories CI then fails, items.id=927)
   cargo test 2>&1 | grep -E "^error|test result"      — test summary (PLAIN, never --lib: --lib skips the src-tauri/tests/ targets)
-  git branch --show-current                            — verify branch (must show main)
-  git log --oneline main | head -10                    — commit verification
+  git branch --show-current                            — verify branch (must show item-<id>)
+  git log --oneline -10                                — commit verification
 
 The cargo commands above run from src-tauri/. CI (.github/workflows/tauri-ci.yml) splits the gate over parallel jobs: `lint` (fmt, deny, the Linux package table), `clippy`, `check` (the tests), `frontend` (items.id=787) and `package-scripts` (the .deb's scripts and AppArmor profile; linux-packaging rule file). A change is not verified until build, fmt, clippy, deny and plain test all pass locally. Build plus test alone has let both a compile break and a fmt failure reach unpushed main undetected (items.id=532).
 
@@ -168,8 +168,9 @@ Design sessions must all complete before shared infrastructure build begins.
 ## Rust/Tauri Architecture
 
 ### Branch rule (standing)
-ALL commits → main. Only branch: main. rust-migration branch is retired.
-Verify before every commit: `git branch --show-current` must show main.
+Every item is built on branch item-<id> cut from origin/main (decisions.id=991). Commit there and stop at the hold: never push, never
+commit to main, never gh pr merge. Chat-PM ships the reviewed commits (ci_push.py --branch); GitHub merges on the five required checks.
+Verify before every commit: `git branch --show-current` must show item-<id>.
 
 ### Cargo conventions
 Edition: 2021. One Cargo.toml at src-tauri/.
