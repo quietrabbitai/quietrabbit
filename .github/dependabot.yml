@@ -1,0 +1,16 @@
+# Keeps the workflows' action pins (commit SHAs) current (items.id=645). Only
+# github-actions is listed: Cargo and npm versions are moved by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # Pinned to an untagged commit of its master branch, which Dependabot would
+      # move to the newest commit rather than to a release. Moved by hand.
+      - dependency-name: dtolnay/rust-toolchain
