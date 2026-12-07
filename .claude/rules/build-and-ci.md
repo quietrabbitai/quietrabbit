@@ -115,10 +115,28 @@ closed under items.id=586: a
 `double_must_use` lint against `#[async_trait]`-generated methods, new
 or tightened on a newer stable, failed CI on pre-existing code the same
 day a local `cargo clippy -- -D warnings` run passed clean). The version is
-in three places: rust-toolchain.toml, tauri-ci.yml and linux-release.yml (the
-release guards compare the last with rust-toolchain.toml, on a tag only). Bump
-them together, deliberately, and re-run the full local gate above (including
-clippy -D warnings) before pushing a bump.
+in three places: rust-toolchain.toml, tauri-ci.yml and linux-release.yml.
+.github/scripts/ci-toolchain-drift.sh compares all three in `lint` (items.id=645;
+its self-test runs in `package-scripts`), and the release guards compare the last
+two on a tag. Bump them together, deliberately, and re-run the full local gate
+above (including clippy -D warnings) before pushing a bump.
+
+CI supply chain (items.id=645):
+- Every action in every workflow is pinned by commit SHA, with the version in a
+  trailing comment; a new `uses:` follows. Nothing enforces it. Take the SHA of
+  the tag's commit (`git ls-remote --tags`, the `^{}` line of an annotated tag).
+- .github/dependabot.yml proposes action updates monthly, minor and patch in one
+  PR. A bump in linux-release.yml is proven only by a release tag.
+  dtolnay/rust-toolchain is ignored (an untagged master commit): move it by hand,
+  in both workflows. Cargo and npm are not listed.
+- tauri-ci.yml, linux-release.yml and privacy-model-release.yml set a read-only
+  token at the top; only the model release's publish job asks for more.
+- deny.toml denies any registry but crates.io and any git source; `allow-git` is
+  empty.
+- `frontend` runs `npm audit --audit-level=high --omit=dev --include=prod` after
+  `npm ci`. --include=prod is required: frontend/.npmrc's include=dev overrides
+  --omit=dev. A new advisory can turn the job red with nothing changed. Dev
+  dependencies are not audited.
 
 Dev-only paths must be flagged in a comment where added and tracked for
 removal before release: find_focus_file's compile-time CARGO_MANIFEST_DIR path
@@ -234,7 +252,17 @@ block and linux-release.yml call it, and the CI cache keys hash the file.
   no system openssl.cnf or module is loaded by default (OPENSSL_CONF still is).
   HTTPS roots come from openssl-probe through native-tls.
 - OpenSSL publishes the hash only as the release's .sha256 file; the
-  announcement states none. No PGP signature is checked.
+  announcement states none.
+- SIGNATURE (items.id=645): before unpacking, --static also verifies the
+  release's .asc against scripts/release/openssl-release-key.asc and the primary
+  fingerprint pinned in the script, in a keyring of its own. Bad, unknown and
+  revoked are refused, and an expired primary key (2031-05-26); an expired
+  signing subkey is accepted, because the hash fixes the bytes. A release signed
+  by a newer subkey fails until the key file is exported again from
+  openssl-library.org/source/pubkeys.asc. `--verify-openssl <tarball> <.asc>`
+  runs both checks alone; `--self-test-openssl-signature` runs in
+  `package-scripts` and the release job. The real 3.5.10 signature verified on
+  Garuda (2026-12-06); the release containers' gpg has not run it.
 - REBUILD TRIGGER: scripts/release/check_openssl_current.py (release job, before
   the long build; has --self-test) fails unless the pin is the newest 3.5.x
   linked from openssl-library.org/source/. It fails closed: no network, a
