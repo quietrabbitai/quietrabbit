@@ -523,6 +523,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # items.id=645: production dependencies only, because only they are meant
+      # to reach the shipped bundle. --include=prod is needed as well:
+      # frontend/.npmrc has include=dev, which otherwise overrides --omit=dev.
+      - name: Audit production dependencies
+        run: npm audit --audit-level=high --omit=dev --include=prod
+
       - name: Typecheck
         run: npx tsc -b
 
