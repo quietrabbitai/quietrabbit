@@ -228,12 +228,10 @@ pub struct CefInitResult {
     pub pending_work: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
 }
 
-/// Diagnostic variant, retained from the (failed) GMainContext-isolation
-/// experiment for the external_message_pump comparison -- the
-/// `external_message_pump` parameter is now IGNORED when
-/// `multi_threaded_message_loop` is used (see module docs), kept only so
-/// bin/bare_tauri_cpu_test.rs still compiles against this signature.
-/// Production code should call `initialize_cef()`.
+/// The body of `initialize_cef()`, which is its only caller. Production code
+/// calls that function; `root_cache_path` and the errors are documented there.
+/// `_external_message_pump_ignored` has no effect: CEF is initialized with
+/// `multi_threaded_message_loop`, so no external message pump is used.
 pub fn initialize_cef_with_pump_setting(
     root_cache_path: &std::path::Path,
     _external_message_pump_ignored: bool,

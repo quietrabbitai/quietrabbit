@@ -36,7 +36,7 @@ Everything here is for scratch runs only. Nothing in it reads or writes the real
    scratch dir you created (check the path first).
 5. Another QR instance may be running. A scratch run starts its own Ollama sidecar on the next free
    port (21434-21443). In a build with the Privacy Filter library linked, **logging in** inside a scratch
-   run starts a 1.6 GB model download into the scratch tree (see CLAUDE.md, "Privacy model").
+   run starts a 1.6 GB model download into the scratch tree (see .claude/rules/privacy-model.md).
 6. Stop the app with SIGTERM to the main process (what `--secs` does), never SIGKILL, so it can
    clean up its sidecar and its profile directory. Do not leave a DevTools-created page open
    at exit: both crashed runs during this rig's development (SIGTRAP at shutdown) had one.

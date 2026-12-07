@@ -34,6 +34,9 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
   key_statements, rekey_statement), checking first; a scan test enforces it.
   Order: check, key, cipher_compatibility, journal_mode.
   Never use sqlx::query!() macros — no static DATABASE_URL in many-small-encrypted-DB topology.
+  CI builds SQLCipher v4.14.0, the declared lower bound (decisions.id=924); local may be
+  newer. Write SQL for the older build. CI is authoritative for SQL behaviour and a local
+  green run is not enough. The pin is re-evaluated at the items.id=700 STOP point.
 - Data key: never written in the clear to the app's databases or files, and never
   in IPC responses. It lives in Rust AppState/KeyRegistry for the duration of the
   session. At rest it exists only as the password wrap and the recovery seal in
@@ -65,14 +68,20 @@ mounted at /mnt/NAS -- the LXC and Docker stack are retired):
 Rust dev runs locally on Garuda via cargo.
 Docker and the LXC container are retired — do not reference them.
 
+Launch a dev run through scripts/rig/scratch-run.sh (see scripts/rig/README.md), never
+against the real data directory. It points XDG_DATA_HOME, XDG_CACHE_HOME and
+XDG_CONFIG_HOME at a scratch tree and unsets QR_* and OLLAMA_*, so exported .env values
+under those names do not leak in. QR_DATA_ROOT does not isolate the app.
+XDG_RUNTIME_DIR is not isolated.
+
 Key commands:
   cargo build                                          — compile check
   cargo fmt --check                                    — formatting (CI gate; `cargo fmt` reformats the whole crate and cannot be scoped to a file; to fix one file run `rustfmt` on that path; after any `cargo fmt` run `git status` and stage by explicit path (project guide entry cargo_fmt_does_not_scope_to_files))
   cargo clippy --tests -- -D warnings                  — lint (CI gate)
   cargo deny fetch && cargo deny check                 — advisories/licenses/bans/sources (CI gate; run `fetch` first: CI uses the advisory database of the day and a local copy that is days old passes advisories CI then fails, items.id=927)
   cargo test 2>&1 | grep -E "^error|test result"      — test summary (PLAIN, never --lib: --lib skips the src-tauri/tests/ targets)
-  git branch --show-current                            — verify branch (must show main)
-  git log --oneline main | head -10                    — commit verification
+  git branch --show-current                            — verify branch (must show item-<id>)
+  git log --oneline -10                                — commit verification
 
 The cargo commands above run from src-tauri/. CI (.github/workflows/tauri-ci.yml) splits the gate over parallel jobs: `lint` (fmt, deny, the Linux package table), `clippy`, `check` (the tests), `frontend` (items.id=787) and `package-scripts` (the .deb's scripts and AppArmor profile; linux-packaging rule file). A change is not verified until build, fmt, clippy, deny and plain test all pass locally. Build plus test alone has let both a compile break and a fmt failure reach unpushed main undetected (items.id=532).
 
@@ -159,8 +168,9 @@ Design sessions must all complete before shared infrastructure build begins.
 ## Rust/Tauri Architecture
 
 ### Branch rule (standing)
-ALL commits → main. Only branch: main. rust-migration branch is retired.
-Verify before every commit: `git branch --show-current` must show main.
+Every item is built on branch item-<id> cut from origin/main (decisions.id=991). Commit there and stop at the hold: never push, never
+commit to main, never gh pr merge. Chat-PM ships the reviewed commits (ci_push.py --branch); GitHub merges on the five required checks.
+Verify before every commit: `git branch --show-current` must show item-<id>.
 
 ### Cargo conventions
 Edition: 2021. One Cargo.toml at src-tauri/.
@@ -169,8 +179,10 @@ indexmap (not HashMap) wherever gate policy dispatch requires insertion-order de
 
 ### Secrets (relocated from Chat-PM standing rule 50, D6-529)
 API keys and credentials are NEVER hardcoded in source or committed files.
-Values live in .env only (gitignored). This applies to every session touching
-this repo, human or AI.
+The app keeps provider keys in its encrypted database, entered through the UI; .env
+holds none, and nothing in the app loads .env. This applies to every session touching
+this repo, human or AI. The environment variables the app does read are listed in
+QUIET_RABBIT_ARCHITECTURE.md, Section 2.1.
 
 ## Ending a Session (write the handoff yourself)
 This project runs a multi-chat coordination system outside this repo (a
