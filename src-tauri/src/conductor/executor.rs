@@ -10452,7 +10452,6 @@ mod tests {
                 .create_if_missing(false)
                 .pragma("key", format!("\"x'{}'\"", db_key.as_str()))
                 .pragma("cipher_compatibility", "4")
-                .pragma("journal_mode", "DELETE")
                 .connect()
                 .await
                 .expect("open domain_context.db");

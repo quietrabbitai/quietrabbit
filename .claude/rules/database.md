@@ -22,6 +22,9 @@ KeyRegistry's clear() at logout/idle-timeout, silently extending decrypted
 access beyond the window that boundary exists to enforce. shared.db is the
 one exception — genuinely unencrypted, pooled via items.id=483.
 SQLCipher linkage: libsqlite3-sys sqlcipher feature (D6-346).
+Dropping a sqlx connection does not close it before the next statement runs
+(its worker thread closes it later): close() it first when the next step needs
+the file to itself, such as leaving WAL mode (items.id=1022).
 
 ## SQLCipher check and the key choke point (items.id=1001, decisions.id=983)
 GATE-CRITICAL. A plain SQLite (tested: 3.54.1) accepts PRAGMA key with no error,
