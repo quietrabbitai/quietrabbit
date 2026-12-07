@@ -79,10 +79,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
           components: rustfmt, clippy
@@ -109,7 +109,7 @@ jobs:
             --work-dir "$RUNNER_TEMP/selftest-paths"
 
       - name: cargo-deny (advisories, licenses, bans, sources)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: src-tauri/Cargo.toml
 
@@ -124,7 +124,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # items.id=1003: the release job's checksum script, on stub packages.
       - name: Self-test of the release checksums
@@ -175,7 +175,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Pinned to the same version as rust-toolchain.toml (repo root) --
       # dtolnay/rust-toolchain@stable always installs whatever is
@@ -189,7 +189,7 @@ jobs:
       # gate (including clippy -D warnings) before pushing a bump -- see
       # CLAUDE.md.
       - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
           components: rustfmt, clippy
@@ -205,7 +205,7 @@ jobs:
       # @actions/cache (6.3.0), which reads this variable from the step env.
       # Same value in both copies of this step (clippy and check).
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
         with:
@@ -217,7 +217,7 @@ jobs:
       # Save step below) only when the needed .deb set changed.
       - name: Restore apt .deb cache
         id: apt-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/apt-debs
           key: apt-debs-v1-restore-${{ github.run_id }}
@@ -258,7 +258,7 @@ jobs:
 
       - name: Save apt .deb cache
         if: steps.apt-install.outputs.apt_key != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/apt-debs
           key: ${{ steps.apt-install.outputs.apt_key }}
@@ -275,7 +275,7 @@ jobs:
       # to it rebuilds.
       - name: Cache SQLCipher (FTS5-enabled) build
         id: sqlcipher-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/sqlcipher-fts5
           key: sqlcipher-shared-${{ runner.os }}-${{ hashFiles('scripts/release/build_sqlcipher.sh') }}
@@ -321,7 +321,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       QR_REQUIRE_STOCK_AGE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Pinned to the same version as rust-toolchain.toml (repo root) --
       # dtolnay/rust-toolchain@stable always installs whatever is
@@ -335,7 +335,7 @@ jobs:
       # gate (including clippy -D warnings) before pushing a bump -- see
       # CLAUDE.md.
       - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
           components: rustfmt, clippy
@@ -351,7 +351,7 @@ jobs:
       # @actions/cache (6.3.0), which reads this variable from the step env.
       # Same value in both copies of this step (clippy and check).
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
         with:
@@ -363,7 +363,7 @@ jobs:
       # Save step below) only when the needed .deb set changed.
       - name: Restore apt .deb cache
         id: apt-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/apt-debs
           key: apt-debs-v1-restore-${{ github.run_id }}
@@ -404,7 +404,7 @@ jobs:
 
       - name: Save apt .deb cache
         if: steps.apt-install.outputs.apt_key != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/apt-debs
           key: ${{ steps.apt-install.outputs.apt_key }}
@@ -421,7 +421,7 @@ jobs:
       # to it rebuilds.
       - name: Cache SQLCipher (FTS5-enabled) build
         id: sqlcipher-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/sqlcipher-fts5
           key: sqlcipher-shared-${{ runner.os }}-${{ hashFiles('scripts/release/build_sqlcipher.sh') }}
@@ -501,10 +501,10 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Node 24 (pinned)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
