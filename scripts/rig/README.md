@@ -219,15 +219,21 @@ identifier) **between two phases** with `--reuse`, never in the real data direct
 
 ### Rig flags: open a pane and close its popup without the GUI (items.id=860)
 
-Two **debug-build-only** app arguments (`src-tauri/src/rig_hooks.rs`), passed after `--` like any other
+**Debug-build-only** app arguments (`src-tauri/src/rig_hooks.rs`), passed after `--` like any other
 app argument. They are arguments, not environment variables, because `scratch-run.sh` unsets every `QR_*`
 variable; that rule is unchanged.
 
 - `--qr-rig-open-pane=<provider_id>`: after startup the app calls `open_cloud_chat_panes` (the real
   command function: logged out, no cookie restore, the `launch_url` from the scratch `shared.db`) and
   repeats it every 500 ms until a pane exists (the pane host drops an open that arrives before its
-  GLArea is realized), for at most 30 s. With `RIG_RUST_LOG='warn,quietrabbit_lib::rig_hooks=info'` (the default `warn` hides it) `app.log` gets
+  GLArea is realized), for at most 30 s. Repeat the flag to open several panes (items.id=1021). With `RIG_RUST_LOG='warn,quietrabbit_lib::rig_hooks=info'` (the default `warn` hides it) `app.log` gets
   `rig_hooks: pane open for provider=<id>`.
+- `--qr-rig-show-pane=<provider_id>`: once the panes are open, puts that one on screen with the two
+  commands the frontend uses, `set_active_pane` and `set_pane_layout`. A new pane starts hidden: until
+  it is activated it paints nothing, so a layout alone shows nothing and no texture exists. Repeatable:
+  shown in the order given, 5 s apart, the last one stays.
+- `--qr-rig-hide-after-ms=<N>`: N ms after the last show, no pane active and an empty layout, as when
+  the user navigates away.
 - `--qr-rig-close-popup-after-ms=<N>`: after each `cloud-chat-popup-opened` event, wait N ms (so you can
   look at the popup over CDP first), then call `close_cloud_chat_popup`, the command behind the popup-close
   button and Ctrl+W. With the same `RIG_RUST_LOG`, `app.log` gets `rig_hooks: closing the popup of provider=<id>`.
@@ -275,6 +281,22 @@ Do not copy a flag name into code outside `rig_hooks.rs`.
 
 The earlier route to the main webview (the WebKitGTK inspector socket, `WEBKIT_INSPECTOR_HTTP_SERVER`,
 used once in items.id=855) is no longer needed for opening a pane. It was never a tested recipe.
+
+### close-check.sh: is the exit clean (items.id=1021)
+
+```
+scripts/rig/close-check.sh [--sigterm] [--runs N] none|visible|away|hidden2|never OUT_DIR
+```
+
+Starts a scratch run per case (3 by default), closes the app's window through a KWin script (or sends
+SIGTERM), and passes only if the process is gone, systemd-coredump and the kernel have no crash record
+for its pid, the app logged `RunEvent::Exit`, and the run's CEF profile directory was removed. Needs a
+KDE session, so CI does not run it. The pane cases need a debug build (rig flags) and load duck.ai (and
+Gemini) logged out. It deletes nothing (safety rule 4). KWin closing the window is not a pointer click.
+
+On the loader as it was before items.id=1021, `away` and `hidden2` crashed 3 of 3. `visible` passed (the
+texture of a pane on screen is still in a GPU submission, so its release is deferred), and so did `never`
+(a pane never shown has no texture) and `none`: those three do not detect that defect.
 
 ## Recipes
 
