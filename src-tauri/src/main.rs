@@ -87,6 +87,25 @@ fn raise_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// items.id=1020: takes the main window off the screen at the start of the exit
+/// handler, which then holds the GTK thread for about 1.8 s of cleanup. On a
+/// window close the window is already destroyed here, but the request has not
+/// reached the compositor, so without the flush it stays up, frozen, until the
+/// process ends. On a signal exit the window still exists and is hidden first.
+#[cfg(target_os = "linux")]
+fn take_main_window_off_screen(app_handle: &tauri::AppHandle) {
+    use gtk::prelude::*;
+
+    if let Some(window) = app_handle.get_webview_window("main") {
+        if let Ok(gtk_window) = window.gtk_window() {
+            gtk_window.hide();
+        }
+    }
+    if let Some(display) = gtk::gdk::Display::default() {
+        display.flush();
+    }
+}
+
 /// Plain, synchronous entry point -- NOT `#[tokio::main]`.
 ///
 /// CEF's subprocess dispatch (`cloud_chat_gpu_pane::dispatch_cef_subprocess`) must
@@ -951,9 +970,9 @@ async fn async_main() {
             tauri::WindowEvent::CloseRequested { .. } => {
                 // Stop the sidecar on window close. kill_on_drop(true) is the
                 // crash-exit safety net; this provides the graceful path with
-                // logging. Spawned without await — window closes immediately.
-                // RunEvent::Exit (below, in app.run()'s closure) is now
-                // handled too (items.id=315 — CEF pane/shutdown cleanup).
+                // logging. Spawned without await. RunEvent::Exit (below, in
+                // app.run()'s closure) follows at once, takes the window off
+                // the screen (items.id=1020) and does the rest of the cleanup.
                 log::info!("main: window close requested — stopping Ollama sidecar");
                 let handle = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -1095,6 +1114,9 @@ async fn async_main() {
     // existing. `.build()` returning is not the same milestone.
     app.run(move |app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            // items.id=1020: before any cleanup, so the close is seen at once.
+            #[cfg(target_os = "linux")]
+            take_main_window_off_screen(app_handle);
             // items.id=586: the `CloseRequested` handler below spawns an
             // async `stop()` that races this very `RunEvent::Exit` ->
             // `_exit(0)` sequence (items.id=586's own source facts: that
@@ -1312,6 +1334,29 @@ mod tests {
             !on_failure.contains("dialog"),
             "no dialog (decisions.id=983)"
         );
+    }
+
+    /// items.id=1020: the window leaves the screen before the first cleanup
+    /// step of the exit handler. A textual check of this file: it catches a
+    /// move or a removal, not behaviour (scripts/rig/close-check.sh does).
+    #[test]
+    fn the_exit_handler_takes_the_window_off_screen_first() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+
+        let handler = at("if let tauri::RunEvent::Exit = event {");
+        let off_screen = at("take_main_window_off_screen(app_handle);");
+        let first_cleanup = at("quietrabbit_lib::privacy_model::runtime::cancel();");
+        assert!(handler < off_screen && off_screen < first_cleanup);
+        assert!(production.contains("display.flush();"));
     }
 
     /// items.id=667: the single-instance plugin must be registered after both

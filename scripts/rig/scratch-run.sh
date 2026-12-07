@@ -170,6 +170,7 @@ if [ "$secs" -gt 0 ]; then
   kill -0 "$pid" 2>/dev/null && stop_app
 else
   wait "$pid"
+  echo "scratch-run: app exit status $?"
 fi
 wait 2>/dev/null
 
