@@ -52,11 +52,17 @@
 //! `GLArea::render` handler).
 
 use std::ffi::{c_void, CStr, CString};
+use std::sync::OnceLock;
 
-/// Owns the `libGLESv2`/`libEGL` handles for the process lifetime. Callers
-/// keep this alive for as long as they need proc-address resolution,
-/// matching the GLArea's own realized lifetime -- same convention as the
-/// module this replaces.
+/// Owns the `libGLESv2`/`libEGL` handles. There is one per process, in
+/// [`GlProcLoader::shared`], and it is never dropped (items.id=1021).
+///
+/// `wgpu_hal` and `glow` resolve raw function pointers through the loader,
+/// cache them and keep no reference to it, so dropping it `dlclose`s the
+/// libraries under pointers that are still called. On Linux that was a real
+/// SIGSEGV twice: on the first frame (items.id=226) and on window close
+/// (items.id=1021), where GTK destroys the `GLArea` before `close_all_panes`
+/// frees the pane textures. No widget's lifetime is long enough.
 pub struct GlProcLoader {
     gles: libloading::Library,
     _egl: libloading::Library,
@@ -77,13 +83,22 @@ fn dlsym_raw(lib: &libloading::Library, name: &CStr) -> Option<*const c_void> {
 }
 
 impl GlProcLoader {
+    /// The process's loader, opened on the first call.
+    ///
     /// # Safety-relevant note
-    /// Must run on the main thread, with GTK already initialized and the
-    /// GLArea's context current (`area.make_current()` called first) --
-    /// GTK's own GL/EGL setup is what guarantees `libGLESv2.so`/`libEGL.so`
-    /// are already loaded into the process (dlopen here just resolves a
-    /// handle to them, does not perform first-load initialization).
-    pub fn open() -> Self {
+    /// The first call must run on the main thread, with GTK already
+    /// initialized and the GLArea's context current (`area.make_current()`
+    /// called first) -- GTK's own GL/EGL setup is what guarantees
+    /// `libGLESv2.so`/`libEGL.so` are already loaded into the process
+    /// (dlopen here just resolves a handle to them, does not perform
+    /// first-load initialization). Panics if a library or
+    /// `eglGetProcAddress` is missing.
+    pub fn shared() -> &'static Self {
+        static SHARED: OnceLock<GlProcLoader> = OnceLock::new();
+        SHARED.get_or_init(Self::open)
+    }
+
+    fn open() -> Self {
         let gles = unsafe {
             libloading::Library::new("libGLESv2.so.2")
                 .or_else(|_| libloading::Library::new("libGLESv2.so"))
@@ -133,24 +148,6 @@ impl GlProcLoader {
     /// A loader closure suitable for
     /// `wgpu_hal::gles::Adapter::new_external`/`glow::Context::from_loader_function`
     /// -- both take `impl FnMut(&str) -> *const c_void`.
-    ///
-    /// CORRECTED (items.id=226, 2026-08-08): this used to recommend that
-    /// each call site open its own `GlProcLoader` rather than share one.
-    /// That was the root cause of a real SIGSEGV, confirmed via gdb against
-    /// a coredump: both consumers only call the loader closure at
-    /// construction time to eagerly resolve and cache raw function
-    /// pointers, then never touch it again -- they do not keep the
-    /// `GlProcLoader` (or its `libloading::Library` handles) alive
-    /// themselves. A `GlProcLoader` dropped right after use `dlclose`s
-    /// `libGLESv2.so.2`/`libEGL.so.1`, and once nothing else in the process
-    /// independently references them (confirmed: nothing else in this
-    /// GTK/EGL/Mesa stack loads `libGLESv2.so.2` directly), that's a real
-    /// `munmap`, not just a refcount decrement -- every pointer already
-    /// cached by either consumer is left dangling. The one instance this
-    /// module's own struct doc already says to keep alive for the GLArea's
-    /// realized lifetime must in fact be the *same* instance shared by
-    /// every consumer that resolves pointers from it during that lifetime,
-    /// not one each.
     pub fn loader_fn(&self) -> impl FnMut(&str) -> *const c_void + '_ {
         move |name: &str| self.get_proc_address(name)
     }

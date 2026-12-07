@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Closes the app's window (or sends SIGTERM) on a scratch run and checks that the exit was clean
+# (items.id=1021). Local only: needs a KDE session (KWin scripting over qdbus6), a debug build for
+# the pane cases, and systemd-coredump. CI does not run it.
+#
+#   close-check.sh [--sigterm] [--runs N] CASE OUT_DIR
+#
+#   CASE     none      no pane
+#            visible   one pane on screen
+#            away      one pane shown, then navigated away from
+#            hidden2   two panes, both shown in turn: one left on screen, one hidden
+#            never     one pane that is never put on screen
+#   OUT_DIR  parent of the scratch dirs (CASE-1, CASE-2, ...), which must not exist yet. Nothing is
+#            deleted: remove them yourself afterwards.
+#
+# The pane cases load duck.ai (and Gemini), logged out. Core dumps are off for the runs.
+#
+# A run passes only if all hold: the process is gone, systemd-coredump has no record for its pid,
+# the app logged RunEvent::Exit, and the run's CEF profile directory (seen before the close) is gone.
+# Exit 0: every run passed. 1: a run failed. 2: a run could not be set up, so it proves nothing.
+set -u
+
+die() { echo "close-check: $*" >&2; exit "${2:-2}"; }
+
+how=window
+runs=3
+while [ $# -gt 0 ]; do
+  case $1 in
+    --sigterm) how=sigterm; shift ;;
+    --runs) runs=${2:-}; shift 2 ;;
+    -*) die "unknown option $1" 64 ;;
+    *) break ;;
+  esac
+done
+case $runs in '' | *[!0-9]*) die "--runs needs a number" 64 ;; esac
+[ $# -eq 2 ] || { awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$0" >&2; exit 64; }
+case_name=$1
+out=$(realpath -m -- "$2")
+
+ready=""
+app_args=()
+case $case_name in
+  none) ;;
+  visible)
+    app_args=(--qr-rig-open-pane=duckai --qr-rig-show-pane=duckai)
+    ready="showing the pane" ;;
+  away)
+    app_args=(--qr-rig-open-pane=duckai --qr-rig-show-pane=duckai --qr-rig-hide-after-ms=6000)
+    ready="no pane on screen" ;;
+  hidden2)
+    app_args=(--qr-rig-open-pane=duckai --qr-rig-open-pane=gemini
+      --qr-rig-show-pane=gemini --qr-rig-show-pane=duckai)
+    ready="showing the pane of provider=duckai" ;;
+  never)
+    app_args=(--qr-rig-open-pane=duckai)
+    ready="pane open for" ;;
+  *) die "unknown case $case_name" 64 ;;
+esac
+
+for tool in qdbus6 journalctl; do
+  command -v "$tool" >/dev/null || die "$tool not found" 69
+done
+[ -n "${XDG_RUNTIME_DIR:-}" ] || die "XDG_RUNTIME_DIR is not set"
+here=$(dirname -- "$(realpath -- "$0")")
+mkdir -p -- "$out" || die "cannot create $out"
+ulimit -c 0
+
+# Asks KWin to close the windows of one process, as the title bar's button does.
+close_window() {
+  local pid=$1 js=$out/close-$1.js name=qr-close-check-$1 id
+  printf 'for (const w of workspace.windowList()) if (w.pid === %s) w.closeWindow();\n' "$pid" >"$js"
+  id=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$js" "$name") || return 1
+  qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.run >/dev/null || return 1
+  sleep 1
+  qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null
+}
+
+failed=0
+for n in $(seq 1 "$runs"); do
+  dir=$out/$case_name-$n
+  [ ! -e "$dir" ] || die "$dir already exists"
+  since=$(date +%s)
+  RIG_RUST_LOG=info "$here/scratch-run.sh" "$dir" -- "${app_args[@]}" >"$out/$case_name-$n.run" 2>&1 &
+  runner=$!
+
+  pid=""
+  profile=""
+  for _ in $(seq 1 60); do
+    sleep 1
+    kill -0 "$runner" 2>/dev/null || break
+    [ -s "$dir/app.pid" ] && pid=$(cat -- "$dir/app.pid")
+    [ -n "$pid" ] || continue
+    profile=$(compgen -G "$XDG_RUNTIME_DIR/ai.quietrabbit.app/cef-$pid-*" | head -1)
+    [ -n "$profile" ] || continue
+    if [ -z "$ready" ]; then
+      grep -q "post-show_all state" "$dir/app.log" && break
+    else
+      grep -q "rig_hooks: $ready" "$dir/app.log" && break
+    fi
+  done
+  # Time for the panes to load, paint and be composited.
+  sleep 8
+  { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || die "$case_name run $n: the app is not running (see $dir/app.log)"
+  [ -n "$profile" ] && [ -d "$profile" ] || die "$case_name run $n: no CEF profile directory for pid $pid"
+  [ -z "$ready" ] || grep -q "rig_hooks: $ready" "$dir/app.log" ||
+    die "$case_name run $n: the panes never reached the asked state (see $dir/app.log); stop pid $pid"
+
+  if [ "$how" = sigterm ]; then
+    kill -TERM "$pid"
+  else
+    close_window "$pid" || die "$case_name run $n: KWin scripting failed; stop pid $pid"
+  fi
+
+  why=""
+  for _ in $(seq 1 60); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    why="$why still-running"
+    kill -TERM "$pid" 2>/dev/null
+  fi
+  wait "$runner" 2>/dev/null
+  # systemd-coredump writes its record after the process is gone.
+  sleep 3
+  record=$(journalctl -q --since "@$since" -o short 2>/dev/null |
+    grep -E "Process $pid \(quietrabbit\)|quietrabbit\[$pid\]: segfault")
+  [ -z "$record" ] || why="$why crash-record"
+  grep -q "RunEvent::Exit" "$dir/app.log" || why="$why no-RunEvent::Exit"
+  [ ! -e "$profile" ] || why="$why profile-left"
+
+  if [ -z "$why" ]; then
+    echo "PASS $case_name run $n ($how): pid $pid gone, no crash record, profile removed"
+  else
+    echo "FAIL $case_name run $n ($how): pid $pid:$why"
+    [ -z "$record" ] || printf '%s\n' "$record" | head -3 | cut -c1-200
+    coredumpctl list "$pid" --no-pager 2>/dev/null | tail -1 | cut -c1-120
+    [ ! -e "$profile" ] || echo "  left behind: $profile"
+    failed=1
+  fi
+done
+exit "$failed"
