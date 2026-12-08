@@ -3,6 +3,8 @@ paths:
   - "src-tauri/src/cloud_chat_gpu_pane/pane_scale.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/pane_host.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/render.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/platform.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/linux/**"
   - "src-tauri/src/commands/cloud_chat_pane.rs"
   - "frontend/src/cloudChatAccess/PaneHitLayer.tsx"
   - "frontend/src/cloudChatAccess/PopupHitLayer.tsx"
@@ -67,9 +69,12 @@ popup-close one.
 Verified on KDE, native Wayland and XWayland. No decision says R1 supports X11
 sessions; native Xorg is untested and unclaimed. XWayland is checked because
 the AppImage's GTK hook sets `GDK_BACKEND=x11` (cef-packaging rule file).
-`render.rs` and `pane_host.rs` are Linux-only (items.id=706): the only pane host
-is GTK. A Windows or macOS host (decisions.id=877, 933) has to establish its own
-scale behaviour.
+`render.rs` and `pane_host.rs` are the shared half; `linux/` is the only
+`PaneSurface` implementer (platform.rs, items.id=941), so all are still compiled
+only on Linux (items.id=706). The shared half takes `k` from
+`PaneSurface::pane_scale`. A Windows or macOS host (decisions.id=877, 933) has to
+establish its own scale behaviour. tests/pane_boundary_gate.rs keeps GTK and GL
+names out of the shared files.
 
 ### Re-checking
 No test can see a page's size. On a change here or a CEF bump, on a real

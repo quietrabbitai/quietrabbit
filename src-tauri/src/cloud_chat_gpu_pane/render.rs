@@ -1,5 +1,6 @@
 //! OSR render pipeline: imports CEF's paint output into a wgpu texture and
-//! composites every open pane into GTK's shared `GLArea` framebuffer.
+//! composites every open pane into the one shared target the platform gives
+//! it (on Linux, GTK's `GLArea` framebuffer, wrapped by `linux/gl_target.rs`).
 //!
 //! Adapted from the retained spike's proven pipeline
 //! (qr-spike-192/cef-rs/examples/osr/src/{main,webrender}.rs). Phase A

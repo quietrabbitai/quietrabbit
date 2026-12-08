@@ -10,7 +10,7 @@ use gtk::prelude::*;
 /// browser-navigation JS event, ported line-for-line from wry's own
 /// `webkitgtk::synthetic_mouse_events::create_js_mouse_event` (private to
 /// wry's crate, source at wry-0.55.1/src/webkitgtk/synthetic_mouse_events.rs)
-/// -- see `PaneHost::install`'s doc comment for why this is reimplemented
+/// -- see `surface::install`'s doc comment for why this is reimplemented
 /// here instead of reused. `held` is the BACK=0b01/FORWARD=0b10 bitmask
 /// after this press is folded in, matching what wry's own `BackForwardState`
 /// tracks; only the mousedown branch is needed since mouseup (and the real
@@ -86,7 +86,7 @@ fn mouse_backforward_mousedown_js(event: &gtk::gdk::EventButton, held: u8) -> St
 /// `webview.parent().and_then(|w| w.parent())` expecting stock tao/wry's
 /// fixed two-level webview -> GtkBox -> GtkWindow layout, then
 /// `.downcast::<gtk::Window>().unwrap()` -- their own comment says "Safe
-/// to unwrap unless this is not from tao". `PaneHost::install` calls this
+/// to unwrap unless this is not from tao". `surface::install` calls this
 /// right after reparenting the webview one level deeper into its own
 /// `gtk::Overlay`, which makes exactly that not-from-tao case real: the
 /// "grandparent" becomes the host vbox (a GtkBox, not a GtkWindow), the
@@ -138,7 +138,7 @@ pub(super) fn fix_webview_click_handlers(webview_widget: &gtk::Widget) -> bool {
     use gtk::glib::translate::ToGlibPtr;
     let object = webview_widget.upcast_ref::<gtk::glib::Object>();
     // SAFETY: `webview_widget` holds a reference for the whole call, and this
-    // runs from `PaneHost::install` on the GTK main thread.
+    // runs from `surface::install` on the GTK main thread.
     let clear = unsafe {
         crate::cloud_chat_gpu_pane::signal_removal::clear_signals(
             object.to_glib_none().0,

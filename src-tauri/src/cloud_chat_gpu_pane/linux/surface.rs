@@ -117,7 +117,7 @@ impl PaneSurface for GtkSurface {
     }
 }
 
-/// Creates the `Overlay`/`GLArea` pair `PaneHost::install` composites: the
+/// Creates the `Overlay`/`GLArea` pair `surface::install` composites: the
 /// reparented webview becomes the overlay's base child, the `GLArea` is
 /// added as a transparent overlay child above it and configured for
 /// on-demand (not every-frame-clock-tick) rendering, matching
@@ -155,7 +155,7 @@ fn build_overlay_and_glarea(webview_widget: gtk::Widget) -> (gtk::Overlay, gtk::
 }
 
 /// Body of the GLArea's `realize` signal handler, wired up in
-/// `PaneHost::install`. Runs once per GLArea realization: activates the
+/// `surface::install`. Runs once per GLArea realization: activates the
 /// GL context, re-applies the private-event-window input-shape fix GTK
 /// forces a realize to redo, and builds the one shared `RenderState`/
 /// `glow::Context` from the process's `GlProcLoader`.

@@ -1,6 +1,10 @@
-//! Single-window GTK/wgpu pane host -- multi-pane, on-demand (items.id=202
+//! Single-window pane host -- multi-pane, on-demand (items.id=202
 //! piece 5, items.id=223), single-window compositing (items.id=202 real
 //! positioning fix, 2026-08-07).
+//!
+//! items.id=941: this file is the shared half. It reaches the platform only
+//! through `platform::PaneSurface`; the GTK widgets and GL target are in
+//! `linux/`. The history below describes the Linux design.
 //!
 //! # What this replaces, and why
 //! The prior design (this file, formerly `sync_window.rs`) gave every open
@@ -51,7 +55,7 @@
 //! winit/Wayland connection). With no second event loop, there is no second
 //! connection for `tao` to be blind to -- GTK's own main loop already owns
 //! the GLArea's draw cycle as a first-class `GSource` (the periodic
-//! `glib::timeout_add_local` below, and the GLArea's own `render`/`resize`
+//! `glib::timeout_add_local` in main.rs, and the GLArea's own `render`/`resize`
 //! signals). This is the expected, structural consequence of removing the
 //! thing that caused the freeze bug -- worth verifying under sustained use,
 //! not just asserting from the argument (see the harness's own manual
@@ -237,6 +241,8 @@ const ZOOM_LEVEL_STEP: f64 = 0.5;
 /// value anyone would reach by mis-clicking a few times.
 const ZOOM_LEVEL_MIN: f64 = -6.0;
 /// `1.2^6 ~= 299%` -- symmetric ceiling, same reasoning as `ZOOM_LEVEL_MIN`.
+/// A step also stops where the pane scale `k` leaves nothing more to show
+/// (`pane_scale::step_user_level`): 250% at `k` = 2.
 const ZOOM_LEVEL_MAX: f64 = 6.0;
 /// The user zoom level a new pane starts at and Ctrl+0 returns to. 0.0 is
 /// 100%: the same CSS pixel as QR's own interface (items.id=1006). This is the
@@ -253,7 +259,7 @@ pub(super) struct PaneState {
     pub(super) browser_lifecycle: BrowserLifecycle,
     // Arc<Mutex<>>, not Rc<RefCell<>> -- shared with PaneRenderHandler, whose
     // view_rect runs on CEF's UI thread while this pane's own resize-sync
-    // (PaneHost's GLArea render/resize callbacks, main thread) writes it.
+    // (`PaneHost::tick`/`resize`, main thread) writes it.
     // See PaneRenderHandler::size docs (render.rs) for why this must not be
     // an Rc<RefCell<>> under multi_threaded_message_loop=true (items.id=203
     // audit, 2026-08-03) -- unchanged reasoning, still two real OS threads.
@@ -261,7 +267,7 @@ pub(super) struct PaneState {
     /// Receives the constructed `Browser` from `LifeSpanHandler::on_after_created`
     /// (see render.rs docs) -- CEF's UI thread delivers it here since
     /// creation is async under multi_threaded_message_loop. Drained on every
-    /// GLArea `render` tick (see `PaneHost::install`), same role as the old
+    /// render tick (`PaneHost::tick`), same role as the old
     /// design's per-tick `pump()`.
     browser_ready_rx: Option<std::sync::mpsc::Receiver<cef::Browser>>,
     /// The physical pixel size (whole window content area x this pane's own
@@ -332,8 +338,8 @@ pub(super) struct PopupState {
 }
 
 /// One notification `drain_popup_requests`/`drain_popup_events`/
-/// `drain_popup_close_requests` produced this tick, for `PaneHost::install`'s
-/// `connect_render` closure (which has `app_handle` in scope) to turn into
+/// `drain_popup_close_requests` produced this tick, for `PaneHost::tick`
+/// (which has `app_handle` in scope) to turn into
 /// an actual `AppHandle::emit` call -- kept out of `PaneManager` itself so
 /// this plain-data struct stays free of any Tauri dependency, matching
 /// `sync_pane_sizes`/`drain_ready_browsers`'s own existing convention of
@@ -372,8 +378,8 @@ pub(super) enum FocusTarget {
 }
 
 /// One shared render target's worth of pane bookkeeping. Not a
-/// `winit::ApplicationHandler` anymore -- a plain struct, driven by GTK's
-/// `GLArea` signals instead of a winit event loop.
+/// `winit::ApplicationHandler` anymore -- a plain struct, driven by the
+/// platform surface's render ticks instead of a winit event loop.
 pub(super) struct PaneManager {
     /// `IndexMap`, not `HashMap`: insertion order == pane open order, useful
     /// for anything that wants a stable display order (e.g. the frontend's
@@ -460,7 +466,8 @@ impl PaneManager {
     /// this pane's own `Window` to exist first; under single-window
     /// compositing the shared `RenderState`/`GLArea` already exists (built
     /// once, at GTK realize time, before any pane can open at all -- see
-    /// `PaneHost::install`), so the old precondition for deferring is gone.
+    /// `linux::surface::install`), so the old precondition for deferring is
+    /// gone.
     fn open_pane(
         &mut self,
         key: PaneKey,
@@ -809,7 +816,7 @@ impl PaneManager {
 
     /// Drains any browser CEF's UI thread finished constructing since the
     /// last tick (see render.rs's LifeSpanHandler docs). Called once per
-    /// GLArea `render` tick.
+    /// render tick.
     fn drain_ready_browsers(&mut self) {
         for pane in self.panes.values_mut() {
             if let Some(rx) = pane.browser_ready_rx.as_ref() {
@@ -1044,11 +1051,9 @@ impl PaneManager {
     /// items.id=379: drains `PaneContextMenuHandler`/`PopupContextMenuHandler
     /// ::run_context_menu`'s requests (render.rs, CEF's UI thread) queued
     /// since the last tick, resolving each one's requesting pane/popup to
-    /// its current on-screen pixel offset *within the GLArea* -- the caller
-    /// (`PaneHost::install`'s `connect_render` closure) has the GLArea's own
-    /// screen-space window origin, which this method (no GTK widget access)
-    /// does not, so it adds that on top of what's returned here before
-    /// actually popping a `gtk::Menu`. A request for a pane/popup whose rect
+    /// its current pixel offset *within the pane surface*. The surface's own
+    /// window origin is added by `PaneSurface::present_context_menu`'s
+    /// implementation, which has the widget. A request for a pane/popup whose rect
     /// isn't resolvable right now (closed in the meantime, or -- for a
     /// pane -- has no `layout` entry yet) is dropped with its callback
     /// cancelled, rather than left to answer CEF at some later, no-longer-
@@ -1087,9 +1092,9 @@ impl PaneManager {
 }
 
 /// items.id=379: one `ContextMenuRequested` plus its requesting pane/popup's
-/// current pixel offset *within the GLArea* -- see
-/// `drain_context_menu_requests`'s own doc for why the GLArea's further
-/// screen-space origin is added by the caller instead of here.
+/// current pixel offset *within the pane surface* -- see
+/// `drain_context_menu_requests`'s own doc for why the surface's further
+/// window origin is added by the platform instead of here.
 struct ResolvedContextMenuRequest {
     request: ContextMenuRequested,
     pane_offset: (u32, u32),
@@ -1180,8 +1185,8 @@ fn resolve_popup_rect(
 /// area) into a physical-pixel `(x, y, width, height)` rect within
 /// `container_size`, clamped to stay inside it. `None` for a degenerate
 /// (zero or negative) result. Shared between `sync_pane_sizes` above, the
-/// `glarea`-level click/mouse hit-testing and input-shape routing in
-/// `PaneHost::install` (items.id=257, Path A redesign) -- the single source
+/// `glarea`-level click/mouse hit-testing and input-shape routing of the
+/// removed Path A (items.id=257) -- the single source
 /// of truth this project's own pane-rect geometry requirement demands,
 /// used by both rendering and hit-testing rather than two independently
 /// -maintained copies -- and render.rs's own per-pane viewport computation:
@@ -1275,11 +1280,11 @@ pub struct PaneHost {
 }
 
 /// Creates the three mpsc channel pairs and the `PaneManager` that owns
-/// them, for `PaneHost::install`. The pairs are created once, here, for
+/// them, for `PaneHost::new`. The pairs are created once, here, for
 /// the app's whole lifetime; each pane clones the relevant sender half
 /// into its own `PaneLifeSpanHandler`/`PaneLoadHandler`/`ClientBuilder` at
 /// `open_pane` time (items.id=234, items.id=379) -- the receiver halves
-/// live on `PaneManager` itself, drained once per GTK render tick.
+/// live on `PaneManager` itself, drained once per render tick.
 fn build_pane_manager(
     app_handle: tauri::AppHandle,
     surface: Rc<dyn PaneSurface>,
@@ -1314,7 +1319,7 @@ fn build_pane_manager(
 /// `connect_resize` -- a pane opened between two window resizes painted
 /// at the right spot but CEF's own notion of its rect stayed stale until
 /// an incidental resize finally synced it, so clicks landed off-target
-/// until then. `connect_render` already recomputes `layout`/`glarea_size`
+/// until then. The surface's render handler already recomputes `layout`/`glarea_size`
 /// every tick and fires on `queue_render()` (see `PaneHost::queue_draw`'s
 /// doc), which `set_pane_layout` (commands/cloud_chat_pane.rs) already calls
 /// right after a pane's first layout fractions land -- so syncing here
@@ -2210,7 +2215,7 @@ impl PaneHost {
 // Main-thread-only global access
 // ---------------------------------------------------------------------------
 //
-// `PaneHost` (GTK objects throughout) is not `Send`, so it cannot be reached
+// `PaneHost` (`Rc` state and the platform's widgets) is not `Send`, so it cannot be reached
 // via `tauri::State` from `commands::cloud_chat_pane`'s async (tokio-side)
 // handlers the way the old `EventLoopProxy<PaneCommand>` -- Send + Sync by
 // winit's own guarantee -- was. The replacement is Tauri's own
@@ -2231,8 +2236,8 @@ thread_local! {
 }
 
 /// Installs the process-wide pane host. Must run once, on the main thread,
-/// after the main Tauri window exists (needs `WebviewWindow::gtk_window()`/
-/// `default_vbox()`). Returns the live open-pane-count handle so main.rs's
+/// after the main Tauri window exists (the Linux surface needs
+/// `WebviewWindow::gtk_window()`/`default_vbox()`). Returns the live open-pane-count handle so main.rs's
 /// GLib timeout can read it without reaching back into the thread-local.
 /// `None` when the host was skipped (items.id=1010).
 pub fn install(
@@ -2265,7 +2270,7 @@ pub fn report_webview_scale(device_pixel_ratio: f64) {
     crate::cloud_chat_gpu_pane::pane_scale::report_webview_scale(device_pixel_ratio);
 }
 
-/// Requests a redraw on the process-wide pane host's GLArea. Same
+/// Requests a redraw on the process-wide pane host's surface. Same
 /// main-thread-only contract as `dispatch`. Used by
 /// `commands::cloud_chat_pane::set_pane_layout` for an immediate resync the
 /// moment the frontend reports new layout fractions.

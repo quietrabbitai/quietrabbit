@@ -109,10 +109,8 @@ pub enum PaneCommand {
     },
     /// items.id=364: steps `key`'s tracked `PaneState.zoom_level` up/down/to
     /// zero and applies the resulting absolute level via
-    /// `PendingAction::SetZoomLevel`. Not wired to a pane's popup, if it has
-    /// one open -- see `adjust_pane_zoom`'s own doc (commands/cloud_chat_pane.rs)
-    /// for why, and `drain_popup_events` (items.id=366) for how a popup
-    /// still gets `DEFAULT_ZOOM_LEVEL` applied once, just not via this path.
+    /// `PendingAction::SetZoomLevel`. The pane's open popup, if any, takes the
+    /// same level (`PaneManager::apply_zoom`, items.id=1006).
     AdjustZoom {
         key: PaneKey,
         direction: ZoomDirection,

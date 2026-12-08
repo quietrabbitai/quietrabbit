@@ -155,7 +155,7 @@ impl RenderState {
     /// submission order).
     /// `target_fbo`: the GL framebuffer GTK's `GLArea` is actually bound to
     /// at the moment `render` signal fired (captured via
-    /// `GL_DRAW_FRAMEBUFFER_BINDING`, pane_host.rs's `connect_render`
+    /// `GL_DRAW_FRAMEBUFFER_BINDING`, surface.rs's `connect_render`
     /// handler). items.id=257 root cause (2026-08-28): `wgpu_hal::gles::
     /// Texture::default_framebuffer()` unconditionally targets GL
     /// framebuffer 0 (confirmed by reading wgpu-hal's own source --

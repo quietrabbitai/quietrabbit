@@ -35,7 +35,7 @@ use crate::cloud_chat_gpu_pane::PaneKey;
 // Those events are forwarded over `forward_pane_mouse_click`/
 // `forward_pane_mouse_move`/`forward_pane_mouse_wheel`
 // (commands/cloud_chat_pane.rs) to `PaneCommand::MouseClick`/`MouseMove`/
-// `MouseWheel`, handled in `PaneHost::dispatch` below -- see
+// `MouseWheel`, handled in `PaneHost::dispatch` (pane_host.rs) -- see
 // `cef_modifiers_from_dom`'s own doc for why event coordinates arrive
 // already pane-local, needing no origin-subtraction or scale-factor
 // division the way the deleted GDK path's `cef_mouse_event` required.
@@ -91,7 +91,7 @@ fn cef_modifiers_from_gdk(state: gtk::gdk::ModifierType) -> u32 {
 /// GDK's button number -> CEF's 3-button model. GDK also reports 8/9
 /// (back/forward), which have no `MouseButtonType` equivalent in CEF and are
 /// not forwarded -- back/forward-in-pane-content is not part of this scope
-/// (contrast `PaneHost::install`'s own back/forward reimplementation, which
+/// (contrast `surface::install`'s own back/forward reimplementation, which
 /// operates on QR's own webview widget, not pane content, for items.id=227).
 fn cef_mouse_button_from_gdk(button: u32) -> Option<MouseButtonType> {
     match button {

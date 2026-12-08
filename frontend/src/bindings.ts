@@ -724,11 +724,9 @@ export const commands = {
 	 *  browser's own Ctrl+=/Ctrl+-/Ctrl+0 accelerator would use, just driven from
 	 *  this app's own frontend since CEF's Chrome-runtime browser has no browser
 	 *  chrome of its own to bind that accelerator (see `ZoomDirection`'s own
-	 *  doc). Does not reach a pane's popup, if it has one open -- popups get the
-	 *  same `DEFAULT_ZOOM_LEVEL` applied once at creation (pane_host.rs's
-	 *  `drain_popup_events`, items.id=366), but aren't wired to this command's
-	 *  live in/out/reset stepping: they're short-lived OAuth login surfaces
-	 *  (items.id=234), not something a user is expected to sit and adjust.
+	 *  doc). The pane's open popup, if any, takes the same level: pane_host.rs's
+	 *  `PaneManager::apply_zoom` sets both, and sets them again after a main frame
+	 *  loads and when the pane scale changes (items.id=1006).
 	 */
 	adjustPaneZoom: (providerId: string, direction: ZoomDirection) => typedError<null, string>(__TAURI_INVOKE("adjust_pane_zoom", { providerId, direction })),
 	/**
