@@ -148,6 +148,8 @@ mod command_line;
 mod diag;
 #[cfg(target_os = "linux")]
 pub mod gl_loader;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod nav_hosts;
 mod pane_command;
 #[cfg(target_os = "linux")]

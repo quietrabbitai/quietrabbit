@@ -1,0 +1,505 @@
+//! The Linux pane surface: one `gtk::GLArea` over QR's webview, its signal
+//! handlers, and the install that builds it.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gtk::prelude::*;
+use tauri::Manager;
+
+#[cfg(debug_assertions)]
+use crate::cloud_chat_gpu_pane::diag;
+use crate::cloud_chat_gpu_pane::linux::webview_fixes::fix_webview_click_handlers;
+use crate::cloud_chat_gpu_pane::pane_host::{
+    build_pane_manager, drain_and_emit_popup_notifications, drain_and_show_context_menus,
+    pump_begin_frames, sync_frame_sizes, PaneHost, PaneManager,
+};
+use crate::cloud_chat_gpu_pane::render::RenderState;
+use crate::cloud_chat_gpu_pane::PaneKey;
+use crate::commands::cloud_chat_pane::{PaneLayoutState, PaneRectFraction};
+
+/// Creates the `Overlay`/`GLArea` pair `PaneHost::install` composites: the
+/// reparented webview becomes the overlay's base child, the `GLArea` is
+/// added as a transparent overlay child above it and configured for
+/// on-demand (not every-frame-clock-tick) rendering, matching
+/// items.id=223's on-demand-cost discipline.
+fn build_overlay_and_glarea(webview_widget: gtk::Widget) -> (gtk::Overlay, gtk::GLArea) {
+    let overlay = gtk::Overlay::new();
+    overlay.add(&webview_widget);
+
+    let glarea = gtk::GLArea::new();
+    glarea.set_has_alpha(true);
+    glarea.set_hexpand(true);
+    glarea.set_vexpand(true);
+    // items.id=225 (2026-08-07): the GLArea overlay appeared to swallow all
+    // pointer input across the whole window even with overlay pass-through
+    // set below. set_can_focus(false) rules out one candidate cause (the
+    // GLArea grabbing keyboard/click-to-focus before pass-through routing);
+    // kept as it was.
+    glarea.set_can_focus(false);
+    // Redraw only on an explicit queue_draw() call (from the GLib
+    // timeout below, gated on open_pane_count > 0) -- not on every GTK
+    // frame-clock tick regardless of whether any pane is open. Matches
+    // items.id=223's on-demand-cost discipline: a user who never opens
+    // Cloud Chat should not pay for a continuously re-rendering GLArea.
+    glarea.set_auto_render(false);
+
+    overlay.add_overlay(&glarea);
+    // Input forwarding into CEF does not exist yet at any layer (a real,
+    // pre-existing gap -- see cloud_chat_gpu_pane/mod.rs docs) -- until it does,
+    // mouse/keyboard events must keep reaching the webview underneath,
+    // not be swallowed by an overlay child that can't yet do anything
+    // with them.
+    overlay.set_overlay_pass_through(&glarea, true);
+
+    (overlay, glarea)
+}
+
+/// Body of the GLArea's `realize` signal handler, wired up in
+/// `PaneHost::install`. Runs once per GLArea realization: activates the
+/// GL context, re-applies the private-event-window input-shape fix GTK
+/// forces a realize to redo, and builds the one shared `RenderState`/
+/// `glow::Context` from the process's `GlProcLoader`.
+fn handle_glarea_realize(
+    area: &gtk::GLArea,
+    render_state: &Rc<RefCell<Option<RenderState>>>,
+    gl_context: &Rc<RefCell<Option<glow::Context>>>,
+) {
+    area.make_current();
+    if let Some(err) = area.error() {
+        log::error!("cloud_chat_gpu_pane::pane_host: GLArea realize error: {err}");
+        return;
+    }
+    // ROOT CAUSE FOUND (items.id=227, 2026-08-08, confirmed against
+    // GTK 3.24's actual C source, not just black-box testing):
+    // items.id=225's reassertion below (window.set_pass_through)
+    // was never wrong, it was just aimed at the wrong window.
+    // GtkGLArea sets has_window=FALSE (gtk_gl_area_init) -- for a
+    // no-window widget, area.window() resolves to its
+    // *parent_window*, which GtkOverlay explicitly points at a
+    // dedicated per-overlay-child GdkWindow it creates for us
+    // (gtk_overlay_create_child_window) and *already* pass-throughs
+    // correctly on our behalf (that's what
+    // overlay.set_overlay_pass_through() actually does under the
+    // hood). Confirmed via live click capture: both pass-through
+    // calls report is_pass_through=true and are telling the
+    // truth -- for that window. But gtk_gl_area_realize() (see
+    // gtk/gtkglarea.c upstream) *unconditionally* creates a
+    // second, private GDK_INPUT_ONLY window of its own
+    // (priv->event_window, sized to the widget's own allocation,
+    // parented one level *inside* the window pass-through was set
+    // on) specifically to catch input for this has_window=FALSE
+    // widget -- gtk_widget_register_window() ties it back to the
+    // GLArea widget for signal dispatch, which is exactly why
+    // GLArea's own button-press-event fired on every real click
+    // during this investigation (confirmed via a now-removed
+    // temporary widget-level trace) while the webview's never
+    // did. This private window has no public accessor
+    // anywhere in GTK3's API (gtk_gl_area_*, gtk_overlay_*, no
+    // getter) and pass-through is a per-window flag, not
+    // inherited by descendants -- so nothing reachable from
+    // application code had ever touched it; it silently keeps
+    // its GTK default of FALSE regardless of what we do to its
+    // parent. Real fix: find it anyway via the one public GDK
+    // API that can see it (gdk_window_get_children() on the
+    // window pass-through already worked on) and set
+    // pass-through on it directly. (items.id=257 Path A,
+    // 2026-08-22, refines this further: instead of a blanket
+    // pass-through -- which would make glarea and its panes
+    // unable to receive input at all -- event_window's GDK
+    // input SHAPE is restricted below to just the open panes'
+    // rects, rebuilt as panes open/close/resize; see the
+    // click/mouse-forwarding section doc above
+    // `build_pane_hit_widget`.) gtk_gl_area_realize()
+    // (upstream) only ever creates the one INPUT_ONLY child,
+    // so today that means exactly one match -- but the code
+    // below verifies that rather than assuming it (external
+    // review, 2026-08-09): collect every INPUT_ONLY child and
+    // match on the count, so a future GTK version creating
+    // more than one can't get silently mis-handled the same
+    // way the original wry ancestry assumption that started
+    // this whole item was -- an unverified "there's only one
+    // of these" is exactly the class of bug items.id=227 has
+    // been chasing all along.
+    //
+    // connect_realize only fires once per realization, so this
+    // fix only re-applies if GTK ever fires realize again.
+    // Confirmed directly (not just asserted) that this app's
+    // lifecycle never does that in practice: install() itself
+    // only ever runs once, gated on tauri::RunEvent::Ready
+    // (fires once per app lifetime -- see main.rs's app.run()
+    // closure, the only call site), and nothing else in this
+    // codebase hides, removes, or reparents the GLArea
+    // afterward. GTK3 doesn't unrealize child widgets on
+    // iconify/minimize either -- only on actual removal from a
+    // realized parent, which never happens here post-install.
+    //
+    // Walked through what WOULD happen if a second realize
+    // ever did occur, rather than just trusting "it's inside
+    // connect_realize so it must be fine": gtk_gl_area_realize
+    // (the class handler, runs before this closure on every
+    // firing -- see GTK_WIDGET_CLASS(...)->realize(widget) at
+    // the top of gtk_gl_area_realize upstream) unconditionally
+    // creates a brand new priv->event_window every time it
+    // runs, unrealize destroys the old one first. Nothing in
+    // this closure caches the old event_window across calls --
+    // `window.children()` below is a live GDK query issued
+    // fresh every time this closure fires, so on a
+    // hypothetical second realize it would enumerate whatever
+    // INPUT_ONLY children exist at that moment (the new
+    // event_window, not a stale reference to the destroyed
+    // one) and correctly pass-through it again. area.window()
+    // itself (the Overlay's own per-child window, not GLArea's
+    // private one) is also queried fresh each call, not read
+    // from a captured variable -- so even in the unlikely case
+    // the Overlay recreated that window too, this would still
+    // resolve correctly. This fix is structurally correct for
+    // a second realize even though one never actually happens.
+    if let Some(window) = area.window() {
+        window.set_pass_through(true);
+        let input_only_children: Vec<gtk::gdk::Window> = window
+            .children()
+            .into_iter()
+            .filter(|child| child.is_input_only())
+            .collect();
+        match input_only_children.as_slice() {
+            [event_window] => {
+                // pass_through(false) (GTK's own default -- set
+                // explicitly rather than left implicit, matching
+                // this codebase's defensive style elsewhere) is
+                // moot in practice now: this input shape is set
+                // empty here once and never rebuilt afterward
+                // (items.id=257 Path B -- pane click routing no
+                // longer goes through GDK at all, see the "Pane
+                // content click/mouse forwarding" section doc
+                // above), so there is no non-empty shape for
+                // pass-through to ever apply to. Kept explicit,
+                // and kept as exactly this one confirmed-safe
+                // `input_shape_combine_region` call (this
+                // session's own `gdb` work confirmed an EMPTY
+                // region here does not freeze Wayland pointer
+                // input; only a non-empty one did) rather than
+                // removed, since a permanently-empty shape is the
+                // smallest change that provably avoids the freeze.
+                event_window.set_pass_through(false);
+                event_window.input_shape_combine_region(&gtk::cairo::Region::create(), 0, 0);
+                log::info!(
+                    "cloud_chat_gpu_pane::pane_host: GLArea private event_window \
+                     found, input shape set permanently empty (items.id=257 \
+                     Path B -- glarea is a pure compositor now, pane click \
+                     routing goes through the frontend's DOM hit-layer \
+                     instead), is_pass_through={} \
+                     (parent GdkWindow is_pass_through={})",
+                    event_window.is_pass_through(),
+                    window.is_pass_through(),
+                );
+            }
+            [] => log::warn!(
+                "cloud_chat_gpu_pane::pane_host: GLArea's parent_window has no \
+                 INPUT_ONLY child at realize -- expected \
+                 priv->event_window (see gtk_gl_area_realize upstream) \
+                 was not found. Harmless to pane click/mouse forwarding \
+                 (items.id=257 Path B routes that through the frontend's \
+                 DOM hit-layer, not this window) -- logged in case a \
+                 future GTK version's changed behavior here matters for \
+                 some other reason."
+            ),
+            multiple => log::error!(
+                "cloud_chat_gpu_pane::pane_host: GLArea's parent_window has \
+                 {} INPUT_ONLY children at realize -- expected exactly \
+                 one (priv->event_window). Refusing to guess which one \
+                 is the real one; none had their input shape reset to \
+                 empty. This means GTK's own gtk_gl_area_realize() \
+                 behavior has changed from what items.id=227 verified \
+                 against (GTK 3.24) -- investigate. Does not affect pane \
+                 click/mouse forwarding (items.id=257 Path B routes that \
+                 through the frontend's DOM hit-layer, not this window).",
+                multiple.len()
+            ),
+        }
+    } else {
+        log::warn!(
+            "cloud_chat_gpu_pane::pane_host: GLArea has no GdkWindow at realize -- \
+             cannot reassert pass_through"
+        );
+    }
+    let width = area.allocated_width().max(1) as u32;
+    let height = area.allocated_height().max(1) as u32;
+    // Both consumers below cache pointers from the process's one loader,
+    // which is never dropped (`GlProcLoader`'s own doc, items.id=1021).
+    let loader = crate::cloud_chat_gpu_pane::gl_loader::GlProcLoader::shared();
+    let state = pollster::block_on(RenderState::new(loader.loader_fn(), (width, height)));
+    *render_state.borrow_mut() = Some(state);
+    let gl = unsafe { glow::Context::from_loader_function(loader.loader_fn()) };
+    *gl_context.borrow_mut() = Some(gl);
+    log::info!("cloud_chat_gpu_pane::pane_host: shared RenderState constructed from GTK's external GL context ({width}x{height})");
+}
+
+/// Body of the GLArea's `resize` signal handler, wired up in
+/// `PaneHost::install`: resizes the shared `RenderState`'s target and
+/// re-syncs every open pane/popup's CEF-side size to match (items.id=234).
+fn handle_glarea_resize(
+    width: i32,
+    height: i32,
+    render_state: &Rc<RefCell<Option<RenderState>>>,
+    manager: &Rc<RefCell<PaneManager>>,
+    app_handle: &tauri::AppHandle,
+) {
+    let (width, height) = (width.max(1) as u32, height.max(1) as u32);
+    if let Some(rs) = render_state.borrow_mut().as_mut() {
+        rs.resize((width, height));
+    }
+    let layout = app_handle
+        .state::<PaneLayoutState>()
+        .0
+        .lock()
+        .unwrap()
+        .clone();
+    let mut mgr = manager.borrow_mut();
+    mgr.sync_pane_sizes((width, height), &layout);
+    // items.id=234: popup rects rescale proportionally on
+    // ordinary window resize too, same mechanism as panes.
+    mgr.sync_popup_sizes((width, height));
+}
+
+/// CRITICAL (confirmed this session): must be called before any wgpu
+/// device/queue call this render tick. wgpu-hal's own internal calls
+/// silently rebind `GL_DRAW_FRAMEBUFFER` to their own scratch target --
+/// GTK's own compositing would read from the wrong framebuffer once the
+/// `render` signal handler returns otherwise. `render_and_present`
+/// explicitly rebinds what this captures, after every wgpu call it makes.
+fn capture_draw_framebuffer(gl_context: &Rc<RefCell<Option<glow::Context>>>) -> Option<i32> {
+    use glow::HasContext as _;
+    gl_context
+        .borrow()
+        .as_ref()
+        .map(|gl| unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) })
+}
+
+/// Builds the active pane's popup-layout map, calls `RenderState::render`, then rebinds
+/// `GL_DRAW_FRAMEBUFFER` to what `capture_draw_framebuffer` captured and
+/// resets scissor/viewport. Kept as one function, not split further, so
+/// "capture before any wgpu call, rebind immediately after render" can't
+/// be separated across a function boundary by a future edit inserting
+/// something in between.
+fn render_and_present(
+    render_state: &Rc<RefCell<Option<RenderState>>>,
+    gl_context: &Rc<RefCell<Option<glow::Context>>>,
+    manager: &Rc<RefCell<PaneManager>>,
+    layout: &HashMap<PaneKey, PaneRectFraction>,
+    captured_fbo: Option<i32>,
+) {
+    use glow::HasContext as _;
+
+    if let Some(rs) = render_state.borrow_mut().as_mut() {
+        // items.id=366: unlike the pane loop above (which only ever
+        // draws a pane whose key has a `layout` entry -- the frontend
+        // only reports one for the currently-visible pane, which is
+        // what actually enforces the single-active-pane model at paint
+        // time, not `was_hidden` itself), this map used to be built
+        // from *every* open popup unconditionally. `was_hidden(true)`
+        // (items.id=361) stops a deactivated pane's popup from
+        // producing new frames, but does nothing about the frame it
+        // already produced -- `POPUP_TEXTURES` keeps that
+        // last-painted texture until `force_close_popup` explicitly
+        // removes it, so with no filter here the stale texture kept
+        // compositing every frame regardless of which pane was
+        // actually active (confirmed live, 2026-08-30: a Claude login
+        // popup stayed on screen after switching to ChatGPT's pane).
+        // Filtering to only the active pane's own popup matches the
+        // pane loop's own filtering, just done here instead of on the
+        // frontend side since popups have no frontend-owned layout
+        // state to omit an entry from.
+        let popup_layout: HashMap<PaneKey, PaneRectFraction> = {
+            let mgr = manager.borrow();
+            let active = mgr.active_pane.clone();
+            mgr.popups
+                .iter()
+                .filter(|(k, _)| Some(*k) == active.as_ref())
+                .map(|(k, p)| (k.clone(), p.rect))
+                .collect()
+        };
+        rs.render(layout, &popup_layout, captured_fbo.map(|fbo| fbo as u32));
+    }
+
+    if let (Some(gl), Some(fbo)) = (gl_context.borrow().as_ref(), captured_fbo) {
+        let framebuffer = std::num::NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer);
+        unsafe {
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, framebuffer);
+            // items.id=257: wgpu's render pass leaves SCISSOR_TEST
+            // enabled and the viewport clamped to whichever pane was
+            // drawn last -- reset both so nothing else sharing this GL
+            // context (GTK's own subsequent presentation, any other
+            // widget drawing through it) inherits a stale scissor/
+            // viewport rect.
+            gl.disable(glow::SCISSOR_TEST);
+            if let Some(rs) = render_state.borrow().as_ref() {
+                let (w, h) = rs.size();
+                gl.viewport(0, 0, w as i32, h as i32);
+            }
+        }
+    }
+}
+
+impl PaneHost {
+    /// Reparents Tauri's own webview widget into a `gtk::Overlay` and adds
+    /// the shared `GLArea` as a transparent overlay child above it, then
+    /// wires the GLArea's `realize`/`resize`/`render` signals. Must run on
+    /// the main thread, after the Tauri window has been built (needs
+    /// `WebviewWindow::gtk_window()`/`default_vbox()`, both real APIs but
+    /// only valid once the window exists).
+    ///
+    /// The riskiest step in this whole rewrite: reparenting wry's
+    /// already-constructed webview widget (not a bespoke throwaway GTK app,
+    /// which is what this session's own spike validated) into a new
+    /// `gtk::Overlay` inside the real Tauri app. wry may hold invariants
+    /// tied to the widget's original parent that this doesn't currently
+    /// know about -- flagged explicitly, not glossed over, per this
+    /// project's own review-before-trusting-a-first-attempt discipline.
+    /// Manual verification (see the harness) must confirm the webview is
+    /// still fully interactive after this, not just that it still paints.
+    ///
+    /// items.id=1010: `None`, with the webview left where it was, if wry's
+    /// click handlers could not be removed.
+    pub fn install(window: &tauri::WebviewWindow, app_handle: tauri::AppHandle) -> Option<Self> {
+        let vbox = window
+            .default_vbox()
+            .expect("cloud_chat_gpu_pane::pane_host: could not get main window's default_vbox");
+
+        let webview_widget = vbox.children().into_iter().next().expect(
+            "cloud_chat_gpu_pane::pane_host: main window's default_vbox has no child to overlay",
+        );
+        // Before the move: the handlers are only dangerous once it has moved.
+        if !fix_webview_click_handlers(&webview_widget) {
+            log::error!(
+                "cloud_chat_gpu_pane::pane_host: not installed -- Cloud Chat is unavailable \
+                 this run"
+            );
+            return None;
+        }
+        vbox.remove(&webview_widget);
+
+        let (overlay, glarea) = build_overlay_and_glarea(webview_widget.clone());
+
+        // ROOT CAUSE FOUND (items.id=225, 2026-08-07): every signal handler
+        // below (`connect_realize`/`connect_resize`/`connect_render`) was
+        // previously connected AFTER `vbox.add(&overlay); overlay.show_all();`
+        // -- confirmed via diagnostic logging that `overlay.show_all()`
+        // itself synchronously realizes the whole subtree (GtkOverlay/
+        // GtkGLArea/the reparented webview all report realized=true
+        // immediately after it returns). GTK does not replay a signal for
+        // handlers connected after it already fired, so `connect_realize`'s
+        // body -- the ONLY place `RenderState`/`gl_context` ever get
+        // constructed -- has never once executed in the live app (confirmed:
+        // its own log lines never appeared in any run). All signal
+        // connections now happen BEFORE `show_all()`, matching ordinary GTK
+        // usage (connect signals, then show).
+        let render_state: Rc<RefCell<Option<RenderState>>> = Rc::new(RefCell::new(None));
+        // Separate from RenderState's own internal glow::Context (built
+        // inside wgpu_hal::gles::Adapter::new_external, never exposed back
+        // out) -- this one is only for the raw GL_DRAW_FRAMEBUFFER_BINDING
+        // capture/rebind calls single-window compositing needs outside
+        // wgpu's own abstraction (see the `render` handler below and
+        // gl_loader.rs's module doc).
+        let gl_context: Rc<RefCell<Option<glow::Context>>> = Rc::new(RefCell::new(None));
+        let manager = build_pane_manager(app_handle.clone());
+        let open_pane_count = manager.borrow().open_pane_count.clone();
+        {
+            let render_state = render_state.clone();
+            let gl_context = gl_context.clone();
+            glarea.connect_realize(move |area| {
+                handle_glarea_realize(area, &render_state, &gl_context);
+            });
+        }
+
+        {
+            let render_state = render_state.clone();
+            let manager = manager.clone();
+            let app_handle = app_handle.clone();
+            glarea.connect_resize(move |_area, width, height| {
+                handle_glarea_resize(width, height, &render_state, &manager, &app_handle);
+            });
+        }
+
+        {
+            let render_state = render_state.clone();
+            let gl_context = gl_context.clone();
+            let manager = manager.clone();
+            let app_handle = app_handle.clone();
+            glarea.connect_render(move |area, _gtk_gl_context| {
+                // CRITICAL (confirmed this session): capture GTK's real
+                // bound draw framebuffer BEFORE any wgpu device/queue call
+                // -- see `capture_draw_framebuffer`'s own doc. Explicitly
+                // rebound in `render_and_present` below, after every wgpu
+                // call this frame.
+                let captured_fbo = capture_draw_framebuffer(&gl_context);
+
+                let layout = app_handle
+                    .state::<PaneLayoutState>()
+                    .0
+                    .lock()
+                    .unwrap()
+                    .clone();
+                let glarea_size = (
+                    area.allocated_width().max(1) as u32,
+                    area.allocated_height().max(1) as u32,
+                );
+                // `allocated_width`/`allocated_height` are GTK *logical*
+                // pixels; `sync_pane_sizes`/`sync_popup_sizes` (and CEF's
+                // `was_resized()`/browser_size contract generally) expect
+                // *physical* GL framebuffer pixels, same as `connect_resize`
+                // passes them -- scale up before using for anything
+                // CEF-facing.
+                let scale_u32 = area.scale_factor().max(1) as u32;
+                let glarea_size_physical = (glarea_size.0 * scale_u32, glarea_size.1 * scale_u32);
+
+                // items.id=1006: debug-only, opt-in diagnostics.
+                #[cfg(debug_assertions)]
+                diag::scale_inputs(
+                    area.scale_factor(),
+                    gtk::Settings::default().map(|s| s.gtk_xft_dpi()),
+                    crate::cloud_chat_gpu_pane::pane_scale::current_scale(area.scale_factor()),
+                );
+
+                sync_frame_sizes(&manager, glarea_size_physical, &layout);
+                // items.id=1006: after the sizes, which also deliver newly
+                // created browsers.
+                manager.borrow_mut().sync_zoom(
+                    crate::cloud_chat_gpu_pane::pane_scale::current_scale(area.scale_factor()),
+                );
+                drain_and_emit_popup_notifications(&manager, &app_handle, glarea_size, &layout);
+                drain_and_show_context_menus(
+                    &manager,
+                    &app_handle,
+                    area,
+                    glarea_size_physical,
+                    &layout,
+                );
+                pump_begin_frames(&manager);
+                render_and_present(&render_state, &gl_context, &manager, &layout, captured_fbo);
+
+                glib::Propagation::Stop
+            });
+        }
+
+        // Realize/map/show happens LAST, now that every signal handler
+        // above is already connected -- see the ROOT CAUSE FOUND comment
+        // near this function's start.
+        vbox.add(&overlay);
+        overlay.show_all();
+        log::info!(
+            "cloud_chat_gpu_pane::pane_host: post-show_all state -- overlay(realized={}, mapped={}, visible={}) glarea(realized={}, mapped={}, visible={}) webview(realized={}, mapped={}, visible={})",
+            overlay.is_realized(), overlay.is_mapped(), overlay.get_visible(),
+            glarea.is_realized(), glarea.is_mapped(), glarea.get_visible(),
+            webview_widget.is_realized(), webview_widget.is_mapped(), webview_widget.get_visible(),
+        );
+
+        Some(Self {
+            glarea,
+            render_state,
+            manager,
+            open_pane_count,
+        })
+    }
+}
