@@ -3,7 +3,7 @@
 # OLLAMA_* unset, a net log written beside them. Optionally inside a private mount namespace whose
 # whole data/cache/config tree is a size-limited tmpfs.
 #
-#   scratch-run.sh [--ns SIZE] [--secs N] [--reuse] SCRATCH_DIR [-- APP_ARGS...]
+#   scratch-run.sh [--ns SIZE] [--secs N] [--reuse [--overlap]] SCRATCH_DIR [-- APP_ARGS...]
 #
 #   SCRATCH_DIR  must not exist or must be empty; it is created. Nothing is ever deleted by this script.
 #                A `.rig-scratch` marker holding the directory's own path is written into it.
@@ -12,6 +12,9 @@
 #                dir's path, the previous app is no longer running, and --ns is not used (a tmpfs does not
 #                outlive its run). The previous app.log and net.json are renamed to app.N.log / net.N.json,
 #                never overwritten. All other refusals below still apply first.
+#   --overlap    with --reuse: do not require the previous app to be gone, to check a relaunch while it
+#                is still cleaning up (items.id=1020). Two release builds hand over to one another
+#                instead, unless the first is already exiting.
 #   --ns SIZE    run under `unshare -Urm` with a tmpfs of SIZE (e.g. 64m) as the data/cache/config tree
 #   --secs N     stop the app after N seconds (SIGTERM to the main process, SIGKILL to its group after 20 s);
 #                without it the script waits until the app exits
@@ -34,11 +37,13 @@ orig_args=("$@")
 ns=""
 secs=0
 reuse=""
+overlap=""
 while [ $# -gt 0 ]; do
   case $1 in
     --ns) ns=${2:-}; [ -n "$ns" ] || die "--ns needs a size" 64; shift 2 ;;
     --secs) secs=${2:-}; shift 2 ;;
     --reuse) reuse=1; shift ;;
+    --overlap) overlap=1; shift ;;
     --) break ;;
     -*) die "unknown option $1" 64 ;;
     *) break ;;
@@ -46,6 +51,7 @@ while [ $# -gt 0 ]; do
 done
 case $secs in '' | *[!0-9]*) die "--secs needs whole seconds" 64 ;; esac
 [ $# -ge 1 ] || { awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$self" >&2; exit 64; }
+[ -z "$overlap" ] || [ -n "$reuse" ] || die "--overlap needs --reuse" 64
 [ -z "$reuse" ] || [ -z "$ns" ] || die "--reuse cannot be combined with --ns (the tmpfs does not outlive its run)" 64
 scratch=$1
 shift
@@ -80,7 +86,7 @@ if [ -e "$scratch" ]; then
     if [ -f "$scratch/app.pid" ]; then
       prev=$(cat -- "$scratch/app.pid")
       case $prev in '' | *[!0-9]*) die "refusing --reuse: app.pid is not a pid" ;; esac
-      ! kill -0 "$prev" 2>/dev/null || die "refusing --reuse: the previous app (pid $prev) is still running"
+      [ -n "$overlap" ] || ! kill -0 "$prev" 2>/dev/null || die "refusing --reuse: the previous app (pid $prev) is still running"
     fi
   fi
 fi
@@ -170,6 +176,7 @@ if [ "$secs" -gt 0 ]; then
   kill -0 "$pid" 2>/dev/null && stop_app
 else
   wait "$pid"
+  echo "scratch-run: app exit status $?"
 fi
 wait 2>/dev/null
 

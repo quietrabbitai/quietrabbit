@@ -227,6 +227,9 @@ needs cwd=$APPDIR/usr), and a fatal glib log trapped. A test artifact, not the
 product's launch path. The retry from usr/ without LD_LIBRARY_PATH also lacked
 working WebKit helpers (libicudata.so.74 not found), so that test proved only
 the ownership guard.
+A cleanup that hangs is forced out after 15 s by exit_deadline.rs, which runs
+the helper stop and the detach too, then `_exit(1)` (items.id=1020; not tried
+on an AppImage).
 Limit: the in-app detach does not cover an exit that skips it: SIGKILL or a
 crash, abort_startup's _exit(1), and a second instance's exit. items.id=1013 is
 the queued fix. A leftover-process check must match the WebKit names too.

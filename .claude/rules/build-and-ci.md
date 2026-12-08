@@ -32,6 +32,16 @@ and its sidecar. A kill of cargo-tauri alone never signals the app (accepted,
 dev-only limit). Windows and macOS equivalents are not built (items.id=843, deferred,
 trigger items.id=700).
 
+Closing on Linux (items.id=1020): RunEvent::Exit first arms exit_deadline.rs (15 s, then
+it stops WebKit's helpers, removes the CEF profile, detaches the AppImage and `_exit(1)`s),
+then takes the window off the screen (hide plus a display flush; without the flush the
+window stays until the process ends), then cleans up for about 1.8 s, 1.5 s of it the fixed
+wait in kill_process_group (left as it is). A new cleanup step goes after those two and
+must fit the limit; if it matters after a forced exit it also goes in forced_cleanup().
+Not under the limit's care: abort_startup's dialog. A close during a sidecar start that is
+failing can hold the lock past 15 s; the forced exit then ends it.
+scripts/rig/close-check.sh checks the behaviour; CI runs only the textual order tests.
+
 Every launch, `cargo tauri dev` included, prints two AT-SPI 'Connection refused' lines
 about the accessibility bus. They are not a QR, Ollama or database failure; a real one
 names the sidecar, Ollama, or port 21434 or 1420.

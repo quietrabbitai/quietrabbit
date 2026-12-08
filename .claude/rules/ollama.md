@@ -115,7 +115,12 @@ from the identifier, so it is per login session, ignores HOME/XDG, and does
 not cover two OS users or a separate bus; with no usable session bus it fails
 open and a second instance starts, silently; a malformed
 DBUS_SESSION_BUS_ADDRESS panics plugin 2.4.5 at launch. Wayland may only flag
-the window as demanding attention. Windows and macOS are unverified
+the window as demanding attention. A relaunch while the old process is still
+cleaning up starts normally: tauri runs the plugin's Exit hook, which releases
+the bus name, before the app's own exit handler (items.id=1020; checked on a
+release build on one data directory, close and SIGTERM). Both instances then
+rewrite ollama_sidecar.pid without a cross-process lock; a lost record is
+possible in principle and was not seen. Windows and macOS are unverified
 (items.id=700, 701). deny.toml ignores RUSTSEC-2026-0370/0371/0372 (zbus 5 pin).
 
 ## The pinned bundle (items.id=984, decisions.id=977)
