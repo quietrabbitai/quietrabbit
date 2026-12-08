@@ -8,7 +8,8 @@
     "sessionMissingAfterLogin": "Logged in, but no session was returned. Try again.",
     "forgotPassword": "Forgot your password?",
     "loginErrors": {
-      "accountLocked": "Too many failed attempts. This account is locked for now.",
+      "accountLocked_one": "Too many failed attempts. Try again in {{count}} minute.",
+      "accountLocked_other": "Too many failed attempts. Try again in {{count}} minutes.",
       "invalidCredentials": "That display name and password didn't match.",
       "legacyAccount": "This account was created before the data-key format and can't be opened.",
       "rolledBack": "Nothing was changed. Your old password still works.",
@@ -135,7 +136,8 @@
     "rotationErrors": {
       "notLoggedIn": "You're not signed in. Sign in again to continue.",
       "invalidCredentials": "That didn't match. Check it and try again.",
-      "accountLocked": "Too many failed attempts. This account is locked for now.",
+      "accountLocked_one": "Too many failed attempts. Try again in {{count}} minute.",
+      "accountLocked_other": "Too many failed attempts. Try again in {{count}} minutes.",
       "newPasswordEmpty": "Enter a new password.",
       "newPasswordTooShort": "That password is too short. Use at least 15 characters; a phrase of a few words works well.",
       "newPasswordBlocked": "That password is on a list of passwords that are too common or have appeared in data breaches. Choose a different one; a phrase of a few words works well.",
