@@ -84,6 +84,7 @@ use cef::{
 };
 
 use crate::cloud_chat_gpu_pane::linux::context_menu::show_context_menu;
+use crate::cloud_chat_gpu_pane::linux::gl_target::RenderState;
 use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
 pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
 use crate::cloud_chat_gpu_pane::pane_scale::{
@@ -91,7 +92,7 @@ use crate::cloud_chat_gpu_pane::pane_scale::{
 };
 use crate::cloud_chat_gpu_pane::render::{
     ClientBuilder, ContextMenuRequested, ContextMenuSurface, LoadSignals, LogicalSize, PaneNav,
-    PaneRenderHandler, PopupLifecycleEvent, PopupRequested, RenderState,
+    PaneRenderHandler, PopupLifecycleEvent, PopupRequested,
 };
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
 use crate::commands::cloud_chat_pane::{

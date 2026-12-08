@@ -10,12 +10,12 @@ use tauri::Manager;
 
 #[cfg(debug_assertions)]
 use crate::cloud_chat_gpu_pane::diag;
+use crate::cloud_chat_gpu_pane::linux::gl_target::RenderState;
 use crate::cloud_chat_gpu_pane::linux::webview_fixes::fix_webview_click_handlers;
 use crate::cloud_chat_gpu_pane::pane_host::{
     build_pane_manager, drain_and_emit_popup_notifications, drain_and_show_context_menus,
     pump_begin_frames, sync_frame_sizes, PaneHost, PaneManager,
 };
-use crate::cloud_chat_gpu_pane::render::RenderState;
 use crate::cloud_chat_gpu_pane::PaneKey;
 use crate::commands::cloud_chat_pane::{PaneLayoutState, PaneRectFraction};
 
