@@ -250,7 +250,17 @@ home of the SQLCipher version, commit and configure flags and of the OpenSSL
 pin; no workflow repeats any of them. Both copies of the tauri-ci.yml setup
 block and linux-release.yml call it, and the CI cache keys hash the file.
 - `--shared <prefix>`: SQLCipher against the system libcrypto, as libsqlite3.so.
-  The test jobs. v4.14.0 stays the declared lower bound (decisions.id=924).
+  The test jobs.
+- THE PIN is 4.21.0 (decisions.id=995, items.id=885). A development machine may
+  be older (Garuda: 4.18.0): SQL must run on both, and CI decides
+  (decisions.id=924).
+- SQLITE_EXTRA_INIT_MUTEXED is defined beside SQLITE_EXTRA_INIT, both naming
+  sqlcipher_extra_init. The test harness Once and exit drain stay: a system
+  library older than 4.21.0 has neither upstream fix. 4.21.0 skips its exit
+  cleanup while keyed connections are open; the app ends with `_exit`, so the
+  handler does not run at app quit either way.
+- tests/sqlcipher_linkage.rs opens databases written by 4.14.0 and 4.18.0
+  (tests/fixtures/sqlcipher). Moving the pin: add a pair for the old one.
 - `--static <prefix>`: the pinned OpenSSL 3.5 LTS (no-shared no-module
   no-tests, hash-checked before it is unpacked), then lib/libsqlcipher.a
   compiled against its headers (the script fails on any other OpenSSL header),

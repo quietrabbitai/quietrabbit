@@ -34,9 +34,10 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
   key_statements, rekey_statement), checking first; a scan test enforces it.
   Order: check, key, cipher_compatibility, journal_mode.
   Never use sqlx::query!() macros — no static DATABASE_URL in many-small-encrypted-DB topology.
-  CI builds SQLCipher v4.14.0, the declared lower bound (decisions.id=924); local may be
-  newer. Write SQL for the older build. CI is authoritative for SQL behaviour and a local
-  green run is not enough. The pin is re-evaluated at the items.id=700 STOP point.
+  CI and release builds use the pinned SQLCipher 4.21.0 (decisions.id=995). A development
+  machine may be older (Garuda: 4.18.0), so SQL must run on both. CI is authoritative for
+  SQL behaviour: an item touching SQL or SQLCipher closes only on green CI
+  (decisions.id=924). The pin is re-evaluated at the items.id=700 STOP point.
 - Data key: never written in the clear to the app's databases or files, and never
   in IPC responses. It lives in Rust AppState/KeyRegistry for the duration of the
   session. At rest it exists only as the password wrap and the recovery seal in

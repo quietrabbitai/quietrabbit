@@ -29,12 +29,13 @@
 # --static also perl, curl, gpg and readelf.
 set -euo pipefail
 
-# v4.14.0 is the declared LOWER BOUND (decisions.id=924): local SQLCipher is
-# newer and need not match, new SQL is written for this older build, and a SQL
-# change counts only once it is green in CI. Debian 12 ships 3.4.1 and Ubuntu
-# 24.04's package has no FTS5, which outputs_001.sql needs.
-SQLCIPHER_VERSION=4.14.0
-SQLCIPHER_COMMIT=778ab890cfc30c3631212dcceb0295498abdcd3e # the commit tag v4.14.0 names
+# THE PIN for CI and release builds (decisions.id=995; 4.21.0 is SQLite 3.54.1).
+# A development machine may be older and need not match: SQL must run on both,
+# and a SQL change counts only once it is green in CI (decisions.id=924).
+# tests/sqlcipher_linkage.rs opens databases that older versions wrote. Debian 12
+# ships 3.4.1 and Ubuntu 24.04's package has no FTS5, which outputs_001.sql needs.
+SQLCIPHER_VERSION=4.21.0
+SQLCIPHER_COMMIT=367f8d64f4252a7c1dd478a56ebe4b31c66b1867 # the commit tag v4.21.0 names
 SQLCIPHER_URL=${SQLCIPHER_CLONE_URL:-https://github.com/sqlcipher/sqlcipher.git}
 
 # OpenSSL 3.5 is the LTS line (supported until 2030-04-08).
@@ -75,10 +76,14 @@ OPENSSL_CONFIGURE=(no-shared no-module no-tests
 # The flags mirror Debian's own sqlcipher packaging (debian/rules), so the
 # library exposes the symbols sqlx-sqlite links against (column metadata,
 # unlock notify), translated to this version's ./configure options.
+# SQLITE_EXTRA_INIT_MUTEXED runs SQLCipher's initialization before another
+# thread can see SQLite as initialized (the race of decisions.id=914); upstream
+# still requires SQLITE_EXTRA_INIT beside it.
 SQLCIPHER_CONFIGURE=(--with-tempstore=yes --fts3 --fts4 --fts5 --rtree --update-limit
   --column-metadata --disable-tcl)
 SQLCIPHER_CFLAGS="-fno-strict-aliasing -DSQLITE_HAS_CODEC \
   -DSQLITE_EXTRA_INIT=sqlcipher_extra_init \
+  -DSQLITE_EXTRA_INIT_MUTEXED=sqlcipher_extra_init \
   -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown \
   -DSQLITE_SECURE_DELETE -DSQLITE_ENABLE_UNLOCK_NOTIFY \
   -DSQLITE_SOUNDEX=1 -DSQLITE_OMIT_LOOKASIDE=1 \

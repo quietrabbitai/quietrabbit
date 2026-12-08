@@ -7,6 +7,8 @@
 
 mod common;
 
+use quietrabbit_lib::persistence::sqlcipher_guard::keyed;
+use quietrabbit_lib::providers::utils::quiet_connect_options;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use tempfile::NamedTempFile;
@@ -233,4 +235,97 @@ async fn test_sqlcipher_wal_mode_active() {
         .expect("PRAGMA journal_mode query failed");
     conn.close().await.expect("connection must close");
     assert_eq!(row.0, "wal");
+}
+
+// ---------------------------------------------------------------------------
+// Databases written by older builds (items.id=885)
+// ---------------------------------------------------------------------------
+
+/// The public key of tests/fixtures/sqlcipher (see its README).
+const FIXTURE_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// Opens a copy of a fixture the way the app opens a database.
+async fn open_fixture(path: &std::path::Path) -> sqlx::SqliteConnection {
+    common::init_sqlcipher();
+    keyed(quiet_connect_options().filename(path), FIXTURE_KEY)
+        .expect("SQLCipher is linked")
+        .pragma("journal_mode", "WAL")
+        .connect()
+        .await
+        .expect("an older database must open")
+}
+
+async fn note_ids(conn: &mut sqlx::SqliteConnection) -> Vec<i64> {
+    sqlx::query_scalar("SELECT id FROM note ORDER BY id")
+        .fetch_all(conn)
+        .await
+        .expect("an older database must be readable")
+}
+
+async fn match_ids(conn: &mut sqlx::SqliteConnection, word: &str) -> Vec<i64> {
+    sqlx::query_scalar("SELECT rowid FROM note_fts WHERE note_fts MATCH ?")
+        .bind(word)
+        .fetch_all(conn)
+        .await
+        .expect("an older FTS5 index must be searchable")
+}
+
+async fn an_older_database_opens_unchanged(name: &str) {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sqlcipher");
+    let wal_name = format!("{name}-wal");
+
+    // The committed -wal still holds row two: without it, only row one is there.
+    let alone = tempfile::tempdir().unwrap();
+    std::fs::copy(fixtures.join(name), alone.path().join(name)).unwrap();
+    let mut conn = open_fixture(&alone.path().join(name)).await;
+    let without_wal = note_ids(&mut conn).await;
+    conn.close().await.expect("connection must close");
+    assert_eq!(without_wal, [1], "{name}: the -wal was checkpointed");
+
+    // Always a copy: opening a database with its -wal rewrites both.
+    let copy = tempfile::tempdir().unwrap();
+    for file in [name, wal_name.as_str()] {
+        std::fs::copy(fixtures.join(file), copy.path().join(file)).unwrap();
+    }
+    let mut conn = open_fixture(&copy.path().join(name)).await;
+    assert_eq!(note_ids(&mut conn).await, [1, 2], "{name}");
+
+    let bad_pages: Vec<String> = sqlx::query_scalar("PRAGMA cipher_integrity_check")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert!(bad_pages.is_empty(), "{name}: {bad_pages:?}");
+    let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(integrity, ["ok"], "{name}");
+
+    assert_eq!(match_ids(&mut conn, "marmalade").await, [1], "{name}");
+    assert_eq!(match_ids(&mut conn, "gooseberry").await, [2], "{name}");
+
+    for write in [
+        "INSERT INTO note (id, body) VALUES (3, 'synthetic row three: quince')",
+        "INSERT INTO note_fts (rowid, body) SELECT id, body FROM note WHERE id = 3",
+        "INSERT INTO note_fts (note_fts) VALUES ('integrity-check')",
+    ] {
+        sqlx::query(write).execute(&mut conn).await.expect(write);
+    }
+    conn.close().await.expect("connection must close");
+
+    let mut conn = open_fixture(&copy.path().join(name)).await;
+    assert_eq!(note_ids(&mut conn).await, [1, 2, 3], "{name}");
+    assert_eq!(match_ids(&mut conn, "quince").await, [3], "{name}");
+    conn.close().await.expect("connection must close");
+}
+
+#[tokio::test]
+async fn a_database_written_by_4_14_0_opens_unchanged() {
+    an_older_database_opens_unchanged("written_by_4_14_0.bin").await;
+}
+
+#[tokio::test]
+async fn a_database_written_by_4_18_0_opens_unchanged() {
+    an_older_database_opens_unchanged("written_by_4_18_0.bin").await;
 }
