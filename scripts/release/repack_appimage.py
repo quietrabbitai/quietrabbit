@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Rebuild the bundled AppImage without libwayland, NSS and NSPR.
+"""Rebuild the bundled AppImage without libwayland, NSS and NSPR, and with a
+relative .DirIcon.
 
 items.id=1010. A bundled libwayland-* older than the host's Mesa stops the CEF
 GPU process from getting an EGL display, and Cloud Chat then has no WebGL
@@ -10,6 +11,10 @@ NSS and NSPR: NSS loads its softoken and other modules from the HOST at run time
 and a newer host module does not load against an older bundled libnssutil3, which
 aborts the app when Cloud Chat starts. The whole family must be the host's.
 
+.DirIcon (items.id=654): the bundler links it to its own build folder, by an
+absolute path, so the link is broken on every other machine. It is pointed at
+the file of the same name at the top of the image, which the bundler put there.
+
 linuxdeploy offers the bundler no exclusion: the pinned one ignores
 LINUXDEPLOY_EXCLUDED_LIBRARIES (tried), and tauri-cli passes no option. So the
 image is unpacked, the files removed, and packed again with the SAME pinned
@@ -17,7 +22,7 @@ plugin and runtime the bundler used.
 
 FAILS CLOSED, leaving the original in place: the new image is unpacked again and
 every entry (type, permissions, contents, link target) must equal the old one,
-less the removed files. Nothing from the package is launched: an AppImage is
+less the removed files and with the new .DirIcon target. Nothing from the package is launched: an AppImage is
 unpacked by its own runtime (--appimage-extract).
 
 Run after bundling and BEFORE every package check and checksum:
@@ -43,6 +48,7 @@ from pathlib import Path
 MANIFEST = Path(__file__).resolve().parent / "appimage_tools.json"
 PLUGIN = "linuxdeploy-plugin-appimage.AppImage"
 RUNTIME = "runtime-x86_64"
+DIR_ICON = ".DirIcon"
 
 
 class RepackError(Exception):
@@ -85,6 +91,19 @@ def entries(tree: Path) -> dict[str, tuple]:
         else:
             found[relative] = ("file", stat.S_IMODE(mode), sha256(path))
     return found
+
+
+def relink_dir_icon(tree: Path) -> str:
+    link = tree / DIR_ICON
+    if not link.is_symlink():
+        raise RepackError(f"the AppImage's {DIR_ICON} is not a link")
+    name = Path(os.readlink(link)).name
+    target = tree / name
+    if target.is_symlink() or not target.is_file():
+        raise RepackError(f"{DIR_ICON} names {name!r}, which is no file at the top of the AppImage")
+    link.unlink()
+    link.symlink_to(name)
+    return name
 
 
 def verify_tool(tools: Path, name: str, manifest: Path) -> Path:
@@ -137,11 +156,13 @@ def repack(package: Path, work: Path, tools: Path, manifest: Path, packer=pack) 
             raise RepackError(f"the AppImage holds no {group} file to remove")
     for relative in doomed:
         (tree / relative).unlink()
+    icon = relink_dir_icon(tree)
 
     output = scratch / package.name
     packer(tree, output, plugin, runtime)
     after = entries(extract(output, scratch / "new"))
     wanted = {r: e for r, e in before.items() if r not in doomed}
+    wanted[DIR_ICON] = ("link", icon)
     if after != wanted:
         differ = sorted(
             r for r in {*after, *wanted} if after.get(r) != wanted.get(r)
@@ -185,7 +206,12 @@ def self_test(work: Path) -> int:
     # Same beginnings as the family; none of them is in it.
     kept = ["usr/lib/libnss_files.so.2", "usr/lib/libnssckbi.so", "usr/lib/libplc4extra.so"]
 
-    def source(name: str, wayland: bool, with_nss: bool = True) -> Path:
+    def source(
+        name: str,
+        wayland: bool,
+        with_nss: bool = True,
+        dir_icon: str | None = "/build/Quiet Rabbit.AppDir/Quiet Rabbit.png",
+    ) -> Path:
         tree = root / f"{name}-tree"
         (tree / "usr/lib").mkdir(parents=True)
         (tree / "usr/lib/libkeep.so.0").write_text("keep")
@@ -197,6 +223,9 @@ def self_test(work: Path) -> int:
         if wayland:
             (tree / "usr/lib/libwayland-client.so.0").write_text("wayland")
             (tree / "usr/lib/libwayland-egl.so.1").symlink_to("libwayland-client.so.0")
+        (tree / "Quiet Rabbit.png").write_text("icon")
+        if dir_icon is not None:
+            (tree / ".DirIcon").symlink_to(dir_icon)
         package = root / f"{name}.AppImage"
         image(tree, package)
         return package
@@ -210,6 +239,11 @@ def self_test(work: Path) -> int:
 
     def changes_mode(tree: Path, output: Path, *_: Path) -> None:
         (tree / "usr/lib/libkeep.so.0").chmod(0o700)
+        image(tree, output)
+
+    def keeps_old_link(tree: Path, output: Path, *_: Path) -> None:
+        (tree / ".DirIcon").unlink()
+        (tree / ".DirIcon").symlink_to("/build/Quiet Rabbit.AppDir/Quiet Rabbit.png")
         image(tree, output)
 
     def nothing(*_: Path) -> None:
@@ -232,6 +266,7 @@ def self_test(work: Path) -> int:
                 and gone == sorted(wayland_files + nss)
                 and all(r in left for r in ["usr/lib/im-wayland.so", *kept])
                 and not any(removed(r) for r in left)
+                and left.get(".DirIcon") == ("link", "Quiet Rabbit.png")
             )
         else:
             ok = wanted in said and package.read_bytes() == original
@@ -244,6 +279,14 @@ def self_test(work: Path) -> int:
     expect("a packer that loses a file is refused", source("loses", True), loses, "differs")
     expect("a changed permission is refused", source("mode", True), changes_mode, "differs")
     expect("a packer that writes nothing is refused", source("empty", True), nothing, "no AppImage")
+    expect("a packer that keeps the old .DirIcon is refused", source("old", True), keeps_old_link, "differs")
+    expect("an image without .DirIcon is refused", source("no-icon", True, dir_icon=None), good, "not a link")
+    expect(
+        "a .DirIcon naming no file is refused",
+        source("dangling", True, dir_icon="/build/gone.png"),
+        good,
+        "no file at the top",
+    )
     other = root / "other.json"
     other.write_text(
         json.dumps({"tools": [{"name": n, "sha256": "0" * 64} for n in (PLUGIN, RUNTIME)]})

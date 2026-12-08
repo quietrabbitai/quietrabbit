@@ -75,7 +75,8 @@ on Garuda, and WebGL was off; removing it restored hardware WebGL2 (removing
 libffi, libelf or libzstd instead did not). linuxdeploy ignores
 LINUXDEPLOY_EXCLUDED_LIBRARIES (tried again for items.id=1010), so
 scripts/release/repack_appimage.py removes the files after bundling and packs
-again with the pinned plugin and runtime, failing unless nothing else changed.
+again with the pinned plugin and runtime, failing unless nothing else changed
+(it also makes .DirIcon relative, items.id=654).
 The package check fails on any libwayland-* in an AppImage. The AppImage
 therefore needs the host's libwayland.
 
@@ -340,9 +341,8 @@ Local packages prove file layout only and are never distributed
   LINUXDEPLOY_EXCLUDED_LIBRARIES.
 - NO_STRIP=true: linuxdeploy's bundled strip cannot read this host's system
   libraries.
-- The bundler needs a square icon and bundle.icon is empty until items.id=654.
-  The check builds passed the placeholder for one run:
-  --config '{"bundle":{"icon":["icons/icon.png"]}}'
+- The bundler needs a square icon; bundle.icon lists them (the linux-packaging
+  rule file, "Application icon").
 - Measured on these builds, for items.id=985 and 218. They were made before
   items.id=1001, with SQLCipher and OpenSSL linked dynamically, so SQLCipher
   and OpenSSL are in the list for that reason. A local release build now links

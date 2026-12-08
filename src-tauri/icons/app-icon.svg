@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 56 56">
+  <title>Quiet Rabbit app icon</title>
+  <!-- The source of every file in this folder: bash scripts/icons/generate.sh.
+       The three Sage mist shapes take one group opacity, so that where the ears
+       overlap the head there is no lighter sliver. -->
+  <rect width="56" height="56" fill="#2E5068" rx="10"/>
+  <g opacity="0.92"><ellipse cx="18" cy="17" rx="7" ry="14" fill="#E6E9E2"/><ellipse cx="38" cy="17" rx="7" ry="14" fill="#E6E9E2"/><circle cx="28" cy="40" r="13" fill="#E6E9E2"/></g>
+  <ellipse cx="18" cy="17" rx="3.5" ry="9" fill="#C48B1A"/><ellipse cx="38" cy="17" rx="3.5" ry="9" fill="#C48B1A"/>
+  <circle cx="28" cy="41" r="2.8" fill="#D4A030"/>
+</svg>

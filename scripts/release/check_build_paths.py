@@ -21,9 +21,6 @@ each package unpacked (a .deb's control archive too), the built app binary, the
 ggml libraries in --pf-lib-dir, and the built frontend (the binary embeds it
 compressed, so reading the binary cannot see it).
 
-ONE EXCEPTION, printed every time it is used: in an AppImage, the symlink
-.DirIcon at the top, which the bundler points at the build folder (items.id=654).
-
 The app binary must also hold /build/cargo/registry/src/: a positive sign that
 the remapping was on. It fails closed: a missing binary, library, frontend or
 package, or an unusable needle, fails.
@@ -76,7 +73,6 @@ FLAT = cef.APPIMAGE_FLAT
 PF_SHIPPED = ("ggml/src/libggml-base.so.0", "ggml/src/libggml.so.0", "bin/libggml-cpu-*.so")
 GENERIC = ("/home/", "/root/", "/__w/", "/github/home")
 MARKER = f"{path_remap.TO_CARGO}/registry/src/".encode()
-EXCEPTED_LINK = ".DirIcon"
 # What continues a folder name, so that the match is of another folder.
 NAME_BYTE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.")
 SHOWN = 3
@@ -130,7 +126,6 @@ def matches(data: bytes, needle: Needle) -> list[bytes]:
 class Report:
     def __init__(self) -> None:
         self.problems: list[str] = []
-        self.exceptions: list[str] = []
         self.files = 0
 
     def scan(self, where: str, data: bytes, needles: list[Needle]) -> None:
@@ -164,7 +159,7 @@ def _raise(error: OSError):
 
 
 def scan_tree(
-    report: Report, tree: Path, shown: str, kind: str, own: list[Needle], strict: list[Needle]
+    report: Report, tree: Path, shown: str, own: list[Needle], strict: list[Needle]
 ) -> None:
     ggml_names = set()
     if (tree / BACKENDS).is_dir():
@@ -175,9 +170,6 @@ def scan_tree(
         report.scan(f"{where} (name)", os.fsencode(f"/{relative}"), own)
         if path.is_symlink():
             target = os.readlink(path)
-            if kind == "appimage" and relative == EXCEPTED_LINK:
-                report.exceptions.append(f"{where} -> {target} (symlink, allowed by name)")
-                continue
             report.scan(f"{where} (symlink)", os.fsencode(target), needles)
         elif path.is_file():
             report.files += 1
@@ -185,9 +177,9 @@ def scan_tree(
 
 
 def scan_unpacked_package(
-    report: Report, tree: Path, shown: str, kind: str, own: list[Needle], strict: list[Needle]
+    report: Report, tree: Path, shown: str, own: list[Needle], strict: list[Needle]
 ) -> None:
-    scan_tree(report, tree, shown, kind, own, strict)
+    scan_tree(report, tree, shown, own, strict)
     binary = tree / APP
     if not binary.is_file():
         report.problems.append(f"{shown}: no {APP}")
@@ -206,7 +198,7 @@ def scan_package(
     report.scan(f"{package.name} (the package file)", package.read_bytes(), own)
     report.scan(f"{package.name} (its name)", os.fsencode(package.name), own)
     cef.unpack(package, into)
-    scan_unpacked_package(report, into / "tree", package.name, kind, own, strict)
+    scan_unpacked_package(report, into / "tree", package.name, own, strict)
     if kind == "deb":
         controls = sorted((into / "outer").glob("control.tar*"))
         if len(controls) != 1:
@@ -215,7 +207,7 @@ def scan_package(
         control = into / "control"
         control.mkdir()
         subprocess.run(["bsdtar", "-xf", str(controls[0]), "-C", str(control)], check=True)
-        scan_tree(report, control, f"{package.name} control", kind, own, strict)
+        scan_tree(report, control, f"{package.name} control", own, strict)
 
 
 def scan_build(
@@ -242,7 +234,7 @@ def scan_build(
             report.files += 1
             report.scan(str(library), library.read_bytes(), own + strict)
     if (dist / "index.html").is_file():
-        scan_tree(report, dist, str(dist), "dist", own, [])
+        scan_tree(report, dist, str(dist), own, [])
     else:
         report.problems.append(f"no built frontend at {dist}")
 
@@ -250,8 +242,6 @@ def scan_build(
 def finish(report: Report) -> int:
     if report.files == 0:
         report.problems.append("no file was read")
-    for exception in report.exceptions:
-        print(f"EXCEPTION: {exception}")
     for problem in report.problems:
         print(f"PROBLEM: {problem}")
     print(f"files read: {report.files}; problems: {len(report.problems)}")
@@ -370,9 +360,9 @@ def self_test(work: Path, require_bsdtar: bool) -> int:
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {label}" + ("" if ok else f": {problems}"))
 
-    def run(base: Path, kind: str = "deb") -> Report:
+    def run(base: Path) -> Report:
         report = Report()
-        scan_unpacked_package(report, base, "p", kind, own, strict)
+        scan_unpacked_package(report, base, "p", own, strict)
         return report
 
     expect("a clean tree passes, upstream /home/ strings and all", run(tree({})), None)
@@ -393,20 +383,14 @@ def self_test(work: Path, require_bsdtar: bool) -> int:
     linked = tree({})
     (linked / "usr/share").mkdir(parents=True, exist_ok=True)
     (linked / "usr/share/icon").symlink_to("/bw/repo/icon.png")
-    expect("a symlink target fails", run(linked, "appimage"), "(symlink)")
+    expect("a symlink target fails", run(linked), "(symlink)")
 
     icon = tree({})
-    (icon / EXCEPTED_LINK).symlink_to("/bw/repo/icon.png")
-    report = run(icon, "appimage")
-    expect("an AppImage's .DirIcon link is allowed", report, None)
-    failures += len(report.exceptions) != 1
-    print(f"{'ok  ' if len(report.exceptions) == 1 else 'FAIL'} and printed as an exception")
-    expect("the same link in a .deb fails", run(icon, "deb"), "(symlink)")
-    nested = tree({})
-    (nested / "usr/.DirIcon").symlink_to("/bw/repo/icon.png")
-    expect(".DirIcon elsewhere fails", run(nested, "appimage"), "(symlink)")
-    filed = tree({EXCEPTED_LINK: b"/bw/repo/icon.png"})
-    expect(".DirIcon as a file fails", run(filed, "appimage"), "/bw/repo")
+    (icon / ".DirIcon").symlink_to("/bw/repo/icon.png")
+    expect("a .DirIcon link to the build folder fails", run(icon), "(symlink)")
+    relinked = tree({})
+    (relinked / ".DirIcon").symlink_to("icon.png")
+    expect("a relative .DirIcon link passes", run(relinked), None)
 
     expect("a binary that was not remapped fails", run(tree({APP: b"x"})), "was not remapped")
     bare = tree({})

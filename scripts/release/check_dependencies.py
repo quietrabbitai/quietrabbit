@@ -30,14 +30,21 @@ library cannot reach. It FAILS on:
    postinst and postrm, byte for byte, with the AppArmor profile source as in
    the repo; an .rpm with any scriptlet or trigger; an AppArmor file in an .rpm
    or an AppImage (decisions.id=984);
-7. anything it cannot read.
+7. anything it cannot read;
+8. in any of the three packages, icon files for the desktop entry's name that
+   are not exactly the configuration's PNG icons, byte for byte; in an AppImage,
+   a .DirIcon that is not a relative link to the largest of them (items.id=654).
+
+--config also checks the icon list itself: every file is there, the PNGs are the
+five sizes, the 256 px one comes first (Tauri embeds the first PNG as the window
+icon), and there is an .ico and an .icns.
 
 --debian-host (in the debian:12 release container, whose libraries the table's
 first Debian names describe): the package that owns each system library there is
 one the row names, and apt accepts the whole Depends line.
 
 An AppImage declares nothing; it is unpacked only to show that it carries no
-AppArmor file.
+AppArmor file and has its icons.
 
 WHAT IT DOES NOT SHOW: that a clean system installs the package or that the app
 starts (items.id=985); libraries loaded by name at run time, which only the
@@ -60,6 +67,7 @@ import importlib.util
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -100,6 +108,9 @@ TABLE = Path(__file__).resolve().parent / "linux_dependencies.json"
 BASE_CONFIG = REPO / "src-tauri/tauri.conf.json"
 LINUX_CONFIG = REPO / "src-tauri/tauri.linux.conf.json"
 RPM_SUFFIX = "()(64bit)"
+# The PNG sizes bundle.icon lists; the first listed must be WINDOW_ICON_SIZE.
+ICON_SIZES = (32, 64, 128, 256, 512)
+WINDOW_ICON_SIZE = 256
 
 
 class Unreadable(Exception):
@@ -510,6 +521,89 @@ def check_script_config(config: dict) -> list[str]:
     return problems
 
 
+# -- the application icon ----------------------------------------------------
+
+
+def png_header(path: Path) -> tuple[int, int, int]:
+    """(width, height, colour type)."""
+    head = path.read_bytes()[:26]
+    if len(head) < 26 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        raise Unreadable(f"{path.name}: not a PNG")
+    width, height = struct.unpack(">II", head[16:24])
+    return width, height, head[25]
+
+
+def check_icon_config(config: dict, base: Path) -> list[str]:
+    """`base` is the folder the configuration's paths start from."""
+    listed = config.get("bundle", {}).get("icon") or []
+    problems = [f"bundle.icon: no file {name}" for name in listed if not (base / name).is_file()]
+    if problems:
+        return problems
+    sizes = []
+    for name in (n for n in listed if n.endswith(".png")):
+        try:
+            width, height, colour = png_header(base / name)
+        except Unreadable as error:
+            return [str(error)]
+        # Tauri's context macro refuses a window icon that is not RGBA.
+        if width != height or colour != 6:
+            problems.append(f"bundle.icon: {name} is not a square RGBA PNG")
+        sizes.append(width)
+    if sorted(sizes) != list(ICON_SIZES):
+        problems.append(f"bundle.icon: PNG sizes {sorted(sizes)}, expected {list(ICON_SIZES)}")
+    elif sizes[0] != WINDOW_ICON_SIZE:
+        problems.append(
+            f"bundle.icon: the first PNG is {sizes[0]} px, expected {WINDOW_ICON_SIZE}"
+        )
+    for suffix in (".ico", ".icns"):
+        if not any(name.endswith(suffix) for name in listed):
+            problems.append(f"bundle.icon: no {suffix} file")
+    return problems
+
+
+def icon_files(config: dict, base: Path) -> dict[int, bytes]:
+    """{size: contents} of the configuration's PNG icons."""
+    listed = config.get("bundle", {}).get("icon") or []
+    return {png_header(base / n)[0]: (base / n).read_bytes() for n in listed if n.endswith(".png")}
+
+
+def check_icons(tree: Path, icons: dict[int, bytes]) -> list[str]:
+    """What the desktop entry's Icon= name finds in the package."""
+    wanted = {
+        f"usr/share/icons/hicolor/{size}x{size}/apps/{BINARY_NAME}.png": data
+        for size, data in icons.items()
+    }
+    if not wanted:
+        return ["the configuration lists no PNG icon"]
+    found = {
+        p.relative_to(tree).as_posix(): p
+        for p in (tree / "usr/share/icons").rglob(f"{BINARY_NAME}.*")
+    }
+    problems = [f"icon not in the package: {name}" for name in sorted(set(wanted) - set(found))]
+    problems += [f"an icon the configuration does not list: {n}" for n in sorted(set(found) - set(wanted))]
+    for name in sorted(set(wanted) & set(found)):
+        if found[name].read_bytes() != wanted[name]:
+            problems.append(f"{name}: not the repository's icon")
+    return problems
+
+
+def check_dir_icon(tree: Path, icons: dict[int, bytes]) -> list[str]:
+    """The bundler links .DirIcon to the build folder; repack_appimage.py makes
+    the link relative."""
+    link = tree / ".DirIcon"
+    if not link.is_symlink():
+        return [".DirIcon: not a link"]
+    target = os.readlink(link)
+    if os.path.isabs(target):
+        return [f".DirIcon: an absolute link, to {target}"]
+    resolved = Path(os.path.realpath(link))
+    if not resolved.is_relative_to(os.path.realpath(tree)) or not resolved.is_file():
+        return [f".DirIcon: {target} is no file inside the AppImage"]
+    if not icons or resolved.read_bytes() != icons[max(icons)]:
+        return [f".DirIcon: {target} is not the repository's largest icon"]
+    return []
+
+
 # -- directory ownership -----------------------------------------------------
 
 
@@ -619,7 +713,12 @@ def report(label: str, notes: list[str], problems: list[str]) -> None:
 
 
 def check_package(
-    package: Path, work: Path, table: dict, wanted: dict[str, str], debian_host: bool
+    package: Path,
+    work: Path,
+    table: dict,
+    wanted: dict[str, str],
+    icons: dict[int, bytes],
+    debian_host: bool,
 ) -> tuple[list[str], list[str]]:
     kind = cef.kind_of(package)
     into = Path(tempfile.mkdtemp(prefix=f"{kind}-", dir=work))
@@ -639,6 +738,7 @@ def check_package(
     problems += judge_needs(needs, table)
     problems += check_declarations(found, table, kind)
     problems += unowned_directories(entries) + described
+    problems += check_icons(into / "tree", icons)
     if debian_host and kind == "deb":
         problems += check_debian_host(list(needs), found["depends"], table)
         notes.append("owners and Depends checked against this host")
@@ -944,6 +1044,66 @@ def self_test(work: Path) -> int:
     ):
         expect(label, check_script_config(merge(scripts_config, {"bundle": {"linux": change}})), wanted_text)
 
+    def png(size: int, colour: int = 6, height: int | None = None) -> bytes:
+        """As much of a PNG as the checks read."""
+        return b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(
+            ">IIBB", size, height or size, 8, colour
+        )
+
+    source = root / "icon-source"
+    source.mkdir()
+    listed = [f"{size}.png" for size in (256, 32, 64, 128, 512)] + ["a.ico", "a.icns"]
+    for name in listed:
+        (source / name).write_bytes(png(int(name[:-4])) if name.endswith(".png") else b"x")
+
+    def icon_config(names: list[str]) -> list[str]:
+        return check_icon_config({"bundle": {"icon": names}}, source)
+
+    expect("the full icon list passes", icon_config(listed), None)
+    expect("a listed file that is not there", icon_config(listed + ["gone.png"]), "no file gone.png")
+    expect("an empty icon list", icon_config([])[:1], "PNG sizes []")
+    expect("a size left out", icon_config([n for n in listed if n != "64.png"]), "PNG sizes")
+    expect("a small window icon first", icon_config(["32.png", "256.png", *listed[2:]]), "first PNG")
+    expect("no .ico", icon_config([n for n in listed if n != "a.ico"]), "no .ico")
+    expect("no .icns", icon_config([n for n in listed if n != "a.icns"]), "no .icns")
+    for label, data in (("no alpha", png(64, colour=2)), ("not square", png(64, height=32))):
+        (source / "64.png").write_bytes(data)
+        expect(f"a PNG with {label}", icon_config(listed), "square RGBA")
+    (source / "64.png").write_bytes(b"GIF89a")
+    expect("a file that is no PNG", icon_config(listed), "not a PNG")
+    (source / "64.png").write_bytes(png(64))
+    icons = icon_files({"bundle": {"icon": listed}}, source)
+
+    def iconed(name: str, link: str | None = "Q R.png") -> Path:
+        base = root / name
+        for size, data in icons.items():
+            folder = base / f"usr/share/icons/hicolor/{size}x{size}/apps"
+            folder.mkdir(parents=True)
+            (folder / f"{BINARY_NAME}.png").write_bytes(data)
+        (base / "Q R.png").write_bytes(icons[512])
+        if link is not None:
+            (base / ".DirIcon").symlink_to(link)
+        return base
+
+    small = f"usr/share/icons/hicolor/32x32/apps/{BINARY_NAME}.png"
+    expect("the five icons pass", check_icons(iconed("icons"), icons), None)
+    base = iconed("icon-gone")
+    (base / small).unlink()
+    expect("an icon left out of the package", check_icons(base, icons), "not in the package")
+    base = iconed("icon-other")
+    (base / small).write_bytes(png(32) + b"x")
+    expect("another icon under the name", check_icons(base, icons), "not the repository's")
+    base = iconed("icon-extra")
+    (base / "usr/share/icons/hicolor/32x32/apps" / f"{BINARY_NAME}.svg").write_text("x")
+    expect("an unlisted icon", check_icons(base, icons), "does not list")
+    expect("a relative .DirIcon passes", check_dir_icon(iconed("dir"), icons), None)
+    expect("no .DirIcon", check_dir_icon(iconed("dir-none", None), icons), "not a link")
+    absolute = str(root / "dir" / "Q R.png")
+    expect("an absolute .DirIcon", check_dir_icon(iconed("dir-abs", absolute), icons), "absolute")
+    expect("a .DirIcon out of the image", check_dir_icon(iconed("dir-out", "../dir/Q R.png"), icons), "inside")
+    expect("a dangling .DirIcon", check_dir_icon(iconed("dir-gone", "gone.png"), icons), "inside")
+    expect("a .DirIcon to a small icon", check_dir_icon(iconed("dir-small", small), icons), "largest")
+
     print(f"self-test: {cases} cases, {failures} failure(s); files left in {root}")
     return 1 if failures else 0
 
@@ -977,6 +1137,7 @@ def main() -> int:
         problems = check_config(config, table)
         problems += check_metadata_config(config, tomllib.loads(CARGO_MANIFEST.read_text()))
         problems += check_script_config(config)
+        problems += check_icon_config(config, BASE_CONFIG.parent)
         report("Tauri configuration", [], problems)
         return 1 if problems else 0
 
@@ -989,7 +1150,9 @@ def main() -> int:
     if not args.packages:
         parser.error("no packages given")
 
-    wanted = metadata_of(merged_config(BASE_CONFIG, LINUX_CONFIG))
+    config = merged_config(BASE_CONFIG, LINUX_CONFIG)
+    wanted = metadata_of(config)
+    icons = icon_files(config, BASE_CONFIG.parent)
     failed = False
     checked = 0
     for package in args.packages:
@@ -998,11 +1161,13 @@ def main() -> int:
             into = Path(tempfile.mkdtemp(prefix="appimage-", dir=work))
             cef.unpack(package, into)
             problems = check_no_apparmor(into / "tree")
+            problems += check_icons(into / "tree", icons)
+            problems += check_dir_icon(into / "tree", icons)
             report(package.name, ["an AppImage declares no dependencies"], problems)
             failed = failed or bool(problems)
             continue
         checked += 1
-        notes, problems = check_package(package, work, table, wanted, args.debian_host)
+        notes, problems = check_package(package, work, table, wanted, icons, args.debian_host)
         report(package.name, notes, problems)
         failed = failed or bool(problems)
     if not checked and not args.appimage_only:

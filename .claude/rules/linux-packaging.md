@@ -4,6 +4,8 @@ paths:
   - "scripts/release/check_dependencies.py"
   - "scripts/release/repack_rpm.py"
   - "packaging/linux/**"
+  - "scripts/icons/**"
+  - "src-tauri/icons/**"
   - ".github/scripts/ci-package-scripts.sh"
   - "src-tauri/tauri.linux.conf.json"
 ---
@@ -89,7 +91,26 @@ either config or Cargo.toml, so neither a Homepage field nor a URL tag is
 written. The check refuses any `sandbox`, `safe` or `secur` text in the
 summary, description or desktop entry (decisions.id=986): the GPU process is
 not sandboxed, and no product text may claim more than that page-rendering
-processes are. The icon is items.id=654 (bundle.icon).
+processes are.
+
+### Application icon (items.id=654)
+- Source: src-tauri/icons/app-icon.svg, the locked mark on its tile. The three
+  Sage mist shapes share ONE group opacity. Regenerate with
+  `bash scripts/icons/generate.sh`; never edit a generated file. icon.icns
+  differs in bytes between runs (entry order), so no check compares it.
+- bundle.icon lists five PNGs (32, 64, 128, 256, 512), icon.icns and icon.ico.
+  **256x256.png stays first:** Tauri embeds the first PNG as the window icon.
+  No `@2x` file: the Linux bundler files one under `256x256@2`.
+- icon.icns alone has a margin (824 of 1024 px; the script widens the viewBox).
+  The corner radius is the mark's. Nothing was built or seen on macOS, and how
+  macOS 26 treats it is not verified.
+- Packages: hicolor/<size>x<size>/apps/quietrabbit.png, the desktop entry's
+  Icon=. In the AppImage, .DirIcon is relinked by repack_appimage.py.
+- check_dependencies.py checks the list (`--config`) and the built packages.
+- Window and taskbar: X11 takes the embedded icon. Wayland takes the desktop
+  entry's, matched through StartupWMClass=quietrabbit (the file is
+  `Quiet Rabbit.desktop`). NOT VERIFIED on an installed system. An AppImage with
+  no desktop integration has no entry on the host to match.
 
 ### AppArmor profile and scripts (.deb only)
 - packaging/linux/apparmor/quietrabbit: `abi <abi/4.0>`, `flags=(unconfined)`,
