@@ -18,6 +18,7 @@ pub mod idle_timeout;
 pub mod kdf;
 pub mod key_rotation;
 pub mod key_rotation_io;
+pub mod lockout;
 pub mod password_policy;
 pub mod persona_sharing;
 pub mod registry;

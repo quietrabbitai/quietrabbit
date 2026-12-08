@@ -62,6 +62,7 @@ use tauri::State;
 use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
+use crate::auth::lockout::{self, FailureKind, LockKey};
 use crate::auth::registry::{
     key_hex, GroupKeyRegistry, KeyRegistry, UnlockedGroupKey, UnlockedKey,
 };
@@ -99,62 +100,26 @@ const LEGACY_ACCOUNT_MESSAGE: &str =
     "This account was created before the data-key format and can't be opened";
 
 // ---------------------------------------------------------------------------
-// Lockout bookkeeping (mechanism only -- see module header)
+// Lockout (the policy is auth::lockout)
 // ---------------------------------------------------------------------------
 
-/// Always false while instance_config.auth_lockout_enabled = 'disabled'
-/// (its current, unchanged default -- this session builds bookkeeping,
-/// not enforcement). Queries the flag rather than hardcoding false, so
-/// flipping enforcement on later is a data change, not a code change.
 pub(crate) async fn is_locked_out(
     pool: &sqlx::SqlitePool,
     display_name: &str,
 ) -> Result<bool, String> {
-    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-    let enabled: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM instance_config WHERE key = 'auth_lockout_enabled'")
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    if enabled.map(|(v,)| v) != Some("enabled".to_owned()) {
-        return Ok(false);
-    }
-
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT locked_until FROM auth_lockouts WHERE display_name = ?")
-            .bind(display_name)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    match row {
-        None => Ok(false),
-        Some((locked_until,)) => {
-            Ok(locked_until.as_str() > crate::providers::utils::now().as_str())
-        }
-    }
+    Ok(
+        lockout::remaining_secs(pool, &LockKey::account(display_name))
+            .await?
+            .is_some(),
+    )
 }
 
-/// Record a failed attempt in auth_failures. Lockout THRESHOLD/DURATION
-/// logic is deliberately not built here (policy, not mechanism -- see
-/// module header) -- this only appends the bookkeeping row.
+/// Count one wrong password against an existing account.
 pub(crate) async fn record_failed_attempt(
     pool: &sqlx::SqlitePool,
     display_name: &str,
 ) -> Result<(), String> {
-    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-    sqlx::query(
-        "INSERT INTO auth_failures (id, display_name, attempted_at)
-         VALUES (?, ?, ?)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(display_name)
-    .bind(crate::providers::utils::now())
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    lockout::record_failure(pool, &LockKey::account(display_name), FailureKind::Password).await
 }
 
 // ---------------------------------------------------------------------------
