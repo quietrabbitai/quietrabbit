@@ -25,7 +25,7 @@ Requirements:
 - Rust 1.97.1, pinned by `rust-toolchain.toml` (rustup selects it automatically), and the Tauri CLI (`cargo install tauri-cli`)
 - Node.js and npm (the frontend dev server starts automatically)
 - Linux system libraries: see the "Install Linux dependencies" step in `.github/workflows/tauri-ci.yml`
-- SQLCipher built with FTS5 (`sqlcipher` on Arch; Ubuntu's apt package lacks FTS5, so CI builds v4.14.0 from source with `scripts/release/build_sqlcipher.sh --shared`). Development builds link it dynamically. Linux releases link SQLCipher and OpenSSL statically (`--static` of the same script)
+- SQLCipher built with FTS5 (`sqlcipher` on Arch; Ubuntu's apt package lacks FTS5, so CI builds v4.21.0 from source with `scripts/release/build_sqlcipher.sh --shared`). Development builds link it dynamically. Linux releases link SQLCipher and OpenSSL statically (`--static` of the same script)
 - Python 3.11 or newer and `zstd`, to stage the bundled Ollama (about 1.65 GB downloaded once per pinned version on Linux)
 
 Quiet Rabbit works on Linux only for now, and Linux is the verified development platform (CI runs on Ubuntu). Windows and macOS are planned for the first release (items.id=608 to 611; their CI jobs are items.id=700).
