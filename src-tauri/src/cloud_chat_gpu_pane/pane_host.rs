@@ -1493,6 +1493,35 @@ fn drain_and_show_context_menus(
     }
 }
 
+/// What a forwarded key does to the OS clipboard, beyond reaching CEF.
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardChord {
+    /// Command+C or Command+X: write the cached selection (items.id=369).
+    CopySelection,
+    /// Command+V: insert the clipboard's text (items.id=547).
+    Paste,
+}
+
+/// Only the key-down of a command chord does anything; `command` is the
+/// platform's command key (`PaneSurface::is_command_modifier`).
+fn clipboard_chord(
+    event_type: PaneKeyEventType,
+    command: bool,
+    windows_key_code: i32,
+) -> Option<ClipboardChord> {
+    const VK_C: i32 = 0x43;
+    const VK_V: i32 = 0x56;
+    const VK_X: i32 = 0x58;
+    if !command || !matches!(event_type, PaneKeyEventType::RawKeyDown) {
+        return None;
+    }
+    match windows_key_code {
+        VK_C | VK_X => Some(ClipboardChord::CopySelection),
+        VK_V => Some(ClipboardChord::Paste),
+        _ => None,
+    }
+}
+
 /// Only the active pane's popup is drawn (items.id=366).
 fn active_popup_layout<'a>(
     popups: impl Iterator<Item = (&'a PaneKey, PaneRectFraction)>,
@@ -1789,12 +1818,12 @@ impl PaneHost {
                     // in-page removal of the selection proceeds
                     // independently of this write, same as Ctrl+C leaves
                     // the in-page selection untouched.
-                    const VK_C: i32 = 0x43;
-                    const VK_X: i32 = 0x58;
-                    if matches!(event_type, PaneKeyEventType::RawKeyDown)
-                        && self.surface.is_command_modifier(&modifiers)
-                        && matches!(windows_key_code, VK_C | VK_X)
-                    {
+                    let chord = clipboard_chord(
+                        event_type,
+                        self.surface.is_command_modifier(&modifiers),
+                        windows_key_code,
+                    );
+                    if chord == Some(ClipboardChord::CopySelection) {
                         if let Some(text) =
                             crate::cloud_chat_gpu_pane::render::pane_selected_text(&key)
                         {
@@ -1848,11 +1877,7 @@ impl PaneHost {
                     // reasoning as the copy/cut bridge: purely additive,
                     // CEF's own (currently inert) attempt via the
                     // already-forwarded key event proceeds independently.
-                    const VK_V: i32 = 0x56;
-                    if matches!(event_type, PaneKeyEventType::RawKeyDown)
-                        && self.surface.is_command_modifier(&modifiers)
-                        && windows_key_code == VK_V
-                    {
+                    if chord == Some(ClipboardChord::Paste) {
                         match mgr.app_handle.clipboard().read_text() {
                             Ok(text) if !text.is_empty() => {
                                 host.ime_commit_text(
@@ -2473,5 +2498,73 @@ mod popup_tests {
         }
         let targets = popup_close_targets(requested, |k| k == "duckai");
         assert_eq!(targets, vec!["duckai".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    //! items.id=941: the decisions the shared host keeps on its side of
+    //! `PaneSurface`.
+    use super::*;
+
+    fn labels(is_editable: bool, has_selection: bool) -> Vec<&'static str> {
+        context_menu_items(is_editable, has_selection)
+            .iter()
+            .map(|(label, _)| *label)
+            .collect()
+    }
+
+    #[test]
+    fn the_context_menu_offers_only_what_the_target_allows() {
+        assert!(labels(false, false).is_empty());
+        assert_eq!(labels(false, true), ["Copy"]);
+        assert_eq!(labels(true, false), ["Cut", "Paste", "Select All"]);
+        assert_eq!(labels(true, true), ["Copy", "Cut", "Paste", "Select All"]);
+        let commands: Vec<MenuId> = context_menu_items(true, true)
+            .iter()
+            .map(|(_, id)| *id)
+            .collect();
+        assert!(
+            commands == [MenuId::COPY, MenuId::CUT, MenuId::PASTE, MenuId::SELECT_ALL],
+            "a label is wired to another command"
+        );
+    }
+
+    #[test]
+    fn only_a_command_key_down_touches_the_clipboard() {
+        use ClipboardChord::{CopySelection, Paste};
+        use PaneKeyEventType::{Char, KeyUp, RawKeyDown};
+        assert_eq!(clipboard_chord(RawKeyDown, true, 0x43), Some(CopySelection));
+        assert_eq!(clipboard_chord(RawKeyDown, true, 0x58), Some(CopySelection));
+        assert_eq!(clipboard_chord(RawKeyDown, true, 0x56), Some(Paste));
+        // Without the command key, on another event, or on another key.
+        for code in [0x43, 0x56, 0x58] {
+            assert_eq!(clipboard_chord(RawKeyDown, false, code), None);
+            assert_eq!(clipboard_chord(Char, true, code), None);
+            assert_eq!(clipboard_chord(KeyUp, true, code), None);
+        }
+        assert_eq!(clipboard_chord(RawKeyDown, true, 0x41), None);
+    }
+
+    #[test]
+    fn only_the_active_panes_popup_is_drawn() {
+        let rect = PaneRectFraction {
+            x: 0.1,
+            y: 0.2,
+            width: 0.3,
+            height: 0.4,
+        };
+        let (a, b) = ("a".to_string(), "b".to_string());
+        let drawn = |active: Option<&PaneKey>| {
+            let mut keys: Vec<PaneKey> =
+                active_popup_layout([(&a, rect), (&b, rect)].into_iter(), active)
+                    .into_keys()
+                    .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(drawn(Some(&b)), std::slice::from_ref(&b));
+        assert!(drawn(None).is_empty());
+        assert!(drawn(Some(&"c".to_string())).is_empty());
     }
 }
