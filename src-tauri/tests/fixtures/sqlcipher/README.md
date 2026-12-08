@@ -7,8 +7,13 @@ All content is synthetic. The key is public and for these files only:
 `x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'`.
 
 Each is a pair: the database (row one) and its `-wal` file (row two, never
-checkpointed). The `-shm` file is not committed. The names avoid `.db`, which
-`.gitignore` excludes.
+checkpointed). The `-shm` file is not committed.
+
+These files are databases, committed on purpose: synthetic test data under a
+public key. Their `.bin` names fall outside both `.gitignore`'s database patterns
+and the push content guard's database-file check (`.db`, `.sqlite`, `.sqlite3`),
+so neither one stops them. Never use these names for a database that holds real
+data.
 
 | File | Written by | SHA-256 of the database | SHA-256 of the -wal |
 |---|---|---|---|

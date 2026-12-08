@@ -37,7 +37,7 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
   CI and release builds use the pinned SQLCipher 4.21.0 (decisions.id=995). A development
   machine may be older (Garuda: 4.18.0), so SQL must run on both. CI is authoritative for
   SQL behaviour: an item touching SQL or SQLCipher closes only on green CI
-  (decisions.id=924). The pin is re-evaluated at the items.id=700 STOP point.
+  (decisions.id=924).
 - Data key: never written in the clear to the app's databases or files, and never
   in IPC responses. It lives in Rust AppState/KeyRegistry for the duration of the
   session. At rest it exists only as the password wrap and the recovery seal in
