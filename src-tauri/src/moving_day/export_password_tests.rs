@@ -294,13 +294,39 @@ async fn a_locked_account_is_refused_before_any_derivation() {
     .await;
     env.sql("UPDATE user_salts SET kdf_iterations = 0").await;
     for password in [FILE_PW, ACCOUNT_PW] {
-        assert_eq!(
+        assert!(matches!(
             env.submit(password).await,
-            Err(ExportPasswordError::AccountLocked)
-        );
+            Err(ExportPasswordError::AccountLocked { .. })
+        ));
     }
     assert_eq!(env.attempts().await, 0);
     assert!(!env.holding());
+}
+
+/// Five submits lock the account, the one that matched it included
+/// (items.id=632 rider 3), and the next answers before deriving.
+#[tokio::test]
+async fn every_export_row_counts_toward_the_lock_a_match_included() {
+    let env = Env::new().await;
+    env.sql("UPDATE instance_config SET value = 'enabled' WHERE key = 'auth_lockout_enabled'")
+        .await;
+    for _ in 0..4 {
+        assert_eq!(env.submit(FILE_PW).await, Ok(()));
+    }
+    assert_eq!(
+        env.submit(ACCOUNT_PW).await,
+        Err(ExportPasswordError::SameAsAccount)
+    );
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM auth_failures")
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(kinds, vec!["password"; 5]);
+    assert!(matches!(
+        env.submit(FILE_PW).await,
+        Err(ExportPasswordError::AccountLocked { .. })
+    ));
+    assert_eq!(env.attempts().await, 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -731,8 +757,9 @@ fn nothing_that_touches_the_password_prints_or_can_be_printed() {
     for forbidden in ["Debug", "Clone", "Serialize", "Display"] {
         assert!(!slot.contains(forbidden), "slot: {forbidden}");
     }
-    // In the check, the only derive is the error's, which holds no data.
+    // In the check, the only derive is the error's, which holds nothing but the
+    // seconds left on a lock.
     assert_eq!(check.matches("#[derive(").count(), 1);
     assert!(check.contains("#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]\npub enum"));
-    assert_eq!(std::mem::size_of::<ExportPasswordError>(), 1);
+    assert_eq!(std::mem::size_of::<ExportPasswordError>(), 8);
 }

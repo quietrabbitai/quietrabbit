@@ -29,13 +29,11 @@
 // explicitly below, so that addition is a small, additive change to this
 // branch, not a rewrite.
 //
-// LOCKOUT MECHANISM, NOT POLICY (scoped this session): auth_failures/
-// auth_lockouts are written to on every failed/successful attempt below,
-// but auth_lockout_enabled (instance_config) stays 'disabled' -- no
-// threshold, no duration, no actual lockout enforcement is decided or
-// built here. is_locked_out() always returns false while the flag is
-// disabled; the bookkeeping exists so a future session can flip
-// enforcement on without a schema or data-flow change.
+// LOCKOUT (items.id=632, decisions.id=856; the policy is auth::lockout): a wrong
+// password is recorded, and enough of them lock the typed name. login() checks
+// the lock and counts the same way for a name with no account, and every
+// signed-out answer costs one Argon2 derivation, so neither the message nor the
+// timing says whether an account exists. A successful sign-in resets.
 //
 // PASSWORD CHECK (items.id=629, decisions.id=893): there is no password_hash
 // column. login() derives the Argon2id password key (PK) and unwraps the
@@ -51,9 +49,8 @@
 //
 // SESSION LIFECYCLE ON LOGOUT: auth_sessions rows are soft-expired
 // (expires_at set to now), never deleted -- Jason's direction, 2026-08-01,
-// to preserve an audit trail of when sessions existed and ended, matching
-// how auth_failures is treated as data worth keeping rather than
-// discarding.
+// to preserve an audit trail of when sessions existed and ended.
+// (auth_failures is pruned after 30 days: auth::lockout.)
 
 use std::sync::OnceLock;
 
@@ -102,17 +99,6 @@ const LEGACY_ACCOUNT_MESSAGE: &str =
 // ---------------------------------------------------------------------------
 // Lockout (the policy is auth::lockout)
 // ---------------------------------------------------------------------------
-
-pub(crate) async fn is_locked_out(
-    pool: &sqlx::SqlitePool,
-    display_name: &str,
-) -> Result<bool, String> {
-    Ok(
-        lockout::remaining_secs(pool, &LockKey::account(display_name))
-            .await?
-            .is_some(),
-    )
-}
 
 /// Count one wrong password against an existing account.
 pub(crate) async fn record_failed_attempt(
@@ -181,6 +167,40 @@ fn dummy_salt() -> Result<&'static [u8; kdf::SALT_LEN], String> {
     }
     let fresh = kdf::generate_salt().map_err(|e| e.to_string())?;
     Ok(DUMMY_SALT.get_or_init(|| fresh))
+}
+
+/// The lock key of a typed name that has no account. Costs one derivation, which
+/// is the one the unknown-name path owes anyway (items.id=639).
+pub(crate) async fn unknown_name_key(
+    pool: &sqlx::SqlitePool,
+    display_name: &str,
+) -> Result<LockKey, String> {
+    let salt = lockout::name_salt(pool).await?;
+    let derived = derive_candidate(display_name, &salt, KdfCost::DEFAULT).await?;
+    Ok(LockKey::unknown(&derived))
+}
+
+/// One derivation whose result is thrown away, for an answer that would
+/// otherwise come back faster than a wrong password does.
+pub(crate) async fn dummy_derivation(password: &str) -> Result<(), String> {
+    derive_candidate(password, dummy_salt()?, KdfCost::DEFAULT)
+        .await
+        .map(drop)
+}
+
+/// `login`'s locked answer: this prefix, then the seconds left.
+pub const LOGIN_ACCOUNT_LOCKED_PREFIX: &str = "account_locked:";
+
+fn locked_answer(retry_after_secs: u32) -> String {
+    format!("{LOGIN_ACCOUNT_LOCKED_PREFIX}{retry_after_secs}")
+}
+
+/// A reset that cannot be written is logged: the credential was right, and
+/// refusing the user for it would not help.
+pub(crate) async fn reset_lockout(pool: &sqlx::SqlitePool, display_name: &str) {
+    if let Err(e) = lockout::reset(pool, &LockKey::account(display_name)).await {
+        log::warn!("lockout: couldn't reset after a successful credential: {e}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -267,26 +287,27 @@ pub async fn login(
         )
         .await
     } else {
+        // Held until the attempt is recorded or has succeeded.
+        let gate = lockout::attempt_gate().await;
         let Some(user) = user_store::find_user_by_display_name(&pool, &display_name)
             .await
             .map_err(|e| e.to_string())?
         else {
-            // Same error message AND the same Argon2 work as a wrong password
-            // below -- neither the message nor the timing reveals whether the
-            // display_name exists (items.id=639). The key is discarded.
-            //
-            // <<< SEAM (items.id=632): lockout for names with no account goes
-            // here, after the derivation and before the return -- the
-            // is_locked_out check, then record_failed_attempt, so an unknown
-            // name is counted and locked exactly like a known one. >>>
-            derive_candidate(&password, dummy_salt()?, KdfCost::DEFAULT)
-                .await
-                .ok();
+            // Same answers, lock and Argon2 work as an existing account
+            // (items.id=639, 632): neither the message nor the timing reveals
+            // whether the display_name exists.
+            let key = unknown_name_key(&pool, &display_name).await?;
+            if let Some(secs) = lockout::remaining_secs(&pool, &key).await? {
+                return Err(locked_answer(secs));
+            }
+            lockout::record_failure(&pool, &key, FailureKind::Password).await?;
             return Err("invalid credentials".to_owned());
         };
 
-        if is_locked_out(&pool, &display_name).await? {
-            return Err("account locked, try again later".to_owned());
+        let key = LockKey::account(&display_name);
+        if let Some(secs) = lockout::remaining_secs(&pool, &key).await? {
+            dummy_derivation(&password).await?;
+            return Err(locked_answer(secs));
         }
 
         let (salt, mem, iter, par) = user_store::get_salt_params(&pool, &user.id)
@@ -321,6 +342,7 @@ pub async fn login(
         // finishes the rotation (new password) or reports it (old password).
         if wrapper_state.pending_rotation.is_some() {
             return login_with_pending_rotation(
+                gate,
                 &user,
                 &display_name,
                 &password,
@@ -360,6 +382,7 @@ pub async fn login(
                 Err(format!("couldn't verify credentials: {e}"))
             }
             Ok(dek) => {
+                drop(gate);
                 // Idempotent create-or-migrate: a crash between
                 // create_user_with_wrapper() and the file creation in the
                 // bootstrap branch leaves an account whose wrapper is
@@ -381,7 +404,9 @@ pub async fn login(
                     &group_key_registry,
                     &pool,
                 )
-                .await
+                .await?;
+                reset_lockout(&pool, &display_name).await;
+                Ok(())
             }
         }
     }
@@ -410,6 +435,7 @@ pub const LOGIN_ROTATION_RESUME_FAILED: &str = "rotation_resume_failed";
 /// not a session, it is the interrupted-change result. Anything else is a
 /// wrong password.
 async fn login_with_pending_rotation(
+    gate: lockout::AttemptGuard,
     user: &user_store::UserRecord,
     display_name: &str,
     password: &str,
@@ -434,6 +460,7 @@ async fn login_with_pending_rotation(
     .await
     {
         Ok(unlock) => {
+            drop(gate);
             let env = RotationEnv::new(
                 pool,
                 &user.id,
@@ -458,7 +485,9 @@ async fn login_with_pending_rotation(
                         group_key_registry,
                         pool,
                     )
-                    .await
+                    .await?;
+                    reset_lockout(pool, display_name).await;
+                    Ok(())
                 }
                 Ok(ResumeOutcome::RolledBack) => Err(LOGIN_ROTATION_ROLLED_BACK.to_owned()),
                 Err(e) => {
@@ -3500,5 +3529,138 @@ mod tests {
             None,
             "nor a registered key epoch"
         );
+    }
+
+    // -- lockout (items.id=632) ---------------------------------------------
+
+    /// An app with "Alice" created and signed out, and the lockout on.
+    async fn locking_app(env: &TestEnv) -> tauri::App<tauri::test::MockRuntime> {
+        sqlx::query(
+            "UPDATE instance_config SET value = 'enabled' WHERE key = 'auth_lockout_enabled'",
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let app = mock_app_with_registry(env.pool.clone());
+        do_login(&app, "Alice", "right-password").await.unwrap();
+        app.state::<KeyRegistry>().clear().await;
+        app
+    }
+
+    fn seconds_left(answer: Result<(), String>) -> u32 {
+        let answer = answer.unwrap_err();
+        answer
+            .strip_prefix(LOGIN_ACCOUNT_LOCKED_PREFIX)
+            .unwrap_or_else(|| panic!("not a locked answer: {answer}"))
+            .parse()
+            .unwrap()
+    }
+
+    async fn failure_rows(env: &TestEnv) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM auth_failures")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_known_and_an_unknown_name_are_counted_locked_and_costed_alike() {
+        let env = setup().await;
+        let app = locking_app(&env).await;
+        for name in ["Alice", "Nobody"] {
+            for attempt in 1..=7 {
+                let before = DERIVE_CANDIDATE_CALLS.with(std::cell::Cell::get);
+                let answer = do_login(&app, name, "wrong-password").await;
+                let cost = DERIVE_CANDIDATE_CALLS.with(std::cell::Cell::get) - before;
+                assert_eq!(cost, 1, "{name} attempt {attempt}");
+                if attempt <= 5 {
+                    assert_eq!(answer, Err("invalid credentials".to_owned()), "{name}");
+                } else {
+                    assert!((1..=300).contains(&seconds_left(answer)), "{name}");
+                }
+            }
+        }
+        // A refused attempt writes nothing.
+        assert_eq!(failure_rows(&env).await, 10);
+    }
+
+    #[tokio::test]
+    async fn a_locked_account_refuses_the_correct_password_until_the_lock_ends() {
+        let env = setup().await;
+        let app = locking_app(&env).await;
+        for _ in 0..5 {
+            do_login(&app, "Alice", "wrong-password").await.unwrap_err();
+        }
+        seconds_left(do_login(&app, "Alice", "right-password").await);
+        assert!(!app.state::<KeyRegistry>().is_occupied().await);
+
+        sqlx::query(
+            "UPDATE auth_lockouts SET locked_at = '2020-01-01T00:00:00+00:00',
+                 locked_until = '2020-01-01T00:05:00+00:00'",
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        do_login(&app, "Alice", "right-password").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_successful_sign_in_resets_the_count() {
+        let env = setup().await;
+        let app = locking_app(&env).await;
+        for _ in 0..2 {
+            for _ in 0..4 {
+                assert_eq!(
+                    do_login(&app, "Alice", "wrong-password").await,
+                    Err("invalid credentials".to_owned())
+                );
+            }
+            do_login(&app, "Alice", "right-password").await.unwrap();
+            app.state::<KeyRegistry>().clear().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_attempts_cannot_pass_the_check_together() {
+        let env = setup().await;
+        let app = locking_app(&env).await;
+        let answers =
+            futures_util::future::join_all((0..12).map(|_| do_login(&app, "Alice", "wrong"))).await;
+        let checked = answers
+            .iter()
+            .filter(|a| **a == Err("invalid credentials".to_owned()))
+            .count();
+        assert_eq!(checked, 5, "{answers:?}");
+        assert_eq!(failure_rows(&env).await, 5);
+    }
+
+    /// shared.db is readable from disk: a password typed into the name field
+    /// must not be in it.
+    #[tokio::test]
+    async fn a_name_with_no_account_is_never_stored_as_typed() {
+        let env = setup().await;
+        let app = locking_app(&env).await;
+        const TYPED: &str = "canary-typed-into-the-name-box";
+        for _ in 0..6 {
+            do_login(&app, TYPED, "wrong-password").await.unwrap_err();
+        }
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT display_name FROM auth_failures
+             UNION SELECT display_name FROM auth_lockouts",
+        )
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(keys.len(), 1, "one key for one name: {keys:?}");
+        assert!(keys[0].starts_with("u:") && keys[0].len() == 66, "{keys:?}");
+
+        let db = crate::providers::utils::db_path_shared();
+        for suffix in ["", "-wal"] {
+            let bytes = std::fs::read(format!("{}{suffix}", db.display())).unwrap_or_default();
+            assert!(
+                !bytes.windows(TYPED.len()).any(|w| w == TYPED.as_bytes()),
+                "shared.db{suffix}"
+            );
+        }
     }
 }
