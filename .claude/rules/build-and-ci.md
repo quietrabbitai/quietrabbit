@@ -105,7 +105,7 @@ The change that builds a platform's pane host removes that platform from the gat
 
 Off Linux, `cloud_chat_gpu_pane::pane_host` is `pane_host_stub.rs` (items.id=706,
 decisions.id=874): scaffolding that must not ship in R1. `pane_host`, `render`,
-`gl_loader`, `signal_removal` and `profile_dir` are Linux-only, main.rs starts no
+`platform`, `linux`, `gl_loader`, `signal_removal` and `profile_dir` are Linux-only, main.rs starts no
 CEF there, and the pane commands answer "Cloud Chat is not available on this
 platform yet". `PaneCommand` is shared (pane_command.rs). This does not by itself
 make Windows compile (items.id=798, 707).

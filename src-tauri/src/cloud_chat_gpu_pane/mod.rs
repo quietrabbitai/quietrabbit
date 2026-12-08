@@ -103,7 +103,7 @@
 //! - Mouse/keyboard/focus input forwarding into CEF (items.id=257):
 //!   click/mouse forwarding redesigned twice. Path A (2026-08-22, first
 //!   cut) followed the sibling-overlay-widget approach's confirmed-blocked
-//!   finding (see the KNOWN BLOCKER doc on `pane_host::build_pane_hit_widget`,
+//!   finding (see the KNOWN BLOCKER doc on `build_pane_hit_widget` in linux/hit_widget.rs,
 //!   kept in place, unused, as a preserved investigation artifact -- not
 //!   deleted) by having `glarea` itself claim pointer events, hit-tested
 //!   against `pane_pixel_rect`, with chrome-area clicks kept out of its
@@ -139,6 +139,13 @@
 //! - Windows/macOS: entirely untested by any prior spike in this track:
 //!   every proven result (isolation, Wayland, NVIDIA/GBM, single-window
 //!   compositing) is Linux-only.
+//!
+//! # Platform boundary (items.id=941, decisions.id=960 point 1)
+//! `pane_host`, `render` and `platform` are the shared half; `linux/` is the
+//! only `platform::PaneSurface` implementer. `platform`'s module doc says what
+//! a host supplies outside the trait. tests/pane_boundary_gate.rs keeps GTK
+//! and GL names out of the shared files. The shared half is still compiled
+//! only on Linux until a second host exists.
 
 pub mod bootstrap;
 mod command_line;
@@ -148,10 +155,14 @@ mod command_line;
 mod diag;
 #[cfg(target_os = "linux")]
 pub mod gl_loader;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod nav_hosts;
 mod pane_command;
 #[cfg(target_os = "linux")]
 pub mod pane_host;
+#[cfg(target_os = "linux")]
+mod platform;
 // items.id=706: SCAFFOLDING, must not ship in R1 (see the file).
 #[cfg(not(target_os = "linux"))]
 #[path = "pane_host_stub.rs"]

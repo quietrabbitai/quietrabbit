@@ -12,7 +12,7 @@ The starter governs each task. Work in stages at the starter's checkpoints, run 
 each unit and the full gate (below) before any push.
 
 ## Project
-Self-hosted privacy-first AI platform. Engine: Conductor. Version: 0.1.0 (src-tauri/tauri.conf.json and Cargo.toml).
+Local-first privacy-first AI platform. Engine: Conductor. Version: 0.1.0 (src-tauri/tauri.conf.json and Cargo.toml).
 Tagline: "Your personal AI. Built to grow, always yours."
 
 ## Architecture Reference
@@ -24,7 +24,8 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
 
 ## Core Tenets (non-negotiable)
 - Privacy-first: no data leaves local without explicit user consent
-- Self-hosted: runs entirely on user hardware
+- Local-first: runs on the user's hardware by default; hosted and cloud tiers are opt-in
+  (decisions.id=993)
 - No telemetry: QR never sends usage data anywhere
 - SQLCipher required: system libsqlcipher.so at /usr/lib/ on Garuda.
   Linked via libsqlite3-sys feature flag. A plain SQLite takes PRAGMA key with

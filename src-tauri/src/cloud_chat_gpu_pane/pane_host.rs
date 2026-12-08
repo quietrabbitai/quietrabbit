@@ -1,6 +1,10 @@
-//! Single-window GTK/wgpu pane host -- multi-pane, on-demand (items.id=202
+//! Single-window pane host -- multi-pane, on-demand (items.id=202
 //! piece 5, items.id=223), single-window compositing (items.id=202 real
 //! positioning fix, 2026-08-07).
+//!
+//! items.id=941: this file is the shared half. It reaches the platform only
+//! through `platform::PaneSurface`; the GTK widgets and GL target are in
+//! `linux/`. The history below describes the Linux design.
 //!
 //! # What this replaces, and why
 //! The prior design (this file, formerly `sync_window.rs`) gave every open
@@ -51,7 +55,7 @@
 //! winit/Wayland connection). With no second event loop, there is no second
 //! connection for `tao` to be blind to -- GTK's own main loop already owns
 //! the GLArea's draw cycle as a first-class `GSource` (the periodic
-//! `glib::timeout_add_local` below, and the GLArea's own `render`/`resize`
+//! `glib::timeout_add_local` in main.rs, and the GLArea's own `render`/`resize`
 //! signals). This is the expected, structural consequence of removing the
 //! thing that caused the freeze bug -- worth verifying under sustained use,
 //! not just asserting from the argument (see the harness's own manual
@@ -72,7 +76,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gtk::prelude::*;
 use indexmap::IndexMap;
 use tauri::Manager;
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -89,9 +92,10 @@ pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
 use crate::cloud_chat_gpu_pane::pane_scale::{
     css_to_view, effective_zoom_level, popup_extent, step_user_level, ZoomSync,
 };
+use crate::cloud_chat_gpu_pane::platform::{NativeMenu, PaneSurface};
 use crate::cloud_chat_gpu_pane::render::{
     ClientBuilder, ContextMenuRequested, ContextMenuSurface, LoadSignals, LogicalSize, PaneNav,
-    PaneRenderHandler, PopupLifecycleEvent, PopupRequested, RenderState,
+    PaneRenderHandler, PopupLifecycleEvent, PopupRequested,
 };
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
 use crate::commands::cloud_chat_pane::{
@@ -143,7 +147,7 @@ enum PendingAction {
     SetZoomLevel(f64),
 }
 
-struct BrowserLifecycle {
+pub(super) struct BrowserLifecycle {
     state: BrowserLifecycleState,
     pending: Vec<PendingAction>,
 }
@@ -194,7 +198,7 @@ impl BrowserLifecycle {
         }
     }
 
-    fn browser(&self) -> Option<&cef::Browser> {
+    pub(super) fn browser(&self) -> Option<&cef::Browser> {
         match &self.state {
             BrowserLifecycleState::Ready(browser) => Some(browser),
             _ => None,
@@ -237,6 +241,8 @@ const ZOOM_LEVEL_STEP: f64 = 0.5;
 /// value anyone would reach by mis-clicking a few times.
 const ZOOM_LEVEL_MIN: f64 = -6.0;
 /// `1.2^6 ~= 299%` -- symmetric ceiling, same reasoning as `ZOOM_LEVEL_MIN`.
+/// A step also stops where the pane scale `k` leaves nothing more to show
+/// (`pane_scale::step_user_level`): 250% at `k` = 2.
 const ZOOM_LEVEL_MAX: f64 = 6.0;
 /// The user zoom level a new pane starts at and Ctrl+0 returns to. 0.0 is
 /// 100%: the same CSS pixel as QR's own interface (items.id=1006). This is the
@@ -249,11 +255,11 @@ const DEFAULT_ZOOM_LEVEL: f64 = 0.0;
 /// existed to stop a separate OS window's `sync_to()` calls from fighting a
 /// user who manually maximized/tiled/resized that window directly; there is
 /// no second OS window here for a user to grab.
-struct PaneState {
-    browser_lifecycle: BrowserLifecycle,
+pub(super) struct PaneState {
+    pub(super) browser_lifecycle: BrowserLifecycle,
     // Arc<Mutex<>>, not Rc<RefCell<>> -- shared with PaneRenderHandler, whose
     // view_rect runs on CEF's UI thread while this pane's own resize-sync
-    // (PaneHost's GLArea render/resize callbacks, main thread) writes it.
+    // (`PaneHost::tick`/`resize`, main thread) writes it.
     // See PaneRenderHandler::size docs (render.rs) for why this must not be
     // an Rc<RefCell<>> under multi_threaded_message_loop=true (items.id=203
     // audit, 2026-08-03) -- unchanged reasoning, still two real OS threads.
@@ -261,7 +267,7 @@ struct PaneState {
     /// Receives the constructed `Browser` from `LifeSpanHandler::on_after_created`
     /// (see render.rs docs) -- CEF's UI thread delivers it here since
     /// creation is async under multi_threaded_message_loop. Drained on every
-    /// GLArea `render` tick (see `PaneHost::install`), same role as the old
+    /// render tick (`PaneHost::tick`), same role as the old
     /// design's per-tick `pump()`.
     browser_ready_rx: Option<std::sync::mpsc::Receiver<cef::Browser>>,
     /// The physical pixel size (whole window content area x this pane's own
@@ -313,7 +319,7 @@ impl PopupLifecycleState {
 /// but much simpler (a popup never navigates on the host's behalf, has no
 /// `PendingAction` queue, and is force-closed rather than gracefully torn
 /// down, see `force_close_popup`).
-struct PopupState {
+pub(super) struct PopupState {
     lifecycle: PopupLifecycleState,
     /// Drained once per GTK render tick (`drain_popup_events`), same role
     /// as `PaneState.browser_ready_rx` -- see `PopupLifecycleEvent`'s own
@@ -327,19 +333,19 @@ struct PopupState {
     /// resolved once at creation (`resolve_popup_rect`) and never
     /// recomputed from anything the page itself requests (items.id=234
     /// plan, Judgment call 6.5: no page-initiated popup resize support).
-    rect: PaneRectFraction,
+    pub(super) rect: PaneRectFraction,
     last_applied_size: Option<(u32, u32)>,
 }
 
 /// One notification `drain_popup_requests`/`drain_popup_events`/
-/// `drain_popup_close_requests` produced this tick, for `PaneHost::install`'s
-/// `connect_render` closure (which has `app_handle` in scope) to turn into
+/// `drain_popup_close_requests` produced this tick, for `PaneHost::tick`
+/// (which has `app_handle` in scope) to turn into
 /// an actual `AppHandle::emit` call -- kept out of `PaneManager` itself so
 /// this plain-data struct stays free of any Tauri dependency, matching
 /// `sync_pane_sizes`/`drain_ready_browsers`'s own existing convention of
 /// taking only what they need (never `AppHandle`) and leaving IPC/event
 /// concerns to their caller.
-enum PopupNotification {
+pub(super) enum PopupNotification {
     Opened {
         key: PaneKey,
         rect: PaneRectFraction,
@@ -364,7 +370,7 @@ enum PopupNotification {
 /// contending for focus, rather than only the one that should hold it being
 /// reasserted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum FocusTarget {
+pub(super) enum FocusTarget {
     Pane(PaneKey),
     /// `PaneKey` here is the *parent* pane's key, same convention as
     /// `PopupMouseClick`/`PopupKeyEvent`'s own `key` field.
@@ -372,19 +378,19 @@ enum FocusTarget {
 }
 
 /// One shared render target's worth of pane bookkeeping. Not a
-/// `winit::ApplicationHandler` anymore -- a plain struct, driven by GTK's
-/// `GLArea` signals instead of a winit event loop.
-struct PaneManager {
+/// `winit::ApplicationHandler` anymore -- a plain struct, driven by the
+/// platform surface's render ticks instead of a winit event loop.
+pub(super) struct PaneManager {
     /// `IndexMap`, not `HashMap`: insertion order == pane open order, useful
     /// for anything that wants a stable display order (e.g. the frontend's
     /// own column assignment). No `window_ids` reverse lookup anymore --
     /// there's only one real window now, no per-pane `WindowId` to dispatch
     /// on.
-    panes: IndexMap<PaneKey, PaneState>,
+    pub(super) panes: IndexMap<PaneKey, PaneState>,
     /// Live count -- incremented on `Open`, decremented on `Close`. Shared
     /// with main.rs's GLib timeout so it can gate the redraw heartbeat on
     /// whether any pane is actually open right now (items.id=223).
-    open_pane_count: Arc<AtomicUsize>,
+    pub(super) open_pane_count: Arc<AtomicUsize>,
     /// Set on pointer-down inside a pane's rect, resolved by the frontend's
     /// own DOM hit-testing and forwarded via `forward_pane_mouse_click`
     /// (items.id=257, Path B redesign -- see `PaneHost::dispatch`'s
@@ -398,12 +404,12 @@ struct PaneManager {
     /// CEF focus before a focus-holding pane closes) and by
     /// `PaneCommand::ReassertOsFocus` (to know which single browser to
     /// reassert on OS-level window refocus).
-    last_focus: Option<FocusTarget>,
+    pub(super) last_focus: Option<FocusTarget>,
     /// items.id=234: one active popup per pane (Judgment call 6.1 -- OAuth
     /// login is inherently single-popup; opening a second for the same
     /// pane replaces the first, see `drain_popup_requests`), keyed by the
     /// *parent* pane's `PaneKey`, not a separate popup-id keyspace.
-    popups: HashMap<PaneKey, PopupState>,
+    pub(super) popups: HashMap<PaneKey, PopupState>,
     /// Fed by `PaneLifeSpanHandler::on_before_popup` (render.rs, CEF's UI
     /// thread) via `popup_requested_tx`'s paired sender, cloned into each
     /// pane's `PaneLifeSpanHandler` at `open_pane` time. Drained once per
@@ -446,10 +452,11 @@ struct PaneManager {
     /// an independent per-pane fact. Updated only by `set_active_pane`
     /// and, defensively, by `close_pane` (closing the active pane clears
     /// this rather than leaving it dangling).
-    active_pane: Option<PaneKey>,
+    pub(super) active_pane: Option<PaneKey>,
     /// items.id=334: needed to construct each pane/popup's render handler
     /// with a `request_redraw` (render.rs) capability -- see its own doc.
     app_handle: tauri::AppHandle,
+    surface: Rc<dyn PaneSurface>,
 }
 
 impl PaneManager {
@@ -459,7 +466,8 @@ impl PaneManager {
     /// this pane's own `Window` to exist first; under single-window
     /// compositing the shared `RenderState`/`GLArea` already exists (built
     /// once, at GTK realize time, before any pane can open at all -- see
-    /// `PaneHost::install`), so the old precondition for deferring is gone.
+    /// `linux::surface::install`), so the old precondition for deferring is
+    /// gone.
     fn open_pane(
         &mut self,
         key: PaneKey,
@@ -606,7 +614,7 @@ impl PaneManager {
                 host.set_focus(false as _);
             }
             if last_pane {
-                crate::cloud_chat_gpu_pane::site_data::clear_all_then_close(host);
+                crate::cloud_chat_gpu_pane::site_data::clear_all_then_close(host, &*self.surface);
             } else {
                 host.close_browser(true as _);
             }
@@ -808,7 +816,7 @@ impl PaneManager {
 
     /// Drains any browser CEF's UI thread finished constructing since the
     /// last tick (see render.rs's LifeSpanHandler docs). Called once per
-    /// GLArea `render` tick.
+    /// render tick.
     fn drain_ready_browsers(&mut self) {
         for pane in self.panes.values_mut() {
             if let Some(rx) = pane.browser_ready_rx.as_ref() {
@@ -931,9 +939,7 @@ impl PaneManager {
         {
             host.send_capture_lost_event();
         }
-        if let Some(seat) = gtk::gdk::Display::default().and_then(|d| d.default_seat()) {
-            seat.ungrab();
-        }
+        self.surface.release_pointer_grab();
     }
 
     /// items.id=234: resolves every `PopupRequested` CEF's UI thread queued
@@ -1045,11 +1051,9 @@ impl PaneManager {
     /// items.id=379: drains `PaneContextMenuHandler`/`PopupContextMenuHandler
     /// ::run_context_menu`'s requests (render.rs, CEF's UI thread) queued
     /// since the last tick, resolving each one's requesting pane/popup to
-    /// its current on-screen pixel offset *within the GLArea* -- the caller
-    /// (`PaneHost::install`'s `connect_render` closure) has the GLArea's own
-    /// screen-space window origin, which this method (no GTK widget access)
-    /// does not, so it adds that on top of what's returned here before
-    /// actually popping a `gtk::Menu`. A request for a pane/popup whose rect
+    /// its current pixel offset *within the pane surface*. The surface's own
+    /// window origin is added by `PaneSurface::present_context_menu`'s
+    /// implementation, which has the widget. A request for a pane/popup whose rect
     /// isn't resolvable right now (closed in the meantime, or -- for a
     /// pane -- has no `layout` entry yet) is dropped with its callback
     /// cancelled, rather than left to answer CEF at some later, no-longer-
@@ -1088,258 +1092,12 @@ impl PaneManager {
 }
 
 /// items.id=379: one `ContextMenuRequested` plus its requesting pane/popup's
-/// current pixel offset *within the GLArea* -- see
-/// `drain_context_menu_requests`'s own doc for why the GLArea's further
-/// screen-space origin is added by the caller instead of here.
+/// current pixel offset *within the pane surface* -- see
+/// `drain_context_menu_requests`'s own doc for why the surface's further
+/// window origin is added by the platform instead of here.
 struct ResolvedContextMenuRequest {
     request: ContextMenuRequested,
     pane_offset: (u32, u32),
-}
-
-/// Any pointer button held right now -- checked live via
-/// `gdk::Window::device_position` (queries the device's actual current
-/// state, unlike anything derived from a stored/past event), not inferred
-/// from this app's own forwarded-mouse-event bookkeeping. See
-/// `show_context_menu`'s own doc for why this matters.
-fn any_pointer_button_held(window: &gtk::gdk::Window, pointer: &gtk::gdk::Device) -> bool {
-    let (_, _, _, state) = window.device_position(pointer);
-    state.intersects(
-        gtk::gdk::ModifierType::BUTTON1_MASK
-            | gtk::gdk::ModifierType::BUTTON2_MASK
-            | gtk::gdk::ModifierType::BUTTON3_MASK,
-    )
-}
-
-/// items.id=379: decides *when* it's safe to actually build and pop the
-/// `gtk::Menu` for `resolved`, then hands off to `present_context_menu`.
-///
-/// CEF fires `run_context_menu` on right-button *mousedown* on this
-/// platform, not mouseup (confirmed live, 2026-08-31, via the round-trip
-/// timing -- the request reaches here while the triggering right button is
-/// still physically held for an ordinary quick click). Popping a GTK menu
-/// while ANY pointer button is down makes `gtk_menu_shell` enter its
-/// legacy press-drag-release grab mode -- baked into `gtk_menu_shell_grab`
-/// itself via a live device-state check at grab time, independent of which
-/// popup_* wrapper is used or whether a `trigger_event` is passed (tried
-/// both `GtkMenuExtManual::popup` and `popup_at_rect` here, same result
-/// either way) -- which ties the grab's entire lifetime to that button:
-/// releasing it anywhere (not just over an item) ends the grab and closes
-/// the menu, confirmed live via a `deactivate`/`hide`/`unmap`/
-/// `selection-done` signal trace that fired in that exact order the
-/// instant the button came up, after the menu had already sat open and
-/// idle for seconds while the button stayed down.
-///
-/// The fix is to simply not take the grab while a button is still held:
-/// poll `any_pointer_button_held` (20ms, capped at ~3s as a safety net in
-/// case the device state genuinely never clears) and defer
-/// `present_context_menu` until it reports clear -- at which point GTK's
-/// own grab-mode check sees no active button and the popup behaves as an
-/// ordinary click-to-open, stays-open-until-dismissed menu. The common
-/// case (the human has already released by the time this whole CEF ->
-/// channel -> GTK-render-tick round trip completes) skips the poll
-/// entirely and shows immediately.
-fn show_context_menu(
-    glarea: &gtk::GLArea,
-    app_handle: &tauri::AppHandle,
-    resolved: ResolvedContextMenuRequest,
-) {
-    let ResolvedContextMenuRequest {
-        request,
-        pane_offset,
-    } = resolved;
-    let ContextMenuRequested {
-        surface,
-        x,
-        y,
-        is_editable,
-        has_selection,
-        callback,
-    } = request;
-
-    if !has_selection && !is_editable {
-        callback.cancel();
-        return;
-    }
-
-    let Some(window) = glarea.window() else {
-        log::warn!(
-            "cloud_chat_gpu_pane::pane_host: items.id=379: GLArea has no GdkWindow yet, \
-             cannot position context menu"
-        );
-        callback.cancel();
-        return;
-    };
-    // items.id=379: `x`/`y` (ContextMenuParams::xcoord()/ycoord()) and
-    // `pane_offset` are both GLArea physical pixels (items.id=328's
-    // established CEF-facing convention) -- but `popup_at_rect`'s `rect` is
-    // in `window`'s own *logical* "application pixel" coordinate space (1
-    // GTK pixel = `scale-factor` physical pixels), same as every other GTK3
-    // widget-geometry/event-coordinate API. Confirmed live (2026-08-31):
-    // skipping this divide landed the menu far past the actual click point
-    // on this 2x HiDPI display. This divide is GTK's scale factor, not the
-    // pane scale `k`: both sides of it are GTK units.
-    let scale = glarea.scale_factor().max(1);
-    let rect_x = (pane_offset.0 as i32 + x) / scale;
-    let rect_y = (pane_offset.1 as i32 + y) / scale;
-
-    let (key, is_popup) = match surface {
-        ContextMenuSurface::Pane(key) => (key, false),
-        ContextMenuSurface::Popup(key) => (key, true),
-    };
-
-    let pointer = gtk::gdk::Display::default()
-        .and_then(|d| d.default_seat())
-        .and_then(|s| s.pointer());
-    let Some(pointer) = pointer else {
-        // No pointer device to check -- proceed rather than block forever.
-        present_context_menu(
-            &window,
-            rect_x,
-            rect_y,
-            &key,
-            is_popup,
-            is_editable,
-            has_selection,
-            &callback,
-            app_handle,
-        );
-        return;
-    };
-
-    if !any_pointer_button_held(&window, &pointer) {
-        present_context_menu(
-            &window,
-            rect_x,
-            rect_y,
-            &key,
-            is_popup,
-            is_editable,
-            has_selection,
-            &callback,
-            app_handle,
-        );
-        return;
-    }
-
-    log::debug!(
-        "cloud_chat_gpu_pane::pane_host: items.id=379: pointer button still held, \
-         deferring context menu until release"
-    );
-    let app_handle = app_handle.clone();
-    let attempts = Rc::new(std::cell::Cell::new(0u32));
-    glib::source::timeout_add_local(std::time::Duration::from_millis(20), move || {
-        attempts.set(attempts.get() + 1);
-        // ~3s safety cap -- show it anyway rather than silently never
-        // resolving `callback` if the device state somehow never clears.
-        if any_pointer_button_held(&window, &pointer) && attempts.get() < 150 {
-            return glib::ControlFlow::Continue;
-        }
-        present_context_menu(
-            &window,
-            rect_x,
-            rect_y,
-            &key,
-            is_popup,
-            is_editable,
-            has_selection,
-            &callback,
-            &app_handle,
-        );
-        glib::ControlFlow::Break
-    });
-}
-
-/// items.id=379: builds and pops a native `gtk::Menu` at the given
-/// (already-resolved, already scale-adjusted) `rect_x`/`rect_y`, then
-/// resolves `callback` once the menu is actually dismissed -- either an
-/// item chosen (that item's own `activate` handler calls `.cont()`) or
-/// closed with nothing chosen (`.cancel()`, from the `selection-done`
-/// fallback below). See render.rs's own "items.id=379" section doc for why
-/// this is a real GTK popup surface, not anything composited into the
-/// wgpu/GLArea pipeline the way panes/popups themselves are. Callers must
-/// only invoke this once no pointer button is held -- see
-/// `show_context_menu`'s own doc for why.
-#[allow(clippy::too_many_arguments)]
-fn present_context_menu(
-    window: &gtk::gdk::Window,
-    rect_x: i32,
-    rect_y: i32,
-    key: &PaneKey,
-    is_popup: bool,
-    is_editable: bool,
-    has_selection: bool,
-    callback: &cef::RunContextMenuCallback,
-    app_handle: &tauri::AppHandle,
-) {
-    let menu = gtk::Menu::new();
-    // Set by whichever item's `activate` fires first (at most one ever
-    // will, GTK's own menu-item activation is exclusive) -- read by the
-    // `selection-done` fallback below to tell "an item was chosen" apart
-    // from "the menu was dismissed with nothing chosen" (click outside,
-    // Escape), which only the latter should `.cancel()`.
-    let handled = Rc::new(std::cell::Cell::new(false));
-
-    let add_item = |label: &str, action: MenuId| {
-        let item = gtk::MenuItem::with_label(label);
-        let app_handle = app_handle.clone();
-        let key = key.clone();
-        let callback = callback.clone();
-        let handled = handled.clone();
-        item.connect_activate(move |_| {
-            handled.set(true);
-            if matches!(action, MenuId::COPY | MenuId::CUT) {
-                // items.id=369: CEF's own Wayland clipboard *write* path is
-                // structurally broken for this OSR embedding -- write
-                // through Tauri's own clipboard on this real, focused
-                // surface ourselves, the same workaround the existing
-                // Ctrl+C/Ctrl+X key handler already applies (see its own
-                // doc, `PaneCommand::KeyEvent`). CEF's own attempt, via
-                // `cont` below, proceeds independently and is harmless if
-                // it silently no-ops.
-                let selected = if is_popup {
-                    crate::cloud_chat_gpu_pane::render::popup_selected_text(&key)
-                } else {
-                    crate::cloud_chat_gpu_pane::render::pane_selected_text(&key)
-                };
-                if let Some(text) = selected.filter(|t| !t.is_empty()) {
-                    if let Err(e) = app_handle.clipboard().write_text(text) {
-                        log::warn!(
-                            "cloud_chat_gpu_pane::pane_host: items.id=379 clipboard write \
-                             failed, pane={key}: {e}"
-                        );
-                    }
-                }
-            }
-            callback.cont(action.get_raw() as i32, cef::EventFlags::default());
-        });
-        menu.add(&item);
-    };
-
-    if has_selection {
-        add_item("Copy", MenuId::COPY);
-    }
-    if is_editable {
-        add_item("Cut", MenuId::CUT);
-        add_item("Paste", MenuId::PASTE);
-        add_item("Select All", MenuId::SELECT_ALL);
-    }
-
-    let callback_for_dismiss = callback.clone();
-    menu.connect_selection_done(move |_| {
-        if !handled.get() {
-            callback_for_dismiss.cancel();
-        }
-    });
-
-    menu.show_all();
-    let rect = gtk::gdk::Rectangle::new(rect_x, rect_y, 1, 1);
-    menu.popup_at_rect(
-        window,
-        &rect,
-        gtk::gdk::Gravity::NorthWest,
-        gtk::gdk::Gravity::NorthWest,
-        None,
-    );
 }
 
 /// items.id=853: which of the keys queued on `popup_close_tx` name a popup that
@@ -1427,8 +1185,8 @@ fn resolve_popup_rect(
 /// area) into a physical-pixel `(x, y, width, height)` rect within
 /// `container_size`, clamped to stay inside it. `None` for a degenerate
 /// (zero or negative) result. Shared between `sync_pane_sizes` above, the
-/// `glarea`-level click/mouse hit-testing and input-shape routing in
-/// `PaneHost::install` (items.id=257, Path A redesign) -- the single source
+/// `glarea`-level click/mouse hit-testing and input-shape routing of the
+/// removed Path A (items.id=257) -- the single source
 /// of truth this project's own pane-rect geometry requirement demands,
 /// used by both rendering and hit-testing rather than two independently
 /// -maintained copies -- and render.rs's own per-pane viewport computation:
@@ -1450,171 +1208,6 @@ fn pane_pixel_rect(
         return None;
     }
     Some((x as u32, y as u32, width as u32, height as u32))
-}
-
-/// Synthesizes the `mousedown` half of a mouse back/forward (button 8/9)
-/// browser-navigation JS event, ported line-for-line from wry's own
-/// `webkitgtk::synthetic_mouse_events::create_js_mouse_event` (private to
-/// wry's crate, source at wry-0.55.1/src/webkitgtk/synthetic_mouse_events.rs)
-/// -- see `PaneHost::install`'s doc comment for why this is reimplemented
-/// here instead of reused. `held` is the BACK=0b01/FORWARD=0b10 bitmask
-/// after this press is folded in, matching what wry's own `BackForwardState`
-/// tracks; only the mousedown branch is needed since mouseup (and the real
-/// `window.history.back()/forward()` trigger) still comes from wry's own
-/// untouched button-release-event handler.
-fn mouse_backforward_mousedown_js(event: &gtk::gdk::EventButton, held: u8) -> String {
-    let button = if event.button() == 8 { 3 } else { 4 };
-    let (x, y) = event.position();
-    let (x, y) = (x as i32, y as i32);
-    let modifiers_state = event.state();
-    let mut buttons = 0;
-    if modifiers_state.contains(gtk::gdk::ModifierType::BUTTON1_MASK) {
-        buttons += 1;
-    }
-    if modifiers_state.contains(gtk::gdk::ModifierType::BUTTON3_MASK) {
-        buttons += 2;
-    }
-    if modifiers_state.contains(gtk::gdk::ModifierType::BUTTON2_MASK) {
-        buttons += 4;
-    }
-    if held & 0b01 != 0 {
-        buttons += 8;
-    }
-    if held & 0b10 != 0 {
-        buttons += 16;
-    }
-    format!(
-        r#"(() => {{
-        const el = document.elementFromPoint({x},{y});
-        const ev = new MouseEvent('mousedown', {{
-          view: window,
-          button: {button},
-          buttons: {buttons},
-          x: {x},
-          y: {y},
-          bubbles: true,
-          detail: {detail},
-          cancelBubble: false,
-          cancelable: true,
-          clientX: {x},
-          clientY: {y},
-          composed: true,
-          layerX: {x},
-          layerY: {y},
-          pageX: {x},
-          pageY: {y},
-          screenX: window.screenX + {x},
-          screenY: window.screenY + {y},
-          ctrlKey: {ctrl_key},
-          metaKey: {meta_key},
-          shiftKey: {shift_key},
-          altKey: {alt_key},
-        }});
-        el.dispatchEvent(ev)
-      }})()"#,
-        x = x,
-        y = y,
-        detail = event.click_count().unwrap_or(1),
-        ctrl_key = modifiers_state.contains(gtk::gdk::ModifierType::CONTROL_MASK),
-        alt_key = modifiers_state.contains(gtk::gdk::ModifierType::MOD1_MASK),
-        shift_key = modifiers_state.contains(gtk::gdk::ModifierType::SHIFT_MASK),
-        meta_key = modifiers_state.contains(gtk::gdk::ModifierType::SUPER_MASK),
-        button = button,
-        buttons = buttons,
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Pane content click/mouse forwarding (items.id=257)
-// ---------------------------------------------------------------------------
-//
-// ACTIVE MECHANISM (Path B redesign, 2026-08-22): Path A -- `glarea` itself
-// claiming pointer events via a GDK input shape carved out of its own
-// private `event_window` -- is gone. Confirmed via live `gdb` this session:
-// giving that shape a non-empty region froze the whole client's Wayland
-// pointer input, root-caused to `event_window` being a non-native,
-// client-side-only child `GdkWindow` under GTK3's CSW model -- Wayland's
-// backend never gives non-native child windows a real compositor surface to
-// route input through; only the toplevel has one. `glarea` no longer claims
-// any pointer events at all; it is a pure compositor now, exactly as
-// pass-through as if it weren't there for input purposes (see
-// `connect_realize` below -- `event_window`'s input shape is initialized
-// empty once at realize and never rebuilt afterward).
-//
-// Hit-testing moved into the frontend's own DOM instead: one invisible,
-// precisely-positioned `<div>` per open pane (`PaneHitLayer`, computed from
-// the exact same per-pane pixel rect the frontend already derives before
-// dividing into the `PaneRectFraction` it sends via `set_pane_layout` -- see
-// `paneLayout.ts`), receiving real native pointer events the browser's own
-// hit-testing already scopes correctly -- no GDK-level scoping needed.
-// Those events are forwarded over `forward_pane_mouse_click`/
-// `forward_pane_mouse_move`/`forward_pane_mouse_wheel`
-// (commands/cloud_chat_pane.rs) to `PaneCommand::MouseClick`/`MouseMove`/
-// `MouseWheel`, handled in `PaneHost::dispatch` below -- see
-// `cef_modifiers_from_dom`'s own doc for why event coordinates arrive
-// already pane-local, needing no origin-subtraction or scale-factor
-// division the way the deleted GDK path's `cef_mouse_event` required.
-//
-// This supersedes the sibling-overlay-widget approach immediately below
-// (`build_pane_hit_widget`), which is CONFIRMED BLOCKED, not merely
-// deprioritized: `hit_widget` never once received a `button-press-event`,
-// and its own diagnostic paint never rendered, despite correct positioning
-// and `is_realized`/`is_mapped`/`has_window` all reporting `true` --
-// suspected cause `glarea`'s raw-GL framebuffer write bypassing sibling
-// Cairo compositing and/or `set_overlay_pass_through` routing input only to
-// the overlay's main child. See `build_pane_hit_widget`'s own doc for the
-// full reproduction; that function and its "KNOWN BLOCKER" documentation
-// are kept in place, unused (`#[allow(dead_code)]`), as a preserved
-// investigation artifact -- do not delete: its root cause was never
-// identified, unlike Path A below, whose failure mode is fully documented
-// in items.id=257's own tracking record and this file's git history, so
-// deleting Path A's dead code outright adds no information those don't
-// already preserve.
-
-/// Translates GDK's modifier/button state bitmask into the bitmask CEF's
-/// `MouseEvent.modifiers` expects (`cef::sys::cef_event_flags_t`'s bits --
-/// `MouseEvent.modifiers` is a plain `u32`, not the higher-level `EventFlags`
-/// wrapper type, so this builds the raw bitmask directly). Only the bits
-/// CEF/Chromium actually reads for mouse routing are translated.
-fn cef_modifiers_from_gdk(state: gtk::gdk::ModifierType) -> u32 {
-    use cef::sys::cef_event_flags_t as Flag;
-    let mut flags = Flag::EVENTFLAG_NONE;
-    if state.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
-        flags |= Flag::EVENTFLAG_SHIFT_DOWN;
-    }
-    if state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-        flags |= Flag::EVENTFLAG_CONTROL_DOWN;
-    }
-    if state.contains(gtk::gdk::ModifierType::MOD1_MASK) {
-        flags |= Flag::EVENTFLAG_ALT_DOWN;
-    }
-    if state.contains(gtk::gdk::ModifierType::SUPER_MASK) {
-        flags |= Flag::EVENTFLAG_COMMAND_DOWN;
-    }
-    if state.contains(gtk::gdk::ModifierType::BUTTON1_MASK) {
-        flags |= Flag::EVENTFLAG_LEFT_MOUSE_BUTTON;
-    }
-    if state.contains(gtk::gdk::ModifierType::BUTTON2_MASK) {
-        flags |= Flag::EVENTFLAG_MIDDLE_MOUSE_BUTTON;
-    }
-    if state.contains(gtk::gdk::ModifierType::BUTTON3_MASK) {
-        flags |= Flag::EVENTFLAG_RIGHT_MOUSE_BUTTON;
-    }
-    flags.0
-}
-
-/// GDK's button number -> CEF's 3-button model. GDK also reports 8/9
-/// (back/forward), which have no `MouseButtonType` equivalent in CEF and are
-/// not forwarded -- back/forward-in-pane-content is not part of this scope
-/// (contrast `PaneHost::install`'s own back/forward reimplementation, which
-/// operates on QR's own webview widget, not pane content, for items.id=227).
-fn cef_mouse_button_from_gdk(button: u32) -> Option<MouseButtonType> {
-    match button {
-        1 => Some(MouseButtonType::LEFT),
-        2 => Some(MouseButtonType::MIDDLE),
-        3 => Some(MouseButtonType::RIGHT),
-        _ => None,
-    }
 }
 
 /// items.id=365 diagnostics (debug builds only): `(pane open, browser Ready,
@@ -1641,7 +1234,13 @@ fn pane_input_probe(mgr: &PaneManager, key: &PaneKey) -> (bool, bool, bool) {
 /// no natural common representation and forcing one would just relocate the
 /// conversion rather than remove it. Same `cef::sys::cef_event_flags_t` bits
 /// as the GDK version.
-fn cef_modifiers_from_dom(shift: bool, ctrl: bool, alt: bool, meta: bool, buttons: u16) -> u32 {
+pub(super) fn cef_modifiers_from_dom(
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+    buttons: u16,
+) -> u32 {
     use cef::sys::cef_event_flags_t as Flag;
     let mut flags = Flag::EVENTFLAG_NONE;
     if shift {
@@ -1668,494 +1267,28 @@ fn cef_modifiers_from_dom(shift: bool, ctrl: bool, alt: bool, meta: bool, button
     flags.0
 }
 
-/// KNOWN BLOCKER, confirmed by hand this session, not yet root-caused:
-/// clicks never reach this widget's `button-press-event`, and this widget's
-/// own `connect_draw` paint (kept in place below as a diagnostic, not
-/// cosmetic) never becomes visible on screen -- despite `get_child_position`
-/// (in `install()`) resolving a correct, verified-by-log rect for it every
-/// time, and `hit_widget.{is_realized,is_mapped,has_window}()` all reporting
-/// `true` immediately after `show()`. Both symptoms reproduce with a
-/// full-window (0,0,1,1) rect, ruling out a positioning-math bug. Suspected
-/// cause: `glarea` bypasses GTK's normal Cairo compositing entirely, writing
-/// directly into GTK's shared native framebuffer every render tick (see
-/// `RenderState::render`'s own doc, "there is no `wgpu::Surface` here...
-/// GTK already owns presentation") -- plausibly overwriting whatever this
-/// sibling overlay child's ordinary Cairo `draw` composited, and/or
-/// `overlay.set_overlay_pass_through(&glarea, true)` (items.id=225/227)
-/// routes input straight to the overlay's MAIN child (the webview),
-/// bypassing OTHER overlay children like this one entirely rather than
-/// falling through to "whatever's next in the stack." Neither theory is
-/// confirmed against GTK3's actual C source or a WAYLAND_DEBUG capture --
-/// that's the next step, not guessed further here.
-///
-/// A more promising redesign, grounded in this project's OWN prior
-/// confirmed finding rather than a new assumption: items.id=227's own
-/// investigation (see the "ROOT CAUSE FOUND" comment in `connect_realize`
-/// below) explicitly confirmed `glarea`'s *own* `button-press-event` fires
-/// reliably on every real click ("confirmed via a now-removed temporary
-/// widget-level trace"). Routing input handling through `glarea`'s own
-/// event signals directly -- hit-testing each open pane's rect manually
-/// inside that handler, rather than via a separate sibling overlay widget
-/// per pane -- avoids this entire class of problem, at the cost of needing
-/// a manual re-forward (mirroring `mouse_backforward_mousedown_js` below)
-/// for clicks that land outside every open pane's rect, since claiming the
-/// event on `glarea` itself means `overlay.set_overlay_pass_through` can no
-/// longer do that forwarding for free.
-///
-/// Builds one pane's click-catching overlay widget and wires its pointer
-/// signals to forward into that pane's own CEF browser via the same
-/// `pane.browser_lifecycle.browser().and_then(|b| b.host())` accessor
-/// `sync_pane_sizes`/`close_pane` already use for `was_resized()`/
-/// `close_browser()`. Paints nothing -- purely an input target sitting in
-/// front of the shared `glarea`'s composited CEF texture, which remains what
-/// the user actually sees (this widget and the glarea are separate overlay
-/// children of the same `gtk::Overlay`; this one only ever intercepts
-/// events, never pixels).
-///
-/// Coordinates: `event.position()` is already local to this widget's own
-/// allocation (0,0 at its own top-left) since GTK delivers widget-relative
-/// coordinates -- no manual pane-origin subtraction is needed. Scaling by
-/// `glarea.scale_factor()` before handing to CEF matches the exact
-/// convention `sync_pane_sizes` already uses to compute this pane's
-/// `LogicalSize` (`pane_host.rs`'s own physical-pixels -> CEF-logical-pixels
-/// division), so this pane's `PaneRenderHandler::view_rect` and these
-/// forwarded coordinates agree on the same coordinate space.
-///
-/// SUPERSEDED (items.id=257, Path A redesign, 2026-08-22) -- kept in place,
-/// unused, as a preserved investigation artifact per this project's own
-/// forensic-trail discipline; not called from `PaneHost::dispatch` anymore.
-/// See the section doc above for the active mechanism.
-#[allow(dead_code)]
-fn build_pane_hit_widget(
-    key: PaneKey,
-    manager: Rc<RefCell<PaneManager>>,
-    glarea: gtk::GLArea,
-) -> gtk::DrawingArea {
-    let hit_widget = gtk::DrawingArea::new();
-    hit_widget.set_can_focus(true);
-    // Default packing GTK falls back to when `get_child_position` (installed
-    // in `install()`) returns `None` for this widget -- which it does until
-    // `PaneLayoutState` actually has an entry for this pane (a real gap: a
-    // pane opens and its browser starts loading before the frontend's first
-    // `set_pane_layout` call lands). Without this, an unconfigured
-    // `DrawingArea`'s default alignment (`Fill`/`Fill`) makes GTK's overlay
-    // packing give it the WHOLE overlay's allocation in that window --
-    // confirmed by hand this session: an opened-but-not-yet-laid-out pane's
-    // hit_widget silently ate every click and keyboard-focus grab across the
-    // entire app window, including panels unrelated to any pane, until the
-    // pane closed. Pinning it to a zero-size widget anchored at the origin
-    // means "not yet positioned" is inert instead of "covers everything."
-    hit_widget.set_halign(gtk::Align::Start);
-    hit_widget.set_valign(gtk::Align::Start);
-    hit_widget.set_size_request(0, 0);
-    hit_widget.add_events(
-        gtk::gdk::EventMask::BUTTON_PRESS_MASK
-            | gtk::gdk::EventMask::BUTTON_RELEASE_MASK
-            | gtk::gdk::EventMask::POINTER_MOTION_MASK
-            | gtk::gdk::EventMask::LEAVE_NOTIFY_MASK
-            | gtk::gdk::EventMask::SCROLL_MASK,
-    );
-    // items.id=257: NOT cosmetic -- this is evidence for the blocker
-    // documented on `build_pane_hit_widget` above. Confirmed by hand: this
-    // handler fired every frame (hundreds of times over one manual test), yet
-    // the red tint it paints was never once visible on screen, and this
-    // widget's button-press-event never fired for a real click landing
-    // squarely inside its own confirmed-correct `get_child_position` rect
-    // either. Left in place as the reproduction case for whoever picks up the
-    // investigation this doc points at; the per-event DIAG logging that went
-    // with it was removed under items.id=649.
-    hit_widget.connect_draw(|_widget, cr| {
-        cr.set_source_rgba(1.0, 0.0, 0.0, 0.25);
-        let _ = cr.paint();
-        glib::Propagation::Proceed
-    });
-
-    fn mouse_event(
-        glarea: &gtk::GLArea,
-        x: f64,
-        y: f64,
-        state: gtk::gdk::ModifierType,
-    ) -> MouseEvent {
-        let scale = glarea.scale_factor().max(1) as f32;
-        MouseEvent {
-            x: (x as f32 / scale) as i32,
-            y: (y as f32 / scale) as i32,
-            modifiers: cef_modifiers_from_gdk(state),
-        }
-    }
-
-    {
-        let manager = manager.clone();
-        let glarea = glarea.clone();
-        let key = key.clone();
-        hit_widget.connect_button_press_event(move |widget, event| {
-            // Click-to-focus, mirroring ordinary desktop pane/window
-            // behavior -- harmless even though this whole function is
-            // unused dead code (see its own doc, Path A's preserved
-            // investigation artifact).
-            widget.grab_focus();
-            let Some(button) = cef_mouse_button_from_gdk(event.button()) else {
-                return glib::Propagation::Proceed;
-            };
-            let (x, y) = event.position();
-            let ev = mouse_event(&glarea, x, y, event.state());
-            let mut mgr = manager.borrow_mut();
-            mgr.last_focus = Some(FocusTarget::Pane(key.clone()));
-            if let Some(host) = mgr
-                .panes
-                .get(&key)
-                .and_then(|p| p.browser_lifecycle.browser())
-                .and_then(|b| b.host())
-            {
-                host.send_mouse_click_event(
-                    Some(&ev),
-                    button,
-                    false as _,
-                    event.click_count().unwrap_or(1) as _,
-                );
-            }
-            glib::Propagation::Stop
-        });
-    }
-
-    {
-        let manager = manager.clone();
-        let glarea = glarea.clone();
-        let key = key.clone();
-        hit_widget.connect_button_release_event(move |_widget, event| {
-            let Some(button) = cef_mouse_button_from_gdk(event.button()) else {
-                return glib::Propagation::Proceed;
-            };
-            let (x, y) = event.position();
-            let ev = mouse_event(&glarea, x, y, event.state());
-            if let Some(host) = manager
-                .borrow()
-                .panes
-                .get(&key)
-                .and_then(|p| p.browser_lifecycle.browser())
-                .and_then(|b| b.host())
-            {
-                host.send_mouse_click_event(
-                    Some(&ev),
-                    button,
-                    true as _,
-                    event.click_count().unwrap_or(1) as _,
-                );
-            }
-            glib::Propagation::Stop
-        });
-    }
-
-    {
-        let manager = manager.clone();
-        let glarea = glarea.clone();
-        let key = key.clone();
-        hit_widget.connect_motion_notify_event(move |_widget, event| {
-            let (x, y) = event.position();
-            let ev = mouse_event(&glarea, x, y, event.state());
-            if let Some(host) = manager
-                .borrow()
-                .panes
-                .get(&key)
-                .and_then(|p| p.browser_lifecycle.browser())
-                .and_then(|b| b.host())
-            {
-                host.send_mouse_move_event(Some(&ev), false as _);
-            }
-            glib::Propagation::Proceed
-        });
-    }
-
-    {
-        let manager = manager.clone();
-        let glarea = glarea.clone();
-        let key = key.clone();
-        hit_widget.connect_leave_notify_event(move |_widget, event| {
-            let (x, y) = event.position();
-            let ev = mouse_event(&glarea, x, y, event.state());
-            if let Some(host) = manager
-                .borrow()
-                .panes
-                .get(&key)
-                .and_then(|p| p.browser_lifecycle.browser())
-                .and_then(|b| b.host())
-            {
-                host.send_mouse_move_event(Some(&ev), true as _);
-            }
-            glib::Propagation::Proceed
-        });
-    }
-
-    {
-        let manager = manager.clone();
-        let glarea = glarea.clone();
-        let key = key.clone();
-        // Sign/scale not manually verified against a real scroll gesture
-        // this session (click forwarding was this session's actual scope --
-        // wheel support is included since the plan named it, but treat this
-        // one as unverified). CEF/Chromium's convention (positive delta_y ==
-        // content scrolls up) is assumed to match GTK's own delta sign
-        // as-is; flip/rescale here if manual testing shows it's inverted or
-        // mis-scaled.
-        hit_widget.connect_scroll_event(move |_widget, event| {
-            const PIXELS_PER_SCROLL_UNIT: f64 = 40.0;
-            let (dx, dy) = match event.direction() {
-                gtk::gdk::ScrollDirection::Up => (0.0, 1.0),
-                gtk::gdk::ScrollDirection::Down => (0.0, -1.0),
-                gtk::gdk::ScrollDirection::Left => (1.0, 0.0),
-                gtk::gdk::ScrollDirection::Right => (-1.0, 0.0),
-                _ => event.delta(),
-            };
-            let (x, y) = event.position();
-            let ev = mouse_event(&glarea, x, y, event.state());
-            if let Some(host) = manager
-                .borrow()
-                .panes
-                .get(&key)
-                .and_then(|p| p.browser_lifecycle.browser())
-                .and_then(|b| b.host())
-            {
-                host.send_mouse_wheel_event(
-                    Some(&ev),
-                    (dx * PIXELS_PER_SCROLL_UNIT) as i32,
-                    (dy * PIXELS_PER_SCROLL_UNIT) as i32,
-                );
-            }
-            glib::Propagation::Stop
-        });
-    }
-
-    hit_widget
-}
-
-/// Owns the single shared `gtk::GLArea`, the single shared `RenderState`,
-/// and every currently-open pane's state -- the single-window replacement
-/// for the old `PaneWindow` facade. Not `Send` (GTK objects aren't, same as
-/// winit's X11 IME pointers weren't) -- kept off `tauri::State`, owned
-/// directly by `app.run()`'s closure in main.rs, same pattern as before.
+/// The shared pane host: every open pane's state, and the platform surface
+/// under it. The platform host builds it (`new`), drives it (`resize`, `tick`,
+/// `pump_begin_frames`, `popup_layout`) and clones it into its own callbacks;
+/// see platform.rs. Not `Send` -- kept off `tauri::State`, held in a
+/// thread-local on the main thread (below).
+#[derive(Clone)]
 pub struct PaneHost {
-    glarea: gtk::GLArea,
-    render_state: Rc<RefCell<Option<RenderState>>>,
+    surface: Rc<dyn PaneSurface>,
     manager: Rc<RefCell<PaneManager>>,
     open_pane_count: Arc<AtomicUsize>,
 }
 
-/// FIX (items.id=227, 2026-08-08): tauri-runtime-wry installs a
-/// button-press-event AND a touch-event handler directly on this webview
-/// widget during webview creation itself (tauri-runtime-wry-2.11.2/src/
-/// lib.rs:5277, unconditional on Linux -- the only decorated/resizable
-/// check is inside the handler, after the crash below). Both walk
-/// `webview.parent().and_then(|w| w.parent())` expecting stock tao/wry's
-/// fixed two-level webview -> GtkBox -> GtkWindow layout, then
-/// `.downcast::<gtk::Window>().unwrap()` -- their own comment says "Safe
-/// to unwrap unless this is not from tao". `PaneHost::install` calls this
-/// right after reparenting the webview one level deeper into its own
-/// `gtk::Overlay`, which makes exactly that not-from-tao case real: the
-/// "grandparent" becomes the host vbox (a GtkBox, not a GtkWindow), the
-/// downcast returns Err, and the unwrap panics inside a GTK signal
-/// callback -- which can't unwind across the C FFI boundary, so the whole
-/// process aborts. This was never triggered before because the GLArea
-/// pass-through fix (`handle_glarea_realize`) is what first let a real
-/// click reach this widget at all; fixing that bug is what surfaced this
-/// one. This app never uses undecorated/borderless windows
-/// (tauri.conf.json has no `decorations` override), so the resize-drag
-/// feature these handlers exist for is dead weight here even when it
-/// doesn't crash.
-///
-/// Confirmed independently (WebKit's own source,
-/// WebKitWebViewBase.cpp:2454 -- `widgetClass->button_press_event =
-/// webkitWebViewBaseButtonPressEvent`) that WebKitGTK's actual page/DOM
-/// click delivery is wired through the GtkWidgetClass vfunc slot at
-/// class-init time, not a g_signal_connect() closure -- disconnecting
-/// externally-connected handlers below cannot reach or affect it.
-///
-/// Neither gtk-rs nor tauri-runtime-wry ever hands back the
-/// SignalHandlerId for either handler (both connected internally, opaque
-/// to our code), so the only way to remove them is
-/// finding each handler by signal id and disconnecting it by handler id
-/// (signal_removal.rs, items.id=1010).
-/// touch-event has no other consumer sharing it, so it comes off clean.
-/// button-press-event does NOT: wry's own (not tauri-runtime-wry's)
-/// synthetic_mouse_events.rs shares that exact signal on this exact
-/// widget for mouse button 8/9 (back/forward) navigation, and a
-/// signal-only match can't distinguish the two internal handlers from
-/// each other (no exported symbol to tell gtk-rs's generic per-closure
-/// trampolines apart, and that module is private to wry's own crate, so
-/// we cannot just call its setup() again afterward). Reimplemented
-/// immediately below instead, as code we own outright: a fresh closure
-/// that shares no code path, and in particular never touches window
-/// ancestry, with undecorated_resizing.rs's crashing handler.
-///
-/// External review caught a real gap here (2026-08-09): removing by signal
-/// alone is a promise about how many handlers exist *right now*, on this exact
-/// wry/tauri-runtime-wry version. Anything else that connects to these signals
-/// on this widget would be swept up too, so the count removed is checked
-/// against 2 for button-press-event and 1 for touch-event and logged at error
-/// level if it drifts. A drift with nothing left connected is not fatal.
-///
-/// items.id=1010: returns `false`, with the pane host marked skipped and
-/// nothing replaced, if a handler could not be removed. The caller must then
-/// leave the webview where it is, where the handler is harmless.
-fn fix_webview_click_handlers(webview_widget: &gtk::Widget) -> bool {
-    use gtk::glib::translate::ToGlibPtr;
-    let object = webview_widget.upcast_ref::<gtk::glib::Object>();
-    // SAFETY: `webview_widget` holds a reference for the whole call, and this
-    // runs from `PaneHost::install` on the GTK main thread.
-    let clear = unsafe {
-        super::signal_removal::clear_signals(
-            object.to_glib_none().0,
-            &[(c"button-press-event", 2), (c"touch-event", 1)],
-            crate::cloud_chat_gpu_pane::bootstrap::mark_pane_host_skipped,
-        )
-    };
-    if !clear {
-        return false;
-    }
-    // Reimplementation of wry's synthetic_mouse_events.rs mousedown half
-    // (button 8/9 back/forward -> synthesized JS `mousedown`), ported
-    // from that module's actual source rather than guessed -- the
-    // mouseup half (and the real window.history.back()/forward()
-    // trigger, which lives in ITS js string's mouseup branch) is
-    // untouched, still wry's own original button-release-event handler,
-    // since that signal was never disconnected above. This half's own
-    // held-button state (`press_state`) is intentionally a fresh,
-    // independent Rc from wry's own -- it does not observe what the
-    // surviving release handler's state does or vice versa. The only
-    // place that would matter is the `buttons` bitmask on a MouseEvent
-    // if back AND forward were both already held when this fires, which
-    // is not a real usage pattern for a back/forward side-button click;
-    // accepted as-is rather than reaching into wry's private state to
-    // unify it.
-    if let Ok(webview) = webview_widget.clone().downcast::<webkit2gtk::WebView>() {
-        use webkit2gtk::{ContextMenuExt, HitTestResultExt, WebViewExt};
-
-        // items.id=379 follow-up: custom right-click menu for the main
-        // chat UI -- mirrors the Cloud Chat pane behavior (Copy when
-        // selected, Cut/Paste/Select-All when editable) by trimming
-        // WebKit's own already-correctly-positioned/dismissed
-        // `ContextMenu` in place, rather than reimplementing any of
-        // that. Unlike the Cloud Chat CEF case (items.id=379's own
-        // `run_context_menu`), this is a real windowed webview
-        // receiving a real triggering `gdk::Event` synchronously, on
-        // this same GTK main thread -- none of that item's async/OSR
-        // workarounds (channel handoff, HiDPI scale-factor math,
-        // deferring until no pointer button is held) apply here. Each
-        // `ContextMenuItem::from_stock_action` is a genuine native
-        // WebKit action -- picking one runs it directly (WebKit's own
-        // Copy/Cut/Paste/Select-All/Inspect-Element implementations),
-        // so no `connect_activate`/`execute_editing_command` wiring is
-        // needed, unlike the hand-built `gtk::Menu` items.id=379 needed
-        // for the CEF case. Returns `false` (not handled) so WebKit
-        // still displays/positions/dismisses its own menu exactly as
-        // it already does today -- only its item list changes. Back/
-        // Forward/Stop/Reload are dropped unconditionally (this is a
-        // single-page app, no page-navigation model applies); Inspect
-        // Element is debug-only, matching this codebase's existing
-        // dev-only-surface convention (ipc.rs's specta_builder,
-        // commands/messages.rs, commands/consent.rs).
-        webview.connect_context_menu(|_webview, menu, _event, hit_test_result| {
-            menu.remove_all();
-            if hit_test_result.context_is_selection() {
-                menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                    webkit2gtk::ContextMenuAction::Copy,
-                ));
-            }
-            if hit_test_result.context_is_editable() {
-                menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                    webkit2gtk::ContextMenuAction::Cut,
-                ));
-                menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                    webkit2gtk::ContextMenuAction::Paste,
-                ));
-                menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                    webkit2gtk::ContextMenuAction::SelectAll,
-                ));
-            }
-            #[cfg(debug_assertions)]
-            menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                webkit2gtk::ContextMenuAction::InspectElement,
-            ));
-            false
-        });
-
-        webview_widget.add_events(
-            gtk::gdk::EventMask::BUTTON1_MOTION_MASK | gtk::gdk::EventMask::BUTTON_PRESS_MASK,
-        );
-        let press_state: Rc<RefCell<u8>> = Rc::new(RefCell::new(0));
-        webview_widget.connect_button_press_event(move |_widget, event: &gtk::gdk::EventButton| {
-            match event.button() {
-                8 | 9 => {
-                    let held = {
-                        let mut state = press_state.borrow_mut();
-                        *state |= if event.button() == 8 { 0b01 } else { 0b10 };
-                        *state
-                    };
-                    webview.evaluate_javascript(
-                        &mouse_backforward_mousedown_js(event, held),
-                        None,
-                        None,
-                        None::<&gtk::gio::Cancellable>,
-                        |_| {},
-                    );
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
-            }
-        });
-    } else {
-        log::warn!(
-            "cloud_chat_gpu_pane::pane_host: main window's webview widget is not a \
-             webkit2gtk::WebView -- items.id=227's mouse back/forward \
-             reimplementation was not installed"
-        );
-    }
-    true
-}
-
-/// Creates the `Overlay`/`GLArea` pair `PaneHost::install` composites: the
-/// reparented webview becomes the overlay's base child, the `GLArea` is
-/// added as a transparent overlay child above it and configured for
-/// on-demand (not every-frame-clock-tick) rendering, matching
-/// items.id=223's on-demand-cost discipline.
-fn build_overlay_and_glarea(webview_widget: gtk::Widget) -> (gtk::Overlay, gtk::GLArea) {
-    let overlay = gtk::Overlay::new();
-    overlay.add(&webview_widget);
-
-    let glarea = gtk::GLArea::new();
-    glarea.set_has_alpha(true);
-    glarea.set_hexpand(true);
-    glarea.set_vexpand(true);
-    // items.id=225 (2026-08-07): the GLArea overlay appeared to swallow all
-    // pointer input across the whole window even with overlay pass-through
-    // set below. set_can_focus(false) rules out one candidate cause (the
-    // GLArea grabbing keyboard/click-to-focus before pass-through routing);
-    // kept as it was.
-    glarea.set_can_focus(false);
-    // Redraw only on an explicit queue_draw() call (from the GLib
-    // timeout below, gated on open_pane_count > 0) -- not on every GTK
-    // frame-clock tick regardless of whether any pane is open. Matches
-    // items.id=223's on-demand-cost discipline: a user who never opens
-    // Cloud Chat should not pay for a continuously re-rendering GLArea.
-    glarea.set_auto_render(false);
-
-    overlay.add_overlay(&glarea);
-    // Input forwarding into CEF does not exist yet at any layer (a real,
-    // pre-existing gap -- see cloud_chat_gpu_pane/mod.rs docs) -- until it does,
-    // mouse/keyboard events must keep reaching the webview underneath,
-    // not be swallowed by an overlay child that can't yet do anything
-    // with them.
-    overlay.set_overlay_pass_through(&glarea, true);
-
-    (overlay, glarea)
-}
-
 /// Creates the three mpsc channel pairs and the `PaneManager` that owns
-/// them, for `PaneHost::install`. The pairs are created once, here, for
+/// them, for `PaneHost::new`. The pairs are created once, here, for
 /// the app's whole lifetime; each pane clones the relevant sender half
 /// into its own `PaneLifeSpanHandler`/`PaneLoadHandler`/`ClientBuilder` at
 /// `open_pane` time (items.id=234, items.id=379) -- the receiver halves
-/// live on `PaneManager` itself, drained once per GTK render tick.
-fn build_pane_manager(app_handle: tauri::AppHandle) -> Rc<RefCell<PaneManager>> {
+/// live on `PaneManager` itself, drained once per render tick.
+fn build_pane_manager(
+    app_handle: tauri::AppHandle,
+    surface: Rc<dyn PaneSurface>,
+) -> Rc<RefCell<PaneManager>> {
     let (popup_requested_tx, popup_requested_rx) = std::sync::mpsc::channel();
     let (popup_close_tx, popup_close_rx) = std::sync::mpsc::channel();
     let (page_loaded_tx, page_loaded_rx) = std::sync::mpsc::channel();
@@ -2177,228 +1310,8 @@ fn build_pane_manager(app_handle: tauri::AppHandle) -> Rc<RefCell<PaneManager>> 
         context_menu_requested_rx,
         active_pane: None,
         app_handle,
+        surface,
     }))
-}
-
-/// Body of the GLArea's `realize` signal handler, wired up in
-/// `PaneHost::install`. Runs once per GLArea realization: activates the
-/// GL context, re-applies the private-event-window input-shape fix GTK
-/// forces a realize to redo, and builds the one shared `RenderState`/
-/// `glow::Context` from the process's `GlProcLoader`.
-fn handle_glarea_realize(
-    area: &gtk::GLArea,
-    render_state: &Rc<RefCell<Option<RenderState>>>,
-    gl_context: &Rc<RefCell<Option<glow::Context>>>,
-) {
-    area.make_current();
-    if let Some(err) = area.error() {
-        log::error!("cloud_chat_gpu_pane::pane_host: GLArea realize error: {err}");
-        return;
-    }
-    // ROOT CAUSE FOUND (items.id=227, 2026-08-08, confirmed against
-    // GTK 3.24's actual C source, not just black-box testing):
-    // items.id=225's reassertion below (window.set_pass_through)
-    // was never wrong, it was just aimed at the wrong window.
-    // GtkGLArea sets has_window=FALSE (gtk_gl_area_init) -- for a
-    // no-window widget, area.window() resolves to its
-    // *parent_window*, which GtkOverlay explicitly points at a
-    // dedicated per-overlay-child GdkWindow it creates for us
-    // (gtk_overlay_create_child_window) and *already* pass-throughs
-    // correctly on our behalf (that's what
-    // overlay.set_overlay_pass_through() actually does under the
-    // hood). Confirmed via live click capture: both pass-through
-    // calls report is_pass_through=true and are telling the
-    // truth -- for that window. But gtk_gl_area_realize() (see
-    // gtk/gtkglarea.c upstream) *unconditionally* creates a
-    // second, private GDK_INPUT_ONLY window of its own
-    // (priv->event_window, sized to the widget's own allocation,
-    // parented one level *inside* the window pass-through was set
-    // on) specifically to catch input for this has_window=FALSE
-    // widget -- gtk_widget_register_window() ties it back to the
-    // GLArea widget for signal dispatch, which is exactly why
-    // GLArea's own button-press-event fired on every real click
-    // during this investigation (confirmed via a now-removed
-    // temporary widget-level trace) while the webview's never
-    // did. This private window has no public accessor
-    // anywhere in GTK3's API (gtk_gl_area_*, gtk_overlay_*, no
-    // getter) and pass-through is a per-window flag, not
-    // inherited by descendants -- so nothing reachable from
-    // application code had ever touched it; it silently keeps
-    // its GTK default of FALSE regardless of what we do to its
-    // parent. Real fix: find it anyway via the one public GDK
-    // API that can see it (gdk_window_get_children() on the
-    // window pass-through already worked on) and set
-    // pass-through on it directly. (items.id=257 Path A,
-    // 2026-08-22, refines this further: instead of a blanket
-    // pass-through -- which would make glarea and its panes
-    // unable to receive input at all -- event_window's GDK
-    // input SHAPE is restricted below to just the open panes'
-    // rects, rebuilt as panes open/close/resize; see the
-    // click/mouse-forwarding section doc above
-    // `build_pane_hit_widget`.) gtk_gl_area_realize()
-    // (upstream) only ever creates the one INPUT_ONLY child,
-    // so today that means exactly one match -- but the code
-    // below verifies that rather than assuming it (external
-    // review, 2026-08-09): collect every INPUT_ONLY child and
-    // match on the count, so a future GTK version creating
-    // more than one can't get silently mis-handled the same
-    // way the original wry ancestry assumption that started
-    // this whole item was -- an unverified "there's only one
-    // of these" is exactly the class of bug items.id=227 has
-    // been chasing all along.
-    //
-    // connect_realize only fires once per realization, so this
-    // fix only re-applies if GTK ever fires realize again.
-    // Confirmed directly (not just asserted) that this app's
-    // lifecycle never does that in practice: install() itself
-    // only ever runs once, gated on tauri::RunEvent::Ready
-    // (fires once per app lifetime -- see main.rs's app.run()
-    // closure, the only call site), and nothing else in this
-    // codebase hides, removes, or reparents the GLArea
-    // afterward. GTK3 doesn't unrealize child widgets on
-    // iconify/minimize either -- only on actual removal from a
-    // realized parent, which never happens here post-install.
-    //
-    // Walked through what WOULD happen if a second realize
-    // ever did occur, rather than just trusting "it's inside
-    // connect_realize so it must be fine": gtk_gl_area_realize
-    // (the class handler, runs before this closure on every
-    // firing -- see GTK_WIDGET_CLASS(...)->realize(widget) at
-    // the top of gtk_gl_area_realize upstream) unconditionally
-    // creates a brand new priv->event_window every time it
-    // runs, unrealize destroys the old one first. Nothing in
-    // this closure caches the old event_window across calls --
-    // `window.children()` below is a live GDK query issued
-    // fresh every time this closure fires, so on a
-    // hypothetical second realize it would enumerate whatever
-    // INPUT_ONLY children exist at that moment (the new
-    // event_window, not a stale reference to the destroyed
-    // one) and correctly pass-through it again. area.window()
-    // itself (the Overlay's own per-child window, not GLArea's
-    // private one) is also queried fresh each call, not read
-    // from a captured variable -- so even in the unlikely case
-    // the Overlay recreated that window too, this would still
-    // resolve correctly. This fix is structurally correct for
-    // a second realize even though one never actually happens.
-    if let Some(window) = area.window() {
-        window.set_pass_through(true);
-        let input_only_children: Vec<gtk::gdk::Window> = window
-            .children()
-            .into_iter()
-            .filter(|child| child.is_input_only())
-            .collect();
-        match input_only_children.as_slice() {
-            [event_window] => {
-                // pass_through(false) (GTK's own default -- set
-                // explicitly rather than left implicit, matching
-                // this codebase's defensive style elsewhere) is
-                // moot in practice now: this input shape is set
-                // empty here once and never rebuilt afterward
-                // (items.id=257 Path B -- pane click routing no
-                // longer goes through GDK at all, see the "Pane
-                // content click/mouse forwarding" section doc
-                // above), so there is no non-empty shape for
-                // pass-through to ever apply to. Kept explicit,
-                // and kept as exactly this one confirmed-safe
-                // `input_shape_combine_region` call (this
-                // session's own `gdb` work confirmed an EMPTY
-                // region here does not freeze Wayland pointer
-                // input; only a non-empty one did) rather than
-                // removed, since a permanently-empty shape is the
-                // smallest change that provably avoids the freeze.
-                event_window.set_pass_through(false);
-                event_window.input_shape_combine_region(&gtk::cairo::Region::create(), 0, 0);
-                log::info!(
-                    "cloud_chat_gpu_pane::pane_host: GLArea private event_window \
-                     found, input shape set permanently empty (items.id=257 \
-                     Path B -- glarea is a pure compositor now, pane click \
-                     routing goes through the frontend's DOM hit-layer \
-                     instead), is_pass_through={} \
-                     (parent GdkWindow is_pass_through={})",
-                    event_window.is_pass_through(),
-                    window.is_pass_through(),
-                );
-            }
-            [] => log::warn!(
-                "cloud_chat_gpu_pane::pane_host: GLArea's parent_window has no \
-                 INPUT_ONLY child at realize -- expected \
-                 priv->event_window (see gtk_gl_area_realize upstream) \
-                 was not found. Harmless to pane click/mouse forwarding \
-                 (items.id=257 Path B routes that through the frontend's \
-                 DOM hit-layer, not this window) -- logged in case a \
-                 future GTK version's changed behavior here matters for \
-                 some other reason."
-            ),
-            multiple => log::error!(
-                "cloud_chat_gpu_pane::pane_host: GLArea's parent_window has \
-                 {} INPUT_ONLY children at realize -- expected exactly \
-                 one (priv->event_window). Refusing to guess which one \
-                 is the real one; none had their input shape reset to \
-                 empty. This means GTK's own gtk_gl_area_realize() \
-                 behavior has changed from what items.id=227 verified \
-                 against (GTK 3.24) -- investigate. Does not affect pane \
-                 click/mouse forwarding (items.id=257 Path B routes that \
-                 through the frontend's DOM hit-layer, not this window).",
-                multiple.len()
-            ),
-        }
-    } else {
-        log::warn!(
-            "cloud_chat_gpu_pane::pane_host: GLArea has no GdkWindow at realize -- \
-             cannot reassert pass_through"
-        );
-    }
-    let width = area.allocated_width().max(1) as u32;
-    let height = area.allocated_height().max(1) as u32;
-    // Both consumers below cache pointers from the process's one loader,
-    // which is never dropped (`GlProcLoader`'s own doc, items.id=1021).
-    let loader = crate::cloud_chat_gpu_pane::gl_loader::GlProcLoader::shared();
-    let state = pollster::block_on(RenderState::new(loader.loader_fn(), (width, height)));
-    *render_state.borrow_mut() = Some(state);
-    let gl = unsafe { glow::Context::from_loader_function(loader.loader_fn()) };
-    *gl_context.borrow_mut() = Some(gl);
-    log::info!("cloud_chat_gpu_pane::pane_host: shared RenderState constructed from GTK's external GL context ({width}x{height})");
-}
-
-/// Body of the GLArea's `resize` signal handler, wired up in
-/// `PaneHost::install`: resizes the shared `RenderState`'s target and
-/// re-syncs every open pane/popup's CEF-side size to match (items.id=234).
-fn handle_glarea_resize(
-    width: i32,
-    height: i32,
-    render_state: &Rc<RefCell<Option<RenderState>>>,
-    manager: &Rc<RefCell<PaneManager>>,
-    app_handle: &tauri::AppHandle,
-) {
-    let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-    if let Some(rs) = render_state.borrow_mut().as_mut() {
-        rs.resize((width, height));
-    }
-    let layout = app_handle
-        .state::<PaneLayoutState>()
-        .0
-        .lock()
-        .unwrap()
-        .clone();
-    let mut mgr = manager.borrow_mut();
-    mgr.sync_pane_sizes((width, height), &layout);
-    // items.id=234: popup rects rescale proportionally on
-    // ordinary window resize too, same mechanism as panes.
-    mgr.sync_popup_sizes((width, height));
-}
-
-/// CRITICAL (confirmed this session): must be called before any wgpu
-/// device/queue call this render tick. wgpu-hal's own internal calls
-/// silently rebind `GL_DRAW_FRAMEBUFFER` to their own scratch target --
-/// GTK's own compositing would read from the wrong framebuffer once the
-/// `render` signal handler returns otherwise. `render_and_present`
-/// explicitly rebinds what this captures, after every wgpu call it makes.
-fn capture_draw_framebuffer(gl_context: &Rc<RefCell<Option<glow::Context>>>) -> Option<i32> {
-    use glow::HasContext as _;
-    gl_context
-        .borrow()
-        .as_ref()
-        .map(|gl| unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) })
 }
 
 /// FIX (items.id=329, click-sync-on-open): re-syncs every open pane/
@@ -2406,7 +1319,7 @@ fn capture_draw_framebuffer(gl_context: &Rc<RefCell<Option<glow::Context>>>) -> 
 /// `connect_resize` -- a pane opened between two window resizes painted
 /// at the right spot but CEF's own notion of its rect stayed stale until
 /// an incidental resize finally synced it, so clicks landed off-target
-/// until then. `connect_render` already recomputes `layout`/`glarea_size`
+/// until then. The surface's render handler already recomputes `layout`/`glarea_size`
 /// every tick and fires on `queue_render()` (see `PaneHost::queue_draw`'s
 /// doc), which `set_pane_layout` (commands/cloud_chat_pane.rs) already calls
 /// right after a pane's first layout fractions land -- so syncing here
@@ -2478,26 +1391,151 @@ fn drain_and_emit_popup_notifications(
     }
 }
 
-/// items.id=379: resolves any pending right-click requests and pops a
-/// native `gtk::Menu` for each. `glarea_size_physical`, not logical
-/// pixels -- `show_context_menu` adds this offset directly to
-/// `ContextMenuParams::xcoord()`/`ycoord()`, which are real physical
-/// pixels per items.id=328's established convention, so the units must
-/// match.
+/// The items a right-click offers: Copy when text is selected; Cut, Paste and
+/// Select All when the target is editable.
+fn context_menu_items(is_editable: bool, has_selection: bool) -> Vec<(&'static str, MenuId)> {
+    let mut items = Vec::new();
+    if has_selection {
+        items.push(("Copy", MenuId::COPY));
+    }
+    if is_editable {
+        items.push(("Cut", MenuId::CUT));
+        items.push(("Paste", MenuId::PASTE));
+        items.push(("Select All", MenuId::SELECT_ALL));
+    }
+    items
+}
+
+/// items.id=379: what a right-click request does, apart from drawing the menu:
+/// the items, the OS clipboard write, and the answer to CEF. `None`, with the
+/// request cancelled, if there is nothing to offer.
+fn build_context_menu(
+    app_handle: &tauri::AppHandle,
+    resolved: ResolvedContextMenuRequest,
+) -> Option<NativeMenu> {
+    let ResolvedContextMenuRequest {
+        request,
+        pane_offset,
+    } = resolved;
+    let ContextMenuRequested {
+        surface,
+        x,
+        y,
+        is_editable,
+        has_selection,
+        callback,
+    } = request;
+
+    let items = context_menu_items(is_editable, has_selection);
+    if items.is_empty() {
+        callback.cancel();
+        return None;
+    }
+
+    let (key, is_popup) = match surface {
+        ContextMenuSurface::Pane(key) => (key, false),
+        ContextMenuSurface::Popup(key) => (key, true),
+    };
+    let app_handle = app_handle.clone();
+    let choose = move |chosen: Option<MenuId>| {
+        let Some(action) = chosen else {
+            callback.cancel();
+            return;
+        };
+        if matches!(action, MenuId::COPY | MenuId::CUT) {
+            // items.id=369: CEF's own Wayland clipboard *write* path is
+            // structurally broken for this OSR embedding -- write through
+            // Tauri's own clipboard on this real, focused surface ourselves,
+            // the same workaround the existing Ctrl+C/Ctrl+X key handler
+            // already applies (see its own doc, `PaneCommand::KeyEvent`).
+            // CEF's own attempt, via `cont` below, proceeds independently and
+            // is harmless if it silently no-ops.
+            let selected = if is_popup {
+                crate::cloud_chat_gpu_pane::render::popup_selected_text(&key)
+            } else {
+                crate::cloud_chat_gpu_pane::render::pane_selected_text(&key)
+            };
+            if let Some(text) = selected.filter(|t| !t.is_empty()) {
+                if let Err(e) = app_handle.clipboard().write_text(text) {
+                    log::warn!(
+                        "cloud_chat_gpu_pane::pane_host: items.id=379 clipboard write failed, \
+                         pane={key}: {e}"
+                    );
+                }
+            }
+        }
+        callback.cont(action.get_raw() as i32, cef::EventFlags::default());
+    };
+
+    // `x`/`y` (ContextMenuParams::xcoord()/ycoord()) and `pane_offset` are both
+    // view pixels (items.id=328), so they add directly.
+    Some(NativeMenu {
+        x: pane_offset.0 as i32 + x,
+        y: pane_offset.1 as i32 + y,
+        items,
+        choose: Rc::new(choose),
+    })
+}
+
+/// items.id=379: resolves any pending right-click requests and has the
+/// platform show a menu for each. `view_size`, not logical pixels -- the menu
+/// position adds the pane's offset in it to CEF's own view coordinates.
 fn drain_and_show_context_menus(
     manager: &Rc<RefCell<PaneManager>>,
     app_handle: &tauri::AppHandle,
-    area: &gtk::GLArea,
-    glarea_size_physical: (u32, u32),
+    surface: &dyn PaneSurface,
+    view_size: (u32, u32),
     layout: &HashMap<PaneKey, PaneRectFraction>,
 ) {
     let context_menu_requests = {
         let mut mgr = manager.borrow_mut();
-        mgr.drain_context_menu_requests(glarea_size_physical, layout)
+        mgr.drain_context_menu_requests(view_size, layout)
     };
     for resolved in context_menu_requests {
-        show_context_menu(area, app_handle, resolved);
+        if let Some(menu) = build_context_menu(app_handle, resolved) {
+            surface.present_context_menu(menu);
+        }
     }
+}
+
+/// What a forwarded key does to the OS clipboard, beyond reaching CEF.
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardChord {
+    /// Command+C or Command+X: write the cached selection (items.id=369).
+    CopySelection,
+    /// Command+V: insert the clipboard's text (items.id=547).
+    Paste,
+}
+
+/// Only the key-down of a command chord does anything; `command` is the
+/// platform's command key (`PaneSurface::is_command_modifier`).
+fn clipboard_chord(
+    event_type: PaneKeyEventType,
+    command: bool,
+    windows_key_code: i32,
+) -> Option<ClipboardChord> {
+    const VK_C: i32 = 0x43;
+    const VK_V: i32 = 0x56;
+    const VK_X: i32 = 0x58;
+    if !command || !matches!(event_type, PaneKeyEventType::RawKeyDown) {
+        return None;
+    }
+    match windows_key_code {
+        VK_C | VK_X => Some(ClipboardChord::CopySelection),
+        VK_V => Some(ClipboardChord::Paste),
+        _ => None,
+    }
+}
+
+/// Only the active pane's popup is drawn (items.id=366).
+fn active_popup_layout<'a>(
+    popups: impl Iterator<Item = (&'a PaneKey, PaneRectFraction)>,
+    active: Option<&PaneKey>,
+) -> HashMap<PaneKey, PaneRectFraction> {
+    popups
+        .filter(|(k, _)| Some(*k) == active)
+        .map(|(k, rect)| (k.clone(), rect))
+        .collect()
 }
 
 /// Pumps `send_external_begin_frame()` for every open pane and popup
@@ -2515,230 +1553,92 @@ fn pump_begin_frames(manager: &Rc<RefCell<PaneManager>>) {
     }
 }
 
-/// Builds the active pane's popup-layout map, calls `RenderState::render`, then rebinds
-/// `GL_DRAW_FRAMEBUFFER` to what `capture_draw_framebuffer` captured and
-/// resets scissor/viewport. Kept as one function, not split further, so
-/// "capture before any wgpu call, rebind immediately after render" can't
-/// be separated across a function boundary by a future edit inserting
-/// something in between.
-fn render_and_present(
-    render_state: &Rc<RefCell<Option<RenderState>>>,
-    gl_context: &Rc<RefCell<Option<glow::Context>>>,
-    manager: &Rc<RefCell<PaneManager>>,
-    layout: &HashMap<PaneKey, PaneRectFraction>,
-    captured_fbo: Option<i32>,
-) {
-    use glow::HasContext as _;
-
-    if let Some(rs) = render_state.borrow_mut().as_mut() {
-        // items.id=366: unlike the pane loop above (which only ever
-        // draws a pane whose key has a `layout` entry -- the frontend
-        // only reports one for the currently-visible pane, which is
-        // what actually enforces the single-active-pane model at paint
-        // time, not `was_hidden` itself), this map used to be built
-        // from *every* open popup unconditionally. `was_hidden(true)`
-        // (items.id=361) stops a deactivated pane's popup from
-        // producing new frames, but does nothing about the frame it
-        // already produced -- `POPUP_TEXTURES` keeps that
-        // last-painted texture until `force_close_popup` explicitly
-        // removes it, so with no filter here the stale texture kept
-        // compositing every frame regardless of which pane was
-        // actually active (confirmed live, 2026-08-30: a Claude login
-        // popup stayed on screen after switching to ChatGPT's pane).
-        // Filtering to only the active pane's own popup matches the
-        // pane loop's own filtering, just done here instead of on the
-        // frontend side since popups have no frontend-owned layout
-        // state to omit an entry from.
-        let popup_layout: HashMap<PaneKey, PaneRectFraction> = {
-            let mgr = manager.borrow();
-            let active = mgr.active_pane.clone();
-            mgr.popups
-                .iter()
-                .filter(|(k, _)| Some(*k) == active.as_ref())
-                .map(|(k, p)| (k.clone(), p.rect))
-                .collect()
-        };
-        rs.render(layout, &popup_layout, captured_fbo.map(|fbo| fbo as u32));
-    }
-
-    if let (Some(gl), Some(fbo)) = (gl_context.borrow().as_ref(), captured_fbo) {
-        let framebuffer = std::num::NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer);
-        unsafe {
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, framebuffer);
-            // items.id=257: wgpu's render pass leaves SCISSOR_TEST
-            // enabled and the viewport clamped to whichever pane was
-            // drawn last -- reset both so nothing else sharing this GL
-            // context (GTK's own subsequent presentation, any other
-            // widget drawing through it) inherits a stale scissor/
-            // viewport rect.
-            gl.disable(glow::SCISSOR_TEST);
-            if let Some(rs) = render_state.borrow().as_ref() {
-                let (w, h) = rs.size();
-                gl.viewport(0, 0, w as i32, h as i32);
-            }
-        }
-    }
-}
-
 impl PaneHost {
-    /// Reparents Tauri's own webview widget into a `gtk::Overlay` and adds
-    /// the shared `GLArea` as a transparent overlay child above it, then
-    /// wires the GLArea's `realize`/`resize`/`render` signals. Must run on
-    /// the main thread, after the Tauri window has been built (needs
-    /// `WebviewWindow::gtk_window()`/`default_vbox()`, both real APIs but
-    /// only valid once the window exists).
-    ///
-    /// The riskiest step in this whole rewrite: reparenting wry's
-    /// already-constructed webview widget (not a bespoke throwaway GTK app,
-    /// which is what this session's own spike validated) into a new
-    /// `gtk::Overlay` inside the real Tauri app. wry may hold invariants
-    /// tied to the widget's original parent that this doesn't currently
-    /// know about -- flagged explicitly, not glossed over, per this
-    /// project's own review-before-trusting-a-first-attempt discipline.
-    /// Manual verification (see the harness) must confirm the webview is
-    /// still fully interactive after this, not just that it still paints.
-    ///
-    /// items.id=1010: `None`, with the webview left where it was, if wry's
-    /// click handlers could not be removed.
-    pub fn install(window: &tauri::WebviewWindow, app_handle: tauri::AppHandle) -> Option<Self> {
-        let vbox = window
-            .default_vbox()
-            .expect("cloud_chat_gpu_pane::pane_host: could not get main window's default_vbox");
-
-        let webview_widget = vbox.children().into_iter().next().expect(
-            "cloud_chat_gpu_pane::pane_host: main window's default_vbox has no child to overlay",
-        );
-        // Before the move: the handlers are only dangerous once it has moved.
-        if !fix_webview_click_handlers(&webview_widget) {
-            log::error!(
-                "cloud_chat_gpu_pane::pane_host: not installed -- Cloud Chat is unavailable \
-                 this run"
-            );
-            return None;
-        }
-        vbox.remove(&webview_widget);
-
-        let (overlay, glarea) = build_overlay_and_glarea(webview_widget.clone());
-
-        // ROOT CAUSE FOUND (items.id=225, 2026-08-07): every signal handler
-        // below (`connect_realize`/`connect_resize`/`connect_render`) was
-        // previously connected AFTER `vbox.add(&overlay); overlay.show_all();`
-        // -- confirmed via diagnostic logging that `overlay.show_all()`
-        // itself synchronously realizes the whole subtree (GtkOverlay/
-        // GtkGLArea/the reparented webview all report realized=true
-        // immediately after it returns). GTK does not replay a signal for
-        // handlers connected after it already fired, so `connect_realize`'s
-        // body -- the ONLY place `RenderState`/`gl_context` ever get
-        // constructed -- has never once executed in the live app (confirmed:
-        // its own log lines never appeared in any run). All signal
-        // connections now happen BEFORE `show_all()`, matching ordinary GTK
-        // usage (connect signals, then show).
-        let render_state: Rc<RefCell<Option<RenderState>>> = Rc::new(RefCell::new(None));
-        // Separate from RenderState's own internal glow::Context (built
-        // inside wgpu_hal::gles::Adapter::new_external, never exposed back
-        // out) -- this one is only for the raw GL_DRAW_FRAMEBUFFER_BINDING
-        // capture/rebind calls single-window compositing needs outside
-        // wgpu's own abstraction (see the `render` handler below and
-        // gl_loader.rs's module doc).
-        let gl_context: Rc<RefCell<Option<glow::Context>>> = Rc::new(RefCell::new(None));
-        let manager = build_pane_manager(app_handle.clone());
+    pub(super) fn new(surface: Rc<dyn PaneSurface>, app_handle: tauri::AppHandle) -> Self {
+        let manager = build_pane_manager(app_handle, surface.clone());
         let open_pane_count = manager.borrow().open_pane_count.clone();
-        {
-            let render_state = render_state.clone();
-            let gl_context = gl_context.clone();
-            glarea.connect_realize(move |area| {
-                handle_glarea_realize(area, &render_state, &gl_context);
-            });
-        }
-
-        {
-            let render_state = render_state.clone();
-            let manager = manager.clone();
-            let app_handle = app_handle.clone();
-            glarea.connect_resize(move |_area, width, height| {
-                handle_glarea_resize(width, height, &render_state, &manager, &app_handle);
-            });
-        }
-
-        {
-            let render_state = render_state.clone();
-            let gl_context = gl_context.clone();
-            let manager = manager.clone();
-            let app_handle = app_handle.clone();
-            glarea.connect_render(move |area, _gtk_gl_context| {
-                // CRITICAL (confirmed this session): capture GTK's real
-                // bound draw framebuffer BEFORE any wgpu device/queue call
-                // -- see `capture_draw_framebuffer`'s own doc. Explicitly
-                // rebound in `render_and_present` below, after every wgpu
-                // call this frame.
-                let captured_fbo = capture_draw_framebuffer(&gl_context);
-
-                let layout = app_handle
-                    .state::<PaneLayoutState>()
-                    .0
-                    .lock()
-                    .unwrap()
-                    .clone();
-                let glarea_size = (
-                    area.allocated_width().max(1) as u32,
-                    area.allocated_height().max(1) as u32,
-                );
-                // `allocated_width`/`allocated_height` are GTK *logical*
-                // pixels; `sync_pane_sizes`/`sync_popup_sizes` (and CEF's
-                // `was_resized()`/browser_size contract generally) expect
-                // *physical* GL framebuffer pixels, same as `connect_resize`
-                // passes them -- scale up before using for anything
-                // CEF-facing.
-                let scale_u32 = area.scale_factor().max(1) as u32;
-                let glarea_size_physical = (glarea_size.0 * scale_u32, glarea_size.1 * scale_u32);
-
-                // items.id=1006: debug-only, opt-in diagnostics.
-                #[cfg(debug_assertions)]
-                diag::scale_inputs(
-                    area.scale_factor(),
-                    gtk::Settings::default().map(|s| s.gtk_xft_dpi()),
-                    crate::cloud_chat_gpu_pane::pane_scale::current_scale(area.scale_factor()),
-                );
-
-                sync_frame_sizes(&manager, glarea_size_physical, &layout);
-                // items.id=1006: after the sizes, which also deliver newly
-                // created browsers.
-                manager.borrow_mut().sync_zoom(
-                    crate::cloud_chat_gpu_pane::pane_scale::current_scale(area.scale_factor()),
-                );
-                drain_and_emit_popup_notifications(&manager, &app_handle, glarea_size, &layout);
-                drain_and_show_context_menus(
-                    &manager,
-                    &app_handle,
-                    area,
-                    glarea_size_physical,
-                    &layout,
-                );
-                pump_begin_frames(&manager);
-                render_and_present(&render_state, &gl_context, &manager, &layout, captured_fbo);
-
-                glib::Propagation::Stop
-            });
-        }
-
-        // Realize/map/show happens LAST, now that every signal handler
-        // above is already connected -- see the ROOT CAUSE FOUND comment
-        // near this function's start.
-        vbox.add(&overlay);
-        overlay.show_all();
-        log::info!(
-            "cloud_chat_gpu_pane::pane_host: post-show_all state -- overlay(realized={}, mapped={}, visible={}) glarea(realized={}, mapped={}, visible={}) webview(realized={}, mapped={}, visible={})",
-            overlay.is_realized(), overlay.is_mapped(), overlay.get_visible(),
-            glarea.is_realized(), glarea.is_mapped(), glarea.get_visible(),
-            webview_widget.is_realized(), webview_widget.is_mapped(), webview_widget.get_visible(),
-        );
-
-        Some(Self {
-            glarea,
-            render_state,
+        Self {
+            surface,
             manager,
             open_pane_count,
-        })
+        }
+    }
+
+    /// The frontend's latest pane layout, as fractions of the content area.
+    pub(super) fn layout(&self) -> HashMap<PaneKey, PaneRectFraction> {
+        let app_handle = self.manager.borrow().app_handle.clone();
+        let layout = app_handle
+            .state::<PaneLayoutState>()
+            .0
+            .lock()
+            .unwrap()
+            .clone();
+        layout
+    }
+
+    /// The content area changed size: re-syncs every open pane's and popup's
+    /// CEF-side size (items.id=234: popups rescale proportionally).
+    pub(super) fn resize(&self, view_size: (u32, u32)) {
+        let layout = self.layout();
+        let mut mgr = self.manager.borrow_mut();
+        mgr.sync_pane_sizes(view_size, &layout);
+        mgr.sync_popup_sizes(view_size);
+    }
+
+    /// One frame's work before drawing, in this order: new browsers and sizes,
+    /// page zoom, popup events, context menus. `view_size` is the content area
+    /// in view pixels. `popup_area` is the size a new popup is placed in; the
+    /// Linux host passes logical pixels, which differ from `view_size` above a
+    /// GTK scale of 1.
+    pub(super) fn tick(
+        &self,
+        layout: &HashMap<PaneKey, PaneRectFraction>,
+        popup_area: (u32, u32),
+        view_size: (u32, u32),
+    ) {
+        sync_frame_sizes(&self.manager, view_size, layout);
+        // items.id=1006: after the sizes, which also deliver newly created
+        // browsers.
+        let k = self.surface.pane_scale();
+        self.manager.borrow_mut().sync_zoom(k);
+        let app_handle = self.manager.borrow().app_handle.clone();
+        drain_and_emit_popup_notifications(&self.manager, &app_handle, popup_area, layout);
+        drain_and_show_context_menus(
+            &self.manager,
+            &app_handle,
+            &*self.surface,
+            view_size,
+            layout,
+        );
+    }
+
+    pub(super) fn pump_begin_frames(&self) {
+        pump_begin_frames(&self.manager);
+    }
+
+    /// The popups to draw over the panes: the active pane's own, if it has one.
+    pub(super) fn popup_layout(&self) -> HashMap<PaneKey, PaneRectFraction> {
+        // items.id=366: unlike the panes (which are only ever drawn when
+        // their key has a `layout` entry -- the frontend only reports one for
+        // the currently-visible pane, which is what actually enforces the
+        // single-active-pane model at paint time, not `was_hidden` itself),
+        // this map used to be built from *every* open popup unconditionally.
+        // `was_hidden(true)` (items.id=361) stops a deactivated pane's popup
+        // from producing new frames, but does nothing about the frame it
+        // already produced -- `POPUP_TEXTURES` keeps that last-painted
+        // texture until `force_close_popup` explicitly removes it, so with no
+        // filter here the stale texture kept compositing every frame
+        // regardless of which pane was actually active (confirmed live,
+        // 2026-08-30: a Claude login popup stayed on screen after switching
+        // to ChatGPT's pane). Filtering to only the active pane's own popup
+        // matches the panes' own filtering, just done here instead of on the
+        // frontend side since popups have no frontend-owned layout state to
+        // omit an entry from.
+        let mgr = self.manager.borrow();
+        active_popup_layout(
+            mgr.popups.iter().map(|(k, p)| (k, p.rect)),
+            mgr.active_pane.as_ref(),
+        )
     }
 
     /// The hit layers forward positions and scroll distances in QR's webview
@@ -2751,8 +1651,7 @@ impl PaneHost {
     /// 2 missed by half. Scaling here keeps CEF's conventions in this file, as
     /// `cef_modifiers_from_dom` does.
     fn dom_pixels_to_cef(&self, x: f64, y: f64) -> (f64, f64) {
-        let k = crate::cloud_chat_gpu_pane::pane_scale::current_scale(self.glarea.scale_factor());
-        css_to_view(x, y, k)
+        css_to_view(x, y, self.surface.pane_scale())
     }
 
     /// Dispatches one `PaneCommand` -- called from `commands::cloud_chat_pane`'s
@@ -2771,8 +1670,8 @@ impl PaneHost {
                 url,
                 login_hosts,
             } => {
-                let render_state = match self.render_state_for_open() {
-                    Some(rs) => rs,
+                let size = match self.surface.view_size_for_open() {
+                    Some(size) => size,
                     None => {
                         log::warn!(
                             "cloud_chat_gpu_pane::pane_host: open requested before shared RenderState \
@@ -2781,7 +1680,6 @@ impl PaneHost {
                         return;
                     }
                 };
-                let size = render_state;
                 // `open_pane`'s own already-open guard (below) handles a
                 // caller re-`Open`ing an already-open pane -- the frontend
                 // does this routinely, confirmed by hand this session, a
@@ -2905,12 +1803,7 @@ impl PaneHost {
                             0,
                         ),
                         windows_key_code,
-                        // items.id=332: no real native/hardware keycode is
-                        // available here (input arrives over IPC from a DOM
-                        // event, not a native GTK/X11 event) -- mirroring
-                        // windows_key_code is a documented best-effort
-                        // stand-in, not a claim this is a real scancode.
-                        native_key_code: windows_key_code,
+                        native_key_code: self.surface.native_key_code(windows_key_code),
                         is_system_key: 0,
                         character,
                         unmodified_character: character,
@@ -2930,12 +1823,12 @@ impl PaneHost {
                     // in-page removal of the selection proceeds
                     // independently of this write, same as Ctrl+C leaves
                     // the in-page selection untouched.
-                    const VK_C: i32 = 0x43;
-                    const VK_X: i32 = 0x58;
-                    if matches!(event_type, PaneKeyEventType::RawKeyDown)
-                        && modifiers.ctrl
-                        && matches!(windows_key_code, VK_C | VK_X)
-                    {
+                    let chord = clipboard_chord(
+                        event_type,
+                        self.surface.is_command_modifier(&modifiers),
+                        windows_key_code,
+                    );
+                    if chord == Some(ClipboardChord::CopySelection) {
                         if let Some(text) =
                             crate::cloud_chat_gpu_pane::render::pane_selected_text(&key)
                         {
@@ -2989,11 +1882,7 @@ impl PaneHost {
                     // reasoning as the copy/cut bridge: purely additive,
                     // CEF's own (currently inert) attempt via the
                     // already-forwarded key event proceeds independently.
-                    const VK_V: i32 = 0x56;
-                    if matches!(event_type, PaneKeyEventType::RawKeyDown)
-                        && modifiers.ctrl
-                        && windows_key_code == VK_V
-                    {
+                    if chord == Some(ClipboardChord::Paste) {
                         match mgr.app_handle.clipboard().read_text() {
                             Ok(text) if !text.is_empty() => {
                                 host.ime_commit_text(
@@ -3244,7 +2133,7 @@ impl PaneHost {
                             0,
                         ),
                         windows_key_code,
-                        native_key_code: windows_key_code,
+                        native_key_code: self.surface.native_key_code(windows_key_code),
                         is_system_key: 0,
                         character,
                         unmodified_character: character,
@@ -3302,33 +2191,6 @@ impl PaneHost {
         }
     }
 
-    /// Pulls what `open_pane` needs: the GLArea's size in physical pixels for
-    /// this new pane's initial `PaneRenderHandler` size. `None` if the
-    /// GLArea hasn't realized yet (its GL context, and therefore the shared
-    /// `RenderState`, doesn't exist until then) -- shouldn't happen in
-    /// practice (the main window realizes long before any pane can be
-    /// opened), but not assumed.
-    fn render_state_for_open(&self) -> Option<LogicalSize> {
-        let scale = self.glarea.scale_factor().max(1) as f32;
-        // items.id=328: the `LogicalSize` returned here becomes this pane's
-        // *initial* `PaneRenderHandler.size`, which feeds CEF's
-        // `GetViewRect` directly -- confirmed live that CEF wants the real
-        // physical pixel size there (see `sync_pane_sizes`'s own comment for
-        // the full finding), not DIP. `allocated_width`/`allocated_height`
-        // are GTK *logical* pixels (`connect_render`'s own comment), so
-        // scale up to physical here, same as `glarea_size_physical`
-        // elsewhere in this file. Self-corrects within this pane's first
-        // `sync_pane_sizes` tick regardless (its `last_applied_size` starts
-        // `None`), but there's no reason to seed CEF's very first
-        // `GetViewRect` with a wrong value on purpose.
-        let width = self.glarea.allocated_width().max(1) as f32 * scale;
-        let height = self.glarea.allocated_height().max(1) as f32 * scale;
-        self.render_state
-            .borrow()
-            .is_some()
-            .then_some(LogicalSize { width, height })
-    }
-
     /// Every currently-open pane's key, in open order.
     pub fn pane_keys(&self) -> Vec<PaneKey> {
         self.manager.borrow().panes.keys().cloned().collect()
@@ -3340,31 +2202,12 @@ impl PaneHost {
         self.open_pane_count.clone()
     }
 
-    /// Requests the next GTK frame draw this pane host's GLArea -- called
-    /// from main.rs's GLib timeout, gated on `open_pane_count() > 0`, and
-    /// from `set_pane_layout` (commands/cloud_chat_pane.rs) for an immediate
-    /// resync the moment the frontend reports new layout fractions, same
-    /// intent as the old design's immediate `sync_tx` push. No longer also
-    /// rebuilds a GDK input shape (items.id=257 Path A, removed) -- pane
-    /// click/mouse routing is IPC-driven now (Path B, see `dispatch`'s
-    /// `PaneCommand::MouseClick`/`MouseMove`/`MouseWheel` arms), with
-    /// nothing left here for a layout change to resync.
-    ///
-    /// items.id=257 Failure 2 root cause (2026-08-28): `glarea` is
-    /// configured with `set_auto_render(false)` (see its construction
-    /// above), which per GtkGLArea's own documented contract means the
-    /// `render` signal fires ONLY on an explicit `gtk_gl_area_queue_render()`
-    /// call or an actual window resize -- a plain `queue_draw()` just
-    /// re-composites whatever was last rendered. This called `queue_draw()`
-    /// (`GtkWidget`'s generic, unconditional invalidate) instead, so once
-    /// window-resize events stopped, `render` stopped firing permanently,
-    /// confirmed live: 0 `connect_render` firings across 2000+ `queue_draw()`
-    /// calls and 780+ timer ticks with a pane open, resuming instantly only
-    /// for the duration of an interactive resize. `queue_render()` is
-    /// `GtkGLArea`'s own API for exactly this -- it marks the previous
-    /// render invalid AND queues the draw, guaranteeing `render` fires.
+    /// Asks the platform surface for a frame -- called from main.rs's
+    /// redraw timer, gated on `open_pane_count() > 0`, and from
+    /// `set_pane_layout` (commands/cloud_chat_pane.rs) for an immediate resync
+    /// the moment the frontend reports new layout fractions.
     pub fn queue_draw(&self) {
-        self.glarea.queue_render();
+        self.surface.request_redraw();
     }
 }
 
@@ -3372,7 +2215,7 @@ impl PaneHost {
 // Main-thread-only global access
 // ---------------------------------------------------------------------------
 //
-// `PaneHost` (GTK objects throughout) is not `Send`, so it cannot be reached
+// `PaneHost` (`Rc` state and the platform's widgets) is not `Send`, so it cannot be reached
 // via `tauri::State` from `commands::cloud_chat_pane`'s async (tokio-side)
 // handlers the way the old `EventLoopProxy<PaneCommand>` -- Send + Sync by
 // winit's own guarantee -- was. The replacement is Tauri's own
@@ -3393,15 +2236,15 @@ thread_local! {
 }
 
 /// Installs the process-wide pane host. Must run once, on the main thread,
-/// after the main Tauri window exists (needs `WebviewWindow::gtk_window()`/
-/// `default_vbox()`). Returns the live open-pane-count handle so main.rs's
+/// after the main Tauri window exists (the Linux surface needs
+/// `WebviewWindow::gtk_window()`/`default_vbox()`). Returns the live open-pane-count handle so main.rs's
 /// GLib timeout can read it without reaching back into the thread-local.
 /// `None` when the host was skipped (items.id=1010).
 pub fn install(
     window: &tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
 ) -> Option<Arc<AtomicUsize>> {
-    let host = PaneHost::install(window, app_handle)?;
+    let host = crate::cloud_chat_gpu_pane::linux::surface::install(window, app_handle)?;
     let count = host.open_pane_count();
     HOST.with(|h| *h.borrow_mut() = Some(host));
     Some(count)
@@ -3427,7 +2270,7 @@ pub fn report_webview_scale(device_pixel_ratio: f64) {
     crate::cloud_chat_gpu_pane::pane_scale::report_webview_scale(device_pixel_ratio);
 }
 
-/// Requests a redraw on the process-wide pane host's GLArea. Same
+/// Requests a redraw on the process-wide pane host's surface. Same
 /// main-thread-only contract as `dispatch`. Used by
 /// `commands::cloud_chat_pane::set_pane_layout` for an immediate resync the
 /// moment the frontend reports new layout fractions.
@@ -3660,5 +2503,73 @@ mod popup_tests {
         }
         let targets = popup_close_targets(requested, |k| k == "duckai");
         assert_eq!(targets, vec!["duckai".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    //! items.id=941: the decisions the shared host keeps on its side of
+    //! `PaneSurface`.
+    use super::*;
+
+    fn labels(is_editable: bool, has_selection: bool) -> Vec<&'static str> {
+        context_menu_items(is_editable, has_selection)
+            .iter()
+            .map(|(label, _)| *label)
+            .collect()
+    }
+
+    #[test]
+    fn the_context_menu_offers_only_what_the_target_allows() {
+        assert!(labels(false, false).is_empty());
+        assert_eq!(labels(false, true), ["Copy"]);
+        assert_eq!(labels(true, false), ["Cut", "Paste", "Select All"]);
+        assert_eq!(labels(true, true), ["Copy", "Cut", "Paste", "Select All"]);
+        let commands: Vec<MenuId> = context_menu_items(true, true)
+            .iter()
+            .map(|(_, id)| *id)
+            .collect();
+        assert!(
+            commands == [MenuId::COPY, MenuId::CUT, MenuId::PASTE, MenuId::SELECT_ALL],
+            "a label is wired to another command"
+        );
+    }
+
+    #[test]
+    fn only_a_command_key_down_touches_the_clipboard() {
+        use ClipboardChord::{CopySelection, Paste};
+        use PaneKeyEventType::{Char, KeyUp, RawKeyDown};
+        assert_eq!(clipboard_chord(RawKeyDown, true, 0x43), Some(CopySelection));
+        assert_eq!(clipboard_chord(RawKeyDown, true, 0x58), Some(CopySelection));
+        assert_eq!(clipboard_chord(RawKeyDown, true, 0x56), Some(Paste));
+        // Without the command key, on another event, or on another key.
+        for code in [0x43, 0x56, 0x58] {
+            assert_eq!(clipboard_chord(RawKeyDown, false, code), None);
+            assert_eq!(clipboard_chord(Char, true, code), None);
+            assert_eq!(clipboard_chord(KeyUp, true, code), None);
+        }
+        assert_eq!(clipboard_chord(RawKeyDown, true, 0x41), None);
+    }
+
+    #[test]
+    fn only_the_active_panes_popup_is_drawn() {
+        let rect = PaneRectFraction {
+            x: 0.1,
+            y: 0.2,
+            width: 0.3,
+            height: 0.4,
+        };
+        let (a, b) = ("a".to_string(), "b".to_string());
+        let drawn = |active: Option<&PaneKey>| {
+            let mut keys: Vec<PaneKey> =
+                active_popup_layout([(&a, rect), (&b, rect)].into_iter(), active)
+                    .into_keys()
+                    .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(drawn(Some(&b)), std::slice::from_ref(&b));
+        assert!(drawn(None).is_empty());
+        assert!(drawn(Some(&"c".to_string())).is_empty());
     }
 }
