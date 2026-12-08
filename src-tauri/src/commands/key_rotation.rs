@@ -3256,15 +3256,6 @@ mod tests {
 
     // -- lockout (items.id=632) ---------------------------------------------
 
-    async fn lockout_on(h: &Harness) {
-        sqlx::query(
-            "UPDATE instance_config SET value = 'enabled' WHERE key = 'auth_lockout_enabled'",
-        )
-        .execute(&*h.pool())
-        .await
-        .unwrap();
-    }
-
     async fn lock_alice(h: &Harness) {
         for _ in 0..5 {
             h.login("not the password").await.unwrap_err();
@@ -3288,7 +3279,6 @@ mod tests {
     #[tokio::test]
     async fn wrong_current_passwords_lock_a_credential_change() {
         let h = Harness::new().await;
-        lockout_on(&h).await;
         h.account().await;
         for _ in 0..5 {
             assert_eq!(
@@ -3304,7 +3294,6 @@ mod tests {
     #[tokio::test]
     async fn the_phrase_restores_through_a_lock_and_clears_it() {
         let h = Harness::new().await;
-        lockout_on(&h).await;
         let words = h.account().await;
         h.restart().await;
         lock_alice(&h).await;
@@ -3315,7 +3304,6 @@ mod tests {
     #[tokio::test]
     async fn wrong_phrases_are_history_and_never_lock() {
         let h = Harness::new().await;
-        lockout_on(&h).await;
         h.account().await;
         h.restart().await;
         let wrong = data_key::create_account_key_material("someone-else", &[1u8; 32])
@@ -3339,7 +3327,6 @@ mod tests {
     #[tokio::test]
     async fn cancel_with_a_password_locks_a_known_and_an_unknown_name_alike() {
         let h = Harness::new().await;
-        lockout_on(&h).await;
         h.account().await;
         h.restart().await;
         // Alice has nothing pending; Nobody does not exist.
@@ -3361,7 +3348,6 @@ mod tests {
     #[tokio::test]
     async fn cancel_with_the_phrase_works_through_a_lock_and_clears_it() {
         let h = Harness::new().await;
-        lockout_on(&h).await;
         let c = interrupted_account(&h, Interrupted::InProgress).await;
         for _ in 0..5 {
             h.cancel_password("Alice", "not the password")

@@ -71,10 +71,10 @@ repository is public: DO NOT ADD IT (decisions.id=973). No reader is built.
   included (this amends decisions.id=856 for export). A submit the rules reject is not counted. If the
   row cannot be written there is no answer. A password that opens the account is "the same" whatever
   data key it gives.
-- THE LOCKOUT IS NOT BUILT (items.id=632), so guessing is unlimited until it is, and the export ships
-  after it. 632 must put its threshold and lock writing inside record_failed_attempt, count and lock in
-  one transaction, count every row, and reset only on a successful sign-in.
-- The one-at-a-time guard serialises export checks only, and releases on every exit.
+- Guessing is limited by the account lockout (auth.md rule file): every export row counts, a match
+  included, so five submits lock the account. An export check never resets it.
+- The one-at-a-time guard serialises export checks only, and releases on every exit. The lockout's
+  attempt_gate orders a check behind a sign-in or credential change.
 - The slot is emptied by KeyRegistry::clear (every lock), replace, the next submit,
   drop_export_password and take. A held or taken password has NO Debug and NO Clone (Zeroizing's own
   Debug prints the text), and nothing that touches it logs. There is no maximum age.

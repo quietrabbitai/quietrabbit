@@ -33,11 +33,6 @@ async fn env() -> Env {
         ))
         .await
         .unwrap();
-    // The shipped value is set by a later migration; the policy is tested on.
-    sqlx::query("UPDATE instance_config SET value = 'enabled' WHERE key = 'auth_lockout_enabled'")
-        .execute(&pool)
-        .await
-        .unwrap();
     Env {
         _lock: lock,
         _root: root,

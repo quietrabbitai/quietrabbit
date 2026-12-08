@@ -3533,14 +3533,8 @@ mod tests {
 
     // -- lockout (items.id=632) ---------------------------------------------
 
-    /// An app with "Alice" created and signed out, and the lockout on.
+    /// An app with "Alice" created and signed out, on the shipped settings.
     async fn locking_app(env: &TestEnv) -> tauri::App<tauri::test::MockRuntime> {
-        sqlx::query(
-            "UPDATE instance_config SET value = 'enabled' WHERE key = 'auth_lockout_enabled'",
-        )
-        .execute(&env.pool)
-        .await
-        .unwrap();
         let app = mock_app_with_registry(env.pool.clone());
         do_login(&app, "Alice", "right-password").await.unwrap();
         app.state::<KeyRegistry>().clear().await;
