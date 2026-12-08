@@ -313,19 +313,10 @@ jobs:
           done
           df -h /
 
-      # A dry run uses the placeholder icon for this one run: bundle.icon is
-      # empty until items.id=654, and the AppImage needs a square one. A release
-      # tag gets no override, and the guards require a real icon.
       - name: Build the app
         if: matrix.leg != 'tests'
-        env:
-          KIND: ${{ steps.tag.outputs.kind }}
         run: |
-          override=()
-          if [ "$KIND" = dryrun ]; then
-            override=(--config '{"bundle":{"icon":["icons/icon.png"]}}')
-          fi
-          cargo tauri build --no-bundle "${override[@]}"
+          cargo tauri build --no-bundle
           df -h /
 
       # Before the bundler runs: it rewrites three bytes of linuxdeploy, and
@@ -347,18 +338,13 @@ jobs:
         if: matrix.leg != 'tests'
         env:
           BUNDLES: ${{ matrix.bundles }}
-          KIND: ${{ steps.tag.outputs.kind }}
         run: |
-          override=()
-          if [ "$KIND" = dryrun ]; then
-            override=(--config '{"bundle":{"icon":["icons/icon.png"]}}')
-          fi
           export XDG_CACHE_HOME="$WORK/cache"
           export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/src-tauri/resources/ollama/lib/ollama"
           export NO_STRIP=true
           export LDAI_RUNTIME_FILE="$XDG_CACHE_HOME/tauri/runtime-x86_64"
           export CARGO_NET_OFFLINE=true
-          unshare --net cargo tauri bundle --verbose --bundles "$BUNDLES" "${override[@]}" \
+          unshare --net cargo tauri bundle --verbose --bundles "$BUNDLES" \
             2>&1 | tee "$REPORTS/bundle.txt"
           df -h /
 
