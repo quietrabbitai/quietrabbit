@@ -72,32 +72,31 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gtk::prelude::*;
 use indexmap::IndexMap;
+use tauri::Manager;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[cfg(debug_assertions)]
 use crate::cloud_chat_gpu_pane::diag;
 use cef::{
     ImplBrowser, ImplBrowserHost, ImplFrame, ImplRunContextMenuCallback, KeyEvent, KeyEventType,
-    MouseButtonType, MouseEvent,
+    MenuId, MouseButtonType, MouseEvent,
 };
 
-use crate::cloud_chat_gpu_pane::linux::context_menu::show_context_menu;
-use crate::cloud_chat_gpu_pane::linux::gl_target::RenderState;
 use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
 pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
 use crate::cloud_chat_gpu_pane::pane_scale::{
     css_to_view, effective_zoom_level, popup_extent, step_user_level, ZoomSync,
 };
+use crate::cloud_chat_gpu_pane::platform::{NativeMenu, PaneSurface};
 use crate::cloud_chat_gpu_pane::render::{
     ClientBuilder, ContextMenuRequested, ContextMenuSurface, LoadSignals, LogicalSize, PaneNav,
     PaneRenderHandler, PopupLifecycleEvent, PopupRequested,
 };
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
 use crate::commands::cloud_chat_pane::{
-    PaneKeyEventType, PaneMouseButton, PaneRectFraction, PopupClosedPayload, PopupOpenedPayload,
-    ZoomDirection,
+    PaneKeyEventType, PaneLayoutState, PaneMouseButton, PaneRectFraction, PopupClosedPayload,
+    PopupOpenedPayload, ZoomDirection,
 };
 
 /// Lifecycle of one pane's CEF browser -- unchanged from the prior design.
@@ -451,6 +450,7 @@ pub(super) struct PaneManager {
     /// items.id=334: needed to construct each pane/popup's render handler
     /// with a `request_redraw` (render.rs) capability -- see its own doc.
     app_handle: tauri::AppHandle,
+    surface: Rc<dyn PaneSurface>,
 }
 
 impl PaneManager {
@@ -607,7 +607,7 @@ impl PaneManager {
                 host.set_focus(false as _);
             }
             if last_pane {
-                crate::cloud_chat_gpu_pane::site_data::clear_all_then_close(host);
+                crate::cloud_chat_gpu_pane::site_data::clear_all_then_close(host, &*self.surface);
             } else {
                 host.close_browser(true as _);
             }
@@ -798,7 +798,7 @@ impl PaneManager {
 
     /// items.id=1006: records this tick's pane scale and applies page zoom to
     /// every pane that needs it.
-    pub(super) fn sync_zoom(&mut self, scale: f64) {
+    fn sync_zoom(&mut self, scale: f64) {
         self.scale = scale;
         let loaded: Vec<PaneKey> = self.page_loaded_rx.try_iter().collect();
         let open: Vec<PaneKey> = self.panes.keys().cloned().collect();
@@ -810,7 +810,7 @@ impl PaneManager {
     /// Drains any browser CEF's UI thread finished constructing since the
     /// last tick (see render.rs's LifeSpanHandler docs). Called once per
     /// GLArea `render` tick.
-    pub(super) fn drain_ready_browsers(&mut self) {
+    fn drain_ready_browsers(&mut self) {
         for pane in self.panes.values_mut() {
             if let Some(rx) = pane.browser_ready_rx.as_ref() {
                 if let Ok(browser) = rx.try_recv() {
@@ -832,7 +832,7 @@ impl PaneManager {
     /// changed since the last tick. A pane with no reported layout yet is
     /// left alone, not resized to a placeholder -- matches the old design's
     /// same choice.
-    pub(super) fn sync_pane_sizes(
+    fn sync_pane_sizes(
         &mut self,
         glarea_size: (u32, u32),
         layout: &HashMap<PaneKey, PaneRectFraction>,
@@ -882,7 +882,7 @@ impl PaneManager {
     /// genuinely separate `Browser` (unlike `on_popup_size`, which targets
     /// the different same-browser dropdown-popup mechanism -- see
     /// render.rs's "items.id=234" section doc).
-    pub(super) fn sync_popup_sizes(&mut self, glarea_size: (u32, u32)) {
+    fn sync_popup_sizes(&mut self, glarea_size: (u32, u32)) {
         for popup in self.popups.values_mut() {
             let Some((_, _, width, height)) = pane_pixel_rect(glarea_size, &popup.rect) else {
                 continue;
@@ -932,9 +932,7 @@ impl PaneManager {
         {
             host.send_capture_lost_event();
         }
-        if let Some(seat) = gtk::gdk::Display::default().and_then(|d| d.default_seat()) {
-            seat.ungrab();
-        }
+        self.surface.release_pointer_grab();
     }
 
     /// items.id=234: resolves every `PopupRequested` CEF's UI thread queued
@@ -1092,9 +1090,9 @@ impl PaneManager {
 /// current pixel offset *within the GLArea* -- see
 /// `drain_context_menu_requests`'s own doc for why the GLArea's further
 /// screen-space origin is added by the caller instead of here.
-pub(super) struct ResolvedContextMenuRequest {
-    pub(super) request: ContextMenuRequested,
-    pub(super) pane_offset: (u32, u32),
+struct ResolvedContextMenuRequest {
+    request: ContextMenuRequested,
+    pane_offset: (u32, u32),
 }
 
 /// items.id=853: which of the keys queued on `popup_close_tx` name a popup that
@@ -1264,16 +1262,16 @@ pub(super) fn cef_modifiers_from_dom(
     flags.0
 }
 
-/// Owns the single shared `gtk::GLArea`, the single shared `RenderState`,
-/// and every currently-open pane's state -- the single-window replacement
-/// for the old `PaneWindow` facade. Not `Send` (GTK objects aren't, same as
-/// winit's X11 IME pointers weren't) -- kept off `tauri::State`, owned
-/// directly by `app.run()`'s closure in main.rs, same pattern as before.
+/// The shared pane host: every open pane's state, and the platform surface
+/// under it. The platform host builds it (`new`), drives it (`resize`, `tick`,
+/// `pump_begin_frames`, `popup_layout`) and clones it into its own callbacks;
+/// see platform.rs. Not `Send` -- kept off `tauri::State`, held in a
+/// thread-local on the main thread (below).
+#[derive(Clone)]
 pub struct PaneHost {
-    pub(super) glarea: gtk::GLArea,
-    pub(super) render_state: Rc<RefCell<Option<RenderState>>>,
-    pub(super) manager: Rc<RefCell<PaneManager>>,
-    pub(super) open_pane_count: Arc<AtomicUsize>,
+    surface: Rc<dyn PaneSurface>,
+    manager: Rc<RefCell<PaneManager>>,
+    open_pane_count: Arc<AtomicUsize>,
 }
 
 /// Creates the three mpsc channel pairs and the `PaneManager` that owns
@@ -1282,7 +1280,10 @@ pub struct PaneHost {
 /// into its own `PaneLifeSpanHandler`/`PaneLoadHandler`/`ClientBuilder` at
 /// `open_pane` time (items.id=234, items.id=379) -- the receiver halves
 /// live on `PaneManager` itself, drained once per GTK render tick.
-pub(super) fn build_pane_manager(app_handle: tauri::AppHandle) -> Rc<RefCell<PaneManager>> {
+fn build_pane_manager(
+    app_handle: tauri::AppHandle,
+    surface: Rc<dyn PaneSurface>,
+) -> Rc<RefCell<PaneManager>> {
     let (popup_requested_tx, popup_requested_rx) = std::sync::mpsc::channel();
     let (popup_close_tx, popup_close_rx) = std::sync::mpsc::channel();
     let (page_loaded_tx, page_loaded_rx) = std::sync::mpsc::channel();
@@ -1304,6 +1305,7 @@ pub(super) fn build_pane_manager(app_handle: tauri::AppHandle) -> Rc<RefCell<Pan
         context_menu_requested_rx,
         active_pane: None,
         app_handle,
+        surface,
     }))
 }
 
@@ -1326,7 +1328,7 @@ pub(super) fn build_pane_manager(app_handle: tauri::AppHandle) -> Rc<RefCell<Pan
 /// real canvas by the scale factor) and froze scrolling near the page's
 /// true bottom (CEF's own scroll-clamp math was working off that wrong,
 /// too-small viewport height).
-pub(super) fn sync_frame_sizes(
+fn sync_frame_sizes(
     manager: &Rc<RefCell<PaneManager>>,
     glarea_size_physical: (u32, u32),
     layout: &HashMap<PaneKey, PaneRectFraction>,
@@ -1341,7 +1343,7 @@ pub(super) fn sync_frame_sizes(
 /// lifecycle events (self-close/first-paint-ready), and acts on any
 /// parent-navigate-away close requests -- then forwards whatever happened
 /// this tick to the frontend as cloud-chat-popup-opened/-closed events.
-pub(super) fn drain_and_emit_popup_notifications(
+fn drain_and_emit_popup_notifications(
     manager: &Rc<RefCell<PaneManager>>,
     app_handle: &tauri::AppHandle,
     glarea_size: (u32, u32),
@@ -1384,31 +1386,127 @@ pub(super) fn drain_and_emit_popup_notifications(
     }
 }
 
-/// items.id=379: resolves any pending right-click requests and pops a
-/// native `gtk::Menu` for each. `glarea_size_physical`, not logical
-/// pixels -- `show_context_menu` adds this offset directly to
-/// `ContextMenuParams::xcoord()`/`ycoord()`, which are real physical
-/// pixels per items.id=328's established convention, so the units must
-/// match.
-pub(super) fn drain_and_show_context_menus(
+/// The items a right-click offers: Copy when text is selected; Cut, Paste and
+/// Select All when the target is editable.
+fn context_menu_items(is_editable: bool, has_selection: bool) -> Vec<(&'static str, MenuId)> {
+    let mut items = Vec::new();
+    if has_selection {
+        items.push(("Copy", MenuId::COPY));
+    }
+    if is_editable {
+        items.push(("Cut", MenuId::CUT));
+        items.push(("Paste", MenuId::PASTE));
+        items.push(("Select All", MenuId::SELECT_ALL));
+    }
+    items
+}
+
+/// items.id=379: what a right-click request does, apart from drawing the menu:
+/// the items, the OS clipboard write, and the answer to CEF. `None`, with the
+/// request cancelled, if there is nothing to offer.
+fn build_context_menu(
+    app_handle: &tauri::AppHandle,
+    resolved: ResolvedContextMenuRequest,
+) -> Option<NativeMenu> {
+    let ResolvedContextMenuRequest {
+        request,
+        pane_offset,
+    } = resolved;
+    let ContextMenuRequested {
+        surface,
+        x,
+        y,
+        is_editable,
+        has_selection,
+        callback,
+    } = request;
+
+    let items = context_menu_items(is_editable, has_selection);
+    if items.is_empty() {
+        callback.cancel();
+        return None;
+    }
+
+    let (key, is_popup) = match surface {
+        ContextMenuSurface::Pane(key) => (key, false),
+        ContextMenuSurface::Popup(key) => (key, true),
+    };
+    let app_handle = app_handle.clone();
+    let choose = move |chosen: Option<MenuId>| {
+        let Some(action) = chosen else {
+            callback.cancel();
+            return;
+        };
+        if matches!(action, MenuId::COPY | MenuId::CUT) {
+            // items.id=369: CEF's own Wayland clipboard *write* path is
+            // structurally broken for this OSR embedding -- write through
+            // Tauri's own clipboard on this real, focused surface ourselves,
+            // the same workaround the existing Ctrl+C/Ctrl+X key handler
+            // already applies (see its own doc, `PaneCommand::KeyEvent`).
+            // CEF's own attempt, via `cont` below, proceeds independently and
+            // is harmless if it silently no-ops.
+            let selected = if is_popup {
+                crate::cloud_chat_gpu_pane::render::popup_selected_text(&key)
+            } else {
+                crate::cloud_chat_gpu_pane::render::pane_selected_text(&key)
+            };
+            if let Some(text) = selected.filter(|t| !t.is_empty()) {
+                if let Err(e) = app_handle.clipboard().write_text(text) {
+                    log::warn!(
+                        "cloud_chat_gpu_pane::pane_host: items.id=379 clipboard write failed, \
+                         pane={key}: {e}"
+                    );
+                }
+            }
+        }
+        callback.cont(action.get_raw() as i32, cef::EventFlags::default());
+    };
+
+    // `x`/`y` (ContextMenuParams::xcoord()/ycoord()) and `pane_offset` are both
+    // view pixels (items.id=328), so they add directly.
+    Some(NativeMenu {
+        x: pane_offset.0 as i32 + x,
+        y: pane_offset.1 as i32 + y,
+        items,
+        choose: Rc::new(choose),
+    })
+}
+
+/// items.id=379: resolves any pending right-click requests and has the
+/// platform show a menu for each. `view_size`, not logical pixels -- the menu
+/// position adds the pane's offset in it to CEF's own view coordinates.
+fn drain_and_show_context_menus(
     manager: &Rc<RefCell<PaneManager>>,
     app_handle: &tauri::AppHandle,
-    area: &gtk::GLArea,
-    glarea_size_physical: (u32, u32),
+    surface: &dyn PaneSurface,
+    view_size: (u32, u32),
     layout: &HashMap<PaneKey, PaneRectFraction>,
 ) {
     let context_menu_requests = {
         let mut mgr = manager.borrow_mut();
-        mgr.drain_context_menu_requests(glarea_size_physical, layout)
+        mgr.drain_context_menu_requests(view_size, layout)
     };
     for resolved in context_menu_requests {
-        show_context_menu(area, app_handle, resolved);
+        if let Some(menu) = build_context_menu(app_handle, resolved) {
+            surface.present_context_menu(menu);
+        }
     }
+}
+
+/// Only the active pane's popup is drawn (items.id=366).
+fn active_popup_layout<'a>(
+    popups: impl Iterator<Item = (&'a PaneKey, PaneRectFraction)>,
+    active: Option<&PaneKey>,
+) -> HashMap<PaneKey, PaneRectFraction> {
+    popups
+        .filter(|(k, _)| Some(*k) == active)
+        .map(|(k, rect)| (k.clone(), rect))
+        .collect()
 }
 
 /// Pumps `send_external_begin_frame()` for every open pane and popup
 /// browser, once per render tick.
-pub(super) fn pump_begin_frames(manager: &Rc<RefCell<PaneManager>>) {
+fn pump_begin_frames(manager: &Rc<RefCell<PaneManager>>) {
     for pane in manager.borrow().panes.values() {
         if let Some(host) = pane.browser_lifecycle.browser().and_then(|b| b.host()) {
             host.send_external_begin_frame();
@@ -1422,6 +1520,93 @@ pub(super) fn pump_begin_frames(manager: &Rc<RefCell<PaneManager>>) {
 }
 
 impl PaneHost {
+    pub(super) fn new(surface: Rc<dyn PaneSurface>, app_handle: tauri::AppHandle) -> Self {
+        let manager = build_pane_manager(app_handle, surface.clone());
+        let open_pane_count = manager.borrow().open_pane_count.clone();
+        Self {
+            surface,
+            manager,
+            open_pane_count,
+        }
+    }
+
+    /// The frontend's latest pane layout, as fractions of the content area.
+    pub(super) fn layout(&self) -> HashMap<PaneKey, PaneRectFraction> {
+        let app_handle = self.manager.borrow().app_handle.clone();
+        let layout = app_handle
+            .state::<PaneLayoutState>()
+            .0
+            .lock()
+            .unwrap()
+            .clone();
+        layout
+    }
+
+    /// The content area changed size: re-syncs every open pane's and popup's
+    /// CEF-side size (items.id=234: popups rescale proportionally).
+    pub(super) fn resize(&self, view_size: (u32, u32)) {
+        let layout = self.layout();
+        let mut mgr = self.manager.borrow_mut();
+        mgr.sync_pane_sizes(view_size, &layout);
+        mgr.sync_popup_sizes(view_size);
+    }
+
+    /// One frame's work before drawing, in this order: new browsers and sizes,
+    /// page zoom, popup events, context menus. `view_size` is the content area
+    /// in view pixels. `popup_area` is the size a new popup is placed in; the
+    /// Linux host passes logical pixels, which differ from `view_size` above a
+    /// GTK scale of 1.
+    pub(super) fn tick(
+        &self,
+        layout: &HashMap<PaneKey, PaneRectFraction>,
+        popup_area: (u32, u32),
+        view_size: (u32, u32),
+    ) {
+        sync_frame_sizes(&self.manager, view_size, layout);
+        // items.id=1006: after the sizes, which also deliver newly created
+        // browsers.
+        let k = self.surface.pane_scale();
+        self.manager.borrow_mut().sync_zoom(k);
+        let app_handle = self.manager.borrow().app_handle.clone();
+        drain_and_emit_popup_notifications(&self.manager, &app_handle, popup_area, layout);
+        drain_and_show_context_menus(
+            &self.manager,
+            &app_handle,
+            &*self.surface,
+            view_size,
+            layout,
+        );
+    }
+
+    pub(super) fn pump_begin_frames(&self) {
+        pump_begin_frames(&self.manager);
+    }
+
+    /// The popups to draw over the panes: the active pane's own, if it has one.
+    pub(super) fn popup_layout(&self) -> HashMap<PaneKey, PaneRectFraction> {
+        // items.id=366: unlike the panes (which are only ever drawn when
+        // their key has a `layout` entry -- the frontend only reports one for
+        // the currently-visible pane, which is what actually enforces the
+        // single-active-pane model at paint time, not `was_hidden` itself),
+        // this map used to be built from *every* open popup unconditionally.
+        // `was_hidden(true)` (items.id=361) stops a deactivated pane's popup
+        // from producing new frames, but does nothing about the frame it
+        // already produced -- `POPUP_TEXTURES` keeps that last-painted
+        // texture until `force_close_popup` explicitly removes it, so with no
+        // filter here the stale texture kept compositing every frame
+        // regardless of which pane was actually active (confirmed live,
+        // 2026-08-30: a Claude login popup stayed on screen after switching
+        // to ChatGPT's pane). Filtering to only the active pane's own popup
+        // matches the panes' own filtering, just done here instead of on the
+        // frontend side since popups have no frontend-owned layout state to
+        // omit an entry from.
+        let mgr = self.manager.borrow();
+        active_popup_layout(
+            mgr.popups.iter().map(|(k, p)| (k, p.rect)),
+            mgr.active_pane.as_ref(),
+        )
+    }
+
     /// The hit layers forward positions and scroll distances in QR's webview
     /// CSS pixels (`PointerEvent.offsetX`/`offsetY`); CEF's mouse events want
     /// view coordinates, which are pane buffer pixels (items.id=328). The
@@ -1432,8 +1617,7 @@ impl PaneHost {
     /// 2 missed by half. Scaling here keeps CEF's conventions in this file, as
     /// `cef_modifiers_from_dom` does.
     fn dom_pixels_to_cef(&self, x: f64, y: f64) -> (f64, f64) {
-        let k = crate::cloud_chat_gpu_pane::pane_scale::current_scale(self.glarea.scale_factor());
-        css_to_view(x, y, k)
+        css_to_view(x, y, self.surface.pane_scale())
     }
 
     /// Dispatches one `PaneCommand` -- called from `commands::cloud_chat_pane`'s
@@ -1452,8 +1636,8 @@ impl PaneHost {
                 url,
                 login_hosts,
             } => {
-                let render_state = match self.render_state_for_open() {
-                    Some(rs) => rs,
+                let size = match self.surface.view_size_for_open() {
+                    Some(size) => size,
                     None => {
                         log::warn!(
                             "cloud_chat_gpu_pane::pane_host: open requested before shared RenderState \
@@ -1462,7 +1646,6 @@ impl PaneHost {
                         return;
                     }
                 };
-                let size = render_state;
                 // `open_pane`'s own already-open guard (below) handles a
                 // caller re-`Open`ing an already-open pane -- the frontend
                 // does this routinely, confirmed by hand this session, a
@@ -1586,12 +1769,7 @@ impl PaneHost {
                             0,
                         ),
                         windows_key_code,
-                        // items.id=332: no real native/hardware keycode is
-                        // available here (input arrives over IPC from a DOM
-                        // event, not a native GTK/X11 event) -- mirroring
-                        // windows_key_code is a documented best-effort
-                        // stand-in, not a claim this is a real scancode.
-                        native_key_code: windows_key_code,
+                        native_key_code: self.surface.native_key_code(windows_key_code),
                         is_system_key: 0,
                         character,
                         unmodified_character: character,
@@ -1614,7 +1792,7 @@ impl PaneHost {
                     const VK_C: i32 = 0x43;
                     const VK_X: i32 = 0x58;
                     if matches!(event_type, PaneKeyEventType::RawKeyDown)
-                        && modifiers.ctrl
+                        && self.surface.is_command_modifier(&modifiers)
                         && matches!(windows_key_code, VK_C | VK_X)
                     {
                         if let Some(text) =
@@ -1672,7 +1850,7 @@ impl PaneHost {
                     // already-forwarded key event proceeds independently.
                     const VK_V: i32 = 0x56;
                     if matches!(event_type, PaneKeyEventType::RawKeyDown)
-                        && modifiers.ctrl
+                        && self.surface.is_command_modifier(&modifiers)
                         && windows_key_code == VK_V
                     {
                         match mgr.app_handle.clipboard().read_text() {
@@ -1925,7 +2103,7 @@ impl PaneHost {
                             0,
                         ),
                         windows_key_code,
-                        native_key_code: windows_key_code,
+                        native_key_code: self.surface.native_key_code(windows_key_code),
                         is_system_key: 0,
                         character,
                         unmodified_character: character,
@@ -1983,33 +2161,6 @@ impl PaneHost {
         }
     }
 
-    /// Pulls what `open_pane` needs: the GLArea's size in physical pixels for
-    /// this new pane's initial `PaneRenderHandler` size. `None` if the
-    /// GLArea hasn't realized yet (its GL context, and therefore the shared
-    /// `RenderState`, doesn't exist until then) -- shouldn't happen in
-    /// practice (the main window realizes long before any pane can be
-    /// opened), but not assumed.
-    fn render_state_for_open(&self) -> Option<LogicalSize> {
-        let scale = self.glarea.scale_factor().max(1) as f32;
-        // items.id=328: the `LogicalSize` returned here becomes this pane's
-        // *initial* `PaneRenderHandler.size`, which feeds CEF's
-        // `GetViewRect` directly -- confirmed live that CEF wants the real
-        // physical pixel size there (see `sync_pane_sizes`'s own comment for
-        // the full finding), not DIP. `allocated_width`/`allocated_height`
-        // are GTK *logical* pixels (`connect_render`'s own comment), so
-        // scale up to physical here, same as `glarea_size_physical`
-        // elsewhere in this file. Self-corrects within this pane's first
-        // `sync_pane_sizes` tick regardless (its `last_applied_size` starts
-        // `None`), but there's no reason to seed CEF's very first
-        // `GetViewRect` with a wrong value on purpose.
-        let width = self.glarea.allocated_width().max(1) as f32 * scale;
-        let height = self.glarea.allocated_height().max(1) as f32 * scale;
-        self.render_state
-            .borrow()
-            .is_some()
-            .then_some(LogicalSize { width, height })
-    }
-
     /// Every currently-open pane's key, in open order.
     pub fn pane_keys(&self) -> Vec<PaneKey> {
         self.manager.borrow().panes.keys().cloned().collect()
@@ -2021,31 +2172,12 @@ impl PaneHost {
         self.open_pane_count.clone()
     }
 
-    /// Requests the next GTK frame draw this pane host's GLArea -- called
-    /// from main.rs's GLib timeout, gated on `open_pane_count() > 0`, and
-    /// from `set_pane_layout` (commands/cloud_chat_pane.rs) for an immediate
-    /// resync the moment the frontend reports new layout fractions, same
-    /// intent as the old design's immediate `sync_tx` push. No longer also
-    /// rebuilds a GDK input shape (items.id=257 Path A, removed) -- pane
-    /// click/mouse routing is IPC-driven now (Path B, see `dispatch`'s
-    /// `PaneCommand::MouseClick`/`MouseMove`/`MouseWheel` arms), with
-    /// nothing left here for a layout change to resync.
-    ///
-    /// items.id=257 Failure 2 root cause (2026-08-28): `glarea` is
-    /// configured with `set_auto_render(false)` (see its construction
-    /// above), which per GtkGLArea's own documented contract means the
-    /// `render` signal fires ONLY on an explicit `gtk_gl_area_queue_render()`
-    /// call or an actual window resize -- a plain `queue_draw()` just
-    /// re-composites whatever was last rendered. This called `queue_draw()`
-    /// (`GtkWidget`'s generic, unconditional invalidate) instead, so once
-    /// window-resize events stopped, `render` stopped firing permanently,
-    /// confirmed live: 0 `connect_render` firings across 2000+ `queue_draw()`
-    /// calls and 780+ timer ticks with a pane open, resuming instantly only
-    /// for the duration of an interactive resize. `queue_render()` is
-    /// `GtkGLArea`'s own API for exactly this -- it marks the previous
-    /// render invalid AND queues the draw, guaranteeing `render` fires.
+    /// Asks the platform surface for a frame -- called from main.rs's
+    /// redraw timer, gated on `open_pane_count() > 0`, and from
+    /// `set_pane_layout` (commands/cloud_chat_pane.rs) for an immediate resync
+    /// the moment the frontend reports new layout fractions.
     pub fn queue_draw(&self) {
-        self.glarea.queue_render();
+        self.surface.request_redraw();
     }
 }
 
@@ -2082,7 +2214,7 @@ pub fn install(
     window: &tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
 ) -> Option<Arc<AtomicUsize>> {
-    let host = PaneHost::install(window, app_handle)?;
+    let host = crate::cloud_chat_gpu_pane::linux::surface::install(window, app_handle)?;
     let count = host.open_pane_count();
     HOST.with(|h| *h.borrow_mut() = Some(host));
     Some(count)

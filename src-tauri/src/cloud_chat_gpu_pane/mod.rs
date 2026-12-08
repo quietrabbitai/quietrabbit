@@ -154,6 +154,8 @@ pub mod nav_hosts;
 mod pane_command;
 #[cfg(target_os = "linux")]
 pub mod pane_host;
+#[cfg(target_os = "linux")]
+mod platform;
 // items.id=706: SCAFFOLDING, must not ship in R1 (see the file).
 #[cfg(not(target_os = "linux"))]
 #[path = "pane_host_stub.rs"]

@@ -37,6 +37,8 @@ use cef::{
 };
 use tokio::sync::oneshot;
 
+#[cfg(target_os = "linux")]
+use super::platform::PaneSurface;
 use super::{lock_recover, PaneKey};
 
 /// The `storageTypes` of every `Storage.clearDataForOrigin`: all site data but
@@ -170,7 +172,7 @@ impl Drop for LastCloseClearSuppressed {
 /// at once could drop calls still in flight. Main thread only. The pane is
 /// already gone from the UI; the browser lingers for milliseconds.
 #[cfg(target_os = "linux")]
-pub fn clear_all_then_close(host: BrowserHost) {
+pub(super) fn clear_all_then_close(host: BrowserHost, surface: &dyn PaneSurface) {
     let (tracker, mut done) = Tracker::new();
     let origins = all_origins();
     request_clear(&host, &origins, &tracker);
@@ -179,7 +181,7 @@ pub fn clear_all_then_close(host: BrowserHost) {
     forget_all();
     let started = Instant::now();
     let deadline = started + CLOSE_WAIT;
-    glib::source::timeout_add_local(CLOSE_POLL, move || {
+    surface.run_on_main_every(CLOSE_POLL, Box::new(move || {
         let answered = match done.try_recv() {
             Ok(()) => true,
             Err(oneshot::error::TryRecvError::Closed) => true,
@@ -200,11 +202,11 @@ pub fn clear_all_then_close(host: BrowserHost) {
                 );
             }
             host.close_browser(true as _);
-            glib::ControlFlow::Break
+            false
         } else {
-            glib::ControlFlow::Continue
+            true
         }
-    });
+    }));
 }
 
 /// Reports once every DevTools clear sent for it has been answered.
