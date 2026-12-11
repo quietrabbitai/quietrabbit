@@ -8,17 +8,14 @@
 //! decisions.id=856 for export): a row means a counted attempt. A submit the
 //! password rules reject never reaches the account check and is not counted.
 //!
-//! WHAT STOPS GUESSING is the sign-in lockout (items.id=632), which is NOT
-//! BUILT: today `is_locked_out` is false and the rows pile up uncounted. Nothing
-//! in the app calls this yet (items.id=971 adds the command), and the export
-//! ships only after 632. For 632 to cover this, its threshold and lock writing
-//! must live inside `record_failed_attempt`, which both outcomes reach, with
-//! count and lock in one transaction. A successful SIGN-IN resets the count; an
-//! export check never does.
+//! WHAT STOPS GUESSING is the account lockout (auth::lockout, items.id=632):
+//! both outcomes reach `record_failed_attempt`, which counts and locks. A
+//! successful SIGN-IN resets the count; an export check never does. Nothing in
+//! the app calls this yet (items.id=971 adds the command).
 //!
-//! ONE AT A TIME, so a parallel submit cannot pass the lock check before the
-//! last one's row is written. This does not serialise it against a sign-in or a
-//! credential change at the same moment: that is 632's.
+//! ONE AT A TIME: a second export submit is refused as Busy, and
+//! lockout::attempt_gate makes it wait its turn behind a sign-in or a
+//! credential change.
 //!
 //! NO PASSWORD IS STORED, LOGGED OR PUT IN AN ERROR. This module prints
 //! nothing, and its errors carry nothing.
@@ -28,6 +25,7 @@ use std::future::Future;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::auth::lockout;
 use crate::auth::password_policy::{self, PasswordPolicyError};
 use crate::auth::registry::KeyRegistry;
 use crate::auth::user_store;
@@ -52,7 +50,7 @@ pub enum ExportPasswordError {
     #[error("the file needs a different password from the account")]
     SameAsAccount,
     #[error("the account is locked for now")]
-    AccountLocked,
+    AccountLocked { retry_after_secs: u32 },
     #[error("a change to the account's password or recovery phrase is not finished")]
     RotationInProgress,
     /// A lock, sign-out, new sign-in or cancel happened during the check. The
@@ -129,7 +127,9 @@ async fn is_account_password(
         .await
         .map_err(|_| ExportPasswordError::Internal)?
         .ok_or(ExportPasswordError::Internal)?;
-    match verify_password(pool, user_id, &user.display_name, password).await {
+    // Held until the attempt is counted, either way.
+    let gate = lockout::attempt_gate().await;
+    match verify_password(&gate, pool, user_id, &user.display_name, password).await {
         // It opens the account: the same password, whichever data key it gives
         // (a key other than this session's means the account was rotated
         // elsewhere, and the password still signs in). The key is dropped at
@@ -145,7 +145,9 @@ async fn is_account_password(
         // A different password. verify_password has recorded the attempt, and
         // answers Internal instead when it cannot.
         Err(KeyRotationError::InvalidCredentials) => Ok(false),
-        Err(KeyRotationError::AccountLocked) => Err(ExportPasswordError::AccountLocked),
+        Err(KeyRotationError::AccountLocked { retry_after_secs }) => {
+            Err(ExportPasswordError::AccountLocked { retry_after_secs })
+        }
         Err(KeyRotationError::RotationInProgress) => Err(ExportPasswordError::RotationInProgress),
         Err(_) => Err(ExportPasswordError::Internal),
     }

@@ -603,6 +603,16 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/shared_048.sql"),
     },
     SchemaFile {
+        prefix: "shared",
+        version: 49,
+        sql: include_str!("../../schema/shared_049.sql"),
+    },
+    SchemaFile {
+        prefix: "shared",
+        version: 50,
+        sql: include_str!("../../schema/shared_050.sql"),
+    },
+    SchemaFile {
         prefix: "tier3_cookies",
         version: 1,
         sql: include_str!("../../schema/tier3_cookies_001.sql"),
@@ -2518,7 +2528,7 @@ mod tests {
             .await
             .expect("shared migration chain must apply cleanly on a fresh db");
         assert_eq!(
-            applied, 48,
+            applied, 50,
             "expected all forty-eight shared schema versions to apply"
         );
 
@@ -2526,7 +2536,7 @@ mod tests {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 48);
+        assert_eq!(version.0, 50);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3095,8 +3105,8 @@ mod tests {
             .expect("drift-healing run must succeed");
 
         assert_eq!(
-            applied, 47,
-            "shared v2 through v48 should count as newly applied from a stale v1 database"
+            applied, 49,
+            "shared v2 through v50 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -4496,7 +4506,7 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=48).collect::<Vec<i64>>());
+        assert_eq!(versions, (1..=50).collect::<Vec<i64>>());
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)

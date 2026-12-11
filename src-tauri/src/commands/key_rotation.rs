@@ -32,30 +32,31 @@
 // and wrong phrase are the same code (InvalidCredentials), and so is an
 // unknown account.
 //
-// FAILED ATTEMPTS: a wrong old password or wrong phrase is recorded in
-// auth_failures exactly as login records one (record_failed_attempt), behind
-// the same is_locked_out check, and nothing is cleared on success. Whether
-// recovery-phrase failures should share the password counter is for items.id=632.
+// FAILED ATTEMPTS AND THE LOCKOUT (items.id=632; auth::lockout): a wrong
+// PASSWORD is counted exactly as login counts one and is refused while the name
+// is locked (account_locked, with the seconds left). A wrong recovery PHRASE is
+// recorded as history for an existing account, never counted, and a lock never
+// blocks the phrase: a 256-bit phrase cannot be guessed, and the lock must not
+// keep the owner from recovering. A successful restore or cancel BY PHRASE
+// resets the password lock; nothing else here does.
 //
 // CANCEL (items.id=771, decisions.id=895 point 5): an interrupted rotation that
 // is not yet promoted can be undone from the login screen with the NEW password
 // or the recovery phrase (the credentials that reach the staged new key). Unknown
 // account, an account with nothing pending, and a wrong credential all answer
-// InvalidCredentials; the last two each record one failed attempt. A promoted
+// InvalidCredentials; the last two each record one failed attempt (with a
+// password, the unknown account does too). A promoted
 // rotation (state verifying) answers RotationAlreadyComplete, and only after the
 // credential proved right. Cancel never signs in: the account is back on the OLD
 // key and the user signs in with the old password. The old password typed here is
 // simply wrong (login's uncounted "old password" answer would make cancel an
 // oracle for it).
 //
-// TIMING (items.id=807): login's unknown-name path does one Argon2 derivation
-// like a wrong password (items.id=639). Here no Argon2 is involved for either
-// phrase credential (HKDF + X25519 only), so unknown name and wrong words differ
-// by a few SQLite reads and one failure INSERT, milliseconds. For cancel with a
-// PASSWORD the only derivation is a known account WITH a pending rotation
-// (unlock_staged); an unknown name and a known account with nothing pending are
-// both fast and look the same. That one slow case is deliberately left (the
-// call site in cancel_pending says why).
+// TIMING (items.id=807, 632): by PHRASE no Argon2 is involved (HKDF + X25519
+// only), so unknown name and wrong words differ by a few SQLite reads and one
+// INSERT, milliseconds. Cancel with a PASSWORD costs one derivation whatever the
+// answer, locked included. login's pending-rotation path still shows the
+// "mid-rotation" state by costing a second derivation for the old password.
 //
 // NEW-PHRASE ORDER (decided with the plan, differs from AUTH 4.0's listing):
 // the new words are generated and SHOWN first (begin), the user re-enters
@@ -92,11 +93,14 @@ use crate::auth::key_rotation::{
     self, ProgressEvent, ProgressSink, ResumeOutcome, RotationEnv, RotationError, RotationRequest,
     StagedCredential, StagedUnlockError,
 };
+use crate::auth::lockout::{self, AttemptGuard, FailureKind, LockKey};
 use crate::auth::password_policy::{self, PasswordPolicyError};
 use crate::auth::registry::{GroupKeyRegistry, KeyRegistry, NewPhraseSlot};
 use crate::auth::user_store;
 use crate::auth::writer_gate::{self, DrainError, DrainGuard, GateError};
-use crate::commands::auth::{is_locked_out, record_failed_attempt};
+use crate::commands::auth::{
+    dummy_derivation, record_failed_attempt, reset_lockout, unknown_name_key,
+};
 use crate::provider_credentials::session::ConnectSessions;
 use crate::task_progress::{emit_progress, TaskProgressPayload};
 
@@ -114,7 +118,10 @@ pub enum KeyRotationError {
     /// Wrong old password, wrong recovery phrase, or an unknown account. One
     /// code for all three.
     InvalidCredentials,
-    AccountLocked,
+    /// Too many wrong passwords. Nothing was checked.
+    AccountLocked {
+        retry_after_secs: u32,
+    },
     NewPasswordEmpty,
     /// Fewer than 15 characters (decisions.id=858; counted in Unicode code
     /// points after NFKC, see auth::password_policy).
@@ -383,16 +390,19 @@ fn check_new_password(password: &str) -> Result<(), KeyRotationError> {
 /// moving_day::export_password (items.id=966), which records the matching case
 /// itself.
 pub(crate) async fn verify_password(
+    _gate: &AttemptGuard,
     pool: &sqlx::SqlitePool,
     user_id: &str,
     display_name: &str,
     password: &str,
 ) -> Result<data_key::SecretBytes, KeyRotationError> {
-    if is_locked_out(pool, display_name)
+    // Before the derivation: the account is already known here, so there is
+    // nothing for the timing to reveal.
+    if let Some(retry_after_secs) = lockout::remaining_secs(pool, &LockKey::account(display_name))
         .await
         .map_err(|e| internal("lockout check", e))?
     {
-        return Err(KeyRotationError::AccountLocked);
+        return Err(KeyRotationError::AccountLocked { retry_after_secs });
     }
     let state = user_store::get_key_wrapper_state(pool, user_id)
         .await
@@ -438,7 +448,8 @@ async fn authorise_session_change(
         .await
         .map_err(|e| internal("user", e))?
         .ok_or_else(|| internal("user", "resident account has no row"))?;
-    let dek = verify_password(pool, &resident.user_id, &user.display_name, password).await?;
+    let gate = lockout::attempt_gate().await;
+    let dek = verify_password(&gate, pool, &resident.user_id, &user.display_name, password).await?;
     if *dek != resident.data_key {
         // The password opens a different key than this session holds: the
         // account was rotated elsewhere.
@@ -888,6 +899,25 @@ async fn confirm_new_recovery_phrase_inner(
 }
 
 // ---------------------------------------------------------------------------
+// Lockout helpers
+// ---------------------------------------------------------------------------
+
+async fn refuse_if_locked(pool: &sqlx::SqlitePool, key: &LockKey) -> Result<(), KeyRotationError> {
+    match lockout::remaining_secs(pool, key)
+        .await
+        .map_err(|e| internal("lockout check", e))?
+    {
+        Some(retry_after_secs) => Err(KeyRotationError::AccountLocked { retry_after_secs }),
+        None => Ok(()),
+    }
+}
+
+/// History only: a wrong phrase never counts toward a lock.
+async fn record_wrong_phrase(pool: &sqlx::SqlitePool, display_name: &str) -> Result<(), String> {
+    lockout::record_failure(pool, &LockKey::account(display_name), FailureKind::Phrase).await
+}
+
+// ---------------------------------------------------------------------------
 // Restore from the recovery phrase
 // ---------------------------------------------------------------------------
 
@@ -975,28 +1005,19 @@ async fn restore_inner(
     let entropy = data_key::entropy_from_mnemonic(&normalise_phrase(&phrase))
         .map_err(|_| KeyRotationError::PhraseInvalid)?;
     // Unknown account and wrong words must look the same. No Argon2 on either
-    // side here, so the gap is milliseconds (items.id=807).
-    //
-    // <<< SEAM (items.id=632): lockout for names with no account goes here,
-    // before the return -- is_locked_out, then record_failed_attempt, so an
-    // unknown name is counted and locked exactly like a known one. >>>
+    // side here, so the gap is milliseconds (items.id=807). No lock check: the
+    // password lock never blocks the phrase.
     let user = user_store::find_user_by_display_name(pool, &display_name)
         .await
         .map_err(|e| internal("user", e))?
         .ok_or(KeyRotationError::InvalidCredentials)?;
-    if is_locked_out(pool, &display_name)
-        .await
-        .map_err(|e| internal("lockout check", e))?
-    {
-        return Err(KeyRotationError::AccountLocked);
-    }
     let state = user_store::get_key_wrapper_state(pool, &user.id)
         .await
         .map_err(|e| internal("wrapper", e))?
         .ok_or_else(|| internal("wrapper", "missing"))?;
 
     let wrong = || async {
-        record_failed_attempt(pool, &display_name)
+        record_wrong_phrase(pool, &display_name)
             .await
             .map_err(|e| internal("failure bookkeeping", e))?;
         Err::<(), _>(KeyRotationError::InvalidCredentials)
@@ -1057,6 +1078,9 @@ async fn restore_inner(
         )
         .await;
         end.note(&user.id, &outcome, LockReason::PasswordChanged);
+        if outcome.is_ok() {
+            reset_lockout(pool, &display_name).await;
+        }
         return outcome.map(drop).map_err(|e| code_for(&e));
     }
 
@@ -1090,7 +1114,10 @@ async fn restore_inner(
     .await;
     end.note(&user.id, &outcome, LockReason::PasswordChanged);
     match outcome {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            reset_lockout(pool, &display_name).await;
+            Ok(())
+        }
         // A forged seal unseals to a key that opens nothing real. ONLY a
         // failure to open integration_keys.db (the database every account has
         // and the first one tried) says the recovered key is not the account's:
@@ -1126,27 +1153,39 @@ async fn cancel_pending(
     display_name: &str,
     with: CancelWith<'_>,
 ) -> Result<(), KeyRotationError> {
-    // Unknown account and wrong credential must look the same.
-    //
-    // No derivation for an unknown name, on purpose (items.id=807). The only
-    // Argon2 in cancel is unlock_staged's Password arm, reached only by a known
-    // account with a pending rotation; a known account with nothing pending
-    // (below) is as fast as an unknown name, so an unknown name matches the
-    // common known case. Deriving here would not hide the slow case anyway:
-    // login's pending-rotation path shows the same "mid-rotation" state.
-    //
-    // <<< SEAM (items.id=632): lockout for names with no account goes here,
-    // before the return -- is_locked_out, then record_failed_attempt, so an
-    // unknown name is counted and locked exactly like a known one. >>>
-    let user = user_store::find_user_by_display_name(pool, display_name)
+    // Unknown account and wrong credential must look the same. A password is
+    // an attempt like a sign-in: one at a time, counted, locked, and one
+    // derivation whatever the answer. A phrase is never counted or blocked.
+    let password = match &with {
+        CancelWith::Password(password) => Some(*password),
+        CancelWith::Phrase(_) => None,
+    };
+    let gate = match password {
+        Some(_) => Some(lockout::attempt_gate().await),
+        None => None,
+    };
+    let Some(user) = user_store::find_user_by_display_name(pool, display_name)
         .await
         .map_err(|e| internal("user", e))?
-        .ok_or(KeyRotationError::InvalidCredentials)?;
-    if is_locked_out(pool, display_name)
-        .await
-        .map_err(|e| internal("lockout check", e))?
-    {
-        return Err(KeyRotationError::AccountLocked);
+    else {
+        if password.is_some() {
+            let key = unknown_name_key(pool, display_name)
+                .await
+                .map_err(|e| internal("name key", e))?;
+            refuse_if_locked(pool, &key).await?;
+            lockout::record_failure(pool, &key, FailureKind::Password)
+                .await
+                .map_err(|e| internal("failure bookkeeping", e))?;
+        }
+        return Err(KeyRotationError::InvalidCredentials);
+    };
+    if let Some(password) = password {
+        if let Err(locked) = refuse_if_locked(pool, &LockKey::account(display_name)).await {
+            dummy_derivation(password)
+                .await
+                .map_err(|e| internal("kdf", e))?;
+            return Err(locked);
+        }
     }
     let state = user_store::get_key_wrapper_state(pool, &user.id)
         .await
@@ -1154,14 +1193,21 @@ async fn cancel_pending(
         .ok_or_else(|| internal("wrapper", "missing"))?;
 
     let wrong = || async {
-        record_failed_attempt(pool, display_name)
-            .await
-            .map_err(|e| internal("failure bookkeeping", e))?;
+        match password {
+            Some(_) => record_failed_attempt(pool, display_name).await,
+            None => record_wrong_phrase(pool, display_name).await,
+        }
+        .map_err(|e| internal("failure bookkeeping", e))?;
         Err::<(), _>(KeyRotationError::InvalidCredentials)
     };
 
     // Nothing to cancel is answered as a wrong credential, and counted as one.
     if state.pending_rotation.is_none() {
+        if let Some(password) = password {
+            dummy_derivation(password)
+                .await
+                .map_err(|e| internal("kdf", e))?;
+        }
         return wrong().await;
     }
     let pending = user_store::get_pending_rotation(pool, &user.id)
@@ -1178,12 +1224,18 @@ async fn cancel_pending(
         Err(StagedUnlockError::WrongCredential) => return wrong().await,
         Err(e) => return Err(code_for_unlock(&e)),
     };
+    drop(gate);
 
     // No session and no drain: cancel is an unlock-time path with no writers
     // (items.id=778 leaves it alone).
     let env = env_for(pool, &user.id, false, None);
     match key_rotation::cancel_rotation(&env, &pending, unlock.new_dek.clone()).await {
-        Ok(ResumeOutcome::RolledBack) => Ok(()),
+        Ok(ResumeOutcome::RolledBack) => {
+            if password.is_none() {
+                reset_lockout(pool, display_name).await;
+            }
+            Ok(())
+        }
         Ok(ResumeOutcome::Completed(_)) => Err(internal("cancel", "reported a completed rotation")),
         Err(e) => Err(code_for(&e)),
     }
@@ -2933,7 +2985,8 @@ mod tests {
         );
         assert_eq!(h.failures().await, 2);
 
-        // Unknown account: the same answer, no account to count against.
+        // Unknown account: the same answer. A password is counted (under a value
+        // derived from the name, items.id=632); a phrase writes nothing.
         assert_eq!(
             h.cancel_password("Nobody", NEW_PASSWORD).await.unwrap_err(),
             KeyRotationError::InvalidCredentials
@@ -2942,7 +2995,7 @@ mod tests {
             h.cancel_phrase("Nobody", &words).await.unwrap_err(),
             KeyRotationError::InvalidCredentials
         );
-        assert_eq!(h.failures().await, 2);
+        assert_eq!(h.failures().await, 3);
 
         // And the same answer an account WITH a pending rotation gives a wrong
         // credential.
@@ -2953,7 +3006,7 @@ mod tests {
             h.cancel_password("Alice", "not it").await.unwrap_err(),
             KeyRotationError::InvalidCredentials
         );
-        assert_eq!(h.failures().await, 3);
+        assert_eq!(h.failures().await, 4);
 
         // Words that are not a phrase say so and say nothing about any account.
         for name in ["Alice", "Nobody"] {
@@ -2962,7 +3015,7 @@ mod tests {
                 KeyRotationError::PhraseInvalid
             );
         }
-        assert_eq!(h.failures().await, 3);
+        assert_eq!(h.failures().await, 4);
         assert!(user_store::get_pending_rotation(&h.pool(), &user_id)
             .await
             .unwrap()
@@ -3199,5 +3252,110 @@ mod tests {
         ])
         .unwrap();
         assert!(!all.contains("mnemonic"));
+    }
+
+    // -- lockout (items.id=632) ---------------------------------------------
+
+    async fn lock_alice(h: &Harness) {
+        for _ in 0..5 {
+            h.login("not the password").await.unwrap_err();
+        }
+        assert!(h
+            .login(PASSWORD)
+            .await
+            .unwrap_err()
+            .starts_with("account_locked:"));
+    }
+
+    fn is_locked(result: Result<(), KeyRotationError>) -> bool {
+        matches!(
+            result,
+            Err(KeyRotationError::AccountLocked {
+                retry_after_secs: 1..=300
+            })
+        )
+    }
+
+    #[tokio::test]
+    async fn wrong_current_passwords_lock_a_credential_change() {
+        let h = Harness::new().await;
+        h.account().await;
+        for _ in 0..5 {
+            assert_eq!(
+                h.change_password("not the password", NEW_PASSWORD).await,
+                Err(KeyRotationError::InvalidCredentials)
+            );
+        }
+        assert!(is_locked(h.change_password(PASSWORD, NEW_PASSWORD).await));
+        // The open session carries on.
+        assert!(h.registry().user_id().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_phrase_restores_through_a_lock_and_clears_it() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        h.restart().await;
+        lock_alice(&h).await;
+        h.restore(&words, NEW_PASSWORD).await.unwrap();
+        h.login(NEW_PASSWORD).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrong_phrases_are_history_and_never_lock() {
+        let h = Harness::new().await;
+        h.account().await;
+        h.restart().await;
+        let wrong = data_key::create_account_key_material("someone-else", &[1u8; 32])
+            .unwrap()
+            .recovery_entropy;
+        let wrong = data_key::mnemonic_from_entropy(&wrong).unwrap();
+        for _ in 0..7 {
+            assert_eq!(
+                h.restore(&wrong, NEW_PASSWORD).await,
+                Err(KeyRotationError::InvalidCredentials)
+            );
+        }
+        let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM auth_failures")
+            .fetch_all(&*h.pool())
+            .await
+            .unwrap();
+        assert_eq!(kinds, vec!["phrase"; 7]);
+        h.login(PASSWORD).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_with_a_password_locks_a_known_and_an_unknown_name_alike() {
+        let h = Harness::new().await;
+        h.account().await;
+        h.restart().await;
+        // Alice has nothing pending; Nobody does not exist.
+        for name in ["Alice", "Nobody"] {
+            for _ in 0..5 {
+                assert_eq!(
+                    h.cancel_password(name, "not the password").await,
+                    Err(KeyRotationError::InvalidCredentials),
+                    "{name}"
+                );
+            }
+            assert!(
+                is_locked(h.cancel_password(name, "not the password").await),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_with_the_phrase_works_through_a_lock_and_clears_it() {
+        let h = Harness::new().await;
+        let c = interrupted_account(&h, Interrupted::InProgress).await;
+        for _ in 0..5 {
+            h.cancel_password("Alice", "not the password")
+                .await
+                .unwrap_err();
+        }
+        assert!(is_locked(h.cancel_password("Alice", NEW_PASSWORD).await));
+        h.cancel_phrase("Alice", &c.words).await.unwrap();
+        h.login(PASSWORD).await.unwrap();
     }
 }

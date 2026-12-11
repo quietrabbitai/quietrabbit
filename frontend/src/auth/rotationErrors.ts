@@ -31,7 +31,7 @@ export type RotationErrorContext =
 export interface RotationErrorMessage {
   /** Leaf name under `auth.rotationErrors.` in en.json. */
   suffix: string
-  /** Interpolation params for that string (counts and sizes only). */
+  /** Interpolation params for that string (counts, sizes and minutes only). */
   params?: Record<string, number>
 }
 
@@ -85,6 +85,11 @@ const OVERRIDES: Record<RotationErrorContext, Partial<Record<RotationErrorCode, 
   cancel: { invalid_credentials: 'cancelInvalidCredentials' },
 }
 
+/** Whole minutes to show for a lock, rounded up and never zero. */
+export function lockedMinutes(retryAfterSecs: number): number {
+  return Math.max(1, Math.ceil(retryAfterSecs / 60))
+}
+
 /** The i18n suffix and params for an error on a given screen. */
 export function rotationErrorMessage(
   error: KeyRotationError,
@@ -92,6 +97,8 @@ export function rotationErrorMessage(
 ): RotationErrorMessage {
   const suffix = OVERRIDES[context][error.code] ?? BASE[error.code]
   switch (error.code) {
+    case 'account_locked':
+      return { suffix, params: { count: lockedMinutes(error.retry_after_secs) } }
     case 'active_runs':
       return { suffix, params: { count: error.count } }
     case 'insufficient_space':
@@ -156,19 +163,28 @@ export type LoginProblem =
   | 'other'
 
 // The strings below are the backend's, from commands/auth.rs: the three
-// LOGIN_ROTATION_* constants, the unwrap failure, the lockout answer and
-// LEGACY_ACCOUNT_MESSAGE. Matched exactly; a changed backend string falls into
-// 'other' and is shown as-is, never mis-classified.
+// LOGIN_ROTATION_* constants, the unwrap failure and LEGACY_ACCOUNT_MESSAGE.
+// Matched exactly; a changed backend string falls into 'other' and is shown
+// as-is, never mis-classified. The lockout answer carries a number and is
+// matched by LOGIN_LOCKED (LOGIN_ACCOUNT_LOCKED_PREFIX in commands/auth.rs).
 const LOGIN_STRINGS: Record<string, LoginProblem> = {
   rotation_interrupted: 'interrupted',
   rotation_rolled_back: 'rolledBack',
   rotation_resume_failed: 'resumeFailed',
-  'account locked, try again later': 'locked',
   'invalid credentials': 'invalidCredentials',
   "This account was created before the data-key format and can't be opened": 'legacyAccount',
 }
 
+const LOGIN_LOCKED = /^account_locked:(\d+)$/
+
+/** Interpolation params for a login error, or undefined when it has none. */
+export function loginErrorParams(message: string): Record<string, number> | undefined {
+  const locked = LOGIN_LOCKED.exec(message)
+  return locked ? { count: lockedMinutes(Number(locked[1])) } : undefined
+}
+
 export function classifyLoginError(message: string): LoginProblem {
+  if (LOGIN_LOCKED.test(message)) return 'locked'
   return Object.hasOwn(LOGIN_STRINGS, message) ? LOGIN_STRINGS[message] : 'other'
 }
 

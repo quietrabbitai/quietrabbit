@@ -17,6 +17,8 @@ import {
   allLoginErrorSuffixes,
   allRotationErrorSuffixes,
   classifyLoginError,
+  lockedMinutes,
+  loginErrorParams,
   loginErrorSuffix,
   requiresSignOut,
   rotationErrorMessage,
@@ -78,8 +80,20 @@ assert.equal(rotationErrorMessage({ code: 'invalid_credentials' }, 'cancel').suf
 assert.equal(rotationErrorMessage({ code: 'invalid_credentials' }, 'login').suffix, 'invalidCredentials')
 assert.ok(!/old password/i.test(copy.cancelInvalidCredentials ?? ''))
 
-// account_locked makes no promise about how long.
-assert.ok(!/\d|minute|hour|second|day/i.test(copy.accountLocked ?? ''), 'no duration promised')
+// account_locked says how long, in whole minutes rounded up.
+assert.equal(lockedMinutes(1), 1)
+assert.equal(lockedMinutes(60), 1)
+assert.equal(lockedMinutes(61), 2)
+assert.equal(lockedMinutes(3600), 60)
+assert.equal(lockedMinutes(0), 1)
+assert.deepEqual(
+  rotationErrorMessage({ code: 'account_locked', retry_after_secs: 299 }, 'cancel'),
+  { suffix: 'accountLocked', params: { count: 5 } },
+)
+for (const strings of [copy, loginCopy]) {
+  assert.match(strings.accountLocked_one ?? '', /\{\{count\}\} minute\./)
+  assert.match(strings.accountLocked_other ?? '', /\{\{count\}\} minutes\./)
+}
 // The four called out cases name their cause.
 assert.match(copy.activeRuns_one ?? '', /task/)
 assert.match(copy.insufficientSpace ?? '', /disk space/)
@@ -98,7 +112,11 @@ assert.equal(requiresSignOut('invalid_credentials'), false)
 assert.equal(classifyLoginError('rotation_interrupted'), 'interrupted')
 assert.equal(classifyLoginError('rotation_rolled_back'), 'rolledBack')
 assert.equal(classifyLoginError('rotation_resume_failed'), 'resumeFailed')
-assert.equal(classifyLoginError('account locked, try again later'), 'locked')
+assert.equal(classifyLoginError('account_locked:600'), 'locked')
+assert.deepEqual(loginErrorParams('account_locked:601'), { count: 11 })
+assert.equal(loginErrorParams('invalid credentials'), undefined)
+assert.equal(classifyLoginError('account_locked:'), 'other')
+assert.equal(classifyLoginError('account_locked:12x'), 'other')
 assert.equal(classifyLoginError('invalid credentials'), 'invalidCredentials')
 assert.equal(
   classifyLoginError("This account was created before the data-key format and can't be opened"),
@@ -114,12 +132,15 @@ assert.equal(classifyLoginError('__proto__'), 'other')
 assert.equal(loginErrorSuffix('interrupted'), null, 'opens its own screen')
 assert.equal(loginErrorSuffix('other'), null, 'shows the raw message')
 for (const suffix of allLoginErrorSuffixes()) {
-  assert.equal(typeof loginCopy[suffix], 'string', `en.json auth.loginErrors.${suffix} is missing`)
+  const present =
+    typeof loginCopy[suffix] === 'string' ||
+    (typeof loginCopy[`${suffix}_one`] === 'string' && typeof loginCopy[`${suffix}_other`] === 'string')
+  assert.ok(present, `en.json auth.loginErrors.${suffix} is missing`)
 }
 for (const key of Object.keys(loginCopy)) {
-  assert.ok(allLoginErrorSuffixes().includes(key), `en.json auth.loginErrors.${key} is not returned by rotationErrors.ts`)
+  const suffix = key.replace(/_(one|other)$/, '')
+  assert.ok(allLoginErrorSuffixes().includes(suffix), `en.json auth.loginErrors.${key} is not returned by rotationErrors.ts`)
 }
 assert.equal(loginCopy.rolledBack, 'Nothing was changed. Your old password still works.')
-assert.ok(!/\d|minute|hour|second|day/i.test(loginCopy.accountLocked ?? ''), 'no duration promised')
 
 console.log('rotationErrors.test.ts: all assertions passed')

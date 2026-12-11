@@ -14,7 +14,9 @@
 // CLASSES
 //   Login          read to show the login list and check a password: users
 //                  (display name for the login list, role, idle timeout) and
-//                  the failure and lockout bookkeeping keyed by display name.
+//                  the failure and lockout bookkeeping, keyed by an account's
+//                  display name or, for a typed name with no account, by an
+//                  Argon2id value of it (never the name as typed).
 //   KeyMaterial    key-derivation salts and parameters, the password wrap and
 //                  recovery seal (ciphertext and public values only), the
 //                  re-key state machine (wrapped keys; rel_path holds paths
@@ -65,19 +67,33 @@ pub struct ResidualTable {
 
 pub const RESIDUAL_SHARED_SCHEMA: &[ResidualTable] = &[
     // ip_address is plaintext in this table (and in auth_sessions, with
-    // user_agent). No current writer fills it: the failure insert at
-    // commands/auth.rs records the display name and the time only. If one ever
+    // user_agent). No current writer fills it: the failure insert
+    // (auth/lockout.rs) records the key, the time and the kind only. If one ever
     // does, the address of a failed login is readable from disk without the
     // password, so that is a decision for items.id=662's list, not a default.
     ResidualTable {
         name: "auth_failures",
         class: ResidualClass::Login,
-        columns: &["id", "display_name", "attempted_at", "ip_address"],
+        columns: &["id", "display_name", "attempted_at", "ip_address", "kind"],
     },
     ResidualTable {
         name: "auth_lockouts",
         class: ResidualClass::Login,
-        columns: &["display_name", "locked_until", "failure_count", "locked_at"],
+        columns: &[
+            "display_name",
+            "locked_until",
+            "failure_count",
+            "locked_at",
+            "lock_level",
+            "counted_from",
+        ],
+    },
+    // items.id=632: salts the Argon2id value a name with no account is filed
+    // under in the two tables above. Random per install.
+    ResidualTable {
+        name: "auth_name_salt",
+        class: ResidualClass::KeyMaterial,
+        columns: &["id", "salt"],
     },
     ResidualTable {
         name: "users",

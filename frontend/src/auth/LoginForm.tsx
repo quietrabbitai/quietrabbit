@@ -29,7 +29,12 @@ import { finishSignIn } from './finishSignIn'
 import { InterruptedChangeScreen } from './InterruptedChangeScreen'
 import { PasswordField } from './PasswordField'
 import { RestoreAccessForm } from './RestoreAccessForm'
-import { classifyLoginError, loginErrorSuffix, type LoginProblem } from './rotationErrors'
+import {
+  classifyLoginError,
+  loginErrorParams,
+  loginErrorSuffix,
+  type LoginProblem,
+} from './rotationErrors'
 import { beginRotationTask } from './rotationTask'
 
 export interface LoginFormProps {
@@ -186,7 +191,9 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
 
       {failureView &&
         (failureView.suffix !== null ? (
-          <p role="alert">{t(`auth.loginErrors.${failureView.suffix}`)}</p>
+          <p role="alert">
+            {t(`auth.loginErrors.${failureView.suffix}`, loginErrorParams(failureView.message))}
+          </p>
         ) : (
           <p role="alert">{t('auth.loginError', { message: failureView.message })}</p>
         ))}

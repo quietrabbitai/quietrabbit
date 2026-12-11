@@ -131,6 +131,14 @@ impl Env {
         names.len() as i64
     }
 
+    /// For a test of something else that submits more than five times.
+    async fn lockout_off(&self) {
+        self.sql(
+            "UPDATE instance_config SET value = 'disabled' WHERE key = 'auth_lockout_enabled'",
+        )
+        .await;
+    }
+
     async fn sql(&self, statement: &str) {
         sqlx::query(statement).execute(&self.pool).await.unwrap();
     }
@@ -219,6 +227,7 @@ async fn a_password_that_opens_the_account_is_the_same_whatever_key_the_session_
 #[tokio::test]
 async fn every_answered_submit_writes_one_row() {
     let env = Env::new().await;
+    env.lockout_off().await;
     let mut expected = 0;
     for password in [
         FILE_PW, ACCOUNT_PW, OTHER_PW, ACCOUNT_PW, ACCOUNT_PW, FILE_PW,
@@ -279,14 +288,11 @@ async fn no_answer_means_no_row_and_nothing_held() {
     assert!(!env.holding());
 }
 
-/// With the lockout switched on (what items.id=632 will do) a locked account is
-/// refused before any derivation: the derivation here is broken, so reaching it
-/// would answer Internal.
+/// A locked account is refused before any derivation: the derivation here is
+/// broken, so reaching it would answer Internal.
 #[tokio::test]
 async fn a_locked_account_is_refused_before_any_derivation() {
     let env = Env::new().await;
-    env.sql("UPDATE instance_config SET value = 'enabled' WHERE key = 'auth_lockout_enabled'")
-        .await;
     env.sql(
         "INSERT INTO auth_lockouts (display_name, locked_until, failure_count, locked_at)
          VALUES ('Exporter', '2999-01-01T00:00:00+00:00', 5, '2026-01-01T00:00:00+00:00')",
@@ -294,13 +300,37 @@ async fn a_locked_account_is_refused_before_any_derivation() {
     .await;
     env.sql("UPDATE user_salts SET kdf_iterations = 0").await;
     for password in [FILE_PW, ACCOUNT_PW] {
-        assert_eq!(
+        assert!(matches!(
             env.submit(password).await,
-            Err(ExportPasswordError::AccountLocked)
-        );
+            Err(ExportPasswordError::AccountLocked { .. })
+        ));
     }
     assert_eq!(env.attempts().await, 0);
     assert!(!env.holding());
+}
+
+/// Five submits lock the account, the one that matched it included
+/// (items.id=632 rider 3), and the next answers before deriving.
+#[tokio::test]
+async fn every_export_row_counts_toward_the_lock_a_match_included() {
+    let env = Env::new().await;
+    for _ in 0..4 {
+        assert_eq!(env.submit(FILE_PW).await, Ok(()));
+    }
+    assert_eq!(
+        env.submit(ACCOUNT_PW).await,
+        Err(ExportPasswordError::SameAsAccount)
+    );
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM auth_failures")
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(kinds, vec!["password"; 5]);
+    assert!(matches!(
+        env.submit(FILE_PW).await,
+        Err(ExportPasswordError::AccountLocked { .. })
+    ));
+    assert_eq!(env.attempts().await, 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +558,7 @@ impl Env {
 #[tokio::test]
 async fn every_ending_empties_the_slot_and_ends_a_taken_password() {
     let env = Env::new().await;
+    env.lockout_off().await;
     for how in ENDINGS {
         // Still held: it goes.
         assert_eq!(env.submit(FILE_PW).await, Ok(()), "{how:?}");
@@ -577,6 +608,7 @@ async fn a_later_submit_ends_a_password_already_taken() {
 #[tokio::test]
 async fn an_ending_during_the_check_gives_no_answer_and_holds_nothing() {
     let env = Env::new().await;
+    env.lockout_off().await;
     let mut counted = 0;
     for how in ENDINGS {
         for password in [FILE_PW, ACCOUNT_PW] {
@@ -731,8 +763,9 @@ fn nothing_that_touches_the_password_prints_or_can_be_printed() {
     for forbidden in ["Debug", "Clone", "Serialize", "Display"] {
         assert!(!slot.contains(forbidden), "slot: {forbidden}");
     }
-    // In the check, the only derive is the error's, which holds no data.
+    // In the check, the only derive is the error's, which holds nothing but the
+    // seconds left on a lock.
     assert_eq!(check.matches("#[derive(").count(), 1);
     assert!(check.contains("#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]\npub enum"));
-    assert_eq!(std::mem::size_of::<ExportPasswordError>(), 1);
+    assert_eq!(std::mem::size_of::<ExportPasswordError>(), 8);
 }

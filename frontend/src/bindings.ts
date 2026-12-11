@@ -1939,7 +1939,9 @@ export type KeyRotationError =
  *  Wrong old password, wrong recovery phrase, or an unknown account. One
  *  code for all three.
  */
-{ code: "invalid_credentials" } | { code: "account_locked" } | { code: "new_password_empty" } | 
+{ code: "invalid_credentials" } | 
+/**  Too many wrong passwords. Nothing was checked. */
+{ code: "account_locked"; retry_after_secs: number } | { code: "new_password_empty" } | 
 /**
  *  Fewer than 15 characters (decisions.id=858; counted in Unicode code
  *  points after NFKC, see auth::password_policy).
