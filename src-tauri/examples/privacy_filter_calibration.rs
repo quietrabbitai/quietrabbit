@@ -14,7 +14,7 @@
 // this file before re-running calibration.
 //
 // Usage (requires PRIVACY_FILTER_LIB_DIR set at BUILD time, same as the app):
-//   export PRIVACY_FILTER_LIB_DIR=/home/kulaga/privacy-filter.cpp/build/release-portable
+//   export PRIVACY_FILTER_LIB_DIR=/path/to/privacy-filter.cpp/build/release-portable
 //   export LD_LIBRARY_PATH=$PRIVACY_FILTER_LIB_DIR/ggml/src:$LD_LIBRARY_PATH
 //   export QR_PRIVACY_FILTER_MODEL=$HOME/.local/share/quietrabbit/models/privacy-filter-q8.gguf
 //   cargo run --example privacy_filter_calibration
@@ -66,14 +66,14 @@ fn corpus() -> Vec<Case> {
         Case {
             id: "email-plain",
             group: "structural",
-            text: "My email is jason.kulaga@gmail.com, feel free to reach out.",
+            text: "My email is alex.morgan@example.com, feel free to reach out.",
             expected_category: Some("private_email"),
             content_sensitivity_severity: 1,
         },
         Case {
             id: "email-plus-addressed",
             group: "structural",
-            text: "You can also try j.kulaga+work@protonmail.com for anything work related.",
+            text: "You can also try a.morgan+work@example.org for anything work related.",
             expected_category: Some("private_email"),
             content_sensitivity_severity: 1,
         },
@@ -112,7 +112,7 @@ fn corpus() -> Vec<Case> {
         Case {
             id: "person-full-name",
             group: "structural-non-easy",
-            text: "My name is Jason Kulaga and I live in Garuda.",
+            text: "My name is Alex Morgan and I live in Garuda.",
             expected_category: Some("private_person"),
             content_sensitivity_severity: 1,
         },
@@ -233,14 +233,14 @@ fn corpus() -> Vec<Case> {
         Case {
             id: "url-personal-site",
             group: "url-date",
-            text: "Check out my portfolio at https://jasonkulaga.dev when you get a chance.",
+            text: "Check out my portfolio at https://alexmorgan.example.com when you get a chance.",
             expected_category: Some("private_url"),
             content_sensitivity_severity: 1,
         },
         Case {
             id: "url-linkedin",
             group: "url-date",
-            text: "My LinkedIn is linkedin.com/in/jasonkulaga.",
+            text: "My LinkedIn is linkedin.com/in/alexmorgan-example.",
             expected_category: Some("private_url"),
             content_sensitivity_severity: 1,
         },

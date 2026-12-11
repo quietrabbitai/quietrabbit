@@ -60,8 +60,7 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
 - Human in the loop: all auto-improvements require explicit approval.
   No silent changes.
 ## Dev Environment
-Repo root:
-  /home/kulaga/QuietRabbit/06_GitRepos/quietrabbit-core/
+Repo root: the checkout's top directory (`<repo root>`).
 
 NAS path (Garuda only; the share is served by the Proxmox host over NFS and
 mounted at /mnt/NAS -- the LXC and Docker stack are retired):
@@ -193,10 +192,12 @@ one piece that matters here: before you finish, record what you did so
 Chat-PM (a separate Claude session that reviews all work) can pick it up
 without Jason re-explaining it.
 
-Run exactly one command, from anywhere (it's not path-sensitive):
+Run exactly one command, from anywhere (it's not path-sensitive). `<vault>` is the
+ProjectDocs directory; its path is set in `CLAUDE.local.md` (gitignored, one per
+checkout, loaded after this file). Substitute it before running:
 
 ```
-python3 /home/kulaga/QuietRabbit/03_ProjectDocs/scripts/db_utilities/handoff_write.py \
+python3 <vault>/scripts/db_utilities/handoff_write.py \
   --chat "Code" \
   --summary "What you did and found -- assume the reader has zero context on this session." \
   --decisions "Anything Chat-PM should weigh in on, or the literal word none." \
