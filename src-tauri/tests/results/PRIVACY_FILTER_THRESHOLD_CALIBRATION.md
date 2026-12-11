@@ -17,7 +17,7 @@ invokes the live model.
 
 - Harness: [`src-tauri/examples/privacy_filter_calibration.rs`](../../examples/privacy_filter_calibration.rs)
 - Model: `~/.local/share/quietrabbit/models/privacy-filter-q8.gguf`
-- Library: `/home/kulaga/privacy-filter.cpp/build/release-portable` (built per build.rs instructions)
+- Library: `/path/to/privacy-filter.cpp/build/release-portable` (built per build.rs instructions)
 - Threshold param passed to `pf_classify`: `0.0` (all spans returned uncut — mirrors
   how gate3.rs calls it; gate3's own thresholds are applied afterward, not by the model call)
 - Thresholds evaluated (copied from `gate3.rs`, current values as of this run):
@@ -31,6 +31,8 @@ invokes the live model.
   personal history), secret, URL/date, and negative controls (no PII).
 - Full raw run output (table + summary produced directly by the harness):
   [`pf_calibration_raw_20260803.md`](./pf_calibration_raw_20260803.md)
+
+> **Substitution note (items.id=1027, 2026-12-11).** For the public repo, the values in the email-plain, email-plus-addressed, person-full-name, url-personal-site and url-linkedin rows (and the library path in this document) were replaced by hand with placeholders after the run. The run of 2026-08-03 used the original strings. Scores and tiers are unchanged from that run and were not re-measured against the substituted strings.
 
 ### Infrastructure note (not part of the threshold question, but required to get a run at all)
 

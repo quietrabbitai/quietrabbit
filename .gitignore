@@ -46,6 +46,8 @@ src-tauri/resources/ggml-backends/
 # Local Claude Code tooling state (not project source)
 .claude/*
 !.claude/rules/
+# Personal per-checkout instructions (paths); loaded after CLAUDE.md
+CLAUDE.local.md
 
 # The stripped CEF that a Linux release build stages (build.rs, cef_stage.rs)
 src-tauri/resources/cef/
