@@ -50,7 +50,8 @@ shared across Personas. Never exported without your permission.
 **Chat** is where you talk to Quiet Rabbit. Each chat belongs to one Persona and is filed
 into History once its first reply is saved; starting a new chat never deletes the old one.
 **Cloud Chat** is a split-screen view for taking a question to an outside service such as
-Duck.ai, Claude, ChatGPT or Gemini; Quiet Rabbit asks before anything leaves your device.
+Duck.ai, Claude, ChatGPT or Gemini. What you type or paste there goes straight to that
+service, without a check by Quiet Rabbit.
 
 ---
 
@@ -59,7 +60,7 @@ Duck.ai, Claude, ChatGPT or Gemini; Quiet Rabbit asks before anything leaves you
 Quiet Rabbit is a desktop application — download, install, and the interactive
 onboarding handles the rest. No Docker, no server setup, no technical expertise required.
 
-Quiet Rabbit runs its own bundled Ollama on a dedicated local port and never connects to
+Quiet Rabbit runs its own bundled Ollama on a dedicated local port and never uses
 an Ollama you installed yourself, so the two do not conflict. Models you already pulled
 are not shared.
 
@@ -87,7 +88,7 @@ The full Focus list will be published when the first release is ready.
   automatic
 - **You set the ceiling for each Focus** — set a Focus to "Local only" and Quiet Rabbit runs its AI steps on your own hardware
 - **No telemetry** — Quiet Rabbit never sends usage data anywhere
-- **Transparent always** — every action that touches external services asks first
+- **Transparent always** — When the privacy filter spots something personal in what Quiet Rabbit is about to send, you decide what happens to it.
 
 ---
 
@@ -103,12 +104,20 @@ Quiet Rabbit is built around one idea: your AI should fit your life, not the oth
 
 ## License
 
-Business Source License 1.1 — free for personal use (≤5 household users).
-Commercial use requires a license. Contact: hello@quietrabbit.ai
+Quiet Rabbit is source-available under the Business Source License 1.1 (SPDX: `BUSL-1.1`).
+The Licensed Work is (c) 2026 Jason Kulaga.
 
-After four years each version converts to Apache 2.0.
+You may use it in production for free if no more than five people in total use it, all
+members of one household (counted across all of the household's installations), and it is
+not used in or for the benefit of a for-profit business. An individual's self-employed work
+with no employees, including work for clients, does not count as for the benefit of a
+for-profit business. Any other production use needs a commercial license: see
+[COMMERCIAL.md](COMMERCIAL.md) or contact hello@quietrabbit.ai.
 
-See LICENSE for full terms.
+Each version becomes available under the Apache License, Version 2.0 four years after that
+version is first publicly distributed.
+
+See [LICENSE](LICENSE) for the full terms.
 
 ---
 

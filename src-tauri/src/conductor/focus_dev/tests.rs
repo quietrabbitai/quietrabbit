@@ -543,7 +543,10 @@ fn the_app_bundle_is_unchanged_and_names_no_dev_tool_file() {
         json!({
             "resources/ggml-backends/*": "ggml-backends/",
             "resources/ollama/": "ollama/",
-            "../app/core_artifacts/focuses/*.focus": "core_artifacts/focuses/"
+            "../app/core_artifacts/focuses/*.focus": "core_artifacts/focuses/",
+            // items.id=1044: the licence and the copyright notice.
+            "../LICENSE": "LICENSE",
+            "../packaging/linux/COPYRIGHT": "COPYRIGHT"
         })
     );
     assert_eq!(v["bundle"]["externalBin"], json!(null));

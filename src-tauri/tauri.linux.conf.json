@@ -50,7 +50,8 @@
           "xdg-utils"
         ],
         "files": {
-          "/usr/lib/Quiet Rabbit/apparmor/quietrabbit": "../packaging/linux/apparmor/quietrabbit"
+          "/usr/lib/Quiet Rabbit/apparmor/quietrabbit": "../packaging/linux/apparmor/quietrabbit",
+          "/usr/share/doc/quiet-rabbit/copyright": "../packaging/linux/COPYRIGHT"
         },
         "postInstallScript": "../packaging/linux/deb/postinst",
         "postRemoveScript": "../packaging/linux/deb/postrm"

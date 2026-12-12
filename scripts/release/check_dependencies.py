@@ -33,7 +33,12 @@ library cannot reach. It FAILS on:
 7. anything it cannot read;
 8. in any of the three packages, icon files for the desktop entry's name that
    are not exactly the configuration's PNG icons, byte for byte; in an AppImage,
-   a .DirIcon that is not a relative link to the largest of them (items.id=654).
+   a .DirIcon that is not a relative link to the largest of them (items.id=654);
+9. in any of the three packages, a LICENSE or COPYRIGHT under the resource
+   root that is not the repository's, byte for byte; in the .deb, the same for
+   its usr/share/doc copyright file (items.id=1044).
+
+--config also checks that the configuration ships those files.
 
 --config also checks the icon list itself: every file is there, the PNGs are the
 five sizes, the 256 px one comes first (Tauri embeds the first PNG as the window
@@ -99,6 +104,15 @@ PACKAGING = REPO / "packaging/linux"
 DEB_SCRIPTS = ("postinst", "postrm")
 PROFILE_IN_PACKAGE = "usr/lib/Quiet Rabbit/apparmor/quietrabbit"
 CARGO_MANIFEST = REPO / "src-tauri/Cargo.toml"
+# Where each package carries the licence and the notice (items.id=1044): the
+# path in the package and the repository file it must equal. All three formats
+# get the resource files; the .deb also has Debian's copyright file.
+NOTICE_SOURCE = "packaging/linux/COPYRIGHT"
+LICENCE_FILES = {
+    f"{RESOURCE_ROOT[1:]}/LICENSE": "LICENSE",
+    f"{RESOURCE_ROOT[1:]}/COPYRIGHT": NOTICE_SOURCE,
+}
+DEB_COPYRIGHT = "usr/share/doc/quiet-rabbit/copyright"
 # What Tauri writes into a desktop entry for bundle.category.
 DESKTOP_CATEGORIES = {"Productivity": "Office;"}
 # No package text claims anything about a sandbox, safety or security: the
@@ -500,7 +514,10 @@ def check_script_config(config: dict) -> list[str]:
     wanted = {
         "postInstallScript": "../packaging/linux/deb/postinst",
         "postRemoveScript": "../packaging/linux/deb/postrm",
-        "files": {f"/{PROFILE_IN_PACKAGE}": "../packaging/linux/apparmor/quietrabbit"},
+        "files": {
+            f"/{PROFILE_IN_PACKAGE}": "../packaging/linux/apparmor/quietrabbit",
+            f"/{DEB_COPYRIGHT}": f"../{NOTICE_SOURCE}",
+        },
     }
     problems = []
     for key, value in wanted.items():
@@ -518,6 +535,30 @@ def check_script_config(config: dict) -> list[str]:
             for k, v in files.items()
             if "apparmor" in f"{k} {v}"
         ]
+    return problems
+
+
+# -- the licence and the copyright notice ------------------------------------
+
+
+def check_licence_config(config: dict) -> list[str]:
+    """bundle.resources puts both files in every package (items.id=1044)."""
+    resources = config.get("bundle", {}).get("resources", {})
+    problems = []
+    for packaged, source in LICENCE_FILES.items():
+        key, name = f"../{source}", Path(packaged).name
+        if resources.get(key) != name:
+            problems.append(f"bundle.resources: {key!r} is not shipped as {name!r}")
+    return problems
+
+
+def check_licence_files(tree: Path, kind: str, repo: Path = REPO) -> list[str]:
+    wanted = dict(LICENCE_FILES)
+    if kind == "deb":
+        wanted[DEB_COPYRIGHT] = NOTICE_SOURCE
+    problems = []
+    for packaged, source in wanted.items():
+        problems += same_bytes(packaged, tree / packaged, repo / source)
     return problems
 
 
@@ -739,6 +780,7 @@ def check_package(
     problems += check_declarations(found, table, kind)
     problems += unowned_directories(entries) + described
     problems += check_icons(into / "tree", icons)
+    problems += check_licence_files(into / "tree", kind)
     if debian_host and kind == "deb":
         problems += check_debian_host(list(needs), found["depends"], table)
         notes.append("owners and Depends checked against this host")
@@ -1029,7 +1071,8 @@ def self_test(work: Path) -> int:
                     "postInstallScript": "../packaging/linux/deb/postinst",
                     "postRemoveScript": "../packaging/linux/deb/postrm",
                     "files": {
-                        f"/{PROFILE_IN_PACKAGE}": "../packaging/linux/apparmor/quietrabbit"
+                        f"/{PROFILE_IN_PACKAGE}": "../packaging/linux/apparmor/quietrabbit",
+                        f"/{DEB_COPYRIGHT}": f"../{NOTICE_SOURCE}",
                     },
                 }
             }
@@ -1043,6 +1086,42 @@ def self_test(work: Path) -> int:
         ("the profile in the AppImage", {"appimage": {"files": {"etc/apparmor.d/q": "y"}}}, "appimage"),
     ):
         expect(label, check_script_config(merge(scripts_config, {"bundle": {"linux": change}})), wanted_text)
+
+    licensed = root / "licence-repo"
+    for source in LICENCE_FILES.values():
+        (licensed / source).parent.mkdir(parents=True, exist_ok=True)
+        (licensed / source).write_text(source)
+
+    def shipped(name: str, *extra: str) -> Path:
+        base = root / name
+        for packaged, source in [*LICENCE_FILES.items(), *((p, NOTICE_SOURCE) for p in extra)]:
+            (base / packaged).parent.mkdir(parents=True, exist_ok=True)
+            (base / packaged).write_text(source)
+        return base
+
+    licence, notice = LICENCE_FILES
+    expect("the licence files pass", check_licence_files(shipped("lic"), "rpm", licensed), None)
+    base = shipped("lic-deb", DEB_COPYRIGHT)
+    expect("the .deb's copyright file passes", check_licence_files(base, "deb", licensed), None)
+    expect(
+        "a .deb without it",
+        check_licence_files(shipped("lic-nodoc"), "deb", licensed),
+        f"{DEB_COPYRIGHT}: not in the package",
+    )
+    base = shipped("lic-gone")
+    (base / licence).unlink()
+    expect("no LICENSE", check_licence_files(base, "appimage", licensed), "not in the package")
+    base = shipped("lic-edited")
+    (base / notice).write_text("x")
+    expect("another notice", check_licence_files(base, "rpm", licensed), "not the repository's")
+
+    resources = {f"../{source}": Path(p).name for p, source in LICENCE_FILES.items()}
+    expect("the licence resources pass", check_licence_config({"bundle": {"resources": resources}}), None)
+    expect(
+        "no LICENSE resource",
+        check_licence_config({"bundle": {"resources": dict(resources, **{"../LICENSE": "x"})}}),
+        "'../LICENSE'",
+    )
 
     def png(size: int, colour: int = 6, height: int | None = None) -> bytes:
         """As much of a PNG as the checks read."""
@@ -1138,6 +1217,7 @@ def main() -> int:
         problems += check_metadata_config(config, tomllib.loads(CARGO_MANIFEST.read_text()))
         problems += check_script_config(config)
         problems += check_icon_config(config, BASE_CONFIG.parent)
+        problems += check_licence_config(config)
         report("Tauri configuration", [], problems)
         return 1 if problems else 0
 
@@ -1163,6 +1243,7 @@ def main() -> int:
             problems = check_no_apparmor(into / "tree")
             problems += check_icons(into / "tree", icons)
             problems += check_dir_icon(into / "tree", icons)
+            problems += check_licence_files(into / "tree", "appimage")
             report(package.name, ["an AppImage declares no dependencies"], problems)
             failed = failed or bool(problems)
             continue
