@@ -4,7 +4,7 @@
 
 Quiet Rabbit is a self-hosted personal AI platform that keeps every part of your life
 exactly where it belongs — organized into separate Personas, each with its own Focuses,
-memory, privacy settings, and team of AI Guides. Each Persona stays completely separate.
+memory, privacy settings, and team of AI Guides. Each Persona keeps its own memory, Focuses and settings, and nothing moves between them unless you allow it.
 
 It runs on your own hardware and will install like any other desktop app, with no Docker
 and no server setup. Gets smarter the more you use it.
@@ -88,7 +88,7 @@ The full Focus list will be published when the first release is ready.
   automatic
 - **You set the ceiling for each Focus** — set a Focus to "Local only" and Quiet Rabbit runs its AI steps on your own hardware
 - **No telemetry** — Quiet Rabbit never sends usage data anywhere
-- **Transparent always** — When the privacy filter spots something personal in what Quiet Rabbit is about to send, you decide what happens to it.
+- **Transparent always** — When the privacy filter spots something personal in what Quiet Rabbit is about to send, you decide what happens to it. Answers you ask it to remember are reused, including with a different service.
 
 ---
 

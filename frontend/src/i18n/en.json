@@ -685,7 +685,7 @@
       "saveError": "Could not save: {{message}}",
       "privacyTierLabel": "Privacy tier",
       "maxPermittedTierLabel": "Maximum permitted tier",
-      "maxPermittedTierLocalOnlyLabel": "Local only — nothing leaves this device",
+      "maxPermittedTierLocalOnlyLabel": "Local only — AI runs on this device",
       "maxPermittedTierAnonymousRequiredLabel": "Only providers that don't require an account",
       "maxPermittedTierAnonymousPreferredLabel": "Providers that don't require an account, preferred — others allowed",
       "maxPermittedTierUnrestrictedLabel": "Any provider, including ones that require an account",
