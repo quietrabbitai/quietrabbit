@@ -9,6 +9,7 @@ pub mod cloud_chat_gpu_pane;
 pub mod commands;
 pub mod conductor;
 pub mod core_limit;
+pub mod data_dir_mode;
 pub mod doc_parse;
 pub mod exit_deadline;
 pub mod final_failure;

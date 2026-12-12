@@ -136,6 +136,17 @@ fn main() {
     #[cfg(target_os = "linux")]
     quietrabbit_lib::cloud_chat_gpu_pane::sandbox::dispatch_probe_mode();
 
+    // Audit M-9: nothing QR writes is readable by another local user. umask
+    // 077 before any thread, file or child process, so the data root, the
+    // databases and their -wal/-shm files, logs, model downloads and every
+    // helper process get owner-only modes. After the two dispatches above,
+    // whose children set up their own state; the data root's existing modes
+    // are repaired in setup() (data_dir_mode::prepare_data_root).
+    #[cfg(unix)]
+    {
+        quietrabbit_lib::data_dir_mode::restrict_umask();
+    }
+
     // items.id=1012 U2: release builds store no core file (core_limit.rs for
     // why, and for what is still recorded). Before any thread or child so every
     // process of the app inherits it. Debug builds keep their cores, which hold
@@ -339,7 +350,15 @@ async fn async_main() {
             // created, startup stops visibly -- see abort_startup().
             match app.path().app_data_dir() {
                 Ok(dir) => {
-                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                    // Audit M-9: made 0700, and an existing root or instance
+                    // directory left open by an earlier version is repaired.
+                    let prepared = quietrabbit_lib::data_dir_mode::prepare_data_root(&dir);
+                    if let Ok(warnings) = &prepared {
+                        for warning in warnings {
+                            log::warn!("main: {warning}");
+                        }
+                    }
+                    if let Err(e) = prepared {
                         abort_startup(
                             app.handle(),
                             &format!("Could not create the data directory {dir:?}: {e}"),
@@ -1310,6 +1329,43 @@ fn install_exit_signal_handlers(app_handle: tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    /// Audit M-9: umask 077 is set right after the two re-invocation
+    /// dispatches, before the core limit, logging, CEF, the SQLCipher check
+    /// and the runtime, so every file and child process QR creates inherits
+    /// it; and the data root is made and repaired by
+    /// data_dir_mode::prepare_data_root, not a bare create_dir_all. Textual,
+    /// like the other checks of this file; tests/data_dir_umask.rs and the
+    /// data_dir_mode tests check the behaviour.
+    #[test]
+    fn the_umask_is_set_early_and_the_data_root_is_made_private() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+
+        let probe = at("sandbox::dispatch_probe_mode();");
+        let umask = at("quietrabbit_lib::data_dir_mode::restrict_umask();");
+        let core = at("core_limit::disable_core_dumps()");
+        let cef = at("if quietrabbit_lib::cloud_chat_gpu_pane::dispatch_cef_subprocess() {");
+        let check = at("sqlcipher_guard::ensure_sqlcipher() {");
+        let runtime = at("tokio::runtime::Runtime::new()");
+        assert!(probe < umask && umask < core && core < cef && cef < check && check < runtime);
+
+        let prepare = at("quietrabbit_lib::data_dir_mode::prepare_data_root(&dir)");
+        let set_root = at("quietrabbit_lib::providers::utils::set_data_root(dir);");
+        assert!(prepare < set_root);
+        assert!(
+            !production.contains("std::fs::create_dir_all(&dir)"),
+            "the data root must not be made with a bare create_dir_all"
+        );
+    }
+
     /// items.id=1001: the SQLCipher check runs once the CEF helper processes
     /// have returned, and before the runtime, so before any database is
     /// opened; a failure exits nonzero with one line and no dialog. A textual
