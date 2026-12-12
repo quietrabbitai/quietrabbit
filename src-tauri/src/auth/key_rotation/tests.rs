@@ -933,6 +933,21 @@ async fn an_unrecognised_encrypted_file_stops_the_rotation_before_anything_chang
 }
 
 #[tokio::test]
+async fn a_quarantined_sidecar_left_behind_does_not_block_a_rotation() {
+    // AUTH-5: a sidecar that settle_stale_sidecars moved aside and never
+    // removed (a crash between its renames) must not stop later rotations.
+    let fx = Fixture::new().await;
+    let leftover = fx
+        .user_dir
+        .join(format!("personas/{PERSONA}/personal.db-wal.quarantined"));
+    std::fs::write(&leftover, b"stale wal bytes").unwrap();
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    // Left alone: it is not ours to re-key or delete.
+    assert_eq!(std::fs::read(&leftover).unwrap(), b"stale wal bytes");
+}
+
+#[tokio::test]
 async fn a_rotation_that_requires_a_closed_gate_waits_for_the_writers() {
     use crate::auth::writer_gate::{self, Kind};
     let fx = Fixture::new().await;

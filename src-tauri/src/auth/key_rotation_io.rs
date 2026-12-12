@@ -147,6 +147,17 @@ fn is_sidecar_of_known_db(name: &str) -> bool {
     })
 }
 
+/// A sidecar `settle_stale_sidecars` moved aside as `<sidecar>.quarantined`
+/// and then could not delete or put back (a crash between its renames, or a
+/// removal that failed). That function's gate had already judged it stale:
+/// the database did not open with it beside it under any key. It is neither
+/// an item to re-key nor an unknown encrypted file, so it must not block a
+/// later rotation (AUTH-5). It is left where it is, untouched.
+fn is_quarantined_sidecar(name: &str) -> bool {
+    name.strip_suffix(".quarantined")
+        .is_some_and(is_sidecar_of_known_db)
+}
+
 fn parse_blob_name(name: &str) -> Option<i32> {
     let digits = name.strip_prefix('v')?.strip_suffix(".enc")?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -161,6 +172,9 @@ fn classify(parts: &[&str]) -> Classified {
     };
     if is_sidecar_of_known_db(name) {
         return Classified::Sidecar;
+    }
+    if is_quarantined_sidecar(name) {
+        return Classified::Other;
     }
     if let Some(base) = name.strip_suffix(".tmp") {
         if parse_blob_name(base).is_some() {
@@ -884,6 +898,32 @@ mod tests {
         );
         assert_eq!(c(&["notes.txt"]), Classified::Other);
         assert_eq!(c(&["personas", "p1", "avatar.png"]), Classified::Other);
+    }
+
+    #[test]
+    fn a_quarantined_sidecar_left_behind_is_not_an_unknown_file() {
+        // AUTH-5: settle_stale_sidecars renames a stale sidecar to
+        // `<sidecar>.quarantined`; one left behind must not block rotations.
+        for parts in [
+            vec!["personas", "p1", "personal.db-wal.quarantined"],
+            vec!["personas", "p1", "outputs.db-shm.quarantined"],
+            vec!["integration_keys.db-journal.quarantined"],
+            vec![
+                "personas",
+                "p1",
+                "focuses",
+                "f1",
+                "domain_context.db-wal.quarantined",
+            ],
+        ] {
+            assert_eq!(c(&parts), Classified::Other, "{parts:?}");
+        }
+        // Only a sidecar of a known database: anything else that merely ends
+        // in .quarantined is still unknown.
+        assert_eq!(
+            c(&["personas", "p1", "extra.db-wal.quarantined"]),
+            Classified::Unknown
+        );
     }
 
     #[test]
