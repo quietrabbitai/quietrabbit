@@ -1156,6 +1156,7 @@ TABLE user_key_rotations
   staged_recovery_public_key_hex TEXT notnull=0 pk=0 default=None
   staged_recovery_seal_hex TEXT notnull=0 pk=0 default=None
   staged_sharing_public_key_hex TEXT notnull=0 pk=0 default=None
+  staged_recovery_key_mac_hex TEXT notnull=0 pk=0 default=None
 TABLE user_key_wrappers
   user_id TEXT notnull=0 pk=1 default=None
   key_epoch INTEGER notnull=1 pk=0 default=Some("1")
@@ -1166,6 +1167,7 @@ TABLE user_key_wrappers
   pending_rotation TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
+  recovery_key_mac_hex TEXT notnull=0 pk=0 default=None
 TABLE user_personas
   user_id TEXT notnull=1 pk=1 default=None
   persona_id TEXT notnull=1 pk=2 default=None

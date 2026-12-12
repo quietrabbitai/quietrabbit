@@ -2007,6 +2007,13 @@ export type KeyRotationError =
 { code: "no_pending_phrase" } | 
 /**  The re-entered words were not the ones asked for. */
 { code: "confirmation_failed" } | 
+/**
+ *  A password change was refused because the account's stored recovery
+ *  key cannot be shown to be its own (audit M-1): an account from before
+ *  the recovery key MAC, or a changed shared.db. A new recovery phrase
+ *  mends it. Nothing was changed.
+ */
+{ code: "recovery_key_unverified" } | 
 /**  Anything else. The detail is in the log, not here. */
 { code: "internal" };
 

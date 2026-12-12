@@ -139,6 +139,7 @@ pub const RESIDUAL_SHARED_SCHEMA: &[ResidualTable] = &[
             "staged_recovery_public_key_hex",
             "staged_recovery_seal_hex",
             "staged_sharing_public_key_hex",
+            "staged_recovery_key_mac_hex",
         ],
     },
     ResidualTable {
@@ -154,6 +155,7 @@ pub const RESIDUAL_SHARED_SCHEMA: &[ResidualTable] = &[
             "pending_rotation",
             "created_at",
             "updated_at",
+            "recovery_key_mac_hex",
         ],
     },
     ResidualTable {

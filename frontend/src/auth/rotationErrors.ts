@@ -63,6 +63,7 @@ const BASE: Record<RotationErrorCode, string> = {
   needs_resume: 'needsResume',
   no_pending_phrase: 'noPendingPhrase',
   confirmation_failed: 'confirmationFailed',
+  recovery_key_unverified: 'recoveryKeyUnverified',
   internal: 'internal',
 }
 
@@ -78,6 +79,9 @@ const OVERRIDES: Record<RotationErrorContext, Partial<Record<RotationErrorCode, 
     invalid_credentials: 'restoreInvalidCredentials',
     rolled_back: 'rolledBackRestore',
     needs_resume: 'needsResumeRestore',
+    // The words already matched the stored key, so this is only a change to
+    // shared.db in mid-restore: the password screen's advice does not apply.
+    recovery_key_unverified: 'internal',
   },
   // Login reports plain strings, not KeyRotationError (see classifyLoginError
   // below); nothing differs from the base wording.

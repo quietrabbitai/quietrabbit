@@ -47,6 +47,21 @@
 //                    public key can be built by anyone who knows it. The
 //                    restore path therefore also proves the unsealed DEK by
 //                    opening a database with it (auth::key_rotation).
+//   recovery key MAC (audit M-1, shared_051.sql) = the first 32 bytes of
+//                    HKDF-SHA256(ikm = DEK, salt = none,
+//                      info = b"QuietRabbit-v1|recovery-key-mac|"
+//                        || u16-BE length of user_id || user_id (UTF-8)
+//                        || key_epoch as u64-BE || format_version as u8
+//                        || the 32-byte recovery public key).
+//                    The account's own vouching for its recovery public key:
+//                    only a holder of the DEK can make it, so a public key
+//                    written into the plaintext shared.db by anyone else does
+//                    not verify, and a rotation that re-seals the new DEK to
+//                    the stored key without the words (a password change)
+//                    checks it first (auth::key_rotation). Bound to the epoch
+//                    and the DEK, so an old key and MAC cannot be put back
+//                    after a rotation. NULL in a row written before
+//                    shared_051: such a key is not vouched for.
 //
 // NONCE STRATEGY: a fresh random 12-byte nonce per wrap. The PK is derived
 // from a per-account salt and a wrap is written once per (PK, epoch), so
@@ -105,6 +120,9 @@ pub struct KeyWrapper {
     pub password_wrap: Vec<u8>,
     pub recovery_public_key: [u8; sharing_keypair::PUBLIC_KEY_LEN],
     pub recovery_seal: Vec<u8>,
+    /// recovery_key_mac() of `recovery_public_key` under this epoch's DEK;
+    /// None for a row written before shared_051 (module header).
+    pub recovery_key_mac: Option<[u8; RECOVERY_KEY_MAC_LEN]>,
 }
 
 impl std::fmt::Debug for KeyWrapper {
@@ -253,6 +271,52 @@ fn seal_aad(
     aad.push(format_version);
     aad.extend_from_slice(recovery_public_key);
     aad
+}
+
+/// Length of the recovery key MAC.
+pub const RECOVERY_KEY_MAC_LEN: usize = 32;
+
+/// The DEK's MAC over the account's recovery public key (module header, audit
+/// M-1): what lets a rotation tell the account's own recovery key from one
+/// written into shared.db by someone else.
+pub fn recovery_key_mac(
+    dek: &[u8; kdf::MASTER_KEY_LEN],
+    user_id: &str,
+    key_epoch: u64,
+    format_version: u8,
+    recovery_public_key: &[u8; sharing_keypair::PUBLIC_KEY_LEN],
+) -> [u8; RECOVERY_KEY_MAC_LEN] {
+    let uid = user_id.as_bytes();
+    let mut info = Vec::with_capacity(32 + 2 + uid.len() + 8 + 1 + recovery_public_key.len());
+    info.extend_from_slice(b"QuietRabbit-v1|recovery-key-mac|");
+    info.extend_from_slice(&(uid.len() as u16).to_be_bytes());
+    info.extend_from_slice(uid);
+    info.extend_from_slice(&key_epoch.to_be_bytes());
+    info.push(format_version);
+    info.extend_from_slice(recovery_public_key);
+    let mut mac = [0u8; RECOVERY_KEY_MAC_LEN];
+    Hkdf::<Sha256>::new(None, dek)
+        .expand(&info, &mut mac)
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    mac
+}
+
+/// True when `mac` is the DEK's MAC over `recovery_public_key` for this user,
+/// epoch and format version. Compared in constant time.
+pub fn recovery_key_mac_verifies(
+    dek: &[u8; kdf::MASTER_KEY_LEN],
+    user_id: &str,
+    key_epoch: u64,
+    format_version: u8,
+    recovery_public_key: &[u8; sharing_keypair::PUBLIC_KEY_LEN],
+    mac: &[u8; RECOVERY_KEY_MAC_LEN],
+) -> bool {
+    let expected = recovery_key_mac(dek, user_id, key_epoch, format_version, recovery_public_key);
+    expected
+        .iter()
+        .zip(mac.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 /// Seal the DEK to the stored recovery public key, bound to user, epoch and
@@ -443,6 +507,13 @@ pub fn create_account_key_material(
         WRAP_FORMAT_VERSION,
     )?;
 
+    let recovery_key_mac = recovery_key_mac(
+        &dek,
+        user_id,
+        INITIAL_KEY_EPOCH,
+        WRAP_FORMAT_VERSION,
+        recovery_public.as_bytes(),
+    );
     Ok(NewAccountKeyMaterial {
         dek,
         recovery_entropy,
@@ -452,6 +523,7 @@ pub fn create_account_key_material(
             password_wrap,
             recovery_public_key: *recovery_public.as_bytes(),
             recovery_seal,
+            recovery_key_mac: Some(recovery_key_mac),
         },
     })
 }
@@ -672,6 +744,40 @@ mod tests {
         let by_phrase =
             unseal_dek_with_recovery_key(&secret, &seal, "user-a", 2, WRAP_FORMAT_VERSION).unwrap();
         assert_eq!(*by_phrase, *new_dek);
+    }
+
+    /// Audit M-1: a new account's recovery key is vouched for by its DEK, and
+    /// the MAC is bound to the key, the user, the epoch and the DEK.
+    #[test]
+    fn the_recovery_key_mac_vouches_for_the_new_accounts_key_only() {
+        let m = create_account_key_material("user-a", &[0x11; 32]).unwrap();
+        let w = &m.wrapper;
+        let mac = w.recovery_key_mac.expect("a new account has a MAC");
+        let check = |dek: &[u8; 32], user: &str, epoch: u64, key: &[u8; 32]| {
+            recovery_key_mac_verifies(dek, user, epoch, w.format_version, key, &mac)
+        };
+        assert!(check(&m.dek, "user-a", w.key_epoch, &w.recovery_public_key));
+        let planted = *PublicKey::from(&StaticSecret::from([0x42; 32])).as_bytes();
+        assert!(!check(&m.dek, "user-a", w.key_epoch, &planted));
+        assert!(!check(
+            &m.dek,
+            "user-b",
+            w.key_epoch,
+            &w.recovery_public_key
+        ));
+        assert!(!check(
+            &m.dek,
+            "user-a",
+            w.key_epoch + 1,
+            &w.recovery_public_key
+        ));
+        let other_dek = generate_dek().unwrap();
+        assert!(!check(
+            &other_dek,
+            "user-a",
+            w.key_epoch,
+            &w.recovery_public_key
+        ));
     }
 
     #[test]

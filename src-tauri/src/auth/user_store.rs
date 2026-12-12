@@ -353,9 +353,9 @@ async fn create_user_inner(
             sqlx::query(
                 "INSERT INTO user_key_wrappers
                  (user_id, key_epoch, format_version, password_wrap_hex,
-                  recovery_public_key_hex, recovery_seal_hex,
+                  recovery_public_key_hex, recovery_seal_hex, recovery_key_mac_hex,
                   created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(user_id)
             .bind(w.key_epoch as i64)
@@ -363,6 +363,7 @@ async fn create_user_inner(
             .bind(hex_encode(&w.password_wrap))
             .bind(hex_encode(&w.recovery_public_key))
             .bind(hex_encode(&w.recovery_seal))
+            .bind(w.recovery_key_mac.as_ref().map(|m| hex_encode(m)))
             .bind(&created_at)
             .bind(&created_at)
             .execute(&mut *conn)
@@ -401,7 +402,7 @@ pub async fn get_key_wrapper(
     let mut conn = pool.acquire().await?;
     let row = sqlx::query(
         "SELECT key_epoch, format_version, password_wrap_hex,
-                recovery_public_key_hex, recovery_seal_hex
+                recovery_public_key_hex, recovery_seal_hex, recovery_key_mac_hex
          FROM user_key_wrappers WHERE user_id = ?",
     )
     .bind(user_id)
@@ -419,6 +420,15 @@ pub async fn get_key_wrapper(
     let recovery_public_key: [u8; 32] = decode("recovery_public_key_hex")?
         .try_into()
         .map_err(|_| corrupt())?;
+    let recovery_key_mac = row
+        .get::<Option<String>, _>("recovery_key_mac_hex")
+        .map(|h| {
+            hex_decode(user_id, &h)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(corrupt)
+        })
+        .transpose()?;
 
     Ok(Some(KeyWrapper {
         key_epoch,
@@ -426,6 +436,7 @@ pub async fn get_key_wrapper(
         password_wrap: decode("password_wrap_hex")?,
         recovery_public_key,
         recovery_seal: decode("recovery_seal_hex")?,
+        recovery_key_mac,
     }))
 }
 
@@ -571,6 +582,9 @@ pub struct StagedRotation {
     pub password_wrap: Vec<u8>,
     pub recovery_public_key: [u8; 32],
     pub recovery_seal: Vec<u8>,
+    /// data_key::recovery_key_mac of `recovery_public_key` under the NEW DEK
+    /// at `to_epoch` (audit M-1).
+    pub recovery_key_mac: [u8; 32],
     pub sharing_public_key: [u8; 32],
     pub items: Vec<RotationItem>,
 }
@@ -607,6 +621,8 @@ pub struct PendingRotation {
     pub password_wrap: Option<Vec<u8>>,
     pub recovery_public_key: Option<[u8; 32]>,
     pub recovery_seal: Option<Vec<u8>>,
+    /// None for a rotation staged before shared_051 (audit M-1).
+    pub recovery_key_mac: Option<[u8; 32]>,
     pub sharing_public_key: Option<[u8; 32]>,
 }
 
@@ -639,7 +655,8 @@ pub async fn get_key_wrapper_state(
     let mut conn = pool.acquire().await?;
     let row = sqlx::query(
         "SELECT key_epoch, format_version, password_wrap_hex,
-                recovery_public_key_hex, recovery_seal_hex, pending_rotation
+                recovery_public_key_hex, recovery_seal_hex, recovery_key_mac_hex,
+                pending_rotation
          FROM user_key_wrappers WHERE user_id = ?",
     )
     .bind(user_id)
@@ -657,6 +674,15 @@ pub async fn get_key_wrapper_state(
     let recovery_public_key: [u8; 32] = decode("recovery_public_key_hex")?
         .try_into()
         .map_err(|_| corrupt())?;
+    let recovery_key_mac = row
+        .get::<Option<String>, _>("recovery_key_mac_hex")
+        .map(|h| {
+            hex_decode(user_id, &h)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(corrupt)
+        })
+        .transpose()?;
     Ok(Some(WrapperState {
         wrapper: KeyWrapper {
             key_epoch,
@@ -664,6 +690,7 @@ pub async fn get_key_wrapper_state(
             password_wrap: decode("password_wrap_hex")?,
             recovery_public_key,
             recovery_seal: decode("recovery_seal_hex")?,
+            recovery_key_mac,
         },
         pending_rotation: row.get("pending_rotation"),
     }))
@@ -714,8 +741,8 @@ pub async fn stage_rotation(
               staged_kdf_memory_kib, staged_kdf_iterations, staged_kdf_parallelism,
               staged_format_version, staged_password_wrap_hex,
               staged_recovery_public_key_hex, staged_recovery_seal_hex,
-              staged_sharing_public_key_hex)
-             VALUES (?, ?, ?, 'forward', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              staged_sharing_public_key_hex, staged_recovery_key_mac_hex)
+             VALUES (?, ?, ?, 'forward', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&staged.rotation_id)
         .bind(&staged.user_id)
@@ -733,6 +760,7 @@ pub async fn stage_rotation(
         .bind(hex_encode(&staged.recovery_public_key))
         .bind(hex_encode(&staged.recovery_seal))
         .bind(hex_encode(&staged.sharing_public_key))
+        .bind(hex_encode(&staged.recovery_key_mac))
         .execute(&mut *conn)
         .await?;
 
@@ -795,6 +823,7 @@ fn row_to_rotation(row: &sqlx::sqlite::SqliteRow) -> Result<PendingRotation, Use
         recovery_public_key: key32(decode_opt(&rid, row.get("staged_recovery_public_key_hex"))?)?,
         recovery_seal: decode_opt(&rid, row.get("staged_recovery_seal_hex"))?,
         sharing_public_key: key32(decode_opt(&rid, row.get("staged_sharing_public_key_hex"))?)?,
+        recovery_key_mac: key32(decode_opt(&rid, row.get("staged_recovery_key_mac_hex"))?)?,
         rotation_id: rid,
     })
 }
@@ -803,7 +832,7 @@ const ROTATION_COLUMNS: &str = "rotation_id, user_id, kind, direction, state, fr
     to_epoch, last_error, old_dek_under_new_hex, staged_salt_hex, staged_kdf_memory_kib,
     staged_kdf_iterations, staged_kdf_parallelism, staged_format_version,
     staged_password_wrap_hex, staged_recovery_public_key_hex, staged_recovery_seal_hex,
-    staged_sharing_public_key_hex";
+    staged_sharing_public_key_hex, staged_recovery_key_mac_hex";
 
 /// The account's active rotation (not committed, not rolled back), if any.
 pub async fn get_pending_rotation(
@@ -1014,7 +1043,8 @@ pub async fn promote_rotation(
         let wrapper = sqlx::query(
             "UPDATE user_key_wrappers
              SET key_epoch = ?, format_version = ?, password_wrap_hex = ?,
-                 recovery_public_key_hex = ?, recovery_seal_hex = ?, updated_at = ?
+                 recovery_public_key_hex = ?, recovery_seal_hex = ?,
+                 recovery_key_mac_hex = ?, updated_at = ?
              WHERE user_id = ? AND key_epoch = ? AND pending_rotation = ?",
         )
         .bind(rot.to_epoch as i64)
@@ -1022,6 +1052,7 @@ pub async fn promote_rotation(
         .bind(hex_encode(wrap))
         .bind(hex_encode(rpk))
         .bind(hex_encode(seal))
+        .bind(rot.recovery_key_mac.as_ref().map(|m| hex_encode(m)))
         .bind(&now)
         .bind(&rot.user_id)
         .bind(rot.from_epoch as i64)
@@ -1133,7 +1164,8 @@ async fn clear_rotation(
              staged_kdf_memory_kib = NULL, staged_kdf_iterations = NULL,
              staged_kdf_parallelism = NULL, staged_format_version = NULL,
              staged_password_wrap_hex = NULL, staged_recovery_public_key_hex = NULL,
-             staged_recovery_seal_hex = NULL, staged_sharing_public_key_hex = NULL
+             staged_recovery_seal_hex = NULL, staged_sharing_public_key_hex = NULL,
+             staged_recovery_key_mac_hex = NULL
          WHERE rotation_id = ?",
     )
     .bind(final_state.as_str())
@@ -1575,6 +1607,13 @@ mod tests {
             password_wrap: wrap,
             recovery_public_key: m.wrapper.recovery_public_key,
             recovery_seal: seal,
+            recovery_key_mac: data_key::recovery_key_mac(
+                &new_dek,
+                "u1",
+                2,
+                data_key::WRAP_FORMAT_VERSION,
+                &m.wrapper.recovery_public_key,
+            ),
             sharing_public_key: [0xBBu8; 32],
             items: vec![
                 RotationItem {
