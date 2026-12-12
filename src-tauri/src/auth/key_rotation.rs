@@ -852,16 +852,27 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
             false,
         )
         .await;
+        let mut note = None;
         if let Err(e) = moved {
-            let _ = user_store::set_rotation_item_state(
-                pool,
-                &run.rotation_id,
-                &item.rel_path,
-                RotationState::Failed,
-                Some(&e.to_string()),
-            )
-            .await;
-            return Err(e);
+            if is_file_failure(&e) && blob_opens_under_neither(run, item).await {
+                // AUTH-3: a damaged document must not block a password change,
+                // a restore or a new recovery phrase. No key opens it, so it
+                // stays byte-identical, the row says so, and the rest goes on.
+                log::warn!(
+                    "key_rotation: a document opens under neither key and was left as it is"
+                );
+                note = Some(OPENS_UNDER_NEITHER);
+            } else {
+                let _ = user_store::set_rotation_item_state(
+                    pool,
+                    &run.rotation_id,
+                    &item.rel_path,
+                    RotationState::Failed,
+                    Some(&e.to_string()),
+                )
+                .await;
+                return Err(e);
+            }
         }
         #[cfg(test)]
         run.env.fault(FaultPoint::AfterItemRekeyBeforeRow(n))?;
@@ -870,7 +881,7 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
             &run.rotation_id,
             &item.rel_path,
             RotationState::Committed,
-            None,
+            note,
         )
         .await?;
         done += item.bytes;
@@ -945,6 +956,9 @@ async fn recheck_inventory(run: &Run<'_>) -> Result<(), RotationError> {
     }
     Ok(())
 }
+
+/// The item row's note for a document that no key opens (AUTH-3).
+const OPENS_UNDER_NEITHER: &str = "opens under neither key; left as it is";
 
 /// A failure that belongs to one file (it could not be read, moved, or its
 /// sidecars cleared), as opposed to one that ends the whole rotation (the
@@ -1047,7 +1061,7 @@ async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
                     &run.rotation_id,
                     &item.rel_path,
                     RotationState::RolledBack,
-                    Some("opens under neither key; left as it is"),
+                    Some(OPENS_UNDER_NEITHER),
                 )
                 .await?;
             }
@@ -1341,11 +1355,11 @@ async fn preflight(
                 .await
                 .map_err(|e| unreadable(e.to_string()))?;
         }
-        // AUTH-3: every blob must open under the OLD key too. Blobs are moved
-        // last, after every database; one that opens under neither key used
-        // to fail the forward pass there and then the rollback, leaving the
-        // account half-rotated. Refused up front instead, naming the file,
-        // with nothing changed.
+        // AUTH-3: read every blob under the OLD key. One that cannot be READ
+        // refuses the rotation with nothing changed: that may pass. One that
+        // reads and does not open is damaged for good, and must not block a
+        // password change, a restore or a new recovery phrase: the forward
+        // pass leaves it as it is.
         if let ItemTarget::Blob(b) = &item.target {
             let opens = ingest_blob::blob_opens_under(
                 &item.abs_path,
@@ -1359,12 +1373,9 @@ async fn preflight(
             .await;
             match opens {
                 Ok(true) => {}
-                Ok(false) => {
-                    return Err(RotationError::DatabaseUnreadable {
-                        rel_path: item.rel_path.clone(),
-                        detail: "the document does not open with the current key".into(),
-                    })
-                }
+                Ok(false) => log::warn!(
+                    "key_rotation: a document does not open with the current key and will be left as it is"
+                ),
                 Err(e) => {
                     return Err(RotationError::DatabaseUnreadable {
                         rel_path: item.rel_path.clone(),

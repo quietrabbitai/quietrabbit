@@ -2517,20 +2517,114 @@ fn blob_rel(output: &str, version: i32) -> String {
     format!("personas/{PERSONA}/ingested_documents/{output}/v{version}.enc")
 }
 
+const DAMAGED: &[u8] = b"not a blob under any key";
+
+fn plant_damaged_blob(fx: &Fixture) -> PathBuf {
+    let path = fx.user_dir.join(blob_rel("out-3", 1));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, DAMAGED).unwrap();
+    path
+}
+
+/// The rotation completed around the damaged blob: everything else is on the new
+/// key, the blob is byte-identical and its row says why.
+async fn assert_completed_leaving(fx: &Fixture, outcome: &RotationOutcome, damaged: &Path) {
+    assert_all_under_except(fx, &outcome.new_dek, outcome.to_epoch, "").await;
+    assert_eq!(fx.wrapper().await.pending_rotation, None);
+    assert_eq!(std::fs::read(damaged).unwrap(), DAMAGED, "left as it was");
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT state, error FROM user_key_rotation_items
+         WHERE rotation_id = ? AND rel_path = ?",
+    )
+    .bind(&outcome.rotation_id)
+    .bind(blob_rel("out-3", 1))
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "committed");
+    assert_eq!(row.1.as_deref(), Some(OPENS_UNDER_NEITHER));
+}
+
 #[tokio::test]
-async fn a_blob_that_opens_under_neither_key_stops_the_rotation_before_anything_changes() {
+async fn a_restore_with_a_damaged_blob_succeeds_and_so_does_the_next_rotation() {
     let fx = Fixture::new().await;
-    let garbage = fx.user_dir.join(blob_rel("out-3", 1));
-    std::fs::create_dir_all(garbage.parent().unwrap()).unwrap();
-    std::fs::write(&garbage, b"not a blob under any key").unwrap();
-    let err = fx.rotate(Fixture::change_password()).await.unwrap_err();
+    let damaged = plant_damaged_blob(&fx);
+    let restored = fx
+        .rotate(RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+        })
+        .await
+        .unwrap();
+    assert_completed_leaving(&fx, &restored, &damaged).await;
+
+    // The next sign-in holds the new epoch.
+    epoch_guard::set_resident(USER, restored.to_epoch);
+    let later = run_rotation(
+        &fx.env(),
+        &restored.new_dek,
+        restored.to_epoch,
+        RotationRequest::NewPhrase {
+            password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_entropy: Zeroizing::new([9u8; 32]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_completed_leaving(&fx, &later, &damaged).await;
+}
+
+#[tokio::test]
+async fn a_password_change_with_a_damaged_blob_succeeds() {
+    let fx = Fixture::new().await;
+    let damaged = plant_damaged_blob(&fx);
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed_leaving(&fx, &outcome, &damaged).await;
+}
+
+#[tokio::test]
+async fn a_resume_leaves_a_blob_damaged_since_the_rotation_was_staged() {
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(FaultPoint::AfterStage, Fixture::change_password())
+        .await
+        .unwrap_err();
+    let damaged = plant_damaged_blob_at(&fx, "out-1", 2);
+    let ResumeOutcome::Completed(outcome) = fx.resume_with_new_password().await.unwrap() else {
+        panic!("expected completion");
+    };
+    assert_all_under_except(
+        &fx,
+        &outcome.new_dek,
+        outcome.to_epoch,
+        &blob_rel("out-1", 2),
+    )
+    .await;
+    assert_eq!(std::fs::read(&damaged).unwrap(), DAMAGED);
+}
+
+/// Only "read it, and it does not open" is skipped: a blob that cannot be read
+/// may be readable later, so the rotation is refused with nothing changed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_blob_that_cannot_be_read_stops_the_rotation_before_anything_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new().await;
+    let path = fx.user_dir.join(blob_rel("out-1", 2));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = fx.rotate(Fixture::change_password()).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let err = result.unwrap_err();
     assert!(
         matches!(&err, RotationError::DatabaseUnreadable { rel_path, .. }
-            if rel_path == &blob_rel("out-3", 1)),
+            if rel_path == &blob_rel("out-1", 2)),
         "{err:?}"
     );
     assert_untouched(&fx).await;
-    fx.assert_no_leftovers_except_the_planted_tmp().await;
+}
+
+fn plant_damaged_blob_at(fx: &Fixture, output: &str, version: i32) -> PathBuf {
+    let path = fx.user_dir.join(blob_rel(output, version));
+    std::fs::write(&path, DAMAGED).unwrap();
+    path
 }
 
 #[tokio::test]
