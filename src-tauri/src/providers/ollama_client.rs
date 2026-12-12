@@ -91,6 +91,18 @@ fn base_url() -> String {
     format!("http://127.0.0.1:{}", crate::ollama_sidecar::port())
 }
 
+/// NET-9: Ollama ends an answer it cut off at `num_predict` (or at the context window)
+/// with `done_reason: "length"`. Such an answer is Truncated (the text is whole as far
+/// as it goes), like a hosted one cut at its output limit (items.id=716); any other
+/// reason, or none, is Complete.
+fn completion_status_of(data: &Value) -> crate::providers::types::CompletionStatus {
+    if data["done_reason"].as_str() == Some("length") {
+        crate::providers::types::CompletionStatus::Truncated
+    } else {
+        crate::providers::types::CompletionStatus::Complete
+    }
+}
+
 fn context_warning_threshold() -> f64 {
     std::env::var("QR_CONTEXT_WARNING_THRESHOLD")
         .ok()
@@ -402,7 +414,7 @@ impl OllamaClient {
             prompt_token_count: data["prompt_eval_count"].as_u64().unwrap_or(0) as u32,
             output_token_count: data["eval_count"].as_u64().unwrap_or(0) as u32,
             latency_ms,
-            completion_status: Default::default(),
+            completion_status: completion_status_of(&data),
         })
     }
 
@@ -525,7 +537,7 @@ impl OllamaClient {
             prompt_token_count: data["prompt_eval_count"].as_u64().unwrap_or(0) as u32,
             output_token_count: data["eval_count"].as_u64().unwrap_or(0) as u32,
             latency_ms,
-            completion_status: Default::default(),
+            completion_status: completion_status_of(&data),
         })
     }
 
@@ -1297,6 +1309,71 @@ mod tests {
             .next()
             .and_then(|p| p.parse().ok())
             .expect("loopback base ends with a port")
+    }
+
+    /// NET-9: Ollama ends an answer it cut off at `num_predict` (or the context window)
+    /// with `done_reason: "length"`. That answer is Truncated, never Complete, on both
+    /// endpoints; a normal stop stays Complete.
+    #[tokio::test]
+    async fn an_answer_cut_off_at_the_output_limit_is_truncated_not_complete() {
+        use crate::providers::loopback_test_server::{Canned, LoopbackServer};
+        use crate::providers::types::{ChatMessage, ChatRole, CompletionStatus};
+
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::trusted();
+        let gen = |reason: &str| {
+            Canned::json(
+                200,
+                &format!(
+                    r#"{{"model":"m","response":"cut off mid-sen","done":true,"done_reason":"{reason}","eval_count":260}}"#
+                ),
+            )
+        };
+        let chat = |reason: &str| {
+            Canned::json(
+                200,
+                &format!(
+                    r#"{{"model":"m","message":{{"role":"assistant","content":"cut off mid-sen"}},"done":true,"done_reason":"{reason}"}}"#
+                ),
+            )
+        };
+        let server = LoopbackServer::start(vec![
+            gen("length"),
+            gen("stop"),
+            chat("length"),
+            chat("stop"),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+        let client = OllamaClient::new();
+        let request = GenerateRequest {
+            provider_id: None,
+            model_id: "llama3.2:3b".to_owned(),
+            prompt: "hi".to_owned(),
+            images: None,
+            task_type: "generic".to_owned(),
+            stream: Some(false),
+            options: None,
+        };
+        let cut = client.generate(&request).await.unwrap();
+        assert_eq!(cut.completion_status, CompletionStatus::Truncated);
+        assert_eq!(cut.content, "cut off mid-sen", "the text is kept as it is");
+        let whole = client.generate(&request).await.unwrap();
+        assert_eq!(whole.completion_status, CompletionStatus::Complete);
+
+        let messages = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "hi".to_owned(),
+        }];
+        let cut = client
+            .chat(&messages, "llama3.2:3b", "generic", None)
+            .await
+            .unwrap();
+        assert_eq!(cut.completion_status, CompletionStatus::Truncated);
+        let whole = client
+            .chat(&messages, "llama3.2:3b", "generic", None)
+            .await
+            .unwrap();
+        assert_eq!(whole.completion_status, CompletionStatus::Complete);
     }
 
     /// A tag that is not exactly a curated one never reaches the sidecar: a
