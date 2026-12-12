@@ -58,7 +58,9 @@ in the same tick and login pass, settles them (same section).
   snapshot whose extra_metadata carries promotion_review_pending = its action_id (a Gate 3 consent park AFTER
   the step was recorded) resumes AFTER that step: execute() first reviews the recorded output again
   (StepExecutor::review_recorded_step, the stored consent answers apply) and the step is not run or billed
-  again, so no step is excluded. A field only in the fresh track (added) is
+  again, so no step is excluded. That marker exists only in the snapshot, so when the consent park's
+  snapshot cannot be written (after retries, or checkpointing suspended) the run ends as failed with
+  nothing to resume (lifecycle::end_unsaved_review); other parks keep their memory-only fallback. A field only in the fresh track (added) is
   not stale. A NULL, blank or hash-less manifest means no check; an unparseable non-empty manifest (or one that is
   not a JSON object) fails CLOSED. PersonalContextManifest::matches() is NOT used (it also compares
   source_versions, which a .focus edit or app update would change) and has no caller outside its own tests.

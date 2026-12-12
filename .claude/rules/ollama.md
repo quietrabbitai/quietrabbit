@@ -1,6 +1,7 @@
 ---
 paths:
   - "src-tauri/src/ollama_*.rs"
+  - "src-tauri/src/providers/ollama_client.rs"
   - "src-tauri/src/main.rs"
   - "scripts/ollama/**"
   - "licenses/ollama/**"
@@ -172,3 +173,8 @@ Related: where the guard does not apply
 (debug builds, no session bus, another OS user or bus) a second QR instance on
 the same data directory starts a second sidecar on the next free port and its
 record is kept apart from the first's (neither is signalled).
+
+## Cut-off answers (items.id=1028, NET-9)
+An answer with done_reason "length" (stopped at num_predict or the context window) is
+CompletionStatus::Truncated on /api/generate and /api/chat, never Complete. The Writing Assistant
+draft guard reads it (writing-assistant rules).

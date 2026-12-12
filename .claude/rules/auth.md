@@ -32,3 +32,12 @@ paths:
 - A command future dropped during a derivation releases the gate and records nothing (the app never drops
   one). Two debug-build instances do not share the gate (release builds are single instance).
 
+## Key rotation and files it cannot use (items.id=630, 1028)
+- Not reasons to refuse: operating system litter (Thumbs.db, desktop.ini, .DS_Store, ._ files) and a
+  quarantined sidecar of a known database. Both are left alone. Stale .tmp files are deleted at the
+  start of the forward pass, not in preflight.
+- A blob that reads and opens under neither key is logged, left byte-identical and recorded on its
+  item row (state committed, note "opens under neither key; left as it is"). It never blocks a
+  password change, restore or new recovery phrase. A blob that cannot be READ refuses the rotation
+  with nothing changed. A database that will not open refuses.
+- Rollback carries on past a file it cannot undo and reports the first failure at the end.
