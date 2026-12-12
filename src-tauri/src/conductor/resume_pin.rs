@@ -111,6 +111,9 @@ pub async fn read_versions(
         return Ok(out);
     };
     for name in names {
+        if !is_versioned_name(name) {
+            return Err(PinError);
+        }
         let s = spec::spec(name).ok_or(PinError)?;
         let version = match s.source {
             Source::Session | Source::Launch if *name != WRITE_MODE => {
@@ -132,6 +135,19 @@ pub async fn read_versions(
         out.insert((*name).to_owned(), version);
     }
     Ok(out)
+}
+
+/// G2-3: whether read_versions can read `name` at all (a versioned bound name). A
+/// pinned name that is not one is a change; a read of one that fails is not.
+pub fn is_versioned_name(name: &str) -> bool {
+    name != WRITE_MODE
+        && spec::spec(name).is_some_and(|s| match s.source {
+            Source::Session | Source::Launch => true,
+            Source::Artifact => {
+                crate::persistence::pass_artifact_store::ArtifactKind::parse(name).is_some()
+            }
+            _ => false,
+        })
 }
 
 /// What a snapshot pinned.
@@ -326,32 +342,52 @@ pub async fn current_device_seed(
 }
 
 /// Re-verify every published id against its own store, scoped to `focus_id`. The kind of
-/// each id is the op of the row that publishes its variable. True only if every id is
-/// still there; a variable no row publishes, an unknown kind, an entity id with no
-/// personal.db connection, or any read error is false.
+/// each id is the op of the row that publishes its variable. Ok(true) only if every id is
+/// still there. Ok(false) when one is not: gone, another Focus's, malformed, a variable
+/// no row publishes, an unknown kind, or an entity id with no personal.db connection.
+/// G2-3: Err when a store could not be read (a database error), which says nothing
+/// about whether the id is still there.
 pub async fn verify_published(
     outputs: &mut SqliteConnection,
     personal: Option<&mut SqliteConnection>,
     focus_id: &str,
     steps: &[ActionDefinition],
     published: &BTreeMap<String, String>,
-) -> bool {
+) -> Result<bool, PinError> {
+    use crate::persistence::case_store::CaseStoreError;
+    use crate::persistence::handles::HandleError;
+    use crate::persistence::owned_entity_store::OwnedEntityError;
+    let owned_read_failed = |e: &OwnedEntityError| {
+        matches!(
+            e,
+            OwnedEntityError::Database(_)
+                | OwnedEntityError::Store(_)
+                | OwnedEntityError::Catalogue(_)
+        )
+    };
     let mut personal = personal;
     for (var, id) in published {
         let ok = match publishing_op(steps, var) {
             Some(Op::EntityFindOrCreate) => match personal.as_deref_mut() {
                 Some(conn) => {
-                    crate::persistence::owned_entity_store::get_owned_active(conn, focus_id, id)
-                        .await
-                        .is_ok()
+                    match crate::persistence::owned_entity_store::get_owned_active(
+                        conn, focus_id, id,
+                    )
+                    .await
+                    {
+                        Ok(_) => true,
+                        Err(e) if owned_read_failed(&e) => return Err(PinError),
+                        Err(_) => false,
+                    }
                 }
                 None => false,
             },
-            Some(Op::CaseOpen) => crate::persistence::case_store::get_case(outputs, id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|c| c.focus_id == focus_id),
+            Some(Op::CaseOpen) => match crate::persistence::case_store::get_case(outputs, id).await
+            {
+                Ok(found) => found.is_some_and(|c| c.focus_id == focus_id),
+                Err(CaseStoreError::Database(_)) => return Err(PinError),
+                Err(_) => false,
+            },
             Some(Op::DeltaRecord) => sqlx::query_scalar::<_, i64>(
                 "SELECT 1 FROM config_deltas WHERE delta_id = ? AND focus_id = ?",
             )
@@ -359,21 +395,26 @@ pub async fn verify_published(
             .bind(focus_id)
             .fetch_optional(&mut *outputs)
             .await
-            .ok()
-            .flatten()
+            .map_err(|_| PinError)?
             .is_some(),
             Some(Op::HandoffIngest) => {
-                crate::persistence::handles::resolve_draft_handle(outputs, focus_id, id)
-                    .await
-                    .is_ok()
+                match crate::persistence::handles::resolve_draft_handle(outputs, focus_id, id).await
+                {
+                    Ok(_) => true,
+                    Err(
+                        HandleError::Database(_) | HandleError::Store(CaseStoreError::Database(_)),
+                    ) => return Err(PinError),
+                    Err(HandleError::Owned(e)) if owned_read_failed(&e) => return Err(PinError),
+                    Err(_) => false,
+                }
             }
             _ => false,
         };
         if !ok {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Whether any published variable is an entity id (the caller then opens personal.db).

@@ -173,6 +173,11 @@ pub enum LifecycleError {
     /// read). rehydrate_focus_run writes nothing; the caller cancels.
     #[error("saved chat state changed while waiting")]
     ResumeStoreChanged,
+    /// G2-3: the chat's saved state could not be read to check the pin (a store is
+    /// locked or a read failed). Says nothing about whether it changed: the run is NOT
+    /// cancelled (cancel_stale_resume ignores it) and stays parked for another resume.
+    #[error("the chat's saved state could not be read just now; the run is still waiting")]
+    ResumeStoreUnreadable,
     #[error("Reentry: {0}")]
     Reentry(#[from] ReentryError),
 
@@ -5242,14 +5247,17 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// chat's stores as they are now, and give the run back its published ids. Writes
     /// nothing. Refuses (ResumeStoreChanged) when: the metadata does not parse; the store
     /// was unreadable at checkpoint time; a pinned seed's version differs now (or there is
-    /// no chat to read it from, or it cannot be read); a published id does not verify.
-    /// The ids are restored only after every check passed.
+    /// no chat to read it from, or the name is not a versioned name); a published id does
+    /// not verify. G2-3: a store that cannot be opened or read now is not a change: that is
+    /// ResumeStoreUnreadable, which leaves the run parked. The ids are restored only after
+    /// every check passed.
     pub(crate) async fn check_resume_pin(
         &mut self,
         extra: Option<&str>,
     ) -> Result<(), LifecycleError> {
         use crate::conductor::resume_pin;
         let changed = || LifecycleError::ResumeStoreChanged;
+        let unreadable = || LifecycleError::ResumeStoreUnreadable;
         let pinned = resume_pin::parse(extra).map_err(|_| changed())?;
         if pinned.unreadable {
             return Err(changed());
@@ -5300,7 +5308,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 key_hex,
             )
             .await
-            .map_err(|_| changed())?;
+            .map_err(|_| unreadable())?;
             let now = resume_pin::current_device_seed(
                 &mut conn,
                 &mut personal,
@@ -5309,7 +5317,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 steps,
             )
             .await
-            .map_err(|_| changed())?;
+            .map_err(|_| unreadable())?;
             if now.as_deref() != Some(pinned_seed) {
                 return Err(changed());
             }
@@ -5317,9 +5325,12 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         if let Some(pinned_versions) = pinned.versions.as_ref().filter(|v| !v.is_empty()) {
             let chat = self.context_key.as_deref().ok_or_else(changed)?;
             let names: Vec<&str> = pinned_versions.keys().map(String::as_str).collect();
+            if !names.iter().all(|n| resume_pin::is_versioned_name(n)) {
+                return Err(changed());
+            }
             let now = resume_pin::read_versions(&mut conn, Some(chat), &self.focus_id, &names)
                 .await
-                .map_err(|_| changed())?;
+                .map_err(|_| unreadable())?;
             if &now != pinned_versions {
                 return Err(changed());
             }
@@ -5338,7 +5349,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                         key_hex,
                     )
                     .await
-                    .map_err(|_| changed())?,
+                    .map_err(|_| unreadable())?,
                 )
             } else {
                 None
@@ -5351,6 +5362,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 &pinned.published,
             )
             .await
+            .map_err(|_| unreadable())?
             {
                 return Err(changed());
             }
@@ -18146,6 +18158,45 @@ steps:
                 matches!(err, LifecycleError::ResumeStoreChanged),
                 "added: {err:?}"
             );
+        })
+        .await;
+    }
+
+    /// G2-3: a store that cannot be read for the moment (another connection holds its
+    /// write lock) is not a change. The resume fails without the "saved chat state
+    /// changed" refusal, so the run is not cancelled, and the same resume passes once
+    /// the lock is gone.
+    #[tokio::test]
+    async fn a_locked_store_does_not_refuse_a_resume_as_changed() {
+        with_temp_data_root(async {
+            let mut run = device_pin_run();
+            add_device(&run, "Study laptop", "PF2ABC3D").await;
+            let extra = device_checkpoint(&mut run).await;
+            assert!(crate::conductor::resume_pin::parse(Some(&extra))
+                .unwrap()
+                .device_seed
+                .is_some());
+
+            let mut writer = personal(&run).await;
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut writer)
+                .await
+                .unwrap();
+            let err = device_pin_run()
+                .check_resume_pin(Some(&extra))
+                .await
+                .unwrap_err();
+            assert!(
+                !matches!(err, LifecycleError::ResumeStoreChanged),
+                "a lock is not a change: {err:?}"
+            );
+            sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+            drop(writer);
+
+            device_pin_run()
+                .check_resume_pin(Some(&extra))
+                .await
+                .expect("the same resume passes once the lock is gone");
         })
         .await;
     }

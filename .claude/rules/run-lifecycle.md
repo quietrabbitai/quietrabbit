@@ -165,6 +165,11 @@ is deferred. The byte cap on the chat history window is not built and stays defe
   LifecycleError::ResumeStoreChanged on a changed version, an id that does not verify, the unreadable
   marker, metadata that does not parse, or pinned versions with no chat. The ids are restored only when
   every check passes. The shared helper cancels with "saved chat state changed while waiting".
+  G2-3: a store that cannot be OPENED OR READ NOW (a lock, a failed read) is not a change: personal.db's
+  open, the version and device-seed reads and a published id's store read give
+  LifecycleError::ResumeStoreUnreadable, which cancel_stale_resume ignores, so the run stays parked and
+  the next resume (or sweep tick) tries again. verify_published is Ok(false) only for an id that is not
+  there, Err for a read error. A pinned name that is not a versioned name is still a change.
   Re-entry with writer rows is tested (lifecycle.rs reentry_with_writer_rows).
   G1-1: a STATUS WORD (brief_put's brief_state, artifact_append's append_state) is not an id. It goes in
   its own `status` map (resume_pin::split_published), is not verified, and is restored only when the
