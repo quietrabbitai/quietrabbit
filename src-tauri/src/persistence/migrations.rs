@@ -1289,16 +1289,51 @@ fn checked_files_set() -> &'static std::sync::Mutex<HashSet<PathBuf>> {
     CHECKED_FILES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
-/// Returns true if `path` was already recorded as checked by an earlier
-/// call in this process run, marking it checked as a side effect if not.
-/// Deliberately check-and-set in one lock acquisition (like path_lock's own
-/// get-or-create above) so two racing callers can't both observe "not yet
-/// checked" for the same path.
+/// Files whose trailing check FAILED in this process run (DB1-2). A file in
+/// this set gets the full integrity_check on every open, so a damaged file
+/// keeps failing its opens instead of being skipped on the next one; a file
+/// that later passes moves to CHECKED_FILES.
+static FAILED_FILES: OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn failed_files_set() -> &'static std::sync::Mutex<HashSet<PathBuf>> {
+    FAILED_FILES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+/// Whether `path` passed its check earlier in this process run.
 fn already_checked_this_run(path: &Path) -> bool {
-    let mut guard = checked_files_set()
+    checked_files_set()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    !guard.insert(path.to_path_buf())
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(path)
+}
+
+/// Whether `path` failed its check earlier in this process run.
+fn failed_this_run(path: &Path) -> bool {
+    failed_files_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(path)
+}
+
+/// Record the outcome of `path`'s trailing check (DB1-2). Only a check that
+/// returned `ok` marks the file checked; a failed one marks it failed, so
+/// later opens run the full check again rather than skipping it. A check
+/// that errored before it returned records nothing and runs again next time.
+/// The path lock in migrate_db_file serializes the opens of one file, so
+/// recording after the check cannot race another open's decision.
+fn record_integrity_result(path: &Path, ok: bool) {
+    let (add, remove) = if ok {
+        (checked_files_set(), failed_files_set())
+    } else {
+        (failed_files_set(), checked_files_set())
+    };
+    remove
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(path);
+    add.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_path_buf());
 }
 
 #[cfg(test)]
@@ -1334,7 +1369,11 @@ fn integrity_check_decision(
     match db_path {
         None => Some(true),
         Some(path) => {
-            if already_checked_this_run(path) {
+            if failed_this_run(path) {
+                // DB1-2: a file that failed its check keeps being checked
+                // in full, so it keeps failing until it is sound again.
+                Some(true)
+            } else if already_checked_this_run(path) {
                 None
             } else {
                 Some(migrations_applied_this_call > 0)
@@ -1731,8 +1770,12 @@ async fn run_pending(
             "PRAGMA quick_check"
         };
         let check: Option<(String,)> = sqlx::query_as(pragma).fetch_optional(&mut *conn).await?;
+        let ok = matches!(check, Some((ref s,)) if s == "ok");
+        if let Some(path) = db_path {
+            record_integrity_result(path, ok);
+        }
 
-        if !matches!(check, Some((ref s,)) if s == "ok") {
+        if !ok {
             return Err(MigrationError::Failed {
                 db_path: prefix.to_owned(),
                 plain_language: "Quiet Rabbit found a problem with its database. \
@@ -5331,14 +5374,29 @@ mod tests {
     #[test]
     fn integrity_check_decision_skips_a_same_run_reopen_of_an_already_checked_file() {
         let fake_path = PathBuf::from(format!("/fake/gate-test-{}.db", uuid::Uuid::new_v4()));
-        // First open records this path as checked, regardless of outcome.
+        // The first open runs the full check; its passing result records
+        // this path as checked (DB1-2: only a check that passed does).
         assert_eq!(integrity_check_decision(Some(&fake_path), 3), Some(true));
+        record_integrity_result(&fake_path, true);
         // Any subsequent open of the SAME path in this process run must
         // skip entirely -- even one that itself has further migrations to
         // apply, per items.id=484's own "on every subsequent open... skip
         // the check entirely" spec (no carve-out for a later migration).
         assert_eq!(integrity_check_decision(Some(&fake_path), 0), None);
         assert_eq!(integrity_check_decision(Some(&fake_path), 2), None);
+    }
+
+    #[test]
+    fn integrity_check_decision_keeps_running_the_full_check_on_a_file_that_failed_it() {
+        // DB1-2: a file whose check failed must not be skipped on later opens.
+        let fake_path = PathBuf::from(format!("/fake/gate-test-{}.db", uuid::Uuid::new_v4()));
+        assert_eq!(integrity_check_decision(Some(&fake_path), 0), Some(false));
+        record_integrity_result(&fake_path, false);
+        assert_eq!(integrity_check_decision(Some(&fake_path), 0), Some(true));
+        assert_eq!(integrity_check_decision(Some(&fake_path), 0), Some(true));
+        // Once it passes, it is skipped like any other checked file.
+        record_integrity_result(&fake_path, true);
+        assert_eq!(integrity_check_decision(Some(&fake_path), 0), None);
     }
 
     #[tokio::test]
@@ -6811,5 +6869,54 @@ mod tests {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    // -- DB1-2: a failed integrity check must not be skipped later ----------
+
+    #[tokio::test]
+    async fn a_failed_integrity_check_keeps_failing_later_opens_of_the_same_file() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("damaged.db");
+        // A row that breaks its table's CHECK constraint: both integrity_check
+        // and quick_check report it.
+        let mut conn = open_keyed_scratch(&db).await;
+        exec_all(
+            &mut conn,
+            &[
+                "CREATE TABLE t (x INTEGER CHECK (x > 0))",
+                "PRAGMA ignore_check_constraints = ON",
+                "INSERT INTO t (x) VALUES (-1)",
+            ],
+        )
+        .await;
+        conn.close().await.unwrap();
+
+        let mut first = open_keyed_scratch(&db).await;
+        let first = run_migrations_with_steps(
+            &mut first,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_v1_steps(),
+        )
+        .await;
+        assert!(
+            matches!(first, Err(MigrationError::Failed { .. })),
+            "the first open reports the damage: {first:?}"
+        );
+        let mut second = open_keyed_scratch(&db).await;
+        let second = run_migrations_with_steps(
+            &mut second,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_v1_steps(),
+        )
+        .await;
+        assert!(
+            matches!(second, Err(MigrationError::Failed { .. })),
+            "a later open of the same damaged file must fail too: {second:?}"
+        );
     }
 }
