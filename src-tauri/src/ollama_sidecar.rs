@@ -85,8 +85,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 
-use reqwest::Client;
-
 use crate::ollama_ownership;
 use crate::ollama_spawn_thread::{self, SpawnedChild};
 
@@ -562,7 +560,10 @@ impl OllamaSidecar {
     ///   - binary question only (running or not)
     ///   - startup-only, not used for runtime monitoring
     async fn detect(&self) -> DetectionResult {
-        let client = match Client::builder().timeout(Duration::from_secs(2)).build() {
+        let client = match crate::providers::ollama_client::loopback_client_builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+        {
             Ok(c) => c,
             Err(_) => return DetectionResult::NotFound,
         };
@@ -726,7 +727,10 @@ impl OllamaSidecar {
     async fn wait_for_ready(child: &mut SpawnedChild, port: u16, probes: u32) -> ReadyOutcome {
         const TICKS_PER_PROBE: u32 = 5;
 
-        let client = match Client::builder().timeout(Duration::from_secs(2)).build() {
+        let client = match crate::providers::ollama_client::loopback_client_builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+        {
             Ok(c) => c,
             Err(_) => return ReadyOutcome::TimedOut,
         };

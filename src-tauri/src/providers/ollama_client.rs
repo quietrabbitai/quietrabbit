@@ -103,6 +103,21 @@ fn completion_status_of(data: &Value) -> crate::providers::types::CompletionStat
     }
 }
 
+/// The one way to build a reqwest client that talks to QR's own sidecar on
+/// 127.0.0.1 (audit M-4). reqwest reads the system proxy settings
+/// (`HTTP_PROXY`, `ALL_PROXY`, the macOS and Windows system proxy) by default
+/// and has no loopback exception, so without `.no_proxy()` a user's or an
+/// employer's proxy would receive every local prompt, OCR page and extraction
+/// prompt in plain HTTP. Redirects are refused too: the sidecar never
+/// redirects, and a 3xx from something on its port must not send the request
+/// anywhere else. Every loopback client in this file and in ollama_sidecar.rs
+/// starts here (pinned by `loopback_clients_are_all_built_by_the_helper`).
+pub(crate) fn loopback_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 fn context_warning_threshold() -> f64 {
     std::env::var("QR_CONTEXT_WARNING_THRESHOLD")
         .ok()
@@ -206,15 +221,15 @@ impl Default for OllamaClient {
 impl OllamaClient {
     pub fn new() -> Self {
         Self {
-            client: Client::builder()
+            client: loopback_client_builder()
                 .timeout(Duration::from_secs(OLLAMA_TIMEOUT_SECS))
                 .build()
                 .expect("reqwest client build should never fail"),
-            health_client: Client::builder()
+            health_client: loopback_client_builder()
                 .timeout(Duration::from_secs(OLLAMA_CONNECT_TIMEOUT_SECS))
                 .build()
                 .expect("reqwest health client build should never fail"),
-            pull_client: Client::builder()
+            pull_client: loopback_client_builder()
                 .build()
                 .expect("reqwest pull client build should never fail"),
         }
@@ -1516,6 +1531,12 @@ mod tests {
             std::env::set_var(name, value);
             Self { name, saved }
         }
+
+        fn unset(name: &'static str) -> Self {
+            let saved = std::env::var(name).ok();
+            std::env::remove_var(name);
+            Self { name, saved }
+        }
     }
 
     impl Drop for EnvVarGuard {
@@ -1559,5 +1580,147 @@ mod tests {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let _port = crate::ollama_sidecar::ForcedPortGuard::set(23456);
         assert_eq!(base_url(), "http://127.0.0.1:23456");
+    }
+
+    // -- M-4: loopback clients never use a proxy or follow a redirect --------
+
+    /// A loopback listener that answers every request with `response` and
+    /// counts the connections it accepted.
+    fn answering_listener(
+        response: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, count)
+    }
+
+    const OK_TAGS: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                           Content-Length: 13\r\nConnection: close\r\n\r\n{\"models\":[]}";
+
+    /// Audit M-4: with a system proxy set (here a loopback stand-in, so the test
+    /// needs no network), each of OllamaClient's three clients and the
+    /// sidecar's probe builder must reach the 127.0.0.1 target directly. Before
+    /// the fix every request went to the proxy.
+    #[tokio::test]
+    async fn loopback_clients_ignore_the_system_proxy() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let (proxy_port, proxy_hits) = answering_listener(OK_TAGS);
+        let (target_port, target_hits) = answering_listener(OK_TAGS);
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        let _guards = [
+            EnvVarGuard::set("HTTP_PROXY", &proxy),
+            EnvVarGuard::set("http_proxy", &proxy),
+            EnvVarGuard::set("ALL_PROXY", &proxy),
+            EnvVarGuard::set("all_proxy", &proxy),
+            EnvVarGuard::unset("NO_PROXY"),
+            EnvVarGuard::unset("no_proxy"),
+        ];
+
+        let ollama = OllamaClient::new();
+        let probe = loopback_client_builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{target_port}/api/tags");
+        for (name, client) in [
+            ("client", &ollama.client),
+            ("health_client", &ollama.health_client),
+            ("pull_client", &ollama.pull_client),
+            ("sidecar probe", &probe),
+        ] {
+            let resp = client.get(&url).send().await;
+            assert!(
+                resp.as_ref().is_ok_and(|r| r.status().is_success()),
+                "{name}: request failed: {resp:?}"
+            );
+        }
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a loopback request went to the system proxy"
+        );
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    /// Audit M-4: a 3xx from whatever answers on the sidecar's port must not
+    /// send the request on to another address.
+    #[tokio::test]
+    async fn loopback_clients_do_not_follow_redirects() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let (elsewhere_port, elsewhere_hits) = answering_listener(OK_TAGS);
+        let redirect: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{elsewhere_port}/api/tags\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_boxed_str(),
+        );
+        let (redirect_port, _) = answering_listener(redirect);
+        let url = format!("http://127.0.0.1:{redirect_port}/api/tags");
+
+        let ollama = OllamaClient::new();
+        let probe = loopback_client_builder().build().unwrap();
+        for (name, client) in [
+            ("client", &ollama.client),
+            ("health_client", &ollama.health_client),
+            ("pull_client", &ollama.pull_client),
+            ("sidecar probe", &probe),
+        ] {
+            let resp = client.get(&url).send().await.unwrap();
+            assert_eq!(resp.status().as_u16(), 302, "{name} followed the redirect");
+        }
+        assert_eq!(elsewhere_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Audit M-4: every reqwest client aimed at the sidecar goes through
+    /// loopback_client_builder(), so a new one cannot quietly drop
+    /// `.no_proxy()`. Textual, like the repo's other scan tests.
+    #[test]
+    fn loopback_clients_are_all_built_by_the_helper() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for rel in ["providers/ollama_client.rs", "ollama_sidecar.rs"] {
+            let src = std::fs::read_to_string(root.join(rel)).unwrap();
+            // Code lines only: not comments and not this test's own literals.
+            let builders = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//") && !l.contains('"'))
+                .filter(|l| l.contains("Client::builder()"))
+                .count();
+            let allowed = if rel == "providers/ollama_client.rs" {
+                1
+            } else {
+                0
+            };
+            assert_eq!(
+                builders, allowed,
+                "{rel}: build loopback clients with loopback_client_builder()"
+            );
+        }
+        let src = std::fs::read_to_string(root.join("providers/ollama_client.rs")).unwrap();
+        let helper = src
+            .split("pub(crate) fn loopback_client_builder()")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap();
+        assert!(
+            helper.contains(".no_proxy()"),
+            "the helper must disable proxies"
+        );
+        assert!(
+            helper.contains("redirect(reqwest::redirect::Policy::none())"),
+            "the helper must refuse redirects"
+        );
     }
 }
