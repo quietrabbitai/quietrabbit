@@ -22,7 +22,7 @@ Quiet Rabbit is a desktop application — download, install, and the interactive
 onboarding guides you through everything. No technical expertise required.
 No manual configuration.
 
-Quiet Rabbit runs its own bundled Ollama on a dedicated local port and never connects to
+Quiet Rabbit runs its own bundled Ollama on a dedicated local port and never uses
 an Ollama you installed yourself, so the two do not conflict. Models you already pulled
 are not shared.
 
@@ -60,7 +60,19 @@ Quiet Rabbit routes work by how far it leaves your device, and you choose at eve
   opt-in.
 
 For a sensitive Focus, set its ceiling (Maximum permitted tier) to "Local only" and Quiet Rabbit runs its AI steps for it on your machine.
-Every external service interaction asks before acting.
+When the privacy filter spots something personal in what Quiet Rabbit is about to send, you decide what happens to it.
+
+---
+
+## License
+
+Quiet Rabbit is source-available under the Business Source License 1.1 (SPDX: `BUSL-1.1`),
+(c) 2026 Jason Kulaga. Production use is free for up to five people in total, all members of
+one household, when it is not used in or for the benefit of a for-profit business. An
+individual's self-employed work with no employees, including work for clients, does not count
+as for the benefit of a for-profit business. Any other production use needs a commercial
+license. See [LICENSE](LICENSE) for the full terms and
+[COMMERCIAL.md](COMMERCIAL.md) for a plain summary.
 
 ---
 
