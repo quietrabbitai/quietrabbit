@@ -1587,6 +1587,9 @@ pub async fn run_rotation(
     }
     let _guard =
         epoch_guard::begin_rotation(env.user_id).map_err(|_| RotationError::RotationInProgress)?;
+    // Efficiency 1 Fix A: every file of this user is migrated again on its next open
+    // after the rotation (forgotten now and when this returns).
+    let _forget = crate::persistence::migrations::ForgetMigratedFiles::for_user(env.user_id);
     check_no_writers(env)?;
 
     let kind = request.kind();
@@ -1955,6 +1958,9 @@ pub async fn resume_rotation(
 ) -> Result<ResumeOutcome, RotationError> {
     let _guard =
         epoch_guard::begin_rotation(env.user_id).map_err(|_| RotationError::RotationInProgress)?;
+    // Efficiency 1 Fix A: every file of this user is migrated again on its next open
+    // after the rotation (forgotten now and when this returns).
+    let _forget = crate::persistence::migrations::ForgetMigratedFiles::for_user(env.user_id);
     check_no_writers(env)?;
     let run = load_run_reported(env, pending, new_dek, Phase::Resuming).await?;
     // A resume starts where the run it continues will (a promoted forward one
@@ -2052,6 +2058,9 @@ pub async fn cancel_rotation(
     }
     let _guard =
         epoch_guard::begin_rotation(env.user_id).map_err(|_| RotationError::RotationInProgress)?;
+    // Efficiency 1 Fix A: every file of this user is migrated again on its next open
+    // after the rotation (forgotten now and when this returns).
+    let _forget = crate::persistence::migrations::ForgetMigratedFiles::for_user(env.user_id);
     check_no_writers(env)?;
     let run = load_run_reported(env, pending, new_dek, Phase::RollingBack).await?;
     finish_rollback(&run, "cancelled").await

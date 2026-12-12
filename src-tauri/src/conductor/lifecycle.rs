@@ -18182,6 +18182,17 @@ steps:
                 .execute(&mut writer)
                 .await
                 .unwrap();
+            // Efficiency 1 Fix A: an open of a file this process already migrated takes
+            // no lock and would pass; forget it so the open meets the lock, as the first
+            // open of personal.db after a restart does.
+            crate::persistence::migrations::forget_migrated_for_test(
+                &crate::persistence::migrations::get_data_root()
+                    .join("users")
+                    .join(&run.user_id)
+                    .join("personas")
+                    .join(&run.persona_id)
+                    .join("personal.db"),
+            );
             let err = device_pin_run()
                 .check_resume_pin(Some(&extra))
                 .await

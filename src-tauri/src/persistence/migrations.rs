@@ -1350,6 +1350,131 @@ fn record_integrity_result(path: &Path, ok: bool) {
         .insert(path.to_path_buf());
 }
 
+/// Efficiency 1 Fix A: files this process has already migrated, with the identity
+/// of the file and the key it was migrated under. migrate_db_file skips a file whose
+/// entry still matches: same path, same file on disk (device and inode, and creation
+/// time where the platform has one), same prefix and same key. Never persisted, so a
+/// new process migrates (and checks) every file once. A file whose identity cannot be
+/// read is never recorded, so it is always migrated.
+///
+/// Cleared for a user by forget_migrated_files_of_user, which key rotation (and so a
+/// restore, which runs as a rotation) calls when it starts and when it ends; a changed
+/// key alone already misses, because the key is part of the entry. Moving Day import
+/// is not built: when it is, it must call the same function after it replaces files.
+static MIGRATED_FILES: OnceLock<std::sync::Mutex<HashMap<PathBuf, MigratedFile>>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MigratedFile {
+    identity: FileIdentity,
+    prefix: String,
+    /// SHA-256 of the key hex (never the key), or None for an unencrypted file.
+    key_digest: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    created: Option<std::time::SystemTime>,
+}
+
+fn migrated_files() -> &'static std::sync::Mutex<HashMap<PathBuf, MigratedFile>> {
+    MIGRATED_FILES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The identity of the file at `path`, or None when it cannot be read (or the
+/// platform gives neither an inode nor a creation time).
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    let created = meta.created().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            dev_ino: (meta.dev(), meta.ino()),
+            created,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        created.map(|c| FileIdentity { created: Some(c) })
+    }
+}
+
+fn migrated_entry(path: &Path, prefix: &str, key_hex: Option<&str>) -> Option<MigratedFile> {
+    use sha2::{Digest, Sha256};
+    Some(MigratedFile {
+        identity: file_identity(path)?,
+        prefix: prefix.to_owned(),
+        key_digest: key_hex.map(|k| Sha256::digest(k.as_bytes()).into()),
+    })
+}
+
+/// Whether `path` was migrated earlier in this process and is still the same file
+/// under the same key. A file that failed its integrity check is never skipped.
+fn already_migrated_this_run(path: &Path, prefix: &str, key_hex: Option<&str>) -> bool {
+    if failed_this_run(path) {
+        return false;
+    }
+    let Some(now) = migrated_entry(path, prefix, key_hex) else {
+        return false;
+    };
+    migrated_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        == Some(&now)
+}
+
+fn record_migrated(path: &Path, prefix: &str, key_hex: Option<&str>) {
+    let mut map = migrated_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match migrated_entry(path, prefix, key_hex) {
+        Some(entry) => {
+            map.insert(path.to_path_buf(), entry);
+        }
+        None => {
+            map.remove(path);
+        }
+    }
+}
+
+/// Efficiency 1 Fix A: forget every file under this user's tree (users/{user_id}/),
+/// so the next open of each migrates it again. Key rotation calls it when it starts
+/// and when it ends, whatever the outcome.
+pub fn forget_migrated_files_of_user(user_id: &str) {
+    let root = get_data_root().join("users").join(user_id);
+    migrated_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|path, _| !path.starts_with(&root));
+}
+
+/// Forgets on creation and again on drop: held for the length of a rotation.
+pub struct ForgetMigratedFiles(String);
+
+impl ForgetMigratedFiles {
+    pub fn for_user(user_id: &str) -> Self {
+        forget_migrated_files_of_user(user_id);
+        Self(user_id.to_owned())
+    }
+}
+
+impl Drop for ForgetMigratedFiles {
+    fn drop(&mut self) {
+        forget_migrated_files_of_user(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn forget_migrated_for_test(path: &Path) {
+    migrated_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(path);
+}
+
 #[cfg(test)]
 fn is_marked_checked_for_test(path: &Path) -> bool {
     checked_files_set()
@@ -1919,8 +2044,17 @@ async fn migrate_db_file(
     std::fs::create_dir_all(db_path.parent().unwrap())?;
     let lock = path_lock(db_path);
     let _guard = lock.lock().await;
+    // Efficiency 1 Fix A: a file this process already migrated (same file, same key)
+    // is not opened, locked or replayed again. Checked under the path lock, so it
+    // never skips a migration that is still running.
+    if already_migrated_this_run(db_path, prefix, key_hex) {
+        return Ok(0);
+    }
     let mut conn = open_raw(db_path).await?;
-    run_migrations_at(&mut conn, prefix, key_hex, Some(db_path)).await
+    let applied = run_migrations_at(&mut conn, prefix, key_hex, Some(db_path)).await?;
+    drop(conn);
+    record_migrated(db_path, prefix, key_hex);
+    Ok(applied)
 }
 
 // ---------------------------------------------------------------------------
@@ -6945,6 +7079,165 @@ mod tests {
         );
     }
 
+    // -- Efficiency 1 Fix A: what is skipped and what is not -----------------------
+
+    /// A second open of a file this process already migrated runs nothing: it does not
+    /// even take the migration lock, so it returns at once while another connection
+    /// holds the write lock. A different key, a file replaced at the same path, and a
+    /// rotation's forget all make the next open migrate again.
+    #[tokio::test]
+    async fn fix_a_a_migrated_file_is_not_migrated_again_until_it_or_its_key_changes() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let saved_network = std::env::var("QR_NETWORK_STORAGE").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        std::env::remove_var("QR_NETWORK_STORAGE");
+        let (user_id, persona_id) = ("fixa-user", "fixa-persona");
+        let db_path = tempdir
+            .path()
+            .join("users")
+            .join(user_id)
+            .join("personas")
+            .join(persona_id)
+            .join("messages.db");
+        let key = dk(user_id, DbPurpose::Messages, persona_id);
+
+        migrate_messages_db(user_id, persona_id, TEST_KEY_HEX)
+            .await
+            .expect("first open migrates");
+        assert!(already_migrated_this_run(&db_path, "messages", Some(&key)));
+        assert!(
+            !already_migrated_this_run(&db_path, "messages", Some(&"ab".repeat(32))),
+            "another key is not the same entry"
+        );
+
+        // Another connection holds the write lock for longer than the busy timeout.
+        // A skipped open touches nothing, so it returns at once.
+        let mut writer = open_verify_conn(&db_path, Some(&key)).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        let second = migrate_messages_db(user_id, persona_id, TEST_KEY_HEX).await;
+        let took = start.elapsed();
+        sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+        drop(writer);
+
+        // A rotation forgets the user's files; another user's entry is kept.
+        crate::persistence::migrations::forget_migrated_files_of_user("someone-else");
+        let kept = already_migrated_this_run(&db_path, "messages", Some(&key));
+        let forget = ForgetMigratedFiles::for_user(user_id);
+        let forgotten = !already_migrated_this_run(&db_path, "messages", Some(&key));
+        drop(forget);
+        migrate_messages_db(user_id, persona_id, TEST_KEY_HEX)
+            .await
+            .unwrap();
+        let again = already_migrated_this_run(&db_path, "messages", Some(&key));
+
+        // The file replaced at the same path (a new file): migrated again.
+        std::fs::remove_file(&db_path).unwrap();
+        for side in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{side}", db_path.display()));
+        }
+        std::fs::write(&db_path, b"").unwrap();
+        let replaced_skipped = already_migrated_this_run(&db_path, "messages", Some(&key));
+        let reopened = migrate_messages_db(user_id, persona_id, TEST_KEY_HEX).await;
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+        if let Some(v) = saved_network {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        assert_eq!(second.unwrap(), 0);
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "a skipped open waits for nothing: {took:?}"
+        );
+        assert!(kept, "another user's forget keeps this entry");
+        assert!(forgotten, "the rotation's forget drops it");
+        assert!(again, "the next open records it again");
+        assert!(!replaced_skipped, "a replaced file is a new file");
+        assert!(
+            reopened.is_ok_and(|n| n > 0),
+            "the replaced file is migrated again"
+        );
+    }
+
+    // -- Efficiency 1 Fix A: timing --------------------------------------------
+
+    /// Efficiency 1 Fix A: the time of one open, as the app opens a store (migrate, then
+    /// the caller's own connection), repeated on the same files. Run by hand:
+    /// cargo test --lib -- --ignored --nocapture fix_a_open_timing
+    #[tokio::test]
+    #[ignore]
+    async fn fix_a_open_timing() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let saved_network = std::env::var("QR_NETWORK_STORAGE").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        std::env::remove_var("QR_NETWORK_STORAGE");
+        let (user_id, persona_id) = ("timing-user", "timing-persona");
+        const N: u32 = 200;
+        let mut lines = Vec::new();
+        for name in ["outputs", "personal", "messages"] {
+            let open = || async {
+                match name {
+                    "outputs" => drop(
+                        crate::persistence::output_store::open_outputs_db(
+                            user_id,
+                            persona_id,
+                            TEST_KEY_HEX,
+                        )
+                        .await
+                        .unwrap(),
+                    ),
+                    "personal" => drop(
+                        crate::persistence::personal_store::open_personal_db(
+                            user_id,
+                            persona_id,
+                            TEST_KEY_HEX,
+                        )
+                        .await
+                        .unwrap(),
+                    ),
+                    _ => drop(
+                        crate::persistence::message_store::open_messages_db(
+                            user_id,
+                            persona_id,
+                            TEST_KEY_HEX,
+                        )
+                        .await
+                        .unwrap(),
+                    ),
+                }
+            };
+            open().await; // creates and migrates the file
+            let start = std::time::Instant::now();
+            for _ in 0..N {
+                open().await;
+            }
+            let per = start.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+            lines.push(format!("{name}.db: {per:.2} ms per open ({N} opens)"));
+        }
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+        if let Some(v) = saved_network {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        for l in lines {
+            println!("FIX_A_TIMING {l}");
+        }
+    }
+
     // -- DB1-3: an open while another connection writes ---------------------
 
     #[tokio::test]
@@ -6983,6 +7276,9 @@ mod tests {
             writer.close().await.unwrap();
         });
 
+        // Efficiency 1 Fix A would skip this second open of a file already migrated in
+        // this process; forget it so the open runs the v1 replay this test is about.
+        forget_migrated_for_test(&db_path);
         let result = migrate_messages_db(user_id, persona_id, TEST_KEY_HEX).await;
         release.await.unwrap();
 

@@ -53,6 +53,16 @@ build can be bound to one at load time.
   debug build, with a throwaway XDG_DATA_HOME.
 - It does not show that encryption works; tests/sqlcipher_linkage.rs does.
 
+## Migrating once per process (Efficiency 1 Fix A)
+- migrate_db_file skips a file this process already migrated: same path, same file on disk (device
+  and inode, creation time) and same key (a SHA-256 of the key hex, never the key). A skipped open
+  takes no migration lock, writes nothing and replays no v1 schema. A file that failed its integrity
+  check is never skipped. So a table dropped behind the app's back is not recreated until the next
+  process start: a test that edits a migrated file calls forget_migrated_for_test first.
+- Key rotation (and so restore, which runs as one) forgets every file under users/{user_id}/ when it
+  starts and when it ends (ForgetMigratedFiles). A future import that replaces files must call
+  forget_migrated_files_of_user too.
+
 ## Schema Authoring Rule
 Do not use semicolons inside string literals in .sql files.
 parse_statements() (migrations.rs) is not a general-purpose SQL parser.

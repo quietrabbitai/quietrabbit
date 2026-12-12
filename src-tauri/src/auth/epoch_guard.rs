@@ -18,11 +18,15 @@
 // test (tests below) asserts every opener that applies a SQLCipher key
 // either calls this guard or is on an explicit exempt list.
 //
-// COST: one short read-only connection to the unencrypted shared.db per
-// store open. shared.db is never created here: an unreadable shared.db
-// while a key is registered fails closed.
+// COST: one query per store open, on an idle connection of the process's
+// shared.db pool (registered by main.rs). Without a registered pool, or with
+// none idle, it is a short read-only connection instead, so the check never
+// waits on the pool: a caller may hold one of its connections. shared.db is
+// never created here: an unreadable shared.db while a key is registered fails
+// closed.
 
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Mutex, RwLock};
 
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::ConnectOptions;
@@ -156,8 +160,32 @@ pub async fn ensure_current_with_pool(
     compare(held, current)
 }
 
-/// Check against shared.db on a short read-only connection. Call first in
-/// every store opener that takes a `user_id`.
+/// The process's shared.db pool and the path it was registered for.
+static SHARED_POOL: RwLock<Option<(PathBuf, sqlx::SqlitePool)>> = RwLock::new(None);
+
+/// main.rs registers its shared.db pool here, once, so ensure_current does not
+/// open a connection per store open.
+pub fn register_shared_pool(pool: &sqlx::SqlitePool) {
+    register_pool_at(crate::providers::utils::db_path_shared(), pool.clone());
+}
+
+fn register_pool_at(path: PathBuf, pool: sqlx::SqlitePool) {
+    *SHARED_POOL.write().unwrap_or_else(|p| p.into_inner()) = Some((path, pool));
+}
+
+/// The registered pool, when it is the one for the current data root and has an
+/// idle connection.
+fn idle_shared_pool() -> Option<sqlx::SqlitePool> {
+    let registered = SHARED_POOL.read().unwrap_or_else(|p| p.into_inner());
+    let (path, pool) = registered.as_ref()?;
+    let usable = *path == crate::providers::utils::db_path_shared()
+        && !pool.is_closed()
+        && pool.num_idle() > 0;
+    usable.then(|| pool.clone())
+}
+
+/// Check against shared.db. Call first in every store opener that takes a
+/// `user_id`.
 pub async fn ensure_current(user_id: &str) -> Result<(), KeyEpochError> {
     if is_rotating_for(user_id) {
         return Err(KeyEpochError::Rotating);
@@ -165,6 +193,9 @@ pub async fn ensure_current(user_id: &str) -> Result<(), KeyEpochError> {
     let Some(held) = effective_epoch(user_id) else {
         return Ok(());
     };
+    if let Some(pool) = idle_shared_pool() {
+        return ensure_current_with_pool(&pool, user_id).await;
+    }
     let mut conn = SqliteConnectOptions::new()
         .filename(crate::providers::utils::db_path_shared())
         .create_if_missing(false)
@@ -284,6 +315,75 @@ mod tests {
         ));
         // Other users are unaffected.
         assert!(ensure_current("rot-flag-other").await.is_ok());
+    }
+
+    /// Efficiency 1 Fix A. The pool and the file on disk hold different epochs,
+    /// so the answer shows which one was read.
+    #[tokio::test]
+    async fn ensure_current_reads_the_registered_pool_and_falls_back_to_the_file() {
+        use sqlx::Connection;
+        let _serial = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("QR_DATA_ROOT", tmp.path());
+        let user = "guard-pool-user";
+        let shared = crate::providers::utils::db_path_shared();
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        let mut file = SqliteConnectOptions::new()
+            .filename(&shared)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE user_key_wrappers (user_id TEXT PRIMARY KEY, key_epoch INTEGER NOT NULL)",
+            "INSERT INTO user_key_wrappers (user_id, key_epoch) VALUES ('guard-pool-user', 3)",
+        ] {
+            sqlx::query(sql).execute(&mut file).await.unwrap();
+        }
+        file.close().await.unwrap();
+        set_resident(user, 3);
+
+        // The pool says the key was rotated: the stale epoch is refused.
+        let pool = pool_with_epoch(user, 4).await;
+        register_pool_at(shared.clone(), pool.clone());
+        // A returned connection reaches the pool through a spawned task.
+        while pool.num_idle() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let through_pool = ensure_current(user).await;
+        // No idle connection: the file answers, without waiting for one.
+        let held = pool.acquire().await.unwrap();
+        let busy = ensure_current(user).await;
+        drop(held);
+        while pool.num_idle() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Another data root's pool is not this one's: the file answers.
+        register_pool_at(tmp.path().join("elsewhere.db"), pool.clone());
+        let other_root = ensure_current(user).await;
+
+        *SHARED_POOL.write().unwrap() = None;
+        let unregistered = ensure_current(user).await;
+        clear_resident_for(user);
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+
+        assert!(
+            matches!(
+                through_pool,
+                Err(KeyEpochError::Changed {
+                    held: 3,
+                    current: Some(4)
+                })
+            ),
+            "{through_pool:?}"
+        );
+        assert!(busy.is_ok(), "{busy:?}");
+        assert!(other_root.is_ok(), "{other_root:?}");
+        assert!(unregistered.is_ok(), "{unregistered:?}");
     }
 
     #[test]
