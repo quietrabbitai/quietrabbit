@@ -65,6 +65,9 @@ paths:
   and provider choices make the app ask or refuse; every catalogued personal field defaults to omit;
   a Persona with no registry entry reads as "protected". Check this for any new restricting setting
   stored in a per-account or per-Persona database.
+- Setting aside a Persona's personal.db also deletes its OWNER rows in persona_share_sync_settings
+  (integration_keys.db): an empty snapshot would read to a recipient as "everything was deleted". Any
+  new push of personal.db content must be stopped here too. Group sync pushes only on a write.
 - A recipient's view_cache.db set aside refills only when the sharer's content next changes (push is
   hash-gated).
 - After a restore phrase has matched the stored recovery key and opened the seal, NOTHING is recorded

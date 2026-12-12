@@ -89,6 +89,7 @@ use crate::auth::kdf;
 use crate::auth::key_rotation_io::{self as io, DbHealth, DbKeyState, InventoryItem, ItemTarget};
 use crate::auth::registry::KeyRegistry;
 use crate::auth::sharing_keypair;
+use crate::auth::subkeys::DbPurpose;
 use crate::auth::user_store::{
     self, PendingRotation, RotationDirection, RotationItem, RotationKind, RotationState,
     StagedRotation, UserStoreError,
@@ -1046,12 +1047,43 @@ async fn db_is_damaged(run: &Run<'_>, item: &RotationItem) -> bool {
 /// promotion and before the rotation is finished, so a crash in between is
 /// finished by resume. Reads the rows: a note may have been added on the way.
 async fn set_aside_damaged(run: &Run<'_>) -> Result<(), RotationError> {
+    let mut emptied_personas = Vec::new();
     for item in user_store::list_rotation_items(run.env.pool, &run.rotation_id).await? {
-        if is_set_aside_item(&item) {
-            io::set_aside(&run.abs(&item), run.from_epoch)?;
+        if !is_set_aside_item(&item) {
+            continue;
+        }
+        io::set_aside(&run.abs(&item), run.from_epoch)?;
+        if let Some(ItemTarget::Db(t)) = io::target_for_rel_path(&item.rel_path) {
+            if t.purpose == DbPurpose::Personal {
+                emptied_personas.push(t.scope);
+            }
         }
     }
-    Ok(())
+    stop_sharing_from(run, &emptied_personas).await
+}
+
+/// Forget where these Personas are shared to. Their facts start over empty, and
+/// a recipient takes an empty snapshot to mean the owner deleted everything.
+/// The settings live in integration_keys.db, so they outlive personal.db.
+async fn stop_sharing_from(run: &Run<'_>, personas: &[String]) -> Result<(), RotationError> {
+    const REL: &str = "integration_keys.db";
+    let path = run.env.user_dir.join(REL);
+    // Set aside itself: the settings are gone with it.
+    if personas.is_empty() || !path.is_file() {
+        return Ok(());
+    }
+    let failed = |detail: String| RotationError::Item {
+        rel_path: REL.to_owned(),
+        detail,
+    };
+    let Some(ItemTarget::Db(target)) = io::target_for_rel_path(REL) else {
+        return Err(failed("not a known database".to_owned()));
+    };
+    let key = io::db_key_for(&target, &run.new_dek, run.env.user_id, run.to_epoch)
+        .map_err(|e| failed(e.to_string()))?;
+    io::delete_owner_share_settings(&path, &key, personas)
+        .await
+        .map_err(|e| file_err(REL, e))
 }
 
 /// A failure that belongs to one file (it could not be read, moved, or its

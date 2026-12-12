@@ -373,6 +373,40 @@ pub fn db_key_for(
     Ok(subkeys::encode_hex(key.as_ref()))
 }
 
+/// Delete the OWNER rows of persona_share_sync_settings for `personas` in the
+/// integration_keys.db at `path`. A database without that table has none.
+pub async fn delete_owner_share_settings(
+    path: &Path,
+    key_hex: &str,
+    personas: &[String],
+) -> Result<(), RekeyError> {
+    let failed = |detail: String| RekeyError::Unreadable(detail);
+    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)
+        .map_err(|e| failed(e.to_string()))?
+        .connect()
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sqlite_master WHERE name = 'persona_share_sync_settings'",
+    )
+    .fetch_optional(&mut conn)
+    .await
+    .map_err(|e| failed(e.to_string()))?;
+    if exists.is_some() {
+        for persona in personas {
+            sqlx::query(
+                "DELETE FROM persona_share_sync_settings
+                 WHERE persona_id = ? AND role = 'owner'",
+            )
+            .bind(persona)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        }
+    }
+    conn.close().await.map_err(|e| failed(e.to_string()))
+}
+
 /// Free bytes on the filesystem holding `path`, or None if it cannot be
 /// determined (the caller must then decide; the engine treats None as "not
 /// enough information" and says so rather than guessing).

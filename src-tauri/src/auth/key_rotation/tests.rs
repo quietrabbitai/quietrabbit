@@ -3417,3 +3417,58 @@ async fn damage_found_while_resuming_does_not_strand_the_change() {
         .expect("resume finishes");
     fx.assert_set_aside(MESSAGES, &damaged);
 }
+
+async fn open_keyed(path: &Path, key: &str) -> sqlx::SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .pragma("key", format!("\"x'{key}'\""))
+        .pragma("cipher_compatibility", "4")
+        .connect()
+        .await
+        .unwrap()
+}
+
+// items.id=1028: an empty personal.db must not reach a recipient as "the owner
+// deleted everything". The owner-side share settings live in integration_keys.db
+// and outlive it, so they go with it.
+#[tokio::test]
+async fn setting_aside_a_personas_facts_stops_sharing_from_it() {
+    let mut fx = Fixture::new().await;
+    let keys = fx.db_key("integration_keys.db", &fx.dek.clone(), 1);
+    let mut conn = open_keyed(&fx.user_dir.join("integration_keys.db"), &keys).await;
+    for (persona, share, role) in [
+        (PERSONA, "out", "owner"),
+        (PERSONA, "in", "recipient"),
+        ("another-persona", "out2", "owner"),
+    ] {
+        sqlx::query(
+            "INSERT INTO persona_share_sync_settings
+             (persona_id, share_id, role, folder_path, updated_at)
+             VALUES (?, ?, ?, '/tmp/shared', '2026-01-01T00:00:00Z')",
+        )
+        .bind(persona)
+        .bind(share)
+        .bind(role)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    conn.close().await.unwrap();
+
+    let rel = format!("personas/{PERSONA}/personal.db");
+    damage_page(&fx.user_dir.join(&rel), 2);
+    fx.forget(&rel);
+    let request = fx.restore_request();
+    let outcome = fx.rotate(request).await.expect("the restore completes");
+
+    let keys = fx.db_key("integration_keys.db", &outcome.new_dek, 2);
+    let mut conn = open_keyed(&fx.user_dir.join("integration_keys.db"), &keys).await;
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT share_id FROM persona_share_sync_settings ORDER BY share_id")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(left, ["in", "out2"]);
+}
