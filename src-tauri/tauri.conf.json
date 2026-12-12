@@ -51,6 +51,8 @@
     "resources": {
       "resources/ggml-backends/*": "ggml-backends/",
       "resources/ollama/": "ollama/",
+      "../LICENSE": "LICENSE",
+      "../packaging/linux/COPYRIGHT": "COPYRIGHT",
       "../app/core_artifacts/focuses/*.focus": "core_artifacts/focuses/"
     }
   }

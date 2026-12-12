@@ -93,6 +93,20 @@ summary, description or desktop entry (decisions.id=986): the GPU process is
 not sandboxed, and no product text may claim more than that page-rendering
 processes are.
 
+### Licence and copyright notice (items.id=1044)
+- All three packages carry `/usr/lib/Quiet Rabbit/LICENSE` (the repository's
+  LICENSE) and `COPYRIGHT` (packaging/linux/COPYRIGHT), through
+  bundle.resources in tauri.conf.json. Under the resource root the .rpm repack
+  already owns the directory. Being base resources, they are listed for Windows
+  and macOS too (nothing built there).
+- The .deb also has `/usr/share/doc/quiet-rabbit/copyright` (deb.files, the
+  same notice). The .rpm and AppImage have no /usr/share/doc or
+  /usr/share/licenses file.
+- check_dependencies.py requires the resource entries (`--config`) and compares
+  the files byte for byte in all three built packages.
+- `bundle.copyright` in tauri.conf.json reaches only Windows and macOS
+  metadata (tauri-bundler 2.9.2, read by Duet task 7), nothing in Linux packages.
+
 ### Application icon (items.id=654)
 - Source: src-tauri/icons/app-icon.svg, the locked mark on its tile. The three
   Sage mist shapes share ONE group opacity. Regenerate with
