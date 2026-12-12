@@ -948,6 +948,28 @@ async fn a_quarantined_sidecar_left_behind_does_not_block_a_rotation() {
 }
 
 #[tokio::test]
+async fn operating_system_litter_does_not_block_a_rotation() {
+    // AUTH-8: thumbnail caches and AppleDouble files beside the account's
+    // own files must not stop a rotation, and are left untouched.
+    let fx = Fixture::new().await;
+    let litter = [
+        "Thumbs.db".to_owned(),
+        format!("personas/{PERSONA}/._personal.db"),
+        format!("personas/{PERSONA}/Thumbs.db"),
+        format!("personas/{PERSONA}/ingested_documents/out-1/._v1.enc"),
+        format!("personas/{PERSONA}/ingested_documents/out-1/.DS_Store"),
+    ];
+    for rel in &litter {
+        std::fs::write(fx.user_dir.join(rel), b"litter").unwrap();
+    }
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    for rel in &litter {
+        assert_eq!(std::fs::read(fx.user_dir.join(rel)).unwrap(), b"litter");
+    }
+}
+
+#[tokio::test]
 async fn a_rotation_that_requires_a_closed_gate_waits_for_the_writers() {
     use crate::auth::writer_gate::{self, Kind};
     let fx = Fixture::new().await;

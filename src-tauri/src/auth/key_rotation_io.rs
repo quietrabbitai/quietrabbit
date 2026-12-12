@@ -166,10 +166,29 @@ fn parse_blob_name(name: &str) -> Option<i32> {
     digits.parse().ok()
 }
 
+/// Files an operating system writes beside the user's own, anywhere in the
+/// tree: Windows thumbnail caches and folder settings, and the macOS Finder's
+/// `.DS_Store` and AppleDouble `._<name>` companions (written on volumes that
+/// do not keep extended attributes, such as a network share or an exFAT
+/// disk). None is ever one of the account's files, and none may block a
+/// rotation (AUTH-8). They are left untouched.
+fn is_os_litter(name: &str) -> bool {
+    if name.starts_with("._") {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "thumbs.db" | "ehthumbs.db" | "ehthumbs_vista.db" | "desktop.ini" | ".ds_store"
+    )
+}
+
 fn classify(parts: &[&str]) -> Classified {
     let Some(name) = parts.last().copied() else {
         return Classified::Other;
     };
+    if is_os_litter(name) {
+        return Classified::Other;
+    }
     if is_sidecar_of_known_db(name) {
         return Classified::Sidecar;
     }
@@ -924,6 +943,27 @@ mod tests {
             c(&["personas", "p1", "extra.db-wal.quarantined"]),
             Classified::Unknown
         );
+    }
+
+    #[test]
+    fn operating_system_litter_is_not_an_unknown_file() {
+        // AUTH-8: Windows thumbnail caches and macOS AppleDouble and Finder
+        // files are written beside the user's own files; none is ours.
+        for parts in [
+            vec!["Thumbs.db"],
+            vec!["personas", "p1", "Thumbs.db"],
+            vec!["personas", "p1", "thumbs.db"],
+            vec!["personas", "p1", "ehthumbs.db"],
+            vec!["personas", "p1", "._personal.db"],
+            vec!["._integration_keys.db"],
+            vec!["personas", "p1", "focuses", "f1", "._domain_context.db"],
+            vec!["personas", "p1", "ingested_documents", "o1", "._v1.enc"],
+            vec!["personas", "p1", "ingested_documents", "o1", "Thumbs.db"],
+            vec!["personas", "p1", "ingested_documents", "o1", ".DS_Store"],
+            vec!["personas", "p1", "ingested_documents", "o1", "desktop.ini"],
+        ] {
+            assert_eq!(c(&parts), Classified::Other, "{parts:?}");
+        }
     }
 
     #[test]
