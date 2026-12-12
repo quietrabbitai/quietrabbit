@@ -952,7 +952,21 @@ async fn open_raw(path: &Path) -> Result<SqliteConnection, MigrationError> {
 /// INSERT OR IGNORE are no-ops.
 /// No COMMIT needed after RELEASE — SAVEPOINT outside a BEGIN is the
 /// outermost transaction; RELEASE commits atomically in autocommit mode.
+///
+/// DB1-3: on a database that already has the table and its row (every open
+/// after the first) nothing is written: the check is one autocommit read.
+/// The SAVEPOINT below opens a deferred transaction, and one that reads
+/// first and then writes gets SQLITE_BUSY at once while another connection
+/// holds the write lock (busy_timeout does not apply to that upgrade).
 async fn bootstrap_lock_table(conn: &mut SqliteConnection) -> Result<(), MigrationError> {
+    let present: Result<Option<(i64,)>, sqlx::Error> =
+        sqlx::query_as("SELECT id FROM migration_lock WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await;
+    if matches!(present, Ok(Some(_))) {
+        return Ok(());
+    }
+
     sqlx::query("SAVEPOINT bootstrap_lock")
         .execute(&mut *conn)
         .await?;
@@ -1648,6 +1662,17 @@ async fn run_pending(
             };
 
             sqlx::query(&format!("SAVEPOINT {savepoint}"))
+                .execute(&mut *conn)
+                .await?;
+            // DB1-3: take the write lock with the transaction's FIRST
+            // statement. A deferred transaction that reads first (v1's
+            // CREATE TABLE IF NOT EXISTS on an existing table only reads)
+            // and then writes gets SQLITE_BUSY at once while another
+            // connection writes: busy_timeout applies only to a lock taken
+            // with no transaction open. This no-op UPDATE is a write, so it
+            // waits for the other writer instead. run_migrations_with_steps
+            // bootstraps migration_lock and holds its row before any step.
+            sqlx::query("UPDATE migration_lock SET locked_by = locked_by WHERE id = 1")
                 .execute(&mut *conn)
                 .await?;
 
@@ -6917,6 +6942,61 @@ mod tests {
         assert!(
             matches!(second, Err(MigrationError::Failed { .. })),
             "a later open of the same damaged file must fail too: {second:?}"
+        );
+    }
+
+    // -- DB1-3: an open while another connection writes ---------------------
+
+    #[tokio::test]
+    async fn an_open_waits_for_another_connections_write_instead_of_failing() {
+        use sqlx::Connection;
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let saved_network = std::env::var("QR_NETWORK_STORAGE").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        std::env::remove_var("QR_NETWORK_STORAGE");
+
+        let (user_id, persona_id) = ("busy-user", "busy-persona");
+        migrate_messages_db(user_id, persona_id, TEST_KEY_HEX)
+            .await
+            .expect("first open creates the file");
+        let db_path = tempdir
+            .path()
+            .join("users")
+            .join(user_id)
+            .join("personas")
+            .join(persona_id)
+            .join("messages.db");
+        let key = dk(user_id, DbPurpose::Messages, persona_id);
+
+        // Another connection holds the write lock for a short while, as a
+        // run saving a message would.
+        let mut writer = open_verify_conn(&db_path, Some(&key)).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+            writer.close().await.unwrap();
+        });
+
+        let result = migrate_messages_db(user_id, persona_id, TEST_KEY_HEX).await;
+        release.await.unwrap();
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+        if let Some(v) = saved_network {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        assert!(
+            result.is_ok(),
+            "an open must wait for the writer (busy_timeout), not fail at once: {result:?}"
         );
     }
 }

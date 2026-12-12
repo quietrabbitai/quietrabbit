@@ -3217,9 +3217,11 @@ mod tests {
 
         do_login(&app, "Alice", "password123").await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(
-            crate::auth::writer_gate::counts(&user_id).sweeps,
-            1,
+        // At least the recovery task's lease. DB1-3: the entity-purge reconcile that
+        // login also spawns opens the same locked outputs.db and now waits on the busy
+        // timeout holding its own Sweep lease, where it used to fail at once.
+        assert!(
+            crate::auth::writer_gate::counts(&user_id).sweeps >= 1,
             "login returned while the recovery task still holds its Sweep lease"
         );
 
