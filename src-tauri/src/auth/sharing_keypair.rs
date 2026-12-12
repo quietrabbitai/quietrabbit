@@ -216,6 +216,14 @@ fn seal_envelope(
     let ephemeral_public = PublicKey::from(&ephemeral_secret);
 
     let shared_secret = ephemeral_secret.diffie_hellman(&recipient_public_key);
+    // Audit M-1: a low-order recipient key (the all-zero point among them)
+    // makes the shared secret a constant, so the envelope would open for
+    // anyone. Such a key can only come from a planted or corrupt row.
+    if !shared_secret.was_contributory() {
+        return Err(SharingKeypairError::EncryptionFailed(
+            "the recipient public key is a low-order point".into(),
+        ));
+    }
     let aead_key = derive_envelope_aead_key(
         &shared_secret,
         ephemeral_public.as_bytes(),
@@ -293,6 +301,11 @@ fn open_envelope(
 
     let recipient_public = PublicKey::from(private_key);
     let shared_secret = private_key.diffie_hellman(&ephemeral_public);
+    // Audit M-1: an envelope whose ephemeral key is a low-order point was
+    // made without any secret (anyone can build it); never accept one.
+    if !shared_secret.was_contributory() {
+        return Err(SharingKeypairError::DecryptionFailed);
+    }
     let aead_key = derive_envelope_aead_key(
         &shared_secret,
         ephemeral_public.as_bytes(),
@@ -494,5 +507,67 @@ mod tests {
         assert_eq!(env.len(), 1 + 32 + 12 + 3 + 16);
         assert_eq!(env[0], 1);
         assert_eq!(decrypt_own_envelope(&secret, &env).unwrap(), b"abc");
+    }
+
+    // -- Audit M-1 (b): no envelope to or from a low-order point --------------
+
+    /// Low-order X25519 points (the identity, its variants and the small-order
+    /// curve points): Diffie-Hellman with any of them gives an all-zero
+    /// shared secret, so an envelope sealed to one opens for anyone.
+    const LOW_ORDER_POINTS: [[u8; PUBLIC_KEY_LEN]; 3] = [
+        [0u8; PUBLIC_KEY_LEN],
+        {
+            let mut one = [0u8; PUBLIC_KEY_LEN];
+            one[0] = 1;
+            one
+        },
+        [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ],
+    ];
+
+    #[test]
+    fn sealing_to_a_low_order_public_key_is_refused() {
+        for point in LOW_ORDER_POINTS {
+            assert!(
+                encrypt_to_public_key(&point, b"the data key").is_err(),
+                "sealed to low-order point {point:02x?}"
+            );
+            assert!(encrypt_to_public_key_with_aad(&point, b"the data key", b"aad").is_err());
+        }
+    }
+
+    /// An envelope whose ephemeral key is a low-order point has an AEAD key
+    /// anyone can compute (the shared secret is all zeros), so it proves
+    /// nothing about who made it: opening one is refused.
+    #[test]
+    fn opening_an_envelope_with_a_low_order_ephemeral_key_is_refused() {
+        let (recipient_secret, recipient_public) =
+            derive_sharing_keypair(&[0x33u8; kdf::MASTER_KEY_LEN], "user-a", 1);
+        let zero = [0u8; PUBLIC_KEY_LEN];
+        let shared = recipient_secret.diffie_hellman(&PublicKey::from(zero));
+        assert_eq!(
+            shared.as_bytes(),
+            &[0u8; 32],
+            "the precondition of the attack"
+        );
+        let aead_key = derive_envelope_aead_key(&shared, &zero, recipient_public.as_bytes());
+        let nonce = [7u8; NONCE_LEN];
+        let ciphertext = ChaCha20Poly1305::new(&Key::from(*aead_key))
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: b"forged group key",
+                    aad: &[],
+                },
+            )
+            .unwrap();
+        let mut forged = vec![ENVELOPE_VERSION];
+        forged.extend_from_slice(&zero);
+        forged.extend_from_slice(&nonce);
+        forged.extend_from_slice(&ciphertext);
+        assert!(decrypt_own_envelope(&recipient_secret, &forged).is_err());
     }
 }

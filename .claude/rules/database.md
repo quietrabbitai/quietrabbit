@@ -2,6 +2,7 @@
 paths:
   - "src-tauri/src/persistence/**"
   - "src-tauri/schema/**"
+  - "src-tauri/src/data_dir_mode.rs"
 ---
 
 ## Rust/Tauri Architecture
@@ -84,3 +85,12 @@ KEY must be listed in FK_OFF_MIGRATIONS (migrations.rs) -- DROP TABLE
 triggers ON DELETE CASCADE the same as an explicit DELETE would, not just
 the latter; the every_drop_table_is_fk_off_or_audited test enforces this
 (items.id=585/586).
+
+## On disk (items.id=1029, audit M-9 and efficiency 6)
+- main() sets umask 077; data_dir_mode::prepare_data_root makes the data root 0700 and repairs an
+  open root or instance/ at every start. Unix only. A file QR writes for the user is therefore 0600.
+  The one child that gets the original umask back is the browser (provider_credentials/opener.rs).
+- QR leaves through _exit, so the exit handler truncates shared.db's WAL itself
+  (truncate_shared_db_wal, 1 s bound; false means another connection kept it busy).
+- secure_delete is on from the SQLCipher build (-DSQLITE_SECURE_DELETE), not from a pragma; a test in
+  providers/utils.rs pins it.

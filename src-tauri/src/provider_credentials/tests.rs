@@ -915,13 +915,15 @@ fn code_lines_containing(needle: &str) -> Vec<String> {
 
 #[test]
 fn only_the_opener_module_asks_the_os_to_open_a_url() {
-    let hits = code_lines_containing("open::that");
-    assert!(!hits.is_empty(), "the opener exists");
-    assert!(
-        hits.iter()
-            .all(|h| h.starts_with("provider_credentials/opener.rs:")),
-        "{hits:#?}"
-    );
+    for call in ["open::that", "open::commands"] {
+        let hits = code_lines_containing(call);
+        assert!(!hits.is_empty(), "the opener exists ({call})");
+        assert!(
+            hits.iter()
+                .all(|h| h.starts_with("provider_credentials/opener.rs:")),
+            "{hits:#?}"
+        );
+    }
 }
 
 #[test]

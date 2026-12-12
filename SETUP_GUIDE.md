@@ -46,10 +46,10 @@ Quiet Rabbit will:
 Quiet Rabbit routes work by how far it leaves your device, and you choose at every step:
 
 - **Tier 1 — Local Ollama:** runs on your hardware, fully private; set a Focus's ceiling to "Local only" to keep it here
-- **Tier 1.5 — Faster hosted inference (opt-in):** the same class of open-weight model as
-  Tier 1, run on a hosted provider's faster hardware when your own is the bottleneck. You pick
-  the provider from a curated list that discloses what each one keeps and trains on. Requires an
-  account, so it's not anonymous — never automatic, never default, always your explicit choice.
+- **Tier 1.5 — Faster hosted inference (opt-in):** the same class of open-weight model as Tier
+  1, run on a hosted provider's faster hardware when your own is the bottleneck. You pick the
+  provider from a short list Quiet Rabbit has reviewed. It's never automatic and never the
+  default. Requires an account, so it's not anonymous.
 - **Cloud Chat, anonymous (split-screen):** an alternative that needs no sign-in (Duck.ai
   today). Quiet Rabbit prepares your context; you paste it in and paste the response back.
   Stronger models than Tier 1.5, no account needed.
@@ -60,7 +60,7 @@ Quiet Rabbit routes work by how far it leaves your device, and you choose at eve
   opt-in.
 
 For a sensitive Focus, set its ceiling (Maximum permitted tier) to "Local only" and Quiet Rabbit runs its AI steps for it on your machine.
-When the privacy filter spots something personal in what Quiet Rabbit is about to send, you decide what happens to it.
+When the privacy filter spots something personal in what Quiet Rabbit is about to send, you decide what happens to it. Answers you ask it to remember are reused, including with a different service.
 
 ---
 

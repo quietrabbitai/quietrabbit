@@ -209,6 +209,27 @@ pub fn connect_options_unencrypted(path: &Path) -> SqliteConnectOptions {
         .pragma("journal_mode", journal_mode_value())
 }
 
+/// Folds shared.db's WAL back into the database and truncates it to zero
+/// bytes (efficiency review item 6). main.rs runs it at a clean exit, so rows
+/// deleted during the session (sign-in history, cleared wraps) do not stay
+/// readable in the WAL file. QR leaves through _exit, so no connection is
+/// closed and SQLite would otherwise leave the WAL as it is. secure_delete is
+/// already on (the pinned SQLCipher build sets -DSQLITE_SECURE_DELETE), so
+/// once the WAL is folded back the deleted content is overwritten in the
+/// database file too. Key rotation scrubs the same way at its end
+/// (auth::key_rotation::scrub_shared_db).
+///
+/// False when another connection kept the checkpoint from finishing: SQLite
+/// reports that in the pragma's first column, not as an error, and the WAL
+/// then still holds what it held.
+pub async fn truncate_shared_db_wal(pool: &sqlx::SqlitePool) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(busy == 0)
+}
+
 /// SqliteConnectOptions for ENCRYPTED databases (personal.db, outputs.db,
 /// integration_keys.db).
 ///
@@ -258,6 +279,131 @@ mod tests {
     // 205, 2026-08-01) -- see test_support.rs for why this must be one
     // true mutex, not a per-module copy.
     use crate::test_support::ENV_MUTEX;
+
+    /// Efficiency review item 6: a row deleted from shared.db (the one
+    /// plaintext database) must not stay readable in its WAL file after QR
+    /// exits. QR leaves through _exit (main.rs, items.id=315), so no pool is
+    /// closed and SQLite never folds the WAL back or removes it: the frame
+    /// that wrote the row stays in shared.db-wal. Before the fix nothing
+    /// truncated it at exit.
+    #[tokio::test]
+    async fn a_deleted_shared_db_row_is_gone_from_disk_after_a_clean_exit() {
+        let _lock = ENV_MUTEX.lock().await;
+        let saved = std::env::var("QR_NETWORK_STORAGE").ok();
+        std::env::remove_var("QR_NETWORK_STORAGE");
+
+        const MARKER: &str = "QR-DELETED-SIGN-IN-HISTORY-MARKER";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shared.db");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(connect_options_unencrypted(&path))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE history (v TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            sqlx::query("INSERT INTO history (v) VALUES (?)")
+                .bind(format!("{MARKER}-{i}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM history")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // What main.rs's exit handler does, then an exit that closes nothing.
+        assert!(truncate_shared_db_wal(&pool).await.unwrap());
+        assert_eq!(
+            std::fs::metadata(tmp.path().join("shared.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0),
+            0
+        );
+        let mut on_disk = std::fs::read(&path).unwrap();
+        if let Ok(wal) = std::fs::read(tmp.path().join("shared.db-wal")) {
+            on_disk.extend_from_slice(&wal);
+        }
+        let found = on_disk
+            .windows(MARKER.len())
+            .any(|w| w == MARKER.as_bytes());
+        // As _exit would: the pool is never closed.
+        std::mem::forget(pool);
+
+        if let Some(v) = saved {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        assert!(!found, "deleted shared.db text is still readable on disk");
+    }
+
+    /// A reader on an older snapshot keeps the WAL from being truncated, and
+    /// the call says so rather than reporting success.
+    #[tokio::test]
+    async fn a_busy_checkpoint_is_reported_not_called_a_truncate() {
+        let _lock = ENV_MUTEX.lock().await;
+        let saved = std::env::var("QR_NETWORK_STORAGE").ok();
+        std::env::remove_var("QR_NETWORK_STORAGE");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shared.db");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                connect_options_unencrypted(&path)
+                    .busy_timeout(std::time::Duration::from_millis(50)),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE history (v TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut reader = connect_options_unencrypted(&path).connect().await.unwrap();
+        sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM history")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO history (v) VALUES ('x')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let truncated = truncate_shared_db_wal(&pool).await.unwrap();
+
+        if let Some(v) = saved {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        assert!(!truncated);
+        assert!(
+            std::fs::metadata(tmp.path().join("shared.db-wal"))
+                .unwrap()
+                .len()
+                > 0
+        );
+    }
+
+    /// Pins what the efficiency review asked to set: secure_delete is on for
+    /// shared.db connections. It is already on, from the pinned SQLCipher
+    /// recipe's -DSQLITE_SECURE_DELETE (scripts/release/build_sqlcipher.sh), so
+    /// this needed no code change; it catches a recipe change that drops it.
+    #[tokio::test]
+    async fn shared_db_connections_have_secure_delete_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = connect_options_unencrypted(&tmp.path().join("shared.db"))
+            .connect()
+            .await
+            .unwrap();
+        let (on,): (i64,) = sqlx::query_as("PRAGMA secure_delete")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(on, 1);
+    }
 
     #[test]
     fn now_is_nonempty_rfc3339() {

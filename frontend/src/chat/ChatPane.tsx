@@ -1515,8 +1515,17 @@ export function ChatPane({
         </button>
       </form>
       {/* items.id=501 slice 2: the generic copy affordance, in the expanded
-          chat and the compact floor alike. Its label is the feedback
-          (no separate notice slot). */}
+          chat and the compact floor alike. Its label is the feedback, except
+          for a block, whose reason is shown here (audit M-7): the floor has
+          no transcript, where the native copy's notice sits. */}
+      {copyReview.phase === 'blocked' && copyReview.source === 'button' && (
+        <p
+          role="alert"
+          className="chat-pane__copy-review-notice chat-pane__copy-review-notice--blocked"
+        >
+          {copyReview.message ?? t('navShell.chat.copyBlocked')}
+        </p>
+      )}
       <div className="chat-pane__copy-last-row">
         <button
           type="button"

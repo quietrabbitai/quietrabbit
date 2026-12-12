@@ -269,7 +269,12 @@ pub enum RotationRequest {
     /// New password; the recovery phrase is unchanged.
     PasswordChange { new_password: Zeroizing<Vec<u8>> },
     /// New password after the phrase unsealed the old DEK.
-    Restore { new_password: Zeroizing<Vec<u8>> },
+    /// `recovery_public_key` is the one derived from the typed phrase: the
+    /// stored key must equal it before anything is sealed to it (audit M-1).
+    Restore {
+        new_password: Zeroizing<Vec<u8>>,
+        recovery_public_key: [u8; 32],
+    },
     /// New phrase: its entropy (already shown to and confirmed by the user)
     /// and the account password (unchanged, re-wrapped under a new salt).
     NewPhrase {
@@ -289,7 +294,7 @@ impl RotationRequest {
     fn password(&self) -> &[u8] {
         match self {
             RotationRequest::PasswordChange { new_password }
-            | RotationRequest::Restore { new_password } => new_password,
+            | RotationRequest::Restore { new_password, .. } => new_password,
             RotationRequest::NewPhrase { password, .. } => password,
         }
     }
@@ -453,6 +458,13 @@ pub enum RotationError {
     AlreadyPromoted,
     #[error("the recovery phrase does not belong to this rotation")]
     WrongPhrase,
+    /// Audit M-1: the stored recovery public key is not vouched for by the
+    /// account's data key (data_key::recovery_key_mac), so the new data key
+    /// is not sealed to it. Either someone wrote it into shared.db, or the
+    /// row predates shared_051 (a password change then waits for a new
+    /// recovery phrase, or a restore by the phrase). Nothing was changed.
+    #[error("the stored recovery key is not vouched for by the account's key: {0}")]
+    RecoveryKeyUnverified(&'static str),
     /// An error before promotion; every file is back on the old key and the
     /// rotation is cleared. Nothing changed for the user.
     #[error("the change could not be completed and was undone: {cause}")]
@@ -1126,6 +1138,33 @@ async fn promote_and_finish(
     let user = run.env.user_id;
     run.emit(Phase::Verifying, run.total_bytes, None);
 
+    // Audit M-1: the staged recovery key must be the one the new data key
+    // vouched for at staging; a key written into the staged row since then
+    // (a crash leaves it on disk until resume) is never promoted.
+    let staged = user_store::get_rotation(pool, &run.rotation_id)
+        .await?
+        .ok_or_else(|| RotationError::CannotResume("the rotation row is gone".into()))?;
+    match (
+        &staged.recovery_public_key,
+        &staged.recovery_key_mac,
+        staged.format_version,
+    ) {
+        (Some(key), Some(mac), Some(fmt))
+            if data_key::recovery_key_mac_verifies(
+                &run.new_dek,
+                user,
+                run.to_epoch,
+                fmt,
+                key,
+                mac,
+            ) => {}
+        _ => {
+            return Err(RotationError::RecoveryKeyUnverified(
+                "the staged recovery key does not match its MAC",
+            ))
+        }
+    }
+
     user_store::promote_rotation(pool, &run.rotation_id, run.from_epoch).await?;
     #[cfg(test)]
     {
@@ -1155,6 +1194,31 @@ async fn read_back(
     if w.key_epoch != run.to_epoch {
         return Err(RotationError::ReadBackFailed(
             "the stored epoch is not the new one".into(),
+        ));
+    }
+    // Audit M-1, for every credential: the live recovery key is the one the
+    // new data key vouches for. Only a rotation that staged a MAC owes one: a
+    // rotation promoted before shared_051 has none, can no longer be cancelled,
+    // and would otherwise never finish. Such an account stays without a MAC,
+    // so its next password change is refused until it sets a new phrase.
+    let owes_mac = user_store::get_rotation(run.env.pool, &run.rotation_id)
+        .await?
+        .ok_or_else(|| RotationError::ReadBackFailed("the rotation row is gone".into()))?
+        .recovery_key_mac
+        .is_some();
+    let vouched = w.recovery_key_mac.as_ref().is_some_and(|mac| {
+        data_key::recovery_key_mac_verifies(
+            &run.new_dek,
+            user,
+            w.key_epoch,
+            w.format_version,
+            &w.recovery_public_key,
+            mac,
+        )
+    });
+    if owes_mac && !vouched {
+        return Err(RotationError::ReadBackFailed(
+            "the stored recovery key is not vouched for by the new key".into(),
         ));
     }
     let opened = match credential {
@@ -1445,6 +1509,61 @@ struct Prepared {
     new_sharing_public: [u8; 32],
 }
 
+/// Audit M-1: before a rotation re-seals the new data key to the STORED
+/// recovery public key (a password change, a restore), that key must be shown
+/// to be the account's. shared.db is plaintext and writable by anything that
+/// runs as the user, so without this a planted key (or the all-zero point,
+/// which opens for anyone) received the new data key.
+///
+/// - Restore: the stored key must be the one derived from the typed phrase.
+///   That is stronger than the MAC, which is not consulted, so the right words
+///   restore an account whose MAC is missing or wrong.
+/// - Password change: there is no phrase, so the old data key must vouch for
+///   the key (data_key::recovery_key_mac). A row without a MAC (written before
+///   shared_051) is refused: the user sets a new recovery phrase first, which
+///   writes one.
+///
+/// Either way the rotation stages a fresh MAC.
+fn check_live_recovery_key(
+    wrapper: &data_key::KeyWrapper,
+    old_dek: &[u8; kdf::MASTER_KEY_LEN],
+    user: &str,
+    request: &RotationRequest,
+) -> Result<(), RotationError> {
+    if let RotationRequest::Restore {
+        recovery_public_key,
+        ..
+    } = request
+    {
+        return if wrapper.recovery_public_key == *recovery_public_key {
+            Ok(())
+        } else {
+            Err(RotationError::RecoveryKeyUnverified(
+                "the stored key is not the typed phrase's",
+            ))
+        };
+    }
+    let Some(mac) = &wrapper.recovery_key_mac else {
+        return Err(RotationError::RecoveryKeyUnverified(
+            "the account has no recovery key MAC yet",
+        ));
+    };
+    if data_key::recovery_key_mac_verifies(
+        old_dek,
+        user,
+        wrapper.key_epoch,
+        wrapper.format_version,
+        &wrapper.recovery_public_key,
+        mac,
+    ) {
+        Ok(())
+    } else {
+        Err(RotationError::RecoveryKeyUnverified(
+            "the MAC does not match the stored key",
+        ))
+    }
+}
+
 /// Preflight and staging: everything from "nothing has changed" to "the
 /// rotation is staged and resumable". Split out so `run_rotation` can close
 /// the `Preparing` report when this refuses (items.id=780).
@@ -1479,8 +1598,20 @@ async fn prepare_rotation(
             let (secret, public) = data_key::derive_recovery_keypair(recovery_entropy, user);
             (*public.as_bytes(), Some(secret))
         }
-        _ => (state.wrapper.recovery_public_key, None),
+        _ => {
+            check_live_recovery_key(&state.wrapper, old_dek, user, request)?;
+            (state.wrapper.recovery_public_key, None)
+        }
     };
+    // The account's new data key vouches for the recovery key it is sealed
+    // to (audit M-1): checked before promotion and on every read-back.
+    let recovery_key_mac = data_key::recovery_key_mac(
+        &new_dek,
+        user,
+        to_epoch,
+        data_key::WRAP_FORMAT_VERSION,
+        &recovery_public_key,
+    );
     let (password_wrap, recovery_seal) = data_key::build_wrapper_parts(
         user,
         &new_dek,
@@ -1547,6 +1678,7 @@ async fn prepare_rotation(
         password_wrap,
         recovery_public_key,
         recovery_seal,
+        recovery_key_mac,
         sharing_public_key: *new_sharing_public.as_bytes(),
         items: items.clone(),
     };

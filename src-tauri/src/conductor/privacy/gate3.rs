@@ -16,8 +16,9 @@
 //      focus_provider_criteria/user_provider_preference, not this
 //      structural comparison.
 //   1b. Release builds only (items.id=618): when the Privacy Filter cannot run
-//       and target_tier >= 2, block with gate3_pf_unavailable_block. Debug and
-//       test builds skip this and keep 2b.
+//       and the content leaves the device (target_tier >= 2, or a destination
+//       risk rating >= 2 such as the chat copy review's; audit M-7), block with
+//       gate3_pf_unavailable_block. Debug and test builds skip this and keep 2b.
 //   2a. Privacy Filter path (compiled in + app_handle present):
 //       - spawn_blocking FFI calls, one chunk of at most CHUNK_TARGET_BYTES at a
 //         time, each with the 10s timeout (non-negotiable); spans are mapped to
@@ -308,9 +309,14 @@ pub async fn gate3<L: DisclosureLogger>(
     // filter is still the 2b path below (unit tests, golden vectors). The
     // fail_closed guard comes first so debug builds never call is_available()
     // here (its first call loads the model).
+    //
+    // Audit M-7: the destination counts too. The chat copy review passes
+    // target_tier 1 (so a LocalOnly Persona can still copy) with destination
+    // risk 3, and before this it skipped 1b and approved with nothing scanned.
+    // Executor promotions pass no destination risk and are unchanged.
     let fail_closed = privacy_filter::fail_closed_when_unavailable();
     if fail_closed
-        && target_tier >= 2
+        && leaves_the_device(target_tier, destination_risk_rating)
         && privacy_filter::unavailable_action(privacy_filter::is_available(), fail_closed)
             == privacy_filter::UnavailableAction::Block
     {
@@ -528,6 +534,16 @@ async fn pf_too_long_block<L: DisclosureLogger>(
     })
 }
 
+/// Check 1b's destination test (items.id=618, audit M-7): content is bound
+/// off the device when its target tier is external OR the caller names a
+/// destination of Medium risk or above. The second half is what the chat copy
+/// review relies on (target tier 1, destination risk 3): the clipboard's
+/// destination is unknown, so it is treated as leaving the device. Pure, so a
+/// debug build can test what a release build does.
+pub(crate) fn leaves_the_device(target_tier: u8, destination_risk_rating: Option<u8>) -> bool {
+    target_tier >= 2 || destination_risk_rating.is_some_and(|r| r >= 2)
+}
+
 /// Release build, Privacy Filter unavailable, content bound for an external
 /// tier: nothing was reviewed, so nothing is promoted (items.id=618). Takes no
 /// AppHandle and emits nothing, like pf_error_block.
@@ -562,9 +578,7 @@ async fn pf_unavailable_block<L: DisclosureLogger>(
     Ok(Gate3Result {
         blocked: true,
         plain_language: Some(
-            "The privacy check is unavailable, so this content was not shared. \
-             [Use local only] [Get help]"
-                .to_string(),
+            "The privacy check is unavailable, so this content was not shared.".to_string(),
         ),
         ..Gate3Result::default()
     })
@@ -1548,7 +1562,10 @@ mod tests {
             .unwrap();
         assert!(result.blocked && !result.approved && !result.pending_consent);
         assert!(!result.timeout);
-        assert!(result.plain_language.is_some());
+        assert_eq!(
+            result.plain_language.as_deref(),
+            Some("The privacy check is unavailable, so this content was not shared.")
+        );
         let entries = logger.entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].event_type, "gate3_pf_unavailable_block");
@@ -1614,9 +1631,14 @@ mod tests {
             .all(|e| e.event_type != "gate3_promotion_approved"));
     }
 
+    /// A step promotion that stays local (target tier 1, no destination named)
+    /// still passes without the filter: nothing leaves the device. Before audit
+    /// M-7 this test also stood for the chat copy review, which passes target
+    /// tier 1 too; the copy review names destination risk 3 and is now blocked
+    /// (release_without_pf_blocks_a_chat_copy_review below).
     #[cfg(all(not(debug_assertions), not(privacy_filter_available)))]
     #[tokio::test]
-    async fn release_without_pf_still_approves_local_only_promotion() {
+    async fn release_without_pf_still_approves_a_local_step_promotion() {
         use crate::conductor::privacy::logger::TestLogger;
         let logger = TestLogger::new();
         let result = release_gate3(&logger, 1).await;
@@ -1624,6 +1646,62 @@ mod tests {
         let entries = logger.entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].event_type, "gate3_promotion_approved");
+    }
+
+    /// Audit M-7: the chat copy review's own parameters (target tier 1,
+    /// destination risk 3, severity not authoritative) block with
+    /// gate3_pf_unavailable_block in a release build without the filter, and
+    /// nothing is approved.
+    #[cfg(all(not(debug_assertions), not(privacy_filter_available)))]
+    #[tokio::test]
+    async fn release_without_pf_blocks_a_chat_copy_review() {
+        use crate::commands::consent::{COPY_REVIEW_DESTINATION_RISK, COPY_REVIEW_TARGET_TIER};
+        use crate::conductor::privacy::logger::TestLogger;
+        let logger = TestLogger::new();
+        let result = gate3(
+            &logger,
+            "chat-copy",
+            "copy-run",
+            "Quick Ask",
+            "copy-run",
+            "My SSN is 078-05-1120",
+            1,
+            COPY_REVIEW_TARGET_TIER,
+            ExternalAccess::LocalOnly,
+            1,
+            None,
+            Some(COPY_REVIEW_DESTINATION_RISK),
+            false,
+            "",
+            "",
+            "",
+            crate::conductor::privacy::gate3::KeptPrivate::StopsContent,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(result.blocked && !result.approved && !result.pending_consent);
+        let entries = logger.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event_type, "gate3_pf_unavailable_block");
+    }
+
+    /// Audit M-7, in every build: Check 1b's destination test treats the copy
+    /// review as leaving the device, and an executor step that stays local
+    /// (no destination named) as not.
+    #[test]
+    fn check_1b_counts_a_named_risky_destination_as_leaving_the_device() {
+        use crate::commands::consent::{COPY_REVIEW_DESTINATION_RISK, COPY_REVIEW_TARGET_TIER};
+        assert!(leaves_the_device(
+            COPY_REVIEW_TARGET_TIER,
+            Some(COPY_REVIEW_DESTINATION_RISK)
+        ));
+        assert!(leaves_the_device(1, Some(2)));
+        assert!(leaves_the_device(2, None));
+        assert!(leaves_the_device(3, Some(1)));
+        assert!(!leaves_the_device(1, None));
+        assert!(!leaves_the_device(1, Some(1)));
     }
 
     #[tokio::test]

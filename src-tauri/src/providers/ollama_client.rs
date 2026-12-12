@@ -49,6 +49,8 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::auth::registry::KeyRegistry;
+use crate::auth::writer_gate;
 use crate::conductor::failure::ConductorError;
 use crate::providers::types::{
     ChatMessage, ContextWindowStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest,
@@ -101,6 +103,21 @@ fn completion_status_of(data: &Value) -> crate::providers::types::CompletionStat
     } else {
         crate::providers::types::CompletionStatus::Complete
     }
+}
+
+/// The one way to build a reqwest client that talks to QR's own sidecar on
+/// 127.0.0.1 (audit M-4). reqwest reads the system proxy settings
+/// (`HTTP_PROXY`, `ALL_PROXY`, the macOS and Windows system proxy) by default
+/// and has no loopback exception, so without `.no_proxy()` a user's or an
+/// employer's proxy would receive every local prompt, OCR page and extraction
+/// prompt in plain HTTP. Redirects are refused too: the sidecar never
+/// redirects, and a 3xx from something on its port must not send the request
+/// anywhere else. Every loopback client in this file and in ollama_sidecar.rs
+/// starts here (pinned by `loopback_clients_are_all_built_by_the_helper`).
+pub(crate) fn loopback_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 fn context_warning_threshold() -> f64 {
@@ -206,15 +223,15 @@ impl Default for OllamaClient {
 impl OllamaClient {
     pub fn new() -> Self {
         Self {
-            client: Client::builder()
+            client: loopback_client_builder()
                 .timeout(Duration::from_secs(OLLAMA_TIMEOUT_SECS))
                 .build()
                 .expect("reqwest client build should never fail"),
-            health_client: Client::builder()
+            health_client: loopback_client_builder()
                 .timeout(Duration::from_secs(OLLAMA_CONNECT_TIMEOUT_SECS))
                 .build()
                 .expect("reqwest health client build should never fail"),
-            pull_client: Client::builder()
+            pull_client: loopback_client_builder()
                 .build()
                 .expect("reqwest pull client build should never fail"),
         }
@@ -754,6 +771,105 @@ impl OllamaClient {
                 Err(OllamaModelError::UnexpectedStatus { status, body })
             }
         }
+    }
+
+    /// Efficiency review item 5: unload every model the sidecar holds in
+    /// memory, so the last account's prompt context (the KV cache) does not
+    /// stay in RAM after a lock, a logout or a change of account. Ollama's
+    /// default keeps a model loaded for 5 minutes after its last use.
+    ///
+    /// Lists the loaded models (`/api/ps`) and sends each one a request with
+    /// `keep_alive: 0`, which Ollama documents as "unload now". Returns how
+    /// many models were asked to unload. Best effort: a failure is logged and
+    /// skipped, never retried; an untrusted sidecar is not contacted.
+    pub async fn unload_loaded_models(&self) -> usize {
+        if !sidecar_trusted() {
+            return 0;
+        }
+        let url = format!("{}/api/ps", base_url());
+        let names: Vec<String> = match self.health_client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(body) => body
+                        .get("models")
+                        .and_then(|m| m.as_array())
+                        .map(|models| {
+                            models
+                                .iter()
+                                .filter_map(|m| {
+                                    m.get("name")
+                                        .or_else(|| m.get("model"))
+                                        .and_then(|n| n.as_str())
+                                        .map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    Err(e) => {
+                        log::warn!("[ollama] unload: could not read the loaded-model list: {e}");
+                        return 0;
+                    }
+                }
+            }
+            Ok(resp) => {
+                log::warn!("[ollama] unload: /api/ps answered {}", resp.status());
+                return 0;
+            }
+            Err(e) => {
+                log::warn!("[ollama] unload: could not list loaded models: {e}");
+                return 0;
+            }
+        };
+
+        let url = format!("{}/api/generate", base_url());
+        let mut unloaded = 0;
+        for name in names {
+            let sent = self
+                .health_client
+                .post(&url)
+                .json(&serde_json::json!({ "model": name, "keep_alive": 0 }))
+                .send()
+                .await;
+            match sent {
+                Ok(resp) if resp.status().is_success() => unloaded += 1,
+                Ok(resp) => log::warn!("[ollama] unload of {name}: {}", resp.status()),
+                Err(e) => log::warn!("[ollama] unload of {name} failed: {e}"),
+            }
+        }
+        unloaded
+    }
+
+    /// What main.rs runs when `user_id`'s key leaves: unload now, and again
+    /// once the account's running work has ended.
+    ///
+    /// An idle lock lets a run finish (items.id=576). Ollama does not cut off
+    /// the answer in progress, but the run's next step can load the model
+    /// again, which then stays for Ollama's default 5 minutes with that run's
+    /// context. The second unload is skipped when the same account is signed
+    /// in again (which a lock allows while old work still runs): the models
+    /// are in use by their owner, and the next lock or sign-out unloads them.
+    pub async fn unload_when_key_left(
+        &self,
+        key_registry: &KeyRegistry,
+        user_id: &str,
+        poll: Duration,
+    ) -> usize {
+        let mut unloaded = self.unload_loaded_models().await;
+        if writer_gate::live_leases(user_id) == 0 {
+            return unloaded;
+        }
+        loop {
+            tokio::time::sleep(poll).await;
+            let signed_in_again = key_registry.with_key(|k| k.user_id == user_id).await;
+            if signed_in_again == Some(true) {
+                return unloaded;
+            }
+            if writer_gate::live_leases(user_id) == 0 {
+                break;
+            }
+        }
+        unloaded += self.unload_loaded_models().await;
+        unloaded
     }
 }
 
@@ -1516,6 +1632,12 @@ mod tests {
             std::env::set_var(name, value);
             Self { name, saved }
         }
+
+        fn unset(name: &'static str) -> Self {
+            let saved = std::env::var(name).ok();
+            std::env::remove_var(name);
+            Self { name, saved }
+        }
     }
 
     impl Drop for EnvVarGuard {
@@ -1559,5 +1681,285 @@ mod tests {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let _port = crate::ollama_sidecar::ForcedPortGuard::set(23456);
         assert_eq!(base_url(), "http://127.0.0.1:23456");
+    }
+
+    // -- M-4: loopback clients never use a proxy or follow a redirect --------
+
+    /// A loopback listener that answers every request with `response` and
+    /// counts the connections it accepted.
+    fn answering_listener(
+        response: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, count)
+    }
+
+    const OK_TAGS: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                           Content-Length: 13\r\nConnection: close\r\n\r\n{\"models\":[]}";
+
+    /// Audit M-4: with a system proxy set (here a loopback stand-in, so the test
+    /// needs no network), each of OllamaClient's three clients and the
+    /// sidecar's probe builder must reach the 127.0.0.1 target directly. Before
+    /// the fix every request went to the proxy.
+    #[tokio::test]
+    async fn loopback_clients_ignore_the_system_proxy() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let (proxy_port, proxy_hits) = answering_listener(OK_TAGS);
+        let (target_port, target_hits) = answering_listener(OK_TAGS);
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        let _guards = [
+            EnvVarGuard::set("HTTP_PROXY", &proxy),
+            EnvVarGuard::set("http_proxy", &proxy),
+            EnvVarGuard::set("ALL_PROXY", &proxy),
+            EnvVarGuard::set("all_proxy", &proxy),
+            EnvVarGuard::unset("NO_PROXY"),
+            EnvVarGuard::unset("no_proxy"),
+        ];
+
+        let ollama = OllamaClient::new();
+        let probe = loopback_client_builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{target_port}/api/tags");
+        for (name, client) in [
+            ("client", &ollama.client),
+            ("health_client", &ollama.health_client),
+            ("pull_client", &ollama.pull_client),
+            ("sidecar probe", &probe),
+        ] {
+            let resp = client.get(&url).send().await;
+            assert!(
+                resp.as_ref().is_ok_and(|r| r.status().is_success()),
+                "{name}: request failed: {resp:?}"
+            );
+        }
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a loopback request went to the system proxy"
+        );
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    /// Audit M-4: a 3xx from whatever answers on the sidecar's port must not
+    /// send the request on to another address.
+    #[tokio::test]
+    async fn loopback_clients_do_not_follow_redirects() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let (elsewhere_port, elsewhere_hits) = answering_listener(OK_TAGS);
+        let redirect: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{elsewhere_port}/api/tags\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_boxed_str(),
+        );
+        let (redirect_port, _) = answering_listener(redirect);
+        let url = format!("http://127.0.0.1:{redirect_port}/api/tags");
+
+        let ollama = OllamaClient::new();
+        let probe = loopback_client_builder().build().unwrap();
+        for (name, client) in [
+            ("client", &ollama.client),
+            ("health_client", &ollama.health_client),
+            ("pull_client", &ollama.pull_client),
+            ("sidecar probe", &probe),
+        ] {
+            let resp = client.get(&url).send().await.unwrap();
+            assert_eq!(resp.status().as_u16(), 302, "{name} followed the redirect");
+        }
+        assert_eq!(elsewhere_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Audit M-4: every reqwest client aimed at the sidecar goes through
+    /// loopback_client_builder(), so a new one cannot quietly drop
+    /// `.no_proxy()`. Textual, like the repo's other scan tests.
+    #[test]
+    fn loopback_clients_are_all_built_by_the_helper() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for rel in ["providers/ollama_client.rs", "ollama_sidecar.rs"] {
+            let src = std::fs::read_to_string(root.join(rel)).unwrap();
+            // Code lines only: not comments and not this test's own literals.
+            let builders = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//") && !l.contains('"'))
+                .filter(|l| l.contains("Client::builder()"))
+                .count();
+            let allowed = if rel == "providers/ollama_client.rs" {
+                1
+            } else {
+                0
+            };
+            assert_eq!(
+                builders, allowed,
+                "{rel}: build loopback clients with loopback_client_builder()"
+            );
+        }
+        let src = std::fs::read_to_string(root.join("providers/ollama_client.rs")).unwrap();
+        let helper = src
+            .split("pub(crate) fn loopback_client_builder()")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap();
+        assert!(
+            helper.contains(".no_proxy()"),
+            "the helper must disable proxies"
+        );
+        assert!(
+            helper.contains("redirect(reqwest::redirect::Policy::none())"),
+            "the helper must refuse redirects"
+        );
+    }
+
+    // -- Efficiency 5: unload models when the key leaves ----------------------
+
+    /// A sidecar stand-in that lists two loaded models on /api/ps and records
+    /// the body of every other request.
+    fn ps_listener() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if request.starts_with("GET /api/ps") {
+                    r#"{"models":[{"name":"chat-model:8b","model":"chat-model:8b"},{"name":"ocr-model:3b","model":"ocr-model:3b"}]}"#.to_owned()
+                } else {
+                    record.lock().unwrap().push(request);
+                    r#"{"done":true}"#.to_owned()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn unload_loaded_models_sends_keep_alive_zero_for_each_loaded_model() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let (port, seen) = ps_listener();
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+
+        let unloaded = OllamaClient::new().unload_loaded_models().await;
+
+        assert_eq!(unloaded, 2);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            2,
+            "one unload request per loaded model: {seen:?}"
+        );
+        for model in ["chat-model:8b", "ocr-model:3b"] {
+            let request = seen
+                .iter()
+                .find(|r| r.contains(model))
+                .unwrap_or_else(|| panic!("no unload request for {model}: {seen:?}"));
+            assert!(request.starts_with("POST /api/generate"), "{request}");
+            let body: serde_json::Value =
+                serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body["keep_alive"], serde_json::json!(0));
+            assert_eq!(body["model"], serde_json::json!(model));
+            assert!(body.get("prompt").is_none(), "an unload sends no prompt");
+        }
+    }
+
+    async fn sign_in(registry: &KeyRegistry, user_id: &str) {
+        registry
+            .replace(crate::auth::registry::UnlockedKey {
+                user_id: user_id.to_owned(),
+                data_key: [1u8; crate::auth::kdf::MASTER_KEY_LEN],
+                key_epoch: 1,
+                sharing_private_key: [2u8; 32],
+                unlocked_at: crate::providers::utils::now(),
+            })
+            .await;
+    }
+
+    /// Waits until the stand-in has recorded `count` unload requests.
+    async fn wait_for_requests(seen: &std::sync::Mutex<Vec<String>>, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while seen.lock().unwrap().len() < count {
+            assert!(std::time::Instant::now() < deadline, "no unload request");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Runs unload_when_key_left for an account with one run still going and
+    /// ends that run after the first unload, with `before_end` in between.
+    /// Returns how many unload requests were sent in all (two models each).
+    async fn unloads_around_a_running_run(user_id: &str, signs_in_again: bool) -> usize {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let (port, seen) = ps_listener();
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+        let registry = KeyRegistry::default();
+        let run = writer_gate::acquire(user_id, writer_gate::Kind::FocusRun).unwrap();
+
+        let client = OllamaClient::new();
+        let unload = client.unload_when_key_left(&registry, user_id, Duration::from_millis(10));
+        let then_end_the_run = async {
+            wait_for_requests(&seen, 2).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(seen.lock().unwrap().len(), 2, "nothing more while it runs");
+            if signs_in_again {
+                sign_in(&registry, user_id).await;
+            }
+            drop(run);
+        };
+        tokio::join!(unload, then_end_the_run);
+        let sent = seen.lock().unwrap().len();
+        sent
+    }
+
+    #[tokio::test]
+    async fn the_models_are_unloaded_again_when_work_that_outlived_the_key_ends() {
+        assert_eq!(
+            unloads_around_a_running_run("unload-after-run", false).await,
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn no_second_unload_when_the_same_account_is_signed_in_again() {
+        assert_eq!(
+            unloads_around_a_running_run("unload-signed-in", true).await,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn unload_loaded_models_does_not_contact_an_untrusted_sidecar() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+        let (port, seen) = ps_listener();
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+        assert_eq!(OllamaClient::new().unload_loaded_models().await, 0);
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

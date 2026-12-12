@@ -245,6 +245,14 @@ impl Fixture {
         run_rotation(&env, &self.dek, 1, request).await
     }
 
+    /// The public key of this account's recovery phrase: what a restore
+    /// derives from the typed words.
+    fn recovery_public_key(&self) -> [u8; 32] {
+        *data_key::derive_recovery_keypair(&self.recovery_entropy, USER)
+            .1
+            .as_bytes()
+    }
+
     fn change_password() -> RotationRequest {
         RotationRequest::PasswordChange {
             new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
@@ -554,6 +562,7 @@ async fn restore_rotates_exactly_like_a_password_change() {
         1,
         RotationRequest::Restore {
             new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
         },
     )
     .await
@@ -573,6 +582,7 @@ async fn a_forged_recovered_key_cannot_start_a_restore() {
         1,
         RotationRequest::Restore {
             new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
         },
     )
     .await
@@ -1052,6 +1062,7 @@ async fn a_restore_needs_the_database_that_proves_the_key() {
         1,
         RotationRequest::Restore {
             new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
         },
     )
     .await
@@ -2454,6 +2465,7 @@ async fn an_orphan_tmp_with_no_blob_does_not_block_a_restore() {
     let outcome = fx
         .rotate(RotationRequest::Restore {
             new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
         })
         .await
         .unwrap();
@@ -2552,6 +2564,7 @@ async fn a_restore_with_a_damaged_blob_succeeds_and_so_does_the_next_rotation() 
     let restored = fx
         .rotate(RotationRequest::Restore {
             new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
         })
         .await
         .unwrap();
@@ -2843,6 +2856,7 @@ mod moving_day_records {
             1,
             RotationRequest::Restore {
                 new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+                recovery_public_key: fx.recovery_public_key(),
             },
         )
         .await
@@ -2852,4 +2866,311 @@ mod moving_day_records {
         assert_records(&fx, &outcome.new_dek, 2, &events).await;
         assert!(!opens(&fx, &fx.dek, 1).await, "not under the old key");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Audit M-1: a password change seals the new data key only to a recovery key
+// the account itself vouches for. shared.db is plaintext and writable by
+// anything running as the user; before the fix a password change sealed the
+// new DEK to whatever recovery_public_key_hex held.
+// ---------------------------------------------------------------------------
+
+/// Overwrites the live recovery public key in shared.db, as malware, a synced
+/// copy or another person on the same login could.
+async fn plant_recovery_key(fx: &Fixture, public: &[u8; 32]) {
+    sqlx::query("UPDATE user_key_wrappers SET recovery_public_key_hex = ? WHERE user_id = ?")
+        .bind(encode_hex(public).to_string())
+        .bind(USER)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+}
+
+/// What a planted key buys the attacker: can `secret` open the live seal?
+async fn attacker_opens_live_seal(fx: &Fixture, secret: &StaticSecret) -> bool {
+    let state = fx.wrapper().await;
+    data_key::unseal_dek_with_recovery_key(
+        secret,
+        &state.wrapper.recovery_seal,
+        USER,
+        state.wrapper.key_epoch,
+        state.wrapper.format_version,
+    )
+    .is_ok()
+}
+
+#[tokio::test]
+async fn a_password_change_refuses_a_recovery_key_planted_in_shared_db() {
+    let fx = Fixture::new().await;
+    let attacker = StaticSecret::from([0x42u8; 32]);
+    let attacker_public = x25519_dalek::PublicKey::from(&attacker);
+    plant_recovery_key(&fx, attacker_public.as_bytes()).await;
+
+    let result = fx.rotate(Fixture::change_password()).await;
+
+    assert!(
+        !attacker_opens_live_seal(&fx, &attacker).await,
+        "the new data key was sealed to the attacker's recovery key"
+    );
+    assert!(
+        result.is_err(),
+        "the password change must refuse: {result:?}"
+    );
+    // Refused before anything changed: still epoch 1 under the old password.
+    assert_eq!(fx.wrapper().await.wrapper.key_epoch, 1);
+    assert_eq!(*fx.unlock_live(PASSWORD).await.unwrap(), *fx.dek);
+    fx.assert_all_under(&fx.dek, 1).await;
+}
+
+#[tokio::test]
+async fn a_password_change_refuses_an_all_zero_recovery_key() {
+    let fx = Fixture::new().await;
+    plant_recovery_key(&fx, &[0u8; 32]).await;
+
+    let result = fx.rotate(Fixture::change_password()).await;
+
+    // With an all-zero key the seal opens for ANY secret: no Argon2, no phrase.
+    let anyone = StaticSecret::from([0x01u8; 32]);
+    assert!(
+        !attacker_opens_live_seal(&fx, &anyone).await,
+        "the new data key was sealed so that anyone can open it"
+    );
+    assert!(
+        result.is_err(),
+        "the password change must refuse: {result:?}"
+    );
+    assert_eq!(fx.wrapper().await.wrapper.key_epoch, 1);
+}
+
+#[tokio::test]
+async fn a_resume_refuses_a_recovery_key_planted_in_the_staged_rotation() {
+    let fx = Fixture::new().await;
+    let err = fx
+        .rotate_with_fault(FaultPoint::AfterStage, Fixture::change_password())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::SimulatedCrash), "{err:?}");
+    let attacker = StaticSecret::from([0x43u8; 32]);
+    let attacker_public = x25519_dalek::PublicKey::from(&attacker);
+    sqlx::query(
+        "UPDATE user_key_rotations SET staged_recovery_public_key_hex = ? \
+         WHERE user_id = ? AND finished_at IS NULL",
+    )
+    .bind(encode_hex(attacker_public.as_bytes()).to_string())
+    .bind(USER)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+
+    let resumed = fx.resume_with_new_password().await;
+
+    assert_ne!(
+        &fx.wrapper().await.wrapper.recovery_public_key,
+        attacker_public.as_bytes(),
+        "the planted staged key became the account's recovery key"
+    );
+    assert!(
+        resumed.is_err(),
+        "the resume must refuse: {:?}",
+        resumed.is_ok()
+    );
+}
+
+/// The live recovery key is vouched for by `dek` at the live epoch.
+async fn assert_recovery_key_vouched_for(fx: &Fixture, dek: &[u8; 32]) {
+    let w = fx.wrapper().await.wrapper;
+    let mac = w
+        .recovery_key_mac
+        .expect("the live wrapper has a recovery key MAC");
+    assert!(data_key::recovery_key_mac_verifies(
+        dek,
+        USER,
+        w.key_epoch,
+        w.format_version,
+        &w.recovery_public_key,
+        &mac,
+    ));
+}
+
+/// Takes the MAC away, as on an account created before shared_051.
+async fn forget_recovery_key_mac(fx: &Fixture) {
+    sqlx::query("UPDATE user_key_wrappers SET recovery_key_mac_hex = NULL WHERE user_id = ?")
+        .bind(USER)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_password_change_carries_a_vouched_recovery_key_to_the_new_epoch() {
+    let fx = Fixture::new().await;
+    assert_recovery_key_vouched_for(&fx, &fx.dek).await;
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert_recovery_key_vouched_for(&fx, &outcome.new_dek).await;
+    // The same words still open the new seal.
+    let (secret, _) = data_key::derive_recovery_keypair(&fx.recovery_entropy, USER);
+    let w = fx.wrapper().await.wrapper;
+    let unsealed = data_key::unseal_dek_with_recovery_key(
+        &secret,
+        &w.recovery_seal,
+        USER,
+        w.key_epoch,
+        w.format_version,
+    )
+    .unwrap();
+    assert_eq!(*unsealed, *outcome.new_dek);
+}
+
+#[tokio::test]
+async fn an_account_without_a_recovery_key_mac_sets_a_new_phrase_before_a_password_change() {
+    let fx = Fixture::new().await;
+    forget_recovery_key_mac(&fx).await;
+
+    let refused = fx.rotate(Fixture::change_password()).await.unwrap_err();
+    assert!(
+        matches!(refused, RotationError::RecoveryKeyUnverified(_)),
+        "{refused:?}"
+    );
+    assert_eq!(fx.wrapper().await.wrapper.key_epoch, 1);
+    assert_eq!(fx.wrapper().await.pending_rotation, None);
+    fx.assert_all_under(&fx.dek, 1).await;
+
+    // A new phrase does not depend on the stored key and writes a MAC.
+    let new_phrase = fx
+        .rotate(RotationRequest::NewPhrase {
+            password: Zeroizing::new(PASSWORD.to_vec()),
+            recovery_entropy: data_key::generate_recovery_entropy().unwrap(),
+        })
+        .await
+        .unwrap();
+    assert_recovery_key_vouched_for(&fx, &new_phrase.new_dek).await;
+}
+
+#[tokio::test]
+async fn a_restore_of_an_account_without_a_recovery_key_mac_writes_one() {
+    let fx = Fixture::new().await;
+    forget_recovery_key_mac(&fx).await;
+    let state = fx.wrapper().await;
+    let (secret, _) = data_key::derive_recovery_keypair(&fx.recovery_entropy, USER);
+    let recovered = data_key::unseal_dek_with_recovery_key(
+        &secret,
+        &state.wrapper.recovery_seal,
+        USER,
+        1,
+        state.wrapper.format_version,
+    )
+    .unwrap();
+
+    let outcome = run_rotation(
+        &fx.env(),
+        &recovered,
+        1,
+        RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert_recovery_key_vouched_for(&fx, &outcome.new_dek).await;
+}
+
+/// The data key a restore unseals with the typed words.
+async fn unsealed_by_phrase(fx: &Fixture) -> data_key::SecretBytes {
+    let state = fx.wrapper().await;
+    let (secret, _) = data_key::derive_recovery_keypair(&fx.recovery_entropy, USER);
+    data_key::unseal_dek_with_recovery_key(
+        &secret,
+        &state.wrapper.recovery_seal,
+        USER,
+        state.wrapper.key_epoch,
+        state.wrapper.format_version,
+    )
+    .unwrap()
+}
+
+async fn restore(fx: &Fixture, old_dek: &[u8; 32]) -> Result<RotationOutcome, RotationError> {
+    run_rotation(
+        &fx.env(),
+        old_dek,
+        1,
+        RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
+        },
+    )
+    .await
+}
+
+/// The typed phrase proves the stored key, so a wrong MAC does not keep the
+/// owner of the words out, and the restore writes a fresh one.
+#[tokio::test]
+async fn a_restore_with_the_right_phrase_ignores_a_wrong_mac_and_writes_a_fresh_one() {
+    let fx = Fixture::new().await;
+    sqlx::query("UPDATE user_key_wrappers SET recovery_key_mac_hex = ? WHERE user_id = ?")
+        .bind("ab".repeat(32))
+        .bind(USER)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let recovered = unsealed_by_phrase(&fx).await;
+
+    let outcome = restore(&fx, &recovered).await.unwrap();
+
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert_recovery_key_vouched_for(&fx, &outcome.new_dek).await;
+}
+
+/// A public key planted after the old data key was recovered: nothing is
+/// sealed to it and nothing changes.
+#[tokio::test]
+async fn a_restore_refuses_a_planted_recovery_public_key() {
+    let fx = Fixture::new().await;
+    let recovered = unsealed_by_phrase(&fx).await;
+    let attacker = StaticSecret::from([0x44u8; 32]);
+    plant_recovery_key(&fx, x25519_dalek::PublicKey::from(&attacker).as_bytes()).await;
+    let seal_before = fx.wrapper().await.wrapper.recovery_seal;
+
+    let refused = restore(&fx, &recovered).await.unwrap_err();
+
+    assert!(
+        matches!(refused, RotationError::RecoveryKeyUnverified(_)),
+        "{refused:?}"
+    );
+    let state = fx.wrapper().await;
+    assert_eq!(state.wrapper.key_epoch, 1);
+    assert_eq!(state.wrapper.recovery_seal, seal_before);
+    assert_eq!(state.pending_rotation, None);
+    fx.assert_all_under(&fx.dek, 1).await;
+}
+
+/// A rotation promoted by a build without the recovery key MAC and interrupted
+/// before it finished has no staged MAC and can no longer be cancelled. It
+/// must still finish, or the account can never be opened again.
+#[tokio::test]
+async fn a_promoted_rotation_from_before_the_mac_still_finishes() {
+    let fx = Fixture::new().await;
+    let err = fx
+        .rotate_with_fault(FaultPoint::AfterPromote, Fixture::change_password())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::SimulatedCrash), "{err:?}");
+    // What the old build left: no MAC, staged or live.
+    sqlx::query("UPDATE user_key_rotations SET staged_recovery_key_mac_hex = NULL")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    forget_recovery_key_mac(&fx).await;
+
+    let resumed = fx.resume_with_new_password().await;
+
+    assert!(
+        matches!(resumed, Ok(ResumeOutcome::Completed(_))),
+        "the promoted rotation did not finish: {:?}",
+        resumed.err()
+    );
+    assert_eq!(fx.wrapper().await.pending_rotation, None);
+    assert_eq!(fx.wrapper().await.wrapper.recovery_key_mac, None);
 }

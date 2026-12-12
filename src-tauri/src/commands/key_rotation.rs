@@ -185,6 +185,11 @@ pub enum KeyRotationError {
     NoPendingPhrase,
     /// The re-entered words were not the ones asked for.
     ConfirmationFailed,
+    /// A password change was refused because the account's stored recovery
+    /// key cannot be shown to be its own (audit M-1): an account from before
+    /// the recovery key MAC, or a changed shared.db. A new recovery phrase
+    /// mends it. Nothing was changed.
+    RecoveryKeyUnverified,
     /// Anything else. The detail is in the log, not here.
     Internal,
 }
@@ -335,6 +340,7 @@ fn code_for(e: &RotationError) -> KeyRotationError {
         RotationError::NeedsResume { .. } => KeyRotationError::NeedsResume,
         RotationError::WrongPhrase => KeyRotationError::InvalidCredentials,
         RotationError::AlreadyPromoted => KeyRotationError::RotationAlreadyComplete,
+        RotationError::RecoveryKeyUnverified(_) => KeyRotationError::RecoveryKeyUnverified,
         _ => KeyRotationError::Internal,
     }
 }
@@ -1074,6 +1080,9 @@ async fn restore_inner(
             finished.to_epoch,
             RotationRequest::Restore {
                 new_password: Zeroizing::new(new_password.as_bytes().to_vec()),
+                recovery_public_key: *data_key::derive_recovery_keypair(&entropy, &user.id)
+                    .1
+                    .as_bytes(),
             },
         )
         .await;
@@ -1109,6 +1118,7 @@ async fn restore_inner(
         state.wrapper.key_epoch,
         RotationRequest::Restore {
             new_password: Zeroizing::new(new_password.as_bytes().to_vec()),
+            recovery_public_key: *public.as_bytes(),
         },
     )
     .await;
@@ -1676,6 +1686,29 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// Audit M-1: an account from before the recovery key MAC gets its own
+    /// code (the screen says to create a new recovery phrase), keeps its
+    /// session and its password, and is not counted as a failed attempt.
+    #[tokio::test]
+    async fn a_password_change_without_a_recovery_key_mac_says_so_and_changes_nothing() {
+        let h = Harness::new().await;
+        h.account().await;
+        sqlx::query("UPDATE user_key_wrappers SET recovery_key_mac_hex = NULL")
+            .execute(h.app.state::<sqlx::SqlitePool>().inner())
+            .await
+            .unwrap();
+        let key = h.key_hex().await;
+
+        assert_eq!(
+            h.change_password(PASSWORD, NEW_PASSWORD).await.unwrap_err(),
+            KeyRotationError::RecoveryKeyUnverified
+        );
+
+        assert_eq!(h.last_lock(), None);
+        assert_eq!(h.key_hex().await, key);
+        assert_eq!(h.registry().with_key(|k| k.key_epoch).await, Some(1));
     }
 
     #[tokio::test]

@@ -136,6 +136,17 @@ fn main() {
     #[cfg(target_os = "linux")]
     quietrabbit_lib::cloud_chat_gpu_pane::sandbox::dispatch_probe_mode();
 
+    // Audit M-9: nothing QR writes is readable by another local user. umask
+    // 077 before any thread, file or child process, so the data root, the
+    // databases and their -wal/-shm files, logs, model downloads and every
+    // helper process get owner-only modes. After the two dispatches above,
+    // whose children set up their own state; the data root's existing modes
+    // are repaired in setup() (data_dir_mode::prepare_data_root).
+    #[cfg(unix)]
+    {
+        quietrabbit_lib::data_dir_mode::restrict_umask();
+    }
+
     // items.id=1012 U2: release builds store no core file (core_limit.rs for
     // why, and for what is still recorded). Before any thread or child so every
     // process of the app inherits it. Debug builds keep their cores, which hold
@@ -316,6 +327,29 @@ async fn async_main() {
                     .clone();
                 app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
                     .on_key_leave(move |left| challenges.clear_user(&left.user_id));
+                // Efficiency review item 5: nor do the local models' loaded
+                // contexts (the KV cache holding the last prompts). Ollama
+                // keeps a model loaded for 5 minutes after its last use; this
+                // unloads them at once. The observer may not block, so the
+                // requests run on a task.
+                let unload_handle = app.handle().clone();
+                app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
+                    .on_key_leave(move |left| {
+                        let handle = unload_handle.clone();
+                        let user_id = left.user_id.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let keys = handle.state::<quietrabbit_lib::auth::registry::KeyRegistry>();
+                            let unloaded = handle
+                                .state::<OllamaClient>()
+                                .unload_when_key_left(
+                                    &keys,
+                                    &user_id,
+                                    std::time::Duration::from_secs(2),
+                                )
+                                .await;
+                            log::info!("main: key left, {unloaded} local model unload(s) sent");
+                        });
+                    });
             }
             // items.id=630: data-key rotation progress goes to the webview on
             // the shared task-progress event (kind key_rotation).
@@ -339,7 +373,15 @@ async fn async_main() {
             // created, startup stops visibly -- see abort_startup().
             match app.path().app_data_dir() {
                 Ok(dir) => {
-                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                    // Audit M-9: made 0700, and an existing root or instance
+                    // directory left open by an earlier version is repaired.
+                    let prepared = quietrabbit_lib::data_dir_mode::prepare_data_root(&dir);
+                    if let Ok(warnings) = &prepared {
+                        for warning in warnings {
+                            log::warn!("main: {warning}");
+                        }
+                    }
+                    if let Err(e) = prepared {
                         abort_startup(
                             app.handle(),
                             &format!("Could not create the data directory {dir:?}: {e}"),
@@ -1156,6 +1198,34 @@ async fn async_main() {
                 });
             });
 
+            // Efficiency review item 6: fold shared.db's WAL back and truncate
+            // it, so rows deleted this session do not stay readable in
+            // shared.db-wal. The _exit below closes no connection, so SQLite
+            // would leave the WAL as it is. Best effort, and bounded so a busy
+            // pool cannot hold the exit up; absent when startup stopped
+            // before the pool was built.
+            if let Some(pool) = app_handle.try_state::<sqlx::SqlitePool>() {
+                let pool = pool.inner().clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let truncate =
+                            quietrabbit_lib::providers::utils::truncate_shared_db_wal(&pool);
+                        match tokio::time::timeout(std::time::Duration::from_secs(1), truncate)
+                            .await
+                        {
+                            Ok(Ok(true)) => {
+                                log::info!("main: RunEvent::Exit — shared.db WAL truncated")
+                            }
+                            Ok(Ok(false)) => {
+                                log::warn!("main: shared.db WAL not truncated: database busy")
+                            }
+                            Ok(Err(e)) => log::warn!("main: shared.db WAL truncate failed: {e}"),
+                            Err(_) => log::warn!("main: shared.db WAL truncate timed out"),
+                        }
+                    });
+                });
+            }
+
             // items.id=315: crash-on-quit segfault. tao's own event loop
             // calls std::process::exit() unconditionally right after this
             // closure returns from RunEvent::Exit (Rust destructors never
@@ -1310,6 +1380,88 @@ fn install_exit_signal_handlers(app_handle: tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    /// Audit M-9: umask 077 is set right after the two re-invocation
+    /// dispatches, before the core limit, logging, CEF, the SQLCipher check
+    /// and the runtime, so every file and child process QR creates inherits
+    /// it; and the data root is made and repaired by
+    /// data_dir_mode::prepare_data_root, not a bare create_dir_all. Textual,
+    /// like the other checks of this file; tests/data_dir_umask.rs and the
+    /// data_dir_mode tests check the behaviour.
+    #[test]
+    fn the_umask_is_set_early_and_the_data_root_is_made_private() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+
+        let probe = at("sandbox::dispatch_probe_mode();");
+        let umask = at("quietrabbit_lib::data_dir_mode::restrict_umask();");
+        let core = at("core_limit::disable_core_dumps()");
+        let cef = at("if quietrabbit_lib::cloud_chat_gpu_pane::dispatch_cef_subprocess() {");
+        let check = at("sqlcipher_guard::ensure_sqlcipher() {");
+        let runtime = at("tokio::runtime::Runtime::new()");
+        assert!(probe < umask && umask < core && core < cef && cef < check && check < runtime);
+
+        let prepare = at("quietrabbit_lib::data_dir_mode::prepare_data_root(&dir)");
+        let set_root = at("quietrabbit_lib::providers::utils::set_data_root(dir);");
+        assert!(prepare < set_root);
+        assert!(
+            !production.contains("std::fs::create_dir_all(&dir)"),
+            "the data root must not be made with a bare create_dir_all"
+        );
+    }
+
+    /// Efficiency review item 5: a lock, a logout or a change of account
+    /// unloads the local models through a key-leave observer that hands the
+    /// requests to a task. Textual; ollama_client's
+    /// unload_loaded_models tests check what is sent.
+    #[test]
+    fn a_key_leaving_unloads_the_local_models() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let hook = production
+            .find(".on_key_leave(move |left| {\n                        let handle = unload_handle")
+            .expect("main.rs no longer registers the unload observer");
+        let rest = &production[hook..];
+        let spawn = rest
+            .find("tauri::async_runtime::spawn(async move {")
+            .expect("the unload must run on a task");
+        let unload = rest
+            .find(".unload_when_key_left(")
+            .expect("the observer no longer unloads the models");
+        assert!(spawn < unload);
+    }
+
+    /// Efficiency review item 6: the exit handler truncates shared.db's WAL
+    /// after the sidecar stop and before the _exit that closes nothing.
+    /// Textual; providers::utils tests check what the truncate does.
+    #[test]
+    fn the_exit_handler_truncates_the_shared_db_wal_before_exiting() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+        let stop = at("stopping Ollama sidecar synchronously");
+        let truncate = at("providers::utils::truncate_shared_db_wal(&pool)");
+        let exit = at("libc::_exit(0);");
+        assert!(stop < truncate && truncate < exit);
+    }
+
     /// items.id=1001: the SQLCipher check runs once the CEF helper processes
     /// have returned, and before the runtime, so before any database is
     /// opened; a failure exits nonzero with one line and no dialog. A textual
