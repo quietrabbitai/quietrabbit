@@ -86,7 +86,7 @@ use zeroize::Zeroizing;
 use crate::auth::data_key::{self, DataKeyError, SecretBytes};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
-use crate::auth::key_rotation_io::{self as io, DbKeyState, InventoryItem, ItemTarget};
+use crate::auth::key_rotation_io::{self as io, DbHealth, DbKeyState, InventoryItem, ItemTarget};
 use crate::auth::registry::KeyRegistry;
 use crate::auth::sharing_keypair;
 use crate::auth::user_store::{
@@ -332,6 +332,10 @@ pub struct RotationEnv<'a> {
     /// gate first and set this; tests and the unlock-time resume and cancel
     /// paths, which have no writers to drain, leave it off.
     pub require_closed_gate: bool,
+    /// The token of the damage list the user was shown and accepted
+    /// (`RotationError::DataDamaged`). A password change or new phrase sets
+    /// damaged databases aside only when it matches. A restore does not ask.
+    pub accepted_damage: Option<String>,
     /// The session to swap to the new key at the end. `None` for a rotation
     /// performed on behalf of another process (and in tests).
     pub registry: Option<&'a KeyRegistry>,
@@ -355,6 +359,7 @@ impl<'a> RotationEnv<'a> {
             user_id,
             user_dir,
             require_closed_gate: false,
+            accepted_damage: None,
             registry: None,
             progress: &GLOBAL_PROGRESS,
             kdf: KdfParams::default(),
@@ -435,6 +440,14 @@ pub enum RotationError {
     NoProofDatabase,
     #[error("a database cannot be opened with the current key: {rel_path}: {detail}")]
     DatabaseUnreadable { rel_path: String, detail: String },
+    /// Some databases are damaged and can never be carried to a new key. The
+    /// user is asked first (items.id=1028); nothing was changed.
+    #[error("{} damaged database(s) need the user's decision", rel_paths.len())]
+    DataDamaged {
+        /// Names exactly this list, to be passed back as `accepted_damage`.
+        token: String,
+        rel_paths: Vec<String>,
+    },
     #[error("not enough free disk space: need about {needed} bytes, {available} available")]
     InsufficientSpace { needed: u64, available: u64 },
     #[error("could not determine the free disk space")]
@@ -552,6 +565,11 @@ struct Run<'a> {
     new_dek: SecretBytes,
     items: Vec<RotationItem>,
     total_bytes: u64,
+    /// Whether a damaged database not noted at staging may be set aside now.
+    /// A restore never asks, and an interrupted rotation must be able to
+    /// finish. A fresh change or new phrase fails instead, and the next try
+    /// lists it.
+    may_set_aside: bool,
 }
 
 impl Run<'_> {
@@ -695,13 +713,25 @@ async fn move_item(
                     .await
                     .map_err(|e| file_err(&item.rel_path, e))?;
             }
+            // Never re-key over a page that does not authenticate.
+            let healthy = |health: DbHealth| match health {
+                DbHealth::Damaged => Err(item_err("the database is damaged".into())),
+                DbHealth::Sound | DbHealth::StructureOnly => Ok(()),
+            };
             match state {
                 DbKeyState::New => {
-                    io::verify_db_key(&abs, &dst_hex)
-                        .await
-                        .map_err(|e| file_err(&item.rel_path, e))?;
+                    healthy(
+                        io::assess_db(&abs, &dst_hex)
+                            .await
+                            .map_err(|e| file_err(&item.rel_path, e))?,
+                    )?;
                 }
                 DbKeyState::Old => {
+                    healthy(
+                        io::assess_db(&abs, &src_hex)
+                            .await
+                            .map_err(|e| file_err(&item.rel_path, e))?,
+                    )?;
                     io::rekey_db_file(&abs, &src_hex, &dst_hex)
                         .await
                         .map_err(|e| file_err(&item.rel_path, e))?;
@@ -846,25 +876,31 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
         }
         run.check_still_ours(false).await?;
         run.emit_item(Phase::Rekeying, done, item);
+        // A database found damaged before staging is never touched: its note
+        // is kept, and the file is renamed after promotion.
+        let mut note = is_set_aside_item(item).then_some(DAMAGED);
         user_store::set_rotation_item_state(
             pool,
             &run.rotation_id,
             &item.rel_path,
             RotationState::InProgress,
-            None,
+            note,
         )
         .await?;
 
-        let moved = move_item_with_retry(
-            run,
-            n,
-            item,
-            (&run.old_dek, run.from_epoch),
-            (&run.new_dek, run.to_epoch),
-            false,
-        )
-        .await;
-        let mut note = None;
+        let moved = if note.is_some() {
+            Ok(())
+        } else {
+            move_item_with_retry(
+                run,
+                n,
+                item,
+                (&run.old_dek, run.from_epoch),
+                (&run.new_dek, run.to_epoch),
+                false,
+            )
+            .await
+        };
         if let Err(e) = moved {
             if is_file_failure(&e) && blob_opens_under_neither(run, item).await {
                 // AUTH-3: a damaged document must not block a password change,
@@ -874,6 +910,9 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
                     "key_rotation: a document opens under neither key and was left as it is"
                 );
                 note = Some(OPENS_UNDER_NEITHER);
+            } else if run.may_set_aside && is_file_failure(&e) && db_is_damaged(run, item).await {
+                log::warn!("key_rotation: a database is damaged and was left as it is");
+                note = Some(DAMAGED);
             } else {
                 let _ = user_store::set_rotation_item_state(
                     pool,
@@ -972,6 +1011,49 @@ async fn recheck_inventory(run: &Run<'_>) -> Result<(), RotationError> {
 /// The item row's note for a document that no key opens (AUTH-3).
 const OPENS_UNDER_NEITHER: &str = "opens under neither key; left as it is";
 
+/// The item row's note for a damaged database (items.id=1028).
+pub const DAMAGED: &str = "damaged; set aside";
+
+fn is_set_aside_item(item: &RotationItem) -> bool {
+    item.error.as_deref() == Some(DAMAGED)
+}
+
+/// Whether `item` is a database that is present and damaged under both keys of
+/// the rotation. Any doubt (not a database, missing, busy, a read error) is
+/// false, so the caller treats it as an ordinary failure.
+async fn db_is_damaged(run: &Run<'_>, item: &RotationItem) -> bool {
+    let Some(ItemTarget::Db(t)) = io::target_for_rel_path(&item.rel_path) else {
+        return false;
+    };
+    let abs = run.abs(item);
+    if !abs.is_file() {
+        return false;
+    }
+    let keys: [(&[u8; kdf::MASTER_KEY_LEN], u64); 2] =
+        [(&run.old_dek, run.from_epoch), (&run.new_dek, run.to_epoch)];
+    for (dek, epoch) in keys {
+        let Ok(key) = io::db_key_for(&t, dek, run.env.user_id, epoch) else {
+            return false;
+        };
+        if !matches!(io::assess_db(&abs, &key).await, Ok(DbHealth::Damaged)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rename the databases this rotation left behind as damaged. Runs after
+/// promotion and before the rotation is finished, so a crash in between is
+/// finished by resume. Reads the rows: a note may have been added on the way.
+async fn set_aside_damaged(run: &Run<'_>) -> Result<(), RotationError> {
+    for item in user_store::list_rotation_items(run.env.pool, &run.rotation_id).await? {
+        if is_set_aside_item(&item) {
+            io::set_aside(&run.abs(&item), run.from_epoch)?;
+        }
+    }
+    Ok(())
+}
+
 /// A failure that belongs to one file (it could not be read, moved, or its
 /// sidecars cleared), as opposed to one that ends the whole rotation (the
 /// account changed under it, the store failed, a simulated crash).
@@ -1040,15 +1122,20 @@ async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
             continue;
         }
         run.emit_item(Phase::RollingBack, done, item);
-        let moved = move_item_with_retry(
-            run,
-            n,
-            item,
-            (&run.new_dek, run.to_epoch),
-            (&run.old_dek, run.from_epoch),
-            false,
-        )
-        .await;
+        // A damaged database was never moved, so there is nothing to undo.
+        let moved = if is_set_aside_item(item) {
+            Ok(())
+        } else {
+            move_item_with_retry(
+                run,
+                n,
+                item,
+                (&run.new_dek, run.to_epoch),
+                (&run.old_dek, run.from_epoch),
+                false,
+            )
+            .await
+        };
         match moved {
             Ok(()) => {
                 user_store::set_rotation_item_state(
@@ -1175,6 +1262,7 @@ async fn promote_and_finish(
     run.emit(Phase::Finishing, run.total_bytes, None);
     run.check_still_ours(true).await?;
     read_back(run, user, &credential).await?;
+    set_aside_damaged(run).await?;
     user_store::finish_rotation(pool, &run.rotation_id).await?;
     scrub_shared_db(pool).await;
     Ok(())
@@ -1340,13 +1428,22 @@ fn items_from_inventory(inv: &io::Inventory) -> Vec<RotationItem> {
         .collect()
 }
 
+/// Names one exact list of damaged databases, so that an answer given for one
+/// list never applies to another.
+fn damage_token(rel_paths: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    crate::auth::subkeys::encode_hex(&Sha256::digest(sorted.join("\n").as_bytes())).to_string()
+}
+
 /// Everything that must hold before a rotation changes anything.
 async fn preflight(
     env: &RotationEnv<'_>,
     old_dek: &[u8; kdf::MASTER_KEY_LEN],
     from_epoch: u64,
     kind: RotationKind,
-) -> Result<(user_store::WrapperState, io::Inventory), RotationError> {
+) -> Result<(user_store::WrapperState, io::Inventory, Vec<String>), RotationError> {
     let state = user_store::get_key_wrapper_state(env.pool, env.user_id)
         .await?
         .ok_or(RotationError::NoWrapper)?;
@@ -1365,24 +1462,22 @@ async fn preflight(
     }
 
     let inv = io::inventory(&env.user_dir).await?;
-    if kind == RotationKind::Restore
-        && !inv
-            .items
-            .iter()
-            .any(|i| i.rel_path == "integration_keys.db")
-    {
-        return Err(RotationError::NoProofDatabase);
-    }
 
-    // Every database must open under the OLD key and be sound. For a restore
-    // this is also what proves the unsealed key is the account's real key: a
-    // forged seal cannot open a real database.
+    // Every database is assessed under the OLD key (items.id=1028). One that
+    // opens proves the key, and for a restore that the unsealed key is the
+    // account's real one: a forged seal opens no database. Only then is one
+    // that does not authenticate known to be damaged, and not a wrong key.
+    let mut proven = false;
+    let mut damaged: Vec<(String, String)> = Vec::new();
     for item in &inv.items {
         if let ItemTarget::Db(t) = &item.target {
             let key = io::db_key_for(t, old_dek, env.user_id, from_epoch)?;
             let unreadable = |detail: String| RotationError::DatabaseUnreadable {
                 rel_path: item.rel_path.clone(),
                 detail,
+            };
+            let busy = || RotationError::Busy {
+                rel_path: item.rel_path.clone(),
             };
             // A busy file is retried a bounded number of times before the
             // rotation refuses to start (nothing has changed yet).
@@ -1396,28 +1491,30 @@ async fn preflight(
             }
             match probe {
                 io::OpenProbe::Opens => {}
-                io::OpenProbe::Busy => {
-                    return Err(RotationError::Busy {
-                        rel_path: item.rel_path.clone(),
-                    })
-                }
-                io::OpenProbe::Failed(detail) => return Err(unreadable(detail)),
+                io::OpenProbe::Busy => return Err(busy()),
+                // Corrupt is for assess_db to say; anything else it refuses.
+                io::OpenProbe::Failed(_) => {}
                 io::OpenProbe::NotADatabase => {
                     // Stale sidecars may be the only problem. Settling acts
                     // only on this failure; busy aborts with nothing moved.
                     io::settle_stale_sidecars(&item.abs_path, &[&key])
                         .await
                         .map_err(|e| match e {
-                            io::RekeyError::Busy => RotationError::Busy {
-                                rel_path: item.rel_path.clone(),
-                            },
+                            io::RekeyError::Busy => busy(),
                             other => unreadable(other.to_string()),
                         })?;
                 }
             }
-            io::verify_db_key(&item.abs_path, &key)
-                .await
-                .map_err(|e| unreadable(e.to_string()))?;
+            match io::assess_db(&item.abs_path, &key).await {
+                // An empty file opens under any key and proves nothing.
+                Ok(DbHealth::Sound | DbHealth::StructureOnly) => proven |= item.bytes > 0,
+                Ok(DbHealth::Damaged) => damaged.push((
+                    item.rel_path.clone(),
+                    "a page does not authenticate".to_owned(),
+                )),
+                Err(io::RekeyError::Busy) => return Err(busy()),
+                Err(e) => return Err(unreadable(e.to_string())),
+            }
         }
         // AUTH-3: read every blob under the OLD key. One that cannot be READ
         // refuses the rotation with nothing changed: that may pass. One that
@@ -1450,6 +1547,22 @@ async fn preflight(
         }
     }
 
+    if kind == RotationKind::Restore && damaged.is_empty() && !proven {
+        return Err(RotationError::NoProofDatabase);
+    }
+    let mut rel_paths = Vec::new();
+    if !damaged.is_empty() {
+        if !proven {
+            let (rel_path, detail) = damaged.swap_remove(0);
+            return Err(RotationError::DatabaseUnreadable { rel_path, detail });
+        }
+        rel_paths = damaged.into_iter().map(|(p, _)| p).collect();
+        let token = damage_token(&rel_paths);
+        if kind != RotationKind::Restore && env.accepted_damage.as_ref() != Some(&token) {
+            return Err(RotationError::DataDamaged { token, rel_paths });
+        }
+    }
+
     let largest = inv.required_free_space();
     if largest > 0 {
         let needed = largest + largest / 10 + 1024 * 1024;
@@ -1467,7 +1580,7 @@ async fn preflight(
             return Err(RotationError::InsufficientSpace { needed, available });
         }
     }
-    Ok((state, inv))
+    Ok((state, inv, rel_paths))
 }
 
 /// The engine's half of the acquire/begin_rotation ordering (items.id=778; see
@@ -1576,7 +1689,7 @@ async fn prepare_rotation(
 ) -> Result<Prepared, RotationError> {
     let user = env.user_id;
     let kind = request.kind();
-    let (state, inv) = preflight(env, old_dek, from_epoch, kind).await?;
+    let (state, inv, damaged) = preflight(env, old_dek, from_epoch, kind).await?;
 
     // Stage.
     let to_epoch = from_epoch + 1;
@@ -1653,7 +1766,12 @@ async fn prepare_rotation(
         .await
         .ok()
         .flatten();
-    let items = items_from_inventory(&inv);
+    let mut items = items_from_inventory(&inv);
+    for item in &mut items {
+        if damaged.contains(&item.rel_path) {
+            item.error = Some(DAMAGED.to_owned());
+        }
+    }
     let total_bytes = inv.total_bytes();
 
     let staged = StagedRotation {
@@ -1764,6 +1882,7 @@ pub async fn run_rotation(
         new_dek,
         items,
         total_bytes,
+        may_set_aside: kind == RotationKind::Restore,
     };
 
     let result = match drive_forward(&run).await {
@@ -2033,6 +2152,7 @@ async fn load_run<'a>(
         new_dek,
         items,
         total_bytes,
+        may_set_aside: true,
     })
 }
 
@@ -2068,6 +2188,7 @@ async fn finish_promoted(run: &Run<'_>, credential: &Credential<'_>) -> Result<(
     run.check_still_ours(true).await?;
     run.emit(Phase::Finishing, run.total_bytes, None);
     read_back(run, run.env.user_id, credential).await?;
+    set_aside_damaged(run).await?;
     user_store::finish_rotation(run.env.pool, &run.rotation_id)
         .await
         .map_err(RotationError::from)?;

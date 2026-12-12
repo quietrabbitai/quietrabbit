@@ -10,6 +10,10 @@
 // at any earlier point leaves the old phrase valid, and unmounting calls
 // cancelNewRecoveryPhrase so the server drops the shown phrase.
 //
+// If some data is damaged and cannot be carried over, the confirm answers with
+// the list and nothing is changed (items.id=1028). The words and password are
+// held for that question only; the phrase screen stays mounted behind it.
+//
 // The mnemonic is held in this component's state only between begin and the
 // moment RecoveryPhraseDisplay hides the words; it is dropped then, on cancel,
 // and on unmount, and never stored or logged.
@@ -17,7 +21,8 @@
 import './NewRecoveryPhraseFlow.css'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { commands, type KeyRotationError, type WordAnswer } from '../bindings'
+import { commands, type DamagedData, type KeyRotationError, type WordAnswer } from '../bindings'
+import { DamagedDataConfirm } from './DamagedData'
 import { PasswordField } from './PasswordField'
 import { RecoveryPhraseDisplay } from './RecoveryPhraseDisplay'
 import { RotationErrorText } from './RotationErrorText'
@@ -50,6 +55,8 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
   const [phraseGone, setPhraseGone] = useState(false)
   const [error, setError] = useState<KeyRotationError | null>(null)
   const [busy, setBusy] = useState(false)
+  const [damaged, setDamaged] = useState<{ token: string; items: DamagedData[] } | null>(null)
+  const held = useRef<{ password: string; answers: WordAnswer[] } | null>(null)
   // True while the server may be holding a shown, unconfirmed phrase.
   const serverHoldsPhrase = useRef(false)
 
@@ -63,6 +70,11 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
   // holds the confirm call's password and answers only while it is up.
   const flow = useWritersFlow(({ result }) => {
     setWorking(false)
+    if (result?.status === 'error' && result.error.code === 'data_damaged') {
+      setDamaged({ token: result.error.token, items: result.error.items })
+      return
+    }
+    held.current = null
     if (result === null) return // cancelled: nothing was changed
     if (result.status === 'ok') {
       // The backend has ended the session (items.id=778): session-locked returns
@@ -134,15 +146,23 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
     setError(result.error)
   }
 
-  const handleConfirm = (answers: WordAnswer[]) => {
-    const submitted = confirmPassword
-    setConfirmPassword('')
-    setError(null)
+  const start = (acceptedDamage: string | null) => {
+    const typed = held.current
+    if (typed === null) return
+    setDamaged(null)
     setWorking(true)
     flow.begin(
-      (writers) => commands.confirmNewRecoveryPhrase(submitted, answers, writers),
+      (writers) =>
+        commands.confirmNewRecoveryPhrase(typed.password, typed.answers, writers, acceptedDamage),
       beginRotationTask('new_phrase'),
     )
+  }
+
+  const handleConfirm = (answers: WordAnswer[]) => {
+    held.current = { password: confirmPassword, answers }
+    setConfirmPassword('')
+    setError(null)
+    start(null)
   }
 
   if (flow.state.kind !== 'idle') {
@@ -176,34 +196,49 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
       )
     }
     return (
-      <RecoveryPhraseDisplay
-        // Only mounted with a phrase in hand; `mnemonic` is null after the
-        // words are hidden, and the display no longer reads it by then.
-        mnemonic={pending.mnemonic ?? ''}
-        confirmPositions={pending.positions}
-        onWordsHidden={() => setPending((prev) => (prev ? { ...prev, mnemonic: null } : prev))}
-        onConfirm={(answers) => handleConfirm(answers)}
-        onCancel={() => {
-          cancelPhrase()
-          onClose()
-        }}
-        submitLabel={t('auth.newPhrase.confirmSubmit')}
-        busy={busy}
-        confirmDisabled={confirmPassword.length === 0}
-        confirmExtra={
-          <div className="new-phrase-flow__field">
-            <label htmlFor="new-phrase-confirm-password">{t('auth.newPhrase.confirmPasswordLabel')}</label>
-            <PasswordField
-              id="new-phrase-confirm-password"
-              value={confirmPassword}
-              onChange={(event) => setConfirmPassword(event.target.value)}
-              autoComplete="current-password"
-              disabled={busy}
-            />
-          </div>
-        }
-        error={<RotationErrorText error={error} context="newPhrase" />}
-      />
+      <>
+        {damaged !== null && (
+          <DamagedDataConfirm
+            items={damaged.items}
+            onContinue={() => start(damaged.token)}
+            onCancel={() => {
+              held.current = null
+              setDamaged(null)
+            }}
+          />
+        )}
+        {/* Hidden, not unmounted, so the shown words' state survives. */}
+        <div hidden={damaged !== null}>
+        <RecoveryPhraseDisplay
+          // Only mounted with a phrase in hand; `mnemonic` is null after the
+          // words are hidden, and the display no longer reads it by then.
+          mnemonic={pending.mnemonic ?? ''}
+          confirmPositions={pending.positions}
+          onWordsHidden={() => setPending((prev) => (prev ? { ...prev, mnemonic: null } : prev))}
+          onConfirm={(answers) => handleConfirm(answers)}
+          onCancel={() => {
+            cancelPhrase()
+            onClose()
+          }}
+          submitLabel={t('auth.newPhrase.confirmSubmit')}
+          busy={busy}
+          confirmDisabled={confirmPassword.length === 0}
+          confirmExtra={
+            <div className="new-phrase-flow__field">
+              <label htmlFor="new-phrase-confirm-password">{t('auth.newPhrase.confirmPasswordLabel')}</label>
+              <PasswordField
+                id="new-phrase-confirm-password"
+                value={confirmPassword}
+                onChange={(event) => setConfirmPassword(event.target.value)}
+                autoComplete="current-password"
+                disabled={busy}
+              />
+            </div>
+          }
+          error={<RotationErrorText error={error} context="newPhrase" />}
+        />
+        </div>
+      </>
     )
   }
 

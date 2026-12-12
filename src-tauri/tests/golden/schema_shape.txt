@@ -1135,6 +1135,7 @@ TABLE user_key_rotation_items
   state TEXT notnull=1 pk=0 default=Some("'pending'")
   bytes INTEGER notnull=1 pk=0 default=Some("0")
   error TEXT notnull=0 pk=0 default=None
+  notice_seen INTEGER notnull=1 pk=0 default=Some("0")
 TABLE user_key_rotations
   rotation_id TEXT notnull=0 pk=1 default=None
   user_id TEXT notnull=1 pk=0 default=None

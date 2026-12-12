@@ -182,11 +182,17 @@ fn is_os_litter(name: &str) -> bool {
     )
 }
 
+/// A damaged database `set_aside` kept, or one of its sidecars.
+fn is_set_aside(name: &str) -> bool {
+    name.split_once(SET_ASIDE_MARK)
+        .is_some_and(|(base, _)| is_sidecar_of_known_db(&format!("{base}-wal")))
+}
+
 fn classify(parts: &[&str]) -> Classified {
     let Some(name) = parts.last().copied() else {
         return Classified::Other;
     };
-    if is_os_litter(name) {
+    if is_os_litter(name) || is_set_aside(name) {
         return Classified::Other;
     }
     if is_sidecar_of_known_db(name) {
@@ -711,37 +717,112 @@ async fn user_version(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
         .await
 }
 
+const SQLITE_CORRUPT: i32 = 11;
+
+/// The file's own content is at fault: never a lock, a permission or a disk
+/// error, which may pass.
+fn is_damage(e: &sqlx::Error) -> bool {
+    matches!(primary_code(e), Some(SQLITE_CORRUPT | SQLITE_NOTADB))
+}
+
+/// What a database is under one key (items.id=1028).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbHealth {
+    /// Every page authenticates and `quick_check` says ok.
+    Sound,
+    /// Every page authenticates and the schema reads, and `quick_check` does
+    /// not say ok. It can be re-keyed like any other database.
+    StructureOnly,
+    /// A page does not authenticate, or SQLite says corrupt or not a database.
+    /// The key is wrong or the file is damaged: only the caller knows which.
+    Damaged,
+}
+
+/// `cipher_integrity_check` returns no rows and sqlite_master reads. `false`
+/// is damage; a busy file or any other failure is an error.
+async fn pages_authentic(conn: &mut SqliteConnection) -> Result<bool, RekeyError> {
+    match sqlx::query("PRAGMA cipher_integrity_check")
+        .fetch_all(&mut *conn)
+        .await
+    {
+        Ok(bad_pages) if bad_pages.is_empty() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if is_damage(&e) => return Ok(false),
+        Err(e) => return Err(busy_or(e)),
+    }
+    match sqlx::query("SELECT count(*) FROM sqlite_master")
+        .execute(conn)
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(e) if is_damage(&e) => Ok(false),
+        Err(e) => Err(busy_or(e)),
+    }
+}
+
+async fn structure_sound(conn: &mut SqliteConnection) -> Result<bool, RekeyError> {
+    match sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+        .fetch_one(conn)
+        .await
+    {
+        Ok(answer) => Ok(answer == "ok"),
+        Err(e) if primary_code(&e) == Some(SQLITE_CORRUPT) => Ok(false),
+        Err(e) => Err(busy_or(e)),
+    }
+}
+
+/// Health of `path` under `key_hex`. Changes nothing beyond what opening a
+/// database does. `Err` means it could not be told (busy, I/O, permission).
+pub async fn assess_db(path: &Path, key_hex: &str) -> Result<DbHealth, RekeyError> {
+    let mut conn = match keyed_options(path, key_hex)?.connect().await {
+        Ok(conn) => conn,
+        Err(e) if is_damage(&e) => return Ok(DbHealth::Damaged),
+        Err(e) => return Err(busy_or(e)),
+    };
+    let result = async {
+        if !pages_authentic(&mut conn).await? {
+            return Ok(DbHealth::Damaged);
+        }
+        Ok(if structure_sound(&mut conn).await? {
+            DbHealth::Sound
+        } else {
+            DbHealth::StructureOnly
+        })
+    }
+    .await;
+    let _ = conn.close().await;
+    result
+}
+
 /// Open under `key_hex` and prove every page authenticates and the database
 /// is structurally sound: `cipher_integrity_check` must return no rows,
 /// `quick_check` must say ok, and sqlite_master must be readable. Returns the
 /// database's `user_version`.
 pub async fn verify_db_key(path: &Path, key_hex: &str) -> Result<i64, RekeyError> {
+    verify_rekeyed(path, key_hex, true).await
+}
+
+/// `verify_db_key`, asking for `quick_check` only when `require_sound`.
+async fn verify_rekeyed(
+    path: &Path,
+    key_hex: &str,
+    require_sound: bool,
+) -> Result<i64, RekeyError> {
     let mut conn = keyed_options(path, key_hex)?
         .connect()
         .await
         .map_err(|e| RekeyError::Verification(format!("open: {e}")))?;
     let result = async {
-        let bad_pages = sqlx::query("PRAGMA cipher_integrity_check")
-            .fetch_all(&mut conn)
-            .await
-            .map_err(|e| RekeyError::Verification(format!("cipher_integrity_check: {e}")))?;
-        if !bad_pages.is_empty() {
-            return Err(RekeyError::Verification(format!(
-                "{} page(s) failed authentication",
-                bad_pages.len()
-            )));
+        if !pages_authentic(&mut conn).await? {
+            return Err(RekeyError::Verification(
+                "a page failed authentication".into(),
+            ));
         }
-        let quick: String = sqlx::query_scalar("PRAGMA quick_check")
-            .fetch_one(&mut conn)
-            .await
-            .map_err(|e| RekeyError::Verification(format!("quick_check: {e}")))?;
-        if quick != "ok" {
-            return Err(RekeyError::Verification(format!("quick_check: {quick}")));
+        if require_sound && !structure_sound(&mut conn).await? {
+            return Err(RekeyError::Verification(
+                "the structure check failed".into(),
+            ));
         }
-        sqlx::query("SELECT count(*) FROM sqlite_master")
-            .execute(&mut conn)
-            .await
-            .map_err(|e| RekeyError::Verification(format!("sqlite_master: {e}")))?;
         user_version(&mut conn)
             .await
             .map_err(|e| RekeyError::Verification(format!("user_version: {e}")))
@@ -749,6 +830,40 @@ pub async fn verify_db_key(path: &Path, key_hex: &str) -> Result<i64, RekeyError
     .await;
     let _ = conn.close().await;
     result
+}
+
+/// The name a damaged database is kept under once the account has moved to a
+/// new key, beside the original. `classify` ignores it and its sidecars.
+const SET_ASIDE_MARK: &str = ".damaged-e";
+
+/// Keep `path`, which no later key will open, under another name beside it,
+/// with its sidecars. Safe to repeat: a file already moved is left alone. The
+/// sidecars go first, so a crash between the renames never leaves a journal
+/// where a new database could pick it up.
+pub fn set_aside(path: &Path, epoch: u64) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let named = |n: u32| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(format!("{SET_ASIDE_MARK}{epoch}"));
+        if n > 1 {
+            p.push(format!("-{n}"));
+        }
+        PathBuf::from(p)
+    };
+    // Never over an earlier one.
+    let mut n = 1;
+    while named(n).exists() {
+        n += 1;
+    }
+    let aside = named(n);
+    for (from, to) in sidecar_paths(path).iter().zip(sidecar_paths(&aside)) {
+        if from.exists() {
+            std::fs::rename(from, to)?;
+        }
+    }
+    std::fs::rename(path, &aside)
 }
 
 /// Re-key one database file from `old_key_hex` to `new_key_hex` and verify it
@@ -778,6 +893,9 @@ pub async fn rekey_db_file(
             });
         }
         let before = user_version(&mut conn).await?;
+        // A database whose structure check already fails is carried over as it
+        // is (items.id=1028), and is not asked to pass it afterwards.
+        let sound = structure_sound(&mut conn).await?;
 
         let checkpoint = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .fetch_optional(&mut conn)
@@ -810,14 +928,14 @@ pub async fn rekey_db_file(
             .execute(&mut conn)
             .await
             .map_err(busy_or)?;
-        Ok(before)
+        Ok((before, sound))
     }
     .await;
     // Close (not just drop) so the file is released before it is reopened.
     let _ = conn.close().await;
-    let before = step?;
+    let (before, sound) = step?;
 
-    let after = verify_db_key(path, new_key_hex).await?;
+    let after = verify_rekeyed(path, new_key_hex, sound).await?;
     if after != before {
         return Err(RekeyError::Verification(format!(
             "user_version changed from {before} to {after}"
@@ -844,6 +962,41 @@ mod tests {
 
     fn c(parts: &[&str]) -> Classified {
         classify(parts)
+    }
+
+    #[test]
+    fn a_damaged_database_is_set_aside_with_its_sidecars_and_over_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("messages.db");
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(&db, b"one").unwrap();
+        std::fs::write(at("messages.db-wal"), b"wal").unwrap();
+
+        set_aside(&db, 1).unwrap();
+        set_aside(&db, 1).unwrap(); // safe to repeat
+        assert!(!db.exists() && !at("messages.db-wal").exists());
+        assert_eq!(std::fs::read(at("messages.db.damaged-e1")).unwrap(), b"one");
+        assert_eq!(
+            std::fs::read(at("messages.db.damaged-e1-wal")).unwrap(),
+            b"wal"
+        );
+
+        // A second one never overwrites the first.
+        std::fs::write(&db, b"two").unwrap();
+        set_aside(&db, 1).unwrap();
+        assert_eq!(std::fs::read(at("messages.db.damaged-e1")).unwrap(), b"one");
+        assert_eq!(
+            std::fs::read(at("messages.db.damaged-e1-2")).unwrap(),
+            b"two"
+        );
+
+        for name in [
+            "messages.db.damaged-e1",
+            "messages.db.damaged-e1-wal",
+            "integration_keys.db.damaged-e12-2",
+        ] {
+            assert_eq!(c(&["personas", "p", name]), Classified::Other, "{name}");
+        }
     }
 
     #[test]

@@ -467,7 +467,7 @@ export const commands = {
 	 *  completed change ENDS THE SESSION (`session-locked`, reason
 	 *  `password_changed`): the user signs in again with the new password.
 	 */
-	changePassword: (oldPassword: string, newPassword: string, writers: WritersChoice) => typedError<null, KeyRotationError>(__TAURI_INVOKE("change_password", { oldPassword, newPassword, writers })),
+	changePassword: (oldPassword: string, newPassword: string, writers: WritersChoice, acceptedDamage: string | null) => typedError<null, KeyRotationError>(__TAURI_INVOKE("change_password", { oldPassword, newPassword, writers, acceptedDamage })),
 	/**
 	 *  Start creating a new recovery phrase: re-verifies the password, generates
 	 *  fresh recovery entropy, keeps it in memory only, and returns the 24 words
@@ -487,7 +487,7 @@ export const commands = {
 	 *  change ENDS THE SESSION (`session-locked`, reason `recovery_phrase_changed`):
 	 *  the user signs in again with the same password.
 	 */
-	confirmNewRecoveryPhrase: (password: string, answers: WordAnswer[], writers: WritersChoice) => typedError<null, KeyRotationError>(__TAURI_INVOKE("confirm_new_recovery_phrase", { password, answers, writers })),
+	confirmNewRecoveryPhrase: (password: string, answers: WordAnswer[], writers: WritersChoice, acceptedDamage: string | null) => typedError<null, KeyRotationError>(__TAURI_INVOKE("confirm_new_recovery_phrase", { password, answers, writers, acceptedDamage })),
 	/**
 	 *  Forgot the password: set a new password with the 24 recovery words. The
 	 *  words unseal the data key, the data key is rotated exactly as for a password
@@ -528,6 +528,12 @@ export const commands = {
 	 *  the last rotation it ran ended.
 	 */
 	getRotationStatus: () => typedError<RotationStatus, KeyRotationError>(__TAURI_INVOKE("get_rotation_status")),
+	/**
+	 *  What a key change left behind as damaged and the user has not dismissed.
+	 *  Empty almost always.
+	 */
+	getDamagedDataNotice: () => typedError<DamagedData[], KeyRotationError>(__TAURI_INVOKE("get_damaged_data_notice")),
+	dismissDamagedDataNotice: () => typedError<null, KeyRotationError>(__TAURI_INVOKE("dismiss_damaged_data_notice")),
 	getHealth: () => typedError<HealthResponse, string>(__TAURI_INVOKE("get_health")),
 	getCapabilityProfile: () => typedError<CapabilityProfileResponse, string>(__TAURI_INVOKE("get_capability_profile")),
 	getHardwareProfile: () => typedError<HardwareProfile, string>(__TAURI_INVOKE("get_hardware_profile")),
@@ -1492,6 +1498,16 @@ export type CreatePersonaResponse = {
 	persona_id: string,
 };
 
+/**  One line of the damaged-data list. */
+export type DamagedData = {
+	kind: DamagedKind,
+	/**  None when it belongs to no Persona, or the name can't be read. */
+	persona_name: string | null,
+};
+
+/**  What a damaged database held. No path or id. */
+export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins";
+
 /**  A case kept for the device, as a summary. No id: R1 has no per-case action. */
 export type DeviceCase = {
 	state: string,
@@ -1993,6 +2009,13 @@ export type KeyRotationError =
 { code: "unrecognised_files" } | 
 /**  A database could not be opened with the current key. */
 { code: "database_unreadable" } | 
+/**
+ *  change_password and confirm_new_recovery_phrase only: some databases
+ *  are damaged and can't be carried to a new key (items.id=1028). Nothing
+ *  was changed. Calling again with `token` as `accepted_damage` goes on
+ *  without them, if the list is still the same.
+ */
+{ code: "data_damaged"; token: string; items: DamagedData[] } | 
 /**  The account's key was changed in another session. */
 { code: "epoch_changed" } | 
 /**

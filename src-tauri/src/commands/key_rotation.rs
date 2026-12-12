@@ -106,6 +106,86 @@ use crate::task_progress::{emit_progress, TaskProgressPayload};
 // IPC types
 // ---------------------------------------------------------------------------
 
+/// What a damaged database held. No path or id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DamagedKind {
+    ChatHistory,
+    PersonalFacts,
+    SavedResults,
+    FocusNotes,
+    TopicState,
+    SharedCopy,
+    SavedConnections,
+    CloudChatSignIns,
+}
+
+/// One line of the damaged-data list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DamagedData {
+    pub kind: DamagedKind,
+    /// None when it belongs to no Persona, or the name can't be read.
+    pub persona_name: Option<String>,
+}
+
+fn damaged_kind(rel_path: &str) -> Option<(DamagedKind, Option<String>)> {
+    use crate::auth::key_rotation_io::{self as io, ItemTarget};
+    use crate::auth::subkeys::DbPurpose;
+    let ItemTarget::Db(t) = io::target_for_rel_path(rel_path)? else {
+        return None;
+    };
+    let kind = match t.purpose {
+        DbPurpose::Messages => DamagedKind::ChatHistory,
+        DbPurpose::Personal => DamagedKind::PersonalFacts,
+        DbPurpose::Outputs => DamagedKind::SavedResults,
+        DbPurpose::DomainContext => DamagedKind::FocusNotes,
+        DbPurpose::PlanState => DamagedKind::TopicState,
+        DbPurpose::ViewCache => DamagedKind::SharedCopy,
+        DbPurpose::IntegrationKeys => DamagedKind::SavedConnections,
+        DbPurpose::CloudCookies => DamagedKind::CloudChatSignIns,
+        DbPurpose::IngestBlob => return None,
+    };
+    let persona = rel_path
+        .strip_prefix("personas/")
+        .and_then(|rest| rest.split('/').next())
+        .map(str::to_owned);
+    Some((kind, persona))
+}
+
+/// The lines for `rel_paths`, one per distinct (kind, Persona).
+async fn describe_damaged(user_id: &str, key: &[u8; 32], rel_paths: &[String]) -> Vec<DamagedData> {
+    use crate::persistence::persona_registry_store as registry_store;
+    // A damaged keys database has no names to give.
+    let names = match registry_store::open(user_id, &crate::auth::registry::key_hex(key)).await {
+        Ok(mut conn) => registry_store::all_conn(&mut conn)
+            .await
+            .unwrap_or_default(),
+        Err(_) => Default::default(),
+    };
+    let mut lines: Vec<DamagedData> = Vec::new();
+    for (kind, persona) in rel_paths.iter().filter_map(|p| damaged_kind(p)) {
+        let line = DamagedData {
+            kind,
+            persona_name: persona.and_then(|id| names.get(&id).map(|e| e.display_name.clone())),
+        };
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// The answer to a change that did not happen.
+async fn change_error(e: RotationError, user_id: &str, key: &[u8; 32]) -> KeyRotationError {
+    match e {
+        RotationError::DataDamaged { token, rel_paths } => KeyRotationError::DataDamaged {
+            token,
+            items: describe_damaged(user_id, key, &rel_paths).await,
+        },
+        e => code_for(&e),
+    }
+}
+
 /// Why a credential change did not happen (or did not finish). Frontend-safe:
 /// no path, id or secret in any variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -171,6 +251,14 @@ pub enum KeyRotationError {
     UnrecognisedFiles,
     /// A database could not be opened with the current key.
     DatabaseUnreadable,
+    /// change_password and confirm_new_recovery_phrase only: some databases
+    /// are damaged and can't be carried to a new key (items.id=1028). Nothing
+    /// was changed. Calling again with `token` as `accepted_damage` goes on
+    /// without them, if the list is still the same.
+    DataDamaged {
+        token: String,
+        items: Vec<DamagedData>,
+    },
     /// The account's key was changed in another session.
     EpochChanged,
     /// Cancel refused: the change is already complete on disk (the new wraps
@@ -645,6 +733,7 @@ pub async fn change_password(
     old_password: String,
     new_password: String,
     writers: WritersChoice,
+    accepted_damage: Option<String>,
     key_registry: State<'_, KeyRegistry>,
     group_key_registry: State<'_, GroupKeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
@@ -654,6 +743,7 @@ pub async fn change_password(
         old_password,
         new_password,
         writers,
+        accepted_damage,
         key_registry,
         group_key_registry,
         pool,
@@ -674,6 +764,7 @@ pub(crate) async fn change_password_core(
     old_password: String,
     new_password: String,
     writers: WritersChoice,
+    accepted_damage: Option<String>,
     key_registry: State<'_, KeyRegistry>,
     group_key_registry: State<'_, GroupKeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
@@ -684,6 +775,7 @@ pub(crate) async fn change_password_core(
         old_password,
         new_password,
         writers,
+        accepted_damage,
         &key_registry,
         &pool,
         &mut end,
@@ -699,6 +791,7 @@ async fn change_password_inner(
     old_password: String,
     new_password: String,
     writers: WritersChoice,
+    accepted_damage: Option<String>,
     key_registry: &KeyRegistry,
     pool: &sqlx::SqlitePool,
     end: &mut SessionEnd,
@@ -714,7 +807,8 @@ async fn change_password_inner(
     }
 
     let _drain = drain_writers(&resident.user_id, writers).await?;
-    let env = env_for(pool, &resident.user_id, true, Some(key_registry));
+    let mut env = env_for(pool, &resident.user_id, true, Some(key_registry));
+    env.accepted_damage = accepted_damage;
     let outcome = key_rotation::run_rotation(
         &env,
         &resident.data_key,
@@ -725,7 +819,10 @@ async fn change_password_inner(
     )
     .await;
     end.note(&resident.user_id, &outcome, LockReason::PasswordChanged);
-    outcome.map(drop).map_err(|e| code_for(&e))
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(e) => Err(change_error(e, &resident.user_id, &resident.data_key).await),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -813,6 +910,7 @@ pub async fn confirm_new_recovery_phrase(
     password: String,
     answers: Vec<WordAnswer>,
     writers: WritersChoice,
+    accepted_damage: Option<String>,
     key_registry: State<'_, KeyRegistry>,
     group_key_registry: State<'_, GroupKeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
@@ -822,6 +920,7 @@ pub async fn confirm_new_recovery_phrase(
         password,
         answers,
         writers,
+        accepted_damage,
         key_registry,
         group_key_registry,
         pool,
@@ -840,6 +939,7 @@ pub(crate) async fn confirm_new_recovery_phrase_core(
     password: String,
     answers: Vec<WordAnswer>,
     writers: WritersChoice,
+    accepted_damage: Option<String>,
     key_registry: State<'_, KeyRegistry>,
     group_key_registry: State<'_, GroupKeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
@@ -850,6 +950,7 @@ pub(crate) async fn confirm_new_recovery_phrase_core(
         password,
         answers,
         writers,
+        accepted_damage,
         &key_registry,
         &pool,
         &mut end,
@@ -865,6 +966,7 @@ async fn confirm_new_recovery_phrase_inner(
     password: String,
     answers: Vec<WordAnswer>,
     writers: WritersChoice,
+    accepted_damage: Option<String>,
     key_registry: &KeyRegistry,
     pool: &sqlx::SqlitePool,
     end: &mut SessionEnd,
@@ -907,7 +1009,8 @@ async fn confirm_new_recovery_phrase_inner(
         .ok_or(KeyRotationError::NoPendingPhrase)?;
 
     let _drain = drain_writers(&resident.user_id, writers).await?;
-    let env = env_for(pool, &resident.user_id, true, Some(key_registry));
+    let mut env = env_for(pool, &resident.user_id, true, Some(key_registry));
+    env.accepted_damage = accepted_damage;
     let outcome = key_rotation::run_rotation(
         &env,
         &resident.data_key,
@@ -923,11 +1026,54 @@ async fn confirm_new_recovery_phrase_inner(
         &outcome,
         LockReason::RecoveryPhraseChanged,
     );
-    outcome.map_err(|e| code_for(&e))?;
+    if let Err(e) = outcome {
+        return Err(change_error(e, &resident.user_id, &resident.data_key).await);
+    }
     // Adopted: the held words have done their job (the engine has already
     // cleared the registry, pending slots included).
     drop(key_registry.take_pending_new_phrase().await);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The damaged-data notice
+// ---------------------------------------------------------------------------
+
+/// What a key change left behind as damaged and the user has not dismissed.
+/// Empty almost always.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_damaged_data_notice(
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<Vec<DamagedData>, KeyRotationError> {
+    // Reading the Persona names opens the keys database, which may migrate it.
+    let _lease = writer_gate::command(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::RotationInProgress)?;
+    let resident = resident(&key_registry).await?;
+    let paths = user_store::list_unseen_item_notes(&pool, &resident.user_id, key_rotation::DAMAGED)
+        .await
+        .map_err(|e| internal("notice", e))?;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(describe_damaged(&resident.user_id, &resident.data_key, &paths).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn dismiss_damaged_data_notice(
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), KeyRotationError> {
+    let _lease = writer_gate::command(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::RotationInProgress)?;
+    let resident = resident(&key_registry).await?;
+    user_store::mark_item_notes_seen(&pool, &resident.user_id, key_rotation::DAMAGED)
+        .await
+        .map_err(|e| internal("notice", e))
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,19 +1299,6 @@ async fn restore_inner(
         Ok(_) => {
             reset_lockout(pool, &display_name).await;
             Ok(())
-        }
-        // A forged seal unseals to a key that opens nothing real. ONLY a
-        // failure to open integration_keys.db (the database every account has
-        // and the first one tried) says the recovered key is not the account's:
-        // that is indistinguishable from wrong words and counted the same way.
-        // Any other unreadable database means the key was right and something
-        // else is wrong with the data: reported as such, never as a failed
-        // attempt.
-        Err(RotationError::DatabaseUnreadable { rel_path, .. })
-            if rel_path == "integration_keys.db" =>
-        {
-            log::warn!("key_rotation: the recovered key does not open the account's keys database");
-            wrong().await.map(|_| ())
         }
         Err(e) => Err(code_for(&e)),
     }
@@ -1413,6 +1546,7 @@ mod tests {
         get_recovery_key_display, login, logout_core, LOGIN_ROTATION_INTERRUPTED,
     };
     use crate::persistence::{message_store, personal_store};
+    use crate::persistence::{migrations, persona_store};
     use crate::test_support::ENV_MUTEX;
 
     const PASSWORD: &str = "password123";
@@ -1544,6 +1678,7 @@ mod tests {
                 old.to_owned(),
                 new.to_owned(),
                 writers,
+                None,
                 self.registry(),
                 self.groups(),
                 self.pool(),
@@ -2498,39 +2633,153 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            h.restore(&words, NEW_PASSWORD).await.unwrap_err(),
-            KeyRotationError::InvalidCredentials
-        );
-        assert_eq!(h.failures().await, 1, "failing the keys database counts");
-        assert!(!h.registry().is_occupied().await);
-    }
-
-    #[tokio::test]
-    async fn another_unreadable_database_is_reported_as_such_and_is_not_a_failed_attempt() {
-        let h = Harness::new().await;
-        let words = h.account().await;
-        let user_id = h.user_id().await;
-        logout_core(h.registry(), h.groups(), h.pool(), h.app.state())
-            .await
-            .unwrap();
-        epoch_guard::clear_resident_for(&user_id);
-
-        // The words are right; one persona database is damaged.
-        let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1");
-        std::fs::write(&damaged, b"damaged on disk").unwrap();
-
+        // The words are right, so nothing is ever recorded as wrong
+        // (items.id=1028): no database opens, and that is what is said.
         assert_eq!(
             h.restore(&words, NEW_PASSWORD).await.unwrap_err(),
             KeyRotationError::DatabaseUnreadable
         );
-        assert_eq!(h.failures().await, 0, "nothing was guessed wrong");
+        assert_eq!(h.failures().await, 0);
         assert!(!h.registry().is_occupied().await);
-        // And nothing was changed: no rotation is pending.
-        assert!(user_store::get_pending_rotation(&h.pool(), &user_id)
+    }
+
+    /// A Persona named `name` with real databases, and the account signed out.
+    async fn persona_then_sign_out(h: &Harness, name: &str) -> String {
+        let user_id = h.user_id().await;
+        let key = h.key_hex().await;
+        persona_store::create_persona(
+            &h.pool(),
+            "persona-1",
+            name,
+            "protected",
+            &user_id,
+            &key,
+            None,
+        )
+        .await
+        .unwrap();
+        migrations::migrate_personal_db(&user_id, "persona-1", &key)
+            .await
+            .unwrap();
+        logout_core(h.registry(), h.groups(), h.pool(), h.app.state())
+            .await
+            .unwrap();
+        epoch_guard::clear_resident_for(&user_id);
+        user_id
+    }
+
+    async fn notice(h: &Harness) -> Vec<DamagedData> {
+        get_damaged_data_notice(h.registry(), h.pool())
             .await
             .unwrap()
-            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_restore_sets_a_damaged_database_aside_and_says_so_once() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        let user_id = persona_then_sign_out(&h, "Home").await;
+        let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1");
+        std::fs::write(&damaged, b"damaged on disk").unwrap();
+
+        h.restore(&words, NEW_PASSWORD).await.unwrap();
+
+        assert!(!damaged.exists());
+        assert_eq!(h.failures().await, 0);
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(
+            notice(&h).await,
+            [DamagedData {
+                kind: DamagedKind::PersonalFacts,
+                persona_name: Some("Home".to_owned()),
+            }]
+        );
+        // It stays until it is dismissed.
+        assert_eq!(notice(&h).await.len(), 1);
+        dismiss_damaged_data_notice(h.registry(), h.pool())
+            .await
+            .unwrap();
+        assert!(notice(&h).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_password_change_asks_before_leaving_a_damaged_database_behind() {
+        let h = Harness::new().await;
+        h.account().await;
+        let user_id = persona_then_sign_out(&h, "Home").await;
+        let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1");
+        std::fs::write(&damaged, b"damaged on disk").unwrap();
+        h.login(PASSWORD).await.unwrap();
+
+        let Err(KeyRotationError::DataDamaged { token, items }) =
+            h.change_password(PASSWORD, NEW_PASSWORD).await
+        else {
+            panic!("expected the list");
+        };
+        assert_eq!(
+            items,
+            [DamagedData {
+                kind: DamagedKind::PersonalFacts,
+                persona_name: Some("Home".to_owned()),
+            }]
+        );
+        assert!(damaged.exists(), "nothing was changed");
+        assert!(h.registry().is_occupied().await, "the session stays");
+
+        let (result, _) = change_password_core(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            WritersChoice::Ask,
+            Some(token),
+            h.registry(),
+            h.groups(),
+            h.pool(),
+            h.app.state(),
+        )
+        .await;
+        result.unwrap();
+        assert!(!damaged.exists());
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(notice(&h).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_persona_is_still_listed_when_the_keys_database_is_set_aside() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        let user_id = persona_then_sign_out(&h, "Home").await;
+        let keys = crate::providers::utils::db_path_personal(&user_id, "persona-1")
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("integration_keys.db");
+        std::fs::write(&keys, b"damaged on disk").unwrap();
+
+        h.restore(&words, NEW_PASSWORD).await.unwrap();
+        h.login(NEW_PASSWORD).await.unwrap();
+
+        let key = h.key_hex().await;
+        let listed = persona_store::list_personas_for_user(&h.pool(), &user_id, &key)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "persona-1");
+        assert_eq!(listed[0].display_name, "Unnamed persona");
+        // It was protected. Losing the label must not permit more.
+        assert_eq!(listed[0].persona_type, "protected");
+        assert!(
+            persona_store::get_persona_for_user(&h.pool(), &user_id, &key, "persona-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            notice(&h).await,
+            [DamagedData {
+                kind: DamagedKind::SavedConnections,
+                persona_name: None,
+            }]
+        );
     }
 
     // -- new recovery phrase --------------------------------------------
@@ -2579,6 +2828,7 @@ mod tests {
                 PASSWORD.to_owned(),
                 wrong,
                 WritersChoice::Ask,
+                None,
                 h.registry(),
                 h.groups(),
                 h.pool(),
@@ -2595,6 +2845,7 @@ mod tests {
                 PASSWORD.to_owned(),
                 vec![],
                 WritersChoice::Ask,
+                None,
                 h.registry(),
                 h.groups(),
                 h.pool(),
@@ -2611,6 +2862,7 @@ mod tests {
             PASSWORD.to_owned(),
             answers_for(&shown.mnemonic.to_uppercase(), &shown.confirm_positions),
             WritersChoice::Ask,
+            None,
             h.registry(),
             h.groups(),
             h.pool(),
@@ -2641,6 +2893,7 @@ mod tests {
                 PASSWORD.to_owned(),
                 vec![],
                 WritersChoice::Ask,
+                None,
                 h.registry(),
                 h.groups(),
                 h.pool(),
@@ -2675,6 +2928,7 @@ mod tests {
                 "wrong".to_owned(),
                 answers_for(&shown.mnemonic, &shown.confirm_positions),
                 WritersChoice::Ask,
+                None,
                 h.registry(),
                 h.groups(),
                 h.pool(),
@@ -2712,6 +2966,7 @@ mod tests {
                     PASSWORD.to_owned(),
                     vec![],
                     WritersChoice::Ask,
+                    None,
                     h.registry(),
                     h.groups(),
                     h.pool(),
@@ -2728,6 +2983,7 @@ mod tests {
                 PASSWORD.to_owned(),
                 vec![],
                 WritersChoice::Ask,
+                None,
                 h.registry(),
                 h.groups(),
                 h.pool(),

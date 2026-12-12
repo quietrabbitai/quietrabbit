@@ -767,13 +767,14 @@ pub async fn stage_rotation(
         for item in &staged.items {
             sqlx::query(
                 "INSERT INTO user_key_rotation_items
-                 (rotation_id, rel_path, kind, state, bytes)
-                 VALUES (?, ?, ?, 'pending', ?)",
+                 (rotation_id, rel_path, kind, state, bytes, error)
+                 VALUES (?, ?, ?, 'pending', ?, ?)",
             )
             .bind(&staged.rotation_id)
             .bind(&item.rel_path)
             .bind(if item.is_blob { "blob" } else { "db" })
             .bind(item.bytes as i64)
+            .bind(item.error.as_deref())
             .execute(&mut *conn)
             .await?;
         }
@@ -890,6 +891,48 @@ pub async fn list_rotation_items(
             })
         })
         .collect()
+}
+
+/// The paths of `user_id`'s items noted `note` by a finished rotation and not
+/// yet dismissed, oldest first.
+pub async fn list_unseen_item_notes(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    note: &str,
+) -> Result<Vec<String>, UserStoreError> {
+    let mut conn = pool.acquire().await?;
+    let paths = sqlx::query_scalar(
+        "SELECT i.rel_path FROM user_key_rotation_items i
+         JOIN user_key_rotations r ON r.rotation_id = i.rotation_id
+         WHERE r.user_id = ? AND r.state = 'committed' AND i.error = ?
+           AND i.notice_seen = 0
+         ORDER BY i.rowid",
+    )
+    .bind(user_id)
+    .bind(note)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(paths)
+}
+
+/// Dismiss everything `list_unseen_item_notes` would list.
+pub async fn mark_item_notes_seen(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    note: &str,
+) -> Result<(), UserStoreError> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query(
+        "UPDATE user_key_rotation_items SET notice_seen = 1
+         WHERE error = ? AND rotation_id IN
+           (SELECT rotation_id FROM user_key_rotations
+            WHERE user_id = ? AND state = 'committed')",
+    )
+    .bind(note)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Set one item's state. A missing item is `MissingRow`.

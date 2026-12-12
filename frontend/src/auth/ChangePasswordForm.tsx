@@ -14,14 +14,19 @@
 // sessionLock.ts). The same holds for a change that did not finish
 // (needs_resume).
 //
+// If some data is damaged and cannot be carried over, nothing is changed and
+// the person is asked first (items.id=1028). What was typed is held for that
+// question only and dropped on either answer.
+//
 // Every field is cleared as soon as it is submitted. On epoch_changed the
 // session no longer matches the account's key, so the app signs the user out
 // and the login screen carries the same message.
 
 import './ChangePasswordForm.css'
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { commands, type KeyRotationError } from '../bindings'
+import { commands, type DamagedData, type KeyRotationError } from '../bindings'
+import { DamagedDataConfirm } from './DamagedData'
 import { NewPasswordHint } from './NewPasswordHint'
 import { PasswordField } from './PasswordField'
 import { canSubmitPasswordChange } from './passwordForm'
@@ -49,10 +54,17 @@ export function ChangePasswordForm({ displayName, onBusyChange, onSignOut }: Cha
   const [mismatch, setMismatch] = useState(false)
   const [error, setError] = useState<KeyRotationError | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [damaged, setDamaged] = useState<{ token: string; items: DamagedData[] } | null>(null)
+  const held = useRef<{ current: string; next: string } | null>(null)
 
   const flow = useWritersFlow(({ result }) => {
     setSubmitting(false)
     onBusyChange(false)
+    if (result?.status === 'error' && result.error.code === 'data_damaged') {
+      setDamaged({ token: result.error.token, items: result.error.items })
+      return
+    }
+    held.current = null
     if (result === null) return // cancelled: nothing was changed
     // ok: the backend has ended the session; session-locked returns the app to
     // the login screen with the message.
@@ -63,6 +75,18 @@ export function ChangePasswordForm({ displayName, onBusyChange, onSignOut }: Cha
     }
     setError(result.error)
   })
+
+  const start = (acceptedDamage: string | null) => {
+    const typed = held.current
+    if (typed === null) return
+    setDamaged(null)
+    setSubmitting(true)
+    onBusyChange(true)
+    flow.begin(
+      (writers) => commands.changePassword(typed.current, typed.next, writers, acceptedDamage),
+      beginRotationTask('password_change'),
+    )
+  }
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -88,12 +112,8 @@ export function ChangePasswordForm({ displayName, onBusyChange, onSignOut }: Cha
       return
     }
 
-    setSubmitting(true)
-    onBusyChange(true)
-    flow.begin(
-      (writers) => commands.changePassword(submittedCurrent, submittedNext, writers),
-      beginRotationTask('password_change'),
-    )
+    held.current = { current: submittedCurrent, next: submittedNext }
+    start(null)
   }
 
   if (flow.state.kind !== 'idle') {
@@ -103,6 +123,19 @@ export function ChangePasswordForm({ displayName, onBusyChange, onSignOut }: Cha
         onChoose={flow.choose}
         onCancel={flow.cancel}
         onDismiss={flow.dismiss}
+      />
+    )
+  }
+
+  if (damaged !== null) {
+    return (
+      <DamagedDataConfirm
+        items={damaged.items}
+        onContinue={() => start(damaged.token)}
+        onCancel={() => {
+          held.current = null
+          setDamaged(null)
+        }}
       />
     )
   }

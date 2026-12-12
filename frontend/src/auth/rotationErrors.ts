@@ -58,6 +58,9 @@ const BASE: Record<RotationErrorCode, string> = {
   free_space_unknown: 'freeSpaceUnknown',
   unrecognised_files: 'unrecognisedFiles',
   database_unreadable: 'databaseUnreadable',
+  // Answered by DamagedDataConfirm in the two forms that can get it
+  // (items.id=1028); this is the fallback wording.
+  data_damaged: 'dataDamaged',
   epoch_changed: 'epochChanged',
   rotation_already_complete: 'rotationAlreadyComplete',
   rolled_back: 'rolledBack',

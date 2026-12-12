@@ -134,7 +134,38 @@
       "recoveryPhraseChanged": "Your recovery phrase was changed. Sign in again with your password.",
       "changeUnfinished": "Your change did not finish. Sign in to finish it: use your new password, or your current password if you were creating a new recovery phrase."
     },
+    "damagedData": {
+      "confirmTitle": "Some data can't be carried over",
+      "confirmFooter": "If you continue, Quiet Rabbit will keep each damaged file without changing it, but won't be able to open it again.",
+      "continue": "Continue",
+      "cancel": "Cancel",
+      "noticeTitle": "Some data couldn't be carried over",
+      "noticeFooter": "Quiet Rabbit kept each damaged file without changing it, but can no longer open it. Everything else was carried over.",
+      "ok": "OK",
+      "unnamedPersona": "one of your Personas",
+      "confirm": {
+        "chatHistory": "The chat history for {{persona}} is damaged and can't be carried over.",
+        "personalFacts": "The information Quiet Rabbit knew about {{persona}} is damaged and can't be carried over. Any shared groups for it need to be set up again.",
+        "savedResults": "The saved results and Topics for {{persona}} are damaged and can't be carried over.",
+        "focusNotes": "The notes for a Focus in {{persona}} are damaged and can't be carried over.",
+        "topicState": "The working state of a Topic in {{persona}} is damaged and can't be carried over.",
+        "sharedCopy": "A copy of a Persona shared with you is damaged and can't be carried over. It only comes back after the person sharing it changes something.",
+        "savedConnections": "Your saved connections, keys and Persona names are damaged and can't be carried over.",
+        "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and can't be carried over."
+      },
+      "notice": {
+        "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
+        "personalFacts": "The information Quiet Rabbit knew about {{persona}} is damaged and couldn't be carried over. Any shared groups for it need to be set up again.",
+        "savedResults": "The saved results and Topics for {{persona}} are damaged and couldn't be carried over.",
+        "focusNotes": "The notes for a Focus in {{persona}} are damaged and couldn't be carried over.",
+        "topicState": "The working state of a Topic in {{persona}} is damaged and couldn't be carried over.",
+        "sharedCopy": "A copy of a Persona shared with you is damaged and couldn't be carried over. It only comes back after the person sharing it changes something.",
+        "savedConnections": "Your saved connections, keys and Persona names are damaged and couldn't be carried over.",
+        "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and couldn't be carried over."
+      }
+    },
     "rotationErrors": {
+      "dataDamaged": "Some of your data is damaged and can't be carried over, so nothing was changed.",
       "notLoggedIn": "You're not signed in. Sign in again to continue.",
       "invalidCredentials": "That didn't match. Check it and try again.",
       "accountLocked_one": "Too many failed attempts. Try again in {{count}} minute.",

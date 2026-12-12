@@ -8,6 +8,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands } from './bindings'
+import { DamagedDataNotice } from './auth/DamagedData'
 import { LoginForm } from './auth/LoginForm'
 import { RotationErrorText } from './auth/RotationErrorText'
 import { RotationProgress } from './auth/RotationProgress'
@@ -244,6 +245,7 @@ function App() {
   return (
     <>
       {screen}
+      {bootState === 'loggedIn' && <DamagedDataNotice />}
       <RotationProgress onFailedAcknowledged={() => void signOut()} />
       <WriteFailedNotice kinds={writeFailures} onDismiss={() => setWriteFailures([])} />
     </>

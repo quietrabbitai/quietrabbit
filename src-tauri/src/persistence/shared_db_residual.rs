@@ -113,7 +113,15 @@ pub const RESIDUAL_SHARED_SCHEMA: &[ResidualTable] = &[
     ResidualTable {
         name: "user_key_rotation_items",
         class: ResidualClass::KeyMaterial,
-        columns: &["rotation_id", "rel_path", "kind", "state", "bytes", "error"],
+        columns: &[
+            "rotation_id",
+            "rel_path",
+            "kind",
+            "state",
+            "bytes",
+            "error",
+            "notice_seen",
+        ],
     },
     ResidualTable {
         name: "user_key_rotations",
