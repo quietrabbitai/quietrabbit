@@ -5474,7 +5474,7 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
     // so the id read here is the id the claim compares.
     let snapshot_row = sqlx::query(
         "SELECT id, action_id, task_track_json, shared_state_json, personal_context_manifest,
-                extra_metadata
+                extra_metadata, purge_after
          FROM focus_run_snapshots
          WHERE focus_run_id = ?
          ORDER BY created_at DESC, rowid DESC
@@ -5571,12 +5571,19 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
             let task_track = deserialize_task_track(&task_json)?;
             let shared_state = deserialize_shared_state_track(&shared_json)?;
 
+            // COND1-1: the snapshot's own kind, not the run's status, says whether it
+            // was written AT a step before it ran (a parking checkpoint, which always
+            // stores a purge_after) or AFTER a completed step (a periodic one, which
+            // never does). A parked run that was resumed and then interrupted is demoted
+            // to 'paused' with its parking snapshot still the latest, and a park whose
+            // checkpoint write failed leaves a periodic snapshot under an awaiting status.
+            let parked: bool = row.try_get::<Option<String>, _>("purge_after")?.is_some();
+
             // items.id=681: staleness check, before the run is resumed. Writes nothing;
-            // the caller cancels. The step re-run at resume (awaiting_user and
-            // awaiting_schedule resume AT the checkpointed step) is excluded.
+            // the caller cancels. The step re-run at resume (a parking snapshot resumes
+            // AT the checkpointed step) is excluded.
             let manifest: Option<String> = row.try_get("personal_context_manifest")?;
-            let rerun = matches!(status.as_str(), "awaiting_user" | "awaiting_schedule")
-                .then_some(action_id.as_str());
+            let rerun = parked.then_some(action_id.as_str());
             if let crate::conductor::resume_staleness::Staleness::Stale(reason) =
                 crate::conductor::resume_staleness::check(
                     manifest.as_deref(),
@@ -5609,7 +5616,7 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
             run.check_resume_pin(extra.as_deref()).await?;
 
             let resume_at =
-                resume_index(&run.focus_def.as_ref().unwrap().steps, &action_id, &status);
+                resume_index(&run.focus_def.as_ref().unwrap().steps, &action_id, parked);
             (task_track, shared_state, resume_at)
         }
         None => (TaskTrack::new(), SharedStateTrack::new(), 0),
@@ -5713,7 +5720,9 @@ fn next_execution_tier(
 }
 
 /// Where a rehydrated run resumes: the index of the step after the
-/// checkpointed one, or AT it for a run parked on that very step.
+/// checkpointed one, or AT it for a parking snapshot (`parked`: written before
+/// that step ran, marked by its purge_after). COND1-1: keyed on the snapshot's
+/// kind, never on the run's status, which can change after the snapshot.
 ///
 /// items.id=496: awaiting_schedule's checkpoint is written for the step BEFORE
 /// it runs, same as awaiting_user's handoff-pause checkpoint (see execute()'s
@@ -5725,9 +5734,9 @@ fn next_execution_tier(
 /// next executed one are simply reached again, where their guards are evaluated
 /// over the restored track and give the same answer as before the interruption.
 /// Extracted from rehydrate_focus_run() unchanged so a test can drive the rule.
-fn resume_index(steps: &[ActionDefinition], action_id: &str, status: &str) -> usize {
+fn resume_index(steps: &[ActionDefinition], action_id: &str, parked: bool) -> usize {
     match steps.iter().position(|s| s.action_id == action_id) {
-        Some(i) if status == "awaiting_user" || status == "awaiting_schedule" => i,
+        Some(i) if parked => i,
         Some(i) => i + 1,
         None => 0,
     }
@@ -9223,6 +9232,132 @@ mod tests {
         }
     }
 
+    /// COND1-1: seed a quick-ask run (one step, "draft", at index 0) with `status` and
+    /// one checkpoint of `park`'s kind, then rehydrate it. The track holds "draft"'s
+    /// output for a periodic checkpoint (written AFTER the step ran) and nothing for a
+    /// parking one (written AT the step before it runs).
+    async fn rehydrate_after_checkpoint(status: &str, park: CheckpointPark) -> FocusRun {
+        let user_id = "cond1-1-user";
+        let persona_id = "cond1-1-persona";
+        let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+        let focus_run_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+                .await
+                .expect("open_outputs_db must succeed");
+            sqlx::query(
+                "INSERT INTO focus_runs
+                 (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
+                 VALUES (?, 'quick-ask', ?, 0, 1, NULL, 'input', ?)",
+            )
+            .bind(&focus_run_id)
+            .bind(status)
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .expect("seed focus_runs insert must succeed");
+        }
+        {
+            let mut seed_run: FocusRun = FocusRun::new(
+                user_id.to_owned(),
+                persona_id.to_owned(),
+                "quick-ask".to_owned(),
+                pool.clone(),
+                Arc::new(ConductorScheduler::new()),
+                "input".to_owned(),
+                false,
+                Some(RESUME_TEST_KEY_HEX.to_owned()),
+                None,
+                true,
+                std::collections::HashSet::new(),
+                None,
+            );
+            seed_run.focus_run_id = Some(focus_run_id.clone());
+            let mut personal_track = PersonalTrack::new();
+            personal_track.seal();
+            seed_run.personal_track = Some(personal_track);
+            let mut task_track = TaskTrack::new();
+            if matches!(park, CheckpointPark::Running) {
+                task_track.add_step(TaskStep {
+                    action_id: "draft".to_owned(),
+                    output_var: Some("draft_output".to_owned()),
+                    content: "Original draft output".to_owned(),
+                    sensitivity_severity: 1,
+                    routing_tier_used: 1,
+                    personal_flagged: false,
+                    audit_unavailable: false,
+                });
+            }
+            seed_run.task_track = Some(task_track);
+            seed_run.shared_state = Some(SharedStateTrack::new());
+            seed_run
+                .write_checkpoint_for("draft", park, Utc::now())
+                .await
+                .expect("the checkpoint write must succeed");
+        }
+        rehydrate_focus_run(
+            user_id.to_owned(),
+            persona_id.to_owned(),
+            focus_run_id,
+            pool,
+            Arc::new(ConductorScheduler::new()),
+            Some(RESUME_TEST_KEY_HEX.to_owned()),
+            std::collections::HashSet::new(),
+            None,
+        )
+        .await
+        .expect("rehydrate_focus_run must succeed")
+    }
+
+    /// COND1-1: a run parked AT "draft" that was resumed and then interrupted before its
+    /// next checkpoint is demoted to 'paused' at the next login. Its latest snapshot is
+    /// still the parking one, written before "draft" ran, so the next resume must start
+    /// AT "draft" again, not after it (which would skip the step and save no answer).
+    #[tokio::test]
+    async fn a_parked_run_interrupted_after_its_resume_resumes_at_the_parked_step() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let run = rehydrate_after_checkpoint("paused", CheckpointPark::AwaitingUser).await;
+        assert_eq!(
+            run.current_step, 0,
+            "a parking snapshot is written before its step runs: resume AT it"
+        );
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// COND1-1 (and the consequence of COND1-2 part b): a run whose status says
+    /// awaiting_user but whose latest snapshot is a periodic one (written AFTER "draft"
+    /// completed, the parking write having failed) must resume AFTER "draft", not run
+    /// the completed step a second time.
+    #[tokio::test]
+    async fn a_park_over_a_periodic_snapshot_does_not_rerun_the_completed_step() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let run = rehydrate_after_checkpoint("awaiting_user", CheckpointPark::Running).await;
+        assert_eq!(
+            run.current_step, 1,
+            "a periodic snapshot is written after its step completed: resume AFTER it"
+        );
+        assert_eq!(run.task_track.as_ref().unwrap().steps().len(), 1);
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
     /// items.id=587 regression test: demote_interrupted_runs()'s WHERE
     /// clause used to compare started_at (RFC3339, 'T'-separated, a
     /// "+00:00" offset -- see providers::utils::now()) against
@@ -11892,7 +12027,7 @@ mod tests {
                         // A checkpoint is never keyed to a skipped step.
                         assert!(!action_id.starts_with("skip_"), "{action_id}");
                         resumed.task_track = Some(deserialize_task_track(&json).unwrap());
-                        resumed.current_step = resume_index(&full.steps, &action_id, "running");
+                        resumed.current_step = resume_index(&full.steps, &action_id, false);
                     }
                     None => {
                         // Nothing checkpointed yet (the crash came before any

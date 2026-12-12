@@ -52,8 +52,9 @@ in the same tick and login pass, settles them (same section).
 - RESUME STALENESS (conductor/resume_staleness.rs, pure `check`). rehydrate_focus_run reads the snapshot's
   personal_context_manifest and compares field_hashes ONLY with the fresh PersonalTrack. A resume is STALE when a
   field that a COMPLETED step used has changed or is gone. "Used" = a name in the disclosure buffer of a step in
-  the restored task track, whether or not the step still declares it; the step re-run at resume (awaiting_user
-  and awaiting_schedule resume AT the checkpointed step) is excluded. A field only in the fresh track (added) is
+  the restored task track, whether or not the step still declares it; the step re-run at resume (a parking
+  snapshot, one with a purge_after, resumes AT its step; COND1-1: keyed on the snapshot, not the run's status,
+  so a resumed run that is interrupted and demoted to paused still re-runs it) is excluded. A field only in the fresh track (added) is
   not stale. A NULL, blank or hash-less manifest means no check; an unparseable non-empty manifest (or one that is
   not a JSON object) fails CLOSED. PersonalContextManifest::matches() is NOT used (it also compares
   source_versions, which a .focus edit or app update would change) and has no caller outside its own tests.
