@@ -209,6 +209,32 @@ pub fn connect_options_unencrypted(path: &Path) -> SqliteConnectOptions {
         .pragma("journal_mode", journal_mode_value())
 }
 
+/// The options of the app's one shared.db pool (main.rs builds it, and tests of
+/// the pool's behaviour build it the same way).
+pub fn shared_pool_options() -> sqlx::sqlite::SqlitePoolOptions {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(5)
+        .after_release(|conn, _| Box::pin(async move { is_outside_a_transaction(conn).await }))
+}
+
+/// Whether a connection coming back to the pool is in no transaction, as SQLite
+/// and as sqlx count it. False closes it (items.id=1028): a connection kept
+/// inside a transaction holds shared.db's write lock, never commits what is
+/// written through it, and answers reads from an old snapshot. It gets there
+/// when SQLite ends a transaction itself (a full disk), after which sqlx's
+/// ROLLBACK fails and its count stays one too high.
+async fn is_outside_a_transaction(conn: &mut sqlx::SqliteConnection) -> Result<bool, sqlx::Error> {
+    use sqlx::{Connection, TransactionManager};
+    // A dropped transaction only queues its ROLLBACK. The ping runs after it.
+    conn.ping().await?;
+    let depth = <sqlx::Sqlite as sqlx::Database>::TransactionManager::get_transaction_depth(conn);
+    let mut handle = conn.lock_handle().await?;
+    // SAFETY: the handle is locked, so no other call is using the connection.
+    let autocommit =
+        unsafe { libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr()) };
+    Ok(depth == 0 && autocommit != 0)
+}
+
 /// Folds shared.db's WAL back into the database and truncates it to zero
 /// bytes (efficiency review item 6). main.rs runs it at a clean exit, so rows
 /// deleted during the session (sign-in history, cleared wraps) do not stay
@@ -630,6 +656,81 @@ mod tests {
             reopened.is_ok(),
             "connect_options_encrypted must reopen a real encrypted file with the corrected PRAGMA form: {reopened:?}"
         );
+    }
+
+    /// items.id=1028 (B): when SQLite ends a transaction itself (a full disk;
+    /// here RAISE(ROLLBACK)), sqlx's ROLLBACK then fails and it keeps counting
+    /// the transaction as open. The next failed one leaves a real transaction
+    /// open on a pooled connection, which holds shared.db's write lock and
+    /// loses everything written through it.
+    #[tokio::test]
+    async fn a_pooled_connection_never_keeps_a_transaction_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shared.db");
+        let pool = shared_pool_options()
+            .max_connections(1)
+            .connect_with(connect_options_unencrypted(&path))
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE kept (x INTEGER)",
+            "CREATE TABLE ended (x INTEGER)",
+            "CREATE TABLE refused (x INTEGER)",
+            "CREATE TRIGGER end_tx BEFORE INSERT ON ended
+             BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END",
+            "CREATE TRIGGER refuse BEFORE INSERT ON refused
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO ended VALUES (1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        drop(tx);
+        {
+            use sqlx::TransactionManager;
+            let conn = pool.acquire().await.unwrap();
+            assert_eq!(
+                <sqlx::Sqlite as sqlx::Database>::TransactionManager::get_transaction_depth(&conn),
+                0,
+                "the next caller gets a connection that counts no transaction"
+            );
+        }
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO kept VALUES (1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO refused VALUES (1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        drop(tx);
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO kept VALUES (2)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut other = connect_options_unencrypted(&path)
+            .busy_timeout(std::time::Duration::from_millis(200))
+            .connect()
+            .await
+            .unwrap();
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT x FROM kept")
+            .fetch_all(&mut other)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![2], "a commit through the pool reaches the file");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .expect("the pool holds no write lock");
     }
 
     #[test]

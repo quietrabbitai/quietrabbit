@@ -498,4 +498,46 @@ mod tests {
         // before touching it.
         assert!(ensure_current("guard-never-registered").await.is_ok());
     }
+
+    /// items.id=1028 (E1): a connection given back inside a transaction would
+    /// answer every later epoch read from that transaction's snapshot.
+    #[tokio::test]
+    async fn a_connection_given_back_in_a_transaction_answers_no_stale_epoch() {
+        let _serial = crate::test_support::ENV_MUTEX.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shared.db");
+        let options = crate::providers::utils::connect_options_unencrypted(&path);
+        let pool = crate::providers::utils::shared_pool_options()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE user_key_wrappers (user_id TEXT PRIMARY KEY, key_epoch INTEGER)",
+            "INSERT INTO user_key_wrappers VALUES ('e1-user', 3)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+            sqlx::query("SELECT key_epoch FROM user_key_wrappers")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        }
+        let mut other = options.connect().await.unwrap();
+        sqlx::query("UPDATE user_key_wrappers SET key_epoch = 4")
+            .execute(&mut other)
+            .await
+            .unwrap();
+
+        set_resident("e1-user", 3);
+        let checked = ensure_current_with_pool(&pool, "e1-user").await;
+        clear_resident_for("e1-user");
+        assert!(
+            matches!(checked, Err(KeyEpochError::Changed { .. })),
+            "{checked:?}"
+        );
+    }
 }

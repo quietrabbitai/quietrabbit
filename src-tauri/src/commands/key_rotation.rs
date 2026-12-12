@@ -98,9 +98,7 @@ use crate::auth::password_policy::{self, PasswordPolicyError};
 use crate::auth::registry::{GroupKeyRegistry, KeyRegistry, NewPhraseSlot};
 use crate::auth::user_store;
 use crate::auth::writer_gate::{self, DrainError, DrainGuard, GateError};
-use crate::commands::auth::{
-    dummy_derivation, record_failed_attempt, reset_lockout, unknown_name_key,
-};
+use crate::commands::auth::{dummy_derivation, reset_lockout, unknown_name_key};
 use crate::provider_credentials::session::ConnectSessions;
 use crate::task_progress::{emit_progress, TaskProgressPayload};
 
@@ -122,6 +120,9 @@ pub enum KeyRotationError {
     AccountLocked {
         retry_after_secs: u32,
     },
+    /// The attempt couldn't be written to disk, so the password was not checked
+    /// (items.id=1028).
+    AttemptNotSaved,
     NewPasswordEmpty,
     /// Fewer than 15 characters (decisions.id=858; counted in Unicode code
     /// points after NFKC, see auth::password_policy).
@@ -391,17 +392,17 @@ fn check_new_password(password: &str) -> Result<(), KeyRotationError> {
 }
 
 /// Re-verify a password against the account's LIVE wrapper and return the
-/// DEK it opens, recording a wrong password as a failed attempt. A resident
-/// session alone is not enough authority to rotate. Also the account check of
-/// moving_day::export_password (items.id=966), which records the matching case
-/// itself.
+/// DEK it opens, counting a wrong password as a failed attempt. A resident
+/// session alone is not enough authority to rotate. On a match the caller
+/// decides what becomes of the attempt on file: take it back, or, for
+/// moving_day::export_password (items.id=966), count it too.
 pub(crate) async fn verify_password(
     _gate: &AttemptGuard,
     pool: &sqlx::SqlitePool,
     user_id: &str,
     display_name: &str,
     password: &str,
-) -> Result<data_key::SecretBytes, KeyRotationError> {
+) -> Result<(data_key::SecretBytes, lockout::Attempt), KeyRotationError> {
     // Before the derivation: the account is already known here, so there is
     // nothing for the timing to reveal.
     if let Some(retry_after_secs) = lockout::remaining_secs(pool, &LockKey::account(display_name))
@@ -421,9 +422,18 @@ pub(crate) async fn verify_password(
         .await
         .map_err(|e| internal("salt", e))?
         .ok_or_else(|| internal("salt", "missing"))?;
-    let pk = kdf::derive_password_key_blocking(password.as_bytes(), &salt, mem, iter, par)
+    let attempt = lockout::begin_attempt(pool, &LockKey::account(display_name))
         .await
-        .map_err(|e| internal("kdf", e))?;
+        .map_err(refused_attempt)?;
+    let pk =
+        match kdf::derive_password_key_blocking(password.as_bytes(), &salt, mem, iter, par).await {
+            Ok(pk) => pk,
+            Err(e) => {
+                // Nothing was checked, so nothing is counted.
+                attempt.discard(pool).await;
+                return Err(internal("kdf", e));
+            }
+        };
     match data_key::unwrap_dek(
         &pk,
         &state.wrapper.password_wrap,
@@ -431,14 +441,28 @@ pub(crate) async fn verify_password(
         state.wrapper.key_epoch,
         state.wrapper.format_version,
     ) {
-        Ok(dek) => Ok(dek),
+        Ok(dek) => Ok((dek, attempt)),
         Err(DataKeyError::WrongPassword) => {
-            record_failed_attempt(pool, display_name)
-                .await
-                .map_err(|e| internal("failure bookkeeping", e))?;
+            attempt.count(pool).await;
             Err(KeyRotationError::InvalidCredentials)
         }
-        Err(e) => Err(internal("unwrap", e)),
+        Err(e) => {
+            attempt.discard(pool).await;
+            Err(internal("unwrap", e))
+        }
+    }
+}
+
+/// The answer when no attempt may follow.
+fn refused_attempt(e: lockout::BeginError) -> KeyRotationError {
+    match e {
+        lockout::BeginError::Locked(retry_after_secs) => {
+            KeyRotationError::AccountLocked { retry_after_secs }
+        }
+        lockout::BeginError::NotWritten(detail) => {
+            log::warn!("lockout: couldn't write an attempt: {detail}");
+            KeyRotationError::AttemptNotSaved
+        }
     }
 }
 
@@ -455,7 +479,9 @@ async fn authorise_session_change(
         .map_err(|e| internal("user", e))?
         .ok_or_else(|| internal("user", "resident account has no row"))?;
     let gate = lockout::attempt_gate().await;
-    let dek = verify_password(&gate, pool, &resident.user_id, &user.display_name, password).await?;
+    let (dek, attempt) =
+        verify_password(&gate, pool, &resident.user_id, &user.display_name, password).await?;
+    attempt.discard(pool).await;
     if *dek != resident.data_key {
         // The password opens a different key than this session holds: the
         // account was rotated elsewhere.
@@ -1183,9 +1209,11 @@ async fn cancel_pending(
                 .await
                 .map_err(|e| internal("name key", e))?;
             refuse_if_locked(pool, &key).await?;
-            lockout::record_failure(pool, &key, FailureKind::Password)
+            lockout::begin_attempt(pool, &key)
                 .await
-                .map_err(|e| internal("failure bookkeeping", e))?;
+                .map_err(refused_attempt)?
+                .count(pool)
+                .await;
         }
         return Err(KeyRotationError::InvalidCredentials);
     };
@@ -1202,28 +1230,49 @@ async fn cancel_pending(
         .map_err(|e| internal("wrapper", e))?
         .ok_or_else(|| internal("wrapper", "missing"))?;
 
-    let wrong = || async {
-        match password {
-            Some(_) => record_failed_attempt(pool, display_name).await,
-            None => record_wrong_phrase(pool, display_name).await,
+    // Nothing to cancel is answered as a wrong credential, and counted as one.
+    let pending = match state.pending_rotation {
+        None => None,
+        Some(_) => Some(
+            user_store::get_pending_rotation(pool, &user.id)
+                .await
+                .map_err(|e| internal("pending rotation", e))?
+                .ok_or_else(|| internal("pending rotation", "flag without a row"))?,
+        ),
+    };
+    // A password attempt is on file before it is checked (items.id=1028).
+    let attempt = match password {
+        None => None,
+        Some(password) => {
+            match lockout::begin_attempt(pool, &LockKey::account(display_name)).await {
+                Ok(attempt) => Some(attempt),
+                Err(e) => {
+                    dummy_derivation(password)
+                        .await
+                        .map_err(|e| internal("kdf", e))?;
+                    return Err(refused_attempt(e));
+                }
+            }
         }
-        .map_err(|e| internal("failure bookkeeping", e))?;
+    };
+    let wrong = |attempt: Option<lockout::Attempt>| async move {
+        match attempt {
+            Some(attempt) => attempt.count(pool).await,
+            None => record_wrong_phrase(pool, display_name)
+                .await
+                .map_err(|e| internal("failure bookkeeping", e))?,
+        }
         Err::<(), _>(KeyRotationError::InvalidCredentials)
     };
 
-    // Nothing to cancel is answered as a wrong credential, and counted as one.
-    if state.pending_rotation.is_none() {
+    let Some(pending) = pending else {
         if let Some(password) = password {
             dummy_derivation(password)
                 .await
                 .map_err(|e| internal("kdf", e))?;
         }
-        return wrong().await;
-    }
-    let pending = user_store::get_pending_rotation(pool, &user.id)
-        .await
-        .map_err(|e| internal("pending rotation", e))?
-        .ok_or_else(|| internal("pending rotation", "flag without a row"))?;
+        return wrong(attempt).await;
+    };
 
     let credential = match &with {
         CancelWith::Password(password) => StagedCredential::Password(password.as_bytes()),
@@ -1231,9 +1280,17 @@ async fn cancel_pending(
     };
     let unlock = match key_rotation::unlock_staged(&pending, &user.id, credential).await {
         Ok(u) => u,
-        Err(StagedUnlockError::WrongCredential) => return wrong().await,
-        Err(e) => return Err(code_for_unlock(&e)),
+        Err(StagedUnlockError::WrongCredential) => return wrong(attempt).await,
+        Err(e) => {
+            if let Some(attempt) = attempt {
+                attempt.discard(pool).await;
+            }
+            return Err(code_for_unlock(&e));
+        }
     };
+    if let Some(attempt) = attempt {
+        attempt.discard(pool).await;
+    }
     drop(gate);
 
     // No session and no drain: cancel is an unlock-time path with no writers
@@ -2379,6 +2436,30 @@ mod tests {
         // Messy typing is forgiven.
         let messy = format!("  {}  ", words.to_uppercase().replace(' ', "   "));
         h.restore(&messy, NEW_PASSWORD).await.unwrap();
+    }
+
+    /// items.id=1028 (A), signed in: a password change whose attempt cannot be
+    /// written answers the same for the right and the wrong password, and
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_signed_in_check_that_cannot_be_written_checks_nothing() {
+        let h = Harness::new().await;
+        h.account().await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_failure BEFORE INSERT ON auth_failures
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+        )
+        .execute(&*h.pool())
+        .await
+        .unwrap();
+        for old in ["not the password at all", PASSWORD] {
+            assert_eq!(
+                h.change_password(old, NEW_PASSWORD).await,
+                Err(KeyRotationError::AttemptNotSaved),
+                "{old}"
+            );
+        }
+        assert_eq!(h.failures().await, 0);
     }
 
     #[tokio::test]

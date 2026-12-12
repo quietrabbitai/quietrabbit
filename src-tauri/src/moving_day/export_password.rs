@@ -9,8 +9,8 @@
 //! password rules reject never reaches the account check and is not counted.
 //!
 //! WHAT STOPS GUESSING is the account lockout (auth::lockout, items.id=632):
-//! both outcomes reach `record_failed_attempt`, which counts and locks. A
-//! successful SIGN-IN resets the count; an export check never does. Nothing in
+//! both outcomes keep the attempt `lockout::begin_attempt` put on file and
+//! count it. A successful SIGN-IN resets the count; an export check never does. Nothing in
 //! the app calls this yet (items.id=971 adds the command).
 //!
 //! ONE AT A TIME: a second export submit is refused as Busy, and
@@ -29,7 +29,6 @@ use crate::auth::lockout;
 use crate::auth::password_policy::{self, PasswordPolicyError};
 use crate::auth::registry::KeyRegistry;
 use crate::auth::user_store;
-use crate::commands::auth::record_failed_attempt;
 use crate::commands::key_rotation::{verify_password, KeyRotationError};
 
 /// Why no export password is held.
@@ -51,6 +50,8 @@ pub enum ExportPasswordError {
     SameAsAccount,
     #[error("the account is locked for now")]
     AccountLocked { retry_after_secs: u32 },
+    #[error("Quiet Rabbit couldn't write to disk, so the password was not checked")]
+    AttemptNotSaved,
     #[error("a change to the account's password or recovery phrase is not finished")]
     RotationInProgress,
     /// A lock, sign-out, new sign-in or cancel happened during the check. The
@@ -133,22 +134,19 @@ async fn is_account_password(
         // It opens the account: the same password, whichever data key it gives
         // (a key other than this session's means the account was rotated
         // elsewhere, and the password still signs in). The key is dropped at
-        // once. verify_password records nothing here, so this does. Without the
-        // row there is no answer.
-        Ok(data_key) => {
+        // once. The match is counted too: the attempt stays on file.
+        Ok((data_key, attempt)) => {
             drop(data_key);
-            record_failed_attempt(pool, &user.display_name)
-                .await
-                .map_err(|_| ExportPasswordError::Internal)?;
+            attempt.count(pool).await;
             Ok(true)
         }
-        // A different password. verify_password has recorded the attempt, and
-        // answers Internal instead when it cannot.
+        // A different password. verify_password has counted the attempt.
         Err(KeyRotationError::InvalidCredentials) => Ok(false),
         Err(KeyRotationError::AccountLocked { retry_after_secs }) => {
             Err(ExportPasswordError::AccountLocked { retry_after_secs })
         }
         Err(KeyRotationError::RotationInProgress) => Err(ExportPasswordError::RotationInProgress),
+        Err(KeyRotationError::AttemptNotSaved) => Err(ExportPasswordError::AttemptNotSaved),
         Err(_) => Err(ExportPasswordError::Internal),
     }
 }

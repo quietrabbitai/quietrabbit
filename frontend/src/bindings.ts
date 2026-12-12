@@ -1941,7 +1941,12 @@ export type KeyRotationError =
  */
 { code: "invalid_credentials" } | 
 /**  Too many wrong passwords. Nothing was checked. */
-{ code: "account_locked"; retry_after_secs: number } | { code: "new_password_empty" } | 
+{ code: "account_locked"; retry_after_secs: number } | 
+/**
+ *  The attempt couldn't be written to disk, so the password was not checked
+ *  (items.id=1028).
+ */
+{ code: "attempt_not_saved" } | { code: "new_password_empty" } | 
 /**
  *  Fewer than 15 characters (decisions.id=858; counted in Unicode code
  *  points after NFKC, see auth::password_policy).

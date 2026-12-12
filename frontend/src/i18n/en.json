@@ -10,6 +10,7 @@
     "loginErrors": {
       "accountLocked_one": "Too many failed attempts. Try again in {{count}} minute.",
       "accountLocked_other": "Too many failed attempts. Try again in {{count}} minutes.",
+      "notSaved": "Quiet Rabbit couldn't write to your disk, so it didn't check your password. Make sure the disk isn't full, then try again.",
       "invalidCredentials": "That display name and password didn't match.",
       "legacyAccount": "This account was created before the data-key format and can't be opened.",
       "rolledBack": "Nothing was changed. Your old password still works.",
@@ -157,6 +158,7 @@
       "needsResume": "The change didn't finish, and nothing is lost. It will finish the next time you sign in with the password you just set, or with your recovery phrase.",
       "noPendingPhrase": "That recovery phrase is no longer waiting to be confirmed. Start again to get a new one.",
       "confirmationFailed": "Those words don't match your new recovery phrase. Check the word numbers and try again. After several wrong tries the phrase is discarded and you start again.",
+      "attemptNotSaved": "Quiet Rabbit couldn't write to your disk, so it didn't check your password. Make sure the disk isn't full, then try again.",
       "recoveryKeyUnverified": "Your password wasn't changed, and nothing else was either. First use \"Create a new recovery phrase\" on this screen, then change your password.",
       "internal": "Something went wrong. Try again, and if it keeps happening, restart QuietRabbit.",
       "currentPasswordWrong": "That isn't your current password.",

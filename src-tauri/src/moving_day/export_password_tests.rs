@@ -347,12 +347,12 @@ async fn when_the_attempt_cannot_be_counted_there_is_no_answer() {
     .await;
     assert_eq!(
         env.submit(ACCOUNT_PW).await,
-        Err(ExportPasswordError::Internal),
+        Err(ExportPasswordError::AttemptNotSaved),
         "never 'same' without its row"
     );
     assert_eq!(
         env.submit(FILE_PW).await,
-        Err(ExportPasswordError::Internal),
+        Err(ExportPasswordError::AttemptNotSaved),
         "never 'differs' without its row"
     );
     assert!(!env.holding());
