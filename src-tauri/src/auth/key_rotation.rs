@@ -946,6 +946,50 @@ async fn recheck_inventory(run: &Run<'_>) -> Result<(), RotationError> {
     Ok(())
 }
 
+/// A failure that belongs to one file (it could not be read, moved, or its
+/// sidecars cleared), as opposed to one that ends the whole rotation (the
+/// account changed under it, the store failed, a simulated crash).
+fn is_file_failure(e: &RotationError) -> bool {
+    matches!(
+        e,
+        RotationError::Item { .. }
+            | RotationError::Busy { .. }
+            | RotationError::LeftoverSidecar { .. }
+            | RotationError::Io(_)
+    )
+}
+
+/// Whether `item` is a blob that is present and opens under neither the old
+/// nor the new key (AUTH-3). Any doubt (not a blob, missing, a read error) is
+/// false, so the caller treats it as an ordinary failure.
+async fn blob_opens_under_neither(run: &Run<'_>, item: &RotationItem) -> bool {
+    let Some(ItemTarget::Blob(b)) = io::target_for_rel_path(&item.rel_path) else {
+        return false;
+    };
+    let abs = run.abs(item);
+    if !abs.is_file() {
+        return false;
+    }
+    let keys: [(&[u8; kdf::MASTER_KEY_LEN], u64); 2] =
+        [(&run.old_dek, run.from_epoch), (&run.new_dek, run.to_epoch)];
+    for (dek, epoch) in keys {
+        let opens = ingest_blob::blob_opens_under(
+            &abs,
+            run.env.user_id,
+            &b.persona_id,
+            &b.output_id,
+            b.version,
+            dek,
+            epoch,
+        )
+        .await;
+        if !matches!(opens, Ok(false)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Undo every item back to the old key, then clear the rotation.
 async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
     let pool = run.env.pool;
@@ -963,6 +1007,7 @@ async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
     // `RolledBack` is only written after the move succeeded; any other state,
     // `Failed` included, is walked again.
     let mut done = run.bytes_in_state(RotationState::RolledBack);
+    let mut first_failure: Option<RotationError> = None;
     // Newest first: the reverse of the order they were moved.
     for (n, item) in run.items.iter().enumerate().rev() {
         if item.state == RotationState::RolledBack {
@@ -989,6 +1034,38 @@ async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
                 )
                 .await?;
             }
+            Err(e) if is_file_failure(&e) && blob_opens_under_neither(run, item).await => {
+                // AUTH-3: a blob that opens under neither key cannot be
+                // helped by any key, now or on a later resume. Left as it
+                // is, so the rest of the account goes back to the old key
+                // instead of the whole rollback stopping here for good.
+                log::warn!(
+                    "key_rotation: a document opens under neither key and was left as it is during the rollback"
+                );
+                user_store::set_rotation_item_state(
+                    pool,
+                    &run.rotation_id,
+                    &item.rel_path,
+                    RotationState::RolledBack,
+                    Some("opens under neither key; left as it is"),
+                )
+                .await?;
+            }
+            Err(e) if is_file_failure(&e) => {
+                // One file that cannot be undone now must not keep every
+                // other file (the databases come last) on the new key: carry
+                // on, and report the first failure once the walk is done.
+                let _ = user_store::set_rotation_item_state(
+                    pool,
+                    &run.rotation_id,
+                    &item.rel_path,
+                    RotationState::Failed,
+                    Some(&e.to_string()),
+                )
+                .await;
+                first_failure.get_or_insert(e);
+                continue;
+            }
             Err(e) => {
                 let _ = user_store::set_rotation_item_state(
                     pool,
@@ -1006,6 +1083,11 @@ async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
         run.env.fault(FaultPoint::RollbackAfterItem(n))?;
         #[cfg(not(test))]
         let _ = n;
+    }
+    if let Some(e) = first_failure {
+        // The rotation stays pending in the rollback direction; a later
+        // resume or cancel walks only the items not yet RolledBack.
+        return Err(e);
     }
     user_store::abort_rotation(
         pool,
@@ -1258,6 +1340,38 @@ async fn preflight(
             io::verify_db_key(&item.abs_path, &key)
                 .await
                 .map_err(|e| unreadable(e.to_string()))?;
+        }
+        // AUTH-3: every blob must open under the OLD key too. Blobs are moved
+        // last, after every database; one that opens under neither key used
+        // to fail the forward pass there and then the rollback, leaving the
+        // account half-rotated. Refused up front instead, naming the file,
+        // with nothing changed.
+        if let ItemTarget::Blob(b) = &item.target {
+            let opens = ingest_blob::blob_opens_under(
+                &item.abs_path,
+                env.user_id,
+                &b.persona_id,
+                &b.output_id,
+                b.version,
+                old_dek,
+                from_epoch,
+            )
+            .await;
+            match opens {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(RotationError::DatabaseUnreadable {
+                        rel_path: item.rel_path.clone(),
+                        detail: "the document does not open with the current key".into(),
+                    })
+                }
+                Err(e) => {
+                    return Err(RotationError::DatabaseUnreadable {
+                        rel_path: item.rel_path.clone(),
+                        detail: e.to_string(),
+                    })
+                }
+            }
         }
     }
 

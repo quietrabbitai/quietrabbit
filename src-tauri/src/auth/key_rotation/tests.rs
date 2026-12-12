@@ -2461,6 +2461,144 @@ async fn an_orphan_tmp_with_no_blob_does_not_block_a_restore() {
     assert!(!orphan.exists(), "the orphan .tmp was cleared");
 }
 
+// ---------------------------------------------------------------------------
+// AUTH-3: a blob that opens under neither key must not leave the account
+// stuck half-rotated.
+// ---------------------------------------------------------------------------
+
+/// Every recorded file except `skip` opens under `dek` at `epoch`.
+async fn assert_all_under_except(fx: &Fixture, dek: &[u8; 32], epoch: u64, skip: &str) {
+    for e in fx.expected.iter().filter(|e| e.rel_path != skip) {
+        let abs = fx.user_dir.join(&e.rel_path);
+        match io::target_for_rel_path(&e.rel_path).unwrap() {
+            ItemTarget::Db(t) => {
+                let key = io::db_key_for(&t, dek, USER, epoch).unwrap();
+                assert_eq!(
+                    read_marker(&abs, &key).await.as_deref().map(str::as_bytes),
+                    Some(e.content.as_slice()),
+                    "{} must open under epoch {epoch}",
+                    e.rel_path
+                );
+            }
+            ItemTarget::Blob(b) => {
+                assert!(
+                    ingest_blob::blob_opens_under(
+                        &abs,
+                        USER,
+                        &b.persona_id,
+                        &b.output_id,
+                        b.version,
+                        dek,
+                        epoch
+                    )
+                    .await
+                    .unwrap(),
+                    "{} must open under epoch {epoch}",
+                    e.rel_path
+                );
+            }
+        }
+    }
+}
+
+/// The rotation is cleared, the live wraps never changed and the old password
+/// opens every file except `skip`.
+async fn assert_rolled_back_except(fx: &Fixture, skip: &str) {
+    let state = fx.wrapper().await;
+    assert_eq!(state.pending_rotation, None, "nothing is left pending");
+    assert_eq!(state.wrapper.key_epoch, 1);
+    let live = fx.unlock_live(PASSWORD).await.unwrap();
+    assert_eq!(*live, *fx.dek, "the old password still works");
+    assert_all_under_except(fx, &fx.dek, 1, skip).await;
+    assert!(!epoch_guard::is_rotating());
+}
+
+fn blob_rel(output: &str, version: i32) -> String {
+    format!("personas/{PERSONA}/ingested_documents/{output}/v{version}.enc")
+}
+
+#[tokio::test]
+async fn a_blob_that_opens_under_neither_key_stops_the_rotation_before_anything_changes() {
+    let fx = Fixture::new().await;
+    let garbage = fx.user_dir.join(blob_rel("out-3", 1));
+    std::fs::create_dir_all(garbage.parent().unwrap()).unwrap();
+    std::fs::write(&garbage, b"not a blob under any key").unwrap();
+    let err = fx.rotate(Fixture::change_password()).await.unwrap_err();
+    assert!(
+        matches!(&err, RotationError::DatabaseUnreadable { rel_path, .. }
+            if rel_path == &blob_rel("out-3", 1)),
+        "{err:?}"
+    );
+    assert_untouched(&fx).await;
+    fx.assert_no_leftovers_except_the_planted_tmp().await;
+}
+
+#[tokio::test]
+async fn a_cancel_past_a_staged_blob_that_opens_under_neither_key_rolls_back() {
+    // Blob index 8 committed, 9 and 10 not yet moved. Blob 9 then becomes
+    // unreadable: the rollback must not stop at it.
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(
+        FaultPoint::AfterItemCommitted(8),
+        Fixture::change_password(),
+    )
+    .await
+    .unwrap_err();
+    let broken = blob_rel("out-1", 2);
+    std::fs::write(fx.user_dir.join(&broken), b"damaged").unwrap();
+    let (pending, new_dek, _) = pending_with_new_key(&fx).await;
+    let out = cancel_rotation(&fx.env(), &pending, new_dek).await.unwrap();
+    assert!(matches!(out, ResumeOutcome::RolledBack));
+    assert_rolled_back_except(&fx, &broken).await;
+    assert_eq!(
+        std::fs::read(fx.user_dir.join(&broken)).unwrap(),
+        b"damaged",
+        "left as it was"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_past_a_committed_blob_that_opens_under_neither_key_rolls_back() {
+    // Blobs 8 and 9 committed; blob 8 then becomes unreadable.
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(
+        FaultPoint::AfterItemCommitted(9),
+        Fixture::change_password(),
+    )
+    .await
+    .unwrap_err();
+    let broken = blob_rel("out-1", 1);
+    std::fs::write(fx.user_dir.join(&broken), b"damaged").unwrap();
+    let (pending, new_dek, _) = pending_with_new_key(&fx).await;
+    let out = cancel_rotation(&fx.env(), &pending, new_dek).await.unwrap();
+    assert!(matches!(out, ResumeOutcome::RolledBack));
+    assert_rolled_back_except(&fx, &broken).await;
+}
+
+#[tokio::test]
+async fn a_rollback_that_cannot_undo_one_file_still_undoes_the_rest() {
+    // Every database committed; one of them is then missing. The rollback
+    // must carry on to the others and report the failure at the end.
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(
+        FaultPoint::AfterItemCommitted(9),
+        Fixture::change_password(),
+    )
+    .await
+    .unwrap_err();
+    let missing = fx.expected[4].rel_path.clone();
+    assert!(missing.ends_with(".db"), "{missing}");
+    let aside = fx.user_dir.join("moved-aside");
+    std::fs::rename(fx.user_dir.join(&missing), &aside).unwrap();
+    let (pending, new_dek, _) = pending_with_new_key(&fx).await;
+    let err = cancel_rotation(&fx.env(), &pending, new_dek)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::NeedsResume { .. }), "{err:?}");
+    // Everything else is back on the old key already.
+    assert_all_under_except(&fx, &fx.dek, 1, &missing).await;
+}
+
 mod moving_day_records {
     use super::*;
     use crate::auth::key_rotation_io::DbTarget;
