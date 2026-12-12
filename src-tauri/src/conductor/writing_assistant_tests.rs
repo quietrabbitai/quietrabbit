@@ -110,6 +110,63 @@ async fn run_pass(
     user_input: &str,
     script: Script<'_>,
 ) -> Pass {
+    run_pass_with(def, launch, chat, run_id, user_input, script, false).await
+}
+
+/// G1-2: run_pass with a model that honours each row's output budget, as a local model
+/// does: text past the budget is cut off (Ollama's done_reason "length", NET-9).
+async fn run_pass_limited(
+    def: &FocusDefinition,
+    launch: &LaunchResolution,
+    chat: &str,
+    run_id: &str,
+    user_input: &str,
+    script: Script<'_>,
+) -> Pass {
+    run_pass_with(def, launch, chat, run_id, user_input, script, true).await
+}
+
+/// G1-2: the output budget (num_predict) a model row is given, as the executor gives it:
+/// the row's own budget (1024 when it sets none), grown by executor::output_budget for a
+/// row that rewrites a document. No headroom: the scripted model has no window.
+fn output_budget(step: &ActionDefinition, vars: &HashMap<String, String>) -> u32 {
+    let budget = step
+        .options_override
+        .get("num_predict")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1024) as u32;
+    let document = step
+        .requirement
+        .as_ref()
+        .and_then(|r| r.rewrites.as_deref())
+        .and_then(|v| vars.get(v))
+        .map(String::as_str);
+    crate::conductor::executor::output_budget(step, budget, document, None)
+}
+
+/// G1-2: `text` cut to `budget` tokens by the same estimate the executor uses, and
+/// whether it was cut.
+fn cut_to(step: &ActionDefinition, text: String, budget: u32) -> (String, bool) {
+    let est = |t: &str| crate::providers::ollama_client::estimate_token_count(t, &step.task_type);
+    if est(&text) <= budget {
+        return (text, false);
+    }
+    let mut end = text.len();
+    while end > 0 && (!text.is_char_boundary(end) || est(&text[..end]) > budget) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
+
+async fn run_pass_with(
+    def: &FocusDefinition,
+    launch: &LaunchResolution,
+    chat: &str,
+    run_id: &str,
+    user_input: &str,
+    script: Script<'_>,
+    honour_limits: bool,
+) -> Pass {
     let row_vars = row_output_vars(&def.steps);
     let tokens = seed_pass(
         USER,
@@ -137,6 +194,10 @@ async fn run_pass(
         }
         ran.push(step.action_id.clone());
         if let Some(op) = &step.store_op {
+            // As execute_store_writer: a pass with a cut reply leaves the draft alone.
+            if !crate::conductor::lifecycle::cut_reply_keeps_the_draft(op, &track) {
+                continue;
+            }
             let ctx = WriterContext {
                 context_key: Some(chat),
                 persona_id: PERSONA,
@@ -167,7 +228,7 @@ async fn run_pass(
                 },
             )
             .unwrap();
-            record(&mut track, step, Some(out.output_var), out.content);
+            record(&mut track, step, Some(out.output_var), out.content, false);
             continue;
         }
         // An ordinary or model row: the scripted model sees the values its template
@@ -175,7 +236,12 @@ async fn run_pass(
         let mut named = vars.clone();
         named.insert("user_input".to_owned(), user_input.to_owned());
         let text = script(&step.action_id, &named);
-        record(&mut track, step, step.output_var.clone(), text);
+        let (text, cut) = if honour_limits {
+            cut_to(step, text, output_budget(step, &named))
+        } else {
+            (text, false)
+        };
+        record(&mut track, step, step.output_var.clone(), text, cut);
     }
     Pass {
         ran,
@@ -184,7 +250,13 @@ async fn run_pass(
     }
 }
 
-fn record(track: &mut TaskTrack, step: &ActionDefinition, var: Option<String>, content: String) {
+fn record(
+    track: &mut TaskTrack,
+    step: &ActionDefinition,
+    var: Option<String>,
+    content: String,
+    truncated: bool,
+) {
     track.add_step(TaskStep {
         action_id: step.action_id.clone(),
         output_var: var,
@@ -193,6 +265,7 @@ fn record(track: &mut TaskTrack, step: &ActionDefinition, var: Option<String>, c
         routing_tier_used: 1,
         personal_flagged: false,
         audit_unavailable: false,
+        truncated,
     });
 }
 
@@ -489,6 +562,106 @@ async fn an_append_past_the_artifact_limit_writes_nothing_and_says_so() {
         assert_eq!(two.published["append_state"], "too_long");
         assert!(two.ran("section_too_long") && !two.ran("section_report_store"));
         assert!(artifact(chat, ArtifactKind::WorkingDraft).await.is_none());
+    })
+    .await;
+}
+
+/// G1-2: about 200 words, longer than personal_note's short budget (260 tokens).
+fn long_draft() -> String {
+    let mut text = String::from("Dear Ana,\n\n");
+    for i in 0..18 {
+        text.push_str(&format!(
+            "Thank you again for dinner on Friday, part {i}, it was lovely. "
+        ));
+    }
+    text.push_str("\n\nWarmly");
+    text
+}
+
+/// G1-2: a revise model that keeps the whole draft and adds to it.
+fn longer_model(id: &str, v: &HashMap<String, String>) -> String {
+    match id {
+        "draft" | "draft_again" => long_draft(),
+        "revise" => format!(
+            "{}\nP.S. The lemon tart and the long walk after it made the evening.",
+            v.get("working_draft").cloned().unwrap_or_default()
+        ),
+        _ => clean_model(id, v),
+    }
+}
+
+/// G1-2: "make it longer" on a draft of about 200 words. The revise and voice rows are
+/// given enough output for the draft they rewrite, so the revision is whole and is what
+/// is stored, never a text cut off at the single-draft budget.
+#[tokio::test]
+async fn a_revision_of_a_long_draft_is_stored_whole() {
+    sandbox(async {
+        let p = pool().await;
+        let (def, launch) = wa_for(&p, "medium", "personal_note").await;
+        let chat = "chat-longer";
+        run_pass(&def, &launch, chat, "r1", "Thank Ana", &longer_model).await;
+        run_pass(&def, &launch, chat, "r2", "Go ahead", &longer_model).await;
+        let before = artifact(chat, ArtifactKind::WorkingDraft).await.unwrap();
+        let budget = output_budget(
+            def.steps.iter().find(|s| s.action_id == "revise").unwrap(),
+            &HashMap::new(),
+        );
+        assert!(
+            crate::providers::ollama_client::estimate_token_count(&before, "creative_writing")
+                > budget,
+            "the stored draft is longer than one draft's budget"
+        );
+
+        let three =
+            run_pass_limited(&def, &launch, chat, "r3", "Make it longer", &longer_model).await;
+        assert!(three.ran("revise_store"));
+        let after = artifact(chat, ArtifactKind::WorkingDraft).await.unwrap();
+        assert!(
+            after.starts_with(before.trim_end_matches("\n(voiced)")),
+            "the stored revision keeps the whole draft"
+        );
+        assert!(after.ends_with("made the evening.\n(voiced)"), "{after}");
+    })
+    .await;
+}
+
+/// G1-2: a revision that runs past even the grown budget is cut off. The cut reply is
+/// recorded and marked, and the stored draft is left as it was rather than replaced by
+/// the cut text.
+#[tokio::test]
+async fn a_cut_revision_does_not_replace_the_draft() {
+    sandbox(async {
+        let p = pool().await;
+        let (def, launch) = wa_for(&p, "medium", "personal_note").await;
+        let chat = "chat-cut";
+        run_pass(&def, &launch, chat, "r1", "Thank Ana", &longer_model).await;
+        run_pass(&def, &launch, chat, "r2", "Go ahead", &longer_model).await;
+        let before = artifact(chat, ArtifactKind::WorkingDraft).await.unwrap();
+
+        let rambling = |id: &str, v: &HashMap<String, String>| -> String {
+            match id {
+                "revise" => format!(
+                    "{}\n{}",
+                    v.get("working_draft").cloned().unwrap_or_default(),
+                    "And one more thing about the evening. ".repeat(400)
+                ),
+                _ => longer_model(id, v),
+            }
+        };
+        let three = run_pass_limited(&def, &launch, chat, "r3", "Make it longer", &rambling).await;
+        assert!(three.ran("revise_store"));
+        let revise = three
+            .track
+            .steps()
+            .iter()
+            .find(|s| s.action_id == "revise")
+            .unwrap();
+        assert!(revise.truncated, "the cut reply is marked");
+        assert_eq!(
+            artifact(chat, ArtifactKind::WorkingDraft).await.unwrap(),
+            before,
+            "the draft is not replaced by a cut revision"
+        );
     })
     .await;
 }

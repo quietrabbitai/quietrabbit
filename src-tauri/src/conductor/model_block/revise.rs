@@ -85,6 +85,7 @@ pub(crate) fn expand(
             params: t.params.revise,
             length,
             required: vec![spec.draft_var.clone(), spec.change_var.clone()],
+            rewrites: Some(spec.draft_var.clone()),
         },
     )
 }

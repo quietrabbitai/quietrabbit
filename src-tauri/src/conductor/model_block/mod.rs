@@ -246,6 +246,8 @@ pub(crate) struct Built {
     /// draft_var and change_var). finish() turns each that is an Optional bound
     /// name into a `present` clause on the expanded step (required_input_clauses).
     pub required: Vec<String>,
+    /// G1-2: the variable holding the document the row rewrites (ModelRequirement.rewrites).
+    pub rewrites: Option<String>,
 }
 
 /// items.id=903 (constraint 1, decisions.id=963 ruling 1): the guard clauses a
@@ -417,6 +419,7 @@ pub(crate) fn finish(
             need: common.need.clone(),
             range,
             class_preference: common.class_preference,
+            rewrites: built.rewrites,
         }),
     })
 }

@@ -473,6 +473,7 @@ mod tests {
                 destinations: destinations.to_vec(),
             },
             class_preference: preference,
+            rewrites: None,
         }
     }
 

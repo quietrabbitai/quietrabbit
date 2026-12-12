@@ -104,6 +104,7 @@ pub(crate) fn expand(
             length: ELICIT_LENGTH,
             // The user's request is a system token, never an absent bound name.
             required: vec![spec.input_var.clone()],
+            rewrites: None,
         },
     )
 }

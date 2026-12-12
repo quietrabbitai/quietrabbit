@@ -3687,6 +3687,20 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             return Ok(());
         }
 
+        // G1-2: a pass whose reply was cut at the output limit does not replace
+        // the working draft. The cut reply is still recorded (and marked) on the
+        // track; only the store write is skipped, so the last whole draft stays.
+        if let Some(track) = self.task_track.as_ref() {
+            if !cut_reply_keeps_the_draft(op, track) {
+                log::warn!(
+                    "lifecycle: store writer '{}' ({}) skipped: a reply in this pass was cut at the output limit",
+                    step.action_id,
+                    op.op.as_str()
+                );
+                return Ok(());
+            }
+        }
+
         let run_id = self.focus_run_id.clone().unwrap_or_default();
         let mut vars = guard::track_vars(self.task_track.as_ref().ok_or_else(|| {
             LifecycleError::ValidationFailed(format!(
@@ -3840,6 +3854,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             routing_tier_used: 1,
             personal_flagged: inherited.personal_flagged,
             audit_unavailable: inherited.audit_unavailable,
+            truncated: false,
         });
         Ok(None)
     }
@@ -3905,6 +3920,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         Ok(None)
     }
@@ -4403,6 +4419,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 "routing_tier_used": s.routing_tier_used,
                 "personal_flagged": s.personal_flagged,
                 "audit_unavailable": s.audit_unavailable,
+                "truncated": s.truncated,
             })).collect::<Vec<_>>(),
             "sensitivity_ceiling": task_track.sensitivity_ceiling(),
         });
@@ -6020,6 +6037,22 @@ fn resume_index(steps: &[ActionDefinition], action_id: &str, parked: bool) -> us
     }
 }
 
+/// G1-2: may this store write go ahead, given the replies recorded so far in the
+/// pass? A write that replaces or extends the working draft (artifact_put with
+/// target working_draft, or artifact_append) is refused when any reply on the
+/// track was cut at the output limit (TaskStep::truncated): the revision and the
+/// voice pass that follows it both derive from the cut text, so the draft would
+/// lose its end. Every other write goes ahead. The rule is deliberately pass-wide:
+/// the track does not record which step each value was derived from.
+pub(crate) fn cut_reply_keeps_the_draft(op: &store_op::StoreOp, track: &TaskTrack) -> bool {
+    let writes_the_draft = match op.op {
+        store_op::Op::ArtifactPut => op.target.as_deref() == Some("working_draft"),
+        store_op::Op::ArtifactAppend => true,
+        _ => false,
+    };
+    !(writes_the_draft && track.steps().iter().any(|s| s.truncated))
+}
+
 /// Rebuild a TaskTrack from write_checkpoint()'s stored JSON shape
 /// (`{"steps": [...], "sensitivity_ceiling": N}`) by replaying add_step()
 /// for each stored step in order — add_step() is TaskTrack's only writer,
@@ -6924,6 +6957,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         run.task_track = Some(tt);
         run
@@ -7844,6 +7878,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             let result = run
                 .execute()
@@ -8305,6 +8340,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         run.task_track = Some(tt);
         let mut ss = SharedStateTrack::new();
@@ -8899,6 +8935,41 @@ mod tests {
     // the step-completion status and through checkpoint and resume.
     // -------------------------------------------------------------------------
 
+    /// G1-2: a pass with a cut reply does not replace or extend the working draft, and
+    /// the mark survives a checkpoint (a snapshot without it reads as not cut).
+    #[test]
+    fn a_cut_reply_keeps_the_draft_and_its_mark_survives_a_checkpoint() {
+        let op = |kind: store_op::Op, target: Option<&str>| store_op::StoreOp {
+            op: kind,
+            target: target.map(str::to_owned),
+            args: vec![(store_op::Slot::Value, "final_text".to_owned())],
+        };
+        let mut step = flagged_step(1, false);
+        let mut track = TaskTrack::new();
+        track.add_step(step.clone());
+        let put = op(store_op::Op::ArtifactPut, Some("working_draft"));
+        let report = op(store_op::Op::ArtifactPut, Some("validation_report"));
+        let append = op(store_op::Op::ArtifactAppend, Some("working_draft"));
+        assert!(cut_reply_keeps_the_draft(&put, &track));
+        step.truncated = true;
+        track.add_step(step);
+        assert!(!cut_reply_keeps_the_draft(&put, &track));
+        assert!(!cut_reply_keeps_the_draft(&append, &track));
+        assert!(
+            cut_reply_keeps_the_draft(&report, &track),
+            "other writes go ahead"
+        );
+
+        let back = deserialize_task_track(
+            r#"{"steps":[{"action_id":"a","output_var":"x","content":"c","sensitivity_severity":1,
+             "routing_tier_used":1,"personal_flagged":false,"audit_unavailable":false,"truncated":true},
+             {"action_id":"b","output_var":"y","content":"c","sensitivity_severity":1,
+             "routing_tier_used":1,"personal_flagged":false,"audit_unavailable":false}]}"#,
+        )
+        .unwrap();
+        assert!(back.steps()[0].truncated && !back.steps()[1].truncated);
+    }
+
     fn flagged_step(severity: i32, audit_unavailable: bool) -> TaskStep {
         TaskStep {
             action_id: "draft".to_owned(),
@@ -8908,6 +8979,7 @@ mod tests {
             routing_tier_used: 2,
             personal_flagged: true,
             audit_unavailable,
+            truncated: false,
         }
     }
 
@@ -9454,6 +9526,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             seed_run.task_track = Some(task_track);
             seed_run.shared_state = Some(SharedStateTrack::new());
@@ -9564,6 +9637,7 @@ mod tests {
                     routing_tier_used: 1,
                     personal_flagged: false,
                     audit_unavailable: false,
+                    truncated: false,
                 });
             }
             seed_run.task_track = Some(task_track);
@@ -9719,6 +9793,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             run.task_track = Some(task_track);
             run.shared_state = Some(SharedStateTrack::new());
@@ -9807,6 +9882,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             parked_run.task_track = Some(task_track);
             parked_run.shared_state = Some(SharedStateTrack::new());
@@ -10531,6 +10607,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             task_track.add_step(TaskStep {
                 action_id: "draft_writing".to_owned(),
@@ -10540,6 +10617,7 @@ mod tests {
                 routing_tier_used: 2,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             task_track.add_step(TaskStep {
                 action_id: "quality_check".to_owned(),
@@ -10549,6 +10627,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             task_track.add_step(TaskStep {
                 action_id: "voice_transform".to_owned(),
@@ -10558,6 +10637,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             seed_run.task_track = Some(task_track);
             seed_run.shared_state = Some(SharedStateTrack::new());
@@ -10679,6 +10759,7 @@ mod tests {
             routing_tier_used: 2,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         run.task_track.as_mut().unwrap().add_step(TaskStep {
             action_id: "quality_check".to_owned(),
@@ -10688,6 +10769,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         run.task_track.as_mut().unwrap().add_step(TaskStep {
             action_id: "voice_transform".to_owned(),
@@ -10697,6 +10779,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
 
         // Reenter draft_writing again -- the HARD INVARIANT under test:
@@ -11461,6 +11544,7 @@ mod tests {
                 routing_tier_used: 2,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
 
             let failure = run.execute_step(&step, 0).await.expect("block step runs");
@@ -11508,6 +11592,7 @@ mod tests {
             routing_tier_used: 2,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         }
     }
 
@@ -11578,6 +11663,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         tt.add_step(TaskStep {
             action_id: "voice_transform".to_owned(),
@@ -11587,6 +11673,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
 
         let out = extraction_step_outputs(&tt, &def);
@@ -12638,6 +12725,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         }
     }
 
@@ -14667,6 +14755,7 @@ steps:
                 routing_tier_used: 1,
                 personal_flagged: flagged,
                 audit_unavailable: flagged,
+                truncated: false,
             };
             let record_of = |run: &FocusRun<crate::conductor::privacy::logger::TestLogger>| {
                 run.task_track

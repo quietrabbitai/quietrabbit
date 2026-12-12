@@ -1029,6 +1029,7 @@ mod tests {
                     destinations: vec![Destination::HostedApi],
                 },
                 class_preference: None,
+                rewrites: None,
             });
         }
         assert!(expanded.is_external_for_lint());

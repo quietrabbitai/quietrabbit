@@ -138,6 +138,11 @@ pub(crate) fn expand(
             params: t.params.voice,
             length,
             required: spec.input_var.iter().cloned().collect(),
+            // G1-2: an apply rewrites its input; a refine writes anew.
+            rewrites: match spec.mode {
+                VoiceMode::Apply => spec.input_var.clone(),
+                VoiceMode::Refine => None,
+            },
         },
     )
 }

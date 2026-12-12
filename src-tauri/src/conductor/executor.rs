@@ -961,6 +961,23 @@ impl StepExecutor {
             )));
         }
 
+        // G1-2: a row that rewrites a document (a revise, a voice apply) is given
+        // enough output for that document, within what the model's window has left
+        // after the prompt. Every other row keeps its budget.
+        let mut options_raw = options_raw;
+        if let Some(budget) = options_raw
+            .get("num_predict")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            let grown = output_budget(
+                &ctx.step,
+                budget,
+                rewritten_document(ctx, &output_vars),
+                Some(effective_ctx.saturating_sub(ctx_status.token_estimate)),
+            );
+            options_raw.insert("num_predict".to_owned(), serde_json::json!(grown));
+        }
         let options = build_options(&options_raw, effective_ctx);
 
         let request = GenerateRequest {
@@ -1189,7 +1206,11 @@ impl StepExecutor {
         let step_sensitivity =
             compute_step_sensitivity(ctx, &treatment, personal_track, &projected_fields);
 
-        let step = recorded_step(ctx, &treatment, &response.content, step_sensitivity, &g2);
+        let mut step = recorded_step(ctx, &treatment, &response.content, step_sensitivity, &g2);
+        // G1-2: a reply cut at the output limit is kept, but marked, so a store writer
+        // later in the pass does not replace the draft with it
+        // (lifecycle::cut_reply_keeps_the_draft).
+        step.truncated = response.completion_status == CompletionStatus::Truncated;
         let step_sensitivity = step.sensitivity_severity;
         task_track.add_step(step);
 
@@ -2687,7 +2708,18 @@ async fn hosted_step_call<Tz: chrono::TimeZone>(
             ),
         });
     }
-    let hosted_request = hosted_request_from(&ctx.step.options_override, request, reviewed);
+    // G1-2: a budget the step set goes out as the executor sized it (output_budget).
+    let mut sized = ctx.step.options_override.clone();
+    if let (Some(_), Some(o)) = (
+        sized
+            .get("num_predict")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok()),
+        request.options.as_ref(),
+    ) {
+        sized.insert("num_predict".to_owned(), serde_json::json!(o.num_predict));
+    }
+    let hosted_request = hosted_request_from(&sized, request, reviewed);
     let inputs = resolve_hosted_inputs(pool, &ctx.user_id, &ctx.key_hex, provider_id, model)
         .await
         .map_err(ConductorError::from)?;
@@ -3137,6 +3169,7 @@ fn completed_step(
         routing_tier_used: execution_tier as i32,
         personal_flagged: g2.flagged,
         audit_unavailable: g2.audit_unavailable,
+        truncated: false,
     }
 }
 
@@ -3260,6 +3293,46 @@ pub(crate) async fn get_context_window(
         "qwen2.5:7b" => 8192,
         _ => 2048,
     }
+}
+
+/// G1-2: the output budget of a model row. A row that rewrites a document (its
+/// requirement names `rewrites`) gets the larger of its own budget and the document's
+/// estimated length plus that budget, so a revision of a draft longer than one draft's
+/// budget is not cut off. With `headroom` (the tokens the model's window has left
+/// after the prompt) the growth stops there, never below the row's own budget.
+pub(crate) fn output_budget(
+    step: &ActionDefinition,
+    budget: u32,
+    document: Option<&str>,
+    headroom: Option<u32>,
+) -> u32 {
+    let rewrites = step
+        .requirement
+        .as_ref()
+        .is_some_and(|r| r.rewrites.is_some());
+    let Some(text) = document.filter(|_| rewrites) else {
+        return budget;
+    };
+    let grown = crate::providers::ollama_client::estimate_token_count(text, &step.task_type)
+        .saturating_add(budget);
+    let grown = match headroom {
+        Some(h) => grown.min(h),
+        None => grown,
+    };
+    grown.max(budget)
+}
+
+/// G1-2: the text of the document a row rewrites: a recorded output, else the pass's
+/// seed of that name (working_draft is an artifact). None for any other row.
+fn rewritten_document<'a>(
+    ctx: &'a StepContext,
+    output_vars: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    let var = ctx.step.requirement.as_ref()?.rewrites.as_deref()?;
+    output_vars
+        .get(var)
+        .or_else(|| ctx.store_tokens.seeds.get(var))
+        .map(String::as_str)
 }
 
 /// Build GenerateOptions from options_raw dict and effective context window.
@@ -4663,6 +4736,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             },
             TaskStep {
                 action_id: "s2".to_owned(),
@@ -4672,6 +4746,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             },
         ];
         let vars = collect_output_vars(&steps);
@@ -4691,6 +4766,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             },
             TaskStep {
                 action_id: "s2".to_owned(),
@@ -4700,6 +4776,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             },
         ];
         let vars = collect_output_vars(&steps);
@@ -8510,7 +8587,39 @@ mod tests {
                 destinations: destinations.to_vec(),
             },
             class_preference: None,
+            rewrites: None,
         }
+    }
+
+    /// G1-2: a row that rewrites a document gets room for it, within the headroom and
+    /// never below its own budget. Any other row keeps its budget.
+    #[test]
+    fn a_rewriting_row_gets_room_for_the_document_it_rewrites() {
+        let doc = "word ".repeat(400); // 2000 chars: 600 tokens for creative_writing
+        let est = crate::providers::ollama_client::estimate_token_count(&doc, "creative_writing");
+        let mut ctx = resolved_ctx(None, ExternalAccess::LocalOnly, None, "{working_draft}");
+        assert_eq!(
+            output_budget(&ctx.step, 260, Some(&doc), None),
+            260,
+            "no requirement"
+        );
+        let mut req = requirement(QualityBar::Basic, &[], ExternalAccess::LocalOnly);
+        ctx.step.requirement = Some(req.clone());
+        assert_eq!(
+            output_budget(&ctx.step, 260, Some(&doc), None),
+            260,
+            "rewrites nothing"
+        );
+        req.rewrites = Some("working_draft".to_owned());
+        ctx.step.requirement = Some(req);
+        assert_eq!(output_budget(&ctx.step, 260, Some(&doc), None), est + 260);
+        assert_eq!(output_budget(&ctx.step, 260, Some(&doc), Some(700)), 700);
+        assert_eq!(output_budget(&ctx.step, 260, Some(&doc), Some(100)), 260);
+        assert_eq!(
+            output_budget(&ctx.step, 260, None, None),
+            260,
+            "no document yet"
+        );
     }
 
     /// A context for a resolved step: `access` is the ceiling, the document type
@@ -12954,6 +13063,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         track
     }

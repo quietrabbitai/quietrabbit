@@ -664,6 +664,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: flagged,
             audit_unavailable: audit,
+            truncated: false,
         }
     }
 

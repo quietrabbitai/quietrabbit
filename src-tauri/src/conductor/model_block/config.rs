@@ -190,6 +190,10 @@ pub struct ModelRequirement {
     /// Already tightened to the Focus ceiling.
     pub range: ModelRange,
     pub class_preference: Option<ModelClass>,
+    /// G1-2: the variable holding the document this row rewrites (cb-14's draft_var,
+    /// cb-13 apply's input_var), or None. The executor gives such a row an output
+    /// budget that grows with that document (executor::output_budget).
+    pub rewrites: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
