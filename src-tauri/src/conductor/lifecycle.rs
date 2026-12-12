@@ -4257,15 +4257,34 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                         .is_some_and(|s| &s.action_id == a)
                 });
             self.promotion_review_pending = recorded_step_review;
-            if !self._checkpointing_suspended {
-                if let Some(action_id) = failure.action_id.clone() {
-                    if let Err(e) = self
-                        .write_checkpoint_for(&action_id, CheckpointPark::AwaitingUser, Utc::now())
-                        .await
-                    {
-                        log::warn!("lifecycle: consent-gate pause checkpoint write failed: {e}");
+            let review = self.promotion_review_pending.is_some();
+            let mut saved = false;
+            if let (false, Some(action_id)) =
+                (self._checkpointing_suspended, failure.action_id.clone())
+            {
+                let write = || {
+                    self.write_checkpoint_for(&action_id, CheckpointPark::AwaitingUser, Utc::now())
+                };
+                // COND1-2 (b): only this write says the recorded step is not
+                // to run again, so a review park retries it.
+                let written = if review {
+                    crate::write_failure::retry_transient(write).await
+                } else {
+                    write().await
+                };
+                match written {
+                    Ok(_) => saved = true,
+                    Err(e) => {
+                        log::warn!("lifecycle: consent-gate pause checkpoint write failed: {e}")
                     }
                 }
+            }
+            // COND1-2 (b): fail closed. A resume without this snapshot would run
+            // (and could bill) the recorded step again with no one choosing it.
+            if review && !saved {
+                return Ok(self
+                    .end_unsaved_review(failure, crisis_resource_block)
+                    .await);
             }
             // items.id=901 stage 7: the park reason is written with the row, in the same
             // function (write_run_row). If the row or the park cannot be stored it is held
@@ -4294,6 +4313,36 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             failure: Some(failure),
             crisis_resource_block,
         })
+    }
+
+    /// COND1-2 (b): a consent park on a recorded step whose snapshot could not
+    /// be written ends the run as failed, with no resumable state.
+    async fn end_unsaved_review(
+        &mut self,
+        failure: FailureResult,
+        crisis_resource_block: Option<String>,
+    ) -> RunResult {
+        self.promotion_review_pending = None;
+        self.purge_snapshots().await;
+        self.write_focus_run_record_logged("failed").await;
+        self.emit_status_with_content("failed", None, None, crisis_resource_block.as_deref());
+        RunResult {
+            focus_run_id: self.focus_run_id.clone().unwrap_or_default(),
+            status: "failed".to_owned(),
+            output_id: None,
+            output_content: None,
+            failure: Some(FailureResult {
+                action: FailureAction::Stop,
+                failure_mode: None,
+                plain_language: REVIEW_NOT_SAVED_MESSAGE.to_owned(),
+                is_recoverable: false,
+                severity: FailureSeverity::Stop,
+                action_id: failure.action_id,
+                focus_id: failure.focus_id,
+                metadata: None,
+            }),
+            crisis_resource_block,
+        }
     }
 
     /// Read current status from focus_runs table. Returns "unknown" on error.
@@ -5918,6 +5967,11 @@ fn next_execution_tier(
 /// its step ran and was recorded (Gate 3's consent park, executor Step 13). Its value
 /// is that step's action_id. resume_pin::parse ignores keys it does not know.
 const PROMOTION_REVIEW_PENDING_KEY: &str = "promotion_review_pending";
+
+/// COND1-2 (b): what a run says when that snapshot could not be written.
+const REVIEW_NOT_SAVED_MESSAGE: &str = "Quiet Rabbit couldn't save this result, so it has ended \
+     this run. Starting again runs the step again, and an external service may bill it again. \
+     [Try again] [Get help]";
 
 /// `extra` (a checkpoint's extra_metadata object) with the marker added.
 fn with_promotion_review_marker(extra: &str, action_id: &str) -> String {
@@ -9597,6 +9651,100 @@ mod tests {
             action_id: Some(action_id.to_owned()),
             focus_id: Some(focus_id.to_owned()),
             metadata: None,
+        }
+    }
+
+    /// COND1-2 (b): the consent park's snapshot cannot be written. The status
+    /// alone would resume the run and execute the recorded step again, so it
+    /// ends as failed with nothing to resume. Both ways to have no snapshot: the
+    /// write fails, or checkpointing is suspended.
+    #[tokio::test]
+    async fn a_consent_park_that_cannot_be_saved_ends_the_run_as_failed() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let user_id = "cond1-2b-user";
+        let persona_id = "cond1-2b-persona";
+        let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+        let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+            .await
+            .expect("open_outputs_db must succeed");
+        sqlx::query(
+            "CREATE TRIGGER block_snapshots BEFORE INSERT ON focus_run_snapshots
+             BEGIN SELECT RAISE(FAIL, 'blocked'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("trigger");
+
+        for suspended in [false, true] {
+            let focus_run_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO focus_runs
+                 (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
+                 VALUES (?, 'quick-ask', 'running', 0, 1, NULL, 'input', ?)",
+            )
+            .bind(&focus_run_id)
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .expect("seed focus_runs insert must succeed");
+            let mut run: FocusRun = FocusRun::new(
+                user_id.to_owned(),
+                persona_id.to_owned(),
+                "quick-ask".to_owned(),
+                pool.clone(),
+                Arc::new(ConductorScheduler::new()),
+                "input".to_owned(),
+                false,
+                Some(RESUME_TEST_KEY_HEX.to_owned()),
+                None,
+                true,
+                std::collections::HashSet::new(),
+                None,
+            );
+            run.focus_run_id = Some(focus_run_id.clone());
+            run._checkpointing_suspended = suspended;
+            let mut personal_track = PersonalTrack::new();
+            personal_track.seal();
+            run.personal_track = Some(personal_track);
+            let mut task_track = TaskTrack::new();
+            task_track.add_step(TaskStep {
+                action_id: "draft".to_owned(),
+                output_var: Some("draft_output".to_owned()),
+                content: "Original draft output".to_owned(),
+                sensitivity_severity: 1,
+                routing_tier_used: 1,
+                personal_flagged: false,
+                audit_unavailable: false,
+            });
+            run.task_track = Some(task_track);
+            run.shared_state = Some(SharedStateTrack::new());
+
+            let ended = run
+                .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
+                .await
+                .expect("the failure is reported, not an error");
+
+            assert_eq!(ended.status, "failed", "suspended={suspended}");
+            assert_eq!(
+                ended.failure.map(|f| f.plain_language).as_deref(),
+                Some(REVIEW_NOT_SAVED_MESSAGE)
+            );
+            let status: String = sqlx::query_scalar("SELECT status FROM focus_runs WHERE id = ?")
+                .bind(&focus_run_id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(status, "failed", "suspended={suspended}");
+        }
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
         }
     }
 
