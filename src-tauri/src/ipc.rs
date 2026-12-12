@@ -125,6 +125,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::key_rotation::cancel_interrupted_rotation_with_phrase,
         commands::key_rotation::cancel_writer_wait,
         commands::key_rotation::get_rotation_status,
+        commands::key_rotation::get_damaged_data_notice,
+        commands::key_rotation::dismiss_damaged_data_notice,
         // Group 12 -- System
         commands::system::get_health,
         commands::system::get_capability_profile,

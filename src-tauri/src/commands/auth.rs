@@ -59,7 +59,7 @@ use tauri::State;
 use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
-use crate::auth::lockout::{self, FailureKind, LockKey};
+use crate::auth::lockout::{self, LockKey};
 use crate::auth::registry::{
     key_hex, GroupKeyRegistry, KeyRegistry, UnlockedGroupKey, UnlockedKey,
 };
@@ -100,12 +100,15 @@ const LEGACY_ACCOUNT_MESSAGE: &str =
 // Lockout (the policy is auth::lockout)
 // ---------------------------------------------------------------------------
 
-/// Count one wrong password against an existing account.
-pub(crate) async fn record_failed_attempt(
-    pool: &sqlx::SqlitePool,
-    display_name: &str,
-) -> Result<(), String> {
-    lockout::record_failure(pool, &LockKey::account(display_name), FailureKind::Password).await
+/// `login`'s answer when no attempt may follow.
+fn refused_attempt(e: lockout::BeginError) -> String {
+    match e {
+        lockout::BeginError::Locked(secs) => locked_answer(secs),
+        lockout::BeginError::NotWritten(detail) => {
+            log::warn!("lockout: couldn't write an attempt: {detail}");
+            LOGIN_ATTEMPT_NOT_SAVED.to_owned()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +190,10 @@ pub(crate) async fn dummy_derivation(password: &str) -> Result<(), String> {
         .await
         .map(drop)
 }
+
+/// `login`'s answer when the attempt could not be written down, so the password
+/// was not checked (items.id=1028). The same whatever the password is.
+pub const LOGIN_ATTEMPT_NOT_SAVED: &str = "attempt_not_saved";
 
 /// `login`'s locked answer: this prefix, then the seconds left.
 pub const LOGIN_ACCOUNT_LOCKED_PREFIX: &str = "account_locked:";
@@ -300,7 +307,11 @@ pub async fn login(
             if let Some(secs) = lockout::remaining_secs(&pool, &key).await? {
                 return Err(locked_answer(secs));
             }
-            lockout::record_failure(&pool, &key, FailureKind::Password).await?;
+            lockout::begin_attempt(&pool, &key)
+                .await
+                .map_err(refused_attempt)?
+                .count(&pool)
+                .await;
             return Err("invalid credentials".to_owned());
         };
 
@@ -353,16 +364,29 @@ pub async fn login(
             .await;
         }
 
-        let password_key = derive_candidate(
-            &password,
-            &salt,
-            KdfCost {
-                memory_kib: mem,
-                iterations: iter,
-                parallelism: par,
-            },
-        )
-        .await?;
+        // items.id=1028: on file before the password is checked. If it cannot
+        // be written, nothing is checked, and the answer costs what any other
+        // does.
+        let attempt = match lockout::begin_attempt(&pool, &key).await {
+            Ok(attempt) => attempt,
+            Err(e) => {
+                dummy_derivation(&password).await?;
+                return Err(refused_attempt(e));
+            }
+        };
+        let cost = KdfCost {
+            memory_kib: mem,
+            iterations: iter,
+            parallelism: par,
+        };
+        let password_key = match derive_candidate(&password, &salt, cost).await {
+            Ok(key) => key,
+            Err(e) => {
+                // Nothing was checked, so nothing is counted.
+                attempt.discard(&pool).await;
+                return Err(e);
+            }
+        };
 
         match data_key::unwrap_dek(
             &password_key,
@@ -372,16 +396,18 @@ pub async fn login(
             wrapper.format_version,
         ) {
             Err(DataKeyError::WrongPassword) => {
-                record_failed_attempt(&pool, &display_name).await?;
+                attempt.count(&pool).await;
                 Err("invalid credentials".to_owned())
             }
             Err(e) => {
-                // Deliberately NOT recorded as a failed attempt (Jason's
+                // Deliberately NOT counted as a failed attempt (Jason's
                 // direction, 2026-08-01) -- a malformed wrapper is not
                 // evidence the password was wrong.
+                attempt.discard(&pool).await;
                 Err(format!("couldn't verify credentials: {e}"))
             }
             Ok(dek) => {
+                attempt.discard(&pool).await;
                 drop(gate);
                 // Idempotent create-or-migrate: a crash between
                 // create_user_with_wrapper() and the file creation in the
@@ -452,6 +478,24 @@ async fn login_with_pending_rotation(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "internal error: a rotation is flagged but missing".to_owned())?;
 
+    // The live wrapper, for telling the old password from a wrong one. Read
+    // before the attempt is on file, so a read that fails counts nothing.
+    let state = user_store::get_key_wrapper_state(pool, &user.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| LEGACY_ACCOUNT_MESSAGE.to_owned())?;
+    let (live_salt, lm, li, lp) = user_store::get_salt_params(pool, &user.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "internal error: account exists with no salt record".to_owned())?;
+    let attempt = match lockout::begin_attempt(pool, &LockKey::account(display_name)).await {
+        Ok(attempt) => attempt,
+        Err(e) => {
+            dummy_derivation(password).await?;
+            return Err(refused_attempt(e));
+        }
+    };
+
     match key_rotation::unlock_staged(
         &pending,
         &user.id,
@@ -460,6 +504,7 @@ async fn login_with_pending_rotation(
     .await
     {
         Ok(unlock) => {
+            attempt.discard(pool).await;
             drop(gate);
             let env = RotationEnv::new(
                 pool,
@@ -496,22 +541,31 @@ async fn login_with_pending_rotation(
                 }
             }
         }
-        Err(StagedUnlockError::Unusable) => Err(LOGIN_ROTATION_RESUME_FAILED.to_owned()),
-        Err(StagedUnlockError::Kdf(e)) => Err(e.to_string()),
+        Err(StagedUnlockError::Unusable) => {
+            attempt.discard(pool).await;
+            Err(LOGIN_ROTATION_RESUME_FAILED.to_owned())
+        }
+        Err(StagedUnlockError::Kdf(e)) => {
+            attempt.discard(pool).await;
+            Err(e.to_string())
+        }
         Err(StagedUnlockError::WrongCredential) => {
             // Not the new password. Is it the old one?
-            let state = user_store::get_key_wrapper_state(pool, &user.id)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| LEGACY_ACCOUNT_MESSAGE.to_owned())?;
-            let (live_salt, lm, li, lp) = user_store::get_salt_params(pool, &user.id)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "internal error: account exists with no salt record".to_owned())?;
-            let live_pk =
-                kdf::derive_password_key_blocking(password.as_bytes(), &live_salt, lm, li, lp)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let live_pk = match kdf::derive_password_key_blocking(
+                password.as_bytes(),
+                &live_salt,
+                lm,
+                li,
+                lp,
+            )
+            .await
+            {
+                Ok(key) => key,
+                Err(e) => {
+                    attempt.discard(pool).await;
+                    return Err(e.to_string());
+                }
+            };
             match data_key::unwrap_dek(
                 &live_pk,
                 &state.wrapper.password_wrap,
@@ -519,15 +573,24 @@ async fn login_with_pending_rotation(
                 state.wrapper.key_epoch,
                 state.wrapper.format_version,
             ) {
-                Ok(_) => Err(LOGIN_ROTATION_INTERRUPTED.to_owned()),
+                Ok(_) => {
+                    attempt.discard(pool).await;
+                    Err(LOGIN_ROTATION_INTERRUPTED.to_owned())
+                }
                 Err(DataKeyError::WrongPassword) => {
-                    record_failed_attempt(pool, display_name).await?;
+                    attempt.count(pool).await;
                     Err("invalid credentials".to_owned())
                 }
-                Err(e) => Err(format!("couldn't verify credentials: {e}")),
+                Err(e) => {
+                    attempt.discard(pool).await;
+                    Err(format!("couldn't verify credentials: {e}"))
+                }
             }
         }
-        Err(StagedUnlockError::Failed(e)) => Err(format!("couldn't verify credentials: {e}")),
+        Err(StagedUnlockError::Failed(e)) => {
+            attempt.discard(pool).await;
+            Err(format!("couldn't verify credentials: {e}"))
+        }
     }
 }
 
@@ -1668,6 +1731,88 @@ mod tests {
             derive_candidate_calls() - before,
             1,
             "a wrong password derives exactly once"
+        );
+    }
+
+    async fn refuse_failure_rows(pool: &sqlx::SqlitePool) {
+        sqlx::query(
+            "CREATE TRIGGER refuse_failure BEFORE INSERT ON auth_failures
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// items.id=1028 (A): an attempt that cannot be written down is not made.
+    /// The right and the wrong password get the same answer, so a disk that
+    /// refuses the write gives no unlimited guesses.
+    #[tokio::test]
+    async fn an_attempt_that_cannot_be_written_answers_the_same_for_any_password() {
+        let env = setup().await;
+        let app = mock_app_with_registry(env.pool.clone());
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        app.state::<KeyRegistry>().clear().await;
+        refuse_failure_rows(&env.pool).await;
+
+        for name in ["Alice", "Nobody"] {
+            for password in ["wrong-password", "correct-password"] {
+                let before = derive_candidate_calls();
+                let answer = do_login(&app, name, password).await;
+                assert_eq!(
+                    answer,
+                    Err(LOGIN_ATTEMPT_NOT_SAVED.to_owned()),
+                    "{name} {password}"
+                );
+                assert_eq!(derive_candidate_calls() - before, 1, "{name} {password}");
+                assert!(!app.state::<KeyRegistry>().is_occupied().await);
+            }
+        }
+
+        sqlx::query("DROP TRIGGER refuse_failure")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+    }
+
+    /// items.id=1028 (A): the lock is decided again from the rows on file, so a
+    /// lock that could not be written when the fifth wrong password was typed
+    /// is applied at the next attempt.
+    #[tokio::test]
+    async fn a_lock_that_could_not_be_written_applies_at_the_next_attempt() {
+        let env = setup().await;
+        let app = mock_app_with_registry(env.pool.clone());
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        app.state::<KeyRegistry>().clear().await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_lock BEFORE INSERT ON auth_lockouts
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        for _ in 0..5 {
+            assert_eq!(
+                do_login(&app, "Alice", "wrong-password").await,
+                Err("invalid credentials".to_owned())
+            );
+        }
+        assert_eq!(
+            do_login(&app, "Alice", "correct-password").await,
+            Err(LOGIN_ATTEMPT_NOT_SAVED.to_owned()),
+            "five are on file and the lock cannot be written: no sixth guess"
+        );
+        sqlx::query("DROP TRIGGER refuse_lock")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let answer = do_login(&app, "Alice", "correct-password").await;
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|e| e.starts_with(LOGIN_ACCOUNT_LOCKED_PREFIX)),
+            "{answer:?}"
         );
     }
 

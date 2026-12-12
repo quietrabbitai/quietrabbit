@@ -1055,7 +1055,11 @@ async fn a_stale_epoch_is_refused() {
 #[tokio::test]
 async fn a_restore_needs_the_database_that_proves_the_key() {
     let fx = Fixture::new().await;
-    std::fs::remove_file(fx.user_dir.join("integration_keys.db")).unwrap();
+    for e in &fx.expected {
+        if e.rel_path.ends_with(".db") {
+            std::fs::remove_file(fx.user_dir.join(&e.rel_path)).unwrap();
+        }
+    }
     let err = run_rotation(
         &fx.env(),
         &fx.dek,
@@ -3173,4 +3177,298 @@ async fn a_promoted_rotation_from_before_the_mac_still_finishes() {
     );
     assert_eq!(fx.wrapper().await.pending_rotation, None);
     assert_eq!(fx.wrapper().await.wrapper.recovery_key_mac, None);
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1028: a damaged database never ends the account
+// ---------------------------------------------------------------------------
+
+const MESSAGES: &str = "personas/persona-a/messages.db";
+
+/// Overwrite a few bytes inside one 4 KiB page, so that page no longer
+/// authenticates. Page 2 and later leave the file openable.
+fn damage_page(path: &Path, page: usize) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let at = (page - 1) * 4096 + 200;
+    assert!(bytes.len() > at + 16, "the database has no page {page}");
+    for b in &mut bytes[at..at + 16] {
+        *b ^= 0xff;
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Break a rule of the schema through SQLite itself: every page is written and
+/// authenticates, and quick_check reports the row.
+async fn break_structure(path: &Path, key: &str) {
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .pragma("key", format!("\"x'{key}'\""))
+        .pragma("cipher_compatibility", "4")
+        .connect()
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE qr_checked (v INTEGER CHECK (v > 0))",
+        "PRAGMA ignore_check_constraints = ON",
+        "INSERT INTO qr_checked (v) VALUES (-1)",
+    ] {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    conn.close().await.unwrap();
+}
+
+impl Fixture {
+    fn db_key(&self, rel: &str, dek: &[u8; 32], epoch: u64) -> String {
+        let Some(ItemTarget::Db(t)) = io::target_for_rel_path(rel) else {
+            panic!("{rel} is not a database");
+        };
+        io::db_key_for(&t, dek, USER, epoch).unwrap().to_string()
+    }
+
+    fn restore_request(&self) -> RotationRequest {
+        RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: self.recovery_public_key(),
+        }
+    }
+
+    /// Stop expecting `rel` among the files that moved to the new key.
+    fn forget(&mut self, rel: &str) {
+        self.expected.retain(|e| e.rel_path != rel);
+    }
+
+    /// `rel` was renamed beside itself and not changed by a byte.
+    fn assert_set_aside(&self, rel: &str, bytes: &[u8]) {
+        assert!(
+            !self.user_dir.join(rel).exists(),
+            "{rel} must be moved away"
+        );
+        let aside = self.user_dir.join(format!("{rel}.damaged-e1"));
+        assert_eq!(
+            std::fs::read(aside).unwrap(),
+            bytes,
+            "{rel} must be kept unchanged"
+        );
+    }
+
+    /// The token of the damage list a change reported.
+    async fn damage_token(&self) -> (String, Vec<String>) {
+        match self.rotate(Self::change_password()).await {
+            Err(RotationError::DataDamaged { token, rel_paths }) => (token, rel_paths),
+            other => panic!("expected the damage list, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restore_sets_a_damaged_database_aside_and_carries_the_rest() {
+    let mut fx = Fixture::new().await;
+    let path = fx.user_dir.join(MESSAGES);
+    damage_page(&path, 2);
+    let damaged = std::fs::read(&path).unwrap();
+    fx.forget(MESSAGES);
+
+    let request = fx.restore_request();
+    let outcome = fx.rotate(request).await.expect("the restore completes");
+
+    fx.assert_set_aside(MESSAGES, &damaged);
+    fx.assert_all_under(&outcome.new_dek, 2).await;
+
+    // The kept file is not one the next rotation trips over.
+    epoch_guard::set_resident(USER, 2);
+    let again = run_rotation(&fx.env(), &outcome.new_dek, 2, Fixture::change_password())
+        .await
+        .expect("a later rotation ignores the kept file");
+    fx.assert_set_aside(MESSAGES, &damaged);
+    fx.assert_all_under(&again.new_dek, 3).await;
+}
+
+#[tokio::test]
+async fn a_change_lists_the_damage_first_and_changes_nothing() {
+    let mut fx = Fixture::new().await;
+    let path = fx.user_dir.join(MESSAGES);
+    damage_page(&path, 2);
+    let damaged = std::fs::read(&path).unwrap();
+
+    let (token, rel_paths) = fx.damage_token().await;
+    assert_eq!(rel_paths, [MESSAGES]);
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    assert!(fx.wrapper().await.pending_rotation.is_none());
+    assert!(fx.unlock_live(PASSWORD).await.is_ok());
+
+    let mut env = fx.env();
+    env.accepted_damage = Some(token);
+    let outcome = run_rotation(&env, &fx.dek, 1, Fixture::change_password())
+        .await
+        .expect("the accepted change completes");
+    fx.forget(MESSAGES);
+    fx.assert_set_aside(MESSAGES, &damaged);
+    fx.assert_all_under(&outcome.new_dek, 2).await;
+}
+
+#[tokio::test]
+async fn an_accepted_list_that_has_since_grown_is_asked_again() {
+    let fx = Fixture::new().await;
+    damage_page(&fx.user_dir.join(MESSAGES), 2);
+    let (token, _) = fx.damage_token().await;
+    damage_page(&fx.user_dir.join("personas/persona-a/outputs.db"), 2);
+
+    let mut env = fx.env();
+    env.accepted_damage = Some(token);
+    match run_rotation(&env, &fx.dek, 1, Fixture::change_password()).await {
+        Err(RotationError::DataDamaged { rel_paths, .. }) => {
+            assert_eq!(rel_paths.len(), 2)
+        }
+        other => panic!("expected to be asked again, got {other:?}"),
+    }
+    assert!(fx.wrapper().await.pending_rotation.is_none());
+}
+
+#[tokio::test]
+async fn a_database_whose_structure_check_fails_is_carried_over() {
+    let mut fx = Fixture::new().await;
+    let path = fx.user_dir.join(MESSAGES);
+    break_structure(&path, &fx.db_key(MESSAGES, &fx.dek, 1)).await;
+    assert!(
+        io::verify_db_key(&path, &fx.db_key(MESSAGES, &fx.dek, 1))
+            .await
+            .is_err(),
+        "the fixture must fail the structure check"
+    );
+
+    let outcome = fx
+        .rotate(Fixture::change_password())
+        .await
+        .expect("no confirmation is needed");
+
+    let key = fx.db_key(MESSAGES, &outcome.new_dek, 2);
+    assert!(read_marker(&path, &key).await.is_some());
+    fx.forget(MESSAGES);
+    fx.assert_all_under(&outcome.new_dek, 2).await;
+}
+
+#[tokio::test]
+async fn nothing_is_set_aside_when_no_database_opens() {
+    let fx = Fixture::new().await;
+    for e in &fx.expected {
+        if e.rel_path.ends_with(".db") {
+            damage_page(&fx.user_dir.join(&e.rel_path), 1);
+        }
+    }
+    let request = fx.restore_request();
+    assert!(matches!(
+        fx.rotate(request).await,
+        Err(RotationError::DatabaseUnreadable { .. })
+    ));
+    assert!(fx.wrapper().await.pending_rotation.is_none());
+}
+
+#[tokio::test]
+async fn a_restore_no_longer_needs_the_keys_database_to_open() {
+    let mut fx = Fixture::new().await;
+    let path = fx.user_dir.join("integration_keys.db");
+    damage_page(&path, 1);
+    let damaged = std::fs::read(&path).unwrap();
+    fx.forget("integration_keys.db");
+
+    let request = fx.restore_request();
+    let outcome = fx.rotate(request).await.expect("the restore completes");
+
+    fx.assert_set_aside("integration_keys.db", &damaged);
+    fx.assert_all_under(&outcome.new_dek, 2).await;
+}
+
+#[tokio::test]
+async fn a_crash_between_promotion_and_the_rename_is_finished_by_resume() {
+    let mut fx = Fixture::new().await;
+    let path = fx.user_dir.join(MESSAGES);
+    damage_page(&path, 2);
+    let damaged = std::fs::read(&path).unwrap();
+    fx.forget(MESSAGES);
+
+    let request = fx.restore_request();
+    let crashed = fx
+        .rotate_with_fault(FaultPoint::AfterPromote, request)
+        .await;
+    assert!(matches!(crashed, Err(RotationError::SimulatedCrash)));
+    assert!(path.exists(), "not renamed before the crash");
+
+    fx.resume_with_new_password()
+        .await
+        .expect("resume finishes");
+    fx.assert_set_aside(MESSAGES, &damaged);
+}
+
+#[tokio::test]
+async fn damage_found_while_resuming_does_not_strand_the_change() {
+    let mut fx = Fixture::new().await;
+    let crashed = fx
+        .rotate_with_fault(FaultPoint::AfterStage, Fixture::change_password())
+        .await;
+    assert!(matches!(crashed, Err(RotationError::SimulatedCrash)));
+    let path = fx.user_dir.join(MESSAGES);
+    damage_page(&path, 2);
+    let damaged = std::fs::read(&path).unwrap();
+    fx.forget(MESSAGES);
+
+    fx.resume_with_new_password()
+        .await
+        .expect("resume finishes");
+    fx.assert_set_aside(MESSAGES, &damaged);
+}
+
+async fn open_keyed(path: &Path, key: &str) -> sqlx::SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .pragma("key", format!("\"x'{key}'\""))
+        .pragma("cipher_compatibility", "4")
+        .connect()
+        .await
+        .unwrap()
+}
+
+// items.id=1028: an empty personal.db must not reach a recipient as "the owner
+// deleted everything". The owner-side share settings live in integration_keys.db
+// and outlive it, so they go with it.
+#[tokio::test]
+async fn setting_aside_a_personas_facts_stops_sharing_from_it() {
+    let mut fx = Fixture::new().await;
+    let keys = fx.db_key("integration_keys.db", &fx.dek.clone(), 1);
+    let mut conn = open_keyed(&fx.user_dir.join("integration_keys.db"), &keys).await;
+    for (persona, share, role) in [
+        (PERSONA, "out", "owner"),
+        (PERSONA, "in", "recipient"),
+        ("another-persona", "out2", "owner"),
+    ] {
+        sqlx::query(
+            "INSERT INTO persona_share_sync_settings
+             (persona_id, share_id, role, folder_path, updated_at)
+             VALUES (?, ?, ?, '/tmp/shared', '2026-01-01T00:00:00Z')",
+        )
+        .bind(persona)
+        .bind(share)
+        .bind(role)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    conn.close().await.unwrap();
+
+    let rel = format!("personas/{PERSONA}/personal.db");
+    damage_page(&fx.user_dir.join(&rel), 2);
+    fx.forget(&rel);
+    let request = fx.restore_request();
+    let outcome = fx.rotate(request).await.expect("the restore completes");
+
+    let keys = fx.db_key("integration_keys.db", &outcome.new_dek, 2);
+    let mut conn = open_keyed(&fx.user_dir.join("integration_keys.db"), &keys).await;
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT share_id FROM persona_share_sync_settings ORDER BY share_id")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(left, ["in", "out2"]);
 }

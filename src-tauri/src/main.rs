@@ -451,8 +451,7 @@ async fn async_main() {
                         let shared_db_path = quietrabbit_lib::providers::utils::db_path_shared();
                         let pool_result = tokio::task::block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(
-                                sqlx::sqlite::SqlitePoolOptions::new()
-                                    .max_connections(5)
+                                quietrabbit_lib::providers::utils::shared_pool_options()
                                     .connect_with(
                                     quietrabbit_lib::providers::utils::connect_options_unencrypted(
                                         &shared_db_path,

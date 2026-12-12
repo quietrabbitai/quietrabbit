@@ -36,7 +36,10 @@ use crate::persistence::savepoint::rollback_to_and_release;
 /// user (for example a member added from another session). Never an error: the
 /// list must still render.
 pub const UNNAMED_PERSONA_NAME: &str = "Unnamed persona";
-pub const UNNAMED_PERSONA_TYPE: &str = "standard";
+/// "protected", not "standard": an entry can be lost with a damaged keys
+/// database (items.id=1028), and the unknown type must not permit more than
+/// the lost one did.
+pub const UNNAMED_PERSONA_TYPE: &str = "protected";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonaRegistryEntry {

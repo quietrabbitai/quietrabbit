@@ -173,15 +173,16 @@ fn register_pool_at(path: PathBuf, pool: sqlx::SqlitePool) {
     *SHARED_POOL.write().unwrap_or_else(|p| p.into_inner()) = Some((path, pool));
 }
 
-/// The registered pool, when it is the one for the current data root and has an
-/// idle connection.
-fn idle_shared_pool() -> Option<sqlx::SqlitePool> {
+/// A connection of the registered pool, when that pool is the one for the
+/// current data root and has a connection free now. Never waits: an idle one
+/// may already be promised to a queued caller (items.id=1028).
+fn free_shared_connection() -> Option<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
     let registered = SHARED_POOL.read().unwrap_or_else(|p| p.into_inner());
     let (path, pool) = registered.as_ref()?;
-    let usable = *path == crate::providers::utils::db_path_shared()
-        && !pool.is_closed()
-        && pool.num_idle() > 0;
-    usable.then(|| pool.clone())
+    if *path != crate::providers::utils::db_path_shared() {
+        return None;
+    }
+    pool.try_acquire()
 }
 
 /// Check against shared.db. Call first in every store opener that takes a
@@ -193,8 +194,11 @@ pub async fn ensure_current(user_id: &str) -> Result<(), KeyEpochError> {
     let Some(held) = effective_epoch(user_id) else {
         return Ok(());
     };
-    if let Some(pool) = idle_shared_pool() {
-        return ensure_current_with_pool(&pool, user_id).await;
+    if let Some(mut pooled) = free_shared_connection() {
+        let current = crate::auth::user_store::get_key_epoch_conn(&mut pooled, user_id)
+            .await
+            .map_err(|e| KeyEpochError::Unreadable(e.to_string()))?;
+        return compare(held, current);
     }
     let mut conn = SqliteConnectOptions::new()
         .filename(crate::providers::utils::db_path_shared())
@@ -386,6 +390,56 @@ mod tests {
         assert!(unregistered.is_ok(), "{unregistered:?}");
     }
 
+    // items.id=1028 E2: an idle connection that is already promised to a waiter
+    // is not one to wait behind.
+    #[tokio::test]
+    async fn a_connection_promised_to_someone_else_is_not_waited_for() {
+        let _serial = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("QR_DATA_ROOT", tmp.path());
+        let user = "guard-promised-user";
+        let shared = crate::providers::utils::db_path_shared();
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        let mut file = SqliteConnectOptions::new()
+            .filename(&shared)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE user_key_wrappers (user_id TEXT PRIMARY KEY, key_epoch INTEGER NOT NULL)",
+            "INSERT INTO user_key_wrappers (user_id, key_epoch) VALUES ('guard-promised-user', 3)",
+        ] {
+            sqlx::query(sql).execute(&mut file).await.unwrap();
+        }
+        sqlx::Connection::close(file).await.unwrap();
+        set_resident(user, 3);
+        let pool = pool_with_epoch(user, 3).await;
+        register_pool_at(shared, pool.clone());
+
+        // Queue a waiter, then give the one connection back. The connection
+        // goes idle, and it is the waiter's: it is never polled again here.
+        let held = pool.acquire().await.unwrap();
+        let mut waiter = Box::pin(pool.acquire());
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        drop(held);
+        while pool.num_idle() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let answered =
+            tokio::time::timeout(std::time::Duration::from_secs(5), ensure_current(user)).await;
+        drop(waiter);
+        *SHARED_POOL.write().unwrap() = None;
+        clear_resident_for(user);
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+        assert!(matches!(answered, Ok(Ok(()))), "{answered:?}");
+    }
+
     #[test]
     fn compare_passes_only_on_an_exact_match() {
         assert!(compare(2, Some(2)).is_ok());
@@ -497,5 +551,47 @@ mod tests {
         // No shared.db exists for this path either: the guard must return
         // before touching it.
         assert!(ensure_current("guard-never-registered").await.is_ok());
+    }
+
+    /// items.id=1028 (E1): a connection given back inside a transaction would
+    /// answer every later epoch read from that transaction's snapshot.
+    #[tokio::test]
+    async fn a_connection_given_back_in_a_transaction_answers_no_stale_epoch() {
+        let _serial = crate::test_support::ENV_MUTEX.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shared.db");
+        let options = crate::providers::utils::connect_options_unencrypted(&path);
+        let pool = crate::providers::utils::shared_pool_options()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE user_key_wrappers (user_id TEXT PRIMARY KEY, key_epoch INTEGER)",
+            "INSERT INTO user_key_wrappers VALUES ('e1-user', 3)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+            sqlx::query("SELECT key_epoch FROM user_key_wrappers")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        }
+        let mut other = options.connect().await.unwrap();
+        sqlx::query("UPDATE user_key_wrappers SET key_epoch = 4")
+            .execute(&mut other)
+            .await
+            .unwrap();
+
+        set_resident("e1-user", 3);
+        let checked = ensure_current_with_pool(&pool, "e1-user").await;
+        clear_resident_for("e1-user");
+        assert!(
+            matches!(checked, Err(KeyEpochError::Changed { .. })),
+            "{checked:?}"
+        );
     }
 }

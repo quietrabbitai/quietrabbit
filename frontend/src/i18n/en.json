@@ -10,6 +10,7 @@
     "loginErrors": {
       "accountLocked_one": "Too many failed attempts. Try again in {{count}} minute.",
       "accountLocked_other": "Too many failed attempts. Try again in {{count}} minutes.",
+      "notSaved": "Quiet Rabbit couldn't write to your disk, so it didn't check your password. Make sure the disk isn't full, then try again.",
       "invalidCredentials": "That display name and password didn't match.",
       "legacyAccount": "This account was created before the data-key format and can't be opened.",
       "rolledBack": "Nothing was changed. Your old password still works.",
@@ -133,7 +134,38 @@
       "recoveryPhraseChanged": "Your recovery phrase was changed. Sign in again with your password.",
       "changeUnfinished": "Your change did not finish. Sign in to finish it: use your new password, or your current password if you were creating a new recovery phrase."
     },
+    "damagedData": {
+      "confirmTitle": "Some data can't be carried over",
+      "confirmFooter": "If you continue, Quiet Rabbit will keep each damaged file without changing it, but won't be able to open it again.",
+      "continue": "Continue",
+      "cancel": "Cancel",
+      "noticeTitle": "Some data couldn't be carried over",
+      "noticeFooter": "Quiet Rabbit kept each damaged file without changing it, but can no longer open it. Everything else was carried over.",
+      "ok": "OK",
+      "unnamedPersona": "one of your Personas",
+      "confirm": {
+        "chatHistory": "The chat history for {{persona}} is damaged and can't be carried over.",
+        "personalFacts": "The information Quiet Rabbit knew about {{persona}} is damaged and can't be carried over. Any shared groups or live sharing of it need to be set up again. If you share it live again, their copy changes to match what's here then.",
+        "savedResults": "The saved results and Topics for {{persona}} are damaged and can't be carried over.",
+        "focusNotes": "The notes for a Focus in {{persona}} are damaged and can't be carried over.",
+        "topicState": "The working state of a Topic in {{persona}} is damaged and can't be carried over.",
+        "sharedCopy": "A copy of a Persona shared with you is damaged and can't be carried over. It only comes back after the person sharing it changes something.",
+        "savedConnections": "Your saved connections, keys and Persona names are damaged and can't be carried over.",
+        "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and can't be carried over."
+      },
+      "notice": {
+        "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
+        "personalFacts": "The information Quiet Rabbit knew about {{persona}} is damaged and couldn't be carried over. Any shared groups or live sharing of it need to be set up again. If you share it live again, their copy changes to match what's here then.",
+        "savedResults": "The saved results and Topics for {{persona}} are damaged and couldn't be carried over.",
+        "focusNotes": "The notes for a Focus in {{persona}} are damaged and couldn't be carried over.",
+        "topicState": "The working state of a Topic in {{persona}} is damaged and couldn't be carried over.",
+        "sharedCopy": "A copy of a Persona shared with you is damaged and couldn't be carried over. It only comes back after the person sharing it changes something.",
+        "savedConnections": "Your saved connections, keys and Persona names are damaged and couldn't be carried over.",
+        "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and couldn't be carried over."
+      }
+    },
     "rotationErrors": {
+      "dataDamaged": "Some of your data is damaged and can't be carried over, so nothing was changed.",
       "notLoggedIn": "You're not signed in. Sign in again to continue.",
       "invalidCredentials": "That didn't match. Check it and try again.",
       "accountLocked_one": "Too many failed attempts. Try again in {{count}} minute.",
@@ -157,6 +189,7 @@
       "needsResume": "The change didn't finish, and nothing is lost. It will finish the next time you sign in with the password you just set, or with your recovery phrase.",
       "noPendingPhrase": "That recovery phrase is no longer waiting to be confirmed. Start again to get a new one.",
       "confirmationFailed": "Those words don't match your new recovery phrase. Check the word numbers and try again. After several wrong tries the phrase is discarded and you start again.",
+      "attemptNotSaved": "Quiet Rabbit couldn't write to your disk, so it didn't check your password. Make sure the disk isn't full, then try again.",
       "recoveryKeyUnverified": "Your password wasn't changed, and nothing else was either. First use \"Create a new recovery phrase\" on this screen, then change your password.",
       "internal": "Something went wrong. Try again, and if it keeps happening, restart QuietRabbit.",
       "currentPasswordWrong": "That isn't your current password.",

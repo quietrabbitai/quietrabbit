@@ -14,6 +14,12 @@
 //! COUNTING AND DETECTION ARE SEPARATE: callers decide that a credential was
 //! wrong; this module only counts what it is told.
 //!
+//! WRITTEN FIRST (items.id=1028): `begin_attempt` puts the attempt on file
+//! before the password is checked, so an attempt that cannot be written is not
+//! made. A right password takes its row back (`Attempt::discard`); a wrong one
+//! is counted (`Attempt::count`). A lock that could not be written then is
+//! applied by the next `begin_attempt`, from the rows on file.
+//!
 //! ONE ATTEMPT AT A TIME: a caller holds `attempt_gate` across the lock check,
 //! the derivation and the record, so parallel attempts cannot all pass the
 //! check before the first failure is written. Per process.
@@ -24,6 +30,7 @@
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use sqlx::SqliteConnection;
+use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::auth::kdf;
@@ -123,6 +130,120 @@ pub async fn record_failure(
         .map_err(|e| e.to_string())
 }
 
+/// A password attempt on file, not yet known to be right or wrong. Dropping it
+/// leaves it counted.
+#[must_use]
+pub struct Attempt {
+    id: String,
+    key: LockKey,
+}
+
+/// Why no password check may follow.
+#[derive(Debug, Error)]
+pub enum BeginError {
+    #[error("locked for {0} more seconds")]
+    Locked(u32),
+    #[error("the attempt couldn't be written: {0}")]
+    NotWritten(String),
+}
+
+/// Put an attempt on `key` on file, before its password is checked. The caller
+/// has checked `remaining_secs` and holds `attempt_gate`.
+pub async fn begin_attempt(pool: &sqlx::SqlitePool, key: &LockKey) -> Result<Attempt, BeginError> {
+    begin_attempt_at(pool, key, Utc::now()).await
+}
+
+impl Attempt {
+    /// It was a wrong password (or a check that counts either way): lock the key
+    /// if that reached the threshold. The row is already counted, so a failure
+    /// here is only logged and the next `begin_attempt` applies the lock.
+    pub async fn count(self, pool: &sqlx::SqlitePool) {
+        if let Err(e) = lock_now_if_due(pool, &self.key, Utc::now()).await {
+            log::warn!("lockout: couldn't apply a lock: {e}");
+        }
+    }
+
+    /// It was not a wrong password: take the row back. A failure leaves one
+    /// counted failure behind.
+    pub async fn discard(self, pool: &sqlx::SqlitePool) {
+        if let Err(e) = sqlx::query("DELETE FROM auth_failures WHERE id = ?")
+            .bind(&self.id)
+            .execute(pool)
+            .await
+        {
+            log::warn!("lockout: couldn't take back an attempt: {e}");
+        }
+    }
+}
+
+async fn begin_attempt_at(
+    pool: &sqlx::SqlitePool,
+    key: &LockKey,
+    now: DateTime<Utc>,
+) -> Result<Attempt, BeginError> {
+    let not_written = |e: sqlx::Error| BeginError::NotWritten(e.to_string());
+    let mut tx = pool.begin().await.map_err(not_written)?;
+    // Written first, so the transaction holds the write lock before it reads.
+    clamp_counted_from(&mut tx, key, now)
+        .await
+        .map_err(not_written)?;
+    if !is_disabled(&mut tx).await.map_err(not_written)? {
+        if let Some(level) = lock_if_due(&mut tx, key, now).await.map_err(not_written)? {
+            tx.commit().await.map_err(not_written)?;
+            let secs = lock_duration(level).num_seconds();
+            return Err(BeginError::Locked(u32::try_from(secs).unwrap_or(u32::MAX)));
+        }
+    }
+    let id = write_row(&mut tx, key, FailureKind::Password, now)
+        .await
+        .map_err(not_written)?;
+    prune(&mut tx, now).await.map_err(not_written)?;
+    tx.commit().await.map_err(not_written)?;
+    Ok(Attempt {
+        id,
+        key: key.clone(),
+    })
+}
+
+async fn lock_now_if_due(
+    pool: &sqlx::SqlitePool,
+    key: &LockKey,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    clamp_counted_from(&mut tx, key, now).await?;
+    lock_if_due(&mut tx, key, now).await?;
+    tx.commit().await
+}
+
+/// Only an explicit 'disabled' turns the lockout off (a development switch).
+async fn is_disabled(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    let flag: Option<String> =
+        sqlx::query_scalar("SELECT value FROM instance_config WHERE key = 'auth_lockout_enabled'")
+            .fetch_optional(conn)
+            .await?;
+    Ok(flag.as_deref() == Some("disabled"))
+}
+
+async fn write_row(
+    conn: &mut SqliteConnection,
+    key: &LockKey,
+    kind: FailureKind,
+    now: DateTime<Utc>,
+) -> Result<String, sqlx::Error> {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO auth_failures (id, display_name, attempted_at, kind) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(key.as_str())
+    .bind(stamp(now))
+    .bind(kind.as_str())
+    .execute(conn)
+    .await?;
+    Ok(id)
+}
+
 /// Clear the lock, the level and the count. Deletes no history.
 pub async fn reset(pool: &sqlx::SqlitePool, key: &LockKey) -> Result<(), String> {
     reset_at(pool, key, Utc::now())
@@ -170,13 +291,7 @@ async fn remaining_secs_at(
     now: DateTime<Utc>,
 ) -> Result<Option<u32>, String> {
     let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-    // Only an explicit 'disabled' turns the lockout off (a development switch).
-    let flag: Option<String> =
-        sqlx::query_scalar("SELECT value FROM instance_config WHERE key = 'auth_lockout_enabled'")
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| e.to_string())?;
-    if flag.as_deref() == Some("disabled") {
+    if is_disabled(&mut conn).await.map_err(|e| e.to_string())? {
         return Ok(None);
     }
     clamp_counted_from(&mut conn, key, now)
@@ -231,15 +346,7 @@ async fn record_failure_at(
     // The first statement writes, so the transaction holds the write lock
     // before it reads anything it will act on.
     clamp_counted_from(&mut tx, key, now).await?;
-    sqlx::query(
-        "INSERT INTO auth_failures (id, display_name, attempted_at, kind) VALUES (?, ?, ?, ?)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(key.as_str())
-    .bind(stamp(now))
-    .bind(kind.as_str())
-    .execute(&mut *tx)
-    .await?;
+    write_row(&mut tx, key, kind, now).await?;
     prune(&mut tx, now).await?;
     if kind == FailureKind::Password {
         lock_if_due(&mut tx, key, now).await?;
@@ -251,7 +358,7 @@ async fn lock_if_due(
     conn: &mut SqliteConnection,
     key: &LockKey,
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+) -> Result<Option<i64>, sqlx::Error> {
     let row: Option<(i64, Option<String>)> =
         sqlx::query_as("SELECT lock_level, counted_from FROM auth_lockouts WHERE display_name = ?")
             .bind(key.as_str())
@@ -271,7 +378,7 @@ async fn lock_if_due(
     .fetch_one(&mut *conn)
     .await?;
     if count < THRESHOLD {
-        return Ok(());
+        return Ok(None);
     }
     let level = level.saturating_add(1);
     sqlx::query(
@@ -289,7 +396,7 @@ async fn lock_if_due(
     .bind(level)
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(Some(level))
 }
 
 /// Drop failures older than the retention, then lockout rows whose lock ended

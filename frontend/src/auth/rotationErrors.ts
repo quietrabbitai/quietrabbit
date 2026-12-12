@@ -39,6 +39,7 @@ const BASE: Record<RotationErrorCode, string> = {
   not_logged_in: 'notLoggedIn',
   invalid_credentials: 'invalidCredentials',
   account_locked: 'accountLocked',
+  attempt_not_saved: 'attemptNotSaved',
   new_password_empty: 'newPasswordEmpty',
   new_password_too_short: 'newPasswordTooShort',
   new_password_blocked: 'newPasswordBlocked',
@@ -57,6 +58,9 @@ const BASE: Record<RotationErrorCode, string> = {
   free_space_unknown: 'freeSpaceUnknown',
   unrecognised_files: 'unrecognisedFiles',
   database_unreadable: 'databaseUnreadable',
+  // Answered by DamagedDataConfirm in the two forms that can get it
+  // (items.id=1028); this is the fallback wording.
+  data_damaged: 'dataDamaged',
   epoch_changed: 'epochChanged',
   rotation_already_complete: 'rotationAlreadyComplete',
   rolled_back: 'rolledBack',
@@ -161,6 +165,7 @@ export type LoginProblem =
   | 'rolledBack'
   | 'resumeFailed'
   | 'locked'
+  | 'notSaved'
   | 'invalidCredentials'
   | 'legacyAccount'
   /** Anything else keeps today's wording: auth.loginError with the message. */
@@ -175,6 +180,7 @@ const LOGIN_STRINGS: Record<string, LoginProblem> = {
   rotation_interrupted: 'interrupted',
   rotation_rolled_back: 'rolledBack',
   rotation_resume_failed: 'resumeFailed',
+  attempt_not_saved: 'notSaved',
   'invalid credentials': 'invalidCredentials',
   "This account was created before the data-key format and can't be opened": 'legacyAccount',
 }
@@ -203,6 +209,8 @@ export function loginErrorSuffix(problem: LoginProblem): string | null {
       return 'resumeFailed'
     case 'locked':
       return 'accountLocked'
+    case 'notSaved':
+      return 'notSaved'
     case 'invalidCredentials':
       return 'invalidCredentials'
     case 'legacyAccount':
@@ -220,6 +228,7 @@ export function allLoginErrorSuffixes(): string[] {
     'rolledBack',
     'resumeFailed',
     'locked',
+    'notSaved',
     'invalidCredentials',
     'legacyAccount',
     'other',
