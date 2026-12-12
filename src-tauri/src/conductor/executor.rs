@@ -385,6 +385,43 @@ impl StepExecutor {
         retry_loop(&mut attempt, &ctx, failure_handler, random_ms).await
     }
 
+    /// COND1-2: Step 13 alone, over a step this run already ran and recorded, for a
+    /// run that parked there for the user's answers to Gate 3 and now resumes. The
+    /// step is NOT run again (no second model call, no second copy on the track):
+    /// its recorded output is reviewed with the answers now stored, and the result
+    /// is what Step 13 would have returned. An Err is mapped as retry_loop maps one.
+    #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
+    pub async fn review_recorded_step<L: DisclosureLogger>(
+        &self,
+        ctx: StepContext,
+        recorded: &TaskStep,
+        shared_state: &mut SharedStateTrack,
+        failure_handler: &FailureHandler,
+        privacy_gateway: &PrivacyGateway<L>,
+        app_handle: Option<&tauri::AppHandle<tauri::Wry>>,
+    ) -> Option<FailureResult> {
+        // An unreadable tier reads as the lowest, so the review runs rather than being skipped.
+        let produced_tier = u8::try_from(recorded.routing_tier_used).unwrap_or(0);
+        match promotion_review(
+            &ctx,
+            &recorded.content,
+            recorded.sensitivity_severity,
+            produced_tier,
+            shared_state,
+            failure_handler,
+            privacy_gateway,
+            0,
+            app_handle,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => {
+                Some(failure_handler.handle(&e, Some(&ctx.step.action_id), Some(&ctx.focus_id), 0))
+            }
+        }
+    }
+
     // =========================================================================
     // Inner execution — full 15-step sequence
     // =========================================================================
@@ -1156,113 +1193,147 @@ impl StepExecutor {
         let step_sensitivity = step.sensitivity_severity;
         task_track.add_step(step);
 
-        // -- Step 13 — PG_GATE_3: cross-tier content promotion (conditional) --
-        // Only when next step has higher execution_tier.
-        if let Some(next_tier) = ctx.next_execution_tier {
-            // items.id=921: the tier this step really ran at. A local pick under an
-            // external ceiling is tier 1, so Gate 3 fires when the next step may
-            // go out (next_execution_tier is the ceiling look-ahead and cannot
-            // know that step's own pick, so it may fire when that one stays local).
-            if next_tier > treatment.execution_tier {
-                let content_key = ctx
-                    .step
-                    .output_var
-                    .as_deref()
-                    .unwrap_or(&ctx.step.action_id);
+        // Step 13 (PG_GATE_3) runs in promotion_review(), shared with a resume that
+        // reviews a step already recorded (COND1-2, review_recorded_step).
+        promotion_review(
+            ctx,
+            &response.content,
+            step_sensitivity,
+            treatment.execution_tier,
+            shared_state,
+            failure_handler,
+            privacy_gateway,
+            retry_count,
+            app_handle,
+        )
+        .await
+    }
+}
 
-                let g3 = privacy_gateway
-                    .gate3(
+// ---------------------------------------------------------------------------
+// Step 13: cross-tier content promotion (PG_GATE_3)
+// ---------------------------------------------------------------------------
+
+/// Step 13 over a step's recorded output. `content`, `step_sensitivity` and
+/// `produced_tier` are what Step 12 recorded on the track for this step (its output,
+/// its sensitivity_severity and the tier it really ran at, items.id=921). Called by
+/// execute_once right after Step 12, and by StepExecutor::review_recorded_step when a
+/// run that parked here for the user's answers resumes (COND1-2): the step is not run
+/// again, its recorded output is reviewed again with the answers now stored.
+#[allow(clippy::too_many_arguments)]
+async fn promotion_review<L: DisclosureLogger>(
+    ctx: &StepContext,
+    content: &str,
+    step_sensitivity: i32,
+    produced_tier: u8,
+    shared_state: &mut SharedStateTrack,
+    failure_handler: &FailureHandler,
+    privacy_gateway: &PrivacyGateway<L>,
+    retry_count: u32,
+    app_handle: Option<&tauri::AppHandle<tauri::Wry>>,
+) -> Result<Option<FailureResult>, ConductorError> {
+    // -- Step 13 — PG_GATE_3: cross-tier content promotion (conditional) --
+    // Only when next step has higher execution_tier.
+    if let Some(next_tier) = ctx.next_execution_tier {
+        // items.id=921: the tier this step really ran at. A local pick under an
+        // external ceiling is tier 1, so Gate 3 fires when the next step may
+        // go out (next_execution_tier is the ceiling look-ahead and cannot
+        // know that step's own pick, so it may fire when that one stays local).
+        if next_tier > produced_tier {
+            let content_key = ctx
+                .step
+                .output_var
+                .as_deref()
+                .unwrap_or(&ctx.step.action_id);
+
+            let g3 = privacy_gateway
+                .gate3(
+                    &ctx.step.action_id,
+                    &ctx.focus_run_id,
+                    &ctx.focus_name,
+                    content_key,
+                    content,
+                    step_sensitivity as u8,
+                    next_tier,
+                    ctx.focus_external_access,
+                    produced_tier,
+                    app_handle,
+                    // items.id=406: no specific-provider selection concept
+                    // at this generic Focus-step-promotion layer -- falls
+                    // back to target_tier itself, unchanged behavior.
+                    None,
+                    // items.id=458: step_sensitivity above is a real
+                    // per-field severity from compute_step_sensitivity,
+                    // not a placeholder -- keep the full
+                    // destination_risk-forcing behavior on zero PF spans.
+                    true,
+                    &ctx.user_id,
+                    &ctx.persona_id,
+                    &ctx.key_hex,
+                    crate::conductor::privacy::gate3::KeptPrivate::StopsContent,
+                    &[],
+                    // items.id=958: None on purpose. This reviews step N's output for
+                    // the NEXT step, whose model is not selected yet; this step's
+                    // selected_model is the producer, not the destination.
+                    None,
+                )
+                .await
+                .map_err(|e| ConductorError::DisclosureLogWrite {
+                    plain_language: e.plain_language.clone(),
+                })?;
+
+            match step13_verdict(&g3) {
+                Step13::Blocked => {
+                    return Ok(Some(failure_handler.handle(
+                        &ConductorError::ContentPromotionBlocked {
+                            plain_language: g3.plain_language.unwrap_or_else(|| {
+                                "This content can't be shared with a higher-tier service. \
+                                 [Use local only]"
+                                    .to_owned()
+                            }),
+                        },
+                        Some(&ctx.step.action_id),
+                        Some(&ctx.focus_id),
+                        retry_count,
+                    )));
+                }
+                // items.id=923 (F2): a forced-High review with nothing to ask.
+                Step13::Unanswerable => {
+                    return Ok(Some(promotion_sensitive_blocked(
                         &ctx.step.action_id,
-                        &ctx.focus_run_id,
-                        &ctx.focus_name,
-                        content_key,
-                        &response.content,
-                        step_sensitivity as u8,
-                        next_tier,
-                        ctx.focus_external_access,
-                        treatment.execution_tier,
-                        app_handle,
-                        // items.id=406: no specific-provider selection concept
-                        // at this generic Focus-step-promotion layer -- falls
-                        // back to target_tier itself, unchanged behavior.
-                        None,
-                        // items.id=458: step_sensitivity above is a real
-                        // per-field severity from compute_step_sensitivity,
-                        // not a placeholder -- keep the full
-                        // destination_risk-forcing behavior on zero PF spans.
-                        true,
-                        &ctx.user_id,
-                        &ctx.persona_id,
-                        &ctx.key_hex,
-                        crate::conductor::privacy::gate3::KeptPrivate::StopsContent,
-                        &[],
-                        // items.id=958: None on purpose. This reviews step N's output for
-                        // the NEXT step, whose model is not selected yet; this step's
-                        // selected_model is the producer, not the destination.
-                        None,
-                    )
-                    .await
-                    .map_err(|e| ConductorError::DisclosureLogWrite {
-                        plain_language: e.plain_language.clone(),
-                    })?;
-
-                match step13_verdict(&g3) {
-                    Step13::Blocked => {
-                        return Ok(Some(failure_handler.handle(
-                            &ConductorError::ContentPromotionBlocked {
-                                plain_language: g3.plain_language.unwrap_or_else(|| {
-                                    "This content can't be shared with a higher-tier service. \
-                                     [Use local only]"
-                                        .to_owned()
-                                }),
-                            },
-                            Some(&ctx.step.action_id),
-                            Some(&ctx.focus_id),
-                            retry_count,
-                        )));
-                    }
-                    // items.id=923 (F2): a forced-High review with nothing to ask.
-                    Step13::Unanswerable => {
-                        return Ok(Some(promotion_sensitive_blocked(
-                            &ctx.step.action_id,
-                            &ctx.focus_id,
-                        )));
-                    }
-                    Step13::AwaitConsent => {
-                        return Ok(Some(FailureResult {
-                            action: FailureAction::AwaitConsent,
-                            failure_mode: None,
-                            plain_language: "Quiet Rabbit identified personal information in \
-                                             this content. Please review before it leaves your \
-                                             device."
-                                .to_owned(),
-                            is_recoverable: true,
-                            severity: FailureSeverity::Pause,
-                            action_id: Some(ctx.step.action_id.clone()),
-                            focus_id: Some(ctx.focus_id.clone()),
-                            metadata: None,
-                        }));
-                    }
-                    // items.id=923 (F3): an audit record only. Nothing reads
-                    // promotions in production (they are carried in the
-                    // checkpoint), and neither the approval nor any span decision
-                    // changes what the next step receives; a hosted next step is
-                    // reviewed again by the outbound review.
-                    Step13::Proceed { promote } => {
-                        if promote {
-                            shared_state.promote_content(
-                                &ctx.step.action_id,
-                                content_key,
-                                &response.content,
-                            );
-                        }
+                        &ctx.focus_id,
+                    )));
+                }
+                Step13::AwaitConsent => {
+                    return Ok(Some(FailureResult {
+                        action: FailureAction::AwaitConsent,
+                        failure_mode: None,
+                        plain_language: "Quiet Rabbit identified personal information in \
+                                         this content. Please review before it leaves your \
+                                         device."
+                            .to_owned(),
+                        is_recoverable: true,
+                        severity: FailureSeverity::Pause,
+                        action_id: Some(ctx.step.action_id.clone()),
+                        focus_id: Some(ctx.focus_id.clone()),
+                        metadata: None,
+                    }));
+                }
+                // items.id=923 (F3): an audit record only. Nothing reads
+                // promotions in production (they are carried in the
+                // checkpoint), and neither the approval nor any span decision
+                // changes what the next step receives; a hosted next step is
+                // reviewed again by the outbound review.
+                Step13::Proceed { promote } => {
+                    if promote {
+                        shared_state.promote_content(&ctx.step.action_id, content_key, content);
                     }
                 }
             }
         }
-
-        Ok(None) // step completed successfully
     }
+
+    Ok(None) // step completed successfully
 }
 
 // ---------------------------------------------------------------------------
@@ -9737,7 +9808,12 @@ mod tests {
         ));
         assert!(flat.contains("let hosted_step = treatment.hosted;"));
         assert!(flat.contains("let prompt = if treatment.hosted {"));
-        assert!(flat.contains("if next_tier > treatment.execution_tier {"));
+        // Step 13 compares against the tier the step ran at: execute_once passes the
+        // treatment's tier to promotion_review (COND1-2), which compares against it.
+        assert!(flat.contains(
+            "promotion_review( ctx, &response.content, step_sensitivity, treatment.execution_tier,"
+        ));
+        assert!(flat.contains("if next_tier > produced_tier {"));
         assert!(
             flat.contains("scan_voice_profile(ctx, &treatment, personal_track, privacy_gateway)")
         );

@@ -1966,6 +1966,12 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// items.id=888 (F7): set only by a successful claim_resume, consumed by
     /// resume_claimed_run. In memory only.
     resume_claimed: bool,
+    /// COND1-2: the action_id of a step this run ran and recorded, then parked on for
+    /// the user's answers to Gate 3 (executor Step 13). Set when that park is written
+    /// (and marked in its snapshot, PROMOTION_REVIEW_PENDING_KEY) and by
+    /// rehydrate_focus_run from that marker; taken by execute(), which reviews the
+    /// recorded output again before it runs the next step.
+    pub(crate) promotion_review_pending: Option<String>,
     /// items.id=778 (decisions.id=896): this run's writer lease. Taken by the
     /// caller that starts or resumes the run, BEFORE the run can touch a
     /// database, and held until the run is dropped, which for a spawned run is
@@ -2053,6 +2059,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             rehydrated: false,
             resume_basis: None,
             resume_claimed: false,
+            promotion_review_pending: None,
             lease: None,
             plan_memory: None,
             plan_token: None,
@@ -3308,6 +3315,23 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(3);
 
+        // COND1-2 (a): a run that parked on a recorded step's Gate 3 review resumes
+        // AFTER that step (rehydrate_focus_run). Its recorded output is reviewed again
+        // first, with the user's answers now stored; the step is not run again.
+        if let Some(action_id) = self.promotion_review_pending.take() {
+            if let Some(failure) = self.review_recorded_step(&action_id).await? {
+                if self.failure_ends_run(&failure) {
+                    return Ok(Some(self.stopped_result()));
+                }
+                if failure.action == FailureAction::Degrade {
+                    self._checkpointing_suspended = true;
+                } else {
+                    let result = self.handle_step_failure(failure).await?;
+                    return Ok(Some(result));
+                }
+            }
+        }
+
         let start = self.current_step;
         let step_count = self.focus_def.as_ref().unwrap().steps.len();
         let mut checkpoint_counter: usize = 0;
@@ -3890,6 +3914,37 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             return self.execute_block_step(step, block_id);
         }
 
+        let ctx = self.step_context(step, step_index).await;
+        let scheduler = Arc::clone(&self.scheduler);
+
+        // Borrow distinct fields of self simultaneously — Rust borrow checker allows
+        // split field borrows within a single &mut self context.
+        let personal_track = self.personal_track.as_ref().unwrap();
+        let task_track = self.task_track.as_mut().unwrap();
+        let shared_state = self.shared_state.as_mut().unwrap();
+        let failure_handler = self.failure_handler.as_ref().unwrap();
+        let privacy_gateway = self.privacy_gateway.as_ref().unwrap();
+
+        Ok(StepExecutor::new()
+            .execute(
+                ctx,
+                personal_track,
+                task_track,
+                shared_state,
+                failure_handler,
+                privacy_gateway,
+                &scheduler,
+                self.app_handle.as_ref(),
+                &self.pool,
+            )
+            .await)
+    }
+
+    /// The StepContext of `step` (at `step_index`) for this run: its two tier axes,
+    /// the provider resolution, the floor consent preference and the run's identity.
+    /// Split out of execute_step unchanged so a resume that reviews a recorded step
+    /// (COND1-2, review_recorded_step) builds the same context that step ran with.
+    async fn step_context(&self, step: &ActionDefinition, step_index: usize) -> StepContext {
         // Axis 1: execution_tier — min(focus_max_permitted, focus_max_routing, step.routing_tier).
         // items.id=529: computed via ExternalAccess::min() (correct regardless
         // of any numbering) rather than raw u8::min() (which depended on the
@@ -3954,7 +4009,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         let external_input = self.external_input.clone();
         let persona_context = self._persona_context_rendered.clone();
         let focus_external_access = self._focus_external_access;
-        let scheduler = Arc::clone(&self.scheduler);
         let user_id = self.user_id.clone();
 
         // Floor consent preference (D5-152). Read from the Persona's encrypted
@@ -4041,7 +4095,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             (None, None)
         };
 
-        let ctx = StepContext {
+        StepContext {
             step: step.clone(),
             focus_id,
             focus_run_id,
@@ -4072,27 +4126,50 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             bound: self.chat_binding.clone(),
             store_tokens: self.store_tokens.clone(),
             plan: self.plan.clone(),
-        };
+        }
+    }
 
-        // Borrow distinct fields of self simultaneously — Rust borrow checker allows
-        // split field borrows within a single &mut self context.
-        let personal_track = self.personal_track.as_ref().unwrap();
-        let task_track = self.task_track.as_mut().unwrap();
+    /// COND1-2: Step 13 (Gate 3) again over the recorded output of `action_id`, a step
+    /// this run ran and recorded before it parked for the user's answers. The step is
+    /// not run again. A step that is not in the Focus or not on the track fails the
+    /// resume (fail closed).
+    async fn review_recorded_step(
+        &mut self,
+        action_id: &str,
+    ) -> Result<Option<FailureResult>, LifecycleError> {
+        let missing = || {
+            LifecycleError::ValidationFailed(format!(
+                "the step '{action_id}' awaiting its promotion review is not recorded in this run"
+            ))
+        };
+        let steps = &self.focus_def.as_ref().unwrap().steps;
+        let index = steps
+            .iter()
+            .position(|s| s.action_id == action_id)
+            .ok_or_else(missing)?;
+        let step = steps[index].clone();
+        let recorded = self
+            .task_track
+            .as_ref()
+            .unwrap()
+            .steps()
+            .iter()
+            .rev()
+            .find(|s| s.action_id == action_id)
+            .cloned()
+            .ok_or_else(missing)?;
+        let ctx = self.step_context(&step, index).await;
         let shared_state = self.shared_state.as_mut().unwrap();
         let failure_handler = self.failure_handler.as_ref().unwrap();
         let privacy_gateway = self.privacy_gateway.as_ref().unwrap();
-
         Ok(StepExecutor::new()
-            .execute(
+            .review_recorded_step(
                 ctx,
-                personal_track,
-                task_track,
+                &recorded,
                 shared_state,
                 failure_handler,
                 privacy_gateway,
-                &scheduler,
                 self.app_handle.as_ref(),
-                &self.pool,
             )
             .await)
     }
@@ -4136,6 +4213,22 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             // the step that actually paused. failure.action_id is always Some()
             // on this path: every real call site threads Some(&ctx.step.action_id)
             // into failure_handler.handle() (see executor.rs/failure.rs).
+            //
+            // COND1-2 (a): Gate 3's consent park (executor Step 13) comes AFTER Step 12
+            // recorded the step, so it is the last step on the track. That park is
+            // marked: the resume goes on after the step and reviews its recorded output
+            // again instead of running it a second time. Every other pause comes
+            // before its step ran.
+            let recorded_step_review = (failure.action == FailureAction::AwaitConsent)
+                .then(|| failure.action_id.clone())
+                .flatten()
+                .filter(|a| {
+                    self.task_track
+                        .as_ref()
+                        .and_then(|t| t.steps().last())
+                        .is_some_and(|s| &s.action_id == a)
+                });
+            self.promotion_review_pending = recorded_step_review;
             if !self._checkpointing_suspended {
                 if let Some(action_id) = failure.action_id.clone() {
                     if let Err(e) = self
@@ -4300,6 +4393,18 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             )
         };
 
+        // A parking snapshot is the one with a purge_after (COND1-1 keys resume on it).
+        let purge_after = purge_after_for(park, at);
+
+        // COND1-2 (a): a park on a recorded step's Gate 3 review is marked, so a
+        // resume goes on AFTER that step and reviews its recorded output again.
+        let extra_metadata = match &self.promotion_review_pending {
+            Some(action) if purge_after.is_some() => {
+                with_promotion_review_marker(&extra_metadata, action)
+            }
+            _ => extra_metadata,
+        };
+
         // items.id=888 (F7): the id is returned so reenter_step can carry it as its
         // new resume basis.
         let snapshot_id = Uuid::new_v4().to_string();
@@ -4317,7 +4422,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         .bind(&shared_json)
         .bind(&manifest_json)
         .bind(&checkpoint_hash)
-        .bind(purge_after_for(park, at))
+        .bind(&purge_after)
         .bind(at.to_rfc3339())
         .bind(&extra_metadata)
         .execute(&mut conn)
@@ -5578,12 +5683,18 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
             // to 'paused' with its parking snapshot still the latest, and a park whose
             // checkpoint write failed leaves a periodic snapshot under an awaiting status.
             let parked: bool = row.try_get::<Option<String>, _>("purge_after")?.is_some();
+            // COND1-2 (a): except a park on a recorded step's Gate 3 review, written
+            // after the step ran: the resume goes on after it and reviews its output.
+            let extra: Option<String> = row.try_get("extra_metadata")?;
+            let review_pending = parked
+                && promotion_review_marker(extra.as_deref()).as_deref() == Some(action_id.as_str());
+            let resume_at_step = parked && !review_pending;
 
             // items.id=681: staleness check, before the run is resumed. Writes nothing;
             // the caller cancels. The step re-run at resume (a parking snapshot resumes
             // AT the checkpointed step) is excluded.
             let manifest: Option<String> = row.try_get("personal_context_manifest")?;
-            let rerun = parked.then_some(action_id.as_str());
+            let rerun = resume_at_step.then_some(action_id.as_str());
             if let crate::conductor::resume_staleness::Staleness::Stale(reason) =
                 crate::conductor::resume_staleness::check(
                     manifest.as_deref(),
@@ -5612,11 +5723,14 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
 
             // items.id=888 stage 5: the pin of the chat's stores (seed versions and
             // published ids). Writes nothing; the caller cancels on ResumeStoreChanged.
-            let extra: Option<String> = row.try_get("extra_metadata")?;
             run.check_resume_pin(extra.as_deref()).await?;
 
-            let resume_at =
-                resume_index(&run.focus_def.as_ref().unwrap().steps, &action_id, parked);
+            let resume_at = resume_index(
+                &run.focus_def.as_ref().unwrap().steps,
+                &action_id,
+                resume_at_step,
+            );
+            run.promotion_review_pending = review_pending.then(|| action_id.clone());
             (task_track, shared_state, resume_at)
         }
         None => (TaskTrack::new(), SharedStateTrack::new(), 0),
@@ -5717,6 +5831,35 @@ fn next_execution_tier(
     ceiling: ExternalAccess,
 ) -> Option<u8> {
     next_execution_tier_under(steps, step_index, ceiling, None)
+}
+
+/// COND1-2 (a): the extra_metadata key that marks a parking snapshot written after
+/// its step ran and was recorded (Gate 3's consent park, executor Step 13). Its value
+/// is that step's action_id. resume_pin::parse ignores keys it does not know.
+const PROMOTION_REVIEW_PENDING_KEY: &str = "promotion_review_pending";
+
+/// `extra` (a checkpoint's extra_metadata object) with the marker added.
+fn with_promotion_review_marker(extra: &str, action_id: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(extra) {
+        Ok(serde_json::Value::Object(mut obj)) => {
+            obj.insert(
+                PROMOTION_REVIEW_PENDING_KEY.to_owned(),
+                serde_json::Value::String(action_id.to_owned()),
+            );
+            serde_json::Value::Object(obj).to_string()
+        }
+        // Not an object: left as it is (resume_pin refuses it anyway).
+        _ => extra.to_owned(),
+    }
+}
+
+/// The marker's action_id in a snapshot's extra_metadata, if any.
+fn promotion_review_marker(extra: Option<&str>) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(extra?.trim()).ok()?;
+    value
+        .get(PROMOTION_REVIEW_PENDING_KEY)?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Where a rehydrated run resumes: the index of the step after the
@@ -9350,6 +9493,128 @@ mod tests {
             "a periodic snapshot is written after its step completed: resume AFTER it"
         );
         assert_eq!(run.task_track.as_ref().unwrap().steps().len(), 1);
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// COND1-2: the result executor Step 13 returns when Gate 3 asks the user about a
+    /// step's output (executor.rs, Step13::AwaitConsent). Step 12 has already
+    /// recorded the step on the track when it is returned.
+    fn promotion_consent_park(action_id: &str, focus_id: &str) -> FailureResult {
+        FailureResult {
+            action: FailureAction::AwaitConsent,
+            failure_mode: None,
+            plain_language: "Quiet Rabbit identified personal information in this content. \
+                             Please review before it leaves your device."
+                .to_owned(),
+            is_recoverable: true,
+            severity: FailureSeverity::Pause,
+            action_id: Some(action_id.to_owned()),
+            focus_id: Some(focus_id.to_owned()),
+            metadata: None,
+        }
+    }
+
+    /// COND1-2 (a): a Gate 3 consent park after "draft" ran and was recorded must not
+    /// make the resume run "draft" again (a second model call, possibly billed, and a
+    /// second copy on the track). The resume goes on AFTER it, with "draft"'s recorded
+    /// output as the answer. No model is reachable in this test, so a re-run of
+    /// "draft" could not produce that output.
+    #[tokio::test]
+    async fn a_consent_park_on_a_recorded_step_resumes_after_it_without_running_it_again() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let user_id = "cond1-2-user";
+        let persona_id = "cond1-2-persona";
+        let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+        let focus_run_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+                .await
+                .expect("open_outputs_db must succeed");
+            sqlx::query(
+                "INSERT INTO focus_runs
+                 (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
+                 VALUES (?, 'quick-ask', 'running', 0, 1, NULL, 'input', ?)",
+            )
+            .bind(&focus_run_id)
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .expect("seed focus_runs insert must succeed");
+        }
+        {
+            let mut parked_run: FocusRun = FocusRun::new(
+                user_id.to_owned(),
+                persona_id.to_owned(),
+                "quick-ask".to_owned(),
+                pool.clone(),
+                Arc::new(ConductorScheduler::new()),
+                "input".to_owned(),
+                false,
+                Some(RESUME_TEST_KEY_HEX.to_owned()),
+                None,
+                true,
+                std::collections::HashSet::new(),
+                None,
+            );
+            parked_run.focus_run_id = Some(focus_run_id.clone());
+            let mut personal_track = PersonalTrack::new();
+            personal_track.seal();
+            parked_run.personal_track = Some(personal_track);
+            let mut task_track = TaskTrack::new();
+            task_track.add_step(TaskStep {
+                action_id: "draft".to_owned(),
+                output_var: Some("draft_output".to_owned()),
+                content: "Original draft output".to_owned(),
+                sensitivity_severity: 1,
+                routing_tier_used: 1,
+                personal_flagged: false,
+                audit_unavailable: false,
+            });
+            parked_run.task_track = Some(task_track);
+            parked_run.shared_state = Some(SharedStateTrack::new());
+            let parked = parked_run
+                .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
+                .await
+                .expect("the park must succeed");
+            assert_eq!(parked.status, "awaiting_user");
+        }
+
+        let mut run: FocusRun = rehydrate_focus_run(
+            user_id.to_owned(),
+            persona_id.to_owned(),
+            focus_run_id.clone(),
+            pool.clone(),
+            Arc::new(ConductorScheduler::new()),
+            Some(RESUME_TEST_KEY_HEX.to_owned()),
+            std::collections::HashSet::new(),
+            None,
+        )
+        .await
+        .expect("rehydrate_focus_run must succeed");
+        assert_eq!(
+            run.current_step, 1,
+            "the consent park came after \"draft\" ran: resume AFTER it"
+        );
+        assert_eq!(run.task_track.as_ref().unwrap().steps().len(), 1);
+
+        let result = run
+            .resume_execution()
+            .await
+            .expect("the resume must succeed without a model");
+        assert_eq!(result.status, "awaiting_feedback");
+        assert_eq!(
+            result.output_content.as_deref(),
+            Some("Original draft output")
+        );
 
         if let Some(v) = saved_root {
             std::env::set_var("QR_DATA_ROOT", v);
