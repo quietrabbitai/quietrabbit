@@ -166,6 +166,13 @@ is deferred. The byte cap on the chat history window is not built and stays defe
   marker, metadata that does not parse, or pinned versions with no chat. The ids are restored only when
   every check passes. The shared helper cancels with "saved chat state changed while waiting".
   Re-entry with writer rows is tested (lifecycle.rs reentry_with_writer_rows).
+  G1-1: a STATUS WORD (brief_put's brief_state, artifact_append's append_state) is not an id. It goes in
+  its own `status` map (resume_pin::split_published), is not verified, and is restored only when the
+  publishing row is one of those two ops and the word one it publishes (else ResumeStoreChanged). The
+  checkpoint also records `pass_start_absent`, the versioned names absent when the pass started (set by
+  its first seed_store_tokens, FocusRun.pass_start_absent); a resumed pass removes them from its seeds
+  again, so a guard like brief_reply's "content_brief absent" holds as it did. A name present at pass
+  start that the pass rewrote is not restored (high mode's artifact_append only).
 - THE ARCHIVE HOOK (stage 6, persistence/chat_clear.rs). archive_chat archives the chat, then calls
   clear_chat(context_key) best effort (a failure is logged; the archive stands) and PlanMemory::clear_chat.
   In ONE BEGIN IMMEDIATE transaction: the chat's PARKED runs are cancelled through the guarded cancel

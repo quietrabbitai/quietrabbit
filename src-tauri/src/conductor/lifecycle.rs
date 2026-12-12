@@ -1972,6 +1972,12 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// rehydrate_focus_run from that marker; taken by execute(), which reviews the
     /// recorded output again before it runs the next step.
     pub(crate) promotion_review_pending: Option<String>,
+    /// G1-1: the versioned bound names that were absent when this pass started
+    /// (conductor::resume_pin, "PASS-START ABSENCE"). Set by the first
+    /// seed_store_tokens of a pass, or by check_resume_pin from the snapshot of a
+    /// resumed one; every later seeding of the pass removes them from its seeds, so
+    /// guards and prompts see the chat as it was at pass start.
+    pub(crate) pass_start_absent: Option<std::collections::BTreeSet<String>>,
     /// items.id=778 (decisions.id=896): this run's writer lease. Taken by the
     /// caller that starts or resumes the run, BEFORE the run can touch a
     /// database, and held until the run is dropped, which for a spawned run is
@@ -2060,6 +2066,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             resume_basis: None,
             resume_claimed: false,
             promotion_review_pending: None,
+            pass_start_absent: None,
             lease: None,
             plan_memory: None,
             plan_token: None,
@@ -3271,6 +3278,27 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .await?
         };
         self.store_tokens = tokens;
+        // G1-1: a resumed pass sees the names that were absent at its start as absent
+        // again, though its own writers stored them before it parked.
+        match &self.pass_start_absent {
+            Some(absent) => {
+                for name in absent {
+                    self.store_tokens.seeds.remove(name);
+                }
+            }
+            None => {
+                let def = self
+                    .focus_def
+                    .as_ref()
+                    .expect("execute() asserted focus_def");
+                let absent = crate::conductor::resume_pin::versioned_names(&def.steps)
+                    .into_iter()
+                    .filter(|n| !self.store_tokens.seeds.contains_key(*n))
+                    .map(str::to_owned)
+                    .collect();
+                self.pass_start_absent = Some(absent);
+            }
+        }
         Ok(())
     }
 
@@ -4384,12 +4412,24 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                     .await,
                 )
             };
+            // G1-1: ids are pinned and verified; status words are recorded apart.
+            let (ids, statuses) = match self.focus_def.as_ref() {
+                Some(d) => {
+                    crate::conductor::resume_pin::split_published(&d.steps, &self.store_vars)
+                }
+                None => (self.store_vars.clone(), Default::default()),
+            };
             // items.id=924: the fingerprint of the device values this pass seeded (a
             // hash only; none when it seeded no device).
-            crate::conductor::resume_pin::checkpoint_metadata(
+            let pinned = crate::conductor::resume_pin::checkpoint_metadata(
                 versions,
-                &self.store_vars,
+                &ids,
                 self.store_tokens.device_seed.fingerprint(),
+            );
+            crate::conductor::resume_pin::with_pass_state(
+                &pinned,
+                &statuses,
+                self.pass_start_absent.as_ref(),
             )
         };
 
@@ -5148,8 +5188,35 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         if pinned.unreadable {
             return Err(changed());
         }
+        // G1-1: status words are not verified against a store, only checked to be a
+        // word the publishing row can publish; the absent names must be names the
+        // steps read. Either refuses the resume otherwise.
+        if !pinned.statuses.is_empty() || pinned.pass_start_absent.is_some() {
+            let steps = &self
+                .focus_def
+                .as_ref()
+                .expect("check_resume_pin() requires load()")
+                .steps;
+            if !pinned
+                .statuses
+                .iter()
+                .all(|(var, word)| resume_pin::status_word_ok(steps, var, word))
+            {
+                return Err(changed());
+            }
+            let names = resume_pin::versioned_names(steps);
+            if !pinned
+                .pass_start_absent
+                .iter()
+                .flatten()
+                .all(|n| names.contains(&n.as_str()))
+            {
+                return Err(changed());
+            }
+        }
         let needs_versions = pinned.versions.as_ref().is_some_and(|v| !v.is_empty());
         if !needs_versions && pinned.published.is_empty() && pinned.device_seed.is_none() {
+            self.restore_pass_state(pinned.statuses, pinned.pass_start_absent);
             return Ok(());
         }
         let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
@@ -5223,7 +5290,21 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
             self.store_vars = pinned.published.into_iter().collect();
         }
+        self.restore_pass_state(pinned.statuses, pinned.pass_start_absent);
         Ok(())
+    }
+
+    /// G1-1: give a resumed run its status words and its pass-start absence back, once
+    /// every check of check_resume_pin passed.
+    fn restore_pass_state(
+        &mut self,
+        statuses: std::collections::BTreeMap<String, String>,
+        pass_start_absent: Option<std::collections::BTreeSet<String>>,
+    ) {
+        self.store_vars.extend(statuses);
+        if pass_start_absent.is_some() {
+            self.pass_start_absent = pass_start_absent;
+        }
     }
 
     /// Test only: take the resume basis from the run's row and latest snapshot, as
@@ -17515,6 +17596,163 @@ steps:
             let err = changed.check_resume_pin(Some(&extra)).await.unwrap_err();
             assert!(matches!(err, LifecycleError::ResumeStoreChanged), "{err:?}");
             assert!(changed.store_vars.is_empty());
+        })
+        .await;
+    }
+
+    // -- G1-1: a run parked after brief_put resumes -------------------------------
+
+    /// The Writing Assistant's first pass in miniature: `brief_store` stores the brief
+    /// (content_brief) and publishes the status word brief_state = stored, then the
+    /// reply runs only when the brief was stored AND no brief existed at pass start,
+    /// and the retry when it was not stored. The two replies are markers here (a
+    /// session name and an artifact) so the test needs no model.
+    fn brief_pass_steps() -> Vec<ActionDefinition> {
+        let absent = guard::Guard::from_columns(Some("content_brief"), Some("absent"), None)
+            .unwrap()
+            .unwrap();
+        let mut reply = writer_step(
+            "reply",
+            "session_put",
+            Some("locked_intent"),
+            serde_json::json!({"value": "reply_out"}),
+            Some(("brief_state", "eq", Some("stored"))),
+        );
+        reply.and_guards = vec![absent.clone()];
+        let mut retry = writer_step(
+            "retry",
+            "artifact_put",
+            Some("voice_guidance"),
+            serde_json::json!({"value": "retry_out"}),
+            Some(("brief_state", "ne", Some("stored"))),
+        );
+        retry.and_guards = vec![absent];
+        vec![
+            writer_step(
+                "brief_store",
+                "brief_put",
+                Some("brief_state"),
+                serde_json::json!({"value": "brief_json"}),
+                Some(("content_brief", "absent", None)),
+            ),
+            reply,
+            retry,
+        ]
+    }
+
+    const G1_CHAT: &str = "chat-g1";
+    const G1_BRIEF: &str = r#"{"task": "Thank Ana for hosting", "recipient": "Ana", "points": ["Thanks for the dinner on Friday"]}"#;
+
+    fn brief_pass_run() -> FocusRun<crate::conductor::privacy::logger::TestLogger> {
+        writer_run(
+            brief_pass_steps(),
+            Some(G1_CHAT),
+            &[
+                ("brief_json", G1_BRIEF),
+                ("reply_out", "replied"),
+                ("retry_out", "asked again"),
+            ],
+        )
+    }
+
+    /// G1-1: the first pass runs `brief_store` and parks at the reply (its model call
+    /// failed and the user is asked to try again). The parking snapshot's metadata.
+    async fn parked_after_brief_put() -> String {
+        let mut run = brief_pass_run();
+        run.seed_store_tokens().await.unwrap();
+        let step = run.focus_def.as_ref().unwrap().steps[0].clone();
+        let op = step.store_op.clone().unwrap();
+        run.execute_store_writer(&step, &op).await.unwrap();
+        assert_eq!(
+            run.store_vars.get("brief_state").map(String::as_str),
+            Some("stored")
+        );
+        crate::persistence::output_store::test_seed_focus_run(
+            &run.user_id,
+            &run.persona_id,
+            CRISIS_TEST_KEY_HEX,
+            run.focus_run_id.as_deref().unwrap(),
+            &run.focus_id,
+        )
+        .await
+        .unwrap();
+        let id = run
+            .write_checkpoint_for("reply", CheckpointPark::AwaitingUser, Utc::now())
+            .await
+            .unwrap();
+        let mut conn = outputs(&run).await;
+        sqlx::query_scalar("SELECT extra_metadata FROM focus_run_snapshots WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    /// G1-1: a status word a store writer published (brief_state = stored) is not an
+    /// id and has no store to verify against. It must not refuse the resume as "saved
+    /// chat state changed", and the resumed run gets it back.
+    #[tokio::test]
+    async fn a_run_parked_after_brief_put_passes_the_resume_check() {
+        with_temp_data_root(async {
+            let extra = parked_after_brief_put().await;
+            let mut resumed = brief_pass_run();
+            resumed
+                .check_resume_pin(Some(&extra))
+                .await
+                .expect("a status word does not refuse the resume");
+            assert_eq!(
+                resumed.store_vars.get("brief_state").map(String::as_str),
+                Some("stored")
+            );
+
+            // Not verified, but not anything either: a word brief_put never publishes,
+            // or one under a variable no status row publishes, refuses the resume.
+            for bad in [
+                extra.replace("\"stored\"", "\"anything\""),
+                extra.replace("\"brief_state\"", "\"locked_intent\""),
+            ] {
+                assert_ne!(bad, extra);
+                let mut refused = brief_pass_run();
+                let err = refused.check_resume_pin(Some(&bad)).await.unwrap_err();
+                assert!(matches!(err, LifecycleError::ResumeStoreChanged), "{err:?}");
+                assert!(refused.store_vars.is_empty());
+            }
+        })
+        .await;
+    }
+
+    /// G1-1: the resumed pass takes the path the parked pass was on. The reply runs
+    /// (the brief was stored this pass) and the retry does not, although the brief the
+    /// pass itself stored is now in the store: guards see the chat as it was at pass
+    /// start.
+    #[tokio::test]
+    async fn a_run_parked_after_brief_put_resumes_on_the_reply() {
+        with_temp_data_root(async {
+            let extra = parked_after_brief_put().await;
+            let mut resumed = brief_pass_run();
+            resumed.check_resume_pin(Some(&extra)).await.unwrap();
+            resumed.current_step = 1;
+            assert!(resumed.execute().await.unwrap().is_none());
+            let mut conn = outputs(&resumed).await;
+            let intent = crate::persistence::session_store::get_session_variable(
+                &mut conn,
+                G1_CHAT,
+                "f",
+                "locked_intent",
+            )
+            .await
+            .unwrap()
+            .map(|v| v.value);
+            assert_eq!(intent.as_deref(), Some("replied"), "the reply ran");
+            let retry = crate::persistence::pass_artifact_store::get_artifact(
+                &mut conn,
+                G1_CHAT,
+                "f",
+                crate::persistence::pass_artifact_store::ArtifactKind::VoiceGuidance,
+            )
+            .await
+            .unwrap();
+            assert!(retry.is_none(), "the retry did not run");
         })
         .await;
     }

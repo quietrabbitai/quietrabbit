@@ -38,10 +38,26 @@
 // writer changes a seeded device fact before it parks cannot resume either (the pin is
 // the pass's seed, not the store at checkpoint time: completed steps saw the seed).
 //
+// STATUS WORDS (G1-1). brief_put and artifact_append publish a status word (brief_state =
+// stored, append_state = too_long, ...), not an id: there is no store to verify it
+// against. They are recorded in their own `status` map, never verified, and restored on
+// resume only when the row that publishes the variable is one of those two ops and the
+// word is one that op publishes (anything else refuses the resume). Without them a
+// resumed pass would take the other branch (brief_retry instead of brief_reply).
+//
+// PASS-START ABSENCE (G1-1). Guards and prompts read the seeds of PASS START. A resumed
+// pass seeds again, and sees what its own writers stored before it parked (brief_put's
+// content_brief), so a guard such as "content_brief absent" would flip. The checkpoint
+// records the versioned names that were ABSENT at pass start (names only), and the
+// resumed pass removes them from its seeds again. A name that was present at pass start
+// and that the pass itself rewrote is not restored (its old value is never recorded);
+// in the shipped Focuses only high mode's artifact_append can park after such a write.
+// A snapshot without the entry (every row from before G1-1) resumes as before.
+//
 // A snapshot with no extra_metadata (the default '{}', every row from before this item)
 // has nothing pinned and is not checked. Metadata that does not parse is refused.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use sqlx::SqliteConnection;
 
@@ -58,6 +74,8 @@ pub const SEED_VERSIONS_KEY: &str = "seed_versions";
 pub const SEED_VERSIONS_UNREADABLE_KEY: &str = "seed_versions_unreadable";
 pub const PUBLISHED_KEY: &str = "published";
 pub const DEVICE_SEED_KEY: &str = "device_seed";
+pub const STATUS_KEY: &str = "status";
+pub const PASS_START_ABSENT_KEY: &str = "pass_start_absent";
 
 /// The plain message of a run stopped because the chat's saved state changed.
 pub const SAVED_STATE_CHANGED: &str = "saved chat state changed while waiting";
@@ -124,6 +142,10 @@ pub struct Pinned {
     pub published: BTreeMap<String, String>,
     /// items.id=924: the pass's DeviceSeed fingerprint, when it seeded any device.
     pub device_seed: Option<String>,
+    /// G1-1: the status words store writers published this pass (not verified).
+    pub statuses: BTreeMap<String, String>,
+    /// G1-1: the versioned names absent at pass start; None for a snapshot without it.
+    pub pass_start_absent: Option<BTreeSet<String>>,
 }
 
 /// The snapshot's extra_metadata JSON for these versions, published ids and device-seed
@@ -195,7 +217,83 @@ pub fn parse(extra: Option<&str>) -> Result<Pinned, PinError> {
                 .insert(var.clone(), id.as_str().ok_or(PinError)?.to_owned());
         }
     }
+    if let Some(v) = obj.get(STATUS_KEY) {
+        let map = v.as_object().ok_or(PinError)?;
+        for (var, word) in map {
+            pinned
+                .statuses
+                .insert(var.clone(), word.as_str().ok_or(PinError)?.to_owned());
+        }
+    }
+    if let Some(v) = obj.get(PASS_START_ABSENT_KEY) {
+        let names = v.as_array().ok_or(PinError)?;
+        let mut absent = BTreeSet::new();
+        for name in names {
+            absent.insert(name.as_str().ok_or(PinError)?.to_owned());
+        }
+        pinned.pass_start_absent = Some(absent);
+    }
     Ok(pinned)
+}
+
+/// G1-1: whether `op` publishes a status word rather than an id.
+pub fn is_status_op(op: Op) -> bool {
+    matches!(op, Op::BriefPut | Op::ArtifactAppend)
+}
+
+/// G1-1: whether `word` is a status word the row that publishes `var` can publish.
+pub fn status_word_ok(steps: &[ActionDefinition], var: &str, word: &str) -> bool {
+    use crate::conductor::store_writer::{
+        APPENDED, APPEND_NO_SECTION, APPEND_TOO_LONG, BRIEF_INVALID, BRIEF_STORED,
+    };
+    match publishing_op(steps, var) {
+        Some(Op::BriefPut) => [BRIEF_STORED, BRIEF_INVALID].contains(&word),
+        Some(Op::ArtifactAppend) => [APPENDED, APPEND_TOO_LONG, APPEND_NO_SECTION].contains(&word),
+        _ => false,
+    }
+}
+
+/// G1-1: a pass's published variables split into ids (pinned and verified) and status
+/// words (recorded, not verified).
+pub fn split_published(
+    steps: &[ActionDefinition],
+    store_vars: &HashMap<String, String>,
+) -> (HashMap<String, String>, BTreeMap<String, String>) {
+    let mut ids = HashMap::new();
+    let mut statuses = BTreeMap::new();
+    for (var, value) in store_vars {
+        if publishing_op(steps, var).is_some_and(is_status_op) {
+            statuses.insert(var.clone(), value.clone());
+        } else {
+            ids.insert(var.clone(), value.clone());
+        }
+    }
+    (ids, statuses)
+}
+
+/// G1-1: `metadata` (checkpoint_metadata's text) with the pass's status words and the
+/// versioned names absent at its start added. Names and status words only.
+pub fn with_pass_state(
+    metadata: &str,
+    statuses: &BTreeMap<String, String>,
+    pass_start_absent: Option<&BTreeSet<String>>,
+) -> String {
+    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(metadata) else {
+        return metadata.to_owned();
+    };
+    if !statuses.is_empty() {
+        obj.insert(
+            STATUS_KEY.to_owned(),
+            serde_json::to_value(statuses).unwrap_or_default(),
+        );
+    }
+    if let Some(absent) = pass_start_absent {
+        obj.insert(
+            PASS_START_ABSENT_KEY.to_owned(),
+            serde_json::to_value(absent).unwrap_or_default(),
+        );
+    }
+    serde_json::Value::Object(obj).to_string()
 }
 
 /// items.id=924: the fingerprint of the device names these steps read, seeded now as a
