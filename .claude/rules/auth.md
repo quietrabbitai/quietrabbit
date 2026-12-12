@@ -15,7 +15,11 @@ paths:
 - The policy is auth/lockout.rs: 5 counted failures in 15 minutes lock a key for 5 minutes; each further
   lock needs 5 NEW failures and doubles, to 1 hour. No admin override and no switch in the app. Only an
   explicit instance_config auth_lockout_enabled='disabled' turns it off (development).
-- Count and lock are one transaction in lockout::record_failure. Every password path records through it.
+- An attempt is ON FILE before it is checked (items.id=1028): lockout::begin_attempt writes it, and an
+  attempt that cannot be written is not made (`attempt_not_saved`, the same for any password). The
+  caller then takes it back (Attempt::discard: right password, or no guess was tested) or counts it
+  (Attempt::count, which applies the lock). A lock that could not be written then is applied by the
+  next begin_attempt. record_failure is the phrase path's. Count and lock are one transaction.
 - A password path holds lockout::attempt_gate across check, derivation and record, and releases it before
   any rotation or writer drain. verify_password takes the guard as an argument.
 - Reset: a successful SIGN-IN, and a successful restore or cancel BY PHRASE. Nothing else. A change
@@ -29,8 +33,12 @@ paths:
   failure row is left for its key.
 - Times are wall clock: a clock moved back must not stretch a lock or hide new failures (counted_from is
   clamped). A row whose locked_until is not after locked_at is a reset, not a lock.
-- A command future dropped during a derivation releases the gate and records nothing (the app never drops
-  one). Two debug-build instances do not share the gate (release builds are single instance).
+- A crash, or a command future dropped, during a derivation leaves the attempt on file, so it counts.
+  Two debug-build instances do not share the gate (release builds are single instance).
+- ACCEPTED LIMITS (items.id=1028). Times are wall clock: each jump FORWARD past a lock gives 5 more
+  guesses, and a jump past 30 days prunes every account's history. A clock moved BACK leaves earlier
+  guesses uncounted. Anyone who can write shared.db can end a lock or remove the rows. The lockout
+  slows guessing at the screen; it is no defence against someone who controls the machine.
 
 ## Key rotation and files it cannot use (items.id=630, 1028)
 - Not reasons to refuse: operating system litter (Thumbs.db, desktop.ini, .DS_Store, ._ files) and a
@@ -39,7 +47,31 @@ paths:
 - A blob that reads and opens under neither key is logged, left byte-identical and recorded on its
   item row (state committed, note "opens under neither key; left as it is"). It never blocks a
   password change, restore or new recovery phrase. A blob that cannot be READ refuses the rotation
-  with nothing changed. A database that will not open refuses.
+  with nothing changed.
+- A DAMAGED database (items.id=1028) is one that fails page authentication, or that SQLite calls
+  corrupt or not a database, AFTER stale sidecars are settled, while at least one other database (not
+  an empty file) opens under the old key. Busy, I/O and permission errors still refuse. None opening
+  refuses (DatabaseUnreadable). It is never written to: its item row gets the note DAMAGED, and after
+  promotion (before finish, so resume completes it) it is renamed `<name>.damaged-e<old epoch>` with
+  its sidecars, which the inventory ignores. No old key is kept, so it can never be opened again.
+- A restore sets damaged databases aside without asking, and so does a resume. A fresh password change
+  or new phrase changes nothing and answers `data_damaged` with the list and a token; the call repeated
+  with that token proceeds only if the list is still the same.
+- `quick_check` failing with every page authentic is NOT damage: re-keyed as usual, and not asked to
+  pass quick_check afterwards.
+- What was left behind is shown after sign-in until dismissed (user_key_rotation_items.notice_seen,
+  shared_052). The rows are the only record.
+- An empty replacement database must never permit more than the lost one did. Lost consents, limits
+  and provider choices make the app ask or refuse; every catalogued personal field defaults to omit;
+  a Persona with no registry entry reads as "protected". Check this for any new restricting setting
+  stored in a per-account or per-Persona database.
+- A recipient's view_cache.db set aside refills only when the sharer's content next changes (push is
+  hash-gated).
+- After a restore phrase has matched the stored recovery key and opened the seal, NOTHING is recorded
+  as a wrong guess.
+- A leaked migration_lock of this host and pid under another uuid is reclaimed at once. That is by
+  design and matters only where two app instances can share a pid (separate pid namespaces, as
+  Flatpak or Snap would give).
 - Rollback carries on past a file it cannot undo and reports the first failure at the end.
 
 ## The recovery key is proven before anything is sealed to it (items.id=1029, audit M-1)

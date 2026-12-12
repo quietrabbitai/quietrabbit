@@ -54,7 +54,9 @@ in the same tick and login pass, settles them (same section).
   field that a COMPLETED step used has changed or is gone. "Used" = a name in the disclosure buffer of a step in
   the restored task track, whether or not the step still declares it; the step re-run at resume (a parking
   snapshot, one with a purge_after, resumes AT its step; COND1-1: keyed on the snapshot, not the run's status,
-  so a resumed run that is interrupted and demoted to paused still re-runs it) is excluded. COND1-2: a parking
+  so a resumed run that is interrupted and demoted to paused still re-runs it) is excluded. That holds
+  only until the resumed step completes: execute() then checkpoints at once, not at the next periodic one
+  (items.id=1028, checkpoint_resumed_step). COND1-2: a parking
   snapshot whose extra_metadata carries promotion_review_pending = its action_id (a Gate 3 consent park AFTER
   the step was recorded) resumes AFTER that step: execute() first reviews the recorded output again
   (StepExecutor::review_recorded_step, the stored consent answers apply) and the step is not run or billed

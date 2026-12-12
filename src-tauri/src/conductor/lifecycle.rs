@@ -1977,6 +1977,10 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// rehydrate_focus_run from that marker; taken by execute(), which reviews the
     /// recorded output again before it runs the next step.
     pub(crate) promotion_review_pending: Option<String>,
+    /// items.id=1028 R1: set by rehydrate_focus_run when the run resumes AT a
+    /// parked step. execute() checkpoints as soon as a step completes, so that
+    /// the parking snapshot stops being the latest one.
+    checkpoint_resumed_step: bool,
     /// G1-1: the versioned bound names that were absent when this pass started
     /// (conductor::resume_pin, "PASS-START ABSENCE"). Set by the first
     /// seed_store_tokens of a pass, or by check_resume_pin from the snapshot of a
@@ -2071,6 +2075,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             resume_basis: None,
             resume_claimed: false,
             promotion_review_pending: None,
+            checkpoint_resumed_step: false,
             pass_start_absent: None,
             lease: None,
             plan_memory: None,
@@ -3594,7 +3599,12 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
 
             checkpoint_counter += 1;
-            if checkpoint_counter >= checkpoint_every && !self._checkpointing_suspended {
+            // items.id=1028 R1: the step a run was parked at is saved at once. An
+            // interruption would otherwise resume at it and run it a second time.
+            let resumed_step_done = std::mem::take(&mut self.checkpoint_resumed_step);
+            if (resumed_step_done || checkpoint_counter >= checkpoint_every)
+                && !self._checkpointing_suspended
+            {
                 if let Err(e) = self.write_checkpoint(&step.action_id).await {
                     log::warn!("lifecycle: periodic checkpoint write failed: {e}");
                 }
@@ -5890,6 +5900,7 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
                 resume_at_step,
             );
             run.promotion_review_pending = review_pending.then(|| action_id.clone());
+            run.checkpoint_resumed_step = resume_at_step;
             (task_track, shared_state, resume_at)
         }
         None => (TaskTrack::new(), SharedStateTrack::new(), 0),
@@ -9695,6 +9706,62 @@ mod tests {
         } else {
             std::env::remove_var("QR_DATA_ROOT");
         }
+    }
+
+    /// items.id=1028 R1: a resumed parked step is checkpointed as soon as it
+    /// completes, not at the next periodic one. Without that the latest snapshot
+    /// stays the parking one, and an app closed during the following step runs
+    /// the parked step (an external call, perhaps) a second time.
+    #[tokio::test]
+    async fn a_resumed_parked_step_is_checkpointed_as_soon_as_it_completes() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let saved_every = std::env::var("QR_CHECKPOINT_EVERY_N_STEPS").ok();
+        std::env::remove_var("QR_CHECKPOINT_EVERY_N_STEPS");
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let mut run =
+            rehydrate_after_checkpoint("awaiting_user", CheckpointPark::AwaitingUser).await;
+        assert_eq!(run.current_step, 0);
+
+        // The parked step completes and the app is closed before anything else
+        // finishes: a definition that ends at that step.
+        let mut def = single_tier3_step_focus_def();
+        def.steps = vec![hand_built_cb06_step()];
+        let parked_step = def.steps[0].action_id.clone();
+        run.focus_def = Some(def);
+        run.task_track
+            .as_mut()
+            .unwrap()
+            .add_step(draft_step("the assessed draft"));
+        run.execute().await.expect("execute must not error");
+
+        let mut conn = open_outputs_db(&run.user_id, &run.persona_id, RESUME_TEST_KEY_HEX)
+            .await
+            .unwrap();
+        let latest = sqlx::query(
+            "SELECT action_id, purge_after FROM focus_run_snapshots
+             WHERE focus_run_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(run.focus_run_id.as_deref().unwrap())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let action_id: String = latest.try_get("action_id").unwrap();
+        let parked: Option<String> = latest.try_get("purge_after").unwrap();
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+        if let Some(v) = saved_every {
+            std::env::set_var("QR_CHECKPOINT_EVERY_N_STEPS", v);
+        }
+
+        assert_eq!(action_id, parked_step, "the next resume goes on after it");
+        assert_eq!(parked, None, "a snapshot of a running run");
     }
 
     /// COND1-1 (and the consequence of COND1-2 part b): a run whose status says

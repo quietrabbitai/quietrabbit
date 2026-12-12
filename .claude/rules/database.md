@@ -21,7 +21,9 @@ encrypted connections doesn't apply here. The real reason not to pool is
 security-boundary lifetime: a pooled connection stays unlocked past
 KeyRegistry's clear() at logout/idle-timeout, silently extending decrypted
 access beyond the window that boundary exists to enforce. shared.db is the
-one exception — genuinely unencrypted, pooled via items.id=483.
+one exception — genuinely unencrypted, pooled via items.id=483. Build that pool with
+providers::utils::shared_pool_options(): a connection given back inside a transaction is closed, not
+reused (after a failed rollback it would hold the write lock and lose later commits; items.id=1028).
 SQLCipher linkage: libsqlite3-sys sqlcipher feature (D6-346).
 Dropping a sqlx connection does not close it before the next statement runs
 (its worker thread closes it later): close() it first when the next step needs
@@ -58,8 +60,10 @@ build can be bound to one at load time.
 - A leaked migration_lock is reclaimed at once when its holder is known to be gone (this process
   while it holds the file's path_lock, an earlier process with this pid, a dead pid on this host);
   another host or a running pid keeps the 300 s age rule (lock_holder_is_gone).
-- A full integrity check marks a file checked only when it returned ok. A failed file gets the check
+- A full integrity check marks a file checked only when it returned ok. The entry is for that file
+  (path and file identity), so a file put in its place is checked again. A failed file gets the check
   again on every open; a check that errored records nothing.
+- The lock identity "host:pid:uuid" is built once per process, so a host rename does not change it.
 - Each migration step's SAVEPOINT starts with a no-op write to the migration_lock row, so the write
   lock is taken by the first statement and busy_timeout applies (a read upgraded to a write fails at
   once).
@@ -74,8 +78,9 @@ build can be bound to one at load time.
   starts and when it ends (ForgetMigratedFiles). A future import that replaces files must call
   forget_migrated_files_of_user too.
 - epoch_guard::ensure_current reads through the shared.db pool main.rs registers
-  (register_shared_pool). With no pool for this data root, or none idle, it opens its own read-only
-  connection, so it never waits on the pool.
+  (register_shared_pool). With no pool for this data root, or no connection free now (try_acquire:
+  an idle one may be promised to a queued caller), it opens its own read-only connection, so it never
+  waits on the pool.
 
 ## Schema Authoring Rule
 Do not use semicolons inside string literals in .sql files.
