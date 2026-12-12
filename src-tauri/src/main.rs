@@ -327,6 +327,29 @@ async fn async_main() {
                     .clone();
                 app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
                     .on_key_leave(move |left| challenges.clear_user(&left.user_id));
+                // Efficiency review item 5: nor do the local models' loaded
+                // contexts (the KV cache holding the last prompts). Ollama
+                // keeps a model loaded for 5 minutes after its last use; this
+                // unloads them at once. The observer may not block, so the
+                // requests run on a task.
+                let unload_handle = app.handle().clone();
+                app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
+                    .on_key_leave(move |left| {
+                        let handle = unload_handle.clone();
+                        let user_id = left.user_id.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let keys = handle.state::<quietrabbit_lib::auth::registry::KeyRegistry>();
+                            let unloaded = handle
+                                .state::<OllamaClient>()
+                                .unload_when_key_left(
+                                    &keys,
+                                    &user_id,
+                                    std::time::Duration::from_secs(2),
+                                )
+                                .await;
+                            log::info!("main: key left, {unloaded} local model unload(s) sent");
+                        });
+                    });
             }
             // items.id=630: data-key rotation progress goes to the webview on
             // the shared task-progress event (kind key_rotation).
@@ -1364,6 +1387,30 @@ mod tests {
             !production.contains("std::fs::create_dir_all(&dir)"),
             "the data root must not be made with a bare create_dir_all"
         );
+    }
+
+    /// Efficiency review item 5: a lock, a logout or a change of account
+    /// unloads the local models through a key-leave observer that hands the
+    /// requests to a task. Textual; ollama_client's
+    /// unload_loaded_models tests check what is sent.
+    #[test]
+    fn a_key_leaving_unloads_the_local_models() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let hook = production
+            .find(".on_key_leave(move |left| {\n                        let handle = unload_handle")
+            .expect("main.rs no longer registers the unload observer");
+        let rest = &production[hook..];
+        let spawn = rest
+            .find("tauri::async_runtime::spawn(async move {")
+            .expect("the unload must run on a task");
+        let unload = rest
+            .find(".unload_when_key_left(")
+            .expect("the observer no longer unloads the models");
+        assert!(spawn < unload);
     }
 
     /// items.id=1001: the SQLCipher check runs once the CEF helper processes

@@ -49,6 +49,8 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::auth::registry::KeyRegistry;
+use crate::auth::writer_gate;
 use crate::conductor::failure::ConductorError;
 use crate::providers::types::{
     ChatMessage, ContextWindowStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest,
@@ -769,6 +771,105 @@ impl OllamaClient {
                 Err(OllamaModelError::UnexpectedStatus { status, body })
             }
         }
+    }
+
+    /// Efficiency review item 5: unload every model the sidecar holds in
+    /// memory, so the last account's prompt context (the KV cache) does not
+    /// stay in RAM after a lock, a logout or a change of account. Ollama's
+    /// default keeps a model loaded for 5 minutes after its last use.
+    ///
+    /// Lists the loaded models (`/api/ps`) and sends each one a request with
+    /// `keep_alive: 0`, which Ollama documents as "unload now". Returns how
+    /// many models were asked to unload. Best effort: a failure is logged and
+    /// skipped, never retried; an untrusted sidecar is not contacted.
+    pub async fn unload_loaded_models(&self) -> usize {
+        if !sidecar_trusted() {
+            return 0;
+        }
+        let url = format!("{}/api/ps", base_url());
+        let names: Vec<String> = match self.health_client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(body) => body
+                        .get("models")
+                        .and_then(|m| m.as_array())
+                        .map(|models| {
+                            models
+                                .iter()
+                                .filter_map(|m| {
+                                    m.get("name")
+                                        .or_else(|| m.get("model"))
+                                        .and_then(|n| n.as_str())
+                                        .map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    Err(e) => {
+                        log::warn!("[ollama] unload: could not read the loaded-model list: {e}");
+                        return 0;
+                    }
+                }
+            }
+            Ok(resp) => {
+                log::warn!("[ollama] unload: /api/ps answered {}", resp.status());
+                return 0;
+            }
+            Err(e) => {
+                log::warn!("[ollama] unload: could not list loaded models: {e}");
+                return 0;
+            }
+        };
+
+        let url = format!("{}/api/generate", base_url());
+        let mut unloaded = 0;
+        for name in names {
+            let sent = self
+                .health_client
+                .post(&url)
+                .json(&serde_json::json!({ "model": name, "keep_alive": 0 }))
+                .send()
+                .await;
+            match sent {
+                Ok(resp) if resp.status().is_success() => unloaded += 1,
+                Ok(resp) => log::warn!("[ollama] unload of {name}: {}", resp.status()),
+                Err(e) => log::warn!("[ollama] unload of {name} failed: {e}"),
+            }
+        }
+        unloaded
+    }
+
+    /// What main.rs runs when `user_id`'s key leaves: unload now, and again
+    /// once the account's running work has ended.
+    ///
+    /// An idle lock lets a run finish (items.id=576). Ollama does not cut off
+    /// the answer in progress, but the run's next step can load the model
+    /// again, which then stays for Ollama's default 5 minutes with that run's
+    /// context. The second unload is skipped when the same account is signed
+    /// in again (which a lock allows while old work still runs): the models
+    /// are in use by their owner, and the next lock or sign-out unloads them.
+    pub async fn unload_when_key_left(
+        &self,
+        key_registry: &KeyRegistry,
+        user_id: &str,
+        poll: Duration,
+    ) -> usize {
+        let mut unloaded = self.unload_loaded_models().await;
+        if writer_gate::live_leases(user_id) == 0 {
+            return unloaded;
+        }
+        loop {
+            tokio::time::sleep(poll).await;
+            let signed_in_again = key_registry.with_key(|k| k.user_id == user_id).await;
+            if signed_in_again == Some(true) {
+                return unloaded;
+            }
+            if writer_gate::live_leases(user_id) == 0 {
+                break;
+            }
+        }
+        unloaded += self.unload_loaded_models().await;
+        unloaded
     }
 }
 
@@ -1722,5 +1823,143 @@ mod tests {
             helper.contains("redirect(reqwest::redirect::Policy::none())"),
             "the helper must refuse redirects"
         );
+    }
+
+    // -- Efficiency 5: unload models when the key leaves ----------------------
+
+    /// A sidecar stand-in that lists two loaded models on /api/ps and records
+    /// the body of every other request.
+    fn ps_listener() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if request.starts_with("GET /api/ps") {
+                    r#"{"models":[{"name":"chat-model:8b","model":"chat-model:8b"},{"name":"ocr-model:3b","model":"ocr-model:3b"}]}"#.to_owned()
+                } else {
+                    record.lock().unwrap().push(request);
+                    r#"{"done":true}"#.to_owned()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn unload_loaded_models_sends_keep_alive_zero_for_each_loaded_model() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let (port, seen) = ps_listener();
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+
+        let unloaded = OllamaClient::new().unload_loaded_models().await;
+
+        assert_eq!(unloaded, 2);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            2,
+            "one unload request per loaded model: {seen:?}"
+        );
+        for model in ["chat-model:8b", "ocr-model:3b"] {
+            let request = seen
+                .iter()
+                .find(|r| r.contains(model))
+                .unwrap_or_else(|| panic!("no unload request for {model}: {seen:?}"));
+            assert!(request.starts_with("POST /api/generate"), "{request}");
+            let body: serde_json::Value =
+                serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body["keep_alive"], serde_json::json!(0));
+            assert_eq!(body["model"], serde_json::json!(model));
+            assert!(body.get("prompt").is_none(), "an unload sends no prompt");
+        }
+    }
+
+    async fn sign_in(registry: &KeyRegistry, user_id: &str) {
+        registry
+            .replace(crate::auth::registry::UnlockedKey {
+                user_id: user_id.to_owned(),
+                data_key: [1u8; crate::auth::kdf::MASTER_KEY_LEN],
+                key_epoch: 1,
+                sharing_private_key: [2u8; 32],
+                unlocked_at: crate::providers::utils::now(),
+            })
+            .await;
+    }
+
+    /// Waits until the stand-in has recorded `count` unload requests.
+    async fn wait_for_requests(seen: &std::sync::Mutex<Vec<String>>, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while seen.lock().unwrap().len() < count {
+            assert!(std::time::Instant::now() < deadline, "no unload request");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Runs unload_when_key_left for an account with one run still going and
+    /// ends that run after the first unload, with `before_end` in between.
+    /// Returns how many unload requests were sent in all (two models each).
+    async fn unloads_around_a_running_run(user_id: &str, signs_in_again: bool) -> usize {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let (port, seen) = ps_listener();
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+        let registry = KeyRegistry::default();
+        let run = writer_gate::acquire(user_id, writer_gate::Kind::FocusRun).unwrap();
+
+        let client = OllamaClient::new();
+        let unload = client.unload_when_key_left(&registry, user_id, Duration::from_millis(10));
+        let then_end_the_run = async {
+            wait_for_requests(&seen, 2).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(seen.lock().unwrap().len(), 2, "nothing more while it runs");
+            if signs_in_again {
+                sign_in(&registry, user_id).await;
+            }
+            drop(run);
+        };
+        tokio::join!(unload, then_end_the_run);
+        let sent = seen.lock().unwrap().len();
+        sent
+    }
+
+    #[tokio::test]
+    async fn the_models_are_unloaded_again_when_work_that_outlived_the_key_ends() {
+        assert_eq!(
+            unloads_around_a_running_run("unload-after-run", false).await,
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn no_second_unload_when_the_same_account_is_signed_in_again() {
+        assert_eq!(
+            unloads_around_a_running_run("unload-signed-in", true).await,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn unload_loaded_models_does_not_contact_an_untrusted_sidecar() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+        let (port, seen) = ps_listener();
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+        assert_eq!(OllamaClient::new().unload_loaded_models().await, 0);
+        assert!(seen.lock().unwrap().is_empty());
     }
 }
