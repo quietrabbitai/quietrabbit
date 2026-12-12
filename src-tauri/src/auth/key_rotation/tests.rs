@@ -2406,6 +2406,61 @@ fn encode_hex_is_what_the_stores_use() {
 // This fixture never signs in, so no background task takes a writer lease.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// AUTH-2: an orphan `vN.enc.tmp` (no blob beside it) left by an interrupted
+// import must not block a rotation or a resume.
+// ---------------------------------------------------------------------------
+
+fn orphan_tmp_path(fx: &Fixture) -> PathBuf {
+    fx.user_dir.join(format!(
+        "personas/{PERSONA}/ingested_documents/out-9/v1.enc.tmp"
+    ))
+}
+
+fn plant_orphan_tmp(fx: &Fixture) -> PathBuf {
+    let orphan = orphan_tmp_path(fx);
+    std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+    std::fs::write(&orphan, b"an import that died before its rename").unwrap();
+    orphan
+}
+
+#[tokio::test]
+async fn an_orphan_tmp_with_no_blob_does_not_block_a_rotation() {
+    let fx = Fixture::new().await;
+    let orphan = plant_orphan_tmp(&fx);
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert!(!orphan.exists(), "the orphan .tmp was cleared");
+}
+
+#[tokio::test]
+async fn an_orphan_tmp_with_no_blob_does_not_block_a_resume() {
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(FaultPoint::AfterStage, Fixture::change_password())
+        .await
+        .unwrap_err();
+    let orphan = plant_orphan_tmp(&fx);
+    let ResumeOutcome::Completed(outcome) = fx.resume_with_new_password().await.unwrap() else {
+        panic!("expected completion");
+    };
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert!(!orphan.exists(), "the orphan .tmp was cleared");
+}
+
+#[tokio::test]
+async fn an_orphan_tmp_with_no_blob_does_not_block_a_restore() {
+    let fx = Fixture::new().await;
+    let orphan = plant_orphan_tmp(&fx);
+    let outcome = fx
+        .rotate(RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+        })
+        .await
+        .unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert!(!orphan.exists(), "the orphan .tmp was cleared");
+}
+
 mod moving_day_records {
     use super::*;
     use crate::auth::key_rotation_io::DbTarget;

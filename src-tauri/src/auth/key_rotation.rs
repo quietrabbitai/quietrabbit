@@ -825,6 +825,8 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
     )
     .await?;
 
+    clear_stale_tmp(run).await?;
+
     let mut done = run.bytes_in_state(RotationState::Committed);
     for (n, item) in run.items.iter().enumerate() {
         if item.state == RotationState::Committed {
@@ -886,6 +888,30 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
     recheck_inventory(run).await?;
     #[cfg(test)]
     run.env.fault(FaultPoint::AfterAllItems)?;
+    Ok(())
+}
+
+/// Delete every `vN.enc.tmp` in the account before the forward pass (AUTH-2).
+/// A `.tmp` is what write_file_atomic leaves when a write dies before its
+/// rename: never a committed file, and it holds old-key ciphertext or a
+/// partial write. move_item clears one beside a blob it moves, but an orphan
+/// with no blob beside it (an import that died before its first rename) was
+/// never cleared and made recheck_inventory fail, so every rotation rolled
+/// back and a resume or a restore could not finish. This runs with the
+/// rotating flag held and no writer lease (run_rotation and resume_rotation
+/// check both), so no write is in flight; a `.tmp` that appears after this
+/// still fails recheck_inventory as before.
+async fn clear_stale_tmp(run: &Run<'_>) -> Result<(), RotationError> {
+    let inv = io::inventory(&run.env.user_dir).await?;
+    for tmp in &inv.stale_tmp {
+        io::remove_if_exists(tmp)?;
+    }
+    if !inv.stale_tmp.is_empty() {
+        log::info!(
+            "key_rotation: cleared {} interrupted write(s) before re-keying",
+            inv.stale_tmp.len()
+        );
+    }
     Ok(())
 }
 
