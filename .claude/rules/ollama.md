@@ -178,3 +178,16 @@ record is kept apart from the first's (neither is signalled).
 An answer with done_reason "length" (stopped at num_predict or the context window) is
 CompletionStatus::Truncated on /api/generate and /api/chat, never Complete. The Writing Assistant
 draft guard reads it (writing-assistant rules).
+
+## Loopback clients (items.id=1029, audit M-4)
+Every reqwest client aimed at the sidecar is built by ollama_client::loopback_client_builder()
+(no_proxy, no redirects): reqwest applies HTTP_PROXY and the system proxy to 127.0.0.1 too. A scan
+test allows no other Client::builder() in ollama_client.rs or ollama_sidecar.rs.
+
+## Unload when the key leaves (items.id=1029)
+- A key-leave observer (main.rs) runs unload_when_key_left on a task: keep_alive 0 for each model in
+  /api/ps, then, if the account still has writer leases (an idle lock lets runs finish), again once
+  they are gone, unless the same account has signed in again.
+- On the pinned 0.40.19 (checked live, Linux, Vulkan): keep_alive 0 during a generation returns at
+  once, the generation completes, then the model unloads. A later request with no keep_alive loads it
+  again for the default 5 minutes. Re-check on a pin bump.

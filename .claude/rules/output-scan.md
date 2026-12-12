@@ -145,3 +145,9 @@ stops if all content kept private").
       park and is asked again (errs toward asking).
   (e) Not verified: a full Step 13 resume against the real filter (needs the running app; no
       shipped Focus reaches it), Windows and macOS.
+
+## Gate 3 with no Privacy Filter in a release build (items.id=618, 1029)
+Check 1b blocks when the content leaves the device: target_tier >= 2 OR destination risk >= 2
+(gate3::leaves_the_device). The chat copy review is target tier 1, destination risk 3. Its release
+tests are compiled only without the filter, so CI's release job (which links it) never runs them:
+QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 cargo test --release --lib -- release_

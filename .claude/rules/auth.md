@@ -41,3 +41,18 @@ paths:
   password change, restore or new recovery phrase. A blob that cannot be READ refuses the rotation
   with nothing changed. A database that will not open refuses.
 - Rollback carries on past a file it cannot undo and reports the first failure at the end.
+
+## The recovery key is proven before anything is sealed to it (items.id=1029, audit M-1)
+shared.db is plaintext and writable by anything running as the user.
+- shared_051: recovery_key_mac_hex (live) and staged_recovery_key_mac_hex, an HKDF MAC of the
+  recovery public key under the data key, bound to user, epoch and format version (data_key.rs).
+- Password change: the live MAC must verify under the old data key, else
+  KeyRotationError::RecoveryKeyUnverified, nothing changed. An account from before shared_051 has
+  none and must create a new recovery phrase (or restore) first. Never write a MAC at unlock for
+  whatever key is stored: that would vouch for a planted one.
+- Restore: the stored key must equal the one derived from the typed phrase
+  (RotationRequest::Restore.recovery_public_key); the MAC is not consulted, and a fresh one is staged.
+- New phrase: the key comes from the new words.
+- The staged MAC is checked before promotion; the read-back checks the live one. A rotation that
+  staged none (promoted before shared_051) owes none, or it could never finish.
+- sharing_keypair envelopes refuse a low-order recipient or ephemeral key (was_contributory).

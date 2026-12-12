@@ -1198,6 +1198,34 @@ async fn async_main() {
                 });
             });
 
+            // Efficiency review item 6: fold shared.db's WAL back and truncate
+            // it, so rows deleted this session do not stay readable in
+            // shared.db-wal. The _exit below closes no connection, so SQLite
+            // would leave the WAL as it is. Best effort, and bounded so a busy
+            // pool cannot hold the exit up; absent when startup stopped
+            // before the pool was built.
+            if let Some(pool) = app_handle.try_state::<sqlx::SqlitePool>() {
+                let pool = pool.inner().clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let truncate =
+                            quietrabbit_lib::providers::utils::truncate_shared_db_wal(&pool);
+                        match tokio::time::timeout(std::time::Duration::from_secs(1), truncate)
+                            .await
+                        {
+                            Ok(Ok(true)) => {
+                                log::info!("main: RunEvent::Exit — shared.db WAL truncated")
+                            }
+                            Ok(Ok(false)) => {
+                                log::warn!("main: shared.db WAL not truncated: database busy")
+                            }
+                            Ok(Err(e)) => log::warn!("main: shared.db WAL truncate failed: {e}"),
+                            Err(_) => log::warn!("main: shared.db WAL truncate timed out"),
+                        }
+                    });
+                });
+            }
+
             // items.id=315: crash-on-quit segfault. tao's own event loop
             // calls std::process::exit() unconditionally right after this
             // closure returns from RunEvent::Exit (Rust destructors never
@@ -1411,6 +1439,27 @@ mod tests {
             .find(".unload_when_key_left(")
             .expect("the observer no longer unloads the models");
         assert!(spawn < unload);
+    }
+
+    /// Efficiency review item 6: the exit handler truncates shared.db's WAL
+    /// after the sidecar stop and before the _exit that closes nothing.
+    /// Textual; providers::utils tests check what the truncate does.
+    #[test]
+    fn the_exit_handler_truncates_the_shared_db_wal_before_exiting() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+        let stop = at("stopping Ollama sidecar synchronously");
+        let truncate = at("providers::utils::truncate_shared_db_wal(&pool)");
+        let exit = at("libc::_exit(0);");
+        assert!(stop < truncate && truncate < exit);
     }
 
     /// items.id=1001: the SQLCipher check runs once the CEF helper processes
