@@ -1076,6 +1076,11 @@ mod tests {
                 .unwrap();
         }
 
+        // Efficiency 1 Fix A: this process already migrated the file, so the next open
+        // would skip it; the test changed the file behind the open's back.
+        crate::persistence::migrations::forget_migrated_for_test(&get_integration_keys_db_path(
+            user_id,
+        ));
         let found = get_active_key(user_id, TEST_KEY_HEX, "openai", "api_key", None).await;
 
         let mut conn = crate::providers::utils::connect_options_encrypted(

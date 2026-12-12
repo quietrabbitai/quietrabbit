@@ -425,6 +425,7 @@ mod tests {
             routing_tier_used: 2,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         t
     }

@@ -51,6 +51,14 @@ one-document raise are built, audited and read, but can send nothing out until 9
   revise pass carries the draft in and out, about 15.6 KB at an ESTIMATED 4 bytes per token.
   artifact_append past the cap publishes too_long and a reply says so; an artifact_put over it fails
   the pass closed.
+- OUTPUT ROOM AND CUT REPLIES (G1-2): a model row that rewrites a document names it in its
+  requirement (ModelRequirement.rewrites: cb-14 its draft_var, cb-13 apply its input_var). The
+  executor grows that row's num_predict to the document's estimated tokens plus the row's own budget,
+  capped by what the window has left after the prompt, never below the row's budget
+  (executor::output_budget). A reply the provider stopped at the limit is Truncated (NET-9) and its
+  TaskStep is marked truncated (kept through checkpoints). While any reply in the pass is marked, an
+  artifact_put to working_draft or an artifact_append writes nothing (lifecycle::
+  cut_reply_keeps_the_draft): the last whole draft stays. The rule is pass-wide.
 - DOCUMENT SESSIONS (outputs_020.sql, document_session_store.rs): one row per chat and Focus:
   document_type, document_privacy_flag (general, personal, medical, financial, legal; a closed enum,
   no CHECK), raised_ceiling and consent_audit_id; no content column. set_privacy_flag is latch-gated

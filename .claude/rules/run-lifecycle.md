@@ -52,8 +52,15 @@ in the same tick and login pass, settles them (same section).
 - RESUME STALENESS (conductor/resume_staleness.rs, pure `check`). rehydrate_focus_run reads the snapshot's
   personal_context_manifest and compares field_hashes ONLY with the fresh PersonalTrack. A resume is STALE when a
   field that a COMPLETED step used has changed or is gone. "Used" = a name in the disclosure buffer of a step in
-  the restored task track, whether or not the step still declares it; the step re-run at resume (awaiting_user
-  and awaiting_schedule resume AT the checkpointed step) is excluded. A field only in the fresh track (added) is
+  the restored task track, whether or not the step still declares it; the step re-run at resume (a parking
+  snapshot, one with a purge_after, resumes AT its step; COND1-1: keyed on the snapshot, not the run's status,
+  so a resumed run that is interrupted and demoted to paused still re-runs it) is excluded. COND1-2: a parking
+  snapshot whose extra_metadata carries promotion_review_pending = its action_id (a Gate 3 consent park AFTER
+  the step was recorded) resumes AFTER that step: execute() first reviews the recorded output again
+  (StepExecutor::review_recorded_step, the stored consent answers apply) and the step is not run or billed
+  again, so no step is excluded. That marker exists only in the snapshot, so when the consent park's
+  snapshot cannot be written (after retries, or checkpointing suspended) the run ends as failed with
+  nothing to resume (lifecycle::end_unsaved_review); other parks keep their memory-only fallback. A field only in the fresh track (added) is
   not stale. A NULL, blank or hash-less manifest means no check; an unparseable non-empty manifest (or one that is
   not a JSON object) fails CLOSED. PersonalContextManifest::matches() is NOT used (it also compares
   source_versions, which a .focus edit or app update would change) and has no caller outside its own tests.
@@ -160,7 +167,19 @@ is deferred. The byte cap on the chat history window is not built and stays defe
   LifecycleError::ResumeStoreChanged on a changed version, an id that does not verify, the unreadable
   marker, metadata that does not parse, or pinned versions with no chat. The ids are restored only when
   every check passes. The shared helper cancels with "saved chat state changed while waiting".
+  G2-3: a store that cannot be OPENED OR READ NOW (a lock, a failed read) is not a change: personal.db's
+  open, the version and device-seed reads and a published id's store read give
+  LifecycleError::ResumeStoreUnreadable, which cancel_stale_resume ignores, so the run stays parked and
+  the next resume (or sweep tick) tries again. verify_published is Ok(false) only for an id that is not
+  there, Err for a read error. A pinned name that is not a versioned name is still a change.
   Re-entry with writer rows is tested (lifecycle.rs reentry_with_writer_rows).
+  G1-1: a STATUS WORD (brief_put's brief_state, artifact_append's append_state) is not an id. It goes in
+  its own `status` map (resume_pin::split_published), is not verified, and is restored only when the
+  publishing row is one of those two ops and the word one it publishes (else ResumeStoreChanged). The
+  checkpoint also records `pass_start_absent`, the versioned names absent when the pass started (set by
+  its first seed_store_tokens, FocusRun.pass_start_absent); a resumed pass removes them from its seeds
+  again, so a guard like brief_reply's "content_brief absent" holds as it did. A name present at pass
+  start that the pass rewrote is not restored (high mode's artifact_append only).
 - THE ARCHIVE HOOK (stage 6, persistence/chat_clear.rs). archive_chat archives the chat, then calls
   clear_chat(context_key) best effort (a failure is logged; the archive stands) and PlanMemory::clear_chat.
   In ONE BEGIN IMMEDIATE transaction: the chat's PARKED runs are cancelled through the guarded cancel

@@ -41,6 +41,7 @@ pub(crate) fn requirement(
             destinations: destinations.to_vec(),
         },
         class_preference: None,
+        rewrites: None,
     }
 }
 

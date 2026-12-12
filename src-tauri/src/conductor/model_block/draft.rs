@@ -141,6 +141,7 @@ pub(crate) fn expand(
             params: t.params.draft,
             length,
             required: vec![spec.brief_var.clone()],
+            rewrites: None,
         },
     )
 }

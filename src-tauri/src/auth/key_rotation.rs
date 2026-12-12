@@ -825,6 +825,8 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
     )
     .await?;
 
+    clear_stale_tmp(run).await?;
+
     let mut done = run.bytes_in_state(RotationState::Committed);
     for (n, item) in run.items.iter().enumerate() {
         if item.state == RotationState::Committed {
@@ -850,16 +852,27 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
             false,
         )
         .await;
+        let mut note = None;
         if let Err(e) = moved {
-            let _ = user_store::set_rotation_item_state(
-                pool,
-                &run.rotation_id,
-                &item.rel_path,
-                RotationState::Failed,
-                Some(&e.to_string()),
-            )
-            .await;
-            return Err(e);
+            if is_file_failure(&e) && blob_opens_under_neither(run, item).await {
+                // AUTH-3: a damaged document must not block a password change,
+                // a restore or a new recovery phrase. No key opens it, so it
+                // stays byte-identical, the row says so, and the rest goes on.
+                log::warn!(
+                    "key_rotation: a document opens under neither key and was left as it is"
+                );
+                note = Some(OPENS_UNDER_NEITHER);
+            } else {
+                let _ = user_store::set_rotation_item_state(
+                    pool,
+                    &run.rotation_id,
+                    &item.rel_path,
+                    RotationState::Failed,
+                    Some(&e.to_string()),
+                )
+                .await;
+                return Err(e);
+            }
         }
         #[cfg(test)]
         run.env.fault(FaultPoint::AfterItemRekeyBeforeRow(n))?;
@@ -868,7 +881,7 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
             &run.rotation_id,
             &item.rel_path,
             RotationState::Committed,
-            None,
+            note,
         )
         .await?;
         done += item.bytes;
@@ -886,6 +899,30 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
     recheck_inventory(run).await?;
     #[cfg(test)]
     run.env.fault(FaultPoint::AfterAllItems)?;
+    Ok(())
+}
+
+/// Delete every `vN.enc.tmp` in the account before the forward pass (AUTH-2).
+/// A `.tmp` is what write_file_atomic leaves when a write dies before its
+/// rename: never a committed file, and it holds old-key ciphertext or a
+/// partial write. move_item clears one beside a blob it moves, but an orphan
+/// with no blob beside it (an import that died before its first rename) was
+/// never cleared and made recheck_inventory fail, so every rotation rolled
+/// back and a resume or a restore could not finish. This runs with the
+/// rotating flag held and no writer lease (run_rotation and resume_rotation
+/// check both), so no write is in flight; a `.tmp` that appears after this
+/// still fails recheck_inventory as before.
+async fn clear_stale_tmp(run: &Run<'_>) -> Result<(), RotationError> {
+    let inv = io::inventory(&run.env.user_dir).await?;
+    for tmp in &inv.stale_tmp {
+        io::remove_if_exists(tmp)?;
+    }
+    if !inv.stale_tmp.is_empty() {
+        log::info!(
+            "key_rotation: cleared {} interrupted write(s) before re-keying",
+            inv.stale_tmp.len()
+        );
+    }
     Ok(())
 }
 
@@ -920,6 +957,53 @@ async fn recheck_inventory(run: &Run<'_>) -> Result<(), RotationError> {
     Ok(())
 }
 
+/// The item row's note for a document that no key opens (AUTH-3).
+const OPENS_UNDER_NEITHER: &str = "opens under neither key; left as it is";
+
+/// A failure that belongs to one file (it could not be read, moved, or its
+/// sidecars cleared), as opposed to one that ends the whole rotation (the
+/// account changed under it, the store failed, a simulated crash).
+fn is_file_failure(e: &RotationError) -> bool {
+    matches!(
+        e,
+        RotationError::Item { .. }
+            | RotationError::Busy { .. }
+            | RotationError::LeftoverSidecar { .. }
+            | RotationError::Io(_)
+    )
+}
+
+/// Whether `item` is a blob that is present and opens under neither the old
+/// nor the new key (AUTH-3). Any doubt (not a blob, missing, a read error) is
+/// false, so the caller treats it as an ordinary failure.
+async fn blob_opens_under_neither(run: &Run<'_>, item: &RotationItem) -> bool {
+    let Some(ItemTarget::Blob(b)) = io::target_for_rel_path(&item.rel_path) else {
+        return false;
+    };
+    let abs = run.abs(item);
+    if !abs.is_file() {
+        return false;
+    }
+    let keys: [(&[u8; kdf::MASTER_KEY_LEN], u64); 2] =
+        [(&run.old_dek, run.from_epoch), (&run.new_dek, run.to_epoch)];
+    for (dek, epoch) in keys {
+        let opens = ingest_blob::blob_opens_under(
+            &abs,
+            run.env.user_id,
+            &b.persona_id,
+            &b.output_id,
+            b.version,
+            dek,
+            epoch,
+        )
+        .await;
+        if !matches!(opens, Ok(false)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Undo every item back to the old key, then clear the rotation.
 async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
     let pool = run.env.pool;
@@ -937,6 +1021,7 @@ async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
     // `RolledBack` is only written after the move succeeded; any other state,
     // `Failed` included, is walked again.
     let mut done = run.bytes_in_state(RotationState::RolledBack);
+    let mut first_failure: Option<RotationError> = None;
     // Newest first: the reverse of the order they were moved.
     for (n, item) in run.items.iter().enumerate().rev() {
         if item.state == RotationState::RolledBack {
@@ -963,6 +1048,38 @@ async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
                 )
                 .await?;
             }
+            Err(e) if is_file_failure(&e) && blob_opens_under_neither(run, item).await => {
+                // AUTH-3: a blob that opens under neither key cannot be
+                // helped by any key, now or on a later resume. Left as it
+                // is, so the rest of the account goes back to the old key
+                // instead of the whole rollback stopping here for good.
+                log::warn!(
+                    "key_rotation: a document opens under neither key and was left as it is during the rollback"
+                );
+                user_store::set_rotation_item_state(
+                    pool,
+                    &run.rotation_id,
+                    &item.rel_path,
+                    RotationState::RolledBack,
+                    Some(OPENS_UNDER_NEITHER),
+                )
+                .await?;
+            }
+            Err(e) if is_file_failure(&e) => {
+                // One file that cannot be undone now must not keep every
+                // other file (the databases come last) on the new key: carry
+                // on, and report the first failure once the walk is done.
+                let _ = user_store::set_rotation_item_state(
+                    pool,
+                    &run.rotation_id,
+                    &item.rel_path,
+                    RotationState::Failed,
+                    Some(&e.to_string()),
+                )
+                .await;
+                first_failure.get_or_insert(e);
+                continue;
+            }
             Err(e) => {
                 let _ = user_store::set_rotation_item_state(
                     pool,
@@ -980,6 +1097,11 @@ async fn roll_back(run: &Run<'_>, cause: &str) -> Result<(), RotationError> {
         run.env.fault(FaultPoint::RollbackAfterItem(n))?;
         #[cfg(not(test))]
         let _ = n;
+    }
+    if let Some(e) = first_failure {
+        // The rotation stays pending in the rollback direction; a later
+        // resume or cancel walks only the items not yet RolledBack.
+        return Err(e);
     }
     user_store::abort_rotation(
         pool,
@@ -1233,6 +1355,35 @@ async fn preflight(
                 .await
                 .map_err(|e| unreadable(e.to_string()))?;
         }
+        // AUTH-3: read every blob under the OLD key. One that cannot be READ
+        // refuses the rotation with nothing changed: that may pass. One that
+        // reads and does not open is damaged for good, and must not block a
+        // password change, a restore or a new recovery phrase: the forward
+        // pass leaves it as it is.
+        if let ItemTarget::Blob(b) = &item.target {
+            let opens = ingest_blob::blob_opens_under(
+                &item.abs_path,
+                env.user_id,
+                &b.persona_id,
+                &b.output_id,
+                b.version,
+                old_dek,
+                from_epoch,
+            )
+            .await;
+            match opens {
+                Ok(true) => {}
+                Ok(false) => log::warn!(
+                    "key_rotation: a document does not open with the current key and will be left as it is"
+                ),
+                Err(e) => {
+                    return Err(RotationError::DatabaseUnreadable {
+                        rel_path: item.rel_path.clone(),
+                        detail: e.to_string(),
+                    })
+                }
+            }
+        }
     }
 
     let largest = inv.required_free_space();
@@ -1436,6 +1587,9 @@ pub async fn run_rotation(
     }
     let _guard =
         epoch_guard::begin_rotation(env.user_id).map_err(|_| RotationError::RotationInProgress)?;
+    // Efficiency 1 Fix A: every file of this user is migrated again on its next open
+    // after the rotation (forgotten now and when this returns).
+    let _forget = crate::persistence::migrations::ForgetMigratedFiles::for_user(env.user_id);
     check_no_writers(env)?;
 
     let kind = request.kind();
@@ -1804,6 +1958,9 @@ pub async fn resume_rotation(
 ) -> Result<ResumeOutcome, RotationError> {
     let _guard =
         epoch_guard::begin_rotation(env.user_id).map_err(|_| RotationError::RotationInProgress)?;
+    // Efficiency 1 Fix A: every file of this user is migrated again on its next open
+    // after the rotation (forgotten now and when this returns).
+    let _forget = crate::persistence::migrations::ForgetMigratedFiles::for_user(env.user_id);
     check_no_writers(env)?;
     let run = load_run_reported(env, pending, new_dek, Phase::Resuming).await?;
     // A resume starts where the run it continues will (a promoted forward one
@@ -1901,6 +2058,9 @@ pub async fn cancel_rotation(
     }
     let _guard =
         epoch_guard::begin_rotation(env.user_id).map_err(|_| RotationError::RotationInProgress)?;
+    // Efficiency 1 Fix A: every file of this user is migrated again on its next open
+    // after the rotation (forgotten now and when this returns).
+    let _forget = crate::persistence::migrations::ForgetMigratedFiles::for_user(env.user_id);
     check_no_writers(env)?;
     let run = load_run_reported(env, pending, new_dek, Phase::RollingBack).await?;
     finish_rollback(&run, "cancelled").await

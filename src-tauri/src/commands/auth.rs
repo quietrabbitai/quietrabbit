@@ -3217,6 +3217,16 @@ mod tests {
 
         do_login(&app, "Alice", "password123").await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Exactly one: the recovery task, whose demote is waiting on the lock. The
+        // entity-purge reconcile that login also spawns takes its own Sweep lease,
+        // but only reads this already-migrated outputs.db, so it does not wait and
+        // is given time to finish.
+        for _ in 0..200 {
+            if crate::auth::writer_gate::counts(&user_id).sweeps <= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(
             crate::auth::writer_gate::counts(&user_id).sweeps,
             1,

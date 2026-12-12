@@ -933,6 +933,43 @@ async fn an_unrecognised_encrypted_file_stops_the_rotation_before_anything_chang
 }
 
 #[tokio::test]
+async fn a_quarantined_sidecar_left_behind_does_not_block_a_rotation() {
+    // AUTH-5: a sidecar that settle_stale_sidecars moved aside and never
+    // removed (a crash between its renames) must not stop later rotations.
+    let fx = Fixture::new().await;
+    let leftover = fx
+        .user_dir
+        .join(format!("personas/{PERSONA}/personal.db-wal.quarantined"));
+    std::fs::write(&leftover, b"stale wal bytes").unwrap();
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    // Left alone: it is not ours to re-key or delete.
+    assert_eq!(std::fs::read(&leftover).unwrap(), b"stale wal bytes");
+}
+
+#[tokio::test]
+async fn operating_system_litter_does_not_block_a_rotation() {
+    // AUTH-8: thumbnail caches and AppleDouble files beside the account's
+    // own files must not stop a rotation, and are left untouched.
+    let fx = Fixture::new().await;
+    let litter = [
+        "Thumbs.db".to_owned(),
+        format!("personas/{PERSONA}/._personal.db"),
+        format!("personas/{PERSONA}/Thumbs.db"),
+        format!("personas/{PERSONA}/ingested_documents/out-1/._v1.enc"),
+        format!("personas/{PERSONA}/ingested_documents/out-1/.DS_Store"),
+    ];
+    for rel in &litter {
+        std::fs::write(fx.user_dir.join(rel), b"litter").unwrap();
+    }
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    for rel in &litter {
+        assert_eq!(std::fs::read(fx.user_dir.join(rel)).unwrap(), b"litter");
+    }
+}
+
+#[tokio::test]
 async fn a_rotation_that_requires_a_closed_gate_waits_for_the_writers() {
     use crate::auth::writer_gate::{self, Kind};
     let fx = Fixture::new().await;
@@ -2368,6 +2405,293 @@ fn encode_hex_is_what_the_stores_use() {
 // file, so nothing in the engine changed: these show that they are carried.
 // This fixture never signs in, so no background task takes a writer lease.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// AUTH-2: an orphan `vN.enc.tmp` (no blob beside it) left by an interrupted
+// import must not block a rotation or a resume.
+// ---------------------------------------------------------------------------
+
+fn orphan_tmp_path(fx: &Fixture) -> PathBuf {
+    fx.user_dir.join(format!(
+        "personas/{PERSONA}/ingested_documents/out-9/v1.enc.tmp"
+    ))
+}
+
+fn plant_orphan_tmp(fx: &Fixture) -> PathBuf {
+    let orphan = orphan_tmp_path(fx);
+    std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+    std::fs::write(&orphan, b"an import that died before its rename").unwrap();
+    orphan
+}
+
+#[tokio::test]
+async fn an_orphan_tmp_with_no_blob_does_not_block_a_rotation() {
+    let fx = Fixture::new().await;
+    let orphan = plant_orphan_tmp(&fx);
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert!(!orphan.exists(), "the orphan .tmp was cleared");
+}
+
+#[tokio::test]
+async fn an_orphan_tmp_with_no_blob_does_not_block_a_resume() {
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(FaultPoint::AfterStage, Fixture::change_password())
+        .await
+        .unwrap_err();
+    let orphan = plant_orphan_tmp(&fx);
+    let ResumeOutcome::Completed(outcome) = fx.resume_with_new_password().await.unwrap() else {
+        panic!("expected completion");
+    };
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert!(!orphan.exists(), "the orphan .tmp was cleared");
+}
+
+#[tokio::test]
+async fn an_orphan_tmp_with_no_blob_does_not_block_a_restore() {
+    let fx = Fixture::new().await;
+    let orphan = plant_orphan_tmp(&fx);
+    let outcome = fx
+        .rotate(RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+        })
+        .await
+        .unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+    assert!(!orphan.exists(), "the orphan .tmp was cleared");
+}
+
+// ---------------------------------------------------------------------------
+// AUTH-3: a blob that opens under neither key must not leave the account
+// stuck half-rotated.
+// ---------------------------------------------------------------------------
+
+/// Every recorded file except `skip` opens under `dek` at `epoch`.
+async fn assert_all_under_except(fx: &Fixture, dek: &[u8; 32], epoch: u64, skip: &str) {
+    for e in fx.expected.iter().filter(|e| e.rel_path != skip) {
+        let abs = fx.user_dir.join(&e.rel_path);
+        match io::target_for_rel_path(&e.rel_path).unwrap() {
+            ItemTarget::Db(t) => {
+                let key = io::db_key_for(&t, dek, USER, epoch).unwrap();
+                assert_eq!(
+                    read_marker(&abs, &key).await.as_deref().map(str::as_bytes),
+                    Some(e.content.as_slice()),
+                    "{} must open under epoch {epoch}",
+                    e.rel_path
+                );
+            }
+            ItemTarget::Blob(b) => {
+                assert!(
+                    ingest_blob::blob_opens_under(
+                        &abs,
+                        USER,
+                        &b.persona_id,
+                        &b.output_id,
+                        b.version,
+                        dek,
+                        epoch
+                    )
+                    .await
+                    .unwrap(),
+                    "{} must open under epoch {epoch}",
+                    e.rel_path
+                );
+            }
+        }
+    }
+}
+
+/// The rotation is cleared, the live wraps never changed and the old password
+/// opens every file except `skip`.
+async fn assert_rolled_back_except(fx: &Fixture, skip: &str) {
+    let state = fx.wrapper().await;
+    assert_eq!(state.pending_rotation, None, "nothing is left pending");
+    assert_eq!(state.wrapper.key_epoch, 1);
+    let live = fx.unlock_live(PASSWORD).await.unwrap();
+    assert_eq!(*live, *fx.dek, "the old password still works");
+    assert_all_under_except(fx, &fx.dek, 1, skip).await;
+    assert!(!epoch_guard::is_rotating());
+}
+
+fn blob_rel(output: &str, version: i32) -> String {
+    format!("personas/{PERSONA}/ingested_documents/{output}/v{version}.enc")
+}
+
+const DAMAGED: &[u8] = b"not a blob under any key";
+
+fn plant_damaged_blob(fx: &Fixture) -> PathBuf {
+    let path = fx.user_dir.join(blob_rel("out-3", 1));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, DAMAGED).unwrap();
+    path
+}
+
+/// The rotation completed around the damaged blob: everything else is on the new
+/// key, the blob is byte-identical and its row says why.
+async fn assert_completed_leaving(fx: &Fixture, outcome: &RotationOutcome, damaged: &Path) {
+    assert_all_under_except(fx, &outcome.new_dek, outcome.to_epoch, "").await;
+    assert_eq!(fx.wrapper().await.pending_rotation, None);
+    assert_eq!(std::fs::read(damaged).unwrap(), DAMAGED, "left as it was");
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT state, error FROM user_key_rotation_items
+         WHERE rotation_id = ? AND rel_path = ?",
+    )
+    .bind(&outcome.rotation_id)
+    .bind(blob_rel("out-3", 1))
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "committed");
+    assert_eq!(row.1.as_deref(), Some(OPENS_UNDER_NEITHER));
+}
+
+#[tokio::test]
+async fn a_restore_with_a_damaged_blob_succeeds_and_so_does_the_next_rotation() {
+    let fx = Fixture::new().await;
+    let damaged = plant_damaged_blob(&fx);
+    let restored = fx
+        .rotate(RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+        })
+        .await
+        .unwrap();
+    assert_completed_leaving(&fx, &restored, &damaged).await;
+
+    // The next sign-in holds the new epoch.
+    epoch_guard::set_resident(USER, restored.to_epoch);
+    let later = run_rotation(
+        &fx.env(),
+        &restored.new_dek,
+        restored.to_epoch,
+        RotationRequest::NewPhrase {
+            password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_entropy: Zeroizing::new([9u8; 32]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_completed_leaving(&fx, &later, &damaged).await;
+}
+
+#[tokio::test]
+async fn a_password_change_with_a_damaged_blob_succeeds() {
+    let fx = Fixture::new().await;
+    let damaged = plant_damaged_blob(&fx);
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    assert_completed_leaving(&fx, &outcome, &damaged).await;
+}
+
+#[tokio::test]
+async fn a_resume_leaves_a_blob_damaged_since_the_rotation_was_staged() {
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(FaultPoint::AfterStage, Fixture::change_password())
+        .await
+        .unwrap_err();
+    let damaged = plant_damaged_blob_at(&fx, "out-1", 2);
+    let ResumeOutcome::Completed(outcome) = fx.resume_with_new_password().await.unwrap() else {
+        panic!("expected completion");
+    };
+    assert_all_under_except(
+        &fx,
+        &outcome.new_dek,
+        outcome.to_epoch,
+        &blob_rel("out-1", 2),
+    )
+    .await;
+    assert_eq!(std::fs::read(&damaged).unwrap(), DAMAGED);
+}
+
+/// Only "read it, and it does not open" is skipped: a blob that cannot be read
+/// may be readable later, so the rotation is refused with nothing changed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_blob_that_cannot_be_read_stops_the_rotation_before_anything_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new().await;
+    let path = fx.user_dir.join(blob_rel("out-1", 2));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = fx.rotate(Fixture::change_password()).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, RotationError::DatabaseUnreadable { rel_path, .. }
+            if rel_path == &blob_rel("out-1", 2)),
+        "{err:?}"
+    );
+    assert_untouched(&fx).await;
+}
+
+fn plant_damaged_blob_at(fx: &Fixture, output: &str, version: i32) -> PathBuf {
+    let path = fx.user_dir.join(blob_rel(output, version));
+    std::fs::write(&path, DAMAGED).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn a_cancel_past_a_staged_blob_that_opens_under_neither_key_rolls_back() {
+    // Blob index 8 committed, 9 and 10 not yet moved. Blob 9 then becomes
+    // unreadable: the rollback must not stop at it.
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(
+        FaultPoint::AfterItemCommitted(8),
+        Fixture::change_password(),
+    )
+    .await
+    .unwrap_err();
+    let broken = blob_rel("out-1", 2);
+    std::fs::write(fx.user_dir.join(&broken), b"damaged").unwrap();
+    let (pending, new_dek, _) = pending_with_new_key(&fx).await;
+    let out = cancel_rotation(&fx.env(), &pending, new_dek).await.unwrap();
+    assert!(matches!(out, ResumeOutcome::RolledBack));
+    assert_rolled_back_except(&fx, &broken).await;
+    assert_eq!(
+        std::fs::read(fx.user_dir.join(&broken)).unwrap(),
+        b"damaged",
+        "left as it was"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_past_a_committed_blob_that_opens_under_neither_key_rolls_back() {
+    // Blobs 8 and 9 committed; blob 8 then becomes unreadable.
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(
+        FaultPoint::AfterItemCommitted(9),
+        Fixture::change_password(),
+    )
+    .await
+    .unwrap_err();
+    let broken = blob_rel("out-1", 1);
+    std::fs::write(fx.user_dir.join(&broken), b"damaged").unwrap();
+    let (pending, new_dek, _) = pending_with_new_key(&fx).await;
+    let out = cancel_rotation(&fx.env(), &pending, new_dek).await.unwrap();
+    assert!(matches!(out, ResumeOutcome::RolledBack));
+    assert_rolled_back_except(&fx, &broken).await;
+}
+
+#[tokio::test]
+async fn a_rollback_that_cannot_undo_one_file_still_undoes_the_rest() {
+    // Every database committed; one of them is then missing. The rollback
+    // must carry on to the others and report the failure at the end.
+    let fx = Fixture::new().await;
+    fx.rotate_with_fault(
+        FaultPoint::AfterItemCommitted(9),
+        Fixture::change_password(),
+    )
+    .await
+    .unwrap_err();
+    let missing = fx.expected[4].rel_path.clone();
+    assert!(missing.ends_with(".db"), "{missing}");
+    let aside = fx.user_dir.join("moved-aside");
+    std::fs::rename(fx.user_dir.join(&missing), &aside).unwrap();
+    let (pending, new_dek, _) = pending_with_new_key(&fx).await;
+    let err = cancel_rotation(&fx.env(), &pending, new_dek)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::NeedsResume { .. }), "{err:?}");
+    // Everything else is back on the old key already.
+    assert_all_under_except(&fx, &fx.dek, 1, &missing).await;
+}
 
 mod moving_day_records {
     use super::*;

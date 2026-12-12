@@ -952,7 +952,21 @@ async fn open_raw(path: &Path) -> Result<SqliteConnection, MigrationError> {
 /// INSERT OR IGNORE are no-ops.
 /// No COMMIT needed after RELEASE — SAVEPOINT outside a BEGIN is the
 /// outermost transaction; RELEASE commits atomically in autocommit mode.
+///
+/// DB1-3: on a database that already has the table and its row (every open
+/// after the first) nothing is written: the check is one autocommit read.
+/// The SAVEPOINT below opens a deferred transaction, and one that reads
+/// first and then writes gets SQLITE_BUSY at once while another connection
+/// holds the write lock (busy_timeout does not apply to that upgrade).
 async fn bootstrap_lock_table(conn: &mut SqliteConnection) -> Result<(), MigrationError> {
+    let present: Result<Option<(i64,)>, sqlx::Error> =
+        sqlx::query_as("SELECT id FROM migration_lock WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await;
+    if matches!(present, Ok(Some(_))) {
+        return Ok(());
+    }
+
     sqlx::query("SAVEPOINT bootstrap_lock")
         .execute(&mut *conn)
         .await?;
@@ -998,7 +1012,14 @@ async fn bootstrap_lock_table(conn: &mut SqliteConnection) -> Result<(), Migrati
 ///
 /// If the row is already held, falls through to try_reclaim_stale_lock() to
 /// recover from a holder that crashed before ever calling release_lock().
-async fn acquire_lock(conn: &mut SqliteConnection) -> Result<bool, MigrationError> {
+///
+/// `own_file_lock_held` says the caller holds this file's path_lock
+/// (migrate_db_file): no other migration of this file can be running in this
+/// process, so a row this process's own identity holds was leaked (DB1-1).
+async fn acquire_lock_as(
+    conn: &mut SqliteConnection,
+    own_file_lock_held: bool,
+) -> Result<bool, MigrationError> {
     let pid = process_id();
     let result = sqlx::query(
         "UPDATE migration_lock SET locked_at = ?, locked_by = ? \
@@ -1013,7 +1034,61 @@ async fn acquire_lock(conn: &mut SqliteConnection) -> Result<bool, MigrationErro
         return Ok(true);
     }
 
-    try_reclaim_stale_lock(conn, &pid).await
+    try_reclaim_stale_lock(conn, &pid, own_file_lock_held).await
+}
+
+#[cfg(test)]
+async fn acquire_lock(conn: &mut SqliteConnection) -> Result<bool, MigrationError> {
+    acquire_lock_as(conn, false).await
+}
+
+/// Whether the holder named by a lock row's `locked_by` ("hostname:pid:uuid")
+/// is known not to be migrating now (DB1-1), so its lock can be reclaimed at
+/// once instead of after STALE_LOCK_THRESHOLD_SECS:
+/// - this process's own identity, when the caller holds the file's path_lock
+///   (a dropped open future or a cancelled task leaked it: no live holder);
+/// - this host and this pid with another uuid: an earlier process that had
+///   our pid, which is gone since we have it now;
+/// - this host and a pid that no longer runs.
+///
+/// Anything else (another host, a pid that still runs, a row that does not
+/// parse) is not known to be gone and keeps the age rule.
+fn lock_holder_is_gone(locked_by: &str, own_file_lock_held: bool) -> bool {
+    if locked_by == process_id() {
+        return own_file_lock_held;
+    }
+    let mut parts = locked_by.rsplitn(3, ':');
+    let (Some(_uuid), Some(pid), Some(host)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return false;
+    };
+    if host != gethostname::gethostname().to_string_lossy() {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    !pid_is_running(pid)
+}
+
+/// Whether a process with this pid exists on this host (a zombie counts as
+/// gone). A pid that cannot be looked up counts as running.
+fn pid_is_running(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+    if pid == 0 {
+        return true;
+    }
+    let target = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(target)
+        .is_some_and(|p| p.status() != ProcessStatus::Zombie)
 }
 
 /// If migration_lock is held but locked_at is older than
@@ -1034,15 +1109,48 @@ async fn acquire_lock(conn: &mut SqliteConnection) -> Result<bool, MigrationErro
 async fn try_reclaim_stale_lock(
     conn: &mut SqliteConnection,
     pid: &str,
+    own_file_lock_held: bool,
 ) -> Result<bool, MigrationError> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT locked_at FROM migration_lock WHERE id = 1")
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT locked_at, locked_by FROM migration_lock WHERE id = 1")
             .fetch_optional(&mut *conn)
             .await?;
 
-    let Some((Some(locked_at),)) = row else {
+    let Some((Some(locked_at), locked_by)) = row else {
         return Ok(false);
     };
+
+    // DB1-1: a holder known to be gone is reclaimed at once, whatever the
+    // lock's age. Compare-and-swap on both columns, as below.
+    if let Some(holder) = locked_by
+        .as_deref()
+        .filter(|h| lock_holder_is_gone(h, own_file_lock_held))
+    {
+        let result = sqlx::query(
+            "UPDATE migration_lock SET locked_at = ?, locked_by = ? \
+             WHERE id = 1 AND locked_at = ? AND locked_by = ?",
+        )
+        .bind(now())
+        .bind(pid)
+        .bind(&locked_at)
+        .bind(holder)
+        .execute(&mut *conn)
+        .await?;
+        let reclaimed = result.rows_affected() == 1;
+        if reclaimed {
+            log::warn!(
+                "migration_lock reclaimed at once: its holder ({}) is no longer running \
+                 or was this process's own leaked lock. Proceeding as {}.",
+                if holder == pid {
+                    "this process"
+                } else {
+                    "an earlier process"
+                },
+                pid
+            );
+        }
+        return Ok(reclaimed);
+    }
 
     let held_since = match chrono::DateTime::parse_from_rfc3339(&locked_at) {
         Ok(ts) => ts.with_timezone(&chrono::Utc),
@@ -1106,14 +1214,17 @@ async fn try_reclaim_stale_lock(
 /// every retry still returns false, same as before, and run_migrations
 /// still surfaces MigrationError::Locked's existing "try again in a
 /// moment" message in that case.
-async fn acquire_lock_with_retry(conn: &mut SqliteConnection) -> Result<bool, MigrationError> {
+async fn acquire_lock_with_retry(
+    conn: &mut SqliteConnection,
+    own_file_lock_held: bool,
+) -> Result<bool, MigrationError> {
     const MAX_ATTEMPTS: u32 = 8;
     const INITIAL_DELAY_MS: u64 = 50;
     const MAX_DELAY_MS: u64 = 500;
 
     let mut delay_ms = INITIAL_DELAY_MS;
     for attempt in 0..MAX_ATTEMPTS {
-        if acquire_lock(conn).await? {
+        if acquire_lock_as(conn, own_file_lock_held).await? {
             return Ok(true);
         }
         if attempt + 1 == MAX_ATTEMPTS {
@@ -1192,16 +1303,176 @@ fn checked_files_set() -> &'static std::sync::Mutex<HashSet<PathBuf>> {
     CHECKED_FILES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
-/// Returns true if `path` was already recorded as checked by an earlier
-/// call in this process run, marking it checked as a side effect if not.
-/// Deliberately check-and-set in one lock acquisition (like path_lock's own
-/// get-or-create above) so two racing callers can't both observe "not yet
-/// checked" for the same path.
+/// Files whose trailing check FAILED in this process run (DB1-2). A file in
+/// this set gets the full integrity_check on every open, so a damaged file
+/// keeps failing its opens instead of being skipped on the next one; a file
+/// that later passes moves to CHECKED_FILES.
+static FAILED_FILES: OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn failed_files_set() -> &'static std::sync::Mutex<HashSet<PathBuf>> {
+    FAILED_FILES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+/// Whether `path` passed its check earlier in this process run.
 fn already_checked_this_run(path: &Path) -> bool {
-    let mut guard = checked_files_set()
+    checked_files_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(path)
+}
+
+/// Whether `path` failed its check earlier in this process run.
+fn failed_this_run(path: &Path) -> bool {
+    failed_files_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(path)
+}
+
+/// Record the outcome of `path`'s trailing check (DB1-2). Only a check that
+/// returned `ok` marks the file checked; a failed one marks it failed, so
+/// later opens run the full check again rather than skipping it. A check
+/// that errored before it returned records nothing and runs again next time.
+/// The path lock in migrate_db_file serializes the opens of one file, so
+/// recording after the check cannot race another open's decision.
+fn record_integrity_result(path: &Path, ok: bool) {
+    let (add, remove) = if ok {
+        (checked_files_set(), failed_files_set())
+    } else {
+        (failed_files_set(), checked_files_set())
+    };
+    remove
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(path);
+    add.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_path_buf());
+}
+
+/// Efficiency 1 Fix A: files this process has already migrated, with the identity
+/// of the file and the key it was migrated under. migrate_db_file skips a file whose
+/// entry still matches: same path, same file on disk (device and inode, and creation
+/// time where the platform has one), same prefix and same key. Never persisted, so a
+/// new process migrates (and checks) every file once. A file whose identity cannot be
+/// read is never recorded, so it is always migrated.
+///
+/// Cleared for a user by forget_migrated_files_of_user, which key rotation (and so a
+/// restore, which runs as a rotation) calls when it starts and when it ends; a changed
+/// key alone already misses, because the key is part of the entry. Moving Day import
+/// is not built: when it is, it must call the same function after it replaces files.
+static MIGRATED_FILES: OnceLock<std::sync::Mutex<HashMap<PathBuf, MigratedFile>>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MigratedFile {
+    identity: FileIdentity,
+    prefix: String,
+    /// SHA-256 of the key hex (never the key), or None for an unencrypted file.
+    key_digest: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    created: Option<std::time::SystemTime>,
+}
+
+fn migrated_files() -> &'static std::sync::Mutex<HashMap<PathBuf, MigratedFile>> {
+    MIGRATED_FILES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The identity of the file at `path`, or None when it cannot be read (or the
+/// platform gives neither an inode nor a creation time).
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    let created = meta.created().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            dev_ino: (meta.dev(), meta.ino()),
+            created,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        created.map(|c| FileIdentity { created: Some(c) })
+    }
+}
+
+fn migrated_entry(path: &Path, prefix: &str, key_hex: Option<&str>) -> Option<MigratedFile> {
+    use sha2::{Digest, Sha256};
+    Some(MigratedFile {
+        identity: file_identity(path)?,
+        prefix: prefix.to_owned(),
+        key_digest: key_hex.map(|k| Sha256::digest(k.as_bytes()).into()),
+    })
+}
+
+/// Whether `path` was migrated earlier in this process and is still the same file
+/// under the same key. A file that failed its integrity check is never skipped.
+fn already_migrated_this_run(path: &Path, prefix: &str, key_hex: Option<&str>) -> bool {
+    if failed_this_run(path) {
+        return false;
+    }
+    let Some(now) = migrated_entry(path, prefix, key_hex) else {
+        return false;
+    };
+    migrated_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        == Some(&now)
+}
+
+fn record_migrated(path: &Path, prefix: &str, key_hex: Option<&str>) {
+    let mut map = migrated_files()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    !guard.insert(path.to_path_buf())
+    match migrated_entry(path, prefix, key_hex) {
+        Some(entry) => {
+            map.insert(path.to_path_buf(), entry);
+        }
+        None => {
+            map.remove(path);
+        }
+    }
+}
+
+/// Efficiency 1 Fix A: forget every file under this user's tree (users/{user_id}/),
+/// so the next open of each migrates it again. Key rotation calls it when it starts
+/// and when it ends, whatever the outcome.
+pub fn forget_migrated_files_of_user(user_id: &str) {
+    let root = get_data_root().join("users").join(user_id);
+    migrated_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|path, _| !path.starts_with(&root));
+}
+
+/// Forgets on creation and again on drop: held for the length of a rotation.
+pub struct ForgetMigratedFiles(String);
+
+impl ForgetMigratedFiles {
+    pub fn for_user(user_id: &str) -> Self {
+        forget_migrated_files_of_user(user_id);
+        Self(user_id.to_owned())
+    }
+}
+
+impl Drop for ForgetMigratedFiles {
+    fn drop(&mut self) {
+        forget_migrated_files_of_user(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn forget_migrated_for_test(path: &Path) {
+    migrated_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(path);
 }
 
 #[cfg(test)]
@@ -1237,7 +1508,11 @@ fn integrity_check_decision(
     match db_path {
         None => Some(true),
         Some(path) => {
-            if already_checked_this_run(path) {
+            if failed_this_run(path) {
+                // DB1-2: a file that failed its check keeps being checked
+                // in full, so it keeps failing until it is sound again.
+                Some(true)
+            } else if already_checked_this_run(path) {
                 None
             } else {
                 Some(migrations_applied_this_call > 0)
@@ -1316,7 +1591,9 @@ async fn run_migrations_with_steps(
 
     bootstrap_lock_table(conn).await?;
 
-    if !acquire_lock_with_retry(conn).await? {
+    // db_path is Some only for migrate_db_file, which holds the file's
+    // path_lock for the whole call.
+    if !acquire_lock_with_retry(conn, db_path.is_some()).await? {
         return Err(MigrationError::Locked);
     }
 
@@ -1512,6 +1789,17 @@ async fn run_pending(
             sqlx::query(&format!("SAVEPOINT {savepoint}"))
                 .execute(&mut *conn)
                 .await?;
+            // DB1-3: take the write lock with the transaction's FIRST
+            // statement. A deferred transaction that reads first (v1's
+            // CREATE TABLE IF NOT EXISTS on an existing table only reads)
+            // and then writes gets SQLITE_BUSY at once while another
+            // connection writes: busy_timeout applies only to a lock taken
+            // with no transaction open. This no-op UPDATE is a write, so it
+            // waits for the other writer instead. run_migrations_with_steps
+            // bootstraps migration_lock and holds its row before any step.
+            sqlx::query("UPDATE migration_lock SET locked_by = locked_by WHERE id = 1")
+                .execute(&mut *conn)
+                .await?;
 
             for (i, stmt) in statements.iter().enumerate() {
                 statement_index = i + 1;
@@ -1632,8 +1920,12 @@ async fn run_pending(
             "PRAGMA quick_check"
         };
         let check: Option<(String,)> = sqlx::query_as(pragma).fetch_optional(&mut *conn).await?;
+        let ok = matches!(check, Some((ref s,)) if s == "ok");
+        if let Some(path) = db_path {
+            record_integrity_result(path, ok);
+        }
 
-        if !matches!(check, Some((ref s,)) if s == "ok") {
+        if !ok {
             return Err(MigrationError::Failed {
                 db_path: prefix.to_owned(),
                 plain_language: "Quiet Rabbit found a problem with its database. \
@@ -1752,8 +2044,17 @@ async fn migrate_db_file(
     std::fs::create_dir_all(db_path.parent().unwrap())?;
     let lock = path_lock(db_path);
     let _guard = lock.lock().await;
+    // Efficiency 1 Fix A: a file this process already migrated (same file, same key)
+    // is not opened, locked or replayed again. Checked under the path lock, so it
+    // never skips a migration that is still running.
+    if already_migrated_this_run(db_path, prefix, key_hex) {
+        return Ok(0);
+    }
     let mut conn = open_raw(db_path).await?;
-    run_migrations_at(&mut conn, prefix, key_hex, Some(db_path)).await
+    let applied = run_migrations_at(&mut conn, prefix, key_hex, Some(db_path)).await?;
+    drop(conn);
+    record_migrated(db_path, prefix, key_hex);
+    Ok(applied)
 }
 
 // ---------------------------------------------------------------------------
@@ -2374,7 +2675,8 @@ mod tests {
         let mut conn2 = open_raw(&db_path).await.expect("conn2 open failed");
         bootstrap_lock_table(&mut conn2).await.unwrap();
 
-        let retry_handle = tokio::spawn(async move { acquire_lock_with_retry(&mut conn2).await });
+        let retry_handle =
+            tokio::spawn(async move { acquire_lock_with_retry(&mut conn2, false).await });
 
         // Give the retry loop a couple of failed attempts before releasing
         // conn1's hold, so this test actually exercises the retry path
@@ -5231,14 +5533,29 @@ mod tests {
     #[test]
     fn integrity_check_decision_skips_a_same_run_reopen_of_an_already_checked_file() {
         let fake_path = PathBuf::from(format!("/fake/gate-test-{}.db", uuid::Uuid::new_v4()));
-        // First open records this path as checked, regardless of outcome.
+        // The first open runs the full check; its passing result records
+        // this path as checked (DB1-2: only a check that passed does).
         assert_eq!(integrity_check_decision(Some(&fake_path), 3), Some(true));
+        record_integrity_result(&fake_path, true);
         // Any subsequent open of the SAME path in this process run must
         // skip entirely -- even one that itself has further migrations to
         // apply, per items.id=484's own "on every subsequent open... skip
         // the check entirely" spec (no carve-out for a later migration).
         assert_eq!(integrity_check_decision(Some(&fake_path), 0), None);
         assert_eq!(integrity_check_decision(Some(&fake_path), 2), None);
+    }
+
+    #[test]
+    fn integrity_check_decision_keeps_running_the_full_check_on_a_file_that_failed_it() {
+        // DB1-2: a file whose check failed must not be skipped on later opens.
+        let fake_path = PathBuf::from(format!("/fake/gate-test-{}.db", uuid::Uuid::new_v4()));
+        assert_eq!(integrity_check_decision(Some(&fake_path), 0), Some(false));
+        record_integrity_result(&fake_path, false);
+        assert_eq!(integrity_check_decision(Some(&fake_path), 0), Some(true));
+        assert_eq!(integrity_check_decision(Some(&fake_path), 0), Some(true));
+        // Once it passes, it is skipped like any other checked file.
+        record_integrity_result(&fake_path, true);
+        assert_eq!(integrity_check_decision(Some(&fake_path), 0), None);
     }
 
     #[tokio::test]
@@ -6599,5 +6916,425 @@ mod tests {
             assert!(table_exists(&mut conn, table).await, "{table}");
         }
         assert_old_rows_survive(&mut conn).await;
+    }
+
+    // -- DB1-1: a leaked migration_lock -------------------------------------
+
+    fn fake_v1_steps() -> [Step; 1] {
+        [Step {
+            version: 1,
+            sql: FAKE_V1,
+            fk_off: false,
+        }]
+    }
+
+    /// A migrated scratch file whose migration_lock row is then set by hand,
+    /// as a holder that never reached release_lock() would leave it.
+    async fn scratch_with_held_lock(db: &Path, locked_by: &str) {
+        let mut conn = open_keyed_scratch(db).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &fake_v1_steps(),
+        )
+        .await
+        .expect("scratch file must migrate");
+        sqlx::query("UPDATE migration_lock SET locked_at = ?, locked_by = ? WHERE id = 1")
+            .bind(now())
+            .bind(locked_by)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        use sqlx::Connection;
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lock_leaked_by_this_process_does_not_block_the_next_open_of_the_file() {
+        // A dropped open future (a timeout, a Stop) leaves this process's own
+        // lock row behind. The path lock rules out a live holder in this
+        // process, so the next open of that file must not wait 5 minutes.
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        scratch_with_held_lock(&db, &process_id()).await;
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_v1_steps(),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(migration_lock_row(&mut conn).await, (None, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lock_left_by_a_dead_process_on_this_host_is_reclaimed_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let host = gethostname::gethostname().to_string_lossy().into_owned();
+        let dead = crate::test_support::procs::dead_pid();
+        scratch_with_held_lock(&db, &format!("{host}:{dead}:an-older-run")).await;
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &fake_v1_steps(),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fresh_lock_held_by_a_live_process_still_blocks() {
+        // The reclaim must not take a lock from a process that may still be
+        // migrating: a live pid on this host, or another host.
+        let tmp = tempfile::tempdir().unwrap();
+        let host = gethostname::gethostname().to_string_lossy().into_owned();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        for (n, holder) in [
+            format!("{host}:{}:another-run", child.id()),
+            "some-other-host:1:another-run".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = tmp.path().join(format!("fake-{n}.db"));
+            scratch_with_held_lock(&db, &holder).await;
+            let mut conn = open_keyed_scratch(&db).await;
+            let result = run_migrations_with_steps(
+                &mut conn,
+                "fake",
+                Some(TEST_KEY_HEX),
+                Some(&db),
+                &fake_v1_steps(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(MigrationError::Locked)),
+                "{holder}: {result:?}"
+            );
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // -- DB1-2: a failed integrity check must not be skipped later ----------
+
+    #[tokio::test]
+    async fn a_failed_integrity_check_keeps_failing_later_opens_of_the_same_file() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("damaged.db");
+        // A row that breaks its table's CHECK constraint: both integrity_check
+        // and quick_check report it.
+        let mut conn = open_keyed_scratch(&db).await;
+        exec_all(
+            &mut conn,
+            &[
+                "CREATE TABLE t (x INTEGER CHECK (x > 0))",
+                "PRAGMA ignore_check_constraints = ON",
+                "INSERT INTO t (x) VALUES (-1)",
+            ],
+        )
+        .await;
+        conn.close().await.unwrap();
+
+        let mut first = open_keyed_scratch(&db).await;
+        let first = run_migrations_with_steps(
+            &mut first,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_v1_steps(),
+        )
+        .await;
+        assert!(
+            matches!(first, Err(MigrationError::Failed { .. })),
+            "the first open reports the damage: {first:?}"
+        );
+        let mut second = open_keyed_scratch(&db).await;
+        let second = run_migrations_with_steps(
+            &mut second,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_v1_steps(),
+        )
+        .await;
+        assert!(
+            matches!(second, Err(MigrationError::Failed { .. })),
+            "a later open of the same damaged file must fail too: {second:?}"
+        );
+    }
+
+    // -- Efficiency 1 Fix A: what is skipped and what is not -----------------------
+
+    /// A second open of a file this process already migrated runs nothing: it does not
+    /// even take the migration lock, so it returns at once while another connection
+    /// holds the write lock. A different key, a file replaced at the same path, and a
+    /// rotation's forget all make the next open migrate again.
+    #[tokio::test]
+    async fn fix_a_a_migrated_file_is_not_migrated_again_until_it_or_its_key_changes() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let saved_network = std::env::var("QR_NETWORK_STORAGE").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        std::env::remove_var("QR_NETWORK_STORAGE");
+        let (user_id, persona_id) = ("fixa-user", "fixa-persona");
+        let db_path = tempdir
+            .path()
+            .join("users")
+            .join(user_id)
+            .join("personas")
+            .join(persona_id)
+            .join("messages.db");
+        let key = dk(user_id, DbPurpose::Messages, persona_id);
+
+        migrate_messages_db(user_id, persona_id, TEST_KEY_HEX)
+            .await
+            .expect("first open migrates");
+        assert!(already_migrated_this_run(&db_path, "messages", Some(&key)));
+        assert!(
+            !already_migrated_this_run(&db_path, "messages", Some(&"ab".repeat(32))),
+            "another key is not the same entry"
+        );
+
+        // Another connection holds the write lock for longer than the busy timeout.
+        // A skipped open touches nothing, so it returns at once.
+        let mut writer = open_verify_conn(&db_path, Some(&key)).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        let second = migrate_messages_db(user_id, persona_id, TEST_KEY_HEX).await;
+        let took = start.elapsed();
+        sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+        drop(writer);
+
+        // A rotation forgets the user's files; another user's entry is kept.
+        crate::persistence::migrations::forget_migrated_files_of_user("someone-else");
+        let kept = already_migrated_this_run(&db_path, "messages", Some(&key));
+        let forget = ForgetMigratedFiles::for_user(user_id);
+        let forgotten = !already_migrated_this_run(&db_path, "messages", Some(&key));
+        drop(forget);
+        migrate_messages_db(user_id, persona_id, TEST_KEY_HEX)
+            .await
+            .unwrap();
+        let again = already_migrated_this_run(&db_path, "messages", Some(&key));
+
+        // The file replaced at the same path (a new file): migrated again.
+        std::fs::remove_file(&db_path).unwrap();
+        for side in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{side}", db_path.display()));
+        }
+        std::fs::write(&db_path, b"").unwrap();
+        let replaced_skipped = already_migrated_this_run(&db_path, "messages", Some(&key));
+        let reopened = migrate_messages_db(user_id, persona_id, TEST_KEY_HEX).await;
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+        if let Some(v) = saved_network {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        assert_eq!(second.unwrap(), 0);
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "a skipped open waits for nothing: {took:?}"
+        );
+        assert!(kept, "another user's forget keeps this entry");
+        assert!(forgotten, "the rotation's forget drops it");
+        assert!(again, "the next open records it again");
+        assert!(!replaced_skipped, "a replaced file is a new file");
+        assert!(
+            reopened.is_ok_and(|n| n > 0),
+            "the replaced file is migrated again"
+        );
+    }
+
+    // -- Efficiency 1 Fix A: timing --------------------------------------------
+
+    /// Efficiency 1 Fix A: the time of one open, as the app opens a store (migrate, then
+    /// the caller's own connection), repeated on the same files. Run by hand:
+    /// cargo test --lib -- --ignored --nocapture fix_a_open_timing
+    #[tokio::test]
+    #[ignore]
+    async fn fix_a_open_timing() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let saved_network = std::env::var("QR_NETWORK_STORAGE").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        std::env::remove_var("QR_NETWORK_STORAGE");
+        let (user_id, persona_id) = ("timing-user", "timing-persona");
+        const N: u32 = 200;
+        let mut lines = Vec::new();
+        for name in ["outputs", "personal", "messages"] {
+            let open = || async {
+                match name {
+                    "outputs" => drop(
+                        crate::persistence::output_store::open_outputs_db(
+                            user_id,
+                            persona_id,
+                            TEST_KEY_HEX,
+                        )
+                        .await
+                        .unwrap(),
+                    ),
+                    "personal" => drop(
+                        crate::persistence::personal_store::open_personal_db(
+                            user_id,
+                            persona_id,
+                            TEST_KEY_HEX,
+                        )
+                        .await
+                        .unwrap(),
+                    ),
+                    _ => drop(
+                        crate::persistence::message_store::open_messages_db(
+                            user_id,
+                            persona_id,
+                            TEST_KEY_HEX,
+                        )
+                        .await
+                        .unwrap(),
+                    ),
+                }
+            };
+            open().await; // creates and migrates the file
+            let start = std::time::Instant::now();
+            for _ in 0..N {
+                open().await;
+            }
+            let per = start.elapsed().as_secs_f64() * 1000.0 / f64::from(N);
+            lines.push(format!("{name}.db: {per:.2} ms per open ({N} opens)"));
+        }
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+        if let Some(v) = saved_network {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        for l in lines {
+            println!("FIX_A_TIMING {l}");
+        }
+    }
+
+    // -- DB1-3: an open while another connection writes ---------------------
+
+    #[tokio::test]
+    async fn an_open_waits_for_another_connections_write_instead_of_failing() {
+        use sqlx::Connection;
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let saved_network = std::env::var("QR_NETWORK_STORAGE").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        std::env::remove_var("QR_NETWORK_STORAGE");
+
+        let (user_id, persona_id) = ("busy-user", "busy-persona");
+        migrate_messages_db(user_id, persona_id, TEST_KEY_HEX)
+            .await
+            .expect("first open creates the file");
+        let db_path = tempdir
+            .path()
+            .join("users")
+            .join(user_id)
+            .join("personas")
+            .join(persona_id)
+            .join("messages.db");
+        let key = dk(user_id, DbPurpose::Messages, persona_id);
+
+        // Another connection holds the write lock for a short while, as a
+        // run saving a message would.
+        let mut writer = open_verify_conn(&db_path, Some(&key)).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+            writer.close().await.unwrap();
+        });
+
+        // Efficiency 1 Fix A would skip this second open of a file already migrated in
+        // this process; forget it so the open runs the v1 replay this test is about.
+        forget_migrated_for_test(&db_path);
+        let result = migrate_messages_db(user_id, persona_id, TEST_KEY_HEX).await;
+        release.await.unwrap();
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+        if let Some(v) = saved_network {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        assert!(
+            result.is_ok(),
+            "an open must wait for the writer (busy_timeout), not fail at once: {result:?}"
+        );
+    }
+
+    /// DB1-3: the step's own transaction. Another connection takes the write lock
+    /// after the migration lock was acquired; the v1 replay reads before it
+    /// writes, so without a write as its first statement it fails at once.
+    #[tokio::test]
+    async fn a_migration_step_waits_for_a_writer_that_arrives_after_the_lock() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let mut conn = open_keyed_scratch(&db).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &fake_v1_steps(),
+        )
+        .await
+        .expect("scratch file must migrate");
+
+        let mut writer = open_keyed_scratch(&db).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+            writer.close().await.unwrap();
+        });
+        // A read, then a write: the shape of a v1 replay over a real schema.
+        let reads_first = [Step {
+            version: 1,
+            sql: "SELECT version FROM schema_version;\n\
+                  INSERT OR IGNORE INTO schema_version (version, applied_at, description) \
+                  VALUES (1, 'x', 'x');",
+            fk_off: false,
+        }];
+        let result = run_pending(&mut conn, "fake", None, &reads_first).await;
+        release.await.unwrap();
+        assert!(result.is_ok(), "{result:?}");
     }
 }

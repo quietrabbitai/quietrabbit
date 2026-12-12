@@ -1152,6 +1152,7 @@ mod tests {
                 destinations: vec![Destination::Local],
             },
             class_preference: None,
+            rewrites: None,
         });
         s
     }

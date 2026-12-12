@@ -1058,6 +1058,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         };
         let mut t = TaskTrack::new();
         t.add_step(step("a", Some("x"), "one"));

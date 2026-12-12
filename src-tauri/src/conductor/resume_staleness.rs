@@ -214,6 +214,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         }
     }
 

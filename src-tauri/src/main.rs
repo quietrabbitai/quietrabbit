@@ -466,6 +466,9 @@ async fn async_main() {
                                         f.code
                                     ),
                                 }
+                                // Efficiency 1 Fix A: the key epoch check of every
+                                // store open reads through this pool.
+                                quietrabbit_lib::auth::epoch_guard::register_shared_pool(&pool);
                                 app.manage(pool);
                             }
                             Err(e) => log::error!(

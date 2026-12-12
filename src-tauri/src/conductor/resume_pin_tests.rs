@@ -283,7 +283,11 @@ async fn published_ids_are_verified_in_their_own_store() {
         ("new_delta".to_owned(), "delta-ours".to_owned()),
     ]
     .into();
-    assert!(verify_published(&mut conn, Some(&mut personal), FOCUS, &steps, &good).await);
+    assert!(
+        verify_published(&mut conn, Some(&mut personal), FOCUS, &steps, &good)
+            .await
+            .unwrap()
+    );
 
     let with = |var: &str, id: &str| {
         let mut m = good.clone();
@@ -298,17 +302,38 @@ async fn published_ids_are_verified_in_their_own_store() {
         ("a variable no row publishes", with("stray", "x")),
     ] {
         assert!(
-            !verify_published(&mut conn, Some(&mut personal), FOCUS, &steps, &bad).await,
+            !verify_published(&mut conn, Some(&mut personal), FOCUS, &steps, &bad)
+                .await
+                .unwrap(),
             "{label}"
         );
     }
     // An entity id with no personal.db connection cannot be verified.
-    assert!(!verify_published(&mut conn, None, FOCUS, &steps, &good).await);
+    assert!(!verify_published(&mut conn, None, FOCUS, &steps, &good)
+        .await
+        .unwrap());
     // An archived entity is not active any more.
     sqlx::query("UPDATE entities SET status = 'archived' WHERE id = ?")
         .bind(&entity)
         .execute(&mut personal)
         .await
         .unwrap();
-    assert!(!verify_published(&mut conn, Some(&mut personal), FOCUS, &steps, &good).await);
+    assert!(
+        !verify_published(&mut conn, Some(&mut personal), FOCUS, &steps, &good)
+            .await
+            .unwrap()
+    );
+
+    // G2-3: a store that cannot be read is an Err, never "gone". (A dropped table stands
+    // in for a read that fails, such as a locked database.)
+    sqlx::query("DROP TABLE config_deltas")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let delta_only: BTreeMap<String, String> =
+        [("new_delta".to_owned(), "delta-ours".to_owned())].into();
+    assert_eq!(
+        verify_published(&mut conn, Some(&mut personal), FOCUS, &steps, &delta_only).await,
+        Err(PinError)
+    );
 }

@@ -538,6 +538,12 @@ pub struct TaskStep {
     /// written. Only meaningful with personal_flagged.
     #[serde(default)]
     pub audit_unavailable: bool,
+    /// G1-2 (NET-9): the provider stopped this reply at its output limit, so the
+    /// text is cut off. A pass with a cut reply never stores it over the working
+    /// draft (lifecycle::cut_reply_keeps_the_draft). Serialized into checkpoints;
+    /// `default` keeps older checkpoints loadable.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,6 +1260,7 @@ mod tests {
             routing_tier_used: 2,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         assert_eq!(tt.sensitivity_ceiling(), 3);
     }
@@ -1269,6 +1276,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         tt.add_step(TaskStep {
             action_id: "s2".to_owned(),
@@ -1278,6 +1286,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         assert_eq!(tt.sensitivity_ceiling(), 3);
     }
@@ -1293,6 +1302,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         assert_eq!(tt.get_output("draft"), Some("hello world"));
         assert_eq!(tt.last_output(), Some("hello world"));
@@ -1310,6 +1320,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         assert_eq!(tt.steps().len(), 1);
         assert_eq!(tt.get_output("anything"), None);
@@ -1327,6 +1338,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         assert_eq!(tt.steps().len(), 1);
         assert_eq!(tt.get_output(""), None);

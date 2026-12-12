@@ -53,6 +53,29 @@ build can be bound to one at load time.
   debug build, with a throwaway XDG_DATA_HOME.
 - It does not show that encryption works; tests/sqlcipher_linkage.rs does.
 
+## Opening a store while something else holds it (items.id=1028)
+- A leaked migration_lock is reclaimed at once when its holder is known to be gone (this process
+  while it holds the file's path_lock, an earlier process with this pid, a dead pid on this host);
+  another host or a running pid keeps the 300 s age rule (lock_holder_is_gone).
+- A full integrity check marks a file checked only when it returned ok. A failed file gets the check
+  again on every open; a check that errored records nothing.
+- Each migration step's SAVEPOINT starts with a no-op write to the migration_lock row, so the write
+  lock is taken by the first statement and busy_timeout applies (a read upgraded to a write fails at
+  once).
+
+## Migrating once per process (Efficiency 1 Fix A)
+- migrate_db_file skips a file this process already migrated: same path, same file on disk (device
+  and inode, creation time) and same key (a SHA-256 of the key hex, never the key). A skipped open
+  takes no migration lock, writes nothing and replays no v1 schema. A file that failed its integrity
+  check is never skipped. So a table dropped behind the app's back is not recreated until the next
+  process start: a test that edits a migrated file calls forget_migrated_for_test first.
+- Key rotation (and so restore, which runs as one) forgets every file under users/{user_id}/ when it
+  starts and when it ends (ForgetMigratedFiles). A future import that replaces files must call
+  forget_migrated_files_of_user too.
+- epoch_guard::ensure_current reads through the shared.db pool main.rs registers
+  (register_shared_pool). With no pool for this data root, or none idle, it opens its own read-only
+  connection, so it never waits on the pool.
+
 ## Schema Authoring Rule
 Do not use semicolons inside string literals in .sql files.
 parse_statements() (migrations.rs) is not a general-purpose SQL parser.

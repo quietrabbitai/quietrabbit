@@ -155,6 +155,7 @@ fn run_echo_pass(
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
     }
     track

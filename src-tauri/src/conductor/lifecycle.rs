@@ -173,6 +173,11 @@ pub enum LifecycleError {
     /// read). rehydrate_focus_run writes nothing; the caller cancels.
     #[error("saved chat state changed while waiting")]
     ResumeStoreChanged,
+    /// G2-3: the chat's saved state could not be read to check the pin (a store is
+    /// locked or a read failed). Says nothing about whether it changed: the run is NOT
+    /// cancelled (cancel_stale_resume ignores it) and stays parked for another resume.
+    #[error("the chat's saved state could not be read just now; the run is still waiting")]
+    ResumeStoreUnreadable,
     #[error("Reentry: {0}")]
     Reentry(#[from] ReentryError),
 
@@ -1966,6 +1971,18 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// items.id=888 (F7): set only by a successful claim_resume, consumed by
     /// resume_claimed_run. In memory only.
     resume_claimed: bool,
+    /// COND1-2: the action_id of a step this run ran and recorded, then parked on for
+    /// the user's answers to Gate 3 (executor Step 13). Set when that park is written
+    /// (and marked in its snapshot, PROMOTION_REVIEW_PENDING_KEY) and by
+    /// rehydrate_focus_run from that marker; taken by execute(), which reviews the
+    /// recorded output again before it runs the next step.
+    pub(crate) promotion_review_pending: Option<String>,
+    /// G1-1: the versioned bound names that were absent when this pass started
+    /// (conductor::resume_pin, "PASS-START ABSENCE"). Set by the first
+    /// seed_store_tokens of a pass, or by check_resume_pin from the snapshot of a
+    /// resumed one; every later seeding of the pass removes them from its seeds, so
+    /// guards and prompts see the chat as it was at pass start.
+    pub(crate) pass_start_absent: Option<std::collections::BTreeSet<String>>,
     /// items.id=778 (decisions.id=896): this run's writer lease. Taken by the
     /// caller that starts or resumes the run, BEFORE the run can touch a
     /// database, and held until the run is dropped, which for a spawned run is
@@ -2053,6 +2070,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             rehydrated: false,
             resume_basis: None,
             resume_claimed: false,
+            promotion_review_pending: None,
+            pass_start_absent: None,
             lease: None,
             plan_memory: None,
             plan_token: None,
@@ -3264,6 +3283,27 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .await?
         };
         self.store_tokens = tokens;
+        // G1-1: a resumed pass sees the names that were absent at its start as absent
+        // again, though its own writers stored them before it parked.
+        match &self.pass_start_absent {
+            Some(absent) => {
+                for name in absent {
+                    self.store_tokens.seeds.remove(name);
+                }
+            }
+            None => {
+                let def = self
+                    .focus_def
+                    .as_ref()
+                    .expect("execute() asserted focus_def");
+                let absent = crate::conductor::resume_pin::versioned_names(&def.steps)
+                    .into_iter()
+                    .filter(|n| !self.store_tokens.seeds.contains_key(*n))
+                    .map(str::to_owned)
+                    .collect();
+                self.pass_start_absent = Some(absent);
+            }
+        }
         Ok(())
     }
 
@@ -3307,6 +3347,23 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(3);
+
+        // COND1-2 (a): a run that parked on a recorded step's Gate 3 review resumes
+        // AFTER that step (rehydrate_focus_run). Its recorded output is reviewed again
+        // first, with the user's answers now stored; the step is not run again.
+        if let Some(action_id) = self.promotion_review_pending.take() {
+            if let Some(failure) = self.review_recorded_step(&action_id).await? {
+                if self.failure_ends_run(&failure) {
+                    return Ok(Some(self.stopped_result()));
+                }
+                if failure.action == FailureAction::Degrade {
+                    self._checkpointing_suspended = true;
+                } else {
+                    let result = self.handle_step_failure(failure).await?;
+                    return Ok(Some(result));
+                }
+            }
+        }
 
         let start = self.current_step;
         let step_count = self.focus_def.as_ref().unwrap().steps.len();
@@ -3635,6 +3692,20 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             return Ok(());
         }
 
+        // G1-2: a pass whose reply was cut at the output limit does not replace
+        // the working draft. The cut reply is still recorded (and marked) on the
+        // track; only the store write is skipped, so the last whole draft stays.
+        if let Some(track) = self.task_track.as_ref() {
+            if !cut_reply_keeps_the_draft(op, track) {
+                log::warn!(
+                    "lifecycle: store writer '{}' ({}) skipped: a reply in this pass was cut at the output limit",
+                    step.action_id,
+                    op.op.as_str()
+                );
+                return Ok(());
+            }
+        }
+
         let run_id = self.focus_run_id.clone().unwrap_or_default();
         let mut vars = guard::track_vars(self.task_track.as_ref().ok_or_else(|| {
             LifecycleError::ValidationFailed(format!(
@@ -3788,6 +3859,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             routing_tier_used: 1,
             personal_flagged: inherited.personal_flagged,
             audit_unavailable: inherited.audit_unavailable,
+            truncated: false,
         });
         Ok(None)
     }
@@ -3853,6 +3925,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         Ok(None)
     }
@@ -3890,6 +3963,37 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             return self.execute_block_step(step, block_id);
         }
 
+        let ctx = self.step_context(step, step_index).await;
+        let scheduler = Arc::clone(&self.scheduler);
+
+        // Borrow distinct fields of self simultaneously — Rust borrow checker allows
+        // split field borrows within a single &mut self context.
+        let personal_track = self.personal_track.as_ref().unwrap();
+        let task_track = self.task_track.as_mut().unwrap();
+        let shared_state = self.shared_state.as_mut().unwrap();
+        let failure_handler = self.failure_handler.as_ref().unwrap();
+        let privacy_gateway = self.privacy_gateway.as_ref().unwrap();
+
+        Ok(StepExecutor::new()
+            .execute(
+                ctx,
+                personal_track,
+                task_track,
+                shared_state,
+                failure_handler,
+                privacy_gateway,
+                &scheduler,
+                self.app_handle.as_ref(),
+                &self.pool,
+            )
+            .await)
+    }
+
+    /// The StepContext of `step` (at `step_index`) for this run: its two tier axes,
+    /// the provider resolution, the floor consent preference and the run's identity.
+    /// Split out of execute_step unchanged so a resume that reviews a recorded step
+    /// (COND1-2, review_recorded_step) builds the same context that step ran with.
+    async fn step_context(&self, step: &ActionDefinition, step_index: usize) -> StepContext {
         // Axis 1: execution_tier — min(focus_max_permitted, focus_max_routing, step.routing_tier).
         // items.id=529: computed via ExternalAccess::min() (correct regardless
         // of any numbering) rather than raw u8::min() (which depended on the
@@ -3954,7 +4058,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         let external_input = self.external_input.clone();
         let persona_context = self._persona_context_rendered.clone();
         let focus_external_access = self._focus_external_access;
-        let scheduler = Arc::clone(&self.scheduler);
         let user_id = self.user_id.clone();
 
         // Floor consent preference (D5-152). Read from the Persona's encrypted
@@ -4041,7 +4144,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             (None, None)
         };
 
-        let ctx = StepContext {
+        StepContext {
             step: step.clone(),
             focus_id,
             focus_run_id,
@@ -4072,27 +4175,50 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             bound: self.chat_binding.clone(),
             store_tokens: self.store_tokens.clone(),
             plan: self.plan.clone(),
-        };
+        }
+    }
 
-        // Borrow distinct fields of self simultaneously — Rust borrow checker allows
-        // split field borrows within a single &mut self context.
-        let personal_track = self.personal_track.as_ref().unwrap();
-        let task_track = self.task_track.as_mut().unwrap();
+    /// COND1-2: Step 13 (Gate 3) again over the recorded output of `action_id`, a step
+    /// this run ran and recorded before it parked for the user's answers. The step is
+    /// not run again. A step that is not in the Focus or not on the track fails the
+    /// resume (fail closed).
+    async fn review_recorded_step(
+        &mut self,
+        action_id: &str,
+    ) -> Result<Option<FailureResult>, LifecycleError> {
+        let missing = || {
+            LifecycleError::ValidationFailed(format!(
+                "the step '{action_id}' awaiting its promotion review is not recorded in this run"
+            ))
+        };
+        let steps = &self.focus_def.as_ref().unwrap().steps;
+        let index = steps
+            .iter()
+            .position(|s| s.action_id == action_id)
+            .ok_or_else(missing)?;
+        let step = steps[index].clone();
+        let recorded = self
+            .task_track
+            .as_ref()
+            .unwrap()
+            .steps()
+            .iter()
+            .rev()
+            .find(|s| s.action_id == action_id)
+            .cloned()
+            .ok_or_else(missing)?;
+        let ctx = self.step_context(&step, index).await;
         let shared_state = self.shared_state.as_mut().unwrap();
         let failure_handler = self.failure_handler.as_ref().unwrap();
         let privacy_gateway = self.privacy_gateway.as_ref().unwrap();
-
         Ok(StepExecutor::new()
-            .execute(
+            .review_recorded_step(
                 ctx,
-                personal_track,
-                task_track,
+                &recorded,
                 shared_state,
                 failure_handler,
                 privacy_gateway,
-                &scheduler,
                 self.app_handle.as_ref(),
-                &self.pool,
             )
             .await)
     }
@@ -4136,15 +4262,50 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             // the step that actually paused. failure.action_id is always Some()
             // on this path: every real call site threads Some(&ctx.step.action_id)
             // into failure_handler.handle() (see executor.rs/failure.rs).
-            if !self._checkpointing_suspended {
-                if let Some(action_id) = failure.action_id.clone() {
-                    if let Err(e) = self
-                        .write_checkpoint_for(&action_id, CheckpointPark::AwaitingUser, Utc::now())
-                        .await
-                    {
-                        log::warn!("lifecycle: consent-gate pause checkpoint write failed: {e}");
+            //
+            // COND1-2 (a): Gate 3's consent park (executor Step 13) comes AFTER Step 12
+            // recorded the step, so it is the last step on the track. That park is
+            // marked: the resume goes on after the step and reviews its recorded output
+            // again instead of running it a second time. Every other pause comes
+            // before its step ran.
+            let recorded_step_review = (failure.action == FailureAction::AwaitConsent)
+                .then(|| failure.action_id.clone())
+                .flatten()
+                .filter(|a| {
+                    self.task_track
+                        .as_ref()
+                        .and_then(|t| t.steps().last())
+                        .is_some_and(|s| &s.action_id == a)
+                });
+            self.promotion_review_pending = recorded_step_review;
+            let review = self.promotion_review_pending.is_some();
+            let mut saved = false;
+            if let (false, Some(action_id)) =
+                (self._checkpointing_suspended, failure.action_id.clone())
+            {
+                let write = || {
+                    self.write_checkpoint_for(&action_id, CheckpointPark::AwaitingUser, Utc::now())
+                };
+                // COND1-2 (b): only this write says the recorded step is not
+                // to run again, so a review park retries it.
+                let written = if review {
+                    crate::write_failure::retry_transient(write).await
+                } else {
+                    write().await
+                };
+                match written {
+                    Ok(_) => saved = true,
+                    Err(e) => {
+                        log::warn!("lifecycle: consent-gate pause checkpoint write failed: {e}")
                     }
                 }
+            }
+            // COND1-2 (b): fail closed. A resume without this snapshot would run
+            // (and could bill) the recorded step again with no one choosing it.
+            if review && !saved {
+                return Ok(self
+                    .end_unsaved_review(failure, crisis_resource_block)
+                    .await);
             }
             // items.id=901 stage 7: the park reason is written with the row, in the same
             // function (write_run_row). If the row or the park cannot be stored it is held
@@ -4173,6 +4334,36 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             failure: Some(failure),
             crisis_resource_block,
         })
+    }
+
+    /// COND1-2 (b): a consent park on a recorded step whose snapshot could not
+    /// be written ends the run as failed, with no resumable state.
+    async fn end_unsaved_review(
+        &mut self,
+        failure: FailureResult,
+        crisis_resource_block: Option<String>,
+    ) -> RunResult {
+        self.promotion_review_pending = None;
+        self.purge_snapshots().await;
+        self.write_focus_run_record_logged("failed").await;
+        self.emit_status_with_content("failed", None, None, crisis_resource_block.as_deref());
+        RunResult {
+            focus_run_id: self.focus_run_id.clone().unwrap_or_default(),
+            status: "failed".to_owned(),
+            output_id: None,
+            output_content: None,
+            failure: Some(FailureResult {
+                action: FailureAction::Stop,
+                failure_mode: None,
+                plain_language: REVIEW_NOT_SAVED_MESSAGE.to_owned(),
+                is_recoverable: false,
+                severity: FailureSeverity::Stop,
+                action_id: failure.action_id,
+                focus_id: failure.focus_id,
+                metadata: None,
+            }),
+            crisis_resource_block,
+        }
     }
 
     /// Read current status from focus_runs table. Returns "unknown" on error.
@@ -4233,6 +4424,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 "routing_tier_used": s.routing_tier_used,
                 "personal_flagged": s.personal_flagged,
                 "audit_unavailable": s.audit_unavailable,
+                "truncated": s.truncated,
             })).collect::<Vec<_>>(),
             "sensitivity_ceiling": task_track.sensitivity_ceiling(),
         });
@@ -4291,13 +4483,37 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                     .await,
                 )
             };
+            // G1-1: ids are pinned and verified; status words are recorded apart.
+            let (ids, statuses) = match self.focus_def.as_ref() {
+                Some(d) => {
+                    crate::conductor::resume_pin::split_published(&d.steps, &self.store_vars)
+                }
+                None => (self.store_vars.clone(), Default::default()),
+            };
             // items.id=924: the fingerprint of the device values this pass seeded (a
             // hash only; none when it seeded no device).
-            crate::conductor::resume_pin::checkpoint_metadata(
+            let pinned = crate::conductor::resume_pin::checkpoint_metadata(
                 versions,
-                &self.store_vars,
+                &ids,
                 self.store_tokens.device_seed.fingerprint(),
+            );
+            crate::conductor::resume_pin::with_pass_state(
+                &pinned,
+                &statuses,
+                self.pass_start_absent.as_ref(),
             )
+        };
+
+        // A parking snapshot is the one with a purge_after (COND1-1 keys resume on it).
+        let purge_after = purge_after_for(park, at);
+
+        // COND1-2 (a): a park on a recorded step's Gate 3 review is marked, so a
+        // resume goes on AFTER that step and reviews its recorded output again.
+        let extra_metadata = match &self.promotion_review_pending {
+            Some(action) if purge_after.is_some() => {
+                with_promotion_review_marker(&extra_metadata, action)
+            }
+            _ => extra_metadata,
         };
 
         // items.id=888 (F7): the id is returned so reenter_step can carry it as its
@@ -4317,7 +4533,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         .bind(&shared_json)
         .bind(&manifest_json)
         .bind(&checkpoint_hash)
-        .bind(purge_after_for(park, at))
+        .bind(&purge_after)
         .bind(at.to_rfc3339())
         .bind(&extra_metadata)
         .execute(&mut conn)
@@ -5031,20 +5247,50 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// chat's stores as they are now, and give the run back its published ids. Writes
     /// nothing. Refuses (ResumeStoreChanged) when: the metadata does not parse; the store
     /// was unreadable at checkpoint time; a pinned seed's version differs now (or there is
-    /// no chat to read it from, or it cannot be read); a published id does not verify.
-    /// The ids are restored only after every check passed.
+    /// no chat to read it from, or the name is not a versioned name); a published id does
+    /// not verify. G2-3: a store that cannot be opened or read now is not a change: that is
+    /// ResumeStoreUnreadable, which leaves the run parked. The ids are restored only after
+    /// every check passed.
     pub(crate) async fn check_resume_pin(
         &mut self,
         extra: Option<&str>,
     ) -> Result<(), LifecycleError> {
         use crate::conductor::resume_pin;
         let changed = || LifecycleError::ResumeStoreChanged;
+        let unreadable = || LifecycleError::ResumeStoreUnreadable;
         let pinned = resume_pin::parse(extra).map_err(|_| changed())?;
         if pinned.unreadable {
             return Err(changed());
         }
+        // G1-1: status words are not verified against a store, only checked to be a
+        // word the publishing row can publish; the absent names must be names the
+        // steps read. Either refuses the resume otherwise.
+        if !pinned.statuses.is_empty() || pinned.pass_start_absent.is_some() {
+            let steps = &self
+                .focus_def
+                .as_ref()
+                .expect("check_resume_pin() requires load()")
+                .steps;
+            if !pinned
+                .statuses
+                .iter()
+                .all(|(var, word)| resume_pin::status_word_ok(steps, var, word))
+            {
+                return Err(changed());
+            }
+            let names = resume_pin::versioned_names(steps);
+            if !pinned
+                .pass_start_absent
+                .iter()
+                .flatten()
+                .all(|n| names.contains(&n.as_str()))
+            {
+                return Err(changed());
+            }
+        }
         let needs_versions = pinned.versions.as_ref().is_some_and(|v| !v.is_empty());
         if !needs_versions && pinned.published.is_empty() && pinned.device_seed.is_none() {
+            self.restore_pass_state(pinned.statuses, pinned.pass_start_absent);
             return Ok(());
         }
         let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
@@ -5062,7 +5308,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 key_hex,
             )
             .await
-            .map_err(|_| changed())?;
+            .map_err(|_| unreadable())?;
             let now = resume_pin::current_device_seed(
                 &mut conn,
                 &mut personal,
@@ -5071,7 +5317,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 steps,
             )
             .await
-            .map_err(|_| changed())?;
+            .map_err(|_| unreadable())?;
             if now.as_deref() != Some(pinned_seed) {
                 return Err(changed());
             }
@@ -5079,9 +5325,12 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         if let Some(pinned_versions) = pinned.versions.as_ref().filter(|v| !v.is_empty()) {
             let chat = self.context_key.as_deref().ok_or_else(changed)?;
             let names: Vec<&str> = pinned_versions.keys().map(String::as_str).collect();
+            if !names.iter().all(|n| resume_pin::is_versioned_name(n)) {
+                return Err(changed());
+            }
             let now = resume_pin::read_versions(&mut conn, Some(chat), &self.focus_id, &names)
                 .await
-                .map_err(|_| changed())?;
+                .map_err(|_| unreadable())?;
             if &now != pinned_versions {
                 return Err(changed());
             }
@@ -5100,7 +5349,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                         key_hex,
                     )
                     .await
-                    .map_err(|_| changed())?,
+                    .map_err(|_| unreadable())?,
                 )
             } else {
                 None
@@ -5113,12 +5362,27 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 &pinned.published,
             )
             .await
+            .map_err(|_| unreadable())?
             {
                 return Err(changed());
             }
             self.store_vars = pinned.published.into_iter().collect();
         }
+        self.restore_pass_state(pinned.statuses, pinned.pass_start_absent);
         Ok(())
+    }
+
+    /// G1-1: give a resumed run its status words and its pass-start absence back, once
+    /// every check of check_resume_pin passed.
+    fn restore_pass_state(
+        &mut self,
+        statuses: std::collections::BTreeMap<String, String>,
+        pass_start_absent: Option<std::collections::BTreeSet<String>>,
+    ) {
+        self.store_vars.extend(statuses);
+        if pass_start_absent.is_some() {
+            self.pass_start_absent = pass_start_absent;
+        }
     }
 
     /// Test only: take the resume basis from the run's row and latest snapshot, as
@@ -5474,7 +5738,7 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
     // so the id read here is the id the claim compares.
     let snapshot_row = sqlx::query(
         "SELECT id, action_id, task_track_json, shared_state_json, personal_context_manifest,
-                extra_metadata
+                extra_metadata, purge_after
          FROM focus_run_snapshots
          WHERE focus_run_id = ?
          ORDER BY created_at DESC, rowid DESC
@@ -5571,12 +5835,25 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
             let task_track = deserialize_task_track(&task_json)?;
             let shared_state = deserialize_shared_state_track(&shared_json)?;
 
+            // COND1-1: the snapshot's own kind, not the run's status, says whether it
+            // was written AT a step before it ran (a parking checkpoint, which always
+            // stores a purge_after) or AFTER a completed step (a periodic one, which
+            // never does). A parked run that was resumed and then interrupted is demoted
+            // to 'paused' with its parking snapshot still the latest, and a park whose
+            // checkpoint write failed leaves a periodic snapshot under an awaiting status.
+            let parked: bool = row.try_get::<Option<String>, _>("purge_after")?.is_some();
+            // COND1-2 (a): except a park on a recorded step's Gate 3 review, written
+            // after the step ran: the resume goes on after it and reviews its output.
+            let extra: Option<String> = row.try_get("extra_metadata")?;
+            let review_pending = parked
+                && promotion_review_marker(extra.as_deref()).as_deref() == Some(action_id.as_str());
+            let resume_at_step = parked && !review_pending;
+
             // items.id=681: staleness check, before the run is resumed. Writes nothing;
-            // the caller cancels. The step re-run at resume (awaiting_user and
-            // awaiting_schedule resume AT the checkpointed step) is excluded.
+            // the caller cancels. The step re-run at resume (a parking snapshot resumes
+            // AT the checkpointed step) is excluded.
             let manifest: Option<String> = row.try_get("personal_context_manifest")?;
-            let rerun = matches!(status.as_str(), "awaiting_user" | "awaiting_schedule")
-                .then_some(action_id.as_str());
+            let rerun = resume_at_step.then_some(action_id.as_str());
             if let crate::conductor::resume_staleness::Staleness::Stale(reason) =
                 crate::conductor::resume_staleness::check(
                     manifest.as_deref(),
@@ -5605,11 +5882,14 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
 
             // items.id=888 stage 5: the pin of the chat's stores (seed versions and
             // published ids). Writes nothing; the caller cancels on ResumeStoreChanged.
-            let extra: Option<String> = row.try_get("extra_metadata")?;
             run.check_resume_pin(extra.as_deref()).await?;
 
-            let resume_at =
-                resume_index(&run.focus_def.as_ref().unwrap().steps, &action_id, &status);
+            let resume_at = resume_index(
+                &run.focus_def.as_ref().unwrap().steps,
+                &action_id,
+                resume_at_step,
+            );
+            run.promotion_review_pending = review_pending.then(|| action_id.clone());
             (task_track, shared_state, resume_at)
         }
         None => (TaskTrack::new(), SharedStateTrack::new(), 0),
@@ -5712,8 +5992,44 @@ fn next_execution_tier(
     next_execution_tier_under(steps, step_index, ceiling, None)
 }
 
+/// COND1-2 (a): the extra_metadata key that marks a parking snapshot written after
+/// its step ran and was recorded (Gate 3's consent park, executor Step 13). Its value
+/// is that step's action_id. resume_pin::parse ignores keys it does not know.
+const PROMOTION_REVIEW_PENDING_KEY: &str = "promotion_review_pending";
+
+/// COND1-2 (b): what a run says when that snapshot could not be written.
+const REVIEW_NOT_SAVED_MESSAGE: &str = "Quiet Rabbit couldn't save this result, so it has ended \
+     this run. Starting again runs the step again, and an external service may bill it again. \
+     [Try again] [Get help]";
+
+/// `extra` (a checkpoint's extra_metadata object) with the marker added.
+fn with_promotion_review_marker(extra: &str, action_id: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(extra) {
+        Ok(serde_json::Value::Object(mut obj)) => {
+            obj.insert(
+                PROMOTION_REVIEW_PENDING_KEY.to_owned(),
+                serde_json::Value::String(action_id.to_owned()),
+            );
+            serde_json::Value::Object(obj).to_string()
+        }
+        // Not an object: left as it is (resume_pin refuses it anyway).
+        _ => extra.to_owned(),
+    }
+}
+
+/// The marker's action_id in a snapshot's extra_metadata, if any.
+fn promotion_review_marker(extra: Option<&str>) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(extra?.trim()).ok()?;
+    value
+        .get(PROMOTION_REVIEW_PENDING_KEY)?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Where a rehydrated run resumes: the index of the step after the
-/// checkpointed one, or AT it for a run parked on that very step.
+/// checkpointed one, or AT it for a parking snapshot (`parked`: written before
+/// that step ran, marked by its purge_after). COND1-1: keyed on the snapshot's
+/// kind, never on the run's status, which can change after the snapshot.
 ///
 /// items.id=496: awaiting_schedule's checkpoint is written for the step BEFORE
 /// it runs, same as awaiting_user's handoff-pause checkpoint (see execute()'s
@@ -5725,12 +6041,28 @@ fn next_execution_tier(
 /// next executed one are simply reached again, where their guards are evaluated
 /// over the restored track and give the same answer as before the interruption.
 /// Extracted from rehydrate_focus_run() unchanged so a test can drive the rule.
-fn resume_index(steps: &[ActionDefinition], action_id: &str, status: &str) -> usize {
+fn resume_index(steps: &[ActionDefinition], action_id: &str, parked: bool) -> usize {
     match steps.iter().position(|s| s.action_id == action_id) {
-        Some(i) if status == "awaiting_user" || status == "awaiting_schedule" => i,
+        Some(i) if parked => i,
         Some(i) => i + 1,
         None => 0,
     }
+}
+
+/// G1-2: may this store write go ahead, given the replies recorded so far in the
+/// pass? A write that replaces or extends the working draft (artifact_put with
+/// target working_draft, or artifact_append) is refused when any reply on the
+/// track was cut at the output limit (TaskStep::truncated): the revision and the
+/// voice pass that follows it both derive from the cut text, so the draft would
+/// lose its end. Every other write goes ahead. The rule is deliberately pass-wide:
+/// the track does not record which step each value was derived from.
+pub(crate) fn cut_reply_keeps_the_draft(op: &store_op::StoreOp, track: &TaskTrack) -> bool {
+    let writes_the_draft = match op.op {
+        store_op::Op::ArtifactPut => op.target.as_deref() == Some("working_draft"),
+        store_op::Op::ArtifactAppend => true,
+        _ => false,
+    };
+    !(writes_the_draft && track.steps().iter().any(|s| s.truncated))
 }
 
 /// Rebuild a TaskTrack from write_checkpoint()'s stored JSON shape
@@ -6637,6 +6969,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         run.task_track = Some(tt);
         run
@@ -7557,6 +7890,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             let result = run
                 .execute()
@@ -8018,6 +8352,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         run.task_track = Some(tt);
         let mut ss = SharedStateTrack::new();
@@ -8612,6 +8947,41 @@ mod tests {
     // the step-completion status and through checkpoint and resume.
     // -------------------------------------------------------------------------
 
+    /// G1-2: a pass with a cut reply does not replace or extend the working draft, and
+    /// the mark survives a checkpoint (a snapshot without it reads as not cut).
+    #[test]
+    fn a_cut_reply_keeps_the_draft_and_its_mark_survives_a_checkpoint() {
+        let op = |kind: store_op::Op, target: Option<&str>| store_op::StoreOp {
+            op: kind,
+            target: target.map(str::to_owned),
+            args: vec![(store_op::Slot::Value, "final_text".to_owned())],
+        };
+        let mut step = flagged_step(1, false);
+        let mut track = TaskTrack::new();
+        track.add_step(step.clone());
+        let put = op(store_op::Op::ArtifactPut, Some("working_draft"));
+        let report = op(store_op::Op::ArtifactPut, Some("validation_report"));
+        let append = op(store_op::Op::ArtifactAppend, Some("working_draft"));
+        assert!(cut_reply_keeps_the_draft(&put, &track));
+        step.truncated = true;
+        track.add_step(step);
+        assert!(!cut_reply_keeps_the_draft(&put, &track));
+        assert!(!cut_reply_keeps_the_draft(&append, &track));
+        assert!(
+            cut_reply_keeps_the_draft(&report, &track),
+            "other writes go ahead"
+        );
+
+        let back = deserialize_task_track(
+            r#"{"steps":[{"action_id":"a","output_var":"x","content":"c","sensitivity_severity":1,
+             "routing_tier_used":1,"personal_flagged":false,"audit_unavailable":false,"truncated":true},
+             {"action_id":"b","output_var":"y","content":"c","sensitivity_severity":1,
+             "routing_tier_used":1,"personal_flagged":false,"audit_unavailable":false}]}"#,
+        )
+        .unwrap();
+        assert!(back.steps()[0].truncated && !back.steps()[1].truncated);
+    }
+
     fn flagged_step(severity: i32, audit_unavailable: bool) -> TaskStep {
         TaskStep {
             action_id: "draft".to_owned(),
@@ -8621,6 +8991,7 @@ mod tests {
             routing_tier_used: 2,
             personal_flagged: true,
             audit_unavailable,
+            truncated: false,
         }
     }
 
@@ -9167,6 +9538,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             seed_run.task_track = Some(task_track);
             seed_run.shared_state = Some(SharedStateTrack::new());
@@ -9214,6 +9586,351 @@ mod tests {
         assert!(
             run.personal_track.as_ref().unwrap().is_sealed(),
             "rehydrate_focus_run must seal the freshly-fetched PersonalTrack, same as initialize()"
+        );
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// COND1-1: seed a quick-ask run (one step, "draft", at index 0) with `status` and
+    /// one checkpoint of `park`'s kind, then rehydrate it. The track holds "draft"'s
+    /// output for a periodic checkpoint (written AFTER the step ran) and nothing for a
+    /// parking one (written AT the step before it runs).
+    async fn rehydrate_after_checkpoint(status: &str, park: CheckpointPark) -> FocusRun {
+        let user_id = "cond1-1-user";
+        let persona_id = "cond1-1-persona";
+        let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+        let focus_run_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+                .await
+                .expect("open_outputs_db must succeed");
+            sqlx::query(
+                "INSERT INTO focus_runs
+                 (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
+                 VALUES (?, 'quick-ask', ?, 0, 1, NULL, 'input', ?)",
+            )
+            .bind(&focus_run_id)
+            .bind(status)
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .expect("seed focus_runs insert must succeed");
+        }
+        {
+            let mut seed_run: FocusRun = FocusRun::new(
+                user_id.to_owned(),
+                persona_id.to_owned(),
+                "quick-ask".to_owned(),
+                pool.clone(),
+                Arc::new(ConductorScheduler::new()),
+                "input".to_owned(),
+                false,
+                Some(RESUME_TEST_KEY_HEX.to_owned()),
+                None,
+                true,
+                std::collections::HashSet::new(),
+                None,
+            );
+            seed_run.focus_run_id = Some(focus_run_id.clone());
+            let mut personal_track = PersonalTrack::new();
+            personal_track.seal();
+            seed_run.personal_track = Some(personal_track);
+            let mut task_track = TaskTrack::new();
+            if matches!(park, CheckpointPark::Running) {
+                task_track.add_step(TaskStep {
+                    action_id: "draft".to_owned(),
+                    output_var: Some("draft_output".to_owned()),
+                    content: "Original draft output".to_owned(),
+                    sensitivity_severity: 1,
+                    routing_tier_used: 1,
+                    personal_flagged: false,
+                    audit_unavailable: false,
+                    truncated: false,
+                });
+            }
+            seed_run.task_track = Some(task_track);
+            seed_run.shared_state = Some(SharedStateTrack::new());
+            seed_run
+                .write_checkpoint_for("draft", park, Utc::now())
+                .await
+                .expect("the checkpoint write must succeed");
+        }
+        rehydrate_focus_run(
+            user_id.to_owned(),
+            persona_id.to_owned(),
+            focus_run_id,
+            pool,
+            Arc::new(ConductorScheduler::new()),
+            Some(RESUME_TEST_KEY_HEX.to_owned()),
+            std::collections::HashSet::new(),
+            None,
+        )
+        .await
+        .expect("rehydrate_focus_run must succeed")
+    }
+
+    /// COND1-1: a run parked AT "draft" that was resumed and then interrupted before its
+    /// next checkpoint is demoted to 'paused' at the next login. Its latest snapshot is
+    /// still the parking one, written before "draft" ran, so the next resume must start
+    /// AT "draft" again, not after it (which would skip the step and save no answer).
+    #[tokio::test]
+    async fn a_parked_run_interrupted_after_its_resume_resumes_at_the_parked_step() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let run = rehydrate_after_checkpoint("paused", CheckpointPark::AwaitingUser).await;
+        assert_eq!(
+            run.current_step, 0,
+            "a parking snapshot is written before its step runs: resume AT it"
+        );
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// COND1-1 (and the consequence of COND1-2 part b): a run whose status says
+    /// awaiting_user but whose latest snapshot is a periodic one (written AFTER "draft"
+    /// completed, the parking write having failed) must resume AFTER "draft", not run
+    /// the completed step a second time.
+    #[tokio::test]
+    async fn a_park_over_a_periodic_snapshot_does_not_rerun_the_completed_step() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let run = rehydrate_after_checkpoint("awaiting_user", CheckpointPark::Running).await;
+        assert_eq!(
+            run.current_step, 1,
+            "a periodic snapshot is written after its step completed: resume AFTER it"
+        );
+        assert_eq!(run.task_track.as_ref().unwrap().steps().len(), 1);
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// COND1-2: the result executor Step 13 returns when Gate 3 asks the user about a
+    /// step's output (executor.rs, Step13::AwaitConsent). Step 12 has already
+    /// recorded the step on the track when it is returned.
+    fn promotion_consent_park(action_id: &str, focus_id: &str) -> FailureResult {
+        FailureResult {
+            action: FailureAction::AwaitConsent,
+            failure_mode: None,
+            plain_language: "Quiet Rabbit identified personal information in this content. \
+                             Please review before it leaves your device."
+                .to_owned(),
+            is_recoverable: true,
+            severity: FailureSeverity::Pause,
+            action_id: Some(action_id.to_owned()),
+            focus_id: Some(focus_id.to_owned()),
+            metadata: None,
+        }
+    }
+
+    /// COND1-2 (b): the consent park's snapshot cannot be written. The status
+    /// alone would resume the run and execute the recorded step again, so it
+    /// ends as failed with nothing to resume. Both ways to have no snapshot: the
+    /// write fails, or checkpointing is suspended.
+    #[tokio::test]
+    async fn a_consent_park_that_cannot_be_saved_ends_the_run_as_failed() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let user_id = "cond1-2b-user";
+        let persona_id = "cond1-2b-persona";
+        let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+        let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+            .await
+            .expect("open_outputs_db must succeed");
+        sqlx::query(
+            "CREATE TRIGGER block_snapshots BEFORE INSERT ON focus_run_snapshots
+             BEGIN SELECT RAISE(FAIL, 'blocked'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("trigger");
+
+        for suspended in [false, true] {
+            let focus_run_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO focus_runs
+                 (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
+                 VALUES (?, 'quick-ask', 'running', 0, 1, NULL, 'input', ?)",
+            )
+            .bind(&focus_run_id)
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .expect("seed focus_runs insert must succeed");
+            let mut run: FocusRun = FocusRun::new(
+                user_id.to_owned(),
+                persona_id.to_owned(),
+                "quick-ask".to_owned(),
+                pool.clone(),
+                Arc::new(ConductorScheduler::new()),
+                "input".to_owned(),
+                false,
+                Some(RESUME_TEST_KEY_HEX.to_owned()),
+                None,
+                true,
+                std::collections::HashSet::new(),
+                None,
+            );
+            run.focus_run_id = Some(focus_run_id.clone());
+            run._checkpointing_suspended = suspended;
+            let mut personal_track = PersonalTrack::new();
+            personal_track.seal();
+            run.personal_track = Some(personal_track);
+            let mut task_track = TaskTrack::new();
+            task_track.add_step(TaskStep {
+                action_id: "draft".to_owned(),
+                output_var: Some("draft_output".to_owned()),
+                content: "Original draft output".to_owned(),
+                sensitivity_severity: 1,
+                routing_tier_used: 1,
+                personal_flagged: false,
+                audit_unavailable: false,
+                truncated: false,
+            });
+            run.task_track = Some(task_track);
+            run.shared_state = Some(SharedStateTrack::new());
+
+            let ended = run
+                .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
+                .await
+                .expect("the failure is reported, not an error");
+
+            assert_eq!(ended.status, "failed", "suspended={suspended}");
+            assert_eq!(
+                ended.failure.map(|f| f.plain_language).as_deref(),
+                Some(REVIEW_NOT_SAVED_MESSAGE)
+            );
+            let status: String = sqlx::query_scalar("SELECT status FROM focus_runs WHERE id = ?")
+                .bind(&focus_run_id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(status, "failed", "suspended={suspended}");
+        }
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// COND1-2 (a): a Gate 3 consent park after "draft" ran and was recorded must not
+    /// make the resume run "draft" again (a second model call, possibly billed, and a
+    /// second copy on the track). The resume goes on AFTER it, with "draft"'s recorded
+    /// output as the answer. No model is reachable in this test, so a re-run of
+    /// "draft" could not produce that output.
+    #[tokio::test]
+    async fn a_consent_park_on_a_recorded_step_resumes_after_it_without_running_it_again() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let user_id = "cond1-2-user";
+        let persona_id = "cond1-2-persona";
+        let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+        let focus_run_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+                .await
+                .expect("open_outputs_db must succeed");
+            sqlx::query(
+                "INSERT INTO focus_runs
+                 (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
+                 VALUES (?, 'quick-ask', 'running', 0, 1, NULL, 'input', ?)",
+            )
+            .bind(&focus_run_id)
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .expect("seed focus_runs insert must succeed");
+        }
+        {
+            let mut parked_run: FocusRun = FocusRun::new(
+                user_id.to_owned(),
+                persona_id.to_owned(),
+                "quick-ask".to_owned(),
+                pool.clone(),
+                Arc::new(ConductorScheduler::new()),
+                "input".to_owned(),
+                false,
+                Some(RESUME_TEST_KEY_HEX.to_owned()),
+                None,
+                true,
+                std::collections::HashSet::new(),
+                None,
+            );
+            parked_run.focus_run_id = Some(focus_run_id.clone());
+            let mut personal_track = PersonalTrack::new();
+            personal_track.seal();
+            parked_run.personal_track = Some(personal_track);
+            let mut task_track = TaskTrack::new();
+            task_track.add_step(TaskStep {
+                action_id: "draft".to_owned(),
+                output_var: Some("draft_output".to_owned()),
+                content: "Original draft output".to_owned(),
+                sensitivity_severity: 1,
+                routing_tier_used: 1,
+                personal_flagged: false,
+                audit_unavailable: false,
+                truncated: false,
+            });
+            parked_run.task_track = Some(task_track);
+            parked_run.shared_state = Some(SharedStateTrack::new());
+            let parked = parked_run
+                .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
+                .await
+                .expect("the park must succeed");
+            assert_eq!(parked.status, "awaiting_user");
+        }
+
+        let mut run: FocusRun = rehydrate_focus_run(
+            user_id.to_owned(),
+            persona_id.to_owned(),
+            focus_run_id.clone(),
+            pool.clone(),
+            Arc::new(ConductorScheduler::new()),
+            Some(RESUME_TEST_KEY_HEX.to_owned()),
+            std::collections::HashSet::new(),
+            None,
+        )
+        .await
+        .expect("rehydrate_focus_run must succeed");
+        assert_eq!(
+            run.current_step, 1,
+            "the consent park came after \"draft\" ran: resume AFTER it"
+        );
+        assert_eq!(run.task_track.as_ref().unwrap().steps().len(), 1);
+
+        let result = run
+            .resume_execution()
+            .await
+            .expect("the resume must succeed without a model");
+        assert_eq!(result.status, "awaiting_feedback");
+        assert_eq!(
+            result.output_content.as_deref(),
+            Some("Original draft output")
         );
 
         if let Some(v) = saved_root {
@@ -9902,6 +10619,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             task_track.add_step(TaskStep {
                 action_id: "draft_writing".to_owned(),
@@ -9911,6 +10629,7 @@ mod tests {
                 routing_tier_used: 2,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             task_track.add_step(TaskStep {
                 action_id: "quality_check".to_owned(),
@@ -9920,6 +10639,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             task_track.add_step(TaskStep {
                 action_id: "voice_transform".to_owned(),
@@ -9929,6 +10649,7 @@ mod tests {
                 routing_tier_used: 1,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
             seed_run.task_track = Some(task_track);
             seed_run.shared_state = Some(SharedStateTrack::new());
@@ -10050,6 +10771,7 @@ mod tests {
             routing_tier_used: 2,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         run.task_track.as_mut().unwrap().add_step(TaskStep {
             action_id: "quality_check".to_owned(),
@@ -10059,6 +10781,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         run.task_track.as_mut().unwrap().add_step(TaskStep {
             action_id: "voice_transform".to_owned(),
@@ -10068,6 +10791,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
 
         // Reenter draft_writing again -- the HARD INVARIANT under test:
@@ -10832,6 +11556,7 @@ mod tests {
                 routing_tier_used: 2,
                 personal_flagged: false,
                 audit_unavailable: false,
+                truncated: false,
             });
 
             let failure = run.execute_step(&step, 0).await.expect("block step runs");
@@ -10879,6 +11604,7 @@ mod tests {
             routing_tier_used: 2,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         }
     }
 
@@ -10949,6 +11675,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
         tt.add_step(TaskStep {
             action_id: "voice_transform".to_owned(),
@@ -10958,6 +11685,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         });
 
         let out = extraction_step_outputs(&tt, &def);
@@ -11892,7 +12620,7 @@ mod tests {
                         // A checkpoint is never keyed to a skipped step.
                         assert!(!action_id.starts_with("skip_"), "{action_id}");
                         resumed.task_track = Some(deserialize_task_track(&json).unwrap());
-                        resumed.current_step = resume_index(&full.steps, &action_id, "running");
+                        resumed.current_step = resume_index(&full.steps, &action_id, false);
                     }
                     None => {
                         // Nothing checkpointed yet (the crash came before any
@@ -12009,6 +12737,7 @@ mod tests {
             routing_tier_used: 1,
             personal_flagged: false,
             audit_unavailable: false,
+            truncated: false,
         }
     }
 
@@ -14038,6 +14767,7 @@ steps:
                 routing_tier_used: 1,
                 personal_flagged: flagged,
                 audit_unavailable: flagged,
+                truncated: false,
             };
             let record_of = |run: &FocusRun<crate::conductor::privacy::logger::TestLogger>| {
                 run.task_track
@@ -17119,6 +17849,163 @@ steps:
         .await;
     }
 
+    // -- G1-1: a run parked after brief_put resumes -------------------------------
+
+    /// The Writing Assistant's first pass in miniature: `brief_store` stores the brief
+    /// (content_brief) and publishes the status word brief_state = stored, then the
+    /// reply runs only when the brief was stored AND no brief existed at pass start,
+    /// and the retry when it was not stored. The two replies are markers here (a
+    /// session name and an artifact) so the test needs no model.
+    fn brief_pass_steps() -> Vec<ActionDefinition> {
+        let absent = guard::Guard::from_columns(Some("content_brief"), Some("absent"), None)
+            .unwrap()
+            .unwrap();
+        let mut reply = writer_step(
+            "reply",
+            "session_put",
+            Some("locked_intent"),
+            serde_json::json!({"value": "reply_out"}),
+            Some(("brief_state", "eq", Some("stored"))),
+        );
+        reply.and_guards = vec![absent.clone()];
+        let mut retry = writer_step(
+            "retry",
+            "artifact_put",
+            Some("voice_guidance"),
+            serde_json::json!({"value": "retry_out"}),
+            Some(("brief_state", "ne", Some("stored"))),
+        );
+        retry.and_guards = vec![absent];
+        vec![
+            writer_step(
+                "brief_store",
+                "brief_put",
+                Some("brief_state"),
+                serde_json::json!({"value": "brief_json"}),
+                Some(("content_brief", "absent", None)),
+            ),
+            reply,
+            retry,
+        ]
+    }
+
+    const G1_CHAT: &str = "chat-g1";
+    const G1_BRIEF: &str = r#"{"task": "Thank Ana for hosting", "recipient": "Ana", "points": ["Thanks for the dinner on Friday"]}"#;
+
+    fn brief_pass_run() -> FocusRun<crate::conductor::privacy::logger::TestLogger> {
+        writer_run(
+            brief_pass_steps(),
+            Some(G1_CHAT),
+            &[
+                ("brief_json", G1_BRIEF),
+                ("reply_out", "replied"),
+                ("retry_out", "asked again"),
+            ],
+        )
+    }
+
+    /// G1-1: the first pass runs `brief_store` and parks at the reply (its model call
+    /// failed and the user is asked to try again). The parking snapshot's metadata.
+    async fn parked_after_brief_put() -> String {
+        let mut run = brief_pass_run();
+        run.seed_store_tokens().await.unwrap();
+        let step = run.focus_def.as_ref().unwrap().steps[0].clone();
+        let op = step.store_op.clone().unwrap();
+        run.execute_store_writer(&step, &op).await.unwrap();
+        assert_eq!(
+            run.store_vars.get("brief_state").map(String::as_str),
+            Some("stored")
+        );
+        crate::persistence::output_store::test_seed_focus_run(
+            &run.user_id,
+            &run.persona_id,
+            CRISIS_TEST_KEY_HEX,
+            run.focus_run_id.as_deref().unwrap(),
+            &run.focus_id,
+        )
+        .await
+        .unwrap();
+        let id = run
+            .write_checkpoint_for("reply", CheckpointPark::AwaitingUser, Utc::now())
+            .await
+            .unwrap();
+        let mut conn = outputs(&run).await;
+        sqlx::query_scalar("SELECT extra_metadata FROM focus_run_snapshots WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    /// G1-1: a status word a store writer published (brief_state = stored) is not an
+    /// id and has no store to verify against. It must not refuse the resume as "saved
+    /// chat state changed", and the resumed run gets it back.
+    #[tokio::test]
+    async fn a_run_parked_after_brief_put_passes_the_resume_check() {
+        with_temp_data_root(async {
+            let extra = parked_after_brief_put().await;
+            let mut resumed = brief_pass_run();
+            resumed
+                .check_resume_pin(Some(&extra))
+                .await
+                .expect("a status word does not refuse the resume");
+            assert_eq!(
+                resumed.store_vars.get("brief_state").map(String::as_str),
+                Some("stored")
+            );
+
+            // Not verified, but not anything either: a word brief_put never publishes,
+            // or one under a variable no status row publishes, refuses the resume.
+            for bad in [
+                extra.replace("\"stored\"", "\"anything\""),
+                extra.replace("\"brief_state\"", "\"locked_intent\""),
+            ] {
+                assert_ne!(bad, extra);
+                let mut refused = brief_pass_run();
+                let err = refused.check_resume_pin(Some(&bad)).await.unwrap_err();
+                assert!(matches!(err, LifecycleError::ResumeStoreChanged), "{err:?}");
+                assert!(refused.store_vars.is_empty());
+            }
+        })
+        .await;
+    }
+
+    /// G1-1: the resumed pass takes the path the parked pass was on. The reply runs
+    /// (the brief was stored this pass) and the retry does not, although the brief the
+    /// pass itself stored is now in the store: guards see the chat as it was at pass
+    /// start.
+    #[tokio::test]
+    async fn a_run_parked_after_brief_put_resumes_on_the_reply() {
+        with_temp_data_root(async {
+            let extra = parked_after_brief_put().await;
+            let mut resumed = brief_pass_run();
+            resumed.check_resume_pin(Some(&extra)).await.unwrap();
+            resumed.current_step = 1;
+            assert!(resumed.execute().await.unwrap().is_none());
+            let mut conn = outputs(&resumed).await;
+            let intent = crate::persistence::session_store::get_session_variable(
+                &mut conn,
+                G1_CHAT,
+                "f",
+                "locked_intent",
+            )
+            .await
+            .unwrap()
+            .map(|v| v.value);
+            assert_eq!(intent.as_deref(), Some("replied"), "the reply ran");
+            let retry = crate::persistence::pass_artifact_store::get_artifact(
+                &mut conn,
+                G1_CHAT,
+                "f",
+                crate::persistence::pass_artifact_store::ArtifactKind::VoiceGuidance,
+            )
+            .await
+            .unwrap();
+            assert!(retry.is_none(), "the retry did not run");
+        })
+        .await;
+    }
+
     // -- items.id=924: the device-seed pin ---------------------------------------
 
     /// A run of chat PIN_CHAT whose one step reads {device_library_brief}.
@@ -17271,6 +18158,56 @@ steps:
                 matches!(err, LifecycleError::ResumeStoreChanged),
                 "added: {err:?}"
             );
+        })
+        .await;
+    }
+
+    /// G2-3: a store that cannot be read for the moment (another connection holds its
+    /// write lock) is not a change. The resume fails without the "saved chat state
+    /// changed" refusal, so the run is not cancelled, and the same resume passes once
+    /// the lock is gone.
+    #[tokio::test]
+    async fn a_locked_store_does_not_refuse_a_resume_as_changed() {
+        with_temp_data_root(async {
+            let mut run = device_pin_run();
+            add_device(&run, "Study laptop", "PF2ABC3D").await;
+            let extra = device_checkpoint(&mut run).await;
+            assert!(crate::conductor::resume_pin::parse(Some(&extra))
+                .unwrap()
+                .device_seed
+                .is_some());
+
+            let mut writer = personal(&run).await;
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut writer)
+                .await
+                .unwrap();
+            // Efficiency 1 Fix A: an open of a file this process already migrated takes
+            // no lock and would pass; forget it so the open meets the lock, as the first
+            // open of personal.db after a restart does.
+            crate::persistence::migrations::forget_migrated_for_test(
+                &crate::persistence::migrations::get_data_root()
+                    .join("users")
+                    .join(&run.user_id)
+                    .join("personas")
+                    .join(&run.persona_id)
+                    .join("personal.db"),
+            );
+            let err = device_pin_run()
+                .check_resume_pin(Some(&extra))
+                .await
+                .unwrap_err();
+            assert!(
+                !matches!(err, LifecycleError::ResumeStoreChanged),
+                "a lock is not a change: {err:?}"
+            );
+            sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+            drop(writer);
+
+            device_pin_run()
+                .check_resume_pin(Some(&extra))
+                .await
+                .expect("the same resume passes once the lock is gone");
         })
         .await;
     }
