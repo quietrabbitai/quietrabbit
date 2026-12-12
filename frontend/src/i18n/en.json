@@ -145,7 +145,7 @@
       "unnamedPersona": "one of your Personas",
       "confirm": {
         "chatHistory": "The chat history for {{persona}} is damaged and can't be carried over.",
-        "personalFacts": "The information Quiet Rabbit knew about {{persona}} is damaged and can't be carried over. Any shared groups or live sharing of it need to be set up again.",
+        "personalFacts": "The information Quiet Rabbit knew about {{persona}} is damaged and can't be carried over. Any shared groups or live sharing of it need to be set up again. If you share it live again, their copy changes to match what's here then.",
         "savedResults": "The saved results and Topics for {{persona}} are damaged and can't be carried over.",
         "focusNotes": "The notes for a Focus in {{persona}} are damaged and can't be carried over.",
         "topicState": "The working state of a Topic in {{persona}} is damaged and can't be carried over.",
@@ -155,7 +155,7 @@
       },
       "notice": {
         "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
-        "personalFacts": "The information Quiet Rabbit knew about {{persona}} is damaged and couldn't be carried over. Any shared groups or live sharing of it need to be set up again.",
+        "personalFacts": "The information Quiet Rabbit knew about {{persona}} is damaged and couldn't be carried over. Any shared groups or live sharing of it need to be set up again. If you share it live again, their copy changes to match what's here then.",
         "savedResults": "The saved results and Topics for {{persona}} are damaged and couldn't be carried over.",
         "focusNotes": "The notes for a Focus in {{persona}} are damaged and couldn't be carried over.",
         "topicState": "The working state of a Topic in {{persona}} is damaged and couldn't be carried over.",

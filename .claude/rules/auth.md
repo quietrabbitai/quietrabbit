@@ -48,8 +48,9 @@ paths:
   item row (state committed, note "opens under neither key; left as it is"). It never blocks a
   password change, restore or new recovery phrase. A blob that cannot be READ refuses the rotation
   with nothing changed.
-- A DAMAGED database (items.id=1028) is one that fails page authentication, or that SQLite calls
-  corrupt or not a database, AFTER stale sidecars are settled, while at least one other database (not
+- A DAMAGED database (items.id=1028) is one that fails page authentication (cipher_integrity_check rows
+  "HMAC verification failed for page N" or "page N has an invalid size ..."; any other row is an error
+  and refuses), or that SQLite calls corrupt or not a database, AFTER stale sidecars are settled, while at least one other database (not
   an empty file) opens under the old key. Busy, I/O and permission errors still refuse. None opening
   refuses (DatabaseUnreadable). It is never written to: its item row gets the note DAMAGED, and after
   promotion (before finish, so resume completes it) it is renamed `<name>.damaged-e<old epoch>` with

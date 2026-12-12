@@ -772,15 +772,43 @@ pub enum DbHealth {
     Damaged,
 }
 
+/// Whether a `cipher_integrity_check` row says a page of the file is bad. The
+/// other rows SQLCipher returns (a failed read, a failed HMAC operation, a
+/// setup or memory failure) say nothing about the file.
+fn is_bad_page_row(row: &str) -> bool {
+    let number = |s: &str| s.parse::<u64>().is_ok();
+    if let Some(page) = row.strip_prefix("HMAC verification failed for page ") {
+        return number(page);
+    }
+    row.strip_prefix("page ")
+        .and_then(|rest| rest.split_once(" has an invalid size of "))
+        .is_some_and(|(page, rest)| number(page) && rest.ends_with(" bytes)"))
+}
+
+/// Whether `cipher_integrity_check`'s rows say every page authenticates. `false`
+/// only when every row names a bad page; any other row is an error, so that a
+/// passing failure never gets a database set aside.
+fn pages_authentic_from_rows(rows: &[String]) -> Result<bool, RekeyError> {
+    match rows.iter().find(|row| !is_bad_page_row(row)) {
+        Some(other) => Err(RekeyError::Unreadable(format!(
+            "the integrity check could not be run: {other}"
+        ))),
+        None => Ok(rows.is_empty()),
+    }
+}
+
 /// `cipher_integrity_check` returns no rows and sqlite_master reads. `false`
 /// is damage; a busy file or any other failure is an error.
 async fn pages_authentic(conn: &mut SqliteConnection) -> Result<bool, RekeyError> {
-    match sqlx::query("PRAGMA cipher_integrity_check")
+    match sqlx::query_scalar::<_, String>("PRAGMA cipher_integrity_check")
         .fetch_all(&mut *conn)
         .await
     {
-        Ok(bad_pages) if bad_pages.is_empty() => {}
-        Ok(_) => return Ok(false),
+        Ok(rows) => {
+            if !pages_authentic_from_rows(&rows)? {
+                return Ok(false);
+            }
+        }
         Err(e) if is_damage(&e) => return Ok(false),
         Err(e) => return Err(busy_or(e)),
     }
@@ -1216,6 +1244,50 @@ mod tests {
             .unwrap()
             .items
             .is_empty());
+    }
+
+    // items.id=1028: a row from a failed read, a failed HMAC operation or a
+    // setup failure says nothing about the file, so it must not count as damage.
+    #[test]
+    fn only_a_failed_page_check_or_a_short_page_is_damage() {
+        let rows = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(pages_authentic_from_rows(&[]).unwrap());
+        for damage in [
+            rows(&["HMAC verification failed for page 2"]),
+            rows(&["page 7 has an invalid size of 100 bytes (expected 4096 bytes)"]),
+            rows(&[
+                "HMAC verification failed for page 1",
+                "page 3 has an invalid size of 1 bytes (expected 4096 bytes)",
+            ]),
+        ] {
+            assert!(!pages_authentic_from_rows(&damage).unwrap(), "{damage:?}");
+        }
+        for other in [
+            "error reading 4096 bytes from file page 2 at offset 4096",
+            "HMAC operation failed for page 2",
+            "HMAC operation failed (OOM)",
+            "HMAC verification failed (OOM)",
+            "page has an invalid size (OOM)",
+            "error reading from file (OOM)",
+            "HMAC is not enabled, unable to integrity check",
+            "unable to allocate memory for hmac",
+            "database file is undefined",
+            "HMAC verification failed for page x",
+            "",
+        ] {
+            for set in [
+                rows(&[other]),
+                rows(&["HMAC verification failed for page 1", other]),
+            ] {
+                assert!(
+                    matches!(
+                        pages_authentic_from_rows(&set),
+                        Err(RekeyError::Unreadable(_))
+                    ),
+                    "{set:?}"
+                );
+            }
+        }
     }
 
     #[test]
