@@ -3217,13 +3217,20 @@ mod tests {
 
         do_login(&app, "Alice", "password123").await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        // Two: the recovery task, and the entity-purge reconcile that login also
-        // spawns. Both open the write-locked outputs.db and wait on the busy
-        // timeout, each under its own Sweep lease (DB1-3).
+        // Exactly one: the recovery task, whose demote is waiting on the lock. The
+        // entity-purge reconcile that login also spawns takes its own Sweep lease,
+        // but only reads this already-migrated outputs.db, so it does not wait and
+        // is given time to finish.
+        for _ in 0..200 {
+            if crate::auth::writer_gate::counts(&user_id).sweeps <= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(
             crate::auth::writer_gate::counts(&user_id).sweeps,
-            2,
-            "login returned while both tasks still hold their Sweep leases"
+            1,
+            "login returned while the recovery task still holds its Sweep lease"
         );
 
         sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
