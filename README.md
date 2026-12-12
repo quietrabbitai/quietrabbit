@@ -50,7 +50,8 @@ shared across Personas. Never exported without your permission.
 **Chat** is where you talk to Quiet Rabbit. Each chat belongs to one Persona and is filed
 into History once its first reply is saved; starting a new chat never deletes the old one.
 **Cloud Chat** is a split-screen view for taking a question to an outside service such as
-Duck.ai, Claude, ChatGPT or Gemini; Quiet Rabbit asks before anything leaves your device.
+Duck.ai, Claude, ChatGPT or Gemini. What you type or paste there goes straight to that
+service, without a check by Quiet Rabbit.
 
 ---
 
