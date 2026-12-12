@@ -447,6 +447,14 @@ pub async fn get_key_epoch(
     user_id: &str,
 ) -> Result<Option<u64>, UserStoreError> {
     let mut conn = pool.acquire().await?;
+    get_key_epoch_conn(&mut conn, user_id).await
+}
+
+/// `get_key_epoch` on a connection the caller already holds.
+pub async fn get_key_epoch_conn(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+) -> Result<Option<u64>, UserStoreError> {
     let row: Option<(i64,)> =
         sqlx::query_as("SELECT key_epoch FROM user_key_wrappers WHERE user_id = ?")
             .bind(user_id)

@@ -929,14 +929,19 @@ fn now() -> String {
 /// lockout that needs manual DB surgery to clear.
 const STALE_LOCK_THRESHOLD_SECS: i64 = 300;
 
-/// "hostname:pid:uuid" lock identity string.
-/// UUID is generated once per process startup via OnceLock — eliminates
-/// PID-reuse false ownership.
+/// "hostname:pid:uuid" lock identity string, built once per process: a host
+/// renamed while the app runs must not make its own lock look like another
+/// host's (items.id=1028). The UUID eliminates PID-reuse false ownership.
 fn process_id() -> String {
-    static UUID: OnceLock<String> = OnceLock::new();
-    let uuid = UUID.get_or_init(|| uuid::Uuid::new_v4().to_string());
-    let host = gethostname::gethostname().to_string_lossy().into_owned();
-    format!("{}:{}:{}", host, std::process::id(), uuid)
+    static IDENTITY: OnceLock<String> = OnceLock::new();
+    lock_identity(&IDENTITY, || {
+        gethostname::gethostname().to_string_lossy().into_owned()
+    })
+}
+
+fn lock_identity(cell: &OnceLock<String>, host: impl FnOnce() -> String) -> String {
+    cell.get_or_init(|| format!("{}:{}:{}", host(), std::process::id(), uuid::Uuid::new_v4()))
+        .clone()
 }
 
 /// Open a raw SqliteConnection without key or journal configuration.
@@ -1307,10 +1312,13 @@ pub async fn schema_version_exists(db_path: &Path, key_hex: Option<&str>) -> boo
 /// redundant re-scan on every subsequent open of a file THIS process has
 /// already opened and verified, which is what made integrity_check fire
 /// hundreds of times per session before this change.
-static CHECKED_FILES: OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = OnceLock::new();
+///
+/// An entry is for the file that passed, not for its path: a file put in its
+/// place (restored from a backup, say) is checked again (items.id=1028).
+static CHECKED_FILES: OnceLock<std::sync::Mutex<HashMap<PathBuf, FileIdentity>>> = OnceLock::new();
 
-fn checked_files_set() -> &'static std::sync::Mutex<HashSet<PathBuf>> {
-    CHECKED_FILES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+fn checked_files() -> &'static std::sync::Mutex<HashMap<PathBuf, FileIdentity>> {
+    CHECKED_FILES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 /// Files whose trailing check FAILED in this process run (DB1-2). A file in
@@ -1323,12 +1331,17 @@ fn failed_files_set() -> &'static std::sync::Mutex<HashSet<PathBuf>> {
     FAILED_FILES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
-/// Whether `path` passed its check earlier in this process run.
+/// Whether the file now at `path` passed its check earlier in this process run.
+/// A file that cannot be identified never has.
 fn already_checked_this_run(path: &Path) -> bool {
-    checked_files_set()
+    let Some(now) = file_identity(path) else {
+        return false;
+    };
+    checked_files()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(path)
+        .get(path)
+        == Some(&now)
 }
 
 /// Whether `path` failed its check earlier in this process run.
@@ -1346,18 +1359,21 @@ fn failed_this_run(path: &Path) -> bool {
 /// The path lock in migrate_db_file serializes the opens of one file, so
 /// recording after the check cannot race another open's decision.
 fn record_integrity_result(path: &Path, ok: bool) {
-    let (add, remove) = if ok {
-        (checked_files_set(), failed_files_set())
-    } else {
-        (failed_files_set(), checked_files_set())
-    };
-    remove
+    let mut checked = checked_files()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(path);
-    add.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(path.to_path_buf());
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut failed = failed_files_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    checked.remove(path);
+    if !ok {
+        failed.insert(path.to_path_buf());
+        return;
+    }
+    failed.remove(path);
+    if let Some(identity) = file_identity(path) {
+        checked.insert(path.to_path_buf(), identity);
+    }
 }
 
 /// Efficiency 1 Fix A: files this process has already migrated, with the identity
@@ -1487,10 +1503,7 @@ pub(crate) fn forget_migrated_for_test(path: &Path) {
 
 #[cfg(test)]
 fn is_marked_checked_for_test(path: &Path) -> bool {
-    checked_files_set()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(path)
+    already_checked_this_run(path)
 }
 
 /// Pure decision for run_pending's trailing consistency check — factored
@@ -5542,7 +5555,10 @@ mod tests {
 
     #[test]
     fn integrity_check_decision_skips_a_same_run_reopen_of_an_already_checked_file() {
-        let fake_path = PathBuf::from(format!("/fake/gate-test-{}.db", uuid::Uuid::new_v4()));
+        // A real file: an entry is for the file, not only its path.
+        let dir = tempfile::tempdir().unwrap();
+        let fake_path = dir.path().join("gate-test.db");
+        std::fs::write(&fake_path, b"x").unwrap();
         // The first open runs the full check; its passing result records
         // this path as checked (DB1-2: only a check that passed does).
         assert_eq!(integrity_check_decision(Some(&fake_path), 3), Some(true));
@@ -5558,7 +5574,10 @@ mod tests {
     #[test]
     fn integrity_check_decision_keeps_running_the_full_check_on_a_file_that_failed_it() {
         // DB1-2: a file whose check failed must not be skipped on later opens.
-        let fake_path = PathBuf::from(format!("/fake/gate-test-{}.db", uuid::Uuid::new_v4()));
+        // A real file: an entry is for the file, not only its path.
+        let dir = tempfile::tempdir().unwrap();
+        let fake_path = dir.path().join("gate-test.db");
+        std::fs::write(&fake_path, b"x").unwrap();
         assert_eq!(integrity_check_decision(Some(&fake_path), 0), Some(false));
         record_integrity_result(&fake_path, false);
         assert_eq!(integrity_check_decision(Some(&fake_path), 0), Some(true));
@@ -5566,6 +5585,33 @@ mod tests {
         // Once it passes, it is skipped like any other checked file.
         record_integrity_result(&fake_path, true);
         assert_eq!(integrity_check_decision(Some(&fake_path), 0), None);
+    }
+
+    #[test]
+    fn a_file_replaced_at_a_checked_path_is_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("checked.db");
+        std::fs::write(&db, b"first").unwrap();
+        record_integrity_result(&db, true);
+        assert_eq!(integrity_check_decision(Some(&db), 0), None);
+
+        let other = dir.path().join("other.db");
+        std::fs::write(&other, b"second").unwrap();
+        std::fs::rename(&other, &db).unwrap();
+        assert_eq!(integrity_check_decision(Some(&db), 0), Some(false));
+
+        // A file that cannot be identified is never skipped.
+        let gone = dir.path().join("gone.db");
+        record_integrity_result(&gone, true);
+        assert_eq!(integrity_check_decision(Some(&gone), 0), Some(false));
+    }
+
+    #[test]
+    fn the_migration_lock_identity_does_not_change_when_the_host_is_renamed() {
+        let cell = OnceLock::new();
+        let first = lock_identity(&cell, || "before".to_owned());
+        assert_eq!(lock_identity(&cell, || "after".to_owned()), first);
+        assert!(first.starts_with("before:"));
     }
 
     #[tokio::test]
