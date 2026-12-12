@@ -6999,4 +6999,46 @@ mod tests {
             "an open must wait for the writer (busy_timeout), not fail at once: {result:?}"
         );
     }
+
+    /// DB1-3: the step's own transaction. Another connection takes the write lock
+    /// after the migration lock was acquired; the v1 replay reads before it
+    /// writes, so without a write as its first statement it fails at once.
+    #[tokio::test]
+    async fn a_migration_step_waits_for_a_writer_that_arrives_after_the_lock() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let mut conn = open_keyed_scratch(&db).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &fake_v1_steps(),
+        )
+        .await
+        .expect("scratch file must migrate");
+
+        let mut writer = open_keyed_scratch(&db).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+            writer.close().await.unwrap();
+        });
+        // A read, then a write: the shape of a v1 replay over a real schema.
+        let reads_first = [Step {
+            version: 1,
+            sql: "SELECT version FROM schema_version;\n\
+                  INSERT OR IGNORE INTO schema_version (version, applied_at, description) \
+                  VALUES (1, 'x', 'x');",
+            fk_off: false,
+        }];
+        let result = run_pending(&mut conn, "fake", None, &reads_first).await;
+        release.await.unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
 }
