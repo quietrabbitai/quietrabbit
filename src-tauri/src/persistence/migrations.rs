@@ -998,7 +998,14 @@ async fn bootstrap_lock_table(conn: &mut SqliteConnection) -> Result<(), Migrati
 ///
 /// If the row is already held, falls through to try_reclaim_stale_lock() to
 /// recover from a holder that crashed before ever calling release_lock().
-async fn acquire_lock(conn: &mut SqliteConnection) -> Result<bool, MigrationError> {
+///
+/// `own_file_lock_held` says the caller holds this file's path_lock
+/// (migrate_db_file): no other migration of this file can be running in this
+/// process, so a row this process's own identity holds was leaked (DB1-1).
+async fn acquire_lock_as(
+    conn: &mut SqliteConnection,
+    own_file_lock_held: bool,
+) -> Result<bool, MigrationError> {
     let pid = process_id();
     let result = sqlx::query(
         "UPDATE migration_lock SET locked_at = ?, locked_by = ? \
@@ -1013,7 +1020,61 @@ async fn acquire_lock(conn: &mut SqliteConnection) -> Result<bool, MigrationErro
         return Ok(true);
     }
 
-    try_reclaim_stale_lock(conn, &pid).await
+    try_reclaim_stale_lock(conn, &pid, own_file_lock_held).await
+}
+
+#[cfg(test)]
+async fn acquire_lock(conn: &mut SqliteConnection) -> Result<bool, MigrationError> {
+    acquire_lock_as(conn, false).await
+}
+
+/// Whether the holder named by a lock row's `locked_by` ("hostname:pid:uuid")
+/// is known not to be migrating now (DB1-1), so its lock can be reclaimed at
+/// once instead of after STALE_LOCK_THRESHOLD_SECS:
+/// - this process's own identity, when the caller holds the file's path_lock
+///   (a dropped open future or a cancelled task leaked it: no live holder);
+/// - this host and this pid with another uuid: an earlier process that had
+///   our pid, which is gone since we have it now;
+/// - this host and a pid that no longer runs.
+///
+/// Anything else (another host, a pid that still runs, a row that does not
+/// parse) is not known to be gone and keeps the age rule.
+fn lock_holder_is_gone(locked_by: &str, own_file_lock_held: bool) -> bool {
+    if locked_by == process_id() {
+        return own_file_lock_held;
+    }
+    let mut parts = locked_by.rsplitn(3, ':');
+    let (Some(_uuid), Some(pid), Some(host)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return false;
+    };
+    if host != gethostname::gethostname().to_string_lossy() {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    !pid_is_running(pid)
+}
+
+/// Whether a process with this pid exists on this host (a zombie counts as
+/// gone). A pid that cannot be looked up counts as running.
+fn pid_is_running(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+    if pid == 0 {
+        return true;
+    }
+    let target = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(target)
+        .is_some_and(|p| p.status() != ProcessStatus::Zombie)
 }
 
 /// If migration_lock is held but locked_at is older than
@@ -1034,15 +1095,48 @@ async fn acquire_lock(conn: &mut SqliteConnection) -> Result<bool, MigrationErro
 async fn try_reclaim_stale_lock(
     conn: &mut SqliteConnection,
     pid: &str,
+    own_file_lock_held: bool,
 ) -> Result<bool, MigrationError> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT locked_at FROM migration_lock WHERE id = 1")
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT locked_at, locked_by FROM migration_lock WHERE id = 1")
             .fetch_optional(&mut *conn)
             .await?;
 
-    let Some((Some(locked_at),)) = row else {
+    let Some((Some(locked_at), locked_by)) = row else {
         return Ok(false);
     };
+
+    // DB1-1: a holder known to be gone is reclaimed at once, whatever the
+    // lock's age. Compare-and-swap on both columns, as below.
+    if let Some(holder) = locked_by
+        .as_deref()
+        .filter(|h| lock_holder_is_gone(h, own_file_lock_held))
+    {
+        let result = sqlx::query(
+            "UPDATE migration_lock SET locked_at = ?, locked_by = ? \
+             WHERE id = 1 AND locked_at = ? AND locked_by = ?",
+        )
+        .bind(now())
+        .bind(pid)
+        .bind(&locked_at)
+        .bind(holder)
+        .execute(&mut *conn)
+        .await?;
+        let reclaimed = result.rows_affected() == 1;
+        if reclaimed {
+            log::warn!(
+                "migration_lock reclaimed at once: its holder ({}) is no longer running \
+                 or was this process's own leaked lock. Proceeding as {}.",
+                if holder == pid {
+                    "this process"
+                } else {
+                    "an earlier process"
+                },
+                pid
+            );
+        }
+        return Ok(reclaimed);
+    }
 
     let held_since = match chrono::DateTime::parse_from_rfc3339(&locked_at) {
         Ok(ts) => ts.with_timezone(&chrono::Utc),
@@ -1106,14 +1200,17 @@ async fn try_reclaim_stale_lock(
 /// every retry still returns false, same as before, and run_migrations
 /// still surfaces MigrationError::Locked's existing "try again in a
 /// moment" message in that case.
-async fn acquire_lock_with_retry(conn: &mut SqliteConnection) -> Result<bool, MigrationError> {
+async fn acquire_lock_with_retry(
+    conn: &mut SqliteConnection,
+    own_file_lock_held: bool,
+) -> Result<bool, MigrationError> {
     const MAX_ATTEMPTS: u32 = 8;
     const INITIAL_DELAY_MS: u64 = 50;
     const MAX_DELAY_MS: u64 = 500;
 
     let mut delay_ms = INITIAL_DELAY_MS;
     for attempt in 0..MAX_ATTEMPTS {
-        if acquire_lock(conn).await? {
+        if acquire_lock_as(conn, own_file_lock_held).await? {
             return Ok(true);
         }
         if attempt + 1 == MAX_ATTEMPTS {
@@ -1316,7 +1413,9 @@ async fn run_migrations_with_steps(
 
     bootstrap_lock_table(conn).await?;
 
-    if !acquire_lock_with_retry(conn).await? {
+    // db_path is Some only for migrate_db_file, which holds the file's
+    // path_lock for the whole call.
+    if !acquire_lock_with_retry(conn, db_path.is_some()).await? {
         return Err(MigrationError::Locked);
     }
 
@@ -2374,7 +2473,8 @@ mod tests {
         let mut conn2 = open_raw(&db_path).await.expect("conn2 open failed");
         bootstrap_lock_table(&mut conn2).await.unwrap();
 
-        let retry_handle = tokio::spawn(async move { acquire_lock_with_retry(&mut conn2).await });
+        let retry_handle =
+            tokio::spawn(async move { acquire_lock_with_retry(&mut conn2, false).await });
 
         // Give the retry loop a couple of failed attempts before releasing
         // conn1's hold, so this test actually exercises the retry path
@@ -6599,5 +6699,117 @@ mod tests {
             assert!(table_exists(&mut conn, table).await, "{table}");
         }
         assert_old_rows_survive(&mut conn).await;
+    }
+
+    // -- DB1-1: a leaked migration_lock -------------------------------------
+
+    fn fake_v1_steps() -> [Step; 1] {
+        [Step {
+            version: 1,
+            sql: FAKE_V1,
+            fk_off: false,
+        }]
+    }
+
+    /// A migrated scratch file whose migration_lock row is then set by hand,
+    /// as a holder that never reached release_lock() would leave it.
+    async fn scratch_with_held_lock(db: &Path, locked_by: &str) {
+        let mut conn = open_keyed_scratch(db).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &fake_v1_steps(),
+        )
+        .await
+        .expect("scratch file must migrate");
+        sqlx::query("UPDATE migration_lock SET locked_at = ?, locked_by = ? WHERE id = 1")
+            .bind(now())
+            .bind(locked_by)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        use sqlx::Connection;
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lock_leaked_by_this_process_does_not_block_the_next_open_of_the_file() {
+        // A dropped open future (a timeout, a Stop) leaves this process's own
+        // lock row behind. The path lock rules out a live holder in this
+        // process, so the next open of that file must not wait 5 minutes.
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        scratch_with_held_lock(&db, &process_id()).await;
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_v1_steps(),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(migration_lock_row(&mut conn).await, (None, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lock_left_by_a_dead_process_on_this_host_is_reclaimed_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let host = gethostname::gethostname().to_string_lossy().into_owned();
+        let dead = crate::test_support::procs::dead_pid();
+        scratch_with_held_lock(&db, &format!("{host}:{dead}:an-older-run")).await;
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &fake_v1_steps(),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fresh_lock_held_by_a_live_process_still_blocks() {
+        // The reclaim must not take a lock from a process that may still be
+        // migrating: a live pid on this host, or another host.
+        let tmp = tempfile::tempdir().unwrap();
+        let host = gethostname::gethostname().to_string_lossy().into_owned();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        for (n, holder) in [
+            format!("{host}:{}:another-run", child.id()),
+            "some-other-host:1:another-run".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = tmp.path().join(format!("fake-{n}.db"));
+            scratch_with_held_lock(&db, &holder).await;
+            let mut conn = open_keyed_scratch(&db).await;
+            let result = run_migrations_with_steps(
+                &mut conn,
+                "fake",
+                Some(TEST_KEY_HEX),
+                Some(&db),
+                &fake_v1_steps(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(MigrationError::Locked)),
+                "{holder}: {result:?}"
+            );
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
