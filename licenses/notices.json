@@ -1,0 +1,152 @@
+{
+  "_comment": "Hand entries for THIRD_PARTY_NOTICES.txt (items.id=600). scripts/release/generate_notices.py reads this file; where each text came from is in licenses/SOURCES.md. A version given as {file, pattern} is read from that pin file on every build. DRAFT: the statements and notes are user-facing wording for Jason's approval.",
+  "statements": [
+    "Built with Llama. Quiet Rabbit can download Meta's Llama models when you choose one. See the Llama entries below.",
+    "Logos of AI services and other companies shown in Quiet Rabbit belong to their owners. Quiet Rabbit uses them only to show which service is meant."
+  ],
+  "choices": {
+    "self_cell": "Apache-2.0"
+  },
+  "components": [
+    {
+      "name": "SQLCipher (Zetetic LLC)",
+      "version": {
+        "file": "scripts/release/build_sqlcipher.sh",
+        "pattern": "^SQLCIPHER_VERSION=(\\S+)"
+      },
+      "licence": "BSD-3-Clause",
+      "where": "Compiled into the Quiet Rabbit program.",
+      "texts": [
+        "licenses/sqlcipher/LICENSE.md"
+      ],
+      "note": "It includes SQLite, which is in the public domain."
+    },
+    {
+      "name": "OpenSSL",
+      "version": {
+        "file": "scripts/release/build_sqlcipher.sh",
+        "pattern": "^OPENSSL_VERSION=(\\S+)"
+      },
+      "licence": "Apache-2.0",
+      "where": "Compiled into the Quiet Rabbit program.",
+      "texts": [
+        "licenses/openssl/LICENSE.txt"
+      ]
+    },
+    {
+      "name": "privacy-filter.cpp (LocalAI)",
+      "version": {
+        "file": "scripts/privacy_filter/pins.json",
+        "pattern": "\"commit\": \"([0-9a-f]{7})[0-9a-f]*\"",
+        "format": "commit {0}"
+      },
+      "licence": "MIT",
+      "where": "Compiled into the Quiet Rabbit program.",
+      "note": "Quiet Rabbit applies one change to it (pf-set-backend-dir.patch), released under the licence in PATCH-LICENSE.txt.",
+      "texts": [
+        "scripts/privacy_filter/LICENSE.privacy-filter.cpp",
+        "scripts/privacy_filter/PATCH-LICENSE.txt"
+      ]
+    },
+    {
+      "name": "ggml",
+      "version": {
+        "file": "scripts/privacy_filter/pins.json",
+        "pattern": "\"submodule_path\": \"ggml\",\\s*\"commit\": \"([0-9a-f]{7})[0-9a-f]*\"",
+        "format": "commit {0}"
+      },
+      "licence": "MIT",
+      "where": "Linked into the Quiet Rabbit program, and its libraries are in the ggml-backends folder of this package.",
+      "texts": [
+        "licenses/ggml/LICENSE"
+      ]
+    },
+    {
+      "name": "Privacy Filter model (OpenAI)",
+      "version": {
+        "file": "src-tauri/src/privacy_model/pin.rs",
+        "pattern": "UPSTREAM_REVISION: &str = \"([0-9a-f]{7})[0-9a-f]*\"",
+        "format": "revision {0}"
+      },
+      "licence": "Apache-2.0",
+      "where": "Not in this package. Quiet Rabbit downloads it at first sign-in.",
+      "texts": [
+        "licenses/privacy-filter/ATTRIBUTION.md",
+        "licenses/privacy-filter/LICENSE-Apache-2.0.txt"
+      ],
+      "note": "Converted to GGUF and quantized by the LocalAI project, also under Apache-2.0."
+    },
+    {
+      "name": "Ollama",
+      "version": {
+        "file": "scripts/ollama/pin.json",
+        "pattern": "\"version\": \"([^\"]+)\""
+      },
+      "licence": "MIT, with the bundled components its notices list",
+      "where": "In the ollama folder of this package, with its own THIRD_PARTY_NOTICES.md and licence files, which also cover llama.cpp and ggml inside it.",
+      "texts": [
+        "licenses/ollama/THIRD_PARTY_NOTICES.md"
+      ]
+    },
+    {
+      "name": "Chromium Embedded Framework (CEF)",
+      "version": {
+        "file": "src-tauri/Cargo.lock",
+        "pattern": "name = \"cef-dll-sys\"\\nversion = \"[^+\"]*\\+([^\"]+)\""
+      },
+      "licence": "BSD-3-Clause",
+      "where": "In the cef folder of this package.",
+      "note": "Chromium and the libraries it uses are listed, with their licences, in cef/CREDITS.html in this package. Some of them are under the LGPL; see \"Source code\" below.",
+      "platforms": [
+        "linux"
+      ],
+      "texts": [
+        "licenses/cef/LICENSE.txt"
+      ]
+    },
+    {
+      "name": "DM Sans",
+      "version": "5.3.0 (Fontsource)",
+      "licence": "SIL Open Font License 1.1",
+      "where": "Built into the app's interface, unmodified.",
+      "texts": [
+        "frontend/src/assets/fonts/OFL-dm-sans.txt"
+      ]
+    },
+    {
+      "name": "DM Serif Display",
+      "version": "5.3.0 (Fontsource)",
+      "licence": "SIL Open Font License 1.1",
+      "where": "Built into the app's interface, unmodified.",
+      "texts": [
+        "frontend/src/assets/fonts/OFL-dm-serif-display.txt"
+      ]
+    },
+    {
+      "name": "Llama 3.2 3B",
+      "version": "",
+      "licence": "Llama 3.2 Community License Agreement",
+      "where": "Not in this package. Quiet Rabbit downloads it from Ollama's library only if you choose it.",
+      "note": "Llama 3.2 is licensed under the Llama 3.2 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved. Licence: https://www.llama.com/llama3_2/license/ Acceptable Use Policy: https://www.llama.com/llama3_2/use-policy/"
+    },
+    {
+      "name": "Llama 3.1 8B",
+      "version": "",
+      "licence": "Llama 3.1 Community License Agreement",
+      "where": "Not in this package. Quiet Rabbit downloads it from Ollama's library only if you choose it.",
+      "note": "Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved. Licence: https://www.llama.com/llama3_1/license/ Acceptable Use Policy: https://www.llama.com/llama3_1/use-policy/"
+    }
+  ],
+  "source_offer": [
+    "Source code",
+    "",
+    "Some libraries in this package are licensed under the GNU Lesser General Public",
+    "License (LGPL). You may modify them and use your modified versions with",
+    "Quiet Rabbit, and reverse engineer Quiet Rabbit to debug such modifications.",
+    "The source code of the CEF and Chromium version in this package is published",
+    "by those projects: CEF at https://github.com/chromiumembedded/cef and Chromium",
+    "at https://chromium.googlesource.com/chromium/src (the version is in the CEF",
+    "entry above). [DRAFT: pointer or written offer is Jason's decision; the",
+    "AppImage's bundled libraries are not listed yet.]"
+  ]
+}
