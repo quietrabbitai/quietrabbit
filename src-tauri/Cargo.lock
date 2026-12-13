@@ -845,9 +845,9 @@ dependencies = [
 
 [[package]]
 name = "cef"
-version = "156.3.1+156.0.15"
+version = "158.1.1+158.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b27dbc283fe928365e42f40d6b9c99d8af9b4aa0afa17dcc31e6560dd1de5cb3"
+checksum = "cda3f0e9aeb51f330a523b065cb3d5cf393e71a8552b3699f4f617c19de3a9b1"
 dependencies = [
  "anyhow",
  "ash",
@@ -873,9 +873,9 @@ dependencies = [
 
 [[package]]
 name = "cef-dll-sys"
-version = "156.3.1+156.0.15"
+version = "158.1.1+158.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d963613f9ddeffe0962e7adbf773b5c7c674d1cc084c1529ac75fa9ac09eb126"
+checksum = "0d2ef22ff483efebbb5eba85d75c56a5854d0ee75e58a68a37af94afc6a05f33"
 dependencies = [
  "anyhow",
  "cc",
@@ -1743,9 +1743,9 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "download-cef"
-version = "3.0.0"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05ee509499d14dc47da5f824e4bb1bd558ceb259adc5475956265d48787a80da"
+checksum = "734444ee6a26f89cc9f883e9de0ced6b2afef7d4c561d7c949aeb13119f8f98d"
 dependencies = [
  "bzip2",
  "clap",
