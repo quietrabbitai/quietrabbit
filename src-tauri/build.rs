@@ -313,13 +313,17 @@ fn link_sqlcipher() {
     }
     let var = |name: &str| std::env::var(name).ok();
     let static_env = var("SQLCIPHER_STATIC");
+    let target_os = var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     match build_gate::sqlcipher_gate(
-        &var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+        &target_os,
         var("PROFILE").as_deref(),
         static_env.as_deref(),
         var(build_gate::SYSTEM_SQLCIPHER_OPT_OUT).as_deref(),
     ) {
         SqlcipherGate::ReleaseBlocked => panic!("{}", build_gate::sqlcipher_blocked_message()),
+        SqlcipherGate::WindowsNeedsStatic => {
+            panic!("{}", build_gate::windows_sqlcipher_blocked_message())
+        }
         SqlcipherGate::BadStaticValue => panic!(
             "{}",
             build_gate::sqlcipher_static_value_message(&static_env.unwrap_or_default())
@@ -329,22 +333,39 @@ fn link_sqlcipher() {
             let include_dir = var("SQLCIPHER_INCLUDE_DIR");
             let openssl_dir = var("OPENSSL_DIR");
             let openssl_static = var("OPENSSL_STATIC");
-            let problems = build_gate::static_sqlcipher_problems(build_gate::StaticSqlcipherEnv {
+            let env = build_gate::StaticSqlcipherEnv {
                 lib_dir: lib_dir.as_deref(),
                 include_dir: include_dir.as_deref(),
                 openssl_dir: openssl_dir.as_deref(),
                 openssl_static: openssl_static.as_deref(),
-            });
+            };
+            let windows = target_os == "windows";
+            let problems = if windows {
+                build_gate::windows_static_sqlcipher_problems(env)
+            } else {
+                build_gate::static_sqlcipher_problems(env)
+            };
             if !problems.is_empty() {
                 panic!("{}", build_gate::static_sqlcipher_message(&problems));
             }
-            // A rebuilt archive, or a shared library appearing beside it.
-            if let Some(dir) = lib_dir {
-                println!("cargo:rerun-if-changed={dir}");
-                println!("cargo:rerun-if-changed={dir}/libsqlcipher.a");
-            }
             // No pkg-config probe here: libsqlite3-sys finds the prefix itself.
-            println!("{}", build_gate::exclude_libs_link_arg());
+            if windows {
+                if let Some(dir) = lib_dir {
+                    println!("cargo:rerun-if-changed={dir}/sqlcipher.lib");
+                }
+                let openssl_dir = openssl_dir.unwrap_or_default();
+                println!("cargo:rerun-if-changed={openssl_dir}/lib/libcrypto.lib");
+                for line in build_gate::windows_crypto_link_lines(&openssl_dir) {
+                    println!("{line}");
+                }
+            } else {
+                // A rebuilt archive, or a shared library appearing beside it.
+                if let Some(dir) = lib_dir {
+                    println!("cargo:rerun-if-changed={dir}");
+                    println!("cargo:rerun-if-changed={dir}/libsqlcipher.a");
+                }
+                println!("{}", build_gate::exclude_libs_link_arg());
+            }
         }
         gate @ (SqlcipherGate::System | SqlcipherGate::SystemReleaseOptOut) => {
             if gate == SqlcipherGate::SystemReleaseOptOut {

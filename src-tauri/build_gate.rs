@@ -133,10 +133,11 @@ pub fn no_pane_host_message(target_os: &str) -> String {
 
 // -- items.id=1001: SQLCipher and OpenSSL linkage ------------------------------
 //
-// Linux only (decisions.id=980 is the Linux baseline; Windows and macOS are
-// items.id=700, and are built as before). Dev, test and CI builds link the
-// system's SQLCipher. A Linux release links the static prefix that
+// Linux (decisions.id=980 is the baseline): dev, test and CI builds link the
+// system's SQLCipher, and a release links the static prefix that
 // scripts/release/build_sqlcipher.sh --static builds (decisions.id=983).
+// Windows (items.id=798, decisions.id=995): every profile links a static
+// prefix, with no opt-out. macOS is built as before (items.id=700).
 
 /// Lets a local release build link the system's SQLCipher. Only the exact
 /// string "1" opts out. Never for a shipped artifact: the release job's guards
@@ -148,7 +149,8 @@ pub const SYSTEM_SQLCIPHER_OPT_OUT: &str = "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPH
 pub enum SqlcipherGate {
     /// The system's SQLCipher, found with pkg-config.
     System,
-    /// A Linux static build: check the prefix and hide the archives' symbols.
+    /// A static build (Linux, or any Windows build): check the prefix, then
+    /// hide the archives' symbols (Linux) or link libcrypto (Windows).
     Static,
     /// A Linux release with the system's SQLCipher and the explicit opt-out.
     SystemReleaseOptOut,
@@ -156,6 +158,8 @@ pub enum SqlcipherGate {
     ReleaseBlocked,
     /// SQLCIPHER_STATIC is set to something other than "1": the build must fail.
     BadStaticValue,
+    /// A Windows build without static mode, in any profile: the build must fail.
+    WindowsNeedsStatic,
 }
 
 /// `target_os` is CARGO_CFG_TARGET_OS (the target, not the build script's
@@ -171,6 +175,13 @@ pub fn sqlcipher_gate(
     static_env: Option<&str>,
     opt_out: Option<&str>,
 ) -> SqlcipherGate {
+    if target_os == "windows" {
+        return match static_env {
+            Some("1") => SqlcipherGate::Static,
+            Some(_) => SqlcipherGate::BadStaticValue,
+            None => SqlcipherGate::WindowsNeedsStatic,
+        };
+    }
     if target_os != "linux" {
         return SqlcipherGate::System;
     }
@@ -230,6 +241,83 @@ pub fn static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String> {
     problems
 }
 
+/// Everything wrong with a Windows static build's prefix (items.id=798).
+/// SQLCIPHER_LIB_DIR must hold sqlcipher.lib and OPENSSL_DIR\lib must hold
+/// libcrypto.lib. A DLL's import library has the same name as a static one, so
+/// the file's contents are checked, not only its name.
+pub fn windows_static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String> {
+    let set = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut problems = Vec::new();
+    match set(env.lib_dir) {
+        None => problems.push("SQLCIPHER_LIB_DIR is not set".to_owned()),
+        Some(dir) => problems.extend(static_library_problem(&dir.join("sqlcipher.lib"))),
+    }
+    if set(env.include_dir).is_none() {
+        problems.push("SQLCIPHER_INCLUDE_DIR is not set".to_owned());
+    }
+    match set(env.openssl_dir) {
+        None => problems.push("OPENSSL_DIR is not set".to_owned()),
+        Some(dir) => problems.extend(static_library_problem(
+            &dir.join("lib").join("libcrypto.lib"),
+        )),
+    }
+    if env.openssl_static != Some("1") {
+        problems.push("OPENSSL_STATIC is not 1".to_owned());
+    }
+    problems
+}
+
+/// Why `path` is not a static library, or None. A COFF archive starts with
+/// "!<arch>\n"; each member has a 60-byte header and is padded to an even
+/// length. A member starting 00 00 FF FF 00 00 is an import record: it names a
+/// symbol in a DLL, so the library is that DLL's import library. Anything that
+/// cannot be read as an archive is refused.
+fn static_library_problem(path: &Path) -> Option<String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => return Some(format!("{} cannot be read: {e}", path.display())),
+    };
+    let bad = || Some(format!("{} is not a library archive", path.display()));
+    let Some(mut rest) = bytes.strip_prefix(b"!<arch>\n") else {
+        return bad();
+    };
+    while !rest.is_empty() {
+        let Some((header, after)) = rest.split_at_checked(60) else {
+            return bad();
+        };
+        let size = std::str::from_utf8(&header[48..58])
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let Some((member, after)) = size.and_then(|n| after.split_at_checked(n)) else {
+            return bad();
+        };
+        if member.starts_with(&[0, 0, 0xff, 0xff, 0, 0]) {
+            return Some(format!(
+                "{} is a DLL's import library, not a static library",
+                path.display()
+            ));
+        }
+        // The pad byte of an odd-sized last member may be left out.
+        rest = after.get(member.len() % 2..).unwrap_or_default();
+    }
+    None
+}
+
+/// The link lines of a Windows static build. libsqlite3-sys links
+/// sqlcipher.lib and nothing it needs, so libcrypto and the Windows libraries
+/// that a static libcrypto uses are named here.
+pub fn windows_crypto_link_lines(openssl_dir: &str) -> Vec<String> {
+    let lib_dir = Path::new(openssl_dir).join("lib");
+    let mut lines = vec![
+        format!("cargo:rustc-link-search=native={}", lib_dir.display()),
+        "cargo:rustc-link-lib=static=libcrypto".to_owned(),
+    ];
+    for name in ["ws2_32", "gdi32", "advapi32", "crypt32", "user32"] {
+        lines.push(format!("cargo:rustc-link-lib=dylib={name}"));
+    }
+    lines
+}
+
 fn file_names(dir: &Path) -> io::Result<BTreeSet<OsString>> {
     std::fs::read_dir(dir)?
         .map(|entry| entry.map(|e| e.file_name()))
@@ -258,6 +346,18 @@ pub fn sqlcipher_blocked_message() -> String {
          For a local release build against the system's SQLCipher (never for a shipped\n\
          artifact), set {SYSTEM_SQLCIPHER_OPT_OUT}=1."
     )
+}
+
+/// The panic text for SqlcipherGate::WindowsNeedsStatic.
+pub fn windows_sqlcipher_blocked_message() -> String {
+    "refusing to build for Windows without a static SQLCipher (items.id=798, \
+     decisions.id=995).\n\
+     \n\
+     Every Windows build links SQLCipher and OpenSSL statically. There is no opt-out.\n\
+     Set SQLCIPHER_STATIC=1, SQLCIPHER_LIB_DIR (holding sqlcipher.lib),\n\
+     SQLCIPHER_INCLUDE_DIR, OPENSSL_DIR (holding lib\\libcrypto.lib) and OPENSSL_STATIC=1.\n\
+     The script that builds that prefix on Windows is not written yet."
+        .to_owned()
 }
 
 /// The panic text for SqlcipherGate::BadStaticValue.

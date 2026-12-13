@@ -23,7 +23,8 @@ use build_gate::{cpu_variants_block_build, no_cpu_variants_message};
 use build_gate::{
     exclude_libs_link_arg, sqlcipher_blocked_message, sqlcipher_gate, sqlcipher_opt_out_warning,
     sqlcipher_static_value_message, static_sqlcipher_message, static_sqlcipher_problems,
-    SqlcipherGate, StaticSqlcipherEnv, SYSTEM_SQLCIPHER_OPT_OUT,
+    windows_crypto_link_lines, windows_sqlcipher_blocked_message,
+    windows_static_sqlcipher_problems, SqlcipherGate, StaticSqlcipherEnv, SYSTEM_SQLCIPHER_OPT_OUT,
 };
 use build_gate::{no_pane_host_message, require_pane_host};
 use std::collections::BTreeSet;
@@ -716,18 +717,173 @@ fn any_other_static_value_fails_the_build() {
 }
 
 #[test]
-fn windows_and_macos_are_built_as_before() {
-    for os in ["windows", "macos", ""] {
-        for profile in PROFILES {
-            for static_env in [None, Some("1"), Some("0")] {
+fn macos_is_built_as_before() {
+    for profile in [Some("release"), Some("debug"), None] {
+        for static_env in [None, Some("1"), Some("anything")] {
+            assert_eq!(
+                sqlcipher_gate("macos", profile, static_env, None),
+                SqlcipherGate::System,
+                "{profile:?} {static_env:?}"
+            );
+        }
+    }
+}
+
+/// items.id=798, decisions.id=995: Windows never links a system SQLCipher.
+#[test]
+fn windows_links_only_a_static_sqlcipher_in_every_profile_with_no_opt_out() {
+    for profile in [Some("release"), Some("debug"), None] {
+        for opt_out in [None, Some("1")] {
+            for (static_env, wanted) in [
+                (None, SqlcipherGate::WindowsNeedsStatic),
+                (Some("1"), SqlcipherGate::Static),
+                (Some("0"), SqlcipherGate::BadStaticValue),
+                (Some(""), SqlcipherGate::BadStaticValue),
+            ] {
                 assert_eq!(
-                    sqlcipher_gate(os, profile, static_env, None),
-                    SqlcipherGate::System,
-                    "{os} {profile:?} {static_env:?}"
+                    sqlcipher_gate("windows", profile, static_env, opt_out),
+                    wanted,
+                    "{profile:?} {static_env:?} {opt_out:?}"
                 );
             }
         }
     }
+    let blocked = windows_sqlcipher_blocked_message();
+    for name in [
+        "SQLCIPHER_STATIC=1",
+        "SQLCIPHER_LIB_DIR",
+        "OPENSSL_DIR",
+        "OPENSSL_STATIC=1",
+        "no opt-out",
+    ] {
+        assert!(blocked.contains(name), "{name}: {blocked}");
+    }
+    assert!(!blocked.contains(SYSTEM_SQLCIPHER_OPT_OUT), "{blocked}");
+}
+
+/// A COFF archive holding these members.
+fn archive(members: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = b"!<arch>\n".to_vec();
+    for member in members {
+        let header = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "a.obj/",
+            0,
+            0,
+            0,
+            0,
+            member.len()
+        );
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(member);
+        if member.len() % 2 == 1 {
+            bytes.push(b'\n');
+        }
+    }
+    bytes
+}
+
+/// An x64 object file's first bytes (odd length, to cross the padding).
+const OBJECT: &[u8] = &[0x64, 0x86, 1, 0, 0, 0, 0];
+/// A bigobj: 00 00 FF FF like an import record, with version 2.
+const BIGOBJ: &[u8] = &[0, 0, 0xff, 0xff, 2, 0, 0x64, 0x86];
+const IMPORT: &[u8] = &[0, 0, 0xff, 0xff, 0, 0, 0x64, 0x86];
+
+/// SQLCIPHER_LIB_DIR and OPENSSL_DIR in one directory.
+fn windows_prefix(sqlcipher: &[u8], libcrypto: &[u8]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("lib")).unwrap();
+    std::fs::write(dir.path().join("sqlcipher.lib"), sqlcipher).unwrap();
+    std::fs::write(dir.path().join("lib").join("libcrypto.lib"), libcrypto).unwrap();
+    dir
+}
+
+fn windows_problems(dir: &tempfile::TempDir) -> Vec<String> {
+    let path = dir.path().to_str().unwrap();
+    windows_static_sqlcipher_problems(StaticSqlcipherEnv {
+        lib_dir: Some(path),
+        include_dir: Some(path),
+        openssl_dir: Some(path),
+        openssl_static: Some("1"),
+    })
+}
+
+#[test]
+fn a_windows_prefix_with_two_static_libraries_is_accepted() {
+    let good = archive(&[OBJECT, BIGOBJ, OBJECT]);
+    let dir = windows_prefix(&good, &good);
+    assert_eq!(windows_problems(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn a_windows_import_library_is_refused_whatever_its_name() {
+    let good = archive(&[OBJECT]);
+    // An import library holds ordinary objects too, so every member counts.
+    let import = archive(&[OBJECT, IMPORT]);
+    for (dir, name) in [
+        (windows_prefix(&import, &good), "sqlcipher.lib"),
+        (windows_prefix(&good, &import), "libcrypto.lib"),
+    ] {
+        let problems = windows_problems(&dir);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains(name), "{problems:?}");
+        assert!(problems[0].contains("import library"), "{problems:?}");
+    }
+}
+
+#[test]
+fn a_windows_library_that_is_no_archive_is_refused() {
+    let good = archive(&[OBJECT]);
+    let mut cut = archive(&[OBJECT, OBJECT]);
+    cut.truncate(cut.len() - 4);
+    for bad in [&b""[..], b"MZ not an archive", &cut, b"!<arch>\nshort"] {
+        let dir = windows_prefix(bad, &good);
+        let problems = windows_problems(&dir);
+        assert_eq!(problems.len(), 1, "{bad:?}: {problems:?}");
+        assert!(
+            problems[0].ends_with("is not a library archive"),
+            "{problems:?}"
+        );
+    }
+    let dir = windows_prefix(&good, &good);
+    std::fs::remove_file(dir.path().join("lib").join("libcrypto.lib")).unwrap();
+    let problems = windows_problems(&dir);
+    assert!(
+        problems.join("|").contains("cannot be read"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_windows_static_build_needs_every_variable() {
+    let all = windows_static_sqlcipher_problems(StaticSqlcipherEnv::default());
+    assert_eq!(all.len(), 4, "{all:?}");
+    for name in [
+        "SQLCIPHER_LIB_DIR",
+        "SQLCIPHER_INCLUDE_DIR",
+        "OPENSSL_DIR",
+        "OPENSSL_STATIC",
+    ] {
+        assert!(all.join("|").contains(name), "{name}: {all:?}");
+    }
+}
+
+#[test]
+fn a_windows_static_build_links_libcrypto_and_what_it_needs() {
+    let lines = windows_crypto_link_lines("C:/prefix");
+    assert!(lines[0].starts_with("cargo:rustc-link-search=native=C:/prefix"));
+    assert!(lines[0].ends_with("lib"), "{lines:?}");
+    assert_eq!(
+        lines[1..],
+        [
+            "cargo:rustc-link-lib=static=libcrypto",
+            "cargo:rustc-link-lib=dylib=ws2_32",
+            "cargo:rustc-link-lib=dylib=gdi32",
+            "cargo:rustc-link-lib=dylib=advapi32",
+            "cargo:rustc-link-lib=dylib=crypt32",
+            "cargo:rustc-link-lib=dylib=user32",
+        ]
+    );
 }
 
 fn prefix(files: &[&str]) -> tempfile::TempDir {
@@ -789,10 +945,14 @@ fn a_shared_sqlcipher_or_sqlite_beside_the_archive_is_refused() {
         assert!(problems[0].ends_with(shared), "{problems:?}");
     }
     // A dangling link is still something the linker is told to look at.
-    let dir = prefix(&["libsqlcipher.a"]);
-    std::os::unix::fs::symlink("/nowhere", dir.path().join("libsqlite3.so")).unwrap();
-    let problems = static_sqlcipher_problems(static_env(dir.path().to_str().unwrap()));
-    assert_eq!(problems.len(), 1, "{problems:?}");
+    // Unix symlink; not built on Windows (items.id=798).
+    #[cfg(unix)]
+    {
+        let dir = prefix(&["libsqlcipher.a"]);
+        std::os::unix::fs::symlink("/nowhere", dir.path().join("libsqlite3.so")).unwrap();
+        let problems = static_sqlcipher_problems(static_env(dir.path().to_str().unwrap()));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+    }
 }
 
 #[test]
@@ -865,6 +1025,10 @@ fn build_rs_gates_sqlcipher_through_these_functions() {
         "var(\"CARGO_CFG_TARGET_OS\")",
         "SqlcipherGate::ReleaseBlocked => panic!(",
         "SqlcipherGate::BadStaticValue => panic!(",
+        "SqlcipherGate::WindowsNeedsStatic => {",
+        "build_gate::windows_sqlcipher_blocked_message()",
+        "build_gate::windows_static_sqlcipher_problems(env)",
+        "build_gate::windows_crypto_link_lines(&openssl_dir)",
         "build_gate::static_sqlcipher_problems(",
         "panic!(\"{}\", build_gate::static_sqlcipher_message(&problems))",
         "build_gate::exclude_libs_link_arg()",
