@@ -202,6 +202,8 @@ pub struct StaticSqlcipherEnv<'a> {
     pub include_dir: Option<&'a str>,
     pub openssl_dir: Option<&'a str>,
     pub openssl_static: Option<&'a str>,
+    /// SQLCIPHER_NO_PKG_CONFIG; only a Windows build reads it.
+    pub no_pkg_config: Option<&'a str>,
 }
 
 /// Everything wrong with a static build's prefix. The linker must find
@@ -245,6 +247,10 @@ pub fn static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String> {
 /// SQLCIPHER_LIB_DIR must hold sqlcipher.lib and OPENSSL_DIR\lib must hold
 /// libcrypto.lib. A DLL's import library has the same name as a static one, so
 /// the file's contents are checked, not only its name.
+///
+/// pkg-config must be off (items.id=1046): libsqlite3-sys asks it even when
+/// SQLCIPHER_LIB_DIR is set, and a sqlcipher.pc that it finds replaces the
+/// link lines for the folder checked here.
 pub fn windows_static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String> {
     let set = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(PathBuf::from);
     let mut problems = Vec::new();
@@ -263,6 +269,9 @@ pub fn windows_static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String>
     }
     if env.openssl_static != Some("1") {
         problems.push("OPENSSL_STATIC is not 1".to_owned());
+    }
+    if env.no_pkg_config != Some("1") {
+        problems.push("SQLCIPHER_NO_PKG_CONFIG is not 1".to_owned());
     }
     problems
 }
@@ -355,8 +364,10 @@ pub fn windows_sqlcipher_blocked_message() -> String {
      \n\
      Every Windows build links SQLCipher and OpenSSL statically. There is no opt-out.\n\
      Set SQLCIPHER_STATIC=1, SQLCIPHER_LIB_DIR (holding sqlcipher.lib),\n\
-     SQLCIPHER_INCLUDE_DIR, OPENSSL_DIR (holding lib\\libcrypto.lib) and OPENSSL_STATIC=1.\n\
-     The script that builds that prefix on Windows is not written yet."
+     SQLCIPHER_INCLUDE_DIR, OPENSSL_DIR (holding lib\\libcrypto.lib), OPENSSL_STATIC=1 and\n\
+     SQLCIPHER_NO_PKG_CONFIG=1.\n\
+     scripts/release/build_sqlcipher.sh --static <new directory>, run in Git Bash inside an\n\
+     MSVC x64 environment, builds that prefix and writes the variables to its build.env."
         .to_owned()
 }
 

@@ -755,6 +755,8 @@ fn windows_links_only_a_static_sqlcipher_in_every_profile_with_no_opt_out() {
         "SQLCIPHER_LIB_DIR",
         "OPENSSL_DIR",
         "OPENSSL_STATIC=1",
+        "SQLCIPHER_NO_PKG_CONFIG=1",
+        "build_sqlcipher.sh --static",
         "no opt-out",
     ] {
         assert!(blocked.contains(name), "{name}: {blocked}");
@@ -806,6 +808,7 @@ fn windows_problems(dir: &tempfile::TempDir) -> Vec<String> {
         include_dir: Some(path),
         openssl_dir: Some(path),
         openssl_static: Some("1"),
+        no_pkg_config: Some("1"),
     })
 }
 
@@ -858,15 +861,51 @@ fn a_windows_library_that_is_no_archive_is_refused() {
 #[test]
 fn a_windows_static_build_needs_every_variable() {
     let all = windows_static_sqlcipher_problems(StaticSqlcipherEnv::default());
-    assert_eq!(all.len(), 4, "{all:?}");
+    assert_eq!(all.len(), 5, "{all:?}");
     for name in [
         "SQLCIPHER_LIB_DIR",
         "SQLCIPHER_INCLUDE_DIR",
         "OPENSSL_DIR",
         "OPENSSL_STATIC",
+        "SQLCIPHER_NO_PKG_CONFIG",
     ] {
         assert!(all.join("|").contains(name), "{name}: {all:?}");
     }
+}
+
+#[test]
+fn a_windows_static_build_has_pkg_config_turned_off() {
+    let good = archive(&[OBJECT]);
+    let dir = windows_prefix(&good, &good);
+    let path = dir.path().to_str().unwrap();
+    for no_pkg_config in [None, Some(""), Some("0"), Some("true")] {
+        let problems = windows_static_sqlcipher_problems(StaticSqlcipherEnv {
+            lib_dir: Some(path),
+            include_dir: Some(path),
+            openssl_dir: Some(path),
+            openssl_static: Some("1"),
+            no_pkg_config,
+        });
+        assert_eq!(
+            problems,
+            ["SQLCIPHER_NO_PKG_CONFIG is not 1"],
+            "{no_pkg_config:?}"
+        );
+    }
+    // A change of the variable reruns the gate.
+    assert!(include_str!("../build.rs").contains("\"SQLCIPHER_NO_PKG_CONFIG\","));
+}
+
+#[test]
+fn the_recipe_links_the_windows_libraries_the_app_links() {
+    let script = include_str!("../../scripts/release/build_sqlcipher.sh");
+    let linked: Vec<String> = windows_crypto_link_lines("C:/prefix")
+        .iter()
+        .filter_map(|line| line.strip_prefix("cargo:rustc-link-lib=dylib="))
+        .map(str::to_owned)
+        .collect();
+    let wanted = format!("WINDOWS_CRYPTO_LIBS=({})", linked.join(" "));
+    assert!(script.lines().any(|line| line == wanted), "{wanted}");
 }
 
 #[test]
@@ -901,6 +940,7 @@ fn static_env(lib_dir: &str) -> StaticSqlcipherEnv<'_> {
         include_dir: Some("/p/include"),
         openssl_dir: Some("/p/openssl"),
         openssl_static: Some("1"),
+        no_pkg_config: None,
     }
 }
 

@@ -307,6 +307,7 @@ fn link_sqlcipher() {
         "SQLCIPHER_INCLUDE_DIR",
         "OPENSSL_DIR",
         "OPENSSL_STATIC",
+        "SQLCIPHER_NO_PKG_CONFIG",
         build_gate::SYSTEM_SQLCIPHER_OPT_OUT,
     ] {
         println!("cargo:rerun-if-env-changed={name}");
@@ -333,11 +334,13 @@ fn link_sqlcipher() {
             let include_dir = var("SQLCIPHER_INCLUDE_DIR");
             let openssl_dir = var("OPENSSL_DIR");
             let openssl_static = var("OPENSSL_STATIC");
+            let no_pkg_config = var("SQLCIPHER_NO_PKG_CONFIG");
             let env = build_gate::StaticSqlcipherEnv {
                 lib_dir: lib_dir.as_deref(),
                 include_dir: include_dir.as_deref(),
                 openssl_dir: openssl_dir.as_deref(),
                 openssl_static: openssl_static.as_deref(),
+                no_pkg_config: no_pkg_config.as_deref(),
             };
             let windows = target_os == "windows";
             let problems = if windows {
