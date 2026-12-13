@@ -445,3 +445,249 @@ pub(crate) fn listening_pids(port: u16) -> Option<Vec<u32>> {
     );
     Some(pids)
 }
+
+/// The Windows behaviour, run on Windows only. A "child" here is this test
+/// program run again, told what to do by an environment variable.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+
+    const MODE: &str = "QR_TEST_JOB_CHILD";
+    const OUT: &str = "QR_TEST_JOB_OUT";
+    const SECRET: &str = "QR_TEST_JOB_SECRET";
+    const CHILD_TEST: &str = "ollama_job::tests::child_process";
+    const CHILD_ARGS: [&str; 3] = ["--exact", CHILD_TEST, "--nocapture"];
+
+    /// Not a test: what a child of the tests below does. Without [`MODE`] it
+    /// passes at once.
+    #[test]
+    fn child_process() {
+        let Ok(mode) = std::env::var(MODE) else {
+            return;
+        };
+        let out = PathBuf::from(std::env::var_os(OUT).unwrap());
+        match mode.as_str() {
+            "sleep" => write_whole(&out, &std::process::id().to_string()),
+            // Starts a child of its own, which writes its pid to `out`.
+            "parent" => {
+                child("sleep", &out).status().unwrap();
+            }
+            "report" => {
+                let cwd = std::env::current_dir().unwrap();
+                let has = |name| std::env::var_os(name).is_some();
+                write_whole(
+                    &out,
+                    &format!(
+                        "{}\n{} {} {}",
+                        cwd.display(),
+                        has("SystemRoot"),
+                        has(SECRET),
+                        has("TEMP"),
+                    ),
+                );
+            }
+            other => panic!("unknown mode {other}"),
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    fn child(mode: &str, out: &Path) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(CHILD_ARGS).env(MODE, mode).env(OUT, out);
+        cmd
+    }
+
+    /// Written under another name first, so a reader never sees half of it.
+    fn write_whole(path: &Path, text: &str) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    fn wait_for(path: &Path) -> String {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(30) {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{} never appeared", path.display());
+    }
+
+    fn running(pid: u32) -> bool {
+        let pid = Pid::from_u32(pid);
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::everything(),
+        );
+        sys.process(pid).is_some()
+    }
+
+    fn gone_soon(pid: u32) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if !running(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Kills the wrapped child on drop, so a failed assertion leaves none.
+    struct KillOnDrop(Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            discard(&mut self.0);
+        }
+    }
+
+    /// A job whose first process has started a child of its own. Returns the
+    /// process, the job and the grandchild's pid.
+    fn tree(dir: &Path) -> (KillOnDrop, SidecarGroup, u32) {
+        let out = dir.join("grandchild");
+        let (process, group) = spawn_in_new_job(&mut child("parent", &out)).unwrap();
+        let grandchild = wait_for(&out).parse().unwrap();
+        (KillOnDrop(process), group, grandchild)
+    }
+
+    #[test]
+    fn the_process_is_in_the_job_before_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("pid");
+        let job = create_job().unwrap();
+        let process =
+            KillOnDrop(start_suspended_in(&mut child("sleep", &out), job.as_raw_handle()).unwrap());
+
+        let mut inside = 0;
+        // SAFETY: both handles are open and `inside` is writable.
+        let ok =
+            unsafe { IsProcessInJob(process.0.as_raw_handle(), job.as_raw_handle(), &mut inside) };
+        assert!(ok != 0 && inside != 0, "not in the job while suspended");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!out.exists(), "a suspended process ran");
+
+        resume(process.0.id()).unwrap();
+        assert_eq!(wait_for(&out), process.0.id().to_string());
+    }
+
+    #[test]
+    fn the_job_handle_is_not_inheritable() {
+        let job = create_job().unwrap();
+        let mut flags = 0;
+        // SAFETY: the handle is open and `flags` is writable.
+        let ok = unsafe { GetHandleInformation(job.as_raw_handle(), &mut flags) };
+        assert_ne!(ok, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+    }
+
+    #[tokio::test]
+    async fn terminating_the_job_ends_the_process_and_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (process, group, grandchild) = tree(dir.path());
+        assert!(running(grandchild));
+
+        let outcome = kill_process_group(&group).await;
+
+        assert!(outcome.signalled >= 2, "{outcome:?}");
+        assert_eq!(outcome.survivors, 0);
+        assert!(gone_soon(process.0.id()) || !running(process.0.id()));
+        assert!(gone_soon(grandchild));
+        assert_eq!(kill_process_group(&group).await, GroupKill::default());
+    }
+
+    /// What happens to the tree when this process ends without cleaning up:
+    /// the kernel closes the handle. The probe example shows that part.
+    #[test]
+    fn closing_the_last_handle_ends_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut process, group, grandchild) = tree(dir.path());
+        let second_owner = group.clone();
+        drop(group);
+        assert!(running(grandchild), "one owner is left");
+
+        drop(second_owner);
+
+        assert!(gone_soon(grandchild));
+        process.0.wait().unwrap();
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_assigned_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("pid");
+
+        let result = start_suspended_in(&mut child("sleep", &out), std::ptr::null_mut());
+
+        assert!(result.is_err());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!out.exists());
+    }
+
+    #[tokio::test]
+    async fn a_process_outside_the_job_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("outside");
+        let outside = KillOnDrop(child("sleep", &out).spawn().unwrap());
+        wait_for(&out);
+        let (_process, group, _grandchild) = tree(dir.path());
+
+        kill_process_group(&group).await;
+
+        assert!(running(outside.0.id()));
+    }
+
+    #[test]
+    fn a_listener_is_reported_with_its_owner() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = std::net::TcpListener::bind(address).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert_eq!(
+                listening_pids(port),
+                Some(vec![std::process::id()]),
+                "{address}"
+            );
+        }
+    }
+
+    /// The sidecar's own spawn path: the allowlisted environment (`SystemRoot`
+    /// arrives, a secret and the user's `TEMP` do not) and HOME as the current
+    /// directory.
+    #[tokio::test]
+    async fn the_sidecar_spawn_scrubs_the_environment_and_starts_in_its_home() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report");
+        std::env::set_var(SECRET, "secret-for-test");
+        let spawned = crate::ollama_spawn_thread::spawn_with_pdeathsig(
+            std::env::current_exe().unwrap(),
+            CHILD_ARGS.iter().map(Into::into).collect(),
+            vec![
+                (MODE.into(), "report".into()),
+                (OUT.into(), out.clone().into()),
+                ("HOME".into(), dir.path().into()),
+            ],
+        )
+        .await;
+        std::env::remove_var(SECRET);
+        let spawned = spawned.expect("spawn should succeed");
+
+        let report = wait_for(&out);
+        kill_process_group(&spawned.group).await;
+
+        let (cwd, seen) = report.split_once('\n').unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap()
+        );
+        assert_eq!(seen, "true false false", "SystemRoot, secret, TEMP");
+    }
+}
