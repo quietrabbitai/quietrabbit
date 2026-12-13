@@ -868,7 +868,7 @@ impl PaneManager {
             // of the pane's rect. Dividing it by GTK's scale factor made CEF
             // paint fewer pixels than were drawn (that item's blur).
             // items.id=1006: GetScreenInfo does not set the page's layout
-            // scale here (CEF 156 ignores its device scale factor on this
+            // scale here (CEF 156 and 158 ignore its device scale factor on this
             // path, so neither handler implements it). Page zoom carries the
             // scale instead; see pane_scale.rs.
             *lock_recover(&pane.browser_size) = LogicalSize {

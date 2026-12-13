@@ -137,7 +137,7 @@ every bump** (decisions.id=984): cloud_chat_gpu_pane/sandbox.rs copies
 `CanCreateProcessInNewUserNS` (sandbox/linux/services/credentials.cc), the id
 map writes (namespace_utils.cc), the selection order
 (zygote_host_impl_linux.cc) and the sandbox switch names (the two switches.cc
-files its module doc names). Last compared: 156.0.8078.80. Drift should end in
+files its module doc names). Last compared: 158.0.8127.108. Drift should end in
 an abort or a needless refusal, not in an unsandboxed browser; a NEW
 sandbox-disabling switch is the exception, which only the comparison finds.
 
@@ -147,11 +147,21 @@ allow-threads policy changed (`ShouldAllowThreadsDuringSandboxInit` in
 sandbox/policy/linux/sandbox_linux.cc, and whether `StartSandboxLinux` in
 content/gpu/gpu_main.cc now sets `allow_threads_during_sandbox_init`), and, on
 a hardware run, whether the GPU process now shows seccomp 2 with WebGL working
-("The GPU process" below). Last compared: 156.0.8078.80.
+("The GPU process" below). Also whether `features::kGpuInitOptimization`
+(gpu/config/gpu_finch_features.cc) is still off by default: it swaps
+`GpuInitLegacy` for `GpuInit2`. Last compared: 158.0.8127.108.
 
 **Re-check the pane scale behaviour on every bump** (items.id=1006): whether
 GetScreenInfo's device scale factor still has no effect, and Chromium's page
 zoom limits (the cloud-chat-pane-scale rule file, "Re-checking").
+
+**Also on every bump:** the name lists in command_line.rs (its module doc has
+the method), the no-Google-host capture, a soft navigation in a pane,
+`scripts/rig/close-check.sh` in all five cases, and by hand typing, Ctrl+W and
+one real sign-in. Compare the runtime file names, the locale count and
+`libcef.so`'s NEEDED and glibc versions with the old download. To run the old
+CEF beside the new one for a comparison, see scripts/rig/README.md
+(scratch-run.sh puts the binary's own folder first on the library path).
 
 ### The Linux sandbox (items.id=647, decisions.id=860 and 984)
 - CEF runs with no_sandbox 0 and Chromium's user-namespace sandbox only.
@@ -176,7 +186,8 @@ zoom limits (the cloud-chat-pane-scale rule file, "Re-checking").
   156.0.8078.80): renderer processes run with seccomp 2 on every thread in
   their own user, PID and network namespaces, and no process has
   --no-sandbox. The GPU process does not run sandboxed ("The GPU process"
-  below, with what items.id=619 asserts).
+  below, with what items.id=619 asserts). The renderer result held again on
+  158.0.8127.108 (items.id=1049, debug build).
 - A script that stops the app signals the browser process only. SIGTERM to
   every `quietrabbit` process kills the zygotes, and the browser then aborts
   with "GPU process isn't usable".
@@ -193,6 +204,10 @@ sandboxed.
 Measurements here are from one development machine (KDE Wayland, AMD RX 6600,
 Mesa 26.3.1, debug build, CEF at 156.0.8078.80), one run per configuration,
 unless said otherwise. Source citations are at Chromium tag 156.0.8078.80.
+On 158.0.8127.108 (items.id=1049) only the default configuration was run again:
+GPU process seccomp 0, WebGL2 naming the RX 6600. The other configurations
+below were not repeated. The cause and hook sources were compared and give no
+reason to expect a change; the method named below is `GpuInitLegacy`'s there.
 
 **Cause.** Mesa's radeonsi driver starts threads during GL initialization,
 which Chromium runs before it starts the GPU sandbox

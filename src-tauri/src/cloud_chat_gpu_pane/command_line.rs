@@ -50,10 +50,12 @@ const GAIA_URL_OVERRIDE: &str = "http://127.0.0.1:1";
 /// (net-log `clientInfo.command_line`; passing the same two switches on the real
 /// argv changed nothing, so it is not switch timing). Chromium's component
 /// updater takes its server URL from this key of the `component-updater` switch
-/// (the key is in the libcef 151 and 156 strings), and pointed at a loopback
+/// (the key is in the libcef 151, 156 and 158 strings), and pointed at a loopback
 /// port nothing listens on, the check is refused locally and no Google host is
 /// resolved or contacted (checked on 156: startup traffic was one request to
 /// 127.0.0.1:1). Same pattern as GAIA_URL_OVERRIDE. All existing switches stay.
+/// On 158 (items.id=1049) a 120 s idle run made no URL request at all, and the
+/// pane and popup run contacted no Google host.
 const COMPONENT_UPDATER_URL_SOURCE: &str = "http://127.0.0.1:1";
 
 /// `existing` (a comma-separated `--component-updater` value, possibly empty)
@@ -113,6 +115,13 @@ pub(crate) const MEDIA_CACHE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
 ///   switches above do not cover it. Name verified in the strings of the
 ///   libcef 151 binary (the feature and the PreconnectDSE symbol), and on 156 as
 ///   described above.
+///
+/// Re-verified on libcef 158.0.7 (Chromium 158.0.8127.108, items.id=1049) by the
+/// same method: every name reads as it did on 156, SoftNavigationDetection
+/// still absent. Three trusted-click soft navigations on a local single-page
+/// app, each reported by the `soft-navigation` performance observer, did not
+/// crash. The `media-cache-size` switch that `apply` adds is in neither the
+/// 156 nor the 158 binary.
 const DISABLED_FEATURES: &[&str] = &[
     "SoftNavigationDetection",
     "AutofillServerCommunication",

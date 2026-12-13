@@ -83,3 +83,10 @@ throwaway data root, and check `devicePixelRatio` = `k` x 1.2^level and
 `innerWidth x devicePixelRatio` = pane width; then a live scale or monitor
 change, a click's `clientX/Y`, and a cross-host navigation. The QR session
 signs out when idle, which closes the panes.
+
+On CEF 158.0.7 (items.id=1049, native Wayland, `k`=2): the device scale factor
+still has no effect (given 2.0 by a temporary `screen_info`, `devicePixelRatio`
+stayed 2); the size checks held, across a cross-host navigation and through
+Ctrl+=/-/0; page zoom limits unchanged in source. The live monitor change was
+judged by eye only (no value change was recorded), XWayland was not run, and
+the dropped creation-time zoom was not re-tested.

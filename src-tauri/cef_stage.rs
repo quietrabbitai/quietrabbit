@@ -43,7 +43,7 @@ pub const COPIED: [&str; 7] = [
 pub const LOCALES_DIR: &str = "locales";
 /// The one locale Chromium falls back to.
 pub const REQUIRED_LOCALE: &str = "en-US.pak";
-/// The fewest *.pak files LOCALES_DIR may hold: the count CEF 156.0.15 carries.
+/// The fewest *.pak files LOCALES_DIR may hold: the count CEF 156.0.15 and 158.0.7 carry.
 /// Locales are not listed by name, so this is what notices a CEF bump that
 /// drops languages. More is fine.
 pub const MIN_LOCALES: usize = 220;
