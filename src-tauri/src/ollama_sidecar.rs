@@ -1030,8 +1030,9 @@ fn socket_inode(link: &str) -> Option<u64> {
 /// proves it was run on Ollama 0.40.13; items.id=985 repeats it on the
 /// packaged bundle.
 ///
-/// `HOME` is the sidecar's own directory (see [`sidecar_home`]). Ollama is a Go
-/// program and reads `USERPROFILE` for the home directory on Windows.
+/// `HOME` is the sidecar's own directory (see [`sidecar_home`]). On Windows the
+/// profile and temporary directories point into it too
+/// ([`windows_home_env`]).
 fn sidecar_env(port: u16, models_dir: &Path) -> Vec<(OsString, OsString)> {
     let home = sidecar_home(models_dir).into_os_string();
     let mut envs = vec![
@@ -1045,8 +1046,8 @@ fn sidecar_env(port: u16, models_dir: &Path) -> Vec<(OsString, OsString)> {
         ),
         (OsString::from("OLLAMA_NO_CLOUD"), OsString::from("1")),
     ];
-    if cfg!(target_os = "windows") {
-        envs.push((OsString::from("USERPROFILE"), home.clone()));
+    if cfg!(windows) {
+        envs.extend(windows_home_env(Path::new(&home)));
     }
     envs.push((OsString::from("HOME"), home));
     envs
@@ -1058,14 +1059,38 @@ fn sidecar_home(models_dir: &Path) -> PathBuf {
     models_dir.with_file_name("ollama_home")
 }
 
+/// Where Windows programs look for a home and for temporary files, all under
+/// the sidecar's HOME (items.id=1045). Ollama is a Go program and reads
+/// `USERPROFILE` for its home directory.
+fn windows_home_env(home: &Path) -> Vec<(OsString, OsString)> {
+    let app_data = home.join("AppData");
+    let temp = home.join("Temp");
+    [
+        ("USERPROFILE", home.to_path_buf()),
+        ("APPDATA", app_data.join("Roaming")),
+        ("LOCALAPPDATA", app_data.join("Local")),
+        ("TEMP", temp.clone()),
+        ("TMP", temp),
+    ]
+    .into_iter()
+    .map(|(name, dir)| (OsString::from(name), dir.into_os_string()))
+    .collect()
+}
+
 /// Creates the sidecar's HOME, readable by this user only on unix (it holds the
-/// key pair Ollama generates).
+/// key pair Ollama generates). On Windows it also creates the directories of
+/// [`windows_home_env`], which a program does not create for itself.
 fn prepare_home(home: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if cfg!(windows) {
+        for (_, dir) in windows_home_env(home) {
+            std::fs::create_dir_all(dir)?;
+        }
     }
     Ok(())
 }
@@ -1184,8 +1209,22 @@ mod tests {
         assert!(!PORT_CANDIDATES.contains(&11434));
     }
 
+    /// items.id=1045: Windows' home and temporary directories stay inside the
+    /// sidecar's HOME.
+    #[test]
+    fn windows_home_env_stays_inside_the_sidecar_home() {
+        let home = Path::new("/data/ollama_home");
+        let got = windows_home_env(home);
+        let names: Vec<&str> = got.iter().filter_map(|(k, _)| k.to_str()).collect();
+        assert_eq!(
+            names,
+            ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]
+        );
+        assert!(got.iter().all(|(_, v)| Path::new(v).starts_with(home)));
+    }
+
     /// items.id=848 and items.id=984: every launch gets exactly these
-    /// variables (plus USERPROFILE on Windows), with OLLAMA_HOST following the
+    /// variables (plus [`windows_home_env`] on Windows), with OLLAMA_HOST following the
     /// port being tried and HOME beside the models directory.
     #[test]
     fn sidecar_env_is_host_models_no_cloud_and_home_for_every_port() {
@@ -1199,7 +1238,12 @@ mod tests {
                         v.to_string_lossy().into_owned(),
                     )
                 })
-                .filter(|(k, _)| !(cfg!(windows) && k == "USERPROFILE"))
+                .filter(|(k, _)| {
+                    !(cfg!(windows)
+                        && windows_home_env(Path::new(""))
+                            .iter()
+                            .any(|(name, _)| name == k.as_str()))
+                })
                 .collect();
             assert_eq!(
                 got,

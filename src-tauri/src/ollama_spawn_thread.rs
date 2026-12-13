@@ -114,19 +114,62 @@ const INHERITED_ENV: &[&str] = &[
 /// Per-device AMD override: `HSA_OVERRIDE_GFX_VERSION_<N>` (docs/gpu.mdx).
 const HSA_PER_DEVICE_PREFIX: &str = "HSA_OVERRIDE_GFX_VERSION_";
 
+/// The Windows list (items.id=1045, review PROC-10). Windows variable names are
+/// case-insensitive (`Path`, `SystemRoot`), so these are compared ignoring
+/// case. `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA` and `USERPROFILE` are not
+/// inherited: QR points them into the sidecar's own home
+/// (`ollama_sidecar::sidecar_env`).
+const WINDOWS_INHERITED_ENV: &[&str] = &[
+    // Process basics, and what Windows libraries need to load and find
+    // themselves.
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    // NVIDIA, AMD, Vulkan.
+    "CUDA_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "GGML_VK_VISIBLE_DEVICES",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    // Model pulls through a proxy or a custom CA bundle.
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn is_hsa_per_device(name: &str) -> bool {
+    name.strip_prefix(HSA_PER_DEVICE_PREFIX)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_inherited_allowed(name: &str) -> bool {
-    if INHERITED_ENV.contains(&name) {
-        return true;
-    }
-    match name.strip_prefix(HSA_PER_DEVICE_PREFIX) {
-        Some(n) => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()),
-        None => false,
-    }
+    INHERITED_ENV.contains(&name) || is_hsa_per_device(name)
+}
+
+fn is_inherited_allowed_windows(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    WINDOWS_INHERITED_ENV.contains(&upper.as_str()) || is_hsa_per_device(&upper)
 }
 
 /// The allowlisted subset of `vars`, in their original order.
 fn scrub_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
-    vars.filter(|(k, _)| k.to_str().is_some_and(is_inherited_allowed))
+    let allowed = if cfg!(windows) {
+        is_inherited_allowed_windows
+    } else {
+        is_inherited_allowed
+    };
+    vars.filter(|(k, _)| k.to_str().is_some_and(allowed))
         .collect()
 }
 
@@ -449,6 +492,47 @@ mod tests {
             "",
         ] {
             assert!(!is_inherited_allowed(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_windows_allowlist_ignores_case_and_keeps_secrets_out() {
+        for yes in [
+            "Path",
+            "PATH",
+            "path",
+            "PATHEXT",
+            "SystemRoot",
+            "windir",
+            "SystemDrive",
+            "ComSpec",
+            "ProgramData",
+            "ProgramFiles",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "Cuda_Visible_Devices",
+            "HSA_OVERRIDE_GFX_VERSION_1",
+            "https_proxy",
+        ] {
+            assert!(is_inherited_allowed_windows(yes), "{yes}");
+        }
+        for no in [
+            "PATHX",
+            "XPATH",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "OLLAMA_HOST",
+            "Ollama_Vulkan",
+            "OPENAI_API_KEY",
+            "HTTP_PROXY",
+            "USERNAME",
+            "",
+        ] {
+            assert!(!is_inherited_allowed_windows(no), "{no}");
         }
     }
 
