@@ -378,6 +378,42 @@ async fn chat_stream_a_finish_reason_then_a_clean_close_is_complete_without_done
     assert_eq!(a.attempt.result.as_ref().unwrap().response.content, "Hi");
 }
 
+// NET-8: once finish_reason has arrived the reply is complete; a connection
+// that then breaks or goes quiet must not turn it into a failure.
+#[tokio::test]
+async fn chat_stream_a_cut_after_the_finish_reason_keeps_the_completed_reply() {
+    let server = LoopbackServer::start(vec![Canned::sse(vec![
+        StreamStep::Chunk(chat_delta("Hi")),
+        StreamStep::Chunk(chat_finish("stop")),
+        StreamStep::Cut,
+    ])]);
+    let a = run(
+        &client().with_stream_limits(limits()),
+        &chat_route(&server.base()),
+        &Rec::default(),
+    )
+    .await;
+    let out = a.attempt.result.as_ref().expect("the reply was complete");
+    assert_eq!(out.response.content, "Hi");
+    assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+}
+
+#[tokio::test]
+async fn chat_stream_a_stall_after_the_finish_reason_keeps_the_completed_reply() {
+    let server = LoopbackServer::start(vec![Canned::sse(vec![
+        StreamStep::Chunk(chat_delta("Hi")),
+        StreamStep::Chunk(chat_finish("stop")),
+        StreamStep::Pause(Duration::from_secs(10)),
+    ])]);
+    let c = client().with_stream_limits(StreamLimits {
+        idle_timeout: Duration::from_millis(200),
+        ..limits()
+    });
+    let a = run(&c, &chat_route(&server.base()), &Rec::default()).await;
+    let out = a.attempt.result.as_ref().expect("the reply was complete");
+    assert_eq!(out.response.content, "Hi");
+}
+
 #[tokio::test]
 async fn chat_stream_with_the_last_event_unterminated_still_completes() {
     let server = LoopbackServer::start(vec![Canned::sse(vec![
@@ -429,7 +465,8 @@ async fn chat_stream_error_event_with_a_string_code_is_classified_by_its_words()
         &Rec::default(),
     )
     .await;
-    assert!(matches!(err_of(&a), ProviderError::ServerError { .. }));
+    // A "server_error" may follow billed work: not re-sent (NET-2).
+    assert!(matches!(err_of(&a), ProviderError::NotResent { .. }));
 }
 
 #[tokio::test]
@@ -485,7 +522,9 @@ async fn chat_stream_cut_after_text_is_stream_interrupted() {
 }
 
 #[tokio::test]
-async fn chat_stream_cut_before_any_text_keeps_the_retryable_class() {
+async fn chat_stream_cut_before_any_text_is_not_resent() {
+    // The provider answered 200, so the request may have been billed: a cut
+    // before any text is terminal, never re-sent by itself (NET-2).
     let server = LoopbackServer::start(vec![Canned::sse(vec![StreamStep::Cut])]);
     let a = run(
         &client().with_stream_limits(limits()),
@@ -494,10 +533,7 @@ async fn chat_stream_cut_before_any_text_keeps_the_retryable_class() {
     )
     .await;
     assert!(
-        matches!(
-            err_of(&a),
-            ProviderError::Unavailable { .. } | ProviderError::Timeout { .. }
-        ),
+        matches!(err_of(&a), ProviderError::NotResent { .. }),
         "{:?}",
         err_of(&a)
     );
@@ -559,7 +595,7 @@ async fn chat_stream_idle_timeout_after_text_is_stream_interrupted() {
 }
 
 #[tokio::test]
-async fn chat_stream_idle_timeout_before_any_text_is_a_timeout() {
+async fn chat_stream_idle_timeout_before_any_text_is_not_resent() {
     let server = LoopbackServer::start(vec![Canned::sse(vec![StreamStep::Pause(
         Duration::from_secs(10),
     )])]);
@@ -568,7 +604,7 @@ async fn chat_stream_idle_timeout_before_any_text_is_a_timeout() {
         ..limits()
     });
     let a = run(&c, &chat_route(&server.base()), &Rec::default()).await;
-    assert!(matches!(err_of(&a), ProviderError::Timeout { .. }));
+    assert!(matches!(err_of(&a), ProviderError::NotResent { .. }));
 }
 
 #[tokio::test]
@@ -583,7 +619,7 @@ async fn chat_stream_total_deadline_stops_a_keepalive_that_never_ends() {
     let started = Instant::now();
     let a = run(&c, &chat_route(&server.base()), &Rec::default()).await;
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(matches!(err_of(&a), ProviderError::Timeout { .. }));
+    assert!(matches!(err_of(&a), ProviderError::NotResent { .. }));
     assert!(a.attempt.reached_provider);
 }
 

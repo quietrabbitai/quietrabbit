@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::persistence::provider_store::ModelStatus;
 use crate::providers::hosted_call::HostedRoute;
-use crate::providers::loopback_test_server::{Canned, LoopbackServer};
+use crate::providers::loopback_test_server::{Canned, LoopbackServer, StreamStep};
 
 const SECRET: &str = "sk-loopback-secret-0123456789abcdef";
 
@@ -110,6 +110,7 @@ fn plain_text(e: &ProviderError) -> String {
         | ProviderError::OutputBudgetExhausted { plain_language, .. }
         | ProviderError::Misconfigured { plain_language, .. }
         | ProviderError::StreamInterrupted { plain_language, .. }
+        | ProviderError::NotResent { plain_language, .. }
         | ProviderError::StreamCancelled { plain_language, .. }
         | ProviderError::ProviderFailure { plain_language, .. }
         | ProviderError::UnknownProvider { plain_language, .. }
@@ -324,17 +325,9 @@ async fn chat_status_codes_map_to_typed_errors_naming_the_row() {
         (403, |e| matches!(e, ProviderError::InvalidApiKey { .. })),
         (402, |e| matches!(e, ProviderError::PaymentRequired { .. })),
         (404, |e| matches!(e, ProviderError::ModelNotFound { .. })),
-        (408, |e| matches!(e, ProviderError::Timeout { .. })),
+        (408, |e| matches!(e, ProviderError::NotResent { .. })),
         (429, |e| matches!(e, ProviderError::RateLimit { .. })),
-        (500, |e| {
-            matches!(
-                e,
-                ProviderError::ServerError {
-                    status_code: 500,
-                    ..
-                }
-            )
-        }),
+        (500, |e| matches!(e, ProviderError::NotResent { .. })),
         (503, |e| {
             matches!(
                 e,
@@ -494,8 +487,184 @@ async fn slow_server_times_out() {
         Duration::from_millis(300),
         1024 * 1024,
     );
-    let err = fast.generate(&ctx, &request()).await.unwrap_err();
-    assert!(matches!(err, ProviderError::Timeout { .. }), "{err:?}");
+    let err = fast.generate(&ctx, &small_request(1)).await.unwrap_err();
+    // Sent and unanswered: it may be billed, so it is not re-sent (NET-2).
+    assert!(matches!(err, ProviderError::NotResent { .. }), "{err:?}");
+}
+
+// -- NET-2: no total limit on a reply that keeps arriving; no second send -----
+
+/// A request with a small output limit, so the wait for the reply's headers
+/// (which grows with the limit) stays short in tests.
+fn small_request(max_output_tokens: u32) -> HostedRequest {
+    HostedRequest {
+        max_output_tokens: Some(max_output_tokens),
+        ..request()
+    }
+}
+
+/// The retry decision the executor makes for this error on its first try.
+fn first_try_action(err: ProviderError) -> crate::conductor::failure::FailureAction {
+    use crate::conductor::failure::FailureHandler;
+    use crate::conductor::tokens::ExternalAccess;
+    let conductor = crate::conductor::failure::ConductorError::from(err);
+    FailureHandler::new(ExternalAccess::Unrestricted)
+        .handle(&conductor, Some("s"), Some("f"), 0)
+        .action
+}
+
+#[tokio::test]
+async fn a_whole_body_reply_that_keeps_arriving_is_not_cut_off() {
+    // The reply's body arrives in pieces over longer than the client's base
+    // wait. Nothing stalls, so the call must succeed: a total limit here
+    // throws away a reply the provider has already billed for.
+    let body = json!({
+        "choices": [{"message": {"role": "assistant", "content": "hi there"},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7}
+    })
+    .to_string()
+    .into_bytes();
+    let mut steps = Vec::new();
+    for piece in body.chunks(body.len().div_ceil(6)) {
+        steps.push(StreamStep::Chunk(piece.to_vec()));
+        steps.push(StreamStep::Pause(Duration::from_millis(150)));
+    }
+    let server = LoopbackServer::start(vec![Canned::chunked(200, "application/json", steps)]);
+    let ctx = ctx_for(&chat_route(&server.base()));
+    let c = HostedClient::for_loopback_tests(
+        Duration::from_millis(300),
+        Duration::from_millis(300),
+        1024 * 1024,
+    );
+    let out = c.generate(&ctx, &small_request(1)).await;
+    assert_eq!(
+        out.expect("a reply that keeps arriving must not time out")
+            .response
+            .content,
+        "hi there"
+    );
+}
+
+#[tokio::test]
+async fn the_wait_for_a_whole_body_reply_grows_with_the_output_limit() {
+    // A whole-body provider sends nothing until the whole reply is written,
+    // so a long reply needs a longer wait. 20 tokens at the slowest expected
+    // rate (20 a second) adds a second to the 300 ms base.
+    let server = LoopbackServer::start(vec![chat_ok().with_delay(Duration::from_millis(700))]);
+    let ctx = ctx_for(&chat_route(&server.base()));
+    let c = HostedClient::for_loopback_tests(
+        Duration::from_millis(300),
+        Duration::from_millis(300),
+        1024 * 1024,
+    );
+    let out = c.generate(&ctx, &small_request(20)).await;
+    assert!(out.is_ok(), "{:?}", out.err());
+}
+
+#[tokio::test]
+async fn a_whole_body_reply_that_stalls_part_way_times_out() {
+    let server = LoopbackServer::start(vec![Canned::chunked(
+        200,
+        "application/json",
+        vec![
+            StreamStep::Chunk(b"{\"choices\": [".to_vec()),
+            StreamStep::Pause(Duration::from_millis(1500)),
+            StreamStep::Chunk(b"]}".to_vec()),
+        ],
+    )]);
+    let ctx = ctx_for(&chat_route(&server.base()));
+    let c = HostedClient::for_loopback_tests(
+        Duration::from_millis(300),
+        Duration::from_millis(300),
+        1024 * 1024,
+    );
+    let a = c.generate_metered(&ctx, &small_request(1)).await;
+    let err = a.result.expect_err("a stalled reply must fail");
+    assert!(a.reached_provider);
+    assert_ne!(
+        first_try_action(err),
+        crate::conductor::failure::FailureAction::Retry,
+        "a reply that stalled after the provider answered may be billed: never send it again"
+    );
+}
+
+#[tokio::test]
+async fn a_timeout_after_sending_is_never_sent_again() {
+    // The provider may have received the request and billed it; an
+    // automatic retry can bill it again (up to four times in total).
+    let server = LoopbackServer::start(vec![chat_ok().with_delay(Duration::from_millis(1500))]);
+    let ctx = ctx_for(&chat_route(&server.base()));
+    let c = HostedClient::for_loopback_tests(
+        Duration::from_millis(250),
+        Duration::from_secs(2),
+        1024 * 1024,
+    );
+    let a = c.generate_metered(&ctx, &small_request(1)).await;
+    assert!(a.reached_provider);
+    let err = a.result.expect_err("the call must time out");
+    let text = plain_text(&err);
+    assert_ne!(
+        first_try_action(err),
+        crate::conductor::failure::FailureAction::Retry,
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_call_that_times_out_before_any_text_is_never_sent_again() {
+    // Headers came back 200 (the provider took the request), then nothing.
+    let server = LoopbackServer::start(vec![Canned::sse(vec![StreamStep::Pause(
+        Duration::from_millis(1500),
+    )])]);
+    let ctx = ctx_for(&chat_route(&server.base()));
+    let c = client().with_stream_limits(crate::providers::hosted_stream::StreamLimits {
+        headers_timeout: Duration::from_secs(2),
+        idle_timeout: Duration::from_millis(300),
+        total_timeout: Duration::from_secs(5),
+        ..Default::default()
+    });
+    let sink = crate::providers::hosted_stream::NullSink;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let s = c
+        .generate_stream_metered(&ctx, &small_request(1), &sink, &cancel)
+        .await;
+    assert!(s.attempt.reached_provider);
+    let err = s.attempt.result.expect_err("an idle stream must fail");
+    assert_ne!(
+        first_try_action(err),
+        crate::conductor::failure::FailureAction::Retry
+    );
+}
+
+#[tokio::test]
+async fn only_a_status_that_says_no_work_was_done_is_sent_again() {
+    // 429, 503 and the documented overload status 529 say the provider did
+    // nothing. Any other failing status can follow billed work: never re-sent.
+    use crate::conductor::failure::FailureAction;
+    for (status, resent) in [
+        (429, true),
+        (503, true),
+        (529, true),
+        (408, false),
+        (500, false),
+        (501, false),
+        (502, false),
+        (504, false),
+        (524, false),
+    ] {
+        let server = LoopbackServer::start(vec![Canned::json(status, "{}")]);
+        let ctx = ctx_for(&chat_route(&server.base()));
+        let err = client()
+            .generate(&ctx, &small_request(1))
+            .await
+            .expect_err("an error status is an error");
+        assert_eq!(
+            first_try_action(err) == FailureAction::Retry,
+            resent,
+            "status {status}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -759,6 +928,7 @@ async fn messages_error_mapping_and_malformed_bodies() {
             401 => matches!(err, ProviderError::InvalidApiKey { .. }),
             404 => matches!(err, ProviderError::ModelNotFound { .. }),
             429 => matches!(err, ProviderError::RateLimit { .. }),
+            500 => matches!(err, ProviderError::NotResent { .. }),
             _ => matches!(err, ProviderError::ServerError { .. }),
         };
         assert!(ok && matched, "status {status} gave {err:?}");
@@ -1524,8 +1694,8 @@ async fn a_read_timeout_after_sending_may_have_reached_the_provider() {
         Duration::from_secs(2),
         1024 * 1024,
     );
-    let a = slow.generate_metered(&ctx, &request()).await;
-    assert!(matches!(a.result, Err(ProviderError::Timeout { .. })));
+    let a = slow.generate_metered(&ctx, &small_request(1)).await;
+    assert!(matches!(a.result, Err(ProviderError::NotResent { .. })));
     assert!(
         a.reached_provider,
         "the request was sent before it timed out"

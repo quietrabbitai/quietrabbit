@@ -30,8 +30,10 @@
 // Release once the request may have been sent.
 //
 // NO AUTO-RETRY AFTER TEXT WAS SHOWN: a failure after the first delta is a
-// terminal `StreamInterrupted`; a failure before any text keeps its ordinary
-// (possibly retryable) class.
+// terminal `StreamInterrupted`. NO AUTO-RETRY OF A POSSIBLY BILLED CALL
+// (NET-2): a timeout or cut before any text, after the request was sent and
+// with no error status from the provider, is a terminal `NotResent`. Only an
+// error status or a failure before sending keeps a retryable class.
 //
 // PRIVACY (decisions.id=883): delta text is display-only. It goes to the
 // `StreamSink` and into the returned `received_text`, and nowhere else: no
@@ -52,9 +54,9 @@ use tokio_util::sync::CancellationToken;
 use crate::providers::errors::ProviderError;
 use crate::providers::hosted_call::{CallContext, Dialect};
 use crate::providers::hosted_client::{
-    answer_or_error, build_payload, extract_usage, malformed, misconfigured_ctx, parse_chat,
-    parse_messages, status_error, token_count, transport_error, HostedAttempt, HostedClient,
-    HostedOutcome, HostedRequest, HostedUsage, Purpose, RateLimitInfo,
+    answer_or_error, build_payload, extract_usage, malformed, misconfigured_ctx, never_resend,
+    parse_chat, parse_messages, status_error, token_count, transport_error, HostedAttempt,
+    HostedClient, HostedOutcome, HostedRequest, HostedUsage, Purpose, RateLimitInfo,
 };
 use crate::providers::sse::{SseEvent, SseParser, MAX_EVENT_BYTES};
 use crate::providers::types::{CompletionStatus, GenerateResponse};
@@ -610,6 +612,20 @@ impl HostedClient {
         sink: &dyn StreamSink,
         cancel: &CancellationToken,
     ) -> StreamAttempt {
+        let mut s = self.stream_attempt(ctx, req, sink, cancel).await;
+        // NET-2: a stream that took the request and then failed before any
+        // text may have been billed; it is never re-sent by itself.
+        s.attempt = never_resend(ctx, s.attempt);
+        s
+    }
+
+    async fn stream_attempt(
+        &self,
+        ctx: &CallContext,
+        req: &HostedRequest,
+        sink: &dyn StreamSink,
+        cancel: &CancellationToken,
+    ) -> StreamAttempt {
         let limits = self.stream_limits;
         let before_send = |e: ProviderError, cancelled: bool| StreamAttempt {
             attempt: HostedAttempt {
@@ -658,7 +674,7 @@ impl HostedClient {
                     &url,
                     headers,
                     Some(body),
-                    limits.total_timeout,
+                    Some(limits.total_timeout),
                 ),
             ) => Some(r),
         };
@@ -770,6 +786,11 @@ impl HostedClient {
                     state.coalescer.flush();
                 }
                 r = tokio::time::timeout(idle_left, response.chunk()) => match r {
+                    // NET-8: once the reply is complete (a finish reason has
+                    // arrived), a stall or a broken connection while waiting
+                    // for the trailing usage or [DONE] frame ends it as done.
+                    Err(_) if state.decoder.complete() => break End::Done,
+                    Ok(Err(_)) if state.decoder.complete() => break End::Done,
                     Err(_) => break End::Idle,
                     Ok(Err(e)) => break End::Transport(e.is_timeout()),
                     Ok(Ok(None)) => {

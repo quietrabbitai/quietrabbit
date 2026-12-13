@@ -111,10 +111,21 @@ pub enum ProviderError {
     /// (connection cut, idle or total timeout, size cap, an error event, or an
     /// end of stream with no completion signal). Terminal and not retried:
     /// a retry would stream a second, different reply over the first
-    /// (items.id=715). A failure BEFORE any text was shown keeps its normal,
-    /// possibly retryable, class.
+    /// (items.id=715). A failure BEFORE any text was shown keeps its normal
+    /// class, except that one which may have been billed is `NotResent`.
     #[error("provider '{}': stream interrupted", provider)]
     StreamInterrupted {
+        provider: String,
+        plain_language: String,
+    },
+
+    /// The request may have reached the provider, and so may have been
+    /// billed, but no complete reply came back: a timeout, stall or cut after
+    /// the request was sent, with no error status from the provider. Terminal
+    /// and never re-sent automatically, because each automatic re-send could
+    /// bill the call again (NET-2). The user chooses whether to try again.
+    #[error("provider '{}': no complete reply, not re-sent", provider)]
+    NotResent {
         provider: String,
         plain_language: String,
     },
@@ -187,6 +198,7 @@ impl From<ProviderError> for ConductorError {
             | ProviderError::OutputBudgetExhausted { plain_language, .. }
             | ProviderError::Misconfigured { plain_language, .. }
             | ProviderError::StreamInterrupted { plain_language, .. }
+            | ProviderError::NotResent { plain_language, .. }
             | ProviderError::StreamCancelled { plain_language, .. }
             | ProviderError::ProviderFailure { plain_language, .. } => {
                 ConductorError::Provider { plain_language }
@@ -256,6 +268,10 @@ mod tests {
                 plain_language: pl(),
             },
             ProviderError::StreamCancelled {
+                provider: "p".into(),
+                plain_language: pl(),
+            },
+            ProviderError::NotResent {
                 provider: "p".into(),
                 plain_language: pl(),
             },

@@ -54,7 +54,15 @@ use crate::providers::types::{CompletionStatus, GenerateResponse, ProviderHealth
 use crate::providers::utils::now;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Base wait for a whole-body reply, and the longest stall allowed while its
+/// body arrives. Not a limit on the whole call (NET-2).
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A whole-body provider sends its headers only once the whole reply is
+/// written, so the wait for them grows with the output limit at the slowest
+/// rate QR expects a hosted model to write (NET-2).
+const SLOWEST_TOKENS_PER_SEC: u64 = 20;
+/// The wait for a whole-body reply's headers never goes past this.
+const MAX_GENERATE_WAIT: Duration = Duration::from_secs(600);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -350,58 +358,82 @@ impl HostedClient {
             Err(_) => return before_send(misconfigured_ctx(ctx, "the request could not be built")),
         };
 
+        // NET-2: no limit on the whole call. The wait for the headers grows
+        // with the output limit; after that only a stall ends the read.
+        let wait = self.headers_wait(effective_output_limit(ctx, req).unwrap_or(0));
         let start = Instant::now();
-        let response = match self
-            .send_raw(
-                Method::POST,
-                &ctx.generate_url(),
-                headers,
-                Some(body),
-                self.generate_timeout,
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
+        let sent = tokio::time::timeout(
+            wait,
+            self.send_raw(Method::POST, &ctx.generate_url(), headers, Some(body), None),
+        )
+        .await;
+        let response = match sent {
+            Ok(Ok(r)) => r,
+            // No headers in time: the request was sent and may be running.
+            Err(_elapsed) => {
+                return never_resend(
+                    ctx,
+                    HostedAttempt {
+                        result: Err(timed_out(ctx)),
+                        usage: None,
+                        rate_limit: RateLimitInfo::default(),
+                        http_status: None,
+                        reached_provider: true,
+                    },
+                );
+            }
+            Ok(Err(e)) => {
                 // A connection that never opened, or a request that could not
                 // be built, never reached the provider. Anything else
                 // (read timeout, reset) may have.
                 let reached = !(e.is_connect() || e.is_builder());
-                return HostedAttempt {
-                    result: Err(transport_error(ctx, &e)),
-                    usage: None,
-                    rate_limit: RateLimitInfo::default(),
-                    http_status: None,
-                    reached_provider: reached,
-                };
+                return never_resend(
+                    ctx,
+                    HostedAttempt {
+                        result: Err(transport_error(ctx, &e)),
+                        usage: None,
+                        rate_limit: RateLimitInfo::default(),
+                        http_status: None,
+                        reached_provider: reached,
+                    },
+                );
             }
         };
         let status = response.status();
         let rate_limit = RateLimitInfo::from_headers(response.headers());
         if !status.is_success() {
-            return HostedAttempt {
-                result: Err(status_error(
-                    ctx,
-                    status,
-                    response.headers(),
-                    Purpose::Generate,
-                )),
-                usage: None,
-                rate_limit,
-                http_status: Some(status.as_u16()),
-                reached_provider: true,
-            };
-        }
-        let bytes = match self.read_body(ctx, response).await {
-            Ok(b) => b,
-            Err(e) => {
-                return HostedAttempt {
-                    result: Err(e),
+            return never_resend(
+                ctx,
+                HostedAttempt {
+                    result: Err(status_error(
+                        ctx,
+                        status,
+                        response.headers(),
+                        Purpose::Generate,
+                    )),
                     usage: None,
                     rate_limit,
                     http_status: Some(status.as_u16()),
                     reached_provider: true,
-                }
+                },
+            );
+        }
+        let bytes = match self
+            .read_body_stalling(ctx, response, Some(self.generate_timeout))
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return never_resend(
+                    ctx,
+                    HostedAttempt {
+                        result: Err(e),
+                        usage: None,
+                        rate_limit,
+                        http_status: Some(status.as_u16()),
+                        reached_provider: true,
+                    },
+                )
             }
         };
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -591,21 +623,33 @@ impl HostedClient {
         Ok(map)
     }
 
+    /// How long a whole-body call waits for its reply's headers: the base
+    /// wait plus the time the output limit takes at the slowest expected
+    /// rate, capped (NET-2).
+    pub(super) fn headers_wait(&self, output_limit: u64) -> Duration {
+        let writing =
+            Duration::from_millis(output_limit.saturating_mul(1000) / SLOWEST_TOKENS_PER_SEC);
+        self.generate_timeout
+            .saturating_add(writing)
+            .min(MAX_GENERATE_WAIT.max(self.generate_timeout))
+    }
+
     /// The raw send, keeping the transport error so a caller can tell a
     /// connection that never opened from one that failed after sending.
+    /// `timeout` limits the whole request, body included; `None` leaves the
+    /// caller to limit it.
     pub(super) async fn send_raw(
         &self,
         method: Method,
         url: &str,
         headers: HeaderMap,
         body: Option<Vec<u8>>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<Response, reqwest::Error> {
-        let mut request = self
-            .http
-            .request(method, url)
-            .headers(headers)
-            .timeout(timeout);
+        let mut request = self.http.request(method, url).headers(headers);
+        if let Some(t) = timeout {
+            request = request.timeout(t);
+        }
         if let Some(b) = body {
             request = request.body(b);
         }
@@ -621,7 +665,7 @@ impl HostedClient {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> Result<Response, ProviderError> {
-        self.send_raw(method, url, headers, body, timeout)
+        self.send_raw(method, url, headers, body, Some(timeout))
             .await
             .map_err(|e| transport_error(ctx, &e))
     }
@@ -631,7 +675,17 @@ impl HostedClient {
     async fn read_body(
         &self,
         ctx: &CallContext,
+        response: Response,
+    ) -> Result<Vec<u8>, ProviderError> {
+        self.read_body_stalling(ctx, response, None).await
+    }
+
+    /// `read_body`, failing as a timeout when no bytes arrive for `stall`.
+    async fn read_body_stalling(
+        &self,
+        ctx: &CallContext,
         mut response: Response,
+        stall: Option<Duration>,
     ) -> Result<Vec<u8>, ProviderError> {
         let too_large = || malformed(ctx, "it was larger than QR accepts");
         if response
@@ -642,7 +696,14 @@ impl HostedClient {
         }
         let mut buf: Vec<u8> = Vec::new();
         loop {
-            match response.chunk().await {
+            let next = match stall {
+                Some(d) => match tokio::time::timeout(d, response.chunk()).await {
+                    Ok(r) => r,
+                    Err(_) => return Err(timed_out(ctx)),
+                },
+                None => response.chunk().await,
+            };
+            match next {
                 Ok(Some(chunk)) => {
                     if buf.len() + chunk.len() > self.max_response_bytes {
                         return Err(too_large());
@@ -1001,6 +1062,69 @@ pub(super) fn malformed(ctx: &CallContext, what: &str) -> ProviderError {
             ctx.display_name
         ),
     }
+}
+
+/// The error for a call that got no reply, or no more of one, in time.
+pub(super) fn timed_out(ctx: &CallContext) -> ProviderError {
+    ProviderError::Timeout {
+        provider: ctx.provider_id.clone(),
+        plain_language: format!(
+            "{} didn't respond in time. [Try again] [Use local AI instead]",
+            ctx.display_name
+        ),
+    }
+}
+
+/// The statuses that say the provider did no work, so sending the call again
+/// cannot bill it twice: a rate limit, "service unavailable", and the
+/// documented overload status. Every other failure after the request was sent
+/// may follow billed work (a 500, a gateway's 502/504/524, a 408) and is
+/// never re-sent automatically (NET-2).
+pub(super) const RESENDABLE_STATUSES: [u16; 3] = [429, 503, 529];
+
+/// NET-2: a call that may have reached the provider may have been billed.
+/// Unless a status in [`RESENDABLE_STATUSES`] says no work was done, its
+/// failure becomes a terminal error, so nothing sends it again by itself; the
+/// user decides. A failure before sending keeps its class. A streamed reply
+/// reports a provider's error inside a 200, so the error's own status is read
+/// as well as the response's.
+pub(super) fn never_resend(ctx: &CallContext, mut attempt: HostedAttempt) -> HostedAttempt {
+    let status = match &attempt.result {
+        Err(ProviderError::ServerError { status_code, .. }) => Some(*status_code),
+        _ => attempt.http_status,
+    };
+    let no_work_done = status.is_some_and(|s| RESENDABLE_STATUSES.contains(&s));
+    let retryable = matches!(
+        attempt.result,
+        Err(ProviderError::Timeout { .. }
+            | ProviderError::Unavailable { .. }
+            | ProviderError::ServerError { .. })
+    );
+    if attempt.reached_provider && !no_work_done && retryable {
+        // A provider that answered with an error keeps its own message (it
+        // names the status); only a call with no answer gets the no-reply one.
+        let answered = matches!(attempt.result, Err(ProviderError::ServerError { .. }))
+            || attempt
+                .http_status
+                .is_some_and(|s| !(200..300).contains(&s));
+        let plain_language = match &attempt.result {
+            Err(
+                ProviderError::ServerError { plain_language, .. }
+                | ProviderError::Timeout { plain_language, .. },
+            ) if answered => plain_language.clone(),
+            _ => format!(
+                "{} may have received the request, but no complete reply came back. \
+                 QR didn't send it again, so it can't be charged twice. \
+                 [Try again] [Use local AI instead]",
+                ctx.display_name
+            ),
+        };
+        attempt.result = Err(ProviderError::NotResent {
+            provider: ctx.provider_id.clone(),
+            plain_language,
+        });
+    }
+    attempt
 }
 
 pub(super) fn transport_error(ctx: &CallContext, e: &reqwest::Error) -> ProviderError {
