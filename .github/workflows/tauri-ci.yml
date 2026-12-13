@@ -104,6 +104,14 @@ jobs:
           python3 scripts/release/check_dependencies.py --self-test --work-dir "$RUNNER_TEMP/selftest-deps"
           python3 scripts/release/repack_rpm.py --self-test --work-dir "$RUNNER_TEMP/selftest-repack"
 
+      # items.id=600: the notices generator, on made-up crates and packages, and
+      # the configuration that ships its file. The real file is the release
+      # job's: it needs frontend/node_modules.
+      - name: Third-party notices generator
+        run: |
+          python3 scripts/release/generate_notices.py --self-test
+          python3 scripts/release/generate_notices.py --check-config
+
       # items.id=999: the release job's path remapping and the check for
       # build-machine paths, on fixtures. Nothing is compiled. Without bsdtar
       # here the two real-.deb cases print SKIP; the release job requires them.
