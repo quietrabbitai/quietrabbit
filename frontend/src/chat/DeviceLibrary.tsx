@@ -19,12 +19,12 @@
 // THE DELETE CONFIRMATION SAYS PLAINLY what it deletes: what QuietRabbit recorded
 // about the device (its facts, tickets and configuration changes). It does NOT say
 // or imply that chat transcripts, earlier replies or the consent record are
-// deleted, and it says they are not (deviceLibrary.test.ts pins both). The copy is
+// deleted, and it says they are not (deviceLibraryRules.test.ts pins both). The copy is
 // PLACEHOLDER, owned by Chat-BRAND (items.id=839).
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
-import { isRetryable } from './deviceLibrary'
+import { isRetryable } from './deviceLibraryRules'
 import { useDeviceLibrary, type DeviceActionError } from './useDeviceLibrary'
 import './DeviceLibrary.css'
 

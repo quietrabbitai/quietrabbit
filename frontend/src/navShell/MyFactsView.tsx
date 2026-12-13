@@ -6,7 +6,7 @@
 // WHAT IT DOES: browse (General, then sections with their facts as one flowing line),
 // search this Persona, open a fact (where it came from, earlier values), stop using a
 // fact or a section, and the Removed list with Use again. A catalogued General fact's
-// panel also has the Sharing block (items.id=960: FactSharing.tsx, factSharing.ts,
+// panel also has the Sharing block (items.id=960: FactSharing.tsx, factSharingBlock.ts,
 // factSharingController.ts). Add, change and the Historian are items.id=961; the
 // design record's "Ask about this" therefore is not here, and stop using sits where
 // it would have: in a fact's panel and on a section's header.
@@ -43,7 +43,7 @@ import {
   type T,
 } from './myFactsFormat'
 import { FactSharing } from './FactSharing'
-import { isPartlyShared, sharingBlock } from './factSharing'
+import { isPartlyShared, sharingBlock } from './factSharingBlock'
 import {
   createSharingController,
   INITIAL_SHARING,

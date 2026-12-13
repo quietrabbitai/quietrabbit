@@ -19,7 +19,7 @@
 
 // '../bindings.ts' with the extension: see frictionGateDetail.ts on TS2835.
 import type { FactPolicyInfo } from '../bindings.ts'
-import type { PoliciesLoad, SharingWord } from './factSharing.ts'
+import type { PoliciesLoad, SharingWord } from './factSharingBlock.ts'
 
 type Answer<T> = { status: 'ok'; data: T } | { status: 'error'; error: string }
 

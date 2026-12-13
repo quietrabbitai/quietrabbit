@@ -5,7 +5,7 @@
 // runs on plain Node in privacyModelProgress.test.ts.
 //
 // The payload is NOT in bindings.ts (events are not commands); its type is
-// hand-typed in auth/rotationProgress.ts to match src-tauri/src/task_progress.rs.
+// hand-typed in auth/rotationOverlayState.ts to match src-tauri/src/task_progress.rs.
 //
 // WHAT THE BANNER MAY TRUST:
 //   1. a live "verifying" or "downloading" event: shown as it comes;
@@ -19,7 +19,7 @@
 
 // '../bindings.ts' with the extension: see frictionGateDetail.ts on TS2835.
 import type { PrivacyFilterStatus } from '../bindings.ts'
-import { percentOf, TASK_PROGRESS_EVENT, type TaskProgressPayload } from '../auth/rotationProgress.ts'
+import { percentOf, TASK_PROGRESS_EVENT, type TaskProgressPayload } from '../auth/rotationOverlayState.ts'
 
 export { TASK_PROGRESS_EVENT }
 export const PRIVACY_MODEL_KIND = 'privacy_model'

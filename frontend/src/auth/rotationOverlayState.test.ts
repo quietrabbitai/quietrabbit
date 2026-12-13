@@ -1,8 +1,8 @@
-// Plain-assertion test for rotationProgress.ts, blockingOverlay.ts and
+// Plain-assertion test for rotationOverlayState.ts, blockingOverlay.ts and
 // rotationTask.ts (items.id=769 stage 1), same convention as the other
 // *.test.ts files: runs on Node's built-in TypeScript support, no framework.
 //
-//   node --experimental-strip-types src/auth/rotationProgress.test.ts
+//   node --experimental-strip-types src/auth/rotationOverlayState.test.ts
 //
 // (also wired as part of `npm test`.)
 import assert from 'node:assert/strict'
@@ -20,7 +20,7 @@ import {
   titleSuffix,
   type OverlayState,
   type TaskProgressPayload,
-} from './rotationProgress.ts'
+} from './rotationOverlayState.ts'
 import {
   acquireBlockingOverlay,
   isBlockingOverlayActive,
@@ -268,4 +268,4 @@ assert.equal(getRotationTask(), null)
 assert.equal(taskNotifications, 3)
 stopTask()
 
-console.log('rotationProgress.test.ts: all assertions passed')
+console.log('rotationOverlayState.test.ts: all assertions passed')

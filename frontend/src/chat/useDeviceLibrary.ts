@@ -14,7 +14,7 @@ import {
   renameOneDevice,
   saveDeviceFact,
 } from './deviceLibraryApi'
-import { deviceErrorKind, type DeviceErrorKind } from './deviceLibrary'
+import { deviceErrorKind, type DeviceErrorKind } from './deviceLibraryRules'
 
 export interface DeviceActionError {
   kind: DeviceErrorKind

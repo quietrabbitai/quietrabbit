@@ -7,7 +7,7 @@ import './DamagedData.css'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands, type DamagedData } from '../bindings'
-import { damagedLines } from './damagedData'
+import { damagedLines } from './damagedDataLines'
 
 export interface DamagedDataConfirmProps {
   items: DamagedData[]

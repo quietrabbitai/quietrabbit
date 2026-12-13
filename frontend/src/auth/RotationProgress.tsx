@@ -4,7 +4,7 @@
 // same "task-progress" channel as a rotation started from inside the app.
 //
 // All decisions (what is trusted, when an outcome may be announced) are in
-// rotationProgress.ts. This file only wires: one event listener, a status read
+// rotationOverlayState.ts. This file only wires: one event listener, a status read
 // on mount and about once a second while running, the blocking-layer
 // registration, and the markup. The backend `message` field is never rendered.
 
@@ -27,7 +27,7 @@ import {
   phaseLabelSuffix,
   reduceOverlay,
   titleSuffix,
-} from './rotationProgress'
+} from './rotationOverlayState'
 
 export interface RotationProgressProps {
   /** The person acknowledged a rotation that did not finish and that this

@@ -1,13 +1,13 @@
-// Plain-assertion test for damagedData.ts (items.id=1028):
+// Plain-assertion test for damagedDataLines.ts (items.id=1028):
 //
-//   node --experimental-strip-types src/auth/damagedData.test.ts
+//   node --experimental-strip-types src/auth/damagedDataLines.test.ts
 //
 // (also wired as part of `npm test`.)
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { allDamagedSuffixes, damagedLines } from './damagedData.ts'
+import { allDamagedSuffixes, damagedLines } from './damagedDataLines.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const en = JSON.parse(fs.readFileSync(path.join(here, '..', 'i18n', 'en.json'), 'utf8')) as {
@@ -34,4 +34,4 @@ assert.deepEqual(
   ],
 )
 
-console.log('damagedData.test.ts: all assertions passed')
+console.log('damagedDataLines.test.ts: all assertions passed')

@@ -2,14 +2,14 @@
 // (items.id=891 stage 7): the pure logic, the copy the delete confirmations carry,
 // and source scans for what the screen must never do.
 //
-//   node --experimental-strip-types src/chat/deviceLibrary.test.ts
+//   node --experimental-strip-types src/chat/deviceLibraryRules.test.ts
 //
 // (also wired as part of `npm test`.)
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { deviceErrorKind, isRetryable, purgeCounts, removesRecordedData } from './deviceLibrary.ts'
+import { deviceErrorKind, isRetryable, purgeCounts, removesRecordedData } from './deviceLibraryRules.ts'
 
 // -- Error codes group by what the user is told ---------------------------------
 const kinds: Record<string, ReturnType<typeof deviceErrorKind>> = {
@@ -52,7 +52,7 @@ const screenFiles = [
   'DeleteEverythingControl.tsx',
   'useDeviceLibrary.ts',
   'deviceLibraryApi.ts',
-  'deviceLibrary.ts',
+  'deviceLibraryRules.ts',
   'devSimulatedDeviceLibrary.ts',
 ]
 
@@ -105,8 +105,8 @@ for (const file of screenFiles) {
   assert.deepEqual(importers.sort(), [
     'chat/devSimulatedDeviceLibrary.test.ts',
     'chat/devSimulatedDeviceLibrary.ts',
-    'chat/deviceLibrary.test.ts',
     'chat/deviceLibraryApi.ts',
+    'chat/deviceLibraryRules.test.ts',
   ])
 }
 
@@ -192,4 +192,4 @@ for (const k of ['notFound', 'nameInUse', 'invalidName', 'unknownField', 'invali
   assert.ok(at(`${chat}.devices.error.${k}`).length > 0, k)
 }
 
-console.log('deviceLibrary.test.ts: all assertions passed')
+console.log('deviceLibraryRules.test.ts: all assertions passed')

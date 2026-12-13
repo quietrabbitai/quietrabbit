@@ -1,6 +1,6 @@
 // items.id=960 unit 2 (GATE-CRITICAL: its controls write the disclosure policy): the
 // Sharing block of a fact's panel. A controlled component with no backend call and no
-// rule of its own: WHAT shows comes from factSharing.ts (sharingBlock, sharingNotes),
+// rule of its own: WHAT shows comes from factSharingBlock.ts (sharingBlock, sharingNotes),
 // and a choice goes to MyFactsView's controller (factSharingController.ts) with the
 // route's own tier number. A select shows only a value that was read: choosing changes
 // nothing on screen until the re-read answers.
@@ -16,7 +16,7 @@ import {
   type SharingBlock,
   type SharingRoute,
   type SharingWord,
-} from './factSharing'
+} from './factSharingBlock'
 import type { T } from './myFactsFormat'
 import './MyFactsView.css'
 

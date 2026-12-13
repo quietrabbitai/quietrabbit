@@ -1,7 +1,7 @@
-// Plain-assertion test for factSharing.ts (items.id=960 unit 1), same convention as
+// Plain-assertion test for factSharingBlock.ts (items.id=960 unit 1), same convention as
 // myFactsFormat.test.ts: Node's built-in TypeScript support, no framework.
 //
-//   node --experimental-strip-types src/navShell/factSharing.test.ts
+//   node --experimental-strip-types src/navShell/factSharingBlock.test.ts
 //
 // (also wired as part of `npm test`.) It reads the REAL en.json, the REAL catalogue
 // file and the REAL list of error codes in commands/fact_policy.rs.
@@ -18,7 +18,7 @@ import {
   sharingWordText,
   type PoliciesLoad,
   type SharingBlock,
-} from './factSharing.ts'
+} from './factSharingBlock.ts'
 import type { T } from './myFactsFormat.ts'
 import type { FactPolicyInfo, FactPolicyTier } from '../bindings.ts'
 
@@ -300,4 +300,4 @@ for (const code of ['sqlite: boom', '', 'not logged in']) {
   assert.equal(sharingErrorText(t, code), en.fact_policy.error.fact_policy_unavailable)
 }
 
-console.log('factSharing.test.ts: all assertions passed')
+console.log('factSharingBlock.test.ts: all assertions passed')

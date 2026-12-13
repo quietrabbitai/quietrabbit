@@ -143,7 +143,7 @@ states the limits above (myFactsFormat.test.ts pins it).
 ## My Facts: sharing choices (items.id=960, decisions.id=953, 968 addendum 2)
 The Sharing block in a fact's panel, over get_fact_policies and set_fact_policy. How a stored choice
 applies to a step is in personal-fields.md ("WHICH CHOICE APPLIES").
-- Code (frontend navShell): factSharing.ts (pure: what the block is, which lines show, the partly
+- Code (frontend navShell): factSharingBlock.ts (pure: what the block is, which lines show, the partly
   shared mark), factSharingController.ts (pure: read, write, re-read), FactSharing.tsx (controlled, no
   state, no command), MyFactsView.tsx (one controller per Persona; binds the two commands). It is the
   only writer of the policy in the app (a source pin). No DOM test runner: the wiring is pinned on source.
