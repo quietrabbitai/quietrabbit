@@ -35,7 +35,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
@@ -366,4 +373,75 @@ pub async fn reclaim_orphans(_models_dir: &Path, _qr_exe_path: &Path) -> bool {
 #[cfg(test)]
 pub fn recorded_groups_for_test() -> Vec<(u32, u32)> {
     Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// Who holds a port (PROC-6)
+// ---------------------------------------------------------------------------
+
+/// The owner-pid table of TCP listeners for one address family, as the bytes
+/// Windows filled (a u32 buffer: the rows are all u32 aligned).
+fn listener_table(family: u16) -> Option<Vec<u32>> {
+    let mut bytes = 16 * 1024u32;
+    // The table can grow between the size answer and the next call.
+    for _ in 0..5 {
+        let mut buffer = vec![0u32; (bytes as usize).div_ceil(4)];
+        // SAFETY: `bytes` is at most the size of `buffer`.
+        let result = unsafe {
+            GetExtendedTcpTable(
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+                0,
+                u32::from(family),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        match result {
+            NO_ERROR => return Some(buffer),
+            ERROR_INSUFFICIENT_BUFFER => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The port of a table row: the low 16 bits, in network byte order.
+fn row_port(local_port: u32) -> u16 {
+    u16::from_be(local_port as u16)
+}
+
+/// The processes listening on `port`, on any address, IPv4 and IPv6 (a
+/// wildcard listener also takes 127.0.0.1). `None` if Windows did not answer.
+pub(crate) fn listening_pids(port: u16) -> Option<Vec<u32>> {
+    let v4 = listener_table(AF_INET)?;
+    let v6 = listener_table(AF_INET6)?;
+    let mut pids = Vec::new();
+    let table = v4.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+    // SAFETY: Windows filled the header and `dwNumEntries` rows after it.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).table).cast::<MIB_TCPROW_OWNER_PID>(),
+            (*table).dwNumEntries as usize,
+        )
+    };
+    pids.extend(
+        rows.iter()
+            .filter(|row| row_port(row.dwLocalPort) == port)
+            .map(|row| row.dwOwningPid),
+    );
+    let table = v6.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+    // SAFETY: as above.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).table).cast::<MIB_TCP6ROW_OWNER_PID>(),
+            (*table).dwNumEntries as usize,
+        )
+    };
+    pids.extend(
+        rows.iter()
+            .filter(|row| row_port(row.dwLocalPort) == port)
+            .map(|row| row.dwOwningPid),
+    );
+    Some(pids)
 }

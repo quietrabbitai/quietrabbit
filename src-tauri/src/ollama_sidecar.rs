@@ -758,8 +758,8 @@ impl OllamaSidecar {
     /// A 2xx only counts if the child is still running when it arrives
     /// (items.id=616): if our child lost the bind to something already on
     /// the port and exited, the answer came from that other process, and
-    /// reporting ready would make `OllamaClient` trust it. On Linux it also
-    /// counts only if the listening socket on the port is the child's own
+    /// reporting ready would make `OllamaClient` trust it. On Linux and Windows it
+    /// also counts only if the listening socket on the port is the child's own
     /// (PROC-6, [`listener_owner`]): a child still starting is alive while
     /// a foreign listener answers.
     async fn wait_for_ready(child: &mut SpawnedChild, port: u16, probes: u32) -> ReadyOutcome {
@@ -986,9 +986,26 @@ fn listener_owner(port: u16, pid: u32) -> Listener {
     }
 }
 
-/// Not available outside Linux: the earlier check (the child is still alive)
-/// is all there is.
-#[cfg(not(target_os = "linux"))]
+/// Windows: the owners of the listeners on `port`, from the system's TCP table
+/// (`ollama_job::listening_pids`). `serve` itself binds the port, so every
+/// owner must be the child. A table that cannot be read proves nothing.
+#[cfg(windows)]
+fn listener_owner(port: u16, pid: u32) -> Listener {
+    match crate::ollama_ownership::listening_pids(port) {
+        Some(owners) if !owners.is_empty() => {
+            if owners.iter().all(|&owner| owner == pid) {
+                Listener::Child
+            } else {
+                Listener::Foreign
+            }
+        }
+        _ => Listener::Unknown,
+    }
+}
+
+/// Not available on macOS: the earlier check (the child is still alive) is all
+/// there is.
+#[cfg(not(any(target_os = "linux", windows)))]
 fn listener_owner(_port: u16, _pid: u32) -> Listener {
     Listener::Child
 }
