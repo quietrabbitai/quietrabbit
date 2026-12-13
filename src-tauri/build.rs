@@ -313,13 +313,17 @@ fn link_sqlcipher() {
     }
     let var = |name: &str| std::env::var(name).ok();
     let static_env = var("SQLCIPHER_STATIC");
+    let target_os = var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     match build_gate::sqlcipher_gate(
-        &var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+        &target_os,
         var("PROFILE").as_deref(),
         static_env.as_deref(),
         var(build_gate::SYSTEM_SQLCIPHER_OPT_OUT).as_deref(),
     ) {
         SqlcipherGate::ReleaseBlocked => panic!("{}", build_gate::sqlcipher_blocked_message()),
+        SqlcipherGate::WindowsNeedsStatic => {
+            panic!("{}", build_gate::windows_sqlcipher_blocked_message())
+        }
         SqlcipherGate::BadStaticValue => panic!(
             "{}",
             build_gate::sqlcipher_static_value_message(&static_env.unwrap_or_default())
@@ -329,22 +333,39 @@ fn link_sqlcipher() {
             let include_dir = var("SQLCIPHER_INCLUDE_DIR");
             let openssl_dir = var("OPENSSL_DIR");
             let openssl_static = var("OPENSSL_STATIC");
-            let problems = build_gate::static_sqlcipher_problems(build_gate::StaticSqlcipherEnv {
+            let env = build_gate::StaticSqlcipherEnv {
                 lib_dir: lib_dir.as_deref(),
                 include_dir: include_dir.as_deref(),
                 openssl_dir: openssl_dir.as_deref(),
                 openssl_static: openssl_static.as_deref(),
-            });
+            };
+            let windows = target_os == "windows";
+            let problems = if windows {
+                build_gate::windows_static_sqlcipher_problems(env)
+            } else {
+                build_gate::static_sqlcipher_problems(env)
+            };
             if !problems.is_empty() {
                 panic!("{}", build_gate::static_sqlcipher_message(&problems));
             }
-            // A rebuilt archive, or a shared library appearing beside it.
-            if let Some(dir) = lib_dir {
-                println!("cargo:rerun-if-changed={dir}");
-                println!("cargo:rerun-if-changed={dir}/libsqlcipher.a");
-            }
             // No pkg-config probe here: libsqlite3-sys finds the prefix itself.
-            println!("{}", build_gate::exclude_libs_link_arg());
+            if windows {
+                if let Some(dir) = lib_dir {
+                    println!("cargo:rerun-if-changed={dir}/sqlcipher.lib");
+                }
+                let openssl_dir = openssl_dir.unwrap_or_default();
+                println!("cargo:rerun-if-changed={openssl_dir}/lib/libcrypto.lib");
+                for line in build_gate::windows_crypto_link_lines(&openssl_dir) {
+                    println!("{line}");
+                }
+            } else {
+                // A rebuilt archive, or a shared library appearing beside it.
+                if let Some(dir) = lib_dir {
+                    println!("cargo:rerun-if-changed={dir}");
+                    println!("cargo:rerun-if-changed={dir}/libsqlcipher.a");
+                }
+                println!("{}", build_gate::exclude_libs_link_arg());
+            }
         }
         gate @ (SqlcipherGate::System | SqlcipherGate::SystemReleaseOptOut) => {
             if gate == SqlcipherGate::SystemReleaseOptOut {
@@ -438,7 +459,9 @@ fn bundled_ollama(release: bool) -> Option<&'static str> {
     std::fs::create_dir_all(&resources).expect("failed to create resources/");
     println!("cargo:rerun-if-changed={}", resources.display());
 
-    remove_old_ollama_copies();
+    // Copies that could not be removed stay where tauri-build would copy the
+    // resources, so tauri-build is told to copy none.
+    let left_behind = remove_old_ollama_copies(release);
 
     let pin = std::fs::read_to_string(&pin_path)
         .unwrap_or_else(|e| panic!("failed to read {pin_path:?}: {e}"));
@@ -454,8 +477,11 @@ fn bundled_ollama(release: bool) -> Option<&'static str> {
             .all(|f| staged.join(f).is_file())
     });
 
-    let problem =
-        build_gate::ollama_stage_problem(&pin, stamp.as_deref(), platform, files_present)?;
+    let Some(problem) =
+        build_gate::ollama_stage_problem(&pin, stamp.as_deref(), platform, files_present)
+    else {
+        return left_behind.then_some("resources/ollama/");
+    };
     if build_gate::ollama_blocks_build(release, Some(&problem)) {
         panic!("{}", build_gate::ollama_blocked_message(&problem));
     }
@@ -464,30 +490,33 @@ fn bundled_ollama(release: bool) -> Option<&'static str> {
 }
 
 /// Removes what earlier builds left in the cargo output directory, before
-/// tauri-build copies the resources there:
-/// - `ollama/`, so a file dropped by a new pin, or a copy that is no longer
-///   staged, cannot be left behind and launched. Removing (not overwriting) also
-///   works while a sidecar from this directory is still running.
-/// - the old externalBin copies: a file named `ollama`, which stands where the
-///   directory now goes, and `qr-ollama`.
-fn remove_old_ollama_copies() {
+/// tauri-build copies the resources there
+/// (build_gate::remove_old_ollama_copies). Says whether a copy is still there,
+/// which only a Windows debug build allows; any other build fails.
+fn remove_old_ollama_copies(release: bool) -> bool {
     let out_dir = std::env::var("OUT_DIR").expect("set by cargo");
     // target/<profile>/build/<package>-<hash>/out, as tauri-build derives it.
     let Some(profile_dir) = std::path::Path::new(&out_dir).ancestors().nth(3) else {
-        return;
+        return false;
     };
-    for name in ["ollama", "qr-ollama"] {
-        let path = profile_dir.join(name);
-        let Ok(meta) = path.symlink_metadata() else {
-            continue;
-        };
-        let removed = if meta.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        if let Err(e) = removed {
-            panic!("failed to remove the old {path:?}: {e}");
-        }
+    let problems = build_gate::remove_old_ollama_copies(
+        profile_dir,
+        &std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+    );
+    if problems.is_empty() {
+        return false;
     }
+    // cfg!(windows) is the build host, whose file locks these are.
+    if build_gate::old_ollama_copy_is_fatal(cfg!(windows), release) {
+        panic!("{}", problems.join("\n"));
+    }
+    for problem in &problems {
+        println!("{}", build_gate::old_ollama_copy_warning(problem));
+    }
+    // A path that never exists makes cargo run this script again next build.
+    println!(
+        "cargo:rerun-if-changed={}",
+        profile_dir.join("qr-ollama-left-behind").display()
+    );
+    true
 }
