@@ -91,6 +91,13 @@ triggers ON DELETE CASCADE the same as an explicit DELETE would, not just
 the latter; the every_drop_table_is_fk_off_or_audited test enforces this
 (items.id=585/586).
 
+## Data root (items.id=798, decisions.id=992)
+- data_dir_mode::data_root_dir is the only place that asks Tauri for a data directory (a test
+  scans src/): app_local_data_dir on Windows, app_data_dir elsewhere. Windows' app-data directory
+  is the roaming profile. CEF has no Windows pane yet; whoever builds one keeps its run data under
+  LocalAppData.
+- migrate_db_file closes its connection (close(), not drop): Windows cannot rename an open file.
+
 ## On disk (items.id=1029, audit M-9 and efficiency 6)
 - main() sets umask 077; data_dir_mode::prepare_data_root makes the data root 0700 and repairs an
   open root or instance/ at every start. Unix only. A file QR writes for the user is therefore 0600.

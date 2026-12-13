@@ -107,8 +107,34 @@ Off Linux, `cloud_chat_gpu_pane::pane_host` is `pane_host_stub.rs` (items.id=706
 decisions.id=874): scaffolding that must not ship in R1. `pane_host`, `render`,
 `platform`, `linux`, `gl_loader`, `signal_removal` and `profile_dir` are Linux-only, main.rs starts no
 CEF there, and the pane commands answer "Cloud Chat is not available on this
-platform yet". `PaneCommand` is shared (pane_command.rs). This does not by itself
-make Windows compile (items.id=798, 707).
+platform yet". `PaneCommand` is shared (pane_command.rs).
+
+### Windows (items.id=798)
+- What compiles: everything but the Ollama process files (ollama_ownership.rs,
+  ollama_spawn_thread.rs, ollama_sidecar.rs's tests). Windows Ollama ownership
+  will use Job Objects (Jason, 2026-12-12), a separate item after items.id=1034,
+  which then owns the passing Windows check and blocks items.id=700.
+- Type check from Linux (no CI job runs it): `cargo check --locked --offline
+  --target x86_64-pc-windows-msvc --features cef/dox --all-targets
+  --keep-going` from src-tauri/, with SQLCIPHER_STATIC=1, SQLCIPHER_LIB_DIR=W,
+  SQLCIPHER_INCLUDE_DIR=W, OPENSSL_DIR=W, OPENSSL_STATIC=1, where W holds two
+  EMPTY archives (`printf '!<arch>\n'`) named sqlcipher.lib and
+  lib/libcrypto.lib. They only get past build.rs: nothing is linked. Also set
+  X86_64_UNKNOWN_LINUX_GNU_OPENSSL_DIR=/usr and
+  X86_64_UNKNOWN_LINUX_GNU_OPENSSL_STATIC=0, or the host's openssl-sys (a
+  proc-macro dependency) reads the placeholders. cef/dox skips the CEF
+  download and build. It writes gen/schemas/windows-schema.json; delete it.
+  Use its own CARGO_TARGET_DIR on a disk. Not a build: MSVC, CEF's C++, the
+  link and any run are untested.
+- build.rs links SQLCipher and OpenSSL statically in EVERY Windows profile,
+  with no opt-out (decisions.id=995): sqlcipher_gate answers Static or a panic.
+  windows_static_sqlcipher_problems reads SQLCIPHER_LIB_DIR/sqlcipher.lib and
+  OPENSSL_DIR/lib/libcrypto.lib and refuses a DLL's import library by its
+  contents. build.rs emits the libcrypto and Windows-library link lines;
+  libsqlite3-sys emits only sqlcipher.lib. The script that builds such a
+  prefix is not written (its own item).
+- Free space is GetDiskFreeSpaceExW (windows-sys, Windows only). The data root
+  is in LocalAppData (database rule file).
 
 A Linux release build also fails unless it links SQLCipher and OpenSSL statically (items.id=1001, below); the local opt-out is QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1, never for a shipped artifact, so the local `cargo test --release` runs below need it (or a static prefix) on a development machine.
 
@@ -292,7 +318,8 @@ block and linux-release.yml call it, and the CI cache keys hash the file.
   sources: ask first.
 
 ### Static link and symbol hiding (items.id=1001, decisions.id=983)
-GATE-CRITICAL. Linux only: other targets are built as before (items.id=700).
+GATE-CRITICAL. Linux here; Windows is in "Windows (items.id=798)" above; macOS
+is built as before (items.id=700).
 - build.rs link_sqlcipher(), decisions in build_gate.rs (tests/build_gate.rs).
   SQLCIPHER_STATIC may only be unset or "1": libsqlite3-sys links statically
   for anything but "0", pkg-config for any value at all. A Linux RELEASE

@@ -27,11 +27,26 @@
 //   would fail); prepare_data_root reports it and main.rs logs a warning.
 //
 // Unix only. On other targets restrict_umask does nothing and
-// prepare_data_root is create_dir_all (Windows ACLs are items.id=798's area).
+// prepare_data_root is create_dir_all; no Windows ACL is set.
+//
+// This module also says where the data root is (data_root_dir).
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// The directory QR keeps its data in: Tauri's app-data directory, except on
+/// Windows, where it is the local one (%LOCALAPPDATA%, decisions.id=992). The
+/// Windows app-data directory is in the roaming profile, which a domain can copy
+/// to a server, and QR's data is encrypted databases and models of many GB.
+/// The one place the crate asks Tauri for it (tested below).
+pub fn data_root_dir<R: tauri::Runtime>(app: &impl tauri::Manager<R>) -> tauri::Result<PathBuf> {
+    if cfg!(windows) {
+        app.path().app_local_data_dir()
+    } else {
+        app.path().app_data_dir()
+    }
+}
 
 /// The umask the process started with, kept by the first restrict_umask().
 static ORIGINAL_UMASK: OnceLock<u32> = OnceLock::new();
@@ -170,5 +185,72 @@ mod tests {
         let root = tmp.path().join("ai.quietrabbit.app");
         std::fs::write(&root, b"not a directory").unwrap();
         assert!(prepare_data_root(&root).is_err());
+    }
+}
+
+/// data_root_dir runs only against a built app, which these tests do not have,
+/// and the Windows branch never runs on the test machines, so both are checked
+/// as text.
+#[cfg(test)]
+mod data_root_tests {
+    use std::path::Path;
+
+    fn sources(dir: &Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                found.push((path.display().to_string(), text));
+            }
+        }
+    }
+
+    #[test]
+    fn windows_takes_the_local_app_data_directory() {
+        let own = include_str!("data_dir_mode.rs");
+        let body = &own[own.find("pub fn data_root_dir").unwrap()..];
+        let body: String = body[..body.find("\n}\n").unwrap()]
+            .split_whitespace()
+            .collect();
+        assert!(
+            body.ends_with(
+                "ifcfg!(windows){app.path().app_local_data_dir()}\
+                 else{app.path().app_data_dir()}"
+            ),
+            "{body}"
+        );
+    }
+
+    /// decisions.id=992: a second place resolving a data directory could put
+    /// Windows data back in the roaming profile.
+    #[test]
+    fn nothing_else_asks_tauri_for_a_data_directory() {
+        let mut found = Vec::new();
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(found.len() > 50, "the scan found {} files", found.len());
+        for (path, text) in found {
+            if path.ends_with("data_dir_mode.rs") {
+                continue;
+            }
+            for needle in [
+                "app_data_dir(",
+                "app_local_data_dir(",
+                "app_config_dir(",
+                "app_cache_dir(",
+                "BaseDirectory::",
+                "dirs::data",
+            ] {
+                let code = text
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .any(|l| l.contains(needle));
+                assert!(!code, "{path} resolves a data directory with {needle}");
+            }
+        }
     }
 }

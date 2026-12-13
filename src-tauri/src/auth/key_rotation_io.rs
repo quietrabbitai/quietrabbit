@@ -417,14 +417,19 @@ pub async fn delete_owner_share_settings(
 /// to a nearby mount's figure: any failure is None (items.id=791; the old
 /// sysinfo longest-prefix match skipped tmpfs and NFS/CIFS mounts and so
 /// reported the parent filesystem's free space for a data dir on one).
+///
+/// On Windows it asks the volume holding the path itself
+/// (GetDiskFreeSpaceExW), for the same reason. `cfg(windows)` rather than
+/// `cfg(not(unix))`, so a target that is neither fails to compile instead of
+/// answering wrongly.
 pub fn available_space(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         statvfs_available(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        sysinfo_available_space(path)
+        windows_available(path)
     }
 }
 
@@ -477,20 +482,43 @@ fn bytes_available(bavail: u64, frsize: u64, bsize: u64) -> Option<u64> {
     bavail.checked_mul(block)
 }
 
-/// Non-unix targets: the longest-prefix sysinfo match this function used
-/// everywhere before items.id=791. It can pick a parent volume when sysinfo
-/// omits the path's own, and is not fixed here (no Windows build exists to
-/// test a replacement on).
-#[cfg(not(unix))]
-fn sysinfo_available_space(path: &Path) -> Option<u64> {
-    let path = std::fs::canonicalize(path).ok()?;
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    disks
-        .list()
-        .iter()
-        .filter(|d| path.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| d.available_space())
+/// Free bytes available to this user on the volume holding `path`, from one
+/// GetDiskFreeSpaceExW on the path itself (items.id=798, review AUTH-1).
+/// The volume answers for itself, including a share, a mapped drive or a
+/// folder mount point, and the figure honours per-user disk quotas, like
+/// statvfs's f_bavail. No canonicalize: the kernel resolves junctions itself.
+/// A path that does not exist fails, as statvfs does. Any failure is None.
+///
+/// It replaces a longest-prefix match on sysinfo's disk list. That match
+/// canonicalized the path to a verbatim `\\?\C:\...` form, which never starts
+/// with a disk's plain `C:\` mount point, so it always answered None and key
+/// rotation refused to run on Windows.
+#[cfg(windows)]
+fn windows_available(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return None;
+    }
+    // A share root must end in a backslash; one is harmless on any directory.
+    if !matches!(wide.last(), Some(&c) if c == u16::from(b'\\') || c == u16::from(b'/')) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(0);
+    let mut free_to_caller: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the two optional
+    // out-parameters may be null.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_to_caller,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_to_caller)
 }
 
 // ---------------------------------------------------------------------------

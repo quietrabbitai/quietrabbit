@@ -95,7 +95,7 @@ use crate::auth::user_store::{
     StagedRotation, UserStoreError,
 };
 use crate::auth::writer_gate::{self, GateCheckError};
-use crate::persistence::ingest_blob::{self, BlobRekey};
+use crate::persistence::ingest_blob::{self, BlobRekey, IngestBlobError};
 
 /// Attempts per file for a transient failure (the first try included).
 pub const REKEY_ATTEMPTS: usize = 5;
@@ -346,11 +346,17 @@ pub struct RotationEnv<'a> {
     pub free_space: fn(&Path) -> Option<u64>,
     /// Sleeps between the attempts at a transiently failing file. Injectable.
     pub retry_backoff: [std::time::Duration; REKEY_ATTEMPTS - 1],
+    /// Whether I/O errors are read as Windows ones (is_transient_io).
+    /// `cfg!(windows)`; injectable.
+    pub windows_errors: bool,
     #[cfg(test)]
     pub faults: Vec<FaultPoint>,
     /// Test only: make item `.0` fail transiently `.1` more times.
     #[cfg(test)]
     pub transient_failures: Option<(usize, std::sync::atomic::AtomicUsize)>,
+    /// Test only: the failures above are this OS error instead of "busy".
+    #[cfg(test)]
+    pub transient_os_error: Option<i32>,
 }
 
 impl<'a> RotationEnv<'a> {
@@ -366,10 +372,13 @@ impl<'a> RotationEnv<'a> {
             kdf: KdfParams::default(),
             free_space: io::available_space,
             retry_backoff: REKEY_BACKOFF,
+            windows_errors: cfg!(windows),
             #[cfg(test)]
             faults: Vec::new(),
             #[cfg(test)]
             transient_failures: None,
+            #[cfg(test)]
+            transient_os_error: None,
         }
     }
 
@@ -507,15 +516,13 @@ pub enum RotationError {
 
 impl RotationError {
     /// Whether a bounded retry can help: another connection still holds the
-    /// file, or a leftover sidecar could not be cleared yet. Never a key or a
-    /// data problem.
-    pub fn is_transient(&self) -> bool {
-        use std::io::ErrorKind::{Interrupted, ResourceBusy, TimedOut, WouldBlock};
+    /// file, a leftover sidecar could not be cleared yet, or another program
+    /// has the file open (is_transient_io). Never a key or a data problem.
+    /// `windows` is `cfg!(windows)`, a parameter so that the tests can ask.
+    pub fn is_transient(&self, windows: bool) -> bool {
         match self {
             RotationError::Busy { .. } | RotationError::LeftoverSidecar { .. } => true,
-            RotationError::Io(e) => {
-                matches!(e.kind(), Interrupted | ResourceBusy | TimedOut | WouldBlock)
-            }
+            RotationError::Io(e) => is_transient_io(e, windows),
             _ => false,
         }
     }
@@ -640,7 +647,40 @@ impl Run<'_> {
     }
 }
 
-/// A RekeyError on one file, as the rotation's error: busy stays busy.
+/// Whether an I/O error may pass by itself. On Windows an antivirus program or
+/// the search indexer that has a file open without sharing makes a rename or a
+/// delete fail with access denied (5), a sharing violation (32) or a lock
+/// violation (33) until it lets go (review AUTH-7). Elsewhere those numbers
+/// mean other things.
+fn is_transient_io(e: &std::io::Error, windows: bool) -> bool {
+    use std::io::ErrorKind::{Interrupted, ResourceBusy, TimedOut, WouldBlock};
+    matches!(e.kind(), Interrupted | ResourceBusy | TimedOut | WouldBlock)
+        || (windows && matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+/// A file operation outside move_item, with the same bounded retry.
+async fn retry_io<T>(
+    env: &RotationEnv<'_>,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Err(e) if is_transient_io(&e, env.windows_errors) && attempt + 1 < REKEY_ATTEMPTS => {
+                log::warn!(
+                    "key_rotation: a file is in use, attempt {} of {REKEY_ATTEMPTS}: {e}",
+                    attempt + 1
+                );
+                tokio::time::sleep(env.retry_backoff[attempt]).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// A RekeyError on one file, as the rotation's error: busy stays busy, and an
+/// I/O error keeps its kind, which decides whether it is retried.
 fn file_err(rel_path: &str, e: io::RekeyError) -> RotationError {
     match e {
         io::RekeyError::Busy => RotationError::Busy {
@@ -649,6 +689,7 @@ fn file_err(rel_path: &str, e: io::RekeyError) -> RotationError {
         io::RekeyError::LeftoverSidecar(_) => RotationError::LeftoverSidecar {
             rel_path: rel_path.to_owned(),
         },
+        io::RekeyError::Io(e) => RotationError::Io(e),
         other => RotationError::Item {
             rel_path: rel_path.to_owned(),
             detail: other.to_string(),
@@ -746,6 +787,11 @@ async fn move_item(
             io::remove_leftover_sidecars(&abs)?;
         }
         ItemTarget::Blob(b) => {
+            // An I/O error keeps its kind, as in file_err.
+            let blob_err = |e: IngestBlobError| match e {
+                IngestBlobError::Io(e) => RotationError::Io(e),
+                other => item_err(other.to_string()),
+            };
             let tmp = ingest_blob::stale_tmp_path(&abs);
             io::remove_if_exists(&tmp)?;
             ingest_blob::reencrypt_blob(
@@ -761,7 +807,7 @@ async fn move_item(
             )
             .await
             .map(|_: BlobRekey| ())
-            .map_err(|e| item_err(e.to_string()))?;
+            .map_err(blob_err)?;
             let opens = ingest_blob::blob_opens_under(
                 &abs,
                 user,
@@ -772,7 +818,7 @@ async fn move_item(
                 dst.1,
             )
             .await
-            .map_err(|e| item_err(e.to_string()))?;
+            .map_err(blob_err)?;
             if !opens {
                 return Err(item_err("the rewritten blob does not open".into()));
             }
@@ -826,8 +872,11 @@ async fn move_item_with_retry(
                         )
                         .is_ok() =>
             {
-                Err(RotationError::Busy {
-                    rel_path: item.rel_path.clone(),
+                Err(match run.env.transient_os_error {
+                    Some(code) => RotationError::Io(std::io::Error::from_raw_os_error(code)),
+                    None => RotationError::Busy {
+                        rel_path: item.rel_path.clone(),
+                    },
                 })
             }
             _ => Ok(()),
@@ -842,7 +891,7 @@ async fn move_item_with_retry(
             Err(e) => Err(e),
         };
         match result {
-            Err(e) if e.is_transient() && attempt + 1 < REKEY_ATTEMPTS => {
+            Err(e) if e.is_transient(run.env.windows_errors) && attempt + 1 < REKEY_ATTEMPTS => {
                 log::warn!(
                     "key_rotation: transient failure on attempt {} of {REKEY_ATTEMPTS}, retrying: {e}",
                     attempt + 1
@@ -967,7 +1016,7 @@ async fn drive_forward(run: &Run<'_>) -> Result<(), RotationError> {
 async fn clear_stale_tmp(run: &Run<'_>) -> Result<(), RotationError> {
     let inv = io::inventory(&run.env.user_dir).await?;
     for tmp in &inv.stale_tmp {
-        io::remove_if_exists(tmp)?;
+        retry_io(run.env, || io::remove_if_exists(tmp)).await?;
     }
     if !inv.stale_tmp.is_empty() {
         log::info!(
@@ -1052,7 +1101,9 @@ async fn set_aside_damaged(run: &Run<'_>) -> Result<(), RotationError> {
         if !is_set_aside_item(&item) {
             continue;
         }
-        io::set_aside(&run.abs(&item), run.from_epoch)?;
+        // set_aside is safe to repeat: it renames what is still there.
+        let abs = run.abs(&item);
+        retry_io(run.env, || io::set_aside(&abs, run.from_epoch)).await?;
         if let Some(ItemTarget::Db(t)) = io::target_for_rel_path(&item.rel_path) {
             if t.purpose == DbPurpose::Personal {
                 emptied_personas.push(t.scope);

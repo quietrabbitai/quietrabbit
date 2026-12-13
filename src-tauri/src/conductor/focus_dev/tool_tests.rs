@@ -309,6 +309,8 @@ fn a_dev_root_with_an_existing_database_and_users_is_accepted_once_marked() {
     assert!(check_dev_root(&dev, &reals).is_ok());
 }
 
+// Unix symlinks and modes; not built on Windows (items.id=798).
+#[cfg(unix)]
 #[test]
 fn a_symlinked_instance_directory_or_database_is_refused() {
     use std::os::unix::fs::symlink;
@@ -344,6 +346,8 @@ fn a_symlinked_instance_directory_or_database_is_refused() {
     );
 }
 
+// Unix symlinks and modes; not built on Windows (items.id=798).
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_swapped_in_after_the_check_stops_reseed_before_the_database_is_opened() {
     use std::os::unix::fs::symlink;
@@ -363,6 +367,8 @@ async fn a_link_swapped_in_after_the_check_stops_reseed_before_the_database_is_o
     );
 }
 
+// Unix symlinks and modes; not built on Windows (items.id=798).
+#[cfg(unix)]
 #[test]
 fn the_scratch_directory_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;

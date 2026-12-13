@@ -79,7 +79,12 @@ use sysinfo::System;
 
 #[cfg(target_os = "linux")]
 mod linux;
+// Only the Linux backend uses these so far; they stay compiled everywhere so
+// the Windows backend can reuse them (items.id=608). Unused, not dead, off
+// Linux (items.id=798).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nvml;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod support_table;
 
 const CACHE_KEY_PROFILE: &str = "hardware_profile_json";
@@ -221,6 +226,7 @@ fn platform_backend() -> impl GpuBackend {
 }
 
 /// Decimal megabytes, matching ram_mb's unit. None if it overflows u32.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn bytes_to_mb(bytes: u64) -> Option<u32> {
     u32::try_from(bytes / 1_000_000).ok()
 }

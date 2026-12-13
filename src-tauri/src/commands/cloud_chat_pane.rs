@@ -392,6 +392,10 @@ fn stored_cookie_to_cef(c: &StoredCookie, launch_host: &str) -> Cookie {
 
 fn cef_cookie_to_stored(c: &Cookie) -> StoredCookie {
     let has_expires = c.has_expires != 0;
+    // CEF's raw enum value is unsigned on Linux and already i32 on Windows,
+    // where the cast is a no-op that clippy flags (items.id=798).
+    #[allow(clippy::unnecessary_cast)]
+    let same_site = c.same_site.get_raw() as i32;
     StoredCookie {
         name: c.name.to_string(),
         value: c.value.to_string(),
@@ -399,7 +403,7 @@ fn cef_cookie_to_stored(c: &Cookie) -> StoredCookie {
         path: c.path.to_string(),
         secure: c.secure != 0,
         httponly: c.httponly != 0,
-        same_site: c.same_site.get_raw() as i32,
+        same_site,
         priority: c.priority.get_raw(),
         has_expires,
         expires: if has_expires {
