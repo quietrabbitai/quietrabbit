@@ -203,6 +203,10 @@ impl LoopbackServer {
             .is_ok()
     }
 
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// `http://127.0.0.1:<port>`
     pub fn base(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)

@@ -1877,6 +1877,101 @@ mod tests {
         assert!(restarted, "the sidecar was not started again after it died");
     }
 
+    /// Stacking guard (handoff 3, task 8): unloading the local models when
+    /// the key leaves (efficiency review item 5) is not a crash to PROC-7's
+    /// supervisor. The stand-in `serve` lists one loaded model and, on the
+    /// `keep_alive: 0` request, stops its runner child the way Ollama stops
+    /// `llama-server`. The same `serve` stays held, trusted and reported as
+    /// the source, and nothing is restarted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unloading_the_models_is_not_a_crash_to_the_supervisor() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let marker = root.path().join("unloaded");
+        let working = write_stub_server(root.path());
+        let script = std::fs::read_to_string(&working).unwrap();
+        let script = script
+            .replace(
+                "import os, sys\n",
+                "import os, sys, subprocess\nrunner = subprocess.Popen([\"sleep\", \"300\"])\n",
+            )
+            .replace(
+                "body = b'{\"models\":[]}'",
+                "body = b'{\"models\":[{\"name\":\"chat-model:8b\"}]}'",
+            )
+            .replace(
+                "    def log_message(self, *args):\n",
+                &format!(
+                    "    def do_POST(self):\n\
+                     \x20       length = int(self.headers.get(\"Content-Length\", \"0\"))\n\
+                     \x20       request = self.rfile.read(length)\n\
+                     \x20       if b'\"keep_alive\":0' in request.replace(b' ', b''):\n\
+                     \x20           runner.kill()\n\
+                     \x20           runner.wait()\n\
+                     \x20           open({marker:?}, \"w\").write(\"unloaded\")\n\
+                     \x20       body = b'{{\"done\":true}}'\n\
+                     \x20       self.send_response(200)\n\
+                     \x20       self.send_header(\"Content-Type\", \"application/json\")\n\
+                     \x20       self.send_header(\"Content-Length\", str(len(body)))\n\
+                     \x20       self.end_headers()\n\
+                     \x20       self.wfile.write(body)\n\
+                     \n\
+                     \x20   def log_message(self, *args):\n",
+                    marker = marker.display().to_string()
+                ),
+            );
+        std::fs::write(&working, script).unwrap();
+        let resources = root.path().join("resources");
+        staged_layout(&resources, &working, Some(0o755));
+        let sidecar = OllamaSidecar::with_ports(vec![free_port(), free_port()]);
+        let policy = SupervisePolicy {
+            poll_every: Duration::from_millis(50),
+            first_restart_wait: Duration::from_millis(50),
+            max_restart_wait: Duration::from_millis(200),
+            ..SupervisePolicy::default()
+        };
+        let startup = std::sync::Arc::new(tokio::sync::RwLock::new(SidecarStartup {
+            source: OllamaSource::Unavailable,
+            system_ollama_contention: false,
+        }));
+        let sidecar = std::sync::Arc::new(tokio::sync::Mutex::new(sidecar));
+        let task = {
+            let (sidecar, startup) = (sidecar.clone(), startup.clone());
+            tokio::spawn(async move { run_sidecar(&sidecar, &startup, &resources, policy).await })
+        };
+        let _abort = AbortOnDrop(task.abort_handle());
+        let up = eventually(Duration::from_secs(30), async || {
+            startup.read().await.source == OllamaSource::Sidecar
+        })
+        .await;
+        assert!(up, "the first start never came up");
+        let first = held_pid(&sidecar).await.expect("a child is held");
+        let _kill_first = KillGroupOnDrop(first as libc::pid_t);
+
+        let unloaded = crate::providers::ollama_client::OllamaClient::new()
+            .unload_loaded_models()
+            .await;
+        // Twenty liveness polls.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let held = held_pid(&sidecar).await;
+        let source_is_sidecar = startup.read().await.source == OllamaSource::Sidecar;
+        let trusted = is_trusted();
+        let finished = task.is_finished();
+        sidecar.lock().await.stop().await;
+
+        assert_eq!(
+            held,
+            Some(first),
+            "the sidecar was replaced after an unload"
+        );
+        assert!(source_is_sidecar, "the source said down after an unload");
+        assert!(trusted, "trust was withdrawn after an unload");
+        assert!(!finished, "the supervisor stopped after an unload");
+        assert_eq!(unloaded, 1, "the one loaded model was unloaded");
+        assert!(marker.exists(), "the stand-in never saw keep_alive 0");
+    }
+
     /// PROC-7: restarts are bounded. A sidecar that keeps dying is given up
     /// after the last restart, and stays down.
     #[cfg(target_os = "linux")]

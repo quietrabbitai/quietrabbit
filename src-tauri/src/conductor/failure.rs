@@ -348,8 +348,14 @@ impl FailureHandler {
             // F1 — Ollama unavailable: tier branch determines action
             ConductorError::OllamaUnavailable { .. } => self.handle_f1_unavailable(msg, sid, fid),
 
-            // F1 — Timeout / generation failure: retry up to MAX_RETRIES
-            ConductorError::OllamaTimeout { .. } | ConductorError::OllamaGeneration { .. } => {
+            // F1 — Timeout (NET-3): the local reply is streamed with no total
+            // limit, so a timeout means the local AI made no progress for its
+            // whole stall limit. Starting the generation again from scratch
+            // would only wait as long again: never retried.
+            ConductorError::OllamaTimeout { .. } => self.escalate_stall(msg, sid, fid),
+
+            // F1 — Generation failure: retry up to MAX_RETRIES
+            ConductorError::OllamaGeneration { .. } => {
                 if retry_count >= MAX_RETRIES {
                     return self.escalate_failed_retry("F1", sid, fid, false);
                 }
@@ -778,6 +784,42 @@ impl FailureHandler {
     /// where the surface has one). The executor replaces this fallback text
     /// with the final-failure message (final_failure.rs) once it knows the
     /// provider. A local failure (F1) still offers the external service.
+    /// A local stall (NET-3): offered the external tier where the step may
+    /// use it, otherwise paused for the user with the error's own message.
+    fn escalate_stall(
+        &self,
+        msg: String,
+        action_id: Option<String>,
+        focus_id: Option<String>,
+    ) -> FailureResult {
+        if self.offers_escalation() {
+            return FailureResult {
+                action: FailureAction::OfferTier2,
+                failure_mode: Some("F1".to_owned()),
+                plain_language: concat!(
+                    "The local AI stopped responding. ",
+                    "Switch to an external service? [Use external service] [Stop]",
+                )
+                .to_owned(),
+                is_recoverable: true,
+                severity: FailureSeverity::Require,
+                action_id,
+                focus_id,
+                metadata: None,
+            };
+        }
+        FailureResult {
+            action: FailureAction::AwaitUser,
+            failure_mode: Some("F1".to_owned()),
+            plain_language: msg,
+            is_recoverable: true,
+            severity: FailureSeverity::Stop,
+            action_id,
+            focus_id,
+            metadata: None,
+        }
+    }
+
     fn escalate_failed_retry(
         &self,
         mode: &str,
@@ -925,18 +967,26 @@ mod tests {
         assert_eq!(r.failure_mode.as_deref(), Some("F1"));
     }
 
+    /// NET-3: a local timeout is now a stall (no progress for the whole
+    /// limit), so starting the generation again from scratch would only wait
+    /// as long again. It is not retried, at any count.
     #[test]
-    fn f1_timeout_retries_under_max() {
-        let h = handler(1);
-        let r = h.handle(
-            &err(ConductorError::OllamaTimeout {
-                plain_language: "timeout".to_owned(),
-            }),
-            None,
-            None,
-            2,
-        );
-        assert_eq!(r.action, FailureAction::Retry);
+    fn f1_timeout_is_not_retried() {
+        for tier in [1, 2] {
+            let h = handler(tier);
+            for count in [0, 2] {
+                let r = h.handle(
+                    &err(ConductorError::OllamaTimeout {
+                        plain_language: "timeout".to_owned(),
+                    }),
+                    None,
+                    None,
+                    count,
+                );
+                assert_ne!(r.action, FailureAction::Retry, "tier {tier}, try {count}");
+                assert_eq!(r.failure_mode.as_deref(), Some("F1"));
+            }
+        }
     }
 
     #[test]
@@ -1427,9 +1477,11 @@ mod tests {
         }
     }
 
-    fn f1_timeout() -> ConductorError {
-        ConductorError::OllamaTimeout {
-            plain_language: "timeout".to_owned(),
+    /// An F1 error that is retried and so reaches the failed-retry
+    /// escalation. (A timeout no longer is, NET-3.)
+    fn f1_generation() -> ConductorError {
+        ConductorError::OllamaGeneration {
+            plain_language: "generation".to_owned(),
         }
     }
 
@@ -1526,7 +1578,7 @@ mod tests {
              [Review output] [Try again]"
         );
 
-        let retry_exhausted = h.handle(&f1_timeout(), None, None, MAX_RETRIES);
+        let retry_exhausted = h.handle(&f1_generation(), None, None, MAX_RETRIES);
         assert_eq!(retry_exhausted.action, FailureAction::AwaitUser);
         assert_eq!(
             retry_exhausted.plain_language,
@@ -1550,7 +1602,7 @@ mod tests {
     #[test]
     fn excluded_by_ceiling_suppresses_offer_at_failed_retry_escalation() {
         let r = handler_excluded(ExternalAccess::AnonymousRequired).handle(
-            &f1_timeout(),
+            &f1_generation(),
             None,
             None,
             MAX_RETRIES,
@@ -1574,7 +1626,7 @@ mod tests {
             FailureAction::OfferTier2
         );
         assert_eq!(
-            h.handle(&f1_timeout(), None, None, MAX_RETRIES).action,
+            h.handle(&f1_generation(), None, None, MAX_RETRIES).action,
             FailureAction::OfferTier2
         );
     }
