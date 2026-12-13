@@ -356,8 +356,20 @@ glow-for-wgpu-hal = { package = "glow", version = "0.17" }
 # Windows free space for key rotation and the Privacy Filter install
 # (items.id=798, review AUTH-1): GetDiskFreeSpaceExW. The exact version is
 # already in Cargo.lock through other crates. MIT OR Apache-2.0.
+# Ollama ownership (items.id=1045, decisions.id=999): the Job Object, the
+# suspended start (ToolHelp thread snapshot, ResumeThread) and the port owner
+# (GetExtendedTcpTable).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
