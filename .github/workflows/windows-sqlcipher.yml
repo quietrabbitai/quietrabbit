@@ -1,0 +1,62 @@
+# The SQLCipher and OpenSSL recipe on Windows (items.id=1046, decisions.id=995):
+# build the prefix with scripts/release/build_sqlcipher.sh, then check that
+# build.rs accepts it and that nothing pkg-config finds replaces it. NOT a
+# required check. It runs when the recipe or the build gate changes. It builds
+# and links the recipe's probe, not the app: the Windows CI jobs are
+# items.id=700.
+name: Windows SQLCipher recipe
+
+on:
+  push:
+    # Branches only: a paths filter does not apply to a tag push.
+    branches: ['**']
+    paths:
+      - scripts/release/build_sqlcipher.sh
+      - scripts/release/openssl-release-key.asc
+      - .github/workflows/windows-sqlcipher.yml
+      - .github/scripts/ci-windows-sqlcipher-gate.sh
+      - src-tauri/build.rs
+      - src-tauri/build_gate.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-sqlcipher:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The recipe runs in Git Bash inside MSVC's x64 environment.
+      - name: Build SQLCipher and OpenSSL (static)
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          "%ProgramFiles%\Git\bin\bash.exe" --noprofile --norc -eo pipefail -c "scripts/release/build_sqlcipher.sh --static \"$(cygpath -u \"$RUNNER_TEMP\")/sqlcipher\""
+
+      # What the choice of directory rests on: who may create in these folders.
+      - name: Folder permissions on this runner
+        shell: cmd
+        run: |
+          icacls "C:\Program Files"
+          icacls C:\
+
+      # rust-toolchain.toml picks the version.
+      - name: Rust
+        shell: bash
+        working-directory: src-tauri
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # A sqlcipher.pc elsewhere on the machine, found through a variable that
+      # outranks the one libsqlite3-sys sets. First without
+      # SQLCIPHER_NO_PKG_CONFIG: libsqlite3-sys takes the decoy and build.rs
+      # refuses. Then with it, as build.env sets it.
+      - name: build.rs accepts the prefix, and a decoy sqlcipher.pc does not replace it
+        shell: bash
+        working-directory: src-tauri
+        run: ../.github/scripts/ci-windows-sqlcipher-gate.sh "$(cygpath -u "$RUNNER_TEMP")/sqlcipher"
