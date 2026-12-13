@@ -5,21 +5,23 @@
 // nobody can see or close. A thread armed at the start of the exit handler
 // waits EXIT_LIMIT; a clean exit ends the process long before that.
 //
-// When the limit passes, the forced path does the three cleanup steps that
-// matter after the process is gone, in the exit handler's order, then
-// `_exit(1)` (not the std exit: its atexit chain segfaults once CEF is
-// initialised, items.id=315):
-//   1. stop WebKit's helpers (items.id=1012; before the detach);
-//   2. remove this run's CEF profile;
-//   3. detach the AppImage mount. Nothing that reads its files runs after it.
-// The Ollama sidecar needs no step: it dies with the process (parent-death
-// signal), and a runner it left is reclaimed by the next start.
+// When the limit passes, the forced path does the four cleanup steps that
+// matter after the process is gone, then `_exit(1)` (not the std exit: its
+// atexit chain segfaults once CEF is initialised, items.id=315):
+//   1. stop the Ollama sidecar's process group, runner included (PROC-4).
+//      The parent-death signal reaches `serve` only; a runner it does not
+//      stop would hold the model in memory until the next start, which may
+//      never come. The next start's reclaim stays as the backstop;
+//   2. stop WebKit's helpers (items.id=1012; before the detach);
+//   3. remove this run's CEF profile;
+//   4. detach the AppImage mount. Nothing that reads its files runs after it.
 //
-// None of the three needs the main thread (they read /proc, signal, delete
-// files and start fusermount; RUN_DIR is a OnceLock). One thing could still
-// block them: a main thread stuck while holding the stderr lock, at the first
-// log line. So they run on a thread of their own, and the process exits after
-// FORCED_CLEANUP_WAIT whether or not they returned.
+// None of the four needs the main thread (they read /proc, signal, delete
+// files and start fusermount; RUN_DIR is a OnceLock, the sidecar group an
+// atomic). One thing could still block them: a main thread stuck while
+// holding the stderr lock, at the first log line. So they run on a thread of
+// their own, and the process exits after FORCED_CLEANUP_WAIT whether or not
+// they returned.
 //
 // Not covered: abort_startup's dialog (no exit handler runs), and a hang that
 // stops every thread of the process.
@@ -33,8 +35,9 @@ use std::time::Duration;
 pub const EXIT_LIMIT: Duration = Duration::from_secs(15);
 
 /// How long the forced path's cleanup gets. Above its own bounded waits: the
-/// WebKit helpers (3 s and 1 s) and the AppImage detach (1 s).
-pub const FORCED_CLEANUP_WAIT: Duration = Duration::from_secs(6);
+/// sidecar group (1.5 s and 0.3 s), the WebKit helpers (3 s and 1 s) and the
+/// AppImage detach (1 s).
+pub const FORCED_CLEANUP_WAIT: Duration = Duration::from_secs(8);
 
 /// Starts the limit. Called once, at the start of the exit handler.
 pub fn arm() {
@@ -53,6 +56,7 @@ fn forced_cleanup() {
         "exit_deadline: the exit cleanup did not finish within {} s, forcing the exit",
         EXIT_LIMIT.as_secs()
     );
+    crate::ollama_ownership::stop_live_group_before_exit();
     crate::webkit_children::reap_before_exit();
     #[cfg(target_os = "linux")]
     crate::cloud_chat_gpu_pane::profile_dir::remove_run_dir();
@@ -143,7 +147,7 @@ mod tests {
     /// The forced path's order, and that it ends in `_exit(1)`. A textual check
     /// of this file; scripts/rig/close-check.sh --hang checks the behaviour.
     #[test]
-    fn the_forced_path_stops_helpers_then_profile_then_detach_then_underscore_exit() {
+    fn the_forced_path_stops_sidecar_then_helpers_then_profile_then_detach_then_underscore_exit() {
         let source = include_str!("exit_deadline.rs");
         let production = source
             .split("#[cfg(test)]\nmod tests")
@@ -155,12 +159,49 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("forced_cleanup lost `{needle}`"))
         };
+        let sidecar = at("ollama_ownership::stop_live_group_before_exit();");
         let reap = at("webkit_children::reap_before_exit();");
         let profile = at("profile_dir::remove_run_dir();");
         let detach = at("appimage_mount::detach_before_exit();");
-        assert!(reap < profile && profile < detach);
+        assert!(sidecar < reap && reap < profile && profile < detach);
         assert!(production.contains("unsafe { libc::_exit(1) }"));
         assert!(!production.contains("process::exit("));
         assert_eq!(EXIT_LIMIT, Duration::from_secs(15));
+    }
+
+    /// PROC-4: when the exit cleanup hangs, the forced path also stops the
+    /// sidecar's process group, the runner included, rather than leaving a
+    /// loaded model behind until the next start. The group is published the
+    /// way `try_start` publishes it, through `record_spawn`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_forced_path_stops_the_sidecar_group_and_its_runner() {
+        use crate::test_support::procs::{is_effectively_dead, named_copy, spawn_sleep_stub};
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = crate::test_support::DataRoot::isolated();
+        let dir = tempfile::tempdir().unwrap();
+        let serve = named_copy(dir.path(), "/bin/sleep", "qr-ollama");
+        let runner = named_copy(dir.path(), "/bin/sleep", "llama-server");
+        let leader = crate::ollama_spawn_thread::spawn_with_pdeathsig(
+            serve.as_os_str(),
+            vec!["30".into()],
+            vec![],
+        )
+        .await
+        .expect("spawn should succeed");
+        let _kill = crate::test_support::KillGroupOnDrop(leader.pgid);
+        let runner = spawn_sleep_stub(&runner, leader.pgid, &[]);
+        crate::ollama_ownership::record_spawn(leader.pid, leader.pgid);
+
+        tokio::task::spawn_blocking(forced_cleanup).await.unwrap();
+
+        assert!(
+            is_effectively_dead(leader.pid),
+            "the sidecar outlived the forced exit"
+        );
+        assert!(
+            is_effectively_dead(runner.id()),
+            "the runner, holding the model, outlived the forced exit"
+        );
     }
 }

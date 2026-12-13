@@ -22,8 +22,9 @@
 //! (`/api/create`, which can pull or load unreviewed weights) is disabled.
 //!
 //! # Sidecar trust gate (items.id=586)
-//! Every method that makes an HTTP call checks `ollama_sidecar::is_trusted()`
-//! first and short-circuits to the same shape each already returns for a
+//! Every method that makes an HTTP call gets its address from
+//! `trusted_base_url()` (one read of `ollama_sidecar::trusted_port()`, so the
+//! trust check and the port can never disagree, NET-7) and short-circuits to the same shape each already returns for a
 //! real network failure, never making the call at all, if it's false.
 //! `OllamaClient` itself has no notion of *why* -- the gate is a single
 //! process-wide flag `ollama_sidecar.rs` owns, fail-closed by default, set
@@ -89,6 +90,10 @@ const BUFFERED_TASK_TYPES: &[&str] = &["code", "research", "creative_writing", "
 /// this file: items.id=668 turns it into sidecar state. The sidecar trust gate
 /// (items.id=586) is separate and checks that the sidecar is up, not where
 /// requests go.
+///
+/// Calls use [`trusted_base_url`], which reads trust and port together; this
+/// unconditional form is kept for the tests that pin the address shape.
+#[cfg(test)]
 fn base_url() -> String {
     format!("http://127.0.0.1:{}", crate::ollama_sidecar::port())
 }
@@ -177,20 +182,19 @@ fn cloud_model_refusal(tag: &str) -> ConductorError {
     }
 }
 
-/// The sidecar trust gate (see module doc comment, items.id=586). Logs once
-/// per refused call rather than silently returning the unavailable shape --
-/// the refusal itself is the interesting event, distinct from an ordinary
-/// network failure.
-fn sidecar_trusted() -> bool {
-    let trusted = crate::ollama_sidecar::is_trusted();
-    if !trusted {
-        log::warn!(
-            "ollama_client: QR's own sidecar is not confirmed running -- refusing to contact \
-             127.0.0.1:{} (items.id=586)",
-            crate::ollama_sidecar::port()
-        );
+/// The address to contact when the sidecar is trusted, `None` when it is not
+/// (NET-7): the one place a call decides both whether and where to go.
+pub(crate) fn trusted_base_url() -> Option<String> {
+    match crate::ollama_sidecar::trusted_port() {
+        Some(port) => Some(format!("http://127.0.0.1:{port}")),
+        None => {
+            log::warn!(
+                "ollama_client: QR's own sidecar is not confirmed running -- refusing to \
+                 contact it (items.id=586)"
+            );
+            None
+        }
     }
-    trusted
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +252,7 @@ impl OllamaClient {
     ///
     /// Python oracle: `check_ollama_health()`
     pub async fn check_health(&self) -> ProviderHealth {
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return ProviderHealth {
                 provider: "ollama".to_owned(),
                 status: ProviderStatus::Unavailable,
@@ -256,9 +260,9 @@ impl OllamaClient {
                 error: Some("sidecar_untrusted".to_owned()),
                 available_models: vec![],
             };
-        }
+        };
 
-        let url = format!("{}/api/tags", base_url());
+        let url = format!("{base}/api/tags");
         match self.health_client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let available = resp
@@ -325,13 +329,13 @@ impl OllamaClient {
         if is_cloud_model_tag(&request.model_id) {
             return Err(cloud_model_refusal(&request.model_id));
         }
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return Err(ConductorError::OllamaUnavailable {
                 plain_language: "The local AI isn't responding. \
                     [Try again] [Use an external service] [Get help]"
                     .to_owned(),
             });
-        }
+        };
 
         let options = request.options.clone().unwrap_or(GenerateOptions {
             temperature: 0.5,
@@ -357,7 +361,7 @@ impl OllamaClient {
             }
         }
 
-        let url = format!("{}/api/generate", base_url());
+        let url = format!("{base}/api/generate");
         let start = std::time::Instant::now();
 
         let resp = self
@@ -461,11 +465,11 @@ impl OllamaClient {
         if is_cloud_model_tag(model) {
             return Err(cloud_model_refusal(model));
         }
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return Err(ConductorError::OllamaUnavailable {
                 plain_language: "The local AI isn't responding. [Try again] [Get help]".to_owned(),
             });
-        }
+        };
 
         let opts = options.unwrap_or(GenerateOptions {
             temperature: 0.5,
@@ -491,7 +495,7 @@ impl OllamaClient {
             }
         });
 
-        let url = format!("{}/api/chat", base_url());
+        let url = format!("{base}/api/chat");
         let start = std::time::Instant::now();
 
         let resp = self
@@ -568,11 +572,9 @@ impl OllamaClient {
     ///
     /// Python oracle: `get_applied_modelfile_version()`
     async fn get_applied_modelfile_version(&self, model_name: &str) -> Option<String> {
-        if !sidecar_trusted() {
-            return None;
-        }
+        let base = trusted_base_url()?;
 
-        let url = format!("{}/api/show", base_url());
+        let url = format!("{base}/api/show");
         let resp = self
             .health_client
             .post(&url)
@@ -685,11 +687,11 @@ impl OllamaClient {
             );
             return Err(OllamaModelError::ModelNotCurated);
         }
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return Err(OllamaModelError::SidecarUntrusted);
-        }
+        };
 
-        let url = format!("{}/api/pull", base_url());
+        let url = format!("{base}/api/pull");
         let resp = self
             .pull_client
             .post(&url)
@@ -719,11 +721,9 @@ impl OllamaClient {
     /// weights blob), not necessarily the same digest Ollama reports for
     /// the model as a whole via `/api/tags`.
     pub async fn get_model_digest(&self, tag: &str) -> Option<String> {
-        if !sidecar_trusted() {
-            return None;
-        }
+        let base = trusted_base_url()?;
 
-        let url = format!("{}/api/tags", base_url());
+        let url = format!("{base}/api/tags");
         let resp = self.health_client.get(&url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
@@ -751,11 +751,11 @@ impl OllamaClient {
     /// (the caller may be retrying after a partial failure, or the file
     /// was already removed by some other path).
     pub async fn delete_model(&self, tag: &str) -> Result<(), OllamaModelError> {
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return Err(OllamaModelError::SidecarUntrusted);
-        }
+        };
 
-        let url = format!("{}/api/delete", base_url());
+        let url = format!("{base}/api/delete");
         let resp = self
             .pull_client
             .delete(&url)
@@ -783,10 +783,13 @@ impl OllamaClient {
     /// many models were asked to unload. Best effort: a failure is logged and
     /// skipped, never retried; an untrusted sidecar is not contacted.
     pub async fn unload_loaded_models(&self) -> usize {
-        if !sidecar_trusted() {
+        // One read of trust and port together (NET-7). Silent when untrusted:
+        // a lock with no sidecar running is normal, not worth a warning.
+        let Some(port) = crate::ollama_sidecar::trusted_port() else {
             return 0;
-        }
-        let url = format!("{}/api/ps", base_url());
+        };
+        let base = format!("http://127.0.0.1:{port}");
+        let url = format!("{base}/api/ps");
         let names: Vec<String> = match self.health_client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<serde_json::Value>().await {
@@ -821,7 +824,7 @@ impl OllamaClient {
             }
         };
 
-        let url = format!("{}/api/generate", base_url());
+        let url = format!("{base}/api/generate");
         let mut unloaded = 0;
         for name in names {
             let sent = self

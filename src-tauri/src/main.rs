@@ -512,11 +512,16 @@ async fn async_main() {
                                 quietrabbit_lib::auth::epoch_guard::register_shared_pool(&pool);
                                 app.manage(pool);
                             }
-                            Err(e) => log::error!(
-                                "main: shared.db pool could not be created: {e} — \
-                                 commands touching shared.db will panic until this \
-                                 is resolved"
-                            ),
+                            // PROC-8: without the pool every command and sweep
+                            // that touches shared.db panics, and the restarted
+                            // sweeps panic again; stop startup visibly instead.
+                            Err(e) => {
+                                abort_startup(
+                                    app.handle(),
+                                    &format!("Could not open the shared database: {e}"),
+                                );
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -568,9 +573,11 @@ async fn async_main() {
 
             // Sidecar startup runs in a spawned task — setup() is
             // synchronous. SidecarStartup stays at its Unavailable/
-            // no-contention default until this completes (typically < 2 s
-            // on Garuda). Supervised (items.id=476): one-shot, so no
-            // restart on panic -- just a loud log instead of
+            // no-contention default until the first start completes
+            // (typically < 2 s on Garuda). run_sidecar then watches the
+            // sidecar and starts it again, a bounded number of times, when
+            // it dies (PROC-7). Supervised (items.id=476): no restart of the
+            // task itself on panic -- just a loud log instead of
             // SidecarStartup silently staying at its default forever with
             // no trace of why. ensure_available() always starts QR's own
             // sidecar now (decisions.id=840) -- it no longer branches on
@@ -590,48 +597,15 @@ async fn async_main() {
                             }
                         };
 
-                        let startup = {
-                            let sidecar_state = handle.state::<Mutex<OllamaSidecar>>();
-                            let mut sidecar = sidecar_state.lock().await;
-                            sidecar.ensure_available(&resource_dir).await
-                        };
-
-                        let is_sidecar = startup.source == OllamaSource::Sidecar;
+                        let sidecar_state = handle.state::<Mutex<OllamaSidecar>>();
                         let startup_state = handle.state::<RwLock<SidecarStartup>>();
-                        *startup_state.write().await = startup;
-
-                        // items.id=586 (Jason's plan amendment 2): is_trusted()
-                        // is set true once above by ensure_available(), but
-                        // must go false again the moment the sidecar dies on
-                        // its own (not via stop()) -- otherwise a later
-                        // unidentified process taking over the now-free port
-                        // would be silently trusted. liveness_tick() is a
-                        // plain try_wait() check; the mutex is only held for
-                        // that brief check each tick, not across the sleep,
-                        // matching OllamaSidecar's own "lock held only during
-                        // startup/shutdown" documented invariant.
-                        if is_sidecar {
-                            let handle = handle.clone();
-                            quietrabbit_lib::task_supervision::spawn_supervised(
-                                "ollama_liveness_watch",
-                                false,
-                                move || {
-                                    let handle = handle.clone();
-                                    async move {
-                                        loop {
-                                            tokio::time::sleep(std::time::Duration::from_secs(2))
-                                                .await;
-                                            let sidecar_state =
-                                                handle.state::<Mutex<OllamaSidecar>>();
-                                            let mut sidecar = sidecar_state.lock().await;
-                                            if !sidecar.liveness_tick().await {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                },
-                            );
-                        }
+                        quietrabbit_lib::ollama_sidecar::run_sidecar(
+                            &sidecar_state,
+                            &startup_state,
+                            &resource_dir,
+                            quietrabbit_lib::ollama_sidecar::SupervisePolicy::default(),
+                        )
+                        .await;
                     }
                 },
             );

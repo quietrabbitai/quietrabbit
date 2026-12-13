@@ -242,12 +242,15 @@ fn do_spawn(
 fn pre_exec_hook(expected_parent: u32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
+        // SIGTERM, not SIGKILL (PROC-4): `serve` can then shut down cleanly
+        // and stop the runner holding the model. SIGKILL would leave the
+        // runner, reparented, holding RAM or VRAM until the next start.
         // SAFETY: prctl is async-signal-safe; PR_SET_PDEATHSIG takes the
         // signal number as its second argument.
         let rc = unsafe {
             libc::prctl(
                 libc::PR_SET_PDEATHSIG,
-                libc::SIGKILL as libc::c_ulong,
+                libc::SIGTERM as libc::c_ulong,
                 0,
                 0,
                 0,
@@ -364,6 +367,41 @@ mod tests {
             !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "pid {pid} should be fully reaped after wait(), not lingering as a zombie"
         );
+    }
+
+    /// PROC-4: the parent-death signal is SIGTERM, so a `serve` whose QR died
+    /// can shut down cleanly and stop the runner holding the model, which
+    /// SIGKILL never lets it do. Read back from inside the child with
+    /// `prctl(PR_GET_PDEATHSIG)`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_parent_death_signal_is_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("pdeathsig");
+        let script = "import ctypes, sys\n\
+                      libc = ctypes.CDLL(None, use_errno=True)\n\
+                      v = ctypes.c_int(-1)\n\
+                      libc.prctl(2, ctypes.byref(v), 0, 0, 0)\n\
+                      open(sys.argv[1], 'w').write(str(v.value))\n";
+        let child = spawn_with_pdeathsig(
+            "/usr/bin/python3",
+            vec!["-I".into(), "-c".into(), script.into(), out.clone().into()],
+            vec![],
+        )
+        .await
+        .expect("python3 is needed by this test");
+        let _kill = crate::test_support::KillGroupOnDrop(child.pgid);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
+            .await
+            .expect("the probe must finish")
+            .expect("wait should succeed");
+        assert!(status.success());
+        let got: i32 = std::fs::read_to_string(&out)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(got, libc::SIGTERM, "parent-death signal (9 is SIGKILL)");
     }
 
     #[test]

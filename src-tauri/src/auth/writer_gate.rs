@@ -1352,7 +1352,6 @@ mod tests {
     /// scan, so its tasks are pinned by name.
     const MAIN_TASKS: &[(&str, &str)] = &[
         ("ollama_detection", "no database"),
-        ("ollama_liveness_watch", "no database"),
         (
             "group_persona_sync_sweep",
             "takes a Sweep lease for the tick; the persona-share sweeps take their own",
