@@ -295,7 +295,7 @@ pub async fn gate3<L: DisclosureLogger>(
             blocked: true,
             plain_language: Some(
                 "This content can't be shared with a higher-tier service \
-                 from this Focus. [Change Focus settings] [Use local only]"
+                 from this Focus. You can change the Focus settings or use the local AI only."
                     .to_string(),
             ),
             target_tier: Some(target_tier),
@@ -418,7 +418,7 @@ pub async fn gate3<L: DisclosureLogger>(
             plain_language: Some(
                 "This content contains medical or financial information \
                  and can't be shared with external services. \
-                 [Use local only] [Get help]"
+                 You can use the local AI only."
                     .to_string(),
             ),
             ..Gate3Result::default()
@@ -485,7 +485,9 @@ async fn pf_error_block<L: DisclosureLogger>(
         .await?;
     Ok(Gate3Result {
         blocked: true,
-        plain_language: Some("Privacy review failed. Content blocked. [Try again]".to_string()),
+        plain_language: Some(
+            "Privacy review failed. Content blocked. Please try again.".to_string(),
+        ),
         ..Gate3Result::default()
     })
 }
@@ -652,7 +654,7 @@ async fn gate3_with_pf<L: DisclosureLogger>(
                 blocked: true,
                 timeout: true,
                 plain_language: Some(
-                    "Privacy review timed out. Content blocked. [Try again]".to_string(),
+                    "Privacy review timed out. Content blocked. Please try again.".to_string(),
                 ),
                 ..Gate3Result::default()
             });
@@ -685,7 +687,7 @@ async fn gate3_with_pf<L: DisclosureLogger>(
                 blocked: true,
                 timeout: true,
                 plain_language: Some(
-                    "Privacy review failed. Content blocked. [Try again]".to_string(),
+                    "Privacy review failed. Content blocked. Please try again.".to_string(),
                 ),
                 ..Gate3Result::default()
             });
@@ -1281,7 +1283,7 @@ async fn partition_with_rule<L: DisclosureLogger>(
                     blocked: true,
                     plain_language: Some(
                         "This content was kept private based on your earlier decision for this \
-                     information. [Use local only]"
+                     information. You can use the local AI only."
                             .to_string(),
                     ),
                     auto_resolved: auto_resolved.clone(),
@@ -1522,7 +1524,7 @@ mod tests {
             assert!(!result.timeout, "a classifier error is not a timeout");
             assert_eq!(
                 result.plain_language.as_deref(),
-                Some("Privacy review failed. Content blocked. [Try again]")
+                Some("Privacy review failed. Content blocked. Please try again.")
             );
 
             let entries = logger.entries();

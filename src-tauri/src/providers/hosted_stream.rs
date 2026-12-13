@@ -26,12 +26,16 @@
 //     (including before the first byte)                    -> Interrupt
 //   cancel before dispatch        Err, reached_provider false -> Release
 // Only a FINAL usage figure counts as usage (an Anthropic message_start
-// figure is not final; the OpenAI-style usage frame is). Cancel never maps to
-// Release once the request may have been sent.
+// figure is not final; an OpenAI-style usage object is final only on the
+// frame with the finish reason or a later one, S-2), and only on a Done
+// ending: every other ending drops it. Cancel never maps to Release once the
+// request may have been sent.
 //
 // NO AUTO-RETRY AFTER TEXT WAS SHOWN: a failure after the first delta is a
-// terminal `StreamInterrupted`; a failure before any text keeps its ordinary
-// (possibly retryable) class.
+// terminal `StreamInterrupted`. NO AUTO-RETRY OF A POSSIBLY BILLED CALL
+// (NET-2): a timeout or cut before any text, after the request was sent and
+// with no error status from the provider, is a terminal `NotResent`. Only an
+// error status or a failure before sending keeps a retryable class.
 //
 // PRIVACY (decisions.id=883): delta text is display-only. It goes to the
 // `StreamSink` and into the returned `received_text`, and nowhere else: no
@@ -52,9 +56,9 @@ use tokio_util::sync::CancellationToken;
 use crate::providers::errors::ProviderError;
 use crate::providers::hosted_call::{CallContext, Dialect};
 use crate::providers::hosted_client::{
-    answer_or_error, build_payload, extract_usage, malformed, misconfigured_ctx, parse_chat,
-    parse_messages, status_error, token_count, transport_error, HostedAttempt, HostedClient,
-    HostedOutcome, HostedRequest, HostedUsage, Purpose, RateLimitInfo,
+    answer_or_error, build_payload, extract_usage, malformed, misconfigured_ctx, never_resend,
+    parse_chat, parse_messages, status_error, token_count, transport_error, HostedAttempt,
+    HostedClient, HostedOutcome, HostedRequest, HostedUsage, Purpose, RateLimitInfo,
 };
 use crate::providers::sse::{SseEvent, SseParser, MAX_EVENT_BYTES};
 use crate::providers::types::{CompletionStatus, GenerateResponse};
@@ -327,17 +331,22 @@ impl StreamDecoder {
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             return Err(Fault::Upstream(classify_error(err)));
         }
-        // A usage object on any frame (usually the last, with an empty or
-        // single-choice body) is the accounting frame.
-        if let Some(u) = extract_usage(Dialect::OpenaiChat, &v) {
-            self.usage_final = Some(u);
-        }
         let choice = &v["choices"][0];
         if let Some(reason) = choice["finish_reason"].as_str() {
             if reason == "error" {
                 return Err(Fault::Upstream(Upstream::Other));
             }
             self.finish_reason = Some(reason.to_owned());
+        }
+        // The accounting frame (usually the last, with an empty or
+        // single-choice body). S-2 (items.id=1034): some servers send a
+        // running usage object on every chunk, so a usage object counts as
+        // final only on the frame that carries the finish reason or on a
+        // later one; an earlier, running figure is ignored.
+        if self.finish_reason.is_some() {
+            if let Some(u) = extract_usage(Dialect::OpenaiChat, &v) {
+                self.usage_final = Some(u);
+            }
         }
         match choice["delta"]["content"].as_str() {
             Some(t) if !t.is_empty() => Ok(Step::Text(t.to_owned())),
@@ -445,47 +454,47 @@ fn upstream_error(ctx: &CallContext, kind: Upstream) -> ProviderError {
             provider,
             plain_language: format!(
                 "{name} rejected the API key. Check that it is correct and has not \
-                 expired. [Open Settings] [Get help]"
+                 expired. You can change this in Settings."
             ),
         },
         Upstream::Payment => ProviderError::PaymentRequired {
             provider,
             plain_language: format!(
                 "{name} needs a payment method or more credit on your account \
-                 before it can answer. [Open {name}] [Use local AI instead]"
+                 before it can answer. You can fix this on {name}'s website, or use the local AI instead."
             ),
         },
         Upstream::RateLimit => ProviderError::RateLimit {
             provider,
             retry_after_secs: None,
             plain_language: format!(
-                "{name} rate limit reached. [Try again in a moment] [Use local AI instead]"
+                "{name} rate limit reached. Please try again in a moment, or use the local AI instead."
             ),
         },
         Upstream::Timeout => ProviderError::Timeout {
             provider,
             plain_language: format!(
-                "{name} didn't respond in time. [Try again] [Use local AI instead]"
+                "{name} didn't respond in time. Please try again, or use the local AI instead."
             ),
         },
         Upstream::NotFound => ProviderError::ModelNotFound {
             provider,
             plain_language: format!(
                 "{name} doesn't recognize this model any more; it may have been retired. \
-                 Choose another model in Settings. [Open Settings] [Get help]"
+                 Choose another model in Settings."
             ),
         },
         Upstream::Server(code) => ProviderError::ServerError {
             provider,
             status_code: code,
             plain_language: format!(
-                "{name} had a problem on its side ({code}). [Try again] [Use local AI instead]"
+                "{name} had a problem on its side ({code}). Please try again, or use the local AI instead."
             ),
         },
         Upstream::Other => ProviderError::ProviderFailure {
             provider,
             status_code: None,
-            plain_language: format!("{name} returned an unexpected error. [Try again] [Get help]"),
+            plain_language: format!("{name} returned an unexpected error. Please try again."),
         },
     }
 }
@@ -494,7 +503,7 @@ fn interrupted(ctx: &CallContext) -> ProviderError {
     ProviderError::StreamInterrupted {
         provider: ctx.provider_id.clone(),
         plain_language: format!(
-            "{} stopped sending its reply part-way through. [Try again] [Use local AI instead]",
+            "{} stopped sending its reply part-way through. Please try again, or use the local AI instead.",
             ctx.display_name
         ),
     }
@@ -503,7 +512,7 @@ fn interrupted(ctx: &CallContext) -> ProviderError {
 fn cancelled_error(ctx: &CallContext) -> ProviderError {
     ProviderError::StreamCancelled {
         provider: ctx.provider_id.clone(),
-        plain_language: "The reply was stopped. [Try again]".to_owned(),
+        plain_language: "The reply was stopped. Please try again.".to_owned(),
     }
 }
 
@@ -517,7 +526,7 @@ fn end_error(ctx: &CallContext, end: End, shown: bool) -> ProviderError {
         End::Idle => ProviderError::Timeout {
             provider: ctx.provider_id.clone(),
             plain_language: format!(
-                "{} didn't respond in time. [Try again] [Use local AI instead]",
+                "{} didn't respond in time. Please try again, or use the local AI instead.",
                 ctx.display_name
             ),
         },
@@ -526,7 +535,7 @@ fn end_error(ctx: &CallContext, end: End, shown: bool) -> ProviderError {
                 ProviderError::Timeout {
                     provider: ctx.provider_id.clone(),
                     plain_language: format!(
-                        "{} didn't respond in time. [Try again] [Use local AI instead]",
+                        "{} didn't respond in time. Please try again, or use the local AI instead.",
                         ctx.display_name
                     ),
                 }
@@ -534,7 +543,7 @@ fn end_error(ctx: &CallContext, end: End, shown: bool) -> ProviderError {
                 ProviderError::Unavailable {
                     provider: ctx.provider_id.clone(),
                     plain_language: format!(
-                        "The connection to {} failed. [Try again] [Use local AI instead]",
+                        "The connection to {} failed. Please try again, or use the local AI instead.",
                         ctx.display_name
                     ),
                 }
@@ -543,7 +552,7 @@ fn end_error(ctx: &CallContext, end: End, shown: bool) -> ProviderError {
         End::Eof => ProviderError::Unavailable {
             provider: ctx.provider_id.clone(),
             plain_language: format!(
-                "The connection to {} failed. [Try again] [Use local AI instead]",
+                "The connection to {} failed. Please try again, or use the local AI instead.",
                 ctx.display_name
             ),
         },
@@ -610,6 +619,20 @@ impl HostedClient {
         sink: &dyn StreamSink,
         cancel: &CancellationToken,
     ) -> StreamAttempt {
+        let mut s = self.stream_attempt(ctx, req, sink, cancel).await;
+        // NET-2: a stream that took the request and then failed before any
+        // text may have been billed; it is never re-sent by itself.
+        s.attempt = never_resend(ctx, s.attempt);
+        s
+    }
+
+    async fn stream_attempt(
+        &self,
+        ctx: &CallContext,
+        req: &HostedRequest,
+        sink: &dyn StreamSink,
+        cancel: &CancellationToken,
+    ) -> StreamAttempt {
         let limits = self.stream_limits;
         let before_send = |e: ProviderError, cancelled: bool| StreamAttempt {
             attempt: HostedAttempt {
@@ -658,7 +681,7 @@ impl HostedClient {
                     &url,
                     headers,
                     Some(body),
-                    limits.total_timeout,
+                    Some(limits.total_timeout),
                 ),
             ) => Some(r),
         };
@@ -684,7 +707,7 @@ impl HostedClient {
                         result: Err(ProviderError::Timeout {
                             provider: ctx.provider_id.clone(),
                             plain_language: format!(
-                                "{} didn't respond in time. [Try again] [Use local AI instead]",
+                                "{} didn't respond in time. Please try again, or use the local AI instead.",
                                 ctx.display_name
                             ),
                         }),
@@ -770,6 +793,11 @@ impl HostedClient {
                     state.coalescer.flush();
                 }
                 r = tokio::time::timeout(idle_left, response.chunk()) => match r {
+                    // NET-8: once the reply is complete (a finish reason has
+                    // arrived), a stall or a broken connection while waiting
+                    // for the trailing usage or [DONE] frame ends it as done.
+                    Err(_) if state.decoder.complete() => break End::Done,
+                    Ok(Err(_)) if state.decoder.complete() => break End::Done,
                     Err(_) => break End::Idle,
                     Ok(Err(e)) => break End::Transport(e.is_timeout()),
                     Ok(Ok(None)) => {
@@ -858,7 +886,11 @@ impl HostedClient {
         StreamAttempt {
             attempt: HostedAttempt {
                 result,
-                usage,
+                // S-2 (items.id=1034): any ending but Done keeps the reserved
+                // worst case. The provider may go on generating, and billing,
+                // after a cut, a timeout or a cancel, so a usage figure seen
+                // before it is not what the call cost.
+                usage: None,
                 rate_limit,
                 http_status,
                 reached_provider: true,
@@ -903,7 +935,7 @@ impl HostedClient {
                         ProviderError::Timeout {
                             provider: ctx.provider_id.clone(),
                             plain_language: format!(
-                                "{} didn't respond in time. [Try again] [Use local AI instead]",
+                                "{} didn't respond in time. Please try again, or use the local AI instead.",
                                 ctx.display_name
                             ),
                         },

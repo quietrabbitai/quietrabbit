@@ -9,10 +9,15 @@
 //! Conductor step-execution failure taxonomy. See that type's own doc
 //! comment.
 //!
-//! `stream` is always `false` in Release 1 — resolved by `StepExecutor`.
+//! Inference calls (`/api/generate`, `/api/chat`) always ask Ollama for a
+//! streamed reply and put its NDJSON lines together (NET-3), whatever the
+//! request's own `stream` says. They have no total time limit, only a stall
+//! limit: [`FIRST_OUTPUT_WAIT`] for the first line (loading the model and
+//! reading the prompt) and [`STALL_WAIT`] between lines after it. A slow
+//! machine that keeps producing tokens is never cut off.
 //!
 //! Three [`reqwest::Client`] instances are held:
-//! - `client` (120s): inference calls (`/api/generate`, `/api/chat`)
+//! - `client` (connect limit only): inference calls (`/api/generate`, `/api/chat`)
 //! - `health_client` (5s): health, model enumeration, modelfile show
 //! - `pull_client` (no timeout): model pull/delete (items.id=436)
 //!
@@ -22,8 +27,9 @@
 //! (`/api/create`, which can pull or load unreviewed weights) is disabled.
 //!
 //! # Sidecar trust gate (items.id=586)
-//! Every method that makes an HTTP call checks `ollama_sidecar::is_trusted()`
-//! first and short-circuits to the same shape each already returns for a
+//! Every method that makes an HTTP call gets its address from
+//! `trusted_base_url()` (one read of `ollama_sidecar::trusted_port()`, so the
+//! trust check and the port can never disagree, NET-7) and short-circuits to the same shape each already returns for a
 //! real network failure, never making the call at all, if it's false.
 //! `OllamaClient` itself has no notion of *why* -- the gate is a single
 //! process-wide flag `ollama_sidecar.rs` owns, fail-closed by default, set
@@ -61,8 +67,17 @@ use crate::providers::types::{
 // Configuration
 // ---------------------------------------------------------------------------
 
-const OLLAMA_TIMEOUT_SECS: u64 = 120;
 const OLLAMA_CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// How long an inference call may wait for the first line of its reply:
+/// loading the model and reading the prompt. Ollama sends nothing while it
+/// does either, and on a CPU both take minutes for a large model and a long
+/// prompt (NET-3, decisions.id=997).
+pub const FIRST_OUTPUT_WAIT: Duration = Duration::from_secs(900);
+
+/// How long a reply may then go without a new line before the local AI is
+/// taken to have stopped (NET-3). There is no limit on the whole reply.
+pub const STALL_WAIT: Duration = Duration::from_secs(60);
 
 const CONTEXT_WARNING_THRESHOLD_DEFAULT: f64 = 0.75;
 const CONTEXT_HARD_LIMIT_DEFAULT: f64 = 0.95;
@@ -89,6 +104,10 @@ const BUFFERED_TASK_TYPES: &[&str] = &["code", "research", "creative_writing", "
 /// this file: items.id=668 turns it into sidecar state. The sidecar trust gate
 /// (items.id=586) is separate and checks that the sidecar is up, not where
 /// requests go.
+///
+/// Calls use [`trusted_base_url`], which reads trust and port together; this
+/// unconditional form is kept for the tests that pin the address shape.
+#[cfg(test)]
 fn base_url() -> String {
     format!("http://127.0.0.1:{}", crate::ollama_sidecar::port())
 }
@@ -177,20 +196,19 @@ fn cloud_model_refusal(tag: &str) -> ConductorError {
     }
 }
 
-/// The sidecar trust gate (see module doc comment, items.id=586). Logs once
-/// per refused call rather than silently returning the unavailable shape --
-/// the refusal itself is the interesting event, distinct from an ordinary
-/// network failure.
-fn sidecar_trusted() -> bool {
-    let trusted = crate::ollama_sidecar::is_trusted();
-    if !trusted {
-        log::warn!(
-            "ollama_client: QR's own sidecar is not confirmed running -- refusing to contact \
-             127.0.0.1:{} (items.id=586)",
-            crate::ollama_sidecar::port()
-        );
+/// The address to contact when the sidecar is trusted, `None` when it is not
+/// (NET-7): the one place a call decides both whether and where to go.
+pub(crate) fn trusted_base_url() -> Option<String> {
+    match crate::ollama_sidecar::trusted_port() {
+        Some(port) => Some(format!("http://127.0.0.1:{port}")),
+        None => {
+            log::warn!(
+                "ollama_client: QR's own sidecar is not confirmed running -- refusing to \
+                 contact it (items.id=586)"
+            );
+            None
+        }
     }
-    trusted
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +218,8 @@ fn sidecar_trusted() -> bool {
 /// Ollama qr_local HTTP client.
 ///
 /// Holds three `reqwest::Client` instances with different timeouts:
-/// - `client` (120s): inference calls (`/api/generate`, `/api/chat`).
+/// - `client` (connect limit only; stall limits per call, NET-3): inference
+///   calls (`/api/generate`, `/api/chat`).
 /// - `health_client` (5s): health check, tags, show.
 /// - `pull_client` (no timeout): model pull/delete (`/api/pull`,
 ///   `/api/delete`, items.id=436) — a pull can legitimately run for many
@@ -212,6 +231,9 @@ pub struct OllamaClient {
     client: Client,
     health_client: Client,
     pull_client: Client,
+    /// [`FIRST_OUTPUT_WAIT`] and [`STALL_WAIT`]; shortened by tests.
+    first_output_wait: Duration,
+    stall_wait: Duration,
 }
 
 impl Default for OllamaClient {
@@ -224,7 +246,7 @@ impl OllamaClient {
     pub fn new() -> Self {
         Self {
             client: loopback_client_builder()
-                .timeout(Duration::from_secs(OLLAMA_TIMEOUT_SECS))
+                .connect_timeout(Duration::from_secs(OLLAMA_CONNECT_TIMEOUT_SECS))
                 .build()
                 .expect("reqwest client build should never fail"),
             health_client: loopback_client_builder()
@@ -234,6 +256,18 @@ impl OllamaClient {
             pull_client: loopback_client_builder()
                 .build()
                 .expect("reqwest pull client build should never fail"),
+            first_output_wait: FIRST_OUTPUT_WAIT,
+            stall_wait: STALL_WAIT,
+        }
+    }
+
+    /// Test-only: shorter stall limits.
+    #[cfg(test)]
+    pub(crate) fn with_waits(first_output_wait: Duration, stall_wait: Duration) -> Self {
+        Self {
+            first_output_wait,
+            stall_wait,
+            ..Self::new()
         }
     }
 
@@ -248,7 +282,7 @@ impl OllamaClient {
     ///
     /// Python oracle: `check_ollama_health()`
     pub async fn check_health(&self) -> ProviderHealth {
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return ProviderHealth {
                 provider: "ollama".to_owned(),
                 status: ProviderStatus::Unavailable,
@@ -256,9 +290,9 @@ impl OllamaClient {
                 error: Some("sidecar_untrusted".to_owned()),
                 available_models: vec![],
             };
-        }
+        };
 
-        let url = format!("{}/api/tags", base_url());
+        let url = format!("{base}/api/tags");
         match self.health_client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let available = resp
@@ -309,7 +343,8 @@ impl OllamaClient {
     /// Primary qr_local inference call.
     ///
     /// Latency is always tracked — never hardcoded to 0.
-    /// `stream` is always `false` in Release 1 (resolved by `StepExecutor`).
+    /// `request.stream` is not used: the reply is always streamed from Ollama
+    /// and returned whole (NET-3, [`STALL_WAIT`]).
     ///
     /// When `request.options` is `None`, all four fields fall back to
     /// the sane qr_local defaults. This matches the Python oracle's explicit
@@ -325,13 +360,13 @@ impl OllamaClient {
         if is_cloud_model_tag(&request.model_id) {
             return Err(cloud_model_refusal(&request.model_id));
         }
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return Err(ConductorError::OllamaUnavailable {
                 plain_language: "The local AI isn't responding. \
-                    [Try again] [Use an external service] [Get help]"
+                    Please try again, or use an external service."
                     .to_owned(),
             });
-        }
+        };
 
         let options = request.options.clone().unwrap_or(GenerateOptions {
             temperature: 0.5,
@@ -343,7 +378,7 @@ impl OllamaClient {
         let mut payload = serde_json::json!({
             "model": request.model_id,
             "prompt": request.prompt,
-            "stream": false,
+            "stream": true,
             "options": {
                 "temperature": options.temperature,
                 "top_p": options.top_p,
@@ -357,82 +392,133 @@ impl OllamaClient {
             }
         }
 
-        let url = format!("{}/api/generate", base_url());
+        let url = format!("{base}/api/generate");
+        let (reply, latency_ms) = self
+            .stream_reply(
+                &url,
+                &payload,
+                |v| v["response"].as_str(),
+                &ReplyMessages {
+                    unavailable: "The local AI isn't responding. \
+                        Please try again, or use an external service.",
+                    stalled: "The local AI stopped responding. Please try again.",
+                    unexpected: "The local AI returned an unexpected response. \
+                        Please try again.",
+                },
+            )
+            .await?;
+
+        Ok(GenerateResponse {
+            content: reply.content,
+            model: reply.model.unwrap_or_else(|| request.model_id.clone()),
+            prompt_token_count: reply.prompt_token_count,
+            output_token_count: reply.output_token_count,
+            latency_ms,
+            completion_status: reply.completion_status,
+        })
+    }
+
+    /// Sends one inference request asking for a streamed reply and puts its
+    /// NDJSON lines together (NET-3). `text_of` picks a line's text. Waits up
+    /// to `first_output_wait` for the headers and the first line, then up to
+    /// `stall_wait` for each further piece; no limit on the whole reply.
+    ///
+    /// Once the reply has started, any failure (a stall, an `{"error": ...}`
+    /// line, a broken body, a body that ends before its `done` line) is
+    /// `OllamaTimeout`, which is never retried: the work already done would be
+    /// started again from nothing. Before the first line, a stall is still
+    /// `OllamaTimeout` and the other failures are `OllamaGeneration`.
+    async fn stream_reply(
+        &self,
+        url: &str,
+        payload: &Value,
+        text_of: fn(&Value) -> Option<&str>,
+        msg: &ReplyMessages,
+    ) -> Result<(StreamedReply, f64), ConductorError> {
         let start = std::time::Instant::now();
+        let first_deadline = tokio::time::Instant::now() + self.first_output_wait;
+        let stalled = || ConductorError::OllamaTimeout {
+            plain_language: msg.stalled.to_owned(),
+        };
+        let unexpected = || ConductorError::OllamaGeneration {
+            plain_language: msg.unexpected.to_owned(),
+        };
 
-        let resp = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    ConductorError::OllamaTimeout {
-                        plain_language: "The local AI took too long to respond. \
-                            [Try again] [Use an external service]"
-                            .to_owned(),
-                    }
-                } else {
-                    ConductorError::OllamaUnavailable {
-                        plain_language: "The local AI isn't responding. \
-                            [Try again] [Use an external service] [Get help]"
-                            .to_owned(),
-                    }
-                }
-            })?;
+        let send = self.client.post(url).json(payload).send();
+        let resp = match tokio::time::timeout_at(first_deadline, send).await {
+            Err(_) => return Err(stalled()),
+            Ok(Err(e)) if e.is_timeout() => return Err(stalled()),
+            Ok(Err(_)) => {
+                return Err(ConductorError::OllamaUnavailable {
+                    plain_language: msg.unavailable.to_owned(),
+                })
+            }
+            Ok(Ok(resp)) => resp,
+        };
 
-        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         let status = resp.status();
-
         if status == 400 {
             return Err(ConductorError::OllamaInvalidRequest {
                 plain_language: "The local AI didn't understand the request. \
-                    This is likely a configuration issue. [Get help]"
+                    This is likely a configuration issue."
                     .to_owned(),
             });
         }
         // items.id=587: confirmed live against a real Ollama instance --
         // an unpulled model returns HTTP 404 {"error":"model '<name>' not
-        // found"} on /api/generate, distinct from any other generation
-        // fault. Checked before the generic !status.is_success() branch
-        // below, which would otherwise swallow this into the generic
+        // found"} on /api/generate and /api/chat, distinct from any other
+        // generation fault. Checked before the generic !status.is_success()
+        // branch below, which would otherwise swallow this into the generic
         // "returned an unexpected response" message.
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(ConductorError::OllamaModelMissing {
-                plain_language: "Quiet Rabbit's local models aren't installed yet. \
-                    [Get help]"
-                    .to_owned(),
+                plain_language: "Quiet Rabbit's local models aren't installed yet.\
+"
+                .to_owned(),
             });
         }
         if !status.is_success() {
-            return Err(ConductorError::OllamaGeneration {
-                plain_language: "The local AI returned an unexpected response. \
-                    [Try again] [Get help]"
-                    .to_owned(),
-            });
+            return Err(unexpected());
         }
 
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|_| ConductorError::OllamaGeneration {
-                plain_language: "The local AI returned an unexpected response. \
-                [Try again] [Get help]"
-                    .to_owned(),
-            })?;
-
-        Ok(GenerateResponse {
-            content: data["response"].as_str().unwrap_or("").to_owned(),
-            model: data["model"]
-                .as_str()
-                .unwrap_or(&request.model_id)
-                .to_owned(),
-            prompt_token_count: data["prompt_eval_count"].as_u64().unwrap_or(0) as u32,
-            output_token_count: data["eval_count"].as_u64().unwrap_or(0) as u32,
-            latency_ms,
-            completion_status: completion_status_of(&data),
-        })
+        let mut body = resp.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut reply = StreamedReply::default();
+        let mut started = false;
+        loop {
+            let next = if started {
+                tokio::time::timeout(self.stall_wait, body.next()).await
+            } else {
+                tokio::time::timeout_at(first_deadline, body.next()).await
+            };
+            let chunk = match next {
+                Err(_) => return Err(stalled()),
+                Ok(None) => break,
+                Ok(Some(Err(_))) => return Err(if started { stalled() } else { unexpected() }),
+                Ok(Some(Ok(chunk))) => chunk,
+            };
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                match reply.take_line(&line, text_of) {
+                    Line::Blank => {}
+                    Line::More => started = true,
+                    Line::Done => {
+                        return Ok((reply, start.elapsed().as_secs_f64() * 1000.0));
+                    }
+                    Line::Failed => return Err(if started { stalled() } else { unexpected() }),
+                }
+            }
+        }
+        // The body ended. Its last line may lack the newline.
+        match reply.take_line(&buf, text_of) {
+            Line::Done => Ok((reply, start.elapsed().as_secs_f64() * 1000.0)),
+            _ => Err(if started || !buf.is_empty() {
+                stalled()
+            } else {
+                unexpected()
+            }),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -442,7 +528,8 @@ impl OllamaClient {
     /// Multi-turn chat for interview flows, Focus Builder, and disclosure dialogs.
     ///
     /// Latency is always tracked — never hardcoded to 0.
-    /// `stream` is always `false` in Release 1.
+    /// The reply is always streamed from Ollama and returned whole (NET-3,
+    /// [`STALL_WAIT`]).
     ///
     /// `_task_type` is required for oracle signature parity — it is used by
     /// routing and evaluation layers but is NOT part of the Ollama chat payload.
@@ -461,11 +548,11 @@ impl OllamaClient {
         if is_cloud_model_tag(model) {
             return Err(cloud_model_refusal(model));
         }
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return Err(ConductorError::OllamaUnavailable {
-                plain_language: "The local AI isn't responding. [Try again] [Get help]".to_owned(),
+                plain_language: "The local AI isn't responding. Please try again.".to_owned(),
             });
-        }
+        };
 
         let opts = options.unwrap_or(GenerateOptions {
             temperature: 0.5,
@@ -483,7 +570,7 @@ impl OllamaClient {
                 "role": m.role,
                 "content": m.content,
             })).collect::<Vec<_>>(),
-            "stream": false,
+            "stream": true,
             "options": {
                 "temperature": opts.temperature,
                 "top_p": opts.top_p,
@@ -491,70 +578,27 @@ impl OllamaClient {
             }
         });
 
-        let url = format!("{}/api/chat", base_url());
-        let start = std::time::Instant::now();
-
-        let resp = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    ConductorError::OllamaTimeout {
-                        plain_language: "The local AI took too long to respond. [Try again]"
-                            .to_owned(),
-                    }
-                } else {
-                    ConductorError::OllamaUnavailable {
-                        plain_language: "The local AI isn't responding. [Try again] [Get help]"
-                            .to_owned(),
-                    }
-                }
-            })?;
-
-        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let status = resp.status();
-
-        // Mirror generate() error taxonomy for parity (F1 classification).
-        if status == 400 {
-            return Err(ConductorError::OllamaInvalidRequest {
-                plain_language: "The local AI didn't understand the request. \
-                    This is likely a configuration issue. [Get help]"
-                    .to_owned(),
-            });
-        }
-        // items.id=587: same model-not-found 404 as generate() above.
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(ConductorError::OllamaModelMissing {
-                plain_language: "Quiet Rabbit's local models aren't installed yet. \
-                    [Get help]"
-                    .to_owned(),
-            });
-        }
-        if !status.is_success() {
-            return Err(ConductorError::OllamaGeneration {
-                plain_language: "The local AI returned an unexpected response. [Try again]"
-                    .to_owned(),
-            });
-        }
-
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|_| ConductorError::OllamaGeneration {
-                plain_language: "The local AI returned an unexpected response. [Try again]"
-                    .to_owned(),
-            })?;
+        let url = format!("{base}/api/chat");
+        let (reply, latency_ms) = self
+            .stream_reply(
+                &url,
+                &payload,
+                |v| v["message"]["content"].as_str(),
+                &ReplyMessages {
+                    unavailable: "The local AI isn't responding. Please try again.",
+                    stalled: "The local AI stopped responding. Please try again.",
+                    unexpected: "The local AI returned an unexpected response. Please try again.",
+                },
+            )
+            .await?;
 
         Ok(GenerateResponse {
-            content: data["message"]["content"].as_str().unwrap_or("").to_owned(),
-            model: data["model"].as_str().unwrap_or(model).to_owned(),
-            prompt_token_count: data["prompt_eval_count"].as_u64().unwrap_or(0) as u32,
-            output_token_count: data["eval_count"].as_u64().unwrap_or(0) as u32,
+            content: reply.content,
+            model: reply.model.unwrap_or_else(|| model.to_owned()),
+            prompt_token_count: reply.prompt_token_count,
+            output_token_count: reply.output_token_count,
             latency_ms,
-            completion_status: completion_status_of(&data),
+            completion_status: reply.completion_status,
         })
     }
 
@@ -568,11 +612,9 @@ impl OllamaClient {
     ///
     /// Python oracle: `get_applied_modelfile_version()`
     async fn get_applied_modelfile_version(&self, model_name: &str) -> Option<String> {
-        if !sidecar_trusted() {
-            return None;
-        }
+        let base = trusted_base_url()?;
 
-        let url = format!("{}/api/show", base_url());
+        let url = format!("{base}/api/show");
         let resp = self
             .health_client
             .post(&url)
@@ -685,11 +727,11 @@ impl OllamaClient {
             );
             return Err(OllamaModelError::ModelNotCurated);
         }
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return Err(OllamaModelError::SidecarUntrusted);
-        }
+        };
 
-        let url = format!("{}/api/pull", base_url());
+        let url = format!("{base}/api/pull");
         let resp = self
             .pull_client
             .post(&url)
@@ -719,11 +761,9 @@ impl OllamaClient {
     /// weights blob), not necessarily the same digest Ollama reports for
     /// the model as a whole via `/api/tags`.
     pub async fn get_model_digest(&self, tag: &str) -> Option<String> {
-        if !sidecar_trusted() {
-            return None;
-        }
+        let base = trusted_base_url()?;
 
-        let url = format!("{}/api/tags", base_url());
+        let url = format!("{base}/api/tags");
         let resp = self.health_client.get(&url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
@@ -751,11 +791,11 @@ impl OllamaClient {
     /// (the caller may be retrying after a partial failure, or the file
     /// was already removed by some other path).
     pub async fn delete_model(&self, tag: &str) -> Result<(), OllamaModelError> {
-        if !sidecar_trusted() {
+        let Some(base) = trusted_base_url() else {
             return Err(OllamaModelError::SidecarUntrusted);
-        }
+        };
 
-        let url = format!("{}/api/delete", base_url());
+        let url = format!("{base}/api/delete");
         let resp = self
             .pull_client
             .delete(&url)
@@ -783,10 +823,13 @@ impl OllamaClient {
     /// many models were asked to unload. Best effort: a failure is logged and
     /// skipped, never retried; an untrusted sidecar is not contacted.
     pub async fn unload_loaded_models(&self) -> usize {
-        if !sidecar_trusted() {
+        // One read of trust and port together (NET-7). Silent when untrusted:
+        // a lock with no sidecar running is normal, not worth a warning.
+        let Some(port) = crate::ollama_sidecar::trusted_port() else {
             return 0;
-        }
-        let url = format!("{}/api/ps", base_url());
+        };
+        let base = format!("http://127.0.0.1:{port}");
+        let url = format!("{base}/api/ps");
         let names: Vec<String> = match self.health_client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<serde_json::Value>().await {
@@ -821,7 +864,7 @@ impl OllamaClient {
             }
         };
 
-        let url = format!("{}/api/generate", base_url());
+        let url = format!("{base}/api/generate");
         let mut unloaded = 0;
         for name in names {
             let sent = self
@@ -914,6 +957,63 @@ pub enum OllamaModelError {
     /// (decisions.id=840: only curated models, only from registry.ollama.ai).
     #[error("that model is not in Quiet Rabbit's curated list; refusing to pull it")]
     ModelNotCurated,
+}
+
+/// The plain-language messages of one inference call's errors.
+struct ReplyMessages {
+    unavailable: &'static str,
+    stalled: &'static str,
+    unexpected: &'static str,
+}
+
+/// A streamed inference reply put together (NET-3). Holds reply text: never
+/// printed.
+#[derive(Default)]
+struct StreamedReply {
+    content: String,
+    model: Option<String>,
+    prompt_token_count: u32,
+    output_token_count: u32,
+    /// From the `done` line's `done_reason` (NET-9): Truncated for "length".
+    completion_status: crate::providers::types::CompletionStatus,
+}
+
+/// What one NDJSON line of an inference reply was.
+enum Line {
+    Blank,
+    /// A piece of the reply; more follows.
+    More,
+    /// The final line (`"done": true`).
+    Done,
+    /// Not JSON, or an `{"error": ...}` line.
+    Failed,
+}
+
+impl StreamedReply {
+    fn take_line(&mut self, line: &[u8], text_of: fn(&Value) -> Option<&str>) -> Line {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return Line::Blank;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return Line::Failed;
+        };
+        if v.get("error").is_some() {
+            return Line::Failed;
+        }
+        if let Some(text) = text_of(&v) {
+            self.content.push_str(text);
+        }
+        if self.model.is_none() {
+            self.model = v["model"].as_str().map(str::to_owned);
+        }
+        if v["done"].as_bool() == Some(true) {
+            self.prompt_token_count = v["prompt_eval_count"].as_u64().unwrap_or(0) as u32;
+            self.output_token_count = v["eval_count"].as_u64().unwrap_or(0) as u32;
+            self.completion_status = completion_status_of(&v);
+            return Line::Done;
+        }
+        Line::More
+    }
 }
 
 /// One decoded line of Ollama's `/api/pull` NDJSON stream.
@@ -1021,7 +1121,7 @@ pub fn check_context_window(
             context_window: 0,
             usage_fraction: 1.0,
             plain_language: Some(
-                "Quiet Rabbit couldn't determine the model's capacity. [Get help]".to_owned(),
+                "Quiet Rabbit couldn't determine the model's capacity.".to_owned(),
             ),
             recommended_action: Some(RecommendedAction::CompactThenEscalate),
         };
@@ -1040,7 +1140,7 @@ pub fn check_context_window(
             usage_fraction,
             plain_language: Some(
                 "This is too long for local processing. \
-                [Use an external service] [Shorten the document]"
+                You can use an external service or shorten the document."
                     .to_owned(),
             ),
             recommended_action: Some(RecommendedAction::CompactThenEscalate),
@@ -1050,7 +1150,7 @@ pub fn check_context_window(
     if usage_fraction >= warn_threshold {
         let plain_language = if task_type == "long_context" {
             "This document is long. Local processing may miss details toward the end. \
-            [Use an external service] [Continue locally]"
+            You can use an external service or continue locally."
                 .to_owned()
         } else {
             "This is getting long — results may be less complete toward the end.".to_owned()
@@ -1187,6 +1287,339 @@ mod tests {
             }
             other => panic!("expected OllamaModelMissing, got {other:?}"),
         }
+    }
+
+    // -- streamed replies (NET-3) -------------------------------------------
+
+    use crate::providers::loopback_test_server::{Canned, LoopbackServer, StreamStep};
+
+    fn line(v: serde_json::Value) -> StreamStep {
+        StreamStep::Chunk(format!("{v}\n").into_bytes())
+    }
+
+    fn ndjson(steps: Vec<StreamStep>) -> Canned {
+        Canned::chunked(200, "application/x-ndjson", steps)
+    }
+
+    fn generate_request() -> GenerateRequest {
+        GenerateRequest {
+            provider_id: None,
+            model_id: "local-model".to_owned(),
+            prompt: "hi".to_owned(),
+            images: None,
+            task_type: "generic".to_owned(),
+            stream: Some(false),
+            options: None,
+        }
+    }
+
+    /// NET-3: `/api/generate` is asked for a streamed reply, and its NDJSON
+    /// lines are put together into one reply with the final line's counts.
+    #[tokio::test]
+    async fn generate_asks_for_a_streamed_reply_and_reads_its_lines() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![
+            line(serde_json::json!({"model": "local-model", "response": "Hel", "done": false})),
+            line(serde_json::json!({"model": "local-model", "response": "lo", "done": false})),
+            line(
+                serde_json::json!({"model": "local-model", "response": "", "done": true,
+                                    "prompt_eval_count": 5, "eval_count": 2}),
+            ),
+        ])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::new().generate(&generate_request()).await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        let sent = server.captured();
+        assert_eq!(sent[0].json()["stream"], serde_json::json!(true));
+        let reply = got.expect("a streamed reply");
+        assert_eq!(reply.content, "Hello");
+        assert_eq!(reply.prompt_token_count, 5);
+        assert_eq!(reply.output_token_count, 2);
+    }
+
+    /// NET-3: the same for `/api/chat`, whose lines carry `message.content`.
+    #[tokio::test]
+    async fn chat_asks_for_a_streamed_reply_and_reads_its_lines() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![
+            line(serde_json::json!({"model": "local-model",
+                                    "message": {"role": "assistant", "content": "Hel"}, "done": false})),
+            line(serde_json::json!({"model": "local-model",
+                                    "message": {"role": "assistant", "content": "lo"}, "done": false})),
+            line(serde_json::json!({"model": "local-model",
+                                    "message": {"role": "assistant", "content": ""}, "done": true,
+                                    "prompt_eval_count": 5, "eval_count": 2})),
+        ])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let messages = [ChatMessage {
+            role: crate::providers::types::ChatRole::User,
+            content: "hi".to_owned(),
+        }];
+
+        let got = OllamaClient::new()
+            .chat(&messages, "local-model", "generic", None)
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        let sent = server.captured();
+        assert_eq!(sent[0].json()["stream"], serde_json::json!(true));
+        let reply = got.expect("a streamed reply");
+        assert_eq!(reply.content, "Hello");
+        assert_eq!(reply.output_token_count, 2);
+    }
+
+    /// Stacking guard (handoff 3, task 8): NET-9 must survive NET-3's
+    /// streamed reader. Ollama sends `done_reason` only on the final `done`
+    /// line of a streamed reply, after the text pieces. "length" there makes
+    /// the answer Truncated on both endpoints, whether the final line ends
+    /// in a newline (read in the loop) or the body ends without one and the
+    /// line is split across chunks (read after the loop). "stop" stays
+    /// Complete. Fails if the streamed reader drops `done_reason`.
+    #[tokio::test]
+    async fn a_streamed_answer_cut_off_at_the_output_limit_is_truncated_not_complete() {
+        use crate::providers::types::CompletionStatus;
+
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let gen_piece = |t: &str| {
+            line(serde_json::json!({"model": "local-model", "response": t, "done": false}))
+        };
+        let chat_piece = |t: &str| {
+            line(serde_json::json!({"model": "local-model",
+                                    "message": {"role": "assistant", "content": t}, "done": false}))
+        };
+        let gen_done = |reason: &str| {
+            serde_json::json!({"model": "local-model", "response": "", "done": true,
+                               "done_reason": reason, "eval_count": 260})
+            .to_string()
+        };
+        let chat_done = |reason: &str| {
+            serde_json::json!({"model": "local-model",
+                               "message": {"role": "assistant", "content": ""}, "done": true,
+                               "done_reason": reason, "eval_count": 260})
+            .to_string()
+        };
+        // The final line split in two chunks, with no newline at the end.
+        let split_tail = |done: String| {
+            let (a, b) = done.split_at(done.len() / 2);
+            vec![
+                StreamStep::Chunk(a.as_bytes().to_vec()),
+                StreamStep::Chunk(b.as_bytes().to_vec()),
+            ]
+        };
+        let server = LoopbackServer::start(vec![
+            ndjson(vec![
+                gen_piece("cut off "),
+                gen_piece("mid-sen"),
+                StreamStep::Chunk(format!("{}\n", gen_done("length")).into_bytes()),
+            ]),
+            ndjson(
+                [
+                    vec![gen_piece("cut off "), gen_piece("mid-sen")],
+                    split_tail(gen_done("length")),
+                ]
+                .concat(),
+            ),
+            ndjson(vec![
+                gen_piece("whole."),
+                StreamStep::Chunk(format!("{}\n", gen_done("stop")).into_bytes()),
+            ]),
+            ndjson(vec![
+                chat_piece("cut off "),
+                chat_piece("mid-sen"),
+                StreamStep::Chunk(format!("{}\n", chat_done("length")).into_bytes()),
+            ]),
+            ndjson(
+                [
+                    vec![chat_piece("cut off "), chat_piece("mid-sen")],
+                    split_tail(chat_done("length")),
+                ]
+                .concat(),
+            ),
+            ndjson(vec![
+                chat_piece("whole."),
+                StreamStep::Chunk(format!("{}\n", chat_done("stop")).into_bytes()),
+            ]),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let client = OllamaClient::new();
+        let messages = [ChatMessage {
+            role: crate::providers::types::ChatRole::User,
+            content: "hi".to_owned(),
+        }];
+
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(client.generate(&generate_request()).await);
+        }
+        for _ in 0..3 {
+            got.push(client.chat(&messages, "local-model", "generic", None).await);
+        }
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        let got: Vec<_> = got
+            .into_iter()
+            .map(|r| r.expect("a streamed reply"))
+            .collect();
+        for (i, want) in [
+            CompletionStatus::Truncated,
+            CompletionStatus::Truncated,
+            CompletionStatus::Complete,
+            CompletionStatus::Truncated,
+            CompletionStatus::Truncated,
+            CompletionStatus::Complete,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(got[i].completion_status, want, "reply {i}");
+        }
+        for i in [0, 1, 3, 4] {
+            assert_eq!(
+                got[i].content, "cut off mid-sen",
+                "reply {i}: text kept as it is"
+            );
+        }
+        assert_eq!(got[0].output_token_count, 260);
+    }
+
+    /// NET-3: an error line part way through is not a reply, and is not
+    /// started again from nothing.
+    #[tokio::test]
+    async fn an_error_line_after_output_started_is_not_retried() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![
+            line(serde_json::json!({"model": "local-model", "response": "Hel", "done": false})),
+            line(serde_json::json!({"error": "out of memory"})),
+        ])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::new().generate(&generate_request()).await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(
+            matches!(got, Err(ConductorError::OllamaTimeout { .. })),
+            "{got:?}"
+        );
+    }
+
+    /// NET-3: a reply that keeps arriving is never cut off, however long it
+    /// takes in total. Here it takes several times the stall limit.
+    #[tokio::test]
+    async fn a_long_reply_that_keeps_arriving_is_not_cut_off() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let mut steps = Vec::new();
+        for _ in 0..8 {
+            steps.push(line(
+                serde_json::json!({"model": "local-model", "response": "x", "done": false}),
+            ));
+            steps.push(StreamStep::Pause(Duration::from_millis(250)));
+        }
+        steps.push(line(
+            serde_json::json!({"model": "local-model", "response": "", "done": true,
+                                           "prompt_eval_count": 1, "eval_count": 8}),
+        ));
+        let server = LoopbackServer::start(vec![ndjson(steps)]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::with_waits(Duration::from_secs(10), Duration::from_millis(750))
+            .generate(&generate_request())
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(got.expect("the whole reply").content, "xxxxxxxx");
+    }
+
+    /// NET-3: a reply that stops part way times out at the stall limit, as a
+    /// timeout (which is not retried).
+    #[tokio::test]
+    async fn a_reply_that_stalls_part_way_times_out() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![
+            line(serde_json::json!({"model": "local-model", "response": "x", "done": false})),
+            StreamStep::Pause(Duration::from_secs(20)),
+        ])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::with_waits(Duration::from_secs(10), Duration::from_millis(300))
+            .generate(&generate_request())
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(
+            matches!(got, Err(ConductorError::OllamaTimeout { .. })),
+            "{got:?}"
+        );
+    }
+
+    /// NET-3: a model that never starts its reply times out at the first
+    /// output limit.
+    #[tokio::test]
+    async fn a_reply_that_never_starts_times_out() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![StreamStep::Pause(
+            Duration::from_secs(20),
+        )])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::with_waits(Duration::from_millis(300), Duration::from_secs(10))
+            .generate(&generate_request())
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(
+            matches!(got, Err(ConductorError::OllamaTimeout { .. })),
+            "{got:?}"
+        );
+    }
+
+    /// NET-3: a body that ends before its `done` line is not a whole reply,
+    /// and is not started again from nothing.
+    #[tokio::test]
+    async fn a_reply_cut_after_output_started_is_not_retried() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![line(
+            serde_json::json!({"model": "local-model", "response": "x", "done": false}),
+        )])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::new().generate(&generate_request()).await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(
+            matches!(got, Err(ConductorError::OllamaTimeout { .. })),
+            "{got:?}"
+        );
+    }
+
+    /// Before any output there is no work to throw away: the failure keeps
+    /// its retryable class.
+    #[tokio::test]
+    async fn a_failure_before_any_output_can_still_be_retried() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        for steps in [
+            vec![line(serde_json::json!({"error": "out of memory"}))],
+            vec![],
+        ] {
+            let server = LoopbackServer::start(vec![ndjson(steps)]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let got = OllamaClient::new().generate(&generate_request()).await;
+            assert!(
+                matches!(got, Err(ConductorError::OllamaGeneration { .. })),
+                "{got:?}"
+            );
+        }
+        crate::ollama_sidecar::force_trust_for_test(false);
     }
 
     // -- estimate_token_count ------------------------------------------------

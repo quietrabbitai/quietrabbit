@@ -334,7 +334,7 @@ fn failure_message_from_result(
 /// deliberately generic rather than echoing the raw LifecycleError string,
 /// which is a developer-facing message, not a user-facing one.
 const GENERIC_FAILURE_MESSAGE: &str =
-    "Quiet Rabbit ran into an unexpected problem and couldn't finish that reply. [Try again] [Get help]";
+    "Quiet Rabbit ran into an unexpected problem and couldn't finish that reply. Please try again.";
 
 // ---------------------------------------------------------------------------
 // finalize_chat_reply -- the single point every run completion/resumption
@@ -1149,11 +1149,11 @@ mod tests {
     #[test]
     fn failure_message_from_result_present_for_a_failed_run() {
         let result = Ok(run_result_with_failure(
-            "Quiet Rabbit's local models aren't installed yet. [Get help]",
+            "Quiet Rabbit's local models aren't installed yet.",
         ));
         assert_eq!(
             failure_message_from_result(&result),
-            Some("Quiet Rabbit's local models aren't installed yet. [Get help]")
+            Some("Quiet Rabbit's local models aren't installed yet.")
         );
     }
 
@@ -1600,7 +1600,7 @@ mod tests {
         .expect("save_message (assistant placeholder) must succeed");
 
         let result = Ok(run_result_with_failure(
-            "Quiet Rabbit's local models aren't installed yet. [Get help]",
+            "Quiet Rabbit's local models aren't installed yet.",
         ));
 
         let outcome =
@@ -1624,7 +1624,7 @@ mod tests {
         .expect("the placeholder row must still exist");
         assert_eq!(
             placeholder.content,
-            "Quiet Rabbit's local models aren't installed yet. [Get help]"
+            "Quiet Rabbit's local models aren't installed yet."
         );
         assert!(
             placeholder.is_error,

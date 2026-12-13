@@ -2,7 +2,7 @@
   {
     "approved": false,
     "blocked": true,
-    "plain_language": "This content can't be shared with a higher-tier service from this Focus. [Change Focus settings] [Use local only]",
+    "plain_language": "This content can't be shared with a higher-tier service from this Focus. You can change the Focus settings or use the local AI only.",
     "event_type": "gate3_tier_ceiling_block",
     "label": "gate3::ceiling_block::t2_max1",
     "content_sensitivity_severity": 1,
@@ -22,7 +22,7 @@
   {
     "approved": false,
     "blocked": true,
-    "plain_language": "This content can't be shared with a higher-tier service from this Focus. [Change Focus settings] [Use local only]",
+    "plain_language": "This content can't be shared with a higher-tier service from this Focus. You can change the Focus settings or use the local AI only.",
     "event_type": "gate3_tier_ceiling_block",
     "label": "gate3::ceiling_block::t3_max1",
     "content_sensitivity_severity": 1,
@@ -32,7 +32,7 @@
   {
     "approved": false,
     "blocked": true,
-    "plain_language": "This content contains medical or financial information and can't be shared with external services. [Use local only] [Get help]",
+    "plain_language": "This content contains medical or financial information and can't be shared with external services. You can use the local AI only.",
     "event_type": "gate3_sensitivity_block",
     "label": "gate3::sensitivity_block::sev3_t2",
     "content_sensitivity_severity": 3,
@@ -42,7 +42,7 @@
   {
     "approved": false,
     "blocked": true,
-    "plain_language": "This content contains medical or financial information and can't be shared with external services. [Use local only] [Get help]",
+    "plain_language": "This content contains medical or financial information and can't be shared with external services. You can use the local AI only.",
     "event_type": "gate3_sensitivity_block",
     "label": "gate3::sensitivity_block::sev4_t2",
     "content_sensitivity_severity": 4,
@@ -52,7 +52,7 @@
   {
     "approved": false,
     "blocked": true,
-    "plain_language": "This content contains medical or financial information and can't be shared with external services. [Use local only] [Get help]",
+    "plain_language": "This content contains medical or financial information and can't be shared with external services. You can use the local AI only.",
     "event_type": "gate3_sensitivity_block",
     "label": "gate3::sensitivity_block::sev3_t3",
     "content_sensitivity_severity": 3,
@@ -62,7 +62,7 @@
   {
     "approved": false,
     "blocked": true,
-    "plain_language": "This content contains medical or financial information and can't be shared with external services. [Use local only] [Get help]",
+    "plain_language": "This content contains medical or financial information and can't be shared with external services. You can use the local AI only.",
     "event_type": "gate3_sensitivity_block",
     "label": "gate3::sensitivity_block::sev4_t3",
     "content_sensitivity_severity": 4,
@@ -112,7 +112,7 @@
   {
     "approved": false,
     "blocked": true,
-    "plain_language": "This content contains medical or financial information and can't be shared with external services. [Use local only] [Get help]",
+    "plain_language": "This content contains medical or financial information and can't be shared with external services. You can use the local AI only.",
     "event_type": "gate3_sensitivity_block",
     "label": "gate3::sensitivity_blocks_when_ceiling_permits",
     "content_sensitivity_severity": 3,

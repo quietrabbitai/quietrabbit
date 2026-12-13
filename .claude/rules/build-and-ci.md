@@ -38,6 +38,8 @@ then takes the window off the screen (hide plus a display flush; without the flu
 window stays until the process ends), then cleans up for about 1.8 s, 1.5 s of it the fixed
 wait in kill_process_group (left as it is). A new cleanup step goes after those two and
 must fit the limit; if it matters after a forced exit it also goes in forced_cleanup().
+forced_cleanup() also stops the live Ollama sidecar group (stop_live_group_before_exit,
+items.id=1034), and FORCED_CLEANUP_WAIT is 8 s.
 Not under the limit's care: abort_startup's dialog. A close during a sidecar start that is
 failing can hold the lock past 15 s; the forced exit then ends it.
 scripts/rig/close-check.sh checks the behaviour; CI runs only the textual order tests.

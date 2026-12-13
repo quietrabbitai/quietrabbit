@@ -82,7 +82,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicU16};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::ollama_ownership;
@@ -103,16 +105,26 @@ pub const PORT_CANDIDATES: [u16; 10] = [
     21434, 21435, 21436, 21437, 21438, 21439, 21440, 21441, 21442, 21443,
 ];
 
-/// The port the sidecar that came up is bound to; 0 until one has. Written
-/// (Release) only by [`publish_ready`], before [`SIDECAR_TRUSTED`] goes true,
-/// and cleared by [`withdraw_trust`].
-static ACTIVE_PORT: AtomicU16 = AtomicU16::new(0);
+/// The sidecar's port and whether it is trusted, in ONE atomic so a reader
+/// can never see trust from one moment and a port from another (NET-7).
+/// Low 16 bits: the port the sidecar that came up is bound to, 0 until one
+/// has. [`TRUSTED_BIT`]: QR's own sidecar is confirmed running on that port.
+/// Written only by [`publish_ready`] and [`withdraw_trust`] (and the
+/// test-only trust override).
+static SIDECAR_STATE: AtomicU32 = AtomicU32::new(0);
+const TRUSTED_BIT: u32 = 1 << 16;
+const PORT_MASK: u32 = 0xFFFF;
 
 /// The port `OllamaClient` must contact: the one QR's own sidecar is bound
 /// to. The client takes its port from here and never names a literal.
 /// Before a sidecar is up it reports the preferred port, which is harmless:
-/// the client is gated by [`is_trusted`] and makes no call until it is true.
+/// a caller that is about to contact it uses [`trusted_port`] instead, which
+/// answers the trust question and the port question in one read.
 pub fn port() -> u16 {
+    port_from(SIDECAR_STATE.load(Ordering::Acquire))
+}
+
+fn port_from(state: u32) -> u16 {
     #[cfg(test)]
     {
         let forced = TEST_PORT_OVERRIDE.load(Ordering::Relaxed);
@@ -120,10 +132,17 @@ pub fn port() -> u16 {
             return forced;
         }
     }
-    match ACTIVE_PORT.load(Ordering::Acquire) {
+    match (state & PORT_MASK) as u16 {
         0 => PORT_CANDIDATES[0],
         active => active,
     }
+}
+
+/// The port to contact if, and only if, QR's own sidecar is trusted right
+/// now, from a single read of the shared state (NET-7).
+pub fn trusted_port() -> Option<u16> {
+    let state = SIDECAR_STATE.load(Ordering::Acquire);
+    (state & TRUSTED_BIT != 0).then(|| port_from(state))
 }
 
 /// 0 = no override. Test-only seam so a mock listener on an ephemeral port
@@ -232,6 +251,9 @@ enum ReadyOutcome {
     /// The child exited within the window (its port was busy, or the binary
     /// failed). Also the outcome of a 2xx that arrived after the child died.
     Exited,
+    /// A 2xx came from a listener that is not the child (PROC-6): the port is
+    /// someone else's, so the next port is tried.
+    Foreign,
     /// The child stayed alive the whole window without answering.
     TimedOut,
 }
@@ -259,32 +281,25 @@ enum Attempt {
 // ---------------------------------------------------------------------------
 
 /// Single process-wide gate `OllamaClient` checks before any network call
-/// (items.id=586). Fail-closed: `false` until `ensure_available` itself
-/// confirms the sidecar it just started is ready, and `false` again the
-/// moment `liveness_tick` observes the held child has exited. Never set
-/// from anywhere that only *thinks* a request to the sidecar port would
-/// succeed -- only from this module's own confirmed process state.
-///
-/// Stored with Release and loaded with Acquire, so a reader that sees `true`
-/// also sees the [`ACTIVE_PORT`] written before it.
-static SIDECAR_TRUSTED: AtomicBool = AtomicBool::new(false);
-
-/// Whether `OllamaClient` may contact [`port()`] right now.
+/// (items.id=586), held in [`SIDECAR_STATE`]'s [`TRUSTED_BIT`]. Fail-closed:
+/// `false` until `ensure_available` itself confirms the sidecar it just
+/// started is ready, and `false` again the moment `liveness_tick` observes
+/// the held child has exited. Never set from anywhere that only *thinks* a
+/// request to the sidecar port would succeed -- only from this module's own
+/// confirmed process state. A caller about to contact the sidecar uses
+/// [`trusted_port`], not this and [`port()`] separately.
 pub fn is_trusted() -> bool {
-    SIDECAR_TRUSTED.load(Ordering::Acquire)
+    SIDECAR_STATE.load(Ordering::Acquire) & TRUSTED_BIT != 0
 }
 
-/// The port first, then the trust flag, so [`is_trusted`] never reads true
-/// while [`port()`] still names a different port.
+/// The port and the trust flag in one store.
 fn publish_ready(port: u16) {
-    ACTIVE_PORT.store(port, Ordering::Release);
-    SIDECAR_TRUSTED.store(true, Ordering::Release);
+    SIDECAR_STATE.store(TRUSTED_BIT | u32::from(port), Ordering::Release);
 }
 
-/// Trust first, then the port.
+/// Trust and the port cleared in one store.
 fn withdraw_trust() {
-    SIDECAR_TRUSTED.store(false, Ordering::Release);
-    ACTIVE_PORT.store(0, Ordering::Release);
+    SIDECAR_STATE.store(0, Ordering::Release);
 }
 
 /// Test-only escape hatch for `OllamaClient` tests that need to exercise
@@ -297,7 +312,11 @@ fn withdraw_trust() {
 /// by the whole test binary.
 #[cfg(test)]
 pub fn force_trust_for_test(value: bool) {
-    SIDECAR_TRUSTED.store(value, Ordering::Release);
+    if value {
+        SIDECAR_STATE.fetch_or(TRUSTED_BIT, Ordering::AcqRel);
+    } else {
+        SIDECAR_STATE.fetch_and(!TRUSTED_BIT, Ordering::AcqRel);
+    }
 }
 
 /// Lifecycle manager for the bundled Ollama sidecar.
@@ -316,6 +335,11 @@ pub struct OllamaSidecar {
     /// Readiness probes per attempt ([`READY_PROBES`] in production; tests
     /// shorten it so a never-answering stub does not make CI wait 5 s).
     ready_probes: u32,
+    /// Set by [`OllamaSidecar::stop`]: nothing is started again after it.
+    stopped: bool,
+    /// The last start ended with a child that stayed alive and silent for
+    /// the whole readiness window (a slow cold start).
+    timed_out_last: bool,
 }
 
 impl Default for OllamaSidecar {
@@ -330,6 +354,8 @@ impl OllamaSidecar {
             child: None,
             ports: PORT_CANDIDATES.to_vec(),
             ready_probes: READY_PROBES,
+            stopped: false,
+            timed_out_last: false,
         }
     }
 
@@ -340,6 +366,8 @@ impl OllamaSidecar {
             child: None,
             ports,
             ready_probes: READY_PROBES,
+            stopped: false,
+            timed_out_last: false,
         }
     }
 
@@ -417,7 +445,9 @@ impl OllamaSidecar {
             }
         }
 
-        let source = match self.start_sidecar(resource_dir, &models_dir).await {
+        let started = self.start_sidecar(resource_dir, &models_dir).await;
+        self.timed_out_last = matches!(started, Err(StartFailure::TimedOut { .. }));
+        let source = match started {
             Ok(port) => {
                 log::info!("ollama_sidecar: sidecar ready at 127.0.0.1:{port}");
                 publish_ready(port);
@@ -475,10 +505,12 @@ impl OllamaSidecar {
     /// QR's own (see its own doc comment). The record is dropped only when
     /// no provable member survived, so the next start can retry otherwise.
     ///
-    /// No-op if the source was `Unavailable` (no child held).
+    /// No-op if the source was `Unavailable` (no child held), except that
+    /// [`run_sidecar`] starts nothing again after it.
     /// Called on `CloseRequested` from the main window event handler, and
     /// synchronously from `RunEvent::Exit` in `main.rs` before `_exit(0)`.
     pub async fn stop(&mut self) {
+        self.stopped = true;
         if let Some(child) = self.child.take() {
             log::info!(
                 "ollama_sidecar: stopping bundled sidecar (pid {})",
@@ -723,7 +755,10 @@ impl OllamaSidecar {
     /// A 2xx only counts if the child is still running when it arrives
     /// (items.id=616): if our child lost the bind to something already on
     /// the port and exited, the answer came from that other process, and
-    /// reporting ready would make `OllamaClient` trust it.
+    /// reporting ready would make `OllamaClient` trust it. On Linux it also
+    /// counts only if the listening socket on the port is the child's own
+    /// (PROC-6, [`listener_owner`]): a child still starting is alive while
+    /// a foreign listener answers.
     async fn wait_for_ready(child: &mut SpawnedChild, port: u16, probes: u32) -> ReadyOutcome {
         const TICKS_PER_PROBE: u32 = 5;
 
@@ -757,14 +792,229 @@ impl OllamaSidecar {
                         );
                         return ReadyOutcome::Exited;
                     }
-                    log::info!("ollama_sidecar: ready after {} poll(s)", attempt);
-                    return ReadyOutcome::Ready;
+                    match listener_owner(port, child.pid) {
+                        Listener::Child => {
+                            log::info!("ollama_sidecar: ready after {} poll(s)", attempt);
+                            return ReadyOutcome::Ready;
+                        }
+                        Listener::Foreign => {
+                            log::warn!(
+                                "ollama_sidecar: port {port} answered from a listener that is \
+                                 not the sidecar process -- the port is someone else's, not \
+                                 ready"
+                            );
+                            return ReadyOutcome::Foreign;
+                        }
+                        Listener::Unknown => log::debug!(
+                            "ollama_sidecar: poll {attempt}/{probes} -- port {port} answered \
+                             but its listener could not be matched to the sidecar yet"
+                        ),
+                    }
                 }
                 _ => log::debug!("ollama_sidecar: poll {attempt}/{probes} — not yet ready"),
             }
         }
         ReadyOutcome::TimedOut
     }
+}
+
+/// How many times [`run_sidecar`] starts a sidecar again after it died.
+pub const MAX_RESTARTS: u32 = 3;
+
+/// Timing of [`run_sidecar`]; shortened by tests.
+#[derive(Debug, Clone, Copy)]
+pub struct SupervisePolicy {
+    /// How often the running sidecar's liveness is checked.
+    pub poll_every: Duration,
+    /// The wait before the first restart; doubled for each further one.
+    pub first_restart_wait: Duration,
+    /// The longest wait between restarts.
+    pub max_restart_wait: Duration,
+    /// The readiness window, in 500 ms probes, of the one extra try a slow
+    /// cold start gets.
+    pub slow_start_probes: u32,
+    /// A sidecar that ran this long before dying gets the full count of
+    /// restarts again: the deaths are not one burst.
+    pub healthy_run: Duration,
+}
+
+impl Default for SupervisePolicy {
+    fn default() -> Self {
+        Self {
+            poll_every: Duration::from_secs(2),
+            first_restart_wait: Duration::from_secs(2),
+            max_restart_wait: Duration::from_secs(30),
+            slow_start_probes: 60,
+            healthy_run: Duration::from_secs(600),
+        }
+    }
+}
+
+/// Starts the sidecar, watches it, and starts it again when it dies (PROC-7;
+/// the `ollama_detection` task in `main.rs`). Writes `startup` after every
+/// start and resets its source to `Unavailable` when the sidecar dies, so
+/// `get_health` never reports a dead sidecar.
+///
+/// - A first start that stays alive but silent for the whole readiness window
+///   (a slow cold start) is tried once more with a window of
+///   `slow_start_probes`. Any other failed first start is final: a missing
+///   binary or runner, or every port busy, does not change by waiting.
+/// - A sidecar that dies is started again up to [`MAX_RESTARTS`] times, with
+///   a wait that doubles from `first_restart_wait`. A failed restart counts
+///   as one. Then the local tier is given up for this run.
+/// - After [`OllamaSidecar::stop`] nothing is started again.
+///
+/// The manager's lock is held only for each start and each brief liveness
+/// check, never across the waits.
+pub async fn run_sidecar(
+    sidecar: &tokio::sync::Mutex<OllamaSidecar>,
+    startup: &tokio::sync::RwLock<SidecarStartup>,
+    resource_dir: &Path,
+    policy: SupervisePolicy,
+) {
+    let mut restarts = 0u32;
+    let mut wait = policy.first_restart_wait;
+    let mut longer_window = false;
+    let mut slow_retry_used = false;
+    let mut ever_up = false;
+    loop {
+        let (result, timed_out) = {
+            let mut s = sidecar.lock().await;
+            if s.stopped {
+                return;
+            }
+            let probes = s.ready_probes;
+            if longer_window {
+                s.ready_probes = probes.max(policy.slow_start_probes);
+            }
+            let result = s.ensure_available(resource_dir).await;
+            s.ready_probes = probes;
+            (result, s.timed_out_last)
+        };
+        longer_window = false;
+        let up = result.source == OllamaSource::Sidecar;
+        *startup.write().await = result;
+
+        if up {
+            ever_up = true;
+            let since = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(policy.poll_every).await;
+                if !sidecar.lock().await.liveness_tick().await {
+                    break;
+                }
+            }
+            startup.write().await.source = OllamaSource::Unavailable;
+            if since.elapsed() >= policy.healthy_run {
+                restarts = 0;
+                wait = policy.first_restart_wait;
+            }
+        } else if timed_out && !slow_retry_used {
+            slow_retry_used = true;
+            longer_window = true;
+            log::warn!(
+                "ollama_sidecar: the sidecar was slow to start -- trying once more with a \
+                 {} s readiness window",
+                u64::from(policy.slow_start_probes) / 2
+            );
+            continue;
+        } else if !ever_up {
+            return;
+        }
+
+        if sidecar.lock().await.stopped {
+            return;
+        }
+        if restarts >= MAX_RESTARTS {
+            log::error!(
+                "ollama_sidecar: the sidecar stopped again after {MAX_RESTARTS} restarts -- \
+                 not starting it again. The local tier is unavailable until QR restarts."
+            );
+            return;
+        }
+        restarts += 1;
+        log::warn!(
+            "ollama_sidecar: the sidecar is not running -- starting it again in {} ms \
+             (restart {restarts} of {MAX_RESTARTS})",
+            wait.as_millis()
+        );
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(policy.max_restart_wait);
+    }
+}
+
+/// Whose listening socket holds a port (PROC-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listener {
+    /// Every listening socket on the port is the child's.
+    Child,
+    /// A listening socket on the port is not the child's.
+    Foreign,
+    /// No listening socket on the port was found, or the tables could not be
+    /// read: not proven either way, so not ready yet.
+    Unknown,
+}
+
+/// Matches the listening sockets on `port` (`/proc/net/tcp` and `tcp6`,
+/// any address, since a wildcard listener also takes 127.0.0.1) against the
+/// sockets open in `pid` (`/proc/<pid>/fd`).
+#[cfg(target_os = "linux")]
+fn listener_owner(port: u16, pid: u32) -> Listener {
+    let mut listening = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = std::fs::read_to_string(table) {
+            listening.extend(listening_inodes(&text, port));
+        }
+    }
+    if listening.is_empty() {
+        return Listener::Unknown;
+    }
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Listener::Unknown;
+    };
+    let owned: Vec<u64> = fds
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .filter_map(|target| socket_inode(&target.to_string_lossy()))
+        .collect();
+    if listening.iter().all(|inode| owned.contains(inode)) {
+        Listener::Child
+    } else {
+        Listener::Foreign
+    }
+}
+
+/// Not available outside Linux: the earlier check (the child is still alive)
+/// is all there is.
+#[cfg(not(target_os = "linux"))]
+fn listener_owner(_port: u16, _pid: u32) -> Listener {
+    Listener::Child
+}
+
+/// The inodes of the sockets in LISTEN state (`0A`) on `port`, from the text
+/// of `/proc/net/tcp` or `/proc/net/tcp6`. Inode 0 (a socket being torn
+/// down) is skipped.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn listening_inodes(table: &str, port: u16) -> Vec<u64> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let local = fields.get(1)?;
+            let local_port = u16::from_str_radix(local.rsplit(':').next()?, 16).ok()?;
+            let inode: u64 = fields.get(9)?.parse().ok()?;
+            (local_port == port && *fields.get(3)? == "0A" && inode != 0).then_some(inode)
+        })
+        .collect()
+}
+
+/// `socket:[12345]` -> 12345.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn socket_inode(link: &str) -> Option<u64> {
+    link.strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
 }
 
 /// The explicit environment of every sidecar launch, applied on top of the
@@ -1006,6 +1256,45 @@ mod tests {
         withdraw_trust();
         assert!(!is_trusted());
         assert_eq!(port(), PORT_CANDIDATES[0]);
+    }
+
+    /// NET-7: a call must never pass the trust check and then build its
+    /// address from a different port (the preferred-port fallback after a
+    /// withdraw, or a newer sidecar's port). Trust and port flip as fast as
+    /// possible while another thread asks for the address.
+    #[tokio::test]
+    async fn trust_and_port_are_never_read_torn() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _withdraw = WithdrawOnDrop;
+        let target = PORT_CANDIDATES[5];
+        let want = format!("http://127.0.0.1:{target}");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flipper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    publish_ready(target);
+                    withdraw_trust();
+                }
+            })
+        };
+        let mut torn = 0u64;
+        let mut trusted = 0u64;
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            if let Some(url) = crate::providers::ollama_client::trusted_base_url() {
+                trusted += 1;
+                if url != want {
+                    torn += 1;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        flipper.join().unwrap();
+        assert_eq!(
+            torn, 0,
+            "{torn} of {trusted} trusted reads named a port other than the trusted one"
+        );
     }
 
     // -- try_start --------------------------------------------------------------
@@ -1391,11 +1680,12 @@ mod tests {
         port
     }
 
-    /// Something other than our child answers on the port, and our child is
-    /// still alive: ready.
+    /// PROC-6: something other than our child answers on the port while our
+    /// child is still alive (still starting, not yet at its bind). The answer
+    /// is not our sidecar's, so it must not make the port trusted.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn wait_for_ready_accepts_a_2xx_while_the_child_is_alive() {
+    async fn wait_for_ready_rejects_a_2xx_from_a_listener_that_is_not_the_child() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let mut child = crate::ollama_spawn_thread::spawn_with_pdeathsig(
             "/bin/sh",
@@ -1405,12 +1695,16 @@ mod tests {
         .await
         .expect("spawn should succeed");
         let _kill = KillGroupOnDrop(child.pgid);
-        let port = one_shot_ok_server(|| {});
+        let foreign = ForeignOkServer::start();
+        let port = foreign.port;
 
-        assert_eq!(
-            OllamaSidecar::wait_for_ready(&mut child, port, READY_PROBES).await,
-            ReadyOutcome::Ready
+        let ready = OllamaSidecar::wait_for_ready(&mut child, port, READY_PROBES).await;
+        assert_ne!(
+            ready,
+            ReadyOutcome::Ready,
+            "a foreign listener's 2xx was taken as our sidecar being ready"
         );
+        assert_eq!(ready, ReadyOutcome::Foreign);
     }
 
     /// The child is alive at the first poll, then dies while the request is
@@ -1460,6 +1754,370 @@ mod tests {
             ReadyOutcome::Exited,
             "a 2xx from the port must not count once our own child has exited"
         );
+    }
+
+    #[test]
+    fn listening_inodes_reads_only_listeners_on_the_port() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:2CB0 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0
+   1: 0100007F:2CB0 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0 20 4 30 10 -1
+   2: 00000000:2CB1 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1 0 100 0 0 10 0
+   3: 0100007F:2CB0 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 0 1 0 100 0 0 10 0
+";
+        assert_eq!(listening_inodes(table, 0x2CB0), vec![111]);
+        assert_eq!(listening_inodes(table, 0x2CB1), vec![333]);
+        assert!(listening_inodes(table, 1).is_empty());
+        assert_eq!(socket_inode("socket:[111]"), Some(111));
+        assert_eq!(socket_inode("pipe:[111]"), None);
+    }
+
+    /// PROC-6, the other side: our own stand-in `serve` binds the port and
+    /// answers, and that is ready.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wait_for_ready_accepts_the_child_s_own_listener() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let stub = write_stub_server(root.path());
+        let port = free_port();
+        let mut child = crate::ollama_spawn_thread::spawn_with_pdeathsig(
+            stub.as_os_str(),
+            vec!["serve".into()],
+            sidecar_env(port, &root.path().join("ollama_models")),
+        )
+        .await
+        .expect("spawn should succeed");
+        let _kill = KillGroupOnDrop(child.pgid);
+
+        assert_eq!(
+            OllamaSidecar::wait_for_ready(&mut child, port, READY_PROBES).await,
+            ReadyOutcome::Ready
+        );
+    }
+
+    // -- restart (PROC-7) -------------------------------------------------------
+
+    /// A complete bundle around the python stand-in, a manager on two free
+    /// ports, and fast timing.
+    #[cfg(unix)]
+    fn supervised_fixture(
+        root: &DataRoot,
+    ) -> (PathBuf, tokio::sync::Mutex<OllamaSidecar>, SupervisePolicy) {
+        let working = write_stub_server(root.path());
+        let resources = root.path().join("resources");
+        staged_layout(&resources, &working, Some(0o755));
+        let sidecar = OllamaSidecar::with_ports(vec![free_port(), free_port()]);
+        let policy = SupervisePolicy {
+            poll_every: Duration::from_millis(50),
+            first_restart_wait: Duration::from_millis(50),
+            max_restart_wait: Duration::from_millis(200),
+            ..SupervisePolicy::default()
+        };
+        (resources, tokio::sync::Mutex::new(sidecar), policy)
+    }
+
+    /// Polls `check` every 50 ms until it is true or `limit` passes.
+    async fn eventually(limit: Duration, mut check: impl AsyncFnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < deadline {
+            if check().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    async fn held_pid(sidecar: &tokio::sync::Mutex<OllamaSidecar>) -> Option<u32> {
+        sidecar.lock().await.child.as_ref().map(|c| c.pid)
+    }
+
+    /// PROC-7: a sidecar that dies is started again, `get_health`'s source
+    /// says so while it is down, and trust comes back with the new process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sidecar_that_dies_is_restarted() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let (resources, sidecar, policy) = supervised_fixture(&root);
+        let startup = tokio::sync::RwLock::new(SidecarStartup {
+            source: OllamaSource::Unavailable,
+            system_ollama_contention: false,
+        });
+        let sidecar = std::sync::Arc::new(sidecar);
+        let startup = std::sync::Arc::new(startup);
+        let task = {
+            let (sidecar, startup) = (sidecar.clone(), startup.clone());
+            tokio::spawn(async move { run_sidecar(&sidecar, &startup, &resources, policy).await })
+        };
+        let _abort = AbortOnDrop(task.abort_handle());
+
+        let up = eventually(Duration::from_secs(30), async || {
+            startup.read().await.source == OllamaSource::Sidecar
+        })
+        .await;
+        assert!(up, "the first start never came up");
+        let first = held_pid(&sidecar).await.expect("a child is held");
+        let _kill_first = KillGroupOnDrop(first as libc::pid_t);
+        unsafe { libc::kill(first as libc::pid_t, libc::SIGKILL) };
+
+        let reported_down = eventually(Duration::from_secs(30), async || {
+            startup.read().await.source == OllamaSource::Unavailable
+        })
+        .await;
+        let restarted = eventually(Duration::from_secs(30), async || {
+            matches!(held_pid(&sidecar).await, Some(pid) if pid != first) && is_trusted()
+        })
+        .await;
+        if let Some(pid) = held_pid(&sidecar).await {
+            let _kill_second = KillGroupOnDrop(pid as libc::pid_t);
+            sidecar.lock().await.stop().await;
+        }
+        assert!(reported_down, "the source still said sidecar after it died");
+        assert!(restarted, "the sidecar was not started again after it died");
+    }
+
+    /// Stacking guard (handoff 3, task 8): unloading the local models when
+    /// the key leaves (efficiency review item 5) is not a crash to PROC-7's
+    /// supervisor. The stand-in `serve` lists one loaded model and, on the
+    /// `keep_alive: 0` request, stops its runner child the way Ollama stops
+    /// `llama-server`. The same `serve` stays held, trusted and reported as
+    /// the source, and nothing is restarted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unloading_the_models_is_not_a_crash_to_the_supervisor() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let marker = root.path().join("unloaded");
+        let working = write_stub_server(root.path());
+        let script = std::fs::read_to_string(&working).unwrap();
+        let script = script
+            .replace(
+                "import os, sys\n",
+                "import os, sys, subprocess\nrunner = subprocess.Popen([\"sleep\", \"300\"])\n",
+            )
+            .replace(
+                "body = b'{\"models\":[]}'",
+                "body = b'{\"models\":[{\"name\":\"chat-model:8b\"}]}'",
+            )
+            .replace(
+                "    def log_message(self, *args):\n",
+                &format!(
+                    "    def do_POST(self):\n\
+                     \x20       length = int(self.headers.get(\"Content-Length\", \"0\"))\n\
+                     \x20       request = self.rfile.read(length)\n\
+                     \x20       if b'\"keep_alive\":0' in request.replace(b' ', b''):\n\
+                     \x20           runner.kill()\n\
+                     \x20           runner.wait()\n\
+                     \x20           open({marker:?}, \"w\").write(\"unloaded\")\n\
+                     \x20       body = b'{{\"done\":true}}'\n\
+                     \x20       self.send_response(200)\n\
+                     \x20       self.send_header(\"Content-Type\", \"application/json\")\n\
+                     \x20       self.send_header(\"Content-Length\", str(len(body)))\n\
+                     \x20       self.end_headers()\n\
+                     \x20       self.wfile.write(body)\n\
+                     \n\
+                     \x20   def log_message(self, *args):\n",
+                    marker = marker.display().to_string()
+                ),
+            );
+        std::fs::write(&working, script).unwrap();
+        let resources = root.path().join("resources");
+        staged_layout(&resources, &working, Some(0o755));
+        let sidecar = OllamaSidecar::with_ports(vec![free_port(), free_port()]);
+        let policy = SupervisePolicy {
+            poll_every: Duration::from_millis(50),
+            first_restart_wait: Duration::from_millis(50),
+            max_restart_wait: Duration::from_millis(200),
+            ..SupervisePolicy::default()
+        };
+        let startup = std::sync::Arc::new(tokio::sync::RwLock::new(SidecarStartup {
+            source: OllamaSource::Unavailable,
+            system_ollama_contention: false,
+        }));
+        let sidecar = std::sync::Arc::new(tokio::sync::Mutex::new(sidecar));
+        let task = {
+            let (sidecar, startup) = (sidecar.clone(), startup.clone());
+            tokio::spawn(async move { run_sidecar(&sidecar, &startup, &resources, policy).await })
+        };
+        let _abort = AbortOnDrop(task.abort_handle());
+        let up = eventually(Duration::from_secs(30), async || {
+            startup.read().await.source == OllamaSource::Sidecar
+        })
+        .await;
+        assert!(up, "the first start never came up");
+        let first = held_pid(&sidecar).await.expect("a child is held");
+        let _kill_first = KillGroupOnDrop(first as libc::pid_t);
+
+        let unloaded = crate::providers::ollama_client::OllamaClient::new()
+            .unload_loaded_models()
+            .await;
+        // Twenty liveness polls.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let held = held_pid(&sidecar).await;
+        let source_is_sidecar = startup.read().await.source == OllamaSource::Sidecar;
+        let trusted = is_trusted();
+        let finished = task.is_finished();
+        sidecar.lock().await.stop().await;
+
+        assert_eq!(
+            held,
+            Some(first),
+            "the sidecar was replaced after an unload"
+        );
+        assert!(source_is_sidecar, "the source said down after an unload");
+        assert!(trusted, "trust was withdrawn after an unload");
+        assert!(!finished, "the supervisor stopped after an unload");
+        assert_eq!(unloaded, 1, "the one loaded model was unloaded");
+        assert!(marker.exists(), "the stand-in never saw keep_alive 0");
+    }
+
+    /// PROC-7: restarts are bounded. A sidecar that keeps dying is given up
+    /// after the last restart, and stays down.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sidecar_that_keeps_dying_is_given_up_after_the_last_restart() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let (resources, sidecar, policy) = supervised_fixture(&root);
+        let startup = tokio::sync::RwLock::new(SidecarStartup {
+            source: OllamaSource::Unavailable,
+            system_ollama_contention: false,
+        });
+        let sidecar = std::sync::Arc::new(sidecar);
+        let task = {
+            let sidecar = sidecar.clone();
+            tokio::spawn(async move { run_sidecar(&sidecar, &startup, &resources, policy).await })
+        };
+        let _abort = AbortOnDrop(task.abort_handle());
+
+        let mut killed = Vec::new();
+        let gave_up = eventually(Duration::from_secs(90), async || {
+            if let Some(pid) = held_pid(&sidecar).await {
+                if !killed.contains(&pid) {
+                    killed.push(pid);
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                }
+            }
+            task.is_finished()
+        })
+        .await;
+        for &pid in &killed {
+            drop(KillGroupOnDrop(pid as libc::pid_t));
+        }
+        assert!(
+            gave_up,
+            "the supervisor never gave up (started {} times)",
+            killed.len()
+        );
+        assert_eq!(
+            killed.len() as u32,
+            1 + MAX_RESTARTS,
+            "one start and MAX_RESTARTS restarts"
+        );
+        assert!(!is_trusted());
+    }
+
+    /// PROC-7: after `stop()` (the window closing) nothing is restarted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stopped_sidecar_is_not_restarted() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let (resources, sidecar, policy) = supervised_fixture(&root);
+        let startup = std::sync::Arc::new(tokio::sync::RwLock::new(SidecarStartup {
+            source: OllamaSource::Unavailable,
+            system_ollama_contention: false,
+        }));
+        let sidecar = std::sync::Arc::new(sidecar);
+        let task = {
+            let (sidecar, startup) = (sidecar.clone(), startup.clone());
+            tokio::spawn(async move { run_sidecar(&sidecar, &startup, &resources, policy).await })
+        };
+        let _abort = AbortOnDrop(task.abort_handle());
+        let up = eventually(Duration::from_secs(30), async || {
+            startup.read().await.source == OllamaSource::Sidecar
+        })
+        .await;
+        assert!(up, "the first start never came up");
+        let first = held_pid(&sidecar).await.expect("a child is held");
+        let _kill_first = KillGroupOnDrop(first as libc::pid_t);
+
+        sidecar.lock().await.stop().await;
+
+        let finished = eventually(Duration::from_secs(30), async || task.is_finished()).await;
+        assert!(finished, "the supervisor kept running after stop()");
+        assert!(
+            held_pid(&sidecar).await.is_none(),
+            "a new sidecar was started after stop()"
+        );
+    }
+
+    /// PROC-7: a cold start slower than the readiness window gets one more
+    /// try with a longer window.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_slow_first_start_is_tried_again_with_a_longer_window() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        // The stand-in waits 1.5 s before it binds; the normal window here
+        // is one probe (0.5 s), the longer one the policy's default. Its
+        // interpreter is a copy of python3 named `qr-ollama`, so the timed-out
+        // first child is provably QR's own and is stopped like the real
+        // binary would be, rather than binding the port later.
+        let working = write_stub_server(root.path());
+        let bin = root.path().join("interpreter");
+        std::fs::create_dir_all(&bin).unwrap();
+        let interpreter = named_copy(&bin, "/usr/bin/python3", "qr-ollama");
+        let script = std::fs::read_to_string(&working).unwrap();
+        std::fs::write(
+            &working,
+            script
+                .replace(
+                    "#!/usr/bin/env python3",
+                    &format!("#!{}", interpreter.display()),
+                )
+                .replace("host, port =", "import time\ntime.sleep(1.5)\nhost, port ="),
+        )
+        .unwrap();
+        let resources = root.path().join("resources");
+        staged_layout(&resources, &working, Some(0o755));
+        let sidecar = tokio::sync::Mutex::new(
+            OllamaSidecar::with_ports(vec![free_port()]).with_ready_probes(1),
+        );
+        let startup = tokio::sync::RwLock::new(SidecarStartup {
+            source: OllamaSource::Unavailable,
+            system_ollama_contention: false,
+        });
+        let policy = SupervisePolicy {
+            poll_every: Duration::from_millis(50),
+            ..SupervisePolicy::default()
+        };
+        let sidecar = std::sync::Arc::new(sidecar);
+        let startup = std::sync::Arc::new(startup);
+        let task = {
+            let (sidecar, startup) = (sidecar.clone(), startup.clone());
+            tokio::spawn(async move { run_sidecar(&sidecar, &startup, &resources, policy).await })
+        };
+        let _abort = AbortOnDrop(task.abort_handle());
+
+        let up = eventually(Duration::from_secs(30), async || {
+            startup.read().await.source == OllamaSource::Sidecar
+        })
+        .await;
+        if let Some(pid) = held_pid(&sidecar).await {
+            let _kill = KillGroupOnDrop(pid as libc::pid_t);
+            sidecar.lock().await.stop().await;
+        }
+        assert!(up, "a slow first start was not tried again");
+    }
+
+    struct AbortOnDrop(tokio::task::AbortHandle);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
     }
 
     // -- port fallback (items.id=668) ------------------------------------------

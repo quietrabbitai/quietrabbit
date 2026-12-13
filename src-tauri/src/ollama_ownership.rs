@@ -31,8 +31,8 @@
 //!   (exe name, `OLLAMA_MODELS` equal to `models_dir` in its environment) and
 //!   orphaned ([`is_orphaned`]); otherwise not touched.
 //! - leader gone: the group is headless. This is the shape an abrupt stop
-//!   leaves, because `PR_SET_PDEATHSIG` is armed on `serve` only, so its
-//!   runner outlives it. Whatever members the group still has are handed to
+//!   can leave: `PR_SET_PDEATHSIG` (SIGTERM) is armed on `serve` only, so a
+//!   runner outlives it if `serve` does not stop it on the way out. Whatever members the group still has are handed to
 //!   [`kill_process_group`], which signals only the provable ones.
 //!
 //! # Residual risk (documented, accepted)
@@ -56,6 +56,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -198,8 +199,8 @@ pub struct GroupKill {
 ///
 /// `pgid` must be a group QR recorded or spawned itself; this function does
 /// not know that, so every caller is one of: the reclaim of a recorded group,
-/// `stop()`/`liveness_tick` of the child QR holds, or the cleanup of a start
-/// attempt that failed.
+/// `stop()`/`liveness_tick` of the child QR holds, the cleanup of a start
+/// attempt that failed, or the forced exit's live group.
 ///
 /// Refuses to signal process group 1 (init) or this process's own group
 /// outright. Beyond that: enumerates every live member of `pgid` and
@@ -211,57 +212,100 @@ pub struct GroupKill {
 /// groupkilled; only the individually-proven members are signalled, one pid
 /// at a time, and everything else in that group is left alone.
 pub async fn kill_process_group(pgid: libc::pid_t) -> GroupKill {
-    let own_pgid = unsafe { libc::getpgid(0) };
-    if pgid <= 1 || pgid == own_pgid {
-        log::warn!(
-            "ollama_ownership: refusing to signal process group {pgid} (own group {own_pgid})"
-        );
+    let Some(mut sent) = TermSent::send(pgid) else {
         return GroupKill::default();
+    };
+    tokio::time::sleep(TERM_GRACE).await;
+    if let Some(done) = sent.kill_survivors() {
+        return done;
     }
+    tokio::time::sleep(KILL_GRACE).await;
+    sent.outcome()
+}
 
-    let mut sys = snapshot();
-    let members = group_members(pgid, &sys);
-    if members.is_empty() {
+/// [`kill_process_group`] for a thread that has no runtime: the forced exit
+/// path (PROC-4). Same checks, same waits, blocking.
+pub fn kill_process_group_blocking(pgid: libc::pid_t) -> GroupKill {
+    let Some(mut sent) = TermSent::send(pgid) else {
         return GroupKill::default();
+    };
+    std::thread::sleep(TERM_GRACE);
+    if let Some(done) = sent.kill_survivors() {
+        return done;
     }
-    let proven: Vec<Pid> = members
-        .iter()
-        .copied()
-        .filter(|&pid| member_exe_ok(pid, &sys))
-        .collect();
-    if proven.is_empty() {
-        log::warn!(
-            "ollama_ownership: process group {pgid} has {} live member(s), none provably \
-             QR's own -- nothing signalled",
-            members.len()
-        );
-        return GroupKill::default();
-    }
+    std::thread::sleep(KILL_GRACE);
+    sent.outcome()
+}
 
-    if proven.len() == members.len() {
-        log::info!("ollama_ownership: SIGTERM to process group {pgid}");
-        unsafe {
-            libc::kill(-pgid, libc::SIGTERM);
+/// How long the SIGTERM'd members get before SIGKILL, and how long after it.
+const TERM_GRACE: Duration = Duration::from_millis(1500);
+const KILL_GRACE: Duration = Duration::from_millis(300);
+
+/// A group that was sent SIGTERM: its provable members, for the checks after.
+struct TermSent {
+    pgid: libc::pid_t,
+    proven: Vec<Pid>,
+    sys: System,
+}
+
+impl TermSent {
+    /// SIGTERM to the group, or to its provable members only. `None` when
+    /// nothing was signalled.
+    fn send(pgid: libc::pid_t) -> Option<Self> {
+        let own_pgid = unsafe { libc::getpgid(0) };
+        if pgid <= 1 || pgid == own_pgid {
+            log::warn!(
+                "ollama_ownership: refusing to signal process group {pgid} (own group {own_pgid})"
+            );
+            return None;
         }
-    } else {
-        log::warn!(
-            "ollama_ownership: process group {pgid} has {} member(s) not provably QR's own -- \
-             signaling only the {} proven member(s) individually, never the group",
-            members.len() - proven.len(),
-            proven.len()
-        );
-        for &pid in &proven {
+
+        let sys = snapshot();
+        let members = group_members(pgid, &sys);
+        if members.is_empty() {
+            return None;
+        }
+        let proven: Vec<Pid> = members
+            .iter()
+            .copied()
+            .filter(|&pid| member_exe_ok(pid, &sys))
+            .collect();
+        if proven.is_empty() {
+            log::warn!(
+                "ollama_ownership: process group {pgid} has {} live member(s), none provably \
+                 QR's own -- nothing signalled",
+                members.len()
+            );
+            return None;
+        }
+
+        if proven.len() == members.len() {
+            log::info!("ollama_ownership: SIGTERM to process group {pgid}");
             unsafe {
-                libc::kill(pid.as_u32() as libc::pid_t, libc::SIGTERM);
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        } else {
+            log::warn!(
+                "ollama_ownership: process group {pgid} has {} member(s) not provably QR's own -- \
+                 signaling only the {} proven member(s) individually, never the group",
+                members.len() - proven.len(),
+                proven.len()
+            );
+            for &pid in &proven {
+                unsafe {
+                    libc::kill(pid.as_u32() as libc::pid_t, libc::SIGTERM);
+                }
             }
         }
+        Some(Self { pgid, proven, sys })
     }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    // Still in the group, still alive, still provable: a pid recycled in the
-    // meantime fails one of the three.
-    let still_there = |sys: &System| -> Vec<Pid> {
-        proven
+    /// Still in the group, still alive, still provable: a pid recycled in the
+    /// meantime fails one of the three.
+    fn still_there(&mut self) -> Vec<Pid> {
+        refresh(&mut self.sys);
+        let (pgid, sys) = (self.pgid, &self.sys);
+        self.proven
             .iter()
             .copied()
             .filter(|&pid| {
@@ -271,30 +315,60 @@ pub async fn kill_process_group(pgid: libc::pid_t) -> GroupKill {
                     && member_exe_ok(pid, sys)
             })
             .collect()
-    };
-    refresh(&mut sys);
-    let survivors = still_there(&sys);
-    if survivors.is_empty() {
-        return GroupKill {
-            signalled: proven.len(),
-            survivors: 0,
-        };
     }
-    log::warn!(
-        "ollama_ownership: {} proven process(es) survived SIGTERM, sending SIGKILL",
-        survivors.len()
-    );
-    for &pid in &survivors {
-        unsafe {
-            libc::kill(pid.as_u32() as libc::pid_t, libc::SIGKILL);
+
+    /// After the SIGTERM grace: done when nothing survived, otherwise SIGKILL
+    /// to the survivors and `None` (wait, then [`TermSent::outcome`]).
+    fn kill_survivors(&mut self) -> Option<GroupKill> {
+        let survivors = self.still_there();
+        if survivors.is_empty() {
+            return Some(GroupKill {
+                signalled: self.proven.len(),
+                survivors: 0,
+            });
+        }
+        log::warn!(
+            "ollama_ownership: {} proven process(es) survived SIGTERM, sending SIGKILL",
+            survivors.len()
+        );
+        for &pid in &survivors {
+            unsafe {
+                libc::kill(pid.as_u32() as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        None
+    }
+
+    fn outcome(&mut self) -> GroupKill {
+        GroupKill {
+            signalled: self.proven.len(),
+            survivors: self.still_there().len(),
         }
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    refresh(&mut sys);
-    GroupKill {
-        signalled: proven.len(),
-        survivors: still_there(&sys).len(),
+}
+
+// ---------------------------------------------------------------------------
+// The live group, for the forced exit (PROC-4)
+// ---------------------------------------------------------------------------
+
+/// The process group of the sidecar this QR spawned last, published by
+/// [`record_spawn`] and cleared by [`remove_record`]; 0 when none. Read by the
+/// forced exit path, which has no access to the sidecar manager's lock.
+static LIVE_GROUP: AtomicI32 = AtomicI32::new(0);
+
+/// Stops the live sidecar group, runner included, when the exit cleanup
+/// hung (`exit_deadline`). Blocking; signals provable members only.
+pub fn stop_live_group_before_exit() {
+    let pgid = LIVE_GROUP.swap(0, Ordering::SeqCst);
+    if pgid == 0 {
+        return;
     }
+    let outcome = kill_process_group_blocking(pgid);
+    log::info!(
+        "ollama_ownership: forced exit stopped sidecar group {pgid}: signalled {}, still running {}",
+        outcome.signalled,
+        outcome.survivors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -382,9 +456,11 @@ fn write_records(records: &[PidfileRecord]) {
 }
 
 /// Records the sidecar group just spawned. Called right after the spawn and
-/// before readiness. Best-effort: a failure only means this group cannot be
+/// before readiness. Also publishes it as the live group for the forced exit.
+/// Best-effort: a failure only means this group cannot be
 /// reclaimed by the next start, not a reason to fail the startup.
 pub fn record_spawn(pid: u32, pgid: libc::pid_t) {
+    LIVE_GROUP.store(pgid, Ordering::SeqCst);
     let owner_pid = std::process::id();
     let (Some(start_time), Some(owner_start_time)) = (start_time_of(pid), start_time_of(owner_pid))
     else {
@@ -407,6 +483,8 @@ pub fn record_spawn(pid: u32, pgid: libc::pid_t) {
 
 /// Drops the record of the group led by `pid`, if any.
 pub fn remove_record(pid: u32) {
+    // The leader is the group leader (`process_group(0)`): pid == pgid.
+    let _ = LIVE_GROUP.compare_exchange(pid as libc::pid_t, 0, Ordering::SeqCst, Ordering::SeqCst);
     let mut records = read_records();
     let before = records.len();
     records.retain(|r| r.pid != pid);

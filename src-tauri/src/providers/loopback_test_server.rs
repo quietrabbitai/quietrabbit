@@ -79,9 +79,15 @@ impl Canned {
 
     /// A 200 `text/event-stream` response played step by step as chunks.
     pub fn sse(steps: Vec<StreamStep>) -> Self {
+        Self::chunked(200, "text/event-stream", steps)
+    }
+
+    /// A chunked response of any content type played step by step, for a
+    /// whole-body reply that arrives slowly.
+    pub fn chunked(status: u16, content_type: &str, steps: Vec<StreamStep>) -> Self {
         Self {
-            status: 200,
-            headers: vec![("Content-Type".to_owned(), "text/event-stream".to_owned())],
+            status,
+            headers: vec![("Content-Type".to_owned(), content_type.to_owned())],
             body: Vec::new(),
             delay: Duration::ZERO,
             stream: Some(steps),
@@ -195,6 +201,10 @@ impl LoopbackServer {
         tokio::time::timeout(within, self.request_seen.notified())
             .await
             .is_ok()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     /// `http://127.0.0.1:<port>`

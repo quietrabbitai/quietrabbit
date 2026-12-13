@@ -99,10 +99,18 @@ pub async fn get_health(
     key_registry: tauri::State<'_, KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<HealthResponse, String> {
-    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    // G4-1: the writer lease covers only the read that needs the account's
+    // key. The privacy filter's first load (1.6 GB, on the blocking pool) and
+    // the local AI check run outside it, so they never hold up a key change
+    // or a logout. With no account unlocked there is no lease and nothing to
+    // read: get_health stays callable before login.
+    let qr_hosted_configured = match crate::auth::writer_gate::command(&key_registry).await {
+        Ok(_lease) => qr_hosted_is_configured(&pool, &key_registry).await?,
+        Err(crate::auth::writer_gate::GateError::NotLoggedIn) => false,
+        Err(e) => return Err(e.into()),
+    };
     let ollama = client.check_health().await;
     let startup = sidecar_startup.read().await.clone();
-    let qr_hosted_configured = qr_hosted_is_configured(&pool, &key_registry).await?;
     let privacy_filter = privacy_filter::status().await;
 
     Ok(HealthResponse {
@@ -401,6 +409,60 @@ mod tests {
             saved_root,
             pool,
         }
+    }
+
+    // -- G4-1: get_health and the writer lease --------------------------------
+
+    /// get_health must stay callable before login (see HealthResponse): the
+    /// health of the local AI and of the privacy check needs no account.
+    #[tokio::test]
+    async fn get_health_answers_before_login() {
+        let _lock = ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+        let pool = sqlx::SqlitePool::connect_lazy_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"),
+        );
+        let app = mock_app_with_registry(pool);
+        app.manage(OllamaClient::new());
+        app.manage(RwLock::new(SidecarStartup {
+            source: crate::ollama_sidecar::OllamaSource::Unavailable,
+            system_ollama_contention: false,
+        }));
+        let health = get_health(app.state(), app.state(), app.state(), app.state())
+            .await
+            .expect("get_health must answer with no account unlocked");
+        assert!(!health.qr_hosted_configured);
+    }
+
+    /// G4-1: the first get_health loads the privacy filter (1.6 GB) and can
+    /// take many seconds; a writer lease held across that load holds up a
+    /// key rotation or a logout for as long. The lease may cover only the
+    /// read that needs the account's key, so get_health takes none at the
+    /// level of the whole function.
+    #[test]
+    fn get_health_holds_no_lease_across_the_filter_load() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/system.rs"),
+        )
+        .unwrap();
+        let start = text.find("pub async fn get_health(").unwrap();
+        let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+        let filter_at = body
+            .find("privacy_filter::status()")
+            .expect("get_health reads the privacy filter status");
+        for line in body.lines() {
+            assert!(
+                !(line.starts_with("    let ") && line.contains("lease")),
+                "get_health binds a lease for the whole call: {line}"
+            );
+        }
+        let lease_at = body
+            .find("writer_gate::command(")
+            .expect("get_health still leases the key read");
+        assert!(
+            lease_at < filter_at,
+            "the lease is taken and dropped before the filter load"
+        );
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ impl DisclosureLogWriteError {
         Self {
             plain_language: "Quiet Rabbit couldn't record your privacy preferences \
                              before sending data to an external service. \
-                             Your data was not sent. [Try again] [Get help]"
+                             Your data was not sent. Please try again."
                 .to_string(),
             source: Some(Box::new(source)),
         }

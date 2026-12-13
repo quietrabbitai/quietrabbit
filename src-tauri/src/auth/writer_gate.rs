@@ -190,6 +190,9 @@ struct UserState {
     /// The (persona, Focus) each visible run lease belongs to, by lease id
     /// (items.id=891). Bound by `WriterLease::bind_focus`, removed with the lease.
     foci: BTreeMap<u64, (String, String)>,
+    /// Paid-call tokens of the visible leases, by lease id (handoff 4 task 14).
+    /// Tripped by an explicit sign-out (`stop_paid_calls`).
+    paids: BTreeMap<u64, CancellationToken>,
 }
 
 impl UserState {
@@ -228,6 +231,10 @@ pub struct WriterLease {
     user_id: String,
     kind: Kind,
     stop: CancellationToken,
+    /// A child of `stop` (handoff 4 task 14): tripped by `stop` and also by an
+    /// explicit sign-out, which must stop further paid hosted calls (an API
+    /// Chat stream included) without ending the run's other work.
+    paid: CancellationToken,
 }
 
 impl WriterLease {
@@ -241,6 +248,15 @@ impl WriterLease {
     /// visible leases are ever cancelled.
     pub fn stop_token(&self) -> &CancellationToken {
         &self.stop
+    }
+
+    /// Tripped when this work must make no further paid hosted call: by
+    /// `stop_token` (a rotation's stop, a cancel) and by an explicit sign-out
+    /// (`stop_paid_calls`). An idle or ceiling lock does not trip it, so an
+    /// approved run finishes. The executor refuses a hosted call once it is
+    /// tripped, and an API Chat stream is its child.
+    pub fn paid_stop_token(&self) -> &CancellationToken {
+        &self.paid
     }
 
     /// Record that this lease carries Focus run `run_id`, so a user cancel can
@@ -280,6 +296,7 @@ impl Drop for WriterLease {
                 let slot = u.counts.slot(self.kind);
                 *slot = slot.saturating_sub(1);
                 u.stops.remove(&self.id);
+                u.paids.remove(&self.id);
                 u.epochs.remove(&self.id);
                 u.runs.remove(&self.id);
                 u.foci.remove(&self.id);
@@ -325,8 +342,10 @@ pub fn acquire(user_id: &str, kind: Kind) -> Result<WriterLease, GateError> {
         }
         *u.counts.slot(kind) += 1;
         let stop = CancellationToken::new();
+        let paid = stop.child_token();
         if kind.is_visible_work() {
             u.stops.insert(id, stop.clone());
+            u.paids.insert(id, paid.clone());
         }
         if let Some(epoch) = epoch {
             u.epochs.insert(id, epoch);
@@ -336,6 +355,7 @@ pub fn acquire(user_id: &str, kind: Kind) -> Result<WriterLease, GateError> {
             user_id: user_id.to_owned(),
             kind,
             stop,
+            paid,
         }
     };
     // Registered; now look at the flag again (see above). Dropping `lease`
@@ -370,6 +390,23 @@ pub fn request_stop_for_run(user_id: &str, run_id: &str) -> usize {
         }
     }
     tripped
+}
+
+/// An explicit sign-out (handoff 4 task 14): trip the paid-call token of every
+/// live visible lease of `user_id`, so no chat reply or Focus run of that user
+/// makes a further paid hosted call and every API Chat stream of theirs ends
+/// (keeping what was shown). The runs' own stop tokens are left alone: a reply
+/// already received still saves and local work carries on. Leases taken after
+/// this call are not affected. Returns how many tokens it tripped.
+pub fn stop_paid_calls(user_id: &str) -> usize {
+    let g = gate();
+    let Some(u) = g.users.get(user_id) else {
+        return 0;
+    };
+    for token in u.paids.values() {
+        token.cancel();
+    }
+    u.paids.len()
 }
 
 /// The visible run leases of `user_id` bound to this Persona and Focus
@@ -1177,6 +1214,29 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_out_stops_paid_calls_of_that_users_visible_work_only() {
+        let u = "gate-sign-out";
+        let reply = acquire(u, Kind::Reply).unwrap();
+        let run = acquire(u, Kind::FocusRun).unwrap();
+        let cmd = acquire(u, Kind::Command).unwrap();
+        let other = acquire("gate-sign-out-other", Kind::FocusRun).unwrap();
+        assert_eq!(stop_paid_calls(u), 2);
+        assert!(reply.paid_stop_token().is_cancelled());
+        assert!(run.paid_stop_token().is_cancelled());
+        assert!(!cmd.paid_stop_token().is_cancelled());
+        assert!(!other.paid_stop_token().is_cancelled());
+        // The runs themselves are not stopped.
+        assert!(!reply.stop_token().is_cancelled() && !run.stop_token().is_cancelled());
+        // Work started after the sign-out is not affected.
+        let later = acquire(u, Kind::FocusRun).unwrap();
+        assert!(!later.paid_stop_token().is_cancelled());
+        // A stop (rotation, cancel) also stops paid calls.
+        later.bind_run("run-later");
+        assert_eq!(request_stop_for_run(u, "run-later"), 1);
+        assert!(later.paid_stop_token().is_cancelled());
+    }
+
+    #[test]
     fn request_stop_trips_visible_leases_only() {
         let u = "gate-stop";
         let reply = acquire(u, Kind::Reply).unwrap();
@@ -1352,7 +1412,6 @@ mod tests {
     /// scan, so its tasks are pinned by name.
     const MAIN_TASKS: &[(&str, &str)] = &[
         ("ollama_detection", "no database"),
-        ("ollama_liveness_watch", "no database"),
         (
             "group_persona_sync_sweep",
             "takes a Sweep lease for the tick; the persona-share sweeps take their own",
