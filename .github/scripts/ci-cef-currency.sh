@@ -7,6 +7,10 @@
 # notifies nobody; the report is also printed to the log and, in Actions, to
 # the step summary, so whoever owns the cadence (decisions.id=935) has to look.
 #
+# This is a reminder only. The blocking check is
+# scripts/cef/check_chromium_currency.py (items.id=1037), which the same
+# workflow and the release workflow run.
+#
 # Pinned version: the `cef` package in src-tauri/Cargo.lock (the resolved pin,
 # not the Cargo.toml requirement). Release date: `created_at` of that version
 # in crates.io's `cef` listing (one request; the CEF builds index has no dates).

@@ -208,6 +208,8 @@ jobs:
               python3 scripts/release/repack_appimage.py --self-test --work-dir "$WORK/selftest-repack-appimage"
             fi
             python3 scripts/cef/check_package.py --self-test --work-dir "$WORK/selftest-cef"
+            python3 scripts/cef/fetch_cef.py --self-test --work-dir "$WORK/selftest-fetch-cef"
+            python3 scripts/cef/check_chromium_currency.py --self-test
             python3 scripts/ggml/check_package.py --self-test --work-dir "$WORK/selftest-ggml"
             python3 scripts/release/path_remap.py --self-test
             python3 scripts/release/check_build_paths.py --self-test --require-bsdtar \
@@ -221,6 +223,16 @@ jobs:
       - name: Check the pinned OpenSSL is the newest 3.5.x
         if: matrix.leg != 'tests'
         run: python3 scripts/release/check_openssl_current.py 2>&1 | tee "$REPORTS/check-openssl.txt"
+
+      # items.id=1037 (Duet audit M-12): component updates are off, so a CEF bump
+      # is the app's only route to Chromium fixes. A Chrome release with
+      # security fixes the pinned Chromium lacks (its own milestone, or a later
+      # one once Google stops patching it) stops the job once it is 56 days
+      # old, or 7 days old when Google says a fix is exploited in the wild.
+      # Needs chromereleases.googleblog.com; it fails closed.
+      - name: Check the pinned Chromium has the current security fixes
+        if: matrix.leg != 'tests'
+        run: python3 scripts/cef/check_chromium_currency.py 2>&1 | tee "$REPORTS/check-chromium.txt"
 
       - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-29
@@ -283,6 +295,14 @@ jobs:
 
       - name: Stage the pinned Ollama
         run: python3 scripts/ollama/stage_ollama.py
+
+      # items.id=1037 (Duet audit M-11): the shipped CEF is the archive whose
+      # SHA-256 is pinned in scripts/cef/cef-archive-pin.txt. With
+      # QR_REQUIRE_PINNED_CEF=1, build.rs refuses any other CEF folder.
+      - name: Fetch the pinned CEF and check its SHA-256
+        run: |
+          python3 scripts/cef/fetch_cef.py --dest "$WORK/cef" 2>&1 | tee "$REPORTS/fetch-cef.txt"
+          echo "QR_REQUIRE_PINNED_CEF=1" >> "$GITHUB_ENV"
 
       - name: Install frontend dependencies
         working-directory: frontend
