@@ -1,0 +1,4 @@
+# Git Bash on Windows cannot run a script with CRLF line endings, and the
+# recipe runs there (items.id=1046).
+*.sh text eol=lf
+*.asc text eol=lf
