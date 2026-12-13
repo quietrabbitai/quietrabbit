@@ -43,6 +43,8 @@ impl ScratchDir {
         let p = std::env::temp_dir().join(format!("qr-focus-dev-{}-{nanos}", std::process::id()));
         // Created with mode 0700 (owner only) and never recursively: an existing path is an
         // error, so the tool cannot adopt a directory someone else made.
+        // Only the unix mode call below needs `mut` (items.id=798).
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);

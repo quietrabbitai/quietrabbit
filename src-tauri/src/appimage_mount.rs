@@ -173,6 +173,7 @@ pub fn tool_dirs(path: Option<&std::ffi::OsStr>, appdir: &Path) -> Vec<PathBuf> 
 }
 
 /// `fusermount3`, else `fusermount`, the first executable file found in `dirs`.
+#[cfg(unix)]
 fn find_tool(dirs: &[PathBuf]) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     for name in ["fusermount3", "fusermount"] {
@@ -185,6 +186,14 @@ fn find_tool(dirs: &[PathBuf]) -> Option<PathBuf> {
             }
         }
     }
+    None
+}
+
+/// AppImage is Linux only, so other targets have no FUSE unmount tool to find
+/// (items.id=798). `detach_before_exit` already stops earlier there,
+/// because no /proc/self/exe or FUSE mount exists.
+#[cfg(not(unix))]
+fn find_tool(_dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
@@ -221,7 +230,7 @@ fn run_unmount(tool: &Path, mount: &Path, wait: Duration) -> Outcome {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

@@ -27,6 +27,7 @@ use std::io;
 
 /// Sets RLIMIT_CORE to 0 (soft and hard) for this process and every process it
 /// starts afterwards.
+#[cfg(unix)]
 pub fn disable_core_dumps() -> io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: 0,
@@ -38,6 +39,14 @@ pub fn disable_core_dumps() -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Windows has no RLIMIT_CORE and writes no core file, so there is nothing to
+/// turn off. Crash dumps from Windows Error Reporting are a separate setting,
+/// not handled here (items.id=798).
+#[cfg(not(unix))]
+pub fn disable_core_dumps() -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

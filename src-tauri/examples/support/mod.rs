@@ -135,7 +135,12 @@ pub async fn start_sidecar(
     fs::create_dir_all(&scratch_root).expect("scratch data root");
     let link = scratch_root.join("ollama_models");
     if link.symlink_metadata().is_err() {
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&real_models, &link).expect("symlink ollama_models");
+        // Compiles on Windows (items.id=798); a directory link there may
+        // need Developer Mode or an elevated shell.
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&real_models, &link).expect("symlink ollama_models");
     }
     set_data_root(scratch_root.clone());
     // QR's own bundled Ollama, from where scripts/ollama/stage_ollama.py stages
