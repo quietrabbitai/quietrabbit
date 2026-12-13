@@ -351,6 +351,12 @@ glow = "0.16"
 # app's own GL_DRAW_FRAMEBUFFER_BINDING capture/rebind calls elsewhere.
 glow-for-wgpu-hal = { package = "glow", version = "0.17" }
 
+# Windows free space for key rotation and the Privacy Filter install
+# (items.id=798, review AUTH-1): GetDiskFreeSpaceExW. The exact version is
+# already in Cargo.lock through other crates. MIT OR Apache-2.0.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
