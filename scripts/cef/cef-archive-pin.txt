@@ -1,0 +1,26 @@
+# The CEF archive the build uses, pinned by SHA-256 (items.id=1037, Duet audit M-11).
+#
+# cef-dll-sys downloads CEF from the CDN and checks it only against the CDN's own
+# SHA-1 index. scripts/cef/fetch_cef.py checks the archive against the SHA-256
+# here instead, unpacks it under CEF_PATH so the build never downloads, and
+# build.rs refuses any other CEF folder when QR_REQUIRE_PINNED_CEF=1.
+#
+# Bump together with `cef` and `cef-dll-sys` in src-tauri/Cargo.toml: fetch_cef.py
+# fails while cef_dll_sys differs from the version in src-tauri/Cargo.lock. For a
+# new version, take file and sha1 from the CDN index
+# (https://cef-builds.spotifycdn.com/index.json, the "minimal" linux64 file for the
+# version), download it, check its SHA-1 matches the index, and record its
+# SHA-256 and the chromium version from the file name.
+#
+# Recorded 2026-12-13 for cef-dll-sys 158.1.1+158.0.7 (items.id=1049 bumped CEF),
+# from two separate downloads made by cef-dll-sys's own build script: both matched
+# the CDN index SHA-1 below and each other's SHA-256.
+# Linux x86_64 only: it is the only target CI and the release workflow build.
+
+cef_dll_sys = 158.1.1+158.0.7
+target = x86_64-unknown-linux-gnu
+cef_dir = cef_linux_x86_64
+file = cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2
+sha1 = 8254a68ce46a6eff19c76ad964dcab5f5d50b02d
+sha256 = c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085
+chromium = 158.0.8127.108
