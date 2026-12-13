@@ -10,6 +10,8 @@
 #   build_sqlcipher.sh --static <new or empty prefix directory>
 #       The pinned OpenSSL, built static, then SQLCipher with FTS5 as
 #       lib/libsqlcipher.a compiled against it. No shared library of either.
+#       On Windows (Git Bash inside an MSVC x64 environment) the same pins give
+#       lib/sqlcipher.lib and openssl/lib/libcrypto.lib (items.id=1046).
 #   build_sqlcipher.sh --print-openssl-version
 #       For scripts/release/check_openssl_current.py.
 #   build_sqlcipher.sh --verify-openssl <tarball> <signature>
@@ -27,7 +29,14 @@
 #
 # Needs git, a C compiler, make, pkg-config; --shared also the OpenSSL headers;
 # --static also perl, curl, gpg and readelf.
+# --static on Windows needs git, cl, lib, nmake and dumpbin, a Windows Perl,
+# curl and gpg, and fetches the pinned NASM. No --shared there.
 set -euo pipefail
+
+case "$(uname -s)" in
+MINGW* | MSYS*) WINDOWS=1 ;;
+*) WINDOWS= ;;
+esac
 
 # THE PIN for CI and release builds (decisions.id=995; 4.21.0 is SQLite 3.54.1).
 # A development machine may be older and need not match: SQL must run on both,
@@ -68,7 +77,13 @@ OPENSSL_KEY_FILE=$(cd "$(dirname "$0")" && pwd)/openssl-release-key.asc
 # behaves (OPENSSL_CONF in the environment still does). The files are staged
 # with DESTDIR, so no build machine path is compiled in as a place to look.
 # HTTPS certificates do not come from here: native-tls finds the system's.
+#
+# Windows (items.id=1046) has no such directory at the top of a drive: any user
+# can normally create C:\nonexistent and put an openssl.cnf there. Only an
+# administrator can create a folder in Program Files. Registry lookups need
+# -DOSSL_WINCTX, which is not passed; the probe checks that and each path.
 OPENSSL_PREFIX=/nonexistent/quietrabbit-openssl
+[ -z "$WINDOWS" ] || OPENSSL_PREFIX='C:/Program Files/QuietRabbit-nonexistent/openssl'
 OPENSSL_DIR_COMPILED=$OPENSSL_PREFIX/ssl
 OPENSSL_CONFIGURE=(no-shared no-module no-tests
   "--prefix=$OPENSSL_PREFIX" "--openssldir=$OPENSSL_DIR_COMPILED" --libdir=lib)
@@ -81,13 +96,45 @@ OPENSSL_CONFIGURE=(no-shared no-module no-tests
 # still requires SQLITE_EXTRA_INIT beside it.
 SQLCIPHER_CONFIGURE=(--with-tempstore=yes --fts3 --fts4 --fts5 --rtree --update-limit
   --column-metadata --disable-tcl)
-SQLCIPHER_CFLAGS="-fno-strict-aliasing -DSQLITE_HAS_CODEC \
-  -DSQLITE_EXTRA_INIT=sqlcipher_extra_init \
-  -DSQLITE_EXTRA_INIT_MUTEXED=sqlcipher_extra_init \
-  -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown \
-  -DSQLITE_SECURE_DELETE -DSQLITE_ENABLE_UNLOCK_NOTIFY \
-  -DSQLITE_SOUNDEX=1 -DSQLITE_OMIT_LOOKASIDE=1 \
-  -DSQLITE_MAX_SCHEMA_RETRY=25 -DHAVE_USLEEP=1"
+SQLCIPHER_DEFINES=(
+  SQLITE_HAS_CODEC
+  SQLITE_EXTRA_INIT=sqlcipher_extra_init
+  SQLITE_EXTRA_INIT_MUTEXED=sqlcipher_extra_init
+  SQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown
+  SQLITE_SECURE_DELETE
+  SQLITE_ENABLE_UNLOCK_NOTIFY
+  SQLITE_SOUNDEX=1
+  SQLITE_OMIT_LOOKASIDE=1
+  SQLITE_MAX_SCHEMA_RETRY=25
+  HAVE_USLEEP=1
+)
+SQLCIPHER_CFLAGS="-fno-strict-aliasing$(printf ' -D%s' "${SQLCIPHER_DEFINES[@]}")"
+
+# Windows has no ./configure, so what SQLCIPHER_CONFIGURE adds on Linux is
+# named here, as the release job's compile line shows it (run 47987892452).
+# Change the two together.
+SQLCIPHER_CONFIGURED_DEFINES=(
+  SQLITE_TEMP_STORE=2
+  SQLITE_THREADSAFE=1
+  SQLITE_ENABLE_COLUMN_METADATA
+  SQLITE_ENABLE_FTS3
+  SQLITE_ENABLE_FTS4
+  SQLITE_ENABLE_FTS5
+  SQLITE_ENABLE_RTREE
+  SQLITE_ENABLE_UPDATE_DELETE_LIMIT
+  SQLITE_ENABLE_MATH_FUNCTIONS
+  SQLITE_ENABLE_PERCENTILE
+)
+
+# -- Windows only (items.id=1046) --------------------------------------------
+# NASM assembles OpenSSL there. nasm.us publishes no checksum or signature, so
+# this hash is trusted on first use (computed 2026-12-13 on a GitHub runner).
+NASM_VERSION=3.02
+NASM_SHA256=161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7
+NASM_URL=https://www.nasm.us/pub/nasm/releasebuilds/$NASM_VERSION/win64/nasm-$NASM_VERSION-win64.zip
+# What a static libcrypto needs from Windows. build_gate::windows_crypto_link_lines
+# names the same libraries for the app; tests/build_gate.rs compares them.
+WINDOWS_CRYPTO_LIBS=(ws2_32 gdi32 advapi32 crypt32 user32)
 
 die() {
   echo "error: $*" >&2
@@ -272,6 +319,10 @@ build_openssl() {
   verify_signature "$tarball" "$signature" "$OPENSSL_KEY_FILE" "$OPENSSL_KEY_FINGERPRINT" "$work"
   mkdir "$work/openssl"
   tar -xzf "$tarball" -C "$work/openssl" --strip-components=1
+  if [ -n "$WINDOWS" ]; then
+    build_openssl_windows
+    return
+  fi
   (
     cd "$work/openssl"
     ./Configure "${OPENSSL_CONFIGURE[@]}"
@@ -291,18 +342,135 @@ build_openssl() {
   echo "OpenSSL $OPENSSL_VERSION ($OPENSSL_SHA256) built static"
 }
 
+# A Windows program given an argument that starts with / would otherwise get
+# it rewritten as a path.
+native() {
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$@"
+}
+
+# Git's own perl is first on Git Bash's PATH and cannot build for MSVC.
+windows_perl() {
+  local candidate
+  while read -r candidate; do
+    if [ "$("$candidate" -e 'print $^O' 2>/dev/null)" = MSWin32 ]; then
+      echo "$candidate"
+      return
+    fi
+  done < <(type -aP perl)
+  die "no Windows Perl (Strawberry Perl) on PATH"
+}
+
+fetch_nasm() {
+  local zip="$work/nasm.zip" exe
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$zip" "$NASM_URL"
+  # Before anything in it is unpacked or run.
+  echo "$NASM_SHA256  $zip" | sha256sum --check --status ||
+    die "NASM's SHA-256 is $(sha256sum "$zip" | cut -d' ' -f1), expected $NASM_SHA256"
+  # Git Bash may have no unzip; Windows' own tar reads a zip.
+  mkdir "$work/nasm"
+  native "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$zip")" \
+    -C "$(cygpath -w "$work/nasm")"
+  exe=$(find "$work/nasm" -type f -name nasm.exe)
+  [ -n "$exe" ] || die "no nasm.exe in $NASM_URL"
+  PATH="$(dirname "$exe"):$PATH"
+  echo "NASM $NASM_VERSION ($NASM_SHA256): $(nasm -v)"
+}
+
+# The libraries are taken from the build tree: nothing is installed, so no
+# staging path enters the question.
+build_openssl_windows() {
+  local perl
+  perl=$(windows_perl)
+  fetch_nasm
+  (
+    cd "$work/openssl"
+    native "$perl" Configure VC-WIN64A "${OPENSSL_CONFIGURE[@]}"
+    native nmake -nologo build_libs
+  ) >"$work/openssl.log" 2>&1 || {
+    tail -n 60 "$work/openssl.log" >&2
+    die "OpenSSL $OPENSSL_VERSION did not build"
+  }
+  mkdir -p "$prefix/openssl/lib" "$prefix/openssl/include/openssl"
+  cp "$work/openssl/libcrypto.lib" "$work/openssl/libssl.lib" "$prefix/openssl/lib/"
+  cp "$work/openssl/include/openssl/"*.h "$prefix/openssl/include/openssl/"
+  # The debug information the two libraries point at, when there is any.
+  [ ! -f "$work/openssl/ossl_static.pdb" ] ||
+    cp "$work/openssl/ossl_static.pdb" "$prefix/openssl/lib/"
+  [ -z "$(find "$prefix/openssl" -iname '*.dll')" ] || die "OpenSSL built a DLL"
+  echo "OpenSSL $OPENSSL_VERSION ($OPENSSL_SHA256) built static"
+}
+
+if [ -n "$WINDOWS" ]; then
+  [ "$mode" = static ] || die "only --static is built on Windows (decisions.id=995)"
+  for tool in cl lib nmake dumpbin cygpath; do
+    command -v "$tool" >/dev/null || die "$tool is not on PATH (run inside an MSVC x64 environment)"
+  done
+  # Git Bash has a link.exe of its own ahead of MSVC's.
+  PATH="$(dirname "$(command -v cl)"):$PATH"
+fi
+
 [ "$mode" = shared ] || build_openssl
 
 # --- SQLCipher ---------------------------------------------------------------
 
 git init -q "$work/src"
 cd "$work/src"
+# Upstream's files are built as they are committed.
+[ -z "$WINDOWS" ] || git config core.autocrlf false
 git fetch -q --depth 1 "$SQLCIPHER_URL" "$SQLCIPHER_COMMIT"
 git checkout -q --detach FETCH_HEAD
 [ "$(git rev-parse HEAD)" = "$SQLCIPHER_COMMIT" ] ||
   die "checked out $(git rev-parse HEAD), expected $SQLCIPHER_COMMIT"
 
-if [ "$mode" = shared ]; then
+# Upstream's makefile makes the amalgamation and nothing else; the library is
+# compiled here, with the Linux recipe's defines and the C runtime Rust uses
+# (/MD).
+build_sqlcipher_windows() {
+  local include headers define flags=()
+  for define in "${SQLCIPHER_DEFINES[@]}" "${SQLCIPHER_CONFIGURED_DEFINES[@]}"; do
+    flags+=("-D$define")
+  done
+  # The parser is generated here: UPDATE and DELETE ... LIMIT must be asked for
+  # now, a define at compile time does not add them.
+  native nmake -nologo -f Makefile.msc sqlite3.c \
+    "OPTS=-DSQLITE_ENABLE_UPDATE_DELETE_LIMIT=1" >"$work/sqlcipher.log" 2>&1 || {
+    tail -n 60 "$work/sqlcipher.log" >&2
+    die "SQLCipher's amalgamation did not build"
+  }
+  include=$(cygpath -m "$prefix/openssl/include")
+
+  # SQLCipher reads the pinned OpenSSL's headers and no others.
+  headers=$(native cl -nologo -Zs -showIncludes -I"$include" "${flags[@]}" sqlite3.c 2>&1 |
+    tr -d '\r' | sed -n 's/^Note: including file: *//p' | tr '\\' '/' |
+    grep -i '/openssl/[^/]*\.h$' | sort -u) || die "sqlite3.c read no OpenSSL header"
+  if grep -qivF "$include/" <<<"$headers"; then
+    die "SQLCipher read OpenSSL headers outside the pinned build: $(grep -ivF "$include/" <<<"$headers" | head -3)"
+  fi
+
+  native cl -nologo -c -O2 -MD -DNDEBUG -I"$include" "${flags[@]}" -Fosqlite3.obj sqlite3.c ||
+    die "SQLCipher did not compile"
+  mkdir -p "$prefix/lib" "$prefix/include"
+  native lib -nologo "-OUT:$(cygpath -m "$prefix/lib/sqlcipher.lib")" sqlite3.obj ||
+    die "sqlcipher.lib was not made"
+  cp sqlite3.h sqlite3ext.h "$prefix/include/"
+
+  # No sqlcipher.pc, and pkg-config is turned off: libsqlite3-sys asks it even
+  # when SQLCIPHER_LIB_DIR is set, and what it finds replaces that folder.
+  local at
+  at=$(cygpath -m "$prefix")
+  cat >"$prefix/build.env" <<EOF
+SQLCIPHER_STATIC=1
+SQLCIPHER_LIB_DIR=$at/lib
+SQLCIPHER_INCLUDE_DIR=$at/include
+SQLCIPHER_NO_PKG_CONFIG=1
+OPENSSL_DIR=$at/openssl
+OPENSSL_STATIC=1
+EOF
+}
+
+if [ -n "$WINDOWS" ]; then
+  build_sqlcipher_windows
+elif [ "$mode" = shared ]; then
   ./configure --prefix="$prefix" "${SQLCIPHER_CONFIGURE[@]}" \
     CFLAGS="$SQLCIPHER_CFLAGS" LDFLAGS="-lcrypto"
   make -j"$(nproc)" install-dll install-headers install-pc
@@ -367,11 +535,96 @@ cat >"$work/probe.c" <<'EOF'
 #include <sqlite3.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <openssl/crypto.h>
+#endif
 static int first_value(void *seen, int n, char **values, char **names) {
   (void)names;
   if (n == 1 && values[0]) snprintf(seen, 128, "%s", values[0]);
   return 0;
 }
+#ifdef _WIN32
+/* The bytes on disk are not a plain SQLite file, and a wrong key reads nothing. */
+static int encrypts_a_file(void) {
+  sqlite3 *db;
+  char head[16] = {0};
+  FILE *file;
+  remove("probe.db");
+  if (sqlite3_open("probe.db", &db) != SQLITE_OK ||
+      sqlite3_exec(db, "PRAGMA key = 'probe'; CREATE TABLE t(a);", 0, 0, 0) != SQLITE_OK)
+    return 0;
+  sqlite3_close(db);
+  file = fopen("probe.db", "rb");
+  if (!file || fread(head, 1, sizeof head, file) != sizeof head) return 0;
+  fclose(file);
+  if (memcmp(head, "SQLite format 3", sizeof head) == 0) return 0;
+  if (sqlite3_open("probe.db", &db) != SQLITE_OK) return 0;
+  if (sqlite3_exec(db, "PRAGMA key = 'wrong'; SELECT count(*) FROM sqlite_master;",
+                   0, 0, 0) == SQLITE_OK)
+    return 0;
+  sqlite3_close(db);
+  return 1;
+}
+
+/* The directory string holds `wanted`, whichever way its slashes lean. */
+static int under(int what, const char *wanted) {
+  char seen[1024], *c;
+  snprintf(seen, sizeof seen, "%s", OpenSSL_version(what));
+  printf("probe: %s\n", seen);
+  for (c = seen; *c; c++)
+    if (*c == '\\') *c = '/';
+  return strstr(seen, wanted) != 0;
+}
+
+/* argv: <version> <provider> <OpenSSL prefix> <define>... */
+static int windows_checks(sqlite3 *db, int argc, char **argv) {
+  char left[128] = "", wanted[1024];
+  const char *option;
+  int i, failures = 0;
+
+  if (sqlite3_exec(db, "CREATE TABLE d(x); INSERT INTO d VALUES(1),(2),(3);"
+                       "DELETE FROM d ORDER BY x LIMIT 1;", 0, 0, 0) != SQLITE_OK ||
+      sqlite3_exec(db, "SELECT count(*) FROM d;", first_value, left, 0) != SQLITE_OK ||
+      strcmp(left, "2") != 0) {
+    fprintf(stderr, "probe: DELETE ... LIMIT does not work\n");
+    failures++;
+  }
+  if (!encrypts_a_file()) {
+    fprintf(stderr, "probe: the file on disk is not encrypted as expected\n");
+    failures++;
+  }
+  for (i = 0; (option = sqlite3_compileoption_get(i)) != 0; i++)
+    printf("probe: compile option %s\n", option);
+  for (i = 4; i < argc; i++) {
+    char name[128];
+    char *value;
+    if (strncmp(argv[i], "SQLITE_", 7) != 0) continue;
+    snprintf(name, sizeof name, "%s", argv[i]);
+    value = strchr(name, '=');
+    /* A switch is listed with or without "=1"; other values must match. */
+    if (value && strcmp(value, "=1") == 0) *value = 0;
+    if (!sqlite3_compileoption_used(name)) {
+      fprintf(stderr, "probe: compile option %s is missing\n", argv[i]);
+      failures++;
+    }
+  }
+  /* Only an administrator can create a folder there. */
+  if (strncmp(argv[3], "C:/Program Files/", 17) != 0) {
+    fprintf(stderr, "probe: OpenSSL's prefix %s is not under Program Files\n", argv[3]);
+    failures++;
+  }
+  snprintf(wanted, sizeof wanted, "\"%s/", argv[3]);
+  failures += !under(OPENSSL_DIR, wanted);
+  failures += !under(OPENSSL_ENGINES_DIR, wanted);
+  failures += !under(OPENSSL_MODULES_DIR, wanted);
+  printf("probe: %s\n", OpenSSL_version(OPENSSL_WINCTX));
+  if (strcmp(OpenSSL_version(OPENSSL_WINCTX), "OSSL_WINCTX: Undefined") != 0) {
+    fprintf(stderr, "probe: OpenSSL reads its directories from the registry\n");
+    failures++;
+  }
+  return failures == 0;
+}
+#endif
 /* probe <SQLCipher version> [<start of cipher_provider_version>] */
 int main(int argc, char **argv) {
   sqlite3 *db;
@@ -393,13 +646,37 @@ int main(int argc, char **argv) {
     fprintf(stderr, "probe: cipher_provider_version '%s', expected '%s'\n", provider, argv[2]);
     return 1;
   }
+#ifdef _WIN32
+  if (argc < 4 || !windows_checks(db, argc, argv)) {
+    fprintf(stderr, "probe: a Windows check failed\n");
+    return 1;
+  }
+#endif
   sqlite3_close(db);
   printf("probe: SQLCipher %s with FTS5, crypto %s\n", version, provider);
   return 0;
 }
 EOF
 
-if [ "$mode" = shared ]; then
+if [ -n "$WINDOWS" ]; then
+  libraries=("$(cygpath -m "$prefix/lib/sqlcipher.lib")"
+    "$(cygpath -m "$prefix/openssl/lib/libcrypto.lib")" "${WINDOWS_CRYPTO_LIBS[@]/%/.lib}")
+  native cl -nologo -MD -DSQLITE_HAS_CODEC -I"$(cygpath -m "$prefix/include")" \
+    -I"$(cygpath -m "$prefix/openssl/include")" "-Fe$(cygpath -m "$work/probe.exe")" \
+    "-Fo$(cygpath -m "$work/probe.obj")" "$(cygpath -m "$work/probe.c")" "${libraries[@]}" ||
+    die "the probe did not link"
+  (cd "$work" && native ./probe.exe "$SQLCIPHER_VERSION" "OpenSSL $OPENSSL_VERSION " \
+    "$OPENSSL_PREFIX" "${SQLCIPHER_DEFINES[@]}" "${SQLCIPHER_CONFIGURED_DEFINES[@]}") ||
+    die "the probe failed"
+  needed=$(native dumpbin -nologo -dependents "$(cygpath -m "$work/probe.exe")" | tr -d '\r')
+  echo "$needed"
+  # KERNEL32 shows that the list was read at all.
+  grep -qi 'kernel32\.dll' <<<"$needed" || die "dumpbin listed no dependencies"
+  if grep -qiE '(sqlite|sqlcipher|libcrypto|libssl)[^ ]*\.dll' <<<"$needed"; then
+    die "the static probe still needs a SQLite or OpenSSL DLL: $needed"
+  fi
+  [ ! -e "${OPENSSL_PREFIX%/*}" ] || die "${OPENSSL_PREFIX%/*} exists on this machine"
+elif [ "$mode" = shared ]; then
   flags=$(PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --cflags --libs sqlcipher)
   # shellcheck disable=SC2086 # the flags are separate words
   cc -DSQLITE_HAS_CODEC -o "$work/probe" "$work/probe.c" $flags

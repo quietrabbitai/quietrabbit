@@ -117,7 +117,8 @@ platform yet". `PaneCommand` is shared (pane_command.rs).
 - Type check from Linux (no CI job runs it): `cargo check --locked --offline
   --target x86_64-pc-windows-msvc --features cef/dox --all-targets
   --keep-going` from src-tauri/, with SQLCIPHER_STATIC=1, SQLCIPHER_LIB_DIR=W,
-  SQLCIPHER_INCLUDE_DIR=W, OPENSSL_DIR=W, OPENSSL_STATIC=1, where W holds two
+  SQLCIPHER_INCLUDE_DIR=W, OPENSSL_DIR=W, OPENSSL_STATIC=1,
+  SQLCIPHER_NO_PKG_CONFIG=1, where W holds two
   EMPTY archives (`printf '!<arch>\n'`) named sqlcipher.lib and
   lib/libcrypto.lib. They only get past build.rs: nothing is linked. Also set
   X86_64_UNKNOWN_LINUX_GNU_OPENSSL_DIR=/usr and
@@ -131,8 +132,12 @@ platform yet". `PaneCommand` is shared (pane_command.rs).
   windows_static_sqlcipher_problems reads SQLCIPHER_LIB_DIR/sqlcipher.lib and
   OPENSSL_DIR/lib/libcrypto.lib and refuses a DLL's import library by its
   contents. build.rs emits the libcrypto and Windows-library link lines;
-  libsqlite3-sys emits only sqlcipher.lib. The script that builds such a
-  prefix is not written (its own item).
+  libsqlite3-sys emits only sqlcipher.lib. It also refuses unless
+  SQLCIPHER_NO_PKG_CONFIG is "1": libsqlite3-sys runs pkg-config even when
+  SQLCIPHER_LIB_DIR is set, what it finds replaces the folder's link lines, and
+  a target-specific PKG_CONFIG_PATH_* outranks the one it sets (items.id=1046).
+  The recipe writes the variable to build.env; what builds the prefix is "The
+  SQLCipher and OpenSSL recipe" below.
 - Free space is GetDiskFreeSpaceExW (windows-sys, Windows only). The data root
   is in LocalAppData (database rule file).
 
@@ -316,6 +321,33 @@ block and linux-release.yml call it, and the CI cache keys hash the file.
   Nothing runs it between releases.
 - Building --static or running either mode on a development machine downloads
   sources: ask first.
+- WINDOWS (items.id=1046): `--static` only, in Git Bash inside an MSVC x64
+  environment, with a Windows Perl (Git's own cannot build for MSVC). The same
+  pins and signature check. OpenSSL: `Configure VC-WIN64A` with the same
+  options, `nmake build_libs`, libraries and headers taken from the build tree.
+  SQLCipher: `nmake -f Makefile.msc sqlite3.c` only (no upstream file is
+  edited), then cl /MD and lib make sqlcipher.lib. UPDATE/DELETE ... LIMIT has
+  to be asked of the amalgamation step too.
+  - Defines: SQLCIPHER_DEFINES is shared with Linux;
+    SQLCIPHER_CONFIGURED_DEFINES names what ./configure adds there. Change it
+    with SQLCIPHER_CONFIGURE.
+  - OpenSSL's prefix is C:/Program Files/QuietRabbit-nonexistent/openssl: a
+    normal user can create C:\nonexistent and put an openssl.cnf there.
+    OSSL_WINCTX is not defined, so no registry key moves the directories.
+  - NASM is downloaded, pinned by version and SHA-256 in the script (nasm.us
+    publishes no checksum: trusted on first use).
+  - The probe also checks: an encrypted file on disk, DELETE ... LIMIT, the
+    defines SQLite can report, the compiled-in directories and the registry
+    context, and `dumpbin -dependents` shows no SQLite or OpenSSL DLL.
+  - .github/workflows/windows-sqlcipher.yml runs it on windows-2025 on any
+    branch push that changes the recipe or the gate, then
+    ci-windows-sqlcipher-gate.sh: build.rs accepts the prefix and a decoy
+    sqlcipher.pc does not replace it. NOT a required check: auto-merge does not
+    wait for it. items.id=700 may absorb it.
+  - On the windows-2025 image (20261207.335, Visual Studio 2026) Git Bash has no
+    unzip (NASM is unpacked with System32's tar) and there is no pkg-config.exe:
+    the gate's control runs Strawberry Perl's Perl pkg-config through a wrapper
+    named in PKG_CONFIG, and fails if it cannot.
 
 ### Static link and symbol hiding (items.id=1001, decisions.id=983)
 GATE-CRITICAL. Linux here; Windows is in "Windows (items.id=798)" above; macOS
