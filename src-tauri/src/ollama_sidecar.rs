@@ -324,7 +324,7 @@ pub fn force_trust_for_test(value: bool) {
 /// One instance lives in `AppState` for the duration of the process,
 /// wrapped in `tokio::sync::Mutex` to sequence startup/shutdown/liveness-
 /// check operations against each other. `SpawnedChild` itself is a plain
-/// `pid`/`pgid` plus a `std::process::Child` handle -- see
+/// `pid`/`SidecarGroup` plus a `std::process::Child` handle -- see
 /// `ollama_spawn_thread`'s own module doc comment for why that, and not
 /// `tokio::process::Child`, is what this holds.
 pub struct OllamaSidecar {
@@ -517,8 +517,8 @@ impl OllamaSidecar {
                 child.pid
             );
             withdraw_trust();
-            let (pid, pgid) = (child.pid, child.pgid);
-            let outcome = ollama_ownership::kill_process_group(pgid).await;
+            let pid = child.pid;
+            let outcome = ollama_ownership::kill_process_group(&child.group).await;
             let reaped = reap_bounded(child).await;
             if outcome.survivors == 0 && reaped {
                 ollama_ownership::remove_record(pid);
@@ -554,22 +554,23 @@ impl OllamaSidecar {
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
-                let (pid, pgid) = (child.pid, child.pgid);
                 log::warn!(
                     "ollama_sidecar: sidecar exited unexpectedly ({status}) -- no longer \
                      trusted"
                 );
-                self.child = None;
+                let gone = self.child.take();
                 withdraw_trust();
-                let outcome = ollama_ownership::kill_process_group(pgid).await;
-                if outcome.survivors == 0 {
-                    ollama_ownership::remove_record(pid);
-                } else {
-                    log::warn!(
-                        "ollama_sidecar: {} runner process(es) of the exited sidecar survived \
-                         -- keeping the record so the next start can reclaim them",
-                        outcome.survivors
-                    );
+                if let Some(gone) = gone {
+                    let outcome = ollama_ownership::kill_process_group(&gone.group).await;
+                    if outcome.survivors == 0 {
+                        ollama_ownership::remove_record(gone.pid);
+                    } else {
+                        log::warn!(
+                            "ollama_sidecar: {} runner process(es) of the exited sidecar \
+                             survived -- keeping the record so the next start can reclaim them",
+                            outcome.survivors
+                        );
+                    }
                 }
                 false
             }
@@ -714,7 +715,7 @@ impl OllamaSidecar {
                     return Attempt::SpawnFailed;
                 }
             };
-        ollama_ownership::record_spawn(child.pid, child.pgid);
+        ollama_ownership::record_spawn(child.pid, &child.group);
 
         log::info!(
             "ollama_sidecar: {} spawned (pid {}) on port {port} — polling for ready",
@@ -731,7 +732,7 @@ impl OllamaSidecar {
         // Exited early (a busy port), or alive but silent for the whole
         // window -- release it (provable members only) and drop its record.
         let pid = child.pid;
-        let killed = ollama_ownership::kill_process_group(child.pgid).await;
+        let killed = ollama_ownership::kill_process_group(&child.group).await;
         let reaped = reap_bounded(child).await;
         if killed.survivors == 0 && reaped {
             ollama_ownership::remove_record(pid);
@@ -1403,7 +1404,7 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = KillGroupOnDrop(spawned.pgid);
+        let _kill = KillGroupOnDrop(spawned.group);
         let mut sidecar = OllamaSidecar::with_ports(vec![]);
         sidecar.child = Some(spawned);
         publish_ready(free_port());
@@ -1458,9 +1459,9 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let (pid, pgid) = (serve.pid, serve.pgid);
+        let (pid, pgid) = (serve.pid, serve.group);
         let _kill = KillGroupOnDrop(pgid);
-        crate::ollama_ownership::record_spawn(pid, pgid);
+        crate::ollama_ownership::record_spawn(pid, &pgid);
         // Its runner: a provable member of the same group that outlives it.
         let runner = spawn_sleep_stub(&runner_prog, pgid, &[]);
 
@@ -1633,7 +1634,7 @@ mod tests {
         let got = sidecar
             .start_sidecar(&resources, &root.path().join("ollama_models"))
             .await;
-        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
+        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.group));
 
         assert_eq!(got, Ok(port));
         let home = std::fs::metadata(root.path().join("ollama_home")).unwrap();
@@ -1694,7 +1695,7 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = KillGroupOnDrop(child.pgid);
+        let _kill = KillGroupOnDrop(child.group);
         let foreign = ForeignOkServer::start();
         let port = foreign.port;
 
@@ -1724,7 +1725,7 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = KillGroupOnDrop(child.pgid);
+        let _kill = KillGroupOnDrop(child.group);
         let pid = child.pid;
         // The handler reports its kill/waitid results back here. A panic in
         // the handler thread drops the sender, so `recv` below errors and
@@ -1787,7 +1788,7 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = KillGroupOnDrop(child.pgid);
+        let _kill = KillGroupOnDrop(child.group);
 
         assert_eq!(
             OllamaSidecar::wait_for_ready(&mut child, port, READY_PROBES).await,
@@ -2184,7 +2185,7 @@ server.serve_forever()
         let got = sidecar
             .start_binary(&stub, &root.path().join("ollama_models"))
             .await;
-        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
+        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.group));
 
         assert_eq!(got, Ok(free));
         assert!(sidecar.child.is_some());
@@ -2277,7 +2278,7 @@ server.serve_forever()
         let got = sidecar
             .start_binary(&stub, &root.path().join("ollama_models"))
             .await;
-        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
+        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.group));
 
         assert_eq!(
             got,

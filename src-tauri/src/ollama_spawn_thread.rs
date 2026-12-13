@@ -69,6 +69,8 @@ use std::process::ExitStatus;
 use std::sync::mpsc as std_mpsc;
 use std::sync::OnceLock;
 
+use crate::ollama_ownership::SidecarGroup;
+
 /// Variables the sidecar may inherit from QR's own environment. Everything
 /// else is dropped (items.id=616). Sources: Ollama's docs/gpu.mdx, docs/faq.mdx
 /// and envconfig/config.go for the GPU and proxy entries; the Vulkan
@@ -158,13 +160,14 @@ fn thread_main(rx: std_mpsc::Receiver<SpawnRequest>) {
     }
 }
 
-/// A child spawned via [`spawn_with_pdeathsig`]. Carries `pid`/`pgid`
-/// (equal, by construction -- see [`do_spawn`]) for callers that signal it
+/// A child spawned via [`spawn_with_pdeathsig`]. Carries its `pid` and its
+/// [`SidecarGroup`] (on unix the pgid, equal to `pid` by construction, see
+/// [`do_spawn`]) for callers that signal it
 /// via `ollama_ownership::kill_process_group`, plus the handle needed to
 /// actually reap it.
 pub struct SpawnedChild {
     pub pid: u32,
-    pub pgid: libc::pid_t,
+    pub group: SidecarGroup,
     inner: std::process::Child,
 }
 
@@ -230,7 +233,7 @@ fn do_spawn(
     let pid = inner.id();
     Ok(SpawnedChild {
         pid,
-        pgid: pid as libc::pid_t,
+        group: pid as SidecarGroup,
         inner,
     })
 }
@@ -327,7 +330,7 @@ mod tests {
             spawn_with_pdeathsig("/bin/sh", vec!["-c".into(), "sleep 0.2".into()], vec![])
                 .await
                 .expect("spawn via dedicated thread should succeed");
-        assert_eq!(short_lived.pid, short_lived.pgid as u32);
+        assert_eq!(short_lived.pid, short_lived.group as u32);
 
         // Non-blocking try_wait, polled from this runtime, before exit.
         assert!(short_lived
@@ -351,10 +354,10 @@ mod tests {
         let long_lived = spawn_with_pdeathsig(stub.as_os_str(), vec!["30".into()], vec![])
             .await
             .expect("spawn via dedicated thread should succeed");
-        let _kill = crate::test_support::KillGroupOnDrop(long_lived.pgid);
+        let _kill = crate::test_support::KillGroupOnDrop(long_lived.group);
         let pid = long_lived.pid;
 
-        crate::ollama_ownership::kill_process_group(long_lived.pgid).await;
+        crate::ollama_ownership::kill_process_group(&long_lived.group).await;
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), long_lived.wait())
             .await
             .expect("wait() after group-kill must not hang")
@@ -390,7 +393,7 @@ mod tests {
         )
         .await
         .expect("python3 is needed by this test");
-        let _kill = crate::test_support::KillGroupOnDrop(child.pgid);
+        let _kill = crate::test_support::KillGroupOnDrop(child.group);
         let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
             .await
             .expect("the probe must finish")
