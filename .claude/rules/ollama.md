@@ -32,16 +32,19 @@ Built today (ollama_sidecar.rs, ollama_ownership.rs; items.id=668):
   in order (PORT_CANDIDATES), no manual port setting. Each attempt spawns with
   OLLAMA_HOST=127.0.0.1:{port} and polls /api/tags only while its own child is
   alive; a child that exits means the port is not ours, so the next is tried,
-  and a 2xx that arrives after the child died is rejected. Only an EXIT moves
-  to the next port: a child still alive after the 5 s window without answering
-  (a slow start, e.g. GPU discovery) is stopped (provable members only) and no
-  other port is tried.
+  and a 2xx that arrives after the child died is rejected. A 2xx also counts
+  only when the child's process group holds every listener on the port
+  (/proc/net/tcp and /proc/<pid>/fd, Linux; PROC-6); otherwise the next port is
+  tried. A child still alive after the 5 s window without answering (a slow
+  start, e.g. GPU discovery) is stopped (provable members only), tried once
+  more on the same port with a 30 s window, and no other port is tried.
   A child that is alive but not provably QR's is never waited on indefinitely:
   it is left alone and its record is kept. All ten ports failing gives
   Unavailable and an error in the log naming the ports tried; nothing is killed
   and no notice is shown (a user-facing notice is a Chat-BRAND design item).
-  The winning port is ACTIVE_PORT, published (Release) before the trust flag and
-  read through ollama_sidecar::port(). The port list is a field on
+  The winning port and the trust flag are one atomic (SIDECAR_STATE, NET-7),
+  read through ollama_sidecar::port() and trusted_port(), so a read never
+  pairs trust with another port. The port list is a field on
   OllamaSidecar so tests inject their own; no test binds 21434-21443.
 - Binary (items.id=984): exactly one location,
   <resource_dir>/ollama/bin/qr-ollama, with libraries and the runner in
@@ -76,6 +79,13 @@ Built today (ollama_sidecar.rs, ollama_ownership.rs; items.id=668):
   kill_process_group and keep the record if a provable member survives. The
   residual pid-reuse risk is documented in ollama_ownership.rs.
 - Startup reclaim (items.id=586) therefore touches only recorded groups.
+- Restart (PROC-7): run_sidecar owns the sidecar for the session. When it dies
+  it is started again, up to MAX_RESTARTS (3) with waits of 2, 4 and 8 s; a
+  stopped flag keeps a sidecar stopped at exit from coming back.
+- A dead QR (PROC-4): the parent-death signal is SIGTERM, so `serve` stops its
+  runner (on 0.40.19, Linux, Vulkan: with SIGKILL llama-server was left running;
+  with SIGTERM nothing was, idle or mid-generation). The forced exit
+  (exit_deadline forced_cleanup) also stops the live sidecar group.
 - No cloud (items.id=848): every launch sets OLLAMA_NO_CLOUD=1 (sidecar_env() in
   ollama_sidecar.rs, with OLLAMA_HOST and OLLAMA_MODELS). Without it Ollama 0.40.13
   fetches its model-recommendations list from ollama.com at startup and every 4 h,
@@ -185,6 +195,17 @@ draft guard reads it (writing-assistant rules).
 Every reqwest client aimed at the sidecar is built by ollama_client::loopback_client_builder()
 (no_proxy, no redirects): reqwest applies HTTP_PROXY and the system proxy to 127.0.0.1 too. A scan
 test allows no other Client::builder() in ollama_client.rs or ollama_sidecar.rs.
+
+## Inference calls (items.id=1034, NET-3, decisions.id=997)
+generate() and chat() ask for a streamed reply and return it whole. There is no
+total time limit: FIRST_OUTPUT_WAIT (900 s) for the first line, which covers
+loading the model and reading the prompt, and STALL_WAIT (60 s) between lines.
+A timeout is never retried, and once a reply has started no failure is retried.
+Before the first line, an error other than a timeout keeps its retryable class.
+Local steps have no delta sink, so nothing is shown until the reply is whole. A
+run waiting for the one inference slot gives up after 60 s ("busy"), and ingest
+and extract calls do not take the slot: Ollama queues them behind a reply in
+progress (seen: 16.7 s), so their own first-output wait includes that queue.
 
 ## Unload when the key leaves (items.id=1029)
 - A key-leave observer (main.rs) runs unload_when_key_left on a task: keep_alive 0 for each model in

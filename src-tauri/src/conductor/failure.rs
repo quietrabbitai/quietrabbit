@@ -449,7 +449,7 @@ impl FailureHandler {
                 plain_language: concat!(
                     "Quiet Rabbit couldn't save your progress checkpoint. ",
                     "Your work will continue but can't be resumed if interrupted. ",
-                    "[Continue] [Stop and save manually]",
+                    "You can continue, or stop and save your work yourself.",
                 )
                 .to_owned(),
                 is_recoverable: true,
@@ -466,7 +466,7 @@ impl FailureHandler {
                 failure_mode: Some("F9".to_owned()),
                 plain_language: concat!(
                     "Quiet Rabbit detected a loop and stopped to protect ",
-                    "your session. Your work is saved. [Get help]",
+                    "your session. Your work is saved.",
                 )
                 .to_owned(),
                 is_recoverable: false,
@@ -653,7 +653,7 @@ impl FailureHandler {
             failure_mode: Some("F_UNEXPECTED".to_owned()),
             plain_language: concat!(
                 "Something unexpected happened. Your work is saved. ",
-                "[Try again] [Get help]",
+                "Please try again.",
             )
             .to_owned(),
             is_recoverable: false,
@@ -691,12 +691,12 @@ impl FailureHandler {
         let plain_language = if self.external_access != ExternalAccess::LocalOnly {
             concat!(
                 "The local AI isn't responding, and this Focus's 'Maximum permitted tier' ",
-                "setting doesn't allow the hosted provider you chose. [Try again] [Get help]",
+                "setting doesn't allow the hosted provider you chose. Please try again.",
             )
         } else {
             concat!(
                 "The local AI isn't responding, and this life doesn't ",
-                "allow external services. [Try again] [Get help]",
+                "allow external services. Please try again.",
             )
         };
         FailureResult {
@@ -727,14 +727,14 @@ impl FailureHandler {
                     concat!(
                         "The result quality fell below standard repeatedly. ",
                         "Try using an external service? ",
-                        "[Use external service] [Keep result] [Get help]",
+                        "You can also keep the result.",
                     )
                     .to_owned()
                 } else {
                     concat!(
                         "The result wasn't quite right. ",
                         "Want to try with an external service? ",
-                        "[Use external service] [Keep this result] [Try again]",
+                        "You can also keep this result or try again.",
                     )
                     .to_owned()
                 },
@@ -759,11 +759,12 @@ impl FailureHandler {
             plain_language: if exhausted {
                 concat!(
                     "The local model output quality fell below standard repeatedly. ",
-                    "[Review output] [Try again]",
+                    "You can review the output or try again.",
                 )
                 .to_owned()
             } else {
-                "The result wasn't quite right. Trying again. [Keep this result]".to_owned()
+                "The result wasn't quite right. Trying again. You can keep this result instead."
+                    .to_owned()
             },
             is_recoverable: true,
             severity: if exhausted {
@@ -798,7 +799,7 @@ impl FailureHandler {
                 failure_mode: Some("F1".to_owned()),
                 plain_language: concat!(
                     "The local AI stopped responding. ",
-                    "Switch to an external service? [Use external service] [Stop]",
+                    "Please try again, or use an external service.",
                 )
                 .to_owned(),
                 is_recoverable: true,
@@ -845,7 +846,7 @@ impl FailureHandler {
                 failure_mode: Some(mode.to_owned()),
                 plain_language: concat!(
                     "This step has failed repeatedly. ",
-                    "Switch to an external service? [Use external service] [Stop]",
+                    "Please try again, or use an external service.",
                 )
                 .to_owned(),
                 is_recoverable: true,
@@ -860,7 +861,7 @@ impl FailureHandler {
             failure_mode: Some(mode.to_owned()),
             plain_language: concat!(
                 "This step failed repeatedly and has been paused. ",
-                "[Try again] [Get help]",
+                "Please try again.",
             )
             .to_owned(),
             is_recoverable: true,
@@ -1016,6 +1017,35 @@ mod tests {
             MAX_RETRIES,
         );
         assert_eq!(r.action, FailureAction::OfferTier2);
+    }
+
+    /// Nothing can answer a question about switching services (no control
+    /// exists), so neither message asks one, and an external service is named
+    /// only where the Focus may use one.
+    #[test]
+    fn local_failures_name_an_external_service_only_where_allowed() {
+        let stall = ConductorError::OllamaTimeout {
+            plain_language: "The local AI stopped responding. Please try again.".to_owned(),
+        };
+        let repeated = ConductorError::OllamaGeneration {
+            plain_language: "x".to_owned(),
+        };
+        for (tier, external) in [(1, false), (2, true)] {
+            let h = handler(tier);
+            for r in [
+                h.handle(&stall, None, None, 0),
+                h.handle(&repeated, None, None, MAX_RETRIES),
+            ] {
+                assert!(!r.plain_language.contains('?'), "{}", r.plain_language);
+                assert!(r.plain_language.contains("try again"));
+                assert_eq!(
+                    r.plain_language.contains("external service"),
+                    external,
+                    "tier {tier}: {}",
+                    r.plain_language
+                );
+            }
+        }
     }
 
     #[test]
@@ -1518,7 +1548,7 @@ mod tests {
         assert_eq!(
             r.plain_language,
             "The local AI isn't responding, and this Focus's 'Maximum permitted tier' \
-             setting doesn't allow the hosted provider you chose. [Try again] [Get help]"
+             setting doesn't allow the hosted provider you chose. Please try again."
         );
     }
 
@@ -1538,7 +1568,7 @@ mod tests {
             assert_eq!(
                 r.plain_language,
                 "The local AI isn't responding, and this life doesn't \
-                 allow external services. [Try again] [Get help]"
+                 allow external services. Please try again."
             );
         }
     }
@@ -1567,7 +1597,7 @@ mod tests {
         assert_eq!(f2_first.action, FailureAction::Retry);
         assert_eq!(
             f2_first.plain_language,
-            "The result wasn't quite right. Trying again. [Keep this result]"
+            "The result wasn't quite right. Trying again. You can keep this result instead."
         );
 
         let f2_exhausted = h.handle(&f2_quality(), None, None, MAX_RETRIES);
@@ -1575,14 +1605,14 @@ mod tests {
         assert_eq!(
             f2_exhausted.plain_language,
             "The local model output quality fell below standard repeatedly. \
-             [Review output] [Try again]"
+             You can review the output or try again."
         );
 
         let retry_exhausted = h.handle(&f1_generation(), None, None, MAX_RETRIES);
         assert_eq!(retry_exhausted.action, FailureAction::AwaitUser);
         assert_eq!(
             retry_exhausted.plain_language,
-            "This step failed repeatedly and has been paused. [Try again] [Get help]"
+            "This step failed repeatedly and has been paused. Please try again."
         );
     }
 

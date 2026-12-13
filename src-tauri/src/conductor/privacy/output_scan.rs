@@ -230,7 +230,7 @@ async fn scan_with_pf<L: DisclosureLogger>(
                 plain_language: if blocked {
                     Some(
                         "The privacy check took too long to complete, so this \
-                         export was blocked as a precaution. [Try again] [Get help]"
+                         export was blocked as a precaution. Please try again."
                             .to_string(),
                     )
                 } else {
@@ -292,13 +292,13 @@ async fn scan_with_pf<L: DisclosureLogger>(
     let plain_language = if blocked {
         Some(
             "This output appears to contain personal information and \
-             can't be exported as-is. [Review and edit] [Get help]"
+             can't be exported as-is. You can review and edit it."
                 .to_string(),
         )
     } else if has_findings {
         Some(
             "This draft may contain personal information -- worth a look \
-             before you finish. [Review]"
+             before you finish."
                 .to_string(),
         )
     } else {
@@ -396,7 +396,7 @@ async fn not_scanned_result<L: DisclosureLogger>(
         plain_language: if blocked {
             Some(
                 "The privacy check could not complete, so this export was \
-                 blocked as a precaution. [Try again] [Get help]"
+                 blocked as a precaution. Please try again."
                     .to_string(),
             )
         } else {
@@ -441,7 +441,7 @@ async fn scan_legacy_fallback<L: DisclosureLogger>(
     let plain_language = if blocked {
         Some(
             "This content contains medical or financial information and \
-             can't be exported. [Use local only] [Get help]"
+             can't be exported. You can use the local AI only."
                 .to_string(),
         )
     } else {

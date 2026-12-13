@@ -454,47 +454,47 @@ fn upstream_error(ctx: &CallContext, kind: Upstream) -> ProviderError {
             provider,
             plain_language: format!(
                 "{name} rejected the API key. Check that it is correct and has not \
-                 expired. [Open Settings] [Get help]"
+                 expired. You can change this in Settings."
             ),
         },
         Upstream::Payment => ProviderError::PaymentRequired {
             provider,
             plain_language: format!(
                 "{name} needs a payment method or more credit on your account \
-                 before it can answer. [Open {name}] [Use local AI instead]"
+                 before it can answer. You can fix this on {name}'s website, or use the local AI instead."
             ),
         },
         Upstream::RateLimit => ProviderError::RateLimit {
             provider,
             retry_after_secs: None,
             plain_language: format!(
-                "{name} rate limit reached. [Try again in a moment] [Use local AI instead]"
+                "{name} rate limit reached. Please try again in a moment, or use the local AI instead."
             ),
         },
         Upstream::Timeout => ProviderError::Timeout {
             provider,
             plain_language: format!(
-                "{name} didn't respond in time. [Try again] [Use local AI instead]"
+                "{name} didn't respond in time. Please try again, or use the local AI instead."
             ),
         },
         Upstream::NotFound => ProviderError::ModelNotFound {
             provider,
             plain_language: format!(
                 "{name} doesn't recognize this model any more; it may have been retired. \
-                 Choose another model in Settings. [Open Settings] [Get help]"
+                 Choose another model in Settings."
             ),
         },
         Upstream::Server(code) => ProviderError::ServerError {
             provider,
             status_code: code,
             plain_language: format!(
-                "{name} had a problem on its side ({code}). [Try again] [Use local AI instead]"
+                "{name} had a problem on its side ({code}). Please try again, or use the local AI instead."
             ),
         },
         Upstream::Other => ProviderError::ProviderFailure {
             provider,
             status_code: None,
-            plain_language: format!("{name} returned an unexpected error. [Try again] [Get help]"),
+            plain_language: format!("{name} returned an unexpected error. Please try again."),
         },
     }
 }
@@ -503,7 +503,7 @@ fn interrupted(ctx: &CallContext) -> ProviderError {
     ProviderError::StreamInterrupted {
         provider: ctx.provider_id.clone(),
         plain_language: format!(
-            "{} stopped sending its reply part-way through. [Try again] [Use local AI instead]",
+            "{} stopped sending its reply part-way through. Please try again, or use the local AI instead.",
             ctx.display_name
         ),
     }
@@ -512,7 +512,7 @@ fn interrupted(ctx: &CallContext) -> ProviderError {
 fn cancelled_error(ctx: &CallContext) -> ProviderError {
     ProviderError::StreamCancelled {
         provider: ctx.provider_id.clone(),
-        plain_language: "The reply was stopped. [Try again]".to_owned(),
+        plain_language: "The reply was stopped. Please try again.".to_owned(),
     }
 }
 
@@ -526,7 +526,7 @@ fn end_error(ctx: &CallContext, end: End, shown: bool) -> ProviderError {
         End::Idle => ProviderError::Timeout {
             provider: ctx.provider_id.clone(),
             plain_language: format!(
-                "{} didn't respond in time. [Try again] [Use local AI instead]",
+                "{} didn't respond in time. Please try again, or use the local AI instead.",
                 ctx.display_name
             ),
         },
@@ -535,7 +535,7 @@ fn end_error(ctx: &CallContext, end: End, shown: bool) -> ProviderError {
                 ProviderError::Timeout {
                     provider: ctx.provider_id.clone(),
                     plain_language: format!(
-                        "{} didn't respond in time. [Try again] [Use local AI instead]",
+                        "{} didn't respond in time. Please try again, or use the local AI instead.",
                         ctx.display_name
                     ),
                 }
@@ -543,7 +543,7 @@ fn end_error(ctx: &CallContext, end: End, shown: bool) -> ProviderError {
                 ProviderError::Unavailable {
                     provider: ctx.provider_id.clone(),
                     plain_language: format!(
-                        "The connection to {} failed. [Try again] [Use local AI instead]",
+                        "The connection to {} failed. Please try again, or use the local AI instead.",
                         ctx.display_name
                     ),
                 }
@@ -552,7 +552,7 @@ fn end_error(ctx: &CallContext, end: End, shown: bool) -> ProviderError {
         End::Eof => ProviderError::Unavailable {
             provider: ctx.provider_id.clone(),
             plain_language: format!(
-                "The connection to {} failed. [Try again] [Use local AI instead]",
+                "The connection to {} failed. Please try again, or use the local AI instead.",
                 ctx.display_name
             ),
         },
@@ -707,7 +707,7 @@ impl HostedClient {
                         result: Err(ProviderError::Timeout {
                             provider: ctx.provider_id.clone(),
                             plain_language: format!(
-                                "{} didn't respond in time. [Try again] [Use local AI instead]",
+                                "{} didn't respond in time. Please try again, or use the local AI instead.",
                                 ctx.display_name
                             ),
                         }),
@@ -935,7 +935,7 @@ impl HostedClient {
                         ProviderError::Timeout {
                             provider: ctx.provider_id.clone(),
                             plain_language: format!(
-                                "{} didn't respond in time. [Try again] [Use local AI instead]",
+                                "{} didn't respond in time. Please try again, or use the local AI instead.",
                                 ctx.display_name
                             ),
                         },

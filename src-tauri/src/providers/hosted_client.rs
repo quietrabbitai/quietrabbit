@@ -939,7 +939,7 @@ pub(super) fn answer_or_error(
                     provider: ctx.provider_id.clone(),
                     plain_language: format!(
                         "{} used up this model's output limit before writing an answer. \
-                         [Try again] [Get help]",
+                         Please try again.",
                         ctx.display_name
                     ),
                 })
@@ -1048,7 +1048,7 @@ pub(super) fn misconfigured_ctx(ctx: &CallContext, detail: &str) -> ProviderErro
     ProviderError::Misconfigured {
         provider: ctx.provider_id.clone(),
         plain_language: format!(
-            "{} can't be used because {detail}. [Get help] [Use local AI instead]",
+            "{} can't be used because {detail}. You can use the local AI instead.",
             ctx.display_name
         ),
     }
@@ -1058,7 +1058,7 @@ pub(super) fn malformed(ctx: &CallContext, what: &str) -> ProviderError {
     ProviderError::MalformedResponse {
         provider: ctx.provider_id.clone(),
         plain_language: format!(
-            "{} sent a reply QR couldn't read ({what}). [Try again] [Get help]",
+            "{} sent a reply Quiet Rabbit couldn't read ({what}). Please try again.",
             ctx.display_name
         ),
     }
@@ -1069,7 +1069,7 @@ pub(super) fn timed_out(ctx: &CallContext) -> ProviderError {
     ProviderError::Timeout {
         provider: ctx.provider_id.clone(),
         plain_language: format!(
-            "{} didn't respond in time. [Try again] [Use local AI instead]",
+            "{} didn't respond in time. Please try again, or use the local AI instead.",
             ctx.display_name
         ),
     }
@@ -1114,8 +1114,8 @@ pub(super) fn never_resend(ctx: &CallContext, mut attempt: HostedAttempt) -> Hos
             ) if answered => plain_language.clone(),
             _ => format!(
                 "{} may have received the request, but no complete reply came back. \
-                 QR didn't send it again, so it can't be charged twice. \
-                 [Try again] [Use local AI instead]",
+                 Quiet Rabbit didn't send it again on its own, because you could be \
+                 charged twice. You can try again, or use the local AI instead.",
                 ctx.display_name
             ),
         };
@@ -1134,7 +1134,7 @@ pub(super) fn transport_error(ctx: &CallContext, e: &reqwest::Error) -> Provider
         ProviderError::Timeout {
             provider,
             plain_language: format!(
-                "{name} didn't respond in time. [Try again] [Use local AI instead]"
+                "{name} didn't respond in time. Please try again, or use the local AI instead."
             ),
         }
     } else if e.is_builder() {
@@ -1144,14 +1144,14 @@ pub(super) fn transport_error(ctx: &CallContext, e: &reqwest::Error) -> Provider
             provider,
             plain_language: format!(
                 "{name} is unreachable. Check your internet connection. \
-                 [Try again] [Use local AI instead]"
+                 Please try again, or use the local AI instead."
             ),
         }
     } else {
         ProviderError::Unavailable {
             provider,
             plain_language: format!(
-                "The connection to {name} failed. [Try again] [Use local AI instead]"
+                "The connection to {name} failed. Please try again, or use the local AI instead."
             ),
         }
     }
@@ -1181,21 +1181,21 @@ pub(super) fn status_error(
             provider,
             plain_language: format!(
                 "{name} rejected the API key. Check that it is correct and has not \
-                 expired. [Open Settings] [Get help]"
+                 expired. You can change this in Settings."
             ),
         },
         402 => ProviderError::PaymentRequired {
             provider,
             plain_language: format!(
                 "{name} needs a payment method or more credit on your account \
-                 before it can answer. [Open {name}] [Use local AI instead]"
+                 before it can answer. You can fix this on {name}'s website, or use the local AI instead."
             ),
         },
         404 if purpose == Purpose::Generate => ProviderError::ModelNotFound {
             provider,
             plain_language: format!(
                 "{name} doesn't recognize this model any more; it may have been retired. \
-                 Choose another model in Settings. [Open Settings] [Get help]"
+                 Choose another model in Settings."
             ),
         },
         404 if purpose == Purpose::KeyCheck => {
@@ -1205,7 +1205,7 @@ pub(super) fn status_error(
         408 => ProviderError::Timeout {
             provider,
             plain_language: format!(
-                "{name} didn't respond in time. [Try again] [Use local AI instead]"
+                "{name} didn't respond in time. Please try again, or use the local AI instead."
             ),
         },
         429 => {
@@ -1217,8 +1217,8 @@ pub(super) fn status_error(
                 provider,
                 retry_after_secs: retry,
                 plain_language: format!(
-                    "{name} rate limit reached.{wait} [Try again in a moment] \
-                     [Use local AI instead]"
+                    "{name} rate limit reached.{wait} Please try again in a moment. \
+                     You can use the local AI instead."
                 ),
             }
         }
@@ -1226,22 +1226,22 @@ pub(super) fn status_error(
             provider,
             status_code: code,
             plain_language: format!(
-                "{name} had a problem on its side ({code}). [Try again] [Use local AI instead]"
+                "{name} had a problem on its side ({code}). Please try again, or use the local AI instead."
             ),
         },
         300..=399 => ProviderError::ProviderFailure {
             provider,
             status_code: Some(code),
             plain_language: format!(
-                "{name} tried to send QR to a different address, which QR refuses \
-                 to follow. [Get help]"
+                "{name} tried to send Quiet Rabbit to a different address, which Quiet Rabbit refuses \
+                 to follow."
             ),
         },
         _ => ProviderError::ProviderFailure {
             provider,
             status_code: Some(code),
             plain_language: format!(
-                "{name} returned an unexpected error ({code}). [Try again] [Get help]"
+                "{name} returned an unexpected error ({code}). Please try again."
             ),
         },
     }

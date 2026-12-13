@@ -363,7 +363,7 @@ impl OllamaClient {
         let Some(base) = trusted_base_url() else {
             return Err(ConductorError::OllamaUnavailable {
                 plain_language: "The local AI isn't responding. \
-                    [Try again] [Use an external service] [Get help]"
+                    Please try again, or use an external service."
                     .to_owned(),
             });
         };
@@ -400,11 +400,10 @@ impl OllamaClient {
                 |v| v["response"].as_str(),
                 &ReplyMessages {
                     unavailable: "The local AI isn't responding. \
-                        [Try again] [Use an external service] [Get help]",
-                    stalled: "The local AI stopped responding. \
-                        [Try again] [Use an external service]",
+                        Please try again, or use an external service.",
+                    stalled: "The local AI stopped responding. Please try again.",
                     unexpected: "The local AI returned an unexpected response. \
-                        [Try again] [Get help]",
+                        Please try again.",
                 },
             )
             .await?;
@@ -461,7 +460,7 @@ impl OllamaClient {
         if status == 400 {
             return Err(ConductorError::OllamaInvalidRequest {
                 plain_language: "The local AI didn't understand the request. \
-                    This is likely a configuration issue. [Get help]"
+                    This is likely a configuration issue."
                     .to_owned(),
             });
         }
@@ -473,9 +472,9 @@ impl OllamaClient {
         // "returned an unexpected response" message.
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(ConductorError::OllamaModelMissing {
-                plain_language: "Quiet Rabbit's local models aren't installed yet. \
-                    [Get help]"
-                    .to_owned(),
+                plain_language: "Quiet Rabbit's local models aren't installed yet.\
+"
+                .to_owned(),
             });
         }
         if !status.is_success() {
@@ -551,7 +550,7 @@ impl OllamaClient {
         }
         let Some(base) = trusted_base_url() else {
             return Err(ConductorError::OllamaUnavailable {
-                plain_language: "The local AI isn't responding. [Try again] [Get help]".to_owned(),
+                plain_language: "The local AI isn't responding. Please try again.".to_owned(),
             });
         };
 
@@ -586,9 +585,9 @@ impl OllamaClient {
                 &payload,
                 |v| v["message"]["content"].as_str(),
                 &ReplyMessages {
-                    unavailable: "The local AI isn't responding. [Try again] [Get help]",
-                    stalled: "The local AI stopped responding. [Try again]",
-                    unexpected: "The local AI returned an unexpected response. [Try again]",
+                    unavailable: "The local AI isn't responding. Please try again.",
+                    stalled: "The local AI stopped responding. Please try again.",
+                    unexpected: "The local AI returned an unexpected response. Please try again.",
                 },
             )
             .await?;
@@ -1122,7 +1121,7 @@ pub fn check_context_window(
             context_window: 0,
             usage_fraction: 1.0,
             plain_language: Some(
-                "Quiet Rabbit couldn't determine the model's capacity. [Get help]".to_owned(),
+                "Quiet Rabbit couldn't determine the model's capacity.".to_owned(),
             ),
             recommended_action: Some(RecommendedAction::CompactThenEscalate),
         };
@@ -1141,7 +1140,7 @@ pub fn check_context_window(
             usage_fraction,
             plain_language: Some(
                 "This is too long for local processing. \
-                [Use an external service] [Shorten the document]"
+                You can use an external service or shorten the document."
                     .to_owned(),
             ),
             recommended_action: Some(RecommendedAction::CompactThenEscalate),
@@ -1151,7 +1150,7 @@ pub fn check_context_window(
     if usage_fraction >= warn_threshold {
         let plain_language = if task_type == "long_context" {
             "This document is long. Local processing may miss details toward the end. \
-            [Use an external service] [Continue locally]"
+            You can use an external service or continue locally."
                 .to_owned()
         } else {
             "This is getting long — results may be less complete toward the end.".to_owned()

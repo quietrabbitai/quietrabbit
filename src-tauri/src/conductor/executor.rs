@@ -480,7 +480,7 @@ impl StepExecutor {
                     &ConductorError::TierBoundaryViolation {
                         plain_language: format!(
                             "Step '{}' requires external access '{}' but this life only \
-                             permits '{}'. [Get help]",
+                             permits '{}'.",
                             ctx.step.action_id,
                             override_.as_str(),
                             ctx.focus_external_access.as_str()
@@ -956,7 +956,7 @@ impl StepExecutor {
                 &ConductorError::ContextWindowExceeded {
                     plain_language: ctx_status.plain_language.unwrap_or_else(|| {
                         "This is too long for local processing. \
-                         [Use an external service] [Shorten the document]"
+                         You can use an external service or shorten the document."
                             .to_owned()
                     }),
                 },
@@ -1005,7 +1005,7 @@ impl StepExecutor {
                 failure_handler.handle(
                     &ConductorError::OllamaUnavailable {
                         plain_language: "Quiet Rabbit is busy with another task. \
-                        [Try again] [Get help]"
+                        Please try again."
                             .to_owned(),
                     },
                     Some(&ctx.step.action_id),
@@ -1341,7 +1341,7 @@ async fn promotion_review<L: DisclosureLogger>(
                         &ConductorError::ContentPromotionBlocked {
                             plain_language: g3.plain_language.unwrap_or_else(|| {
                                 "This content can't be shared with a higher-tier service. \
-                                 [Use local only]"
+                                 You can use the local AI only."
                                     .to_owned()
                             }),
                         },
@@ -1779,14 +1779,14 @@ fn missing_provider_error(
                 "This Focus is set to use only providers that don't require an account, \
                  so it can't use your hosted provider ({provider_name}). To use it, change \
                  this Focus's 'Maximum permitted tier' setting to allow providers that \
-                 require an account. [Open Settings] [Get help]"
+                 require an account. You can change this in Settings."
             ),
         },
         None => ConductorError::MissingQrHostedConfig {
             plain_language: "No Tier 1.5 AI provider is set up yet. \
-                        Choose a provider in Settings to continue. \
-                        [Open Settings] [Get help]"
-                .to_owned(),
+                        Choose a provider in Settings to continue.\
+"
+            .to_owned(),
         },
     })
 }
@@ -2735,7 +2735,7 @@ async fn hosted_step_call<Tz: chrono::TimeZone>(
         return Err(ConductorError::TierBoundaryViolation {
             plain_language: format!(
                 "Step '{}' was about to send text other than the text that was reviewed. \
-                 Nothing was sent. [Get help]",
+                 Nothing was sent.",
                 ctx.step.action_id
             ),
         });
@@ -3252,7 +3252,7 @@ async fn resolve_hosted_inputs(
             return Err(ProviderError::UnknownProvider {
                 provider: provider_id.to_owned(),
                 plain_language: "The selected AI provider is not in this build's provider \
-                    catalog. [Open Settings] [Get help]"
+                    catalog. You can change this in Settings."
                     .to_owned(),
             })
         }
@@ -3260,7 +3260,7 @@ async fn resolve_hosted_inputs(
             return Err(ProviderError::UnknownProvider {
                 provider: provider_id.to_owned(),
                 plain_language: "Quiet Rabbit couldn't look up the selected AI provider. \
-                    [Try again] [Get help]"
+                    Please try again."
                     .to_owned(),
             })
         }
@@ -3271,7 +3271,7 @@ async fn resolve_hosted_inputs(
         provider: provider.id.clone(),
         plain_language: format!(
             "No {} API key is saved. Add one in Settings to use it. \
-             [Open Settings] [Use local AI instead]",
+             You can use the local AI instead.",
             provider.display_name
         ),
     };
@@ -3289,7 +3289,7 @@ async fn resolve_hosted_inputs(
     .map_err(|_| ProviderError::Unavailable {
         provider: provider.id.clone(),
         plain_language: "Quiet Rabbit couldn't read your saved API key. \
-            [Try again] [Get help]"
+            Please try again."
             .to_owned(),
     })?
     .ok_or_else(missing)?;
@@ -4836,7 +4836,7 @@ mod tests {
                 assert_eq!(
                     plain_language,
                     "No Tier 1.5 AI provider is set up yet. Choose a provider in \
-                     Settings to continue. [Open Settings] [Get help]"
+                     Settings to continue."
                 );
             }
             other => panic!("expected MissingQrHostedConfig, got {other:?}"),
@@ -4858,7 +4858,7 @@ mod tests {
                     "This Focus is set to use only providers that don't require an account, \
                      so it can't use your hosted provider (Fixture Host). To use it, change this \
                      Focus's 'Maximum permitted tier' setting to allow providers that \
-                     require an account. [Open Settings] [Get help]"
+                     require an account. You can change this in Settings."
                 );
                 // Plain language only: no internal tier numbers.
                 assert!(!plain_language.contains("Tier 1"));
@@ -9843,7 +9843,7 @@ mod tests {
         assert_eq!(e, TreatmentError::HostedUnderLocalOnly);
         assert_eq!(
             e.plain_language("s1"),
-            "Step 's1' resolved to a hosted model under a local-only ceiling. [Get help]"
+            "Step 's1' resolved to a hosted model under a local-only ceiling."
         );
 
         let device_only = resolved_ctx(

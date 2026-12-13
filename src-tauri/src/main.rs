@@ -14,6 +14,9 @@ use quietrabbit_lib::ipc::specta_builder;
 use quietrabbit_lib::ollama_sidecar::{OllamaSidecar, OllamaSource, SidecarStartup};
 use quietrabbit_lib::providers::ollama_client::OllamaClient;
 
+const NEEDS_DATA_DIRECTORY: &str =
+    "Quiet Rabbit cannot start without a data directory it can write to.";
+
 /// Stops startup visibly when the data directory cannot be set up
 /// (items.id=663). Returning `Err` from `setup()` would only make Tauri panic
 /// inside the event loop with a generic message, which a desktop-launched
@@ -26,16 +29,14 @@ use quietrabbit_lib::providers::ollama_client::OllamaClient;
 /// right after this so the event loop can draw the dialog. `_exit` rather than
 /// `process::exit` for the reason given at the `RunEvent::Exit` handler below
 /// (items.id=315: the atexit chain segfaults once CEF is initialized).
-fn abort_startup(app: &tauri::AppHandle, message: &str) {
+fn abort_startup(app: &tauri::AppHandle, message: &str, consequence: &str) {
     log::error!("main: {message} -- aborting startup");
     eprintln!("quietrabbit: {message} -- aborting startup");
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
     app.dialog()
-        .message(format!(
-            "{message}\n\nQuiet Rabbit cannot start without a data directory it can write to."
-        ))
+        .message(format!("{message}\n\n{consequence}"))
         .title("Quiet Rabbit could not start")
         .kind(MessageDialogKind::Error)
         .show(|_| {
@@ -385,6 +386,7 @@ async fn async_main() {
                         abort_startup(
                             app.handle(),
                             &format!("Could not create the data directory {dir:?}: {e}"),
+                            NEEDS_DATA_DIRECTORY,
                         );
                         return Ok(());
                     } else {
@@ -519,6 +521,7 @@ async fn async_main() {
                                 abort_startup(
                                     app.handle(),
                                     &format!("Could not open the shared database: {e}"),
+                                    "Quiet Rabbit cannot start without it.",
                                 );
                                 return Ok(());
                             }
@@ -529,6 +532,7 @@ async fn async_main() {
                     abort_startup(
                         app.handle(),
                         &format!("Could not resolve the data directory: {e}"),
+                        NEEDS_DATA_DIRECTORY,
                     );
                     return Ok(());
                 }

@@ -6148,7 +6148,7 @@ const PROMOTION_REVIEW_PENDING_KEY: &str = "promotion_review_pending";
 /// COND1-2 (b): what a run says when that snapshot could not be written.
 const REVIEW_NOT_SAVED_MESSAGE: &str = "Quiet Rabbit couldn't save this result, so it has ended \
      this run. Starting again runs the step again, and an external service may bill it again. \
-     [Try again] [Get help]";
+     Please try again.";
 
 /// `extra` (a checkpoint's extra_metadata object) with the marker added.
 fn with_promotion_review_marker(extra: &str, action_id: &str) -> String {

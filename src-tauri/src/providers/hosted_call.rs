@@ -267,7 +267,7 @@ impl CallContext {
                 provider: route.provider_id.clone(),
                 plain_language: format!(
                     "{} has retired the model this is set to use. \
-                     Choose another model in Settings. [Open Settings] [Get help]",
+                     Choose another model in Settings.",
                     route.display_name
                 ),
             });
@@ -338,7 +338,7 @@ impl CallContext {
                 provider: self.provider_id.clone(),
                 plain_language: format!(
                     "{} can't be used because its key check address is not a plain path. \
-                     [Get help] [Use local AI instead]",
+                     You can use the local AI instead.",
                     self.display_name
                 ),
             });
@@ -408,7 +408,7 @@ pub(crate) fn misconfigured(route: &HostedRoute, detail: &str) -> ProviderError 
     ProviderError::Misconfigured {
         provider: route.provider_id.clone(),
         plain_language: format!(
-            "{} can't be used because {detail}. [Get help] [Use local AI instead]",
+            "{} can't be used because {detail}. You can use the local AI instead.",
             route.display_name
         ),
     }
@@ -419,7 +419,7 @@ pub(crate) fn missing_key(route: &HostedRoute) -> ProviderError {
         provider: route.provider_id.clone(),
         plain_language: format!(
             "No {} API key is saved. Add one in Settings to use it. \
-             [Open Settings] [Use local AI instead]",
+             You can use the local AI instead.",
             route.display_name
         ),
     }
@@ -430,7 +430,7 @@ fn missing_variable(route: &HostedRoute, name: &str) -> ProviderError {
         provider: route.provider_id.clone(),
         plain_language: format!(
             "{} needs one more detail ({name}) before it can be used. \
-             Finish connecting it in Settings. [Open Settings] [Use local AI instead]",
+             Finish connecting it in Settings. You can use the local AI instead.",
             route.display_name
         ),
     }

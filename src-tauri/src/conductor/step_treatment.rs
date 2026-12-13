@@ -111,16 +111,16 @@ impl TreatmentError {
     pub fn plain_language(&self, action_id: &str) -> String {
         match self {
             TreatmentError::HostedUnderLocalOnly => format!(
-                "Step '{action_id}' resolved to a hosted model under a local-only ceiling. \
-                 [Get help]"
+                "Step '{action_id}' resolved to a hosted model under a local-only ceiling.\
+"
             ),
             TreatmentError::HostedAboveRange => format!(
-                "Step '{action_id}' resolved to a hosted model outside its allowed range. \
-                 [Get help]"
+                "Step '{action_id}' resolved to a hosted model outside its allowed range.\
+"
             ),
             TreatmentError::InconsistentSelection => format!(
-                "Step '{action_id}' resolved to a model with an inconsistent destination. \
-                 [Get help]"
+                "Step '{action_id}' resolved to a model with an inconsistent destination.\
+"
             ),
             TreatmentError::FloorInvariant(text) => text.clone(),
         }
@@ -139,21 +139,21 @@ pub fn floor_invariant_violation(
             return Some(format!(
                 "Floor invariant: execution_tier={execution_tier} requires \
                  abstraction_tier >= 2, got {abstraction_tier}. \
-                 Lifecycle configuration error. [Get help]"
+                 Lifecycle configuration error."
             ));
         }
         if raw_abstraction > abstraction_tier {
             return Some(format!(
                 "Floor invariant: raw_abstraction ({raw_abstraction}) \
                  > abstraction_tier ({abstraction_tier}). \
-                 Lifecycle configuration error. [Get help]"
+                 Lifecycle configuration error."
             ));
         }
     } else if abstraction_tier != raw_abstraction {
         return Some(format!(
             "Tier 1 invariant: abstraction_tier ({abstraction_tier}) \
              != raw_abstraction ({raw_abstraction}) at execution_tier=1. \
-             Lifecycle configuration error. [Get help]"
+             Lifecycle configuration error."
         ));
     }
     None
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(e, TreatmentError::HostedUnderLocalOnly);
         assert_eq!(
             e.plain_language("draft"),
-            "Step 'draft' resolved to a hosted model under a local-only ceiling. [Get help]"
+            "Step 'draft' resolved to a hosted model under a local-only ceiling."
         );
     }
 
@@ -449,17 +449,17 @@ mod tests {
         assert_eq!(
             floor_invariant_violation(2, 1, 1).unwrap(),
             "Floor invariant: execution_tier=2 requires abstraction_tier >= 2, got 1. \
-             Lifecycle configuration error. [Get help]"
+             Lifecycle configuration error."
         );
         assert_eq!(
             floor_invariant_violation(2, 2, 3).unwrap(),
             "Floor invariant: raw_abstraction (3) > abstraction_tier (2). \
-             Lifecycle configuration error. [Get help]"
+             Lifecycle configuration error."
         );
         assert_eq!(
             floor_invariant_violation(1, 2, 1).unwrap(),
             "Tier 1 invariant: abstraction_tier (2) != raw_abstraction (1) at \
-             execution_tier=1. Lifecycle configuration error. [Get help]"
+             execution_tier=1. Lifecycle configuration error."
         );
         assert_eq!(floor_invariant_violation(1, 1, 1), None);
         assert_eq!(floor_invariant_violation(3, 3, 2), None);

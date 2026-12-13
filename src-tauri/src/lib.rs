@@ -4,6 +4,8 @@
 pub mod api_chat;
 pub mod appimage_mount;
 pub mod auth;
+#[cfg(test)]
+mod bracket_text_tests;
 pub mod chat_stream;
 pub mod cloud_chat_gpu_pane;
 pub mod commands;

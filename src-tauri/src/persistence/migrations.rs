@@ -1704,7 +1704,7 @@ fn migration_failed(prefix: &str, diagnostic: String) -> MigrationError {
     MigrationError::Failed {
         db_path: prefix.to_owned(),
         plain_language: "Quiet Rabbit couldn't finish setting up. \
-            Your data is safe. [Get help]"
+            Your data is safe."
             .to_owned(),
         diagnostic: Some(diagnostic),
     }
@@ -1953,7 +1953,7 @@ async fn run_pending(
             return Err(MigrationError::Failed {
                 db_path: prefix.to_owned(),
                 plain_language: "Quiet Rabbit found a problem with its database. \
-                    Your data may need attention. [Get help]"
+                    Your data may need attention."
                     .to_owned(),
                 diagnostic: None,
             });
