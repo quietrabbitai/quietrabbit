@@ -19,7 +19,7 @@ use crate::providers::hosted_stream::{NullSink, StreamLimits};
 use crate::providers::loopback_test_server::{Canned, LoopbackServer, StreamStep};
 
 /// A fake provider key. Never a real one.
-const FAKE_KEY: &str = "sk-fake-h5-task20-000000000000000000000000";
+const FAKE_KEY: &str = "sk-fake-h5";
 
 fn chat_route(
     base: &str,
