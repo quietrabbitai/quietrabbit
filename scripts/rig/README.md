@@ -78,6 +78,12 @@ samples tmpfs usage into `df.txt` every 5 s. Environment: `RIG_APP_BIN`, `RIG_AP
 `src-tauri`, as `cargo tauri dev` uses), `RIG_RUST_LOG` (default `warn`). It reports any process still
 tied to the scratch dir after the app exits.
 
+`scratch-run.sh` puts the binary's own directory first on `LD_LIBRARY_PATH`, so the `libcef.so` cargo
+copied into `target/debug/` wins over one you name. To run another CEF, copy `quietrabbit` and
+`qr-cef-helper` into a folder without it (under `target/`, such as `target/other/debug/`), then set
+`RIG_APP_BIN` to the copy and `LD_LIBRARY_PATH` to that CEF's folder. Confirm the version at
+`http://127.0.0.1:N/json/version`.
+
 ### disk.sh: directory listing by name and size
 
 ```

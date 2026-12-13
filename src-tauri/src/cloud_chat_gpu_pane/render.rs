@@ -477,7 +477,8 @@ fn resolve_bind_group(
         PendingPaint::Accelerated { info } => {
             use cef::osr_texture_import::shared_texture_handle::SharedTextureHandle;
             let shared_handle = SharedTextureHandle::new(&info.info);
-            // SAFETY (items.id=872, cef 156): the cef crate's `import_texture`
+            // SAFETY (items.id=872; crate files unchanged in cef 158, items.id=1049):
+            // the cef crate's `import_texture`
             // is unsafe and requires the import to run inside the originating
             // `on_accelerated_paint` callback, while CEF's source frame is
             // still valid, with a device/queue on the same GPU as CEF. This

@@ -14,7 +14,7 @@
 //!    repeats `Credentials::CanCreateProcessInNewUserNS`.
 //!
 //! **RE-COMPARE ON EVERY CEF BUMP** (decisions.id=935, 984). Both copy
-//! Chromium's logic; compared with tag 156.0.8078.80:
+//! Chromium's logic; compared with tag 158.0.8127.108:
 //! `sandbox/linux/services/credentials.cc` (the probe sequence, `GetRESIds`),
 //! `sandbox/linux/services/namespace_utils.cc` (the id map writes),
 //! `content/browser/zygote_host/zygote_host_impl_linux.cc` (the selection

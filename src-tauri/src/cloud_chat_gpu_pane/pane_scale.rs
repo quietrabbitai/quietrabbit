@@ -60,7 +60,7 @@ pub(crate) fn popup_extent(css: u32, k: f64) -> u32 {
 
 /// Chromium's page zoom factor is `1.2 ^ level`.
 const ZOOM_FACTOR_PER_LEVEL: f64 = 1.2;
-/// Chromium 156.0.8078.80's page zoom limits, `kMinimumBrowserZoomFactor` and
+/// Chromium 158.0.8127.108's page zoom limits, `kMinimumBrowserZoomFactor` and
 /// `kMaximumBrowserZoomFactor` (third_party/blink/common/page/page_zoom.cc).
 /// The renderer clamps the level to them (`WebViewImpl::ClampZoomLevel`);
 /// `SetZoomLevel` in the browser process does not. Re-check on a CEF bump.
