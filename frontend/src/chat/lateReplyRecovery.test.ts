@@ -10,6 +10,7 @@ import {
   classifyRunStatus,
   emptyReplyNotice,
   findInFlightAssistantMessage,
+  isIncompleteReply,
 } from './lateReplyRecovery.ts'
 import type { MessageInfo } from '../bindings.ts'
 
@@ -134,6 +135,40 @@ assert.equal(classifyRunStatus(null), 'inactive', 'an unknown run_id (Ok(None) f
   assert.equal(
     emptyReplyNotice(msg({ sender: 'user', content: '', reply_status: 'cancelled' }), none),
     null,
+    'only assistant replies',
+  )
+}
+
+// -- isIncompleteReply (handoff 5 task 21, items.id=576) -----------------------
+// A reply that kept its text but did not finish (a sign-out stopped the run
+// after earlier paid steps, or a stream was stopped or cut) is shown with a
+// note under it, so it is not read as a finished answer.
+{
+  const kept = msg({ sender: 'assistant', content: 'The paid draft.', reply_status: 'cancelled', focus_run_id: 'run-k' })
+  assert.equal(isIncompleteReply(kept), true, 'a cancelled reply with text is marked incomplete')
+  assert.equal(
+    isIncompleteReply(msg({ sender: 'assistant', content: 'Cut text', reply_status: 'cut' })),
+    true,
+    'a cut reply with text is marked incomplete',
+  )
+  assert.equal(
+    isIncompleteReply(msg({ sender: 'assistant', content: '', reply_status: 'cancelled' })),
+    false,
+    'an empty stopped reply has its own notice',
+  )
+  assert.equal(
+    isIncompleteReply(msg({ sender: 'assistant', content: 'Done.', reply_status: 'complete' })),
+    false,
+    'a finished reply has no note',
+  )
+  assert.equal(
+    isIncompleteReply(msg({ sender: 'assistant', content: 'Failed.', reply_status: 'cancelled', is_error: true })),
+    false,
+    'an error message is not a kept reply',
+  )
+  assert.equal(
+    isIncompleteReply(msg({ sender: 'user', content: 'hi', reply_status: 'cancelled' })),
+    false,
     'only assistant replies',
   )
 }

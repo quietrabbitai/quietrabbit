@@ -248,6 +248,11 @@ pub struct StepContext {
     /// `stream`, whose token is a child of this one. None = never stopped
     /// (tests, runs without a lease).
     pub stop: Option<tokio_util::sync::CancellationToken>,
+    /// The run lease's paid-call token (handoff 4 task 14), a child of `stop`.
+    /// An explicit sign-out trips it: the step then makes no hosted call (it
+    /// ends as stopped) while a call already under way finishes and its reply
+    /// is kept. None = never stopped this way (no lease).
+    pub paid_stop: Option<tokio_util::sync::CancellationToken>,
     /// items.id=716: Some when this run belongs to an API conversation bound to
     /// one provider and model. The run then uses exactly that destination (the
     /// user's preference is not consulted) through the same consent, limits,
@@ -1093,7 +1098,23 @@ impl StepExecutor {
                 ollama_client().generate(&request).await
             }
         };
-        let Some(generate_result) = until_stopped(race_stop.as_ref(), generate_future).await else {
+        // Handoff 4 task 14: after an explicit sign-out no further paid hosted
+        // call is made. The step ends as stopped (the stop path below), so the
+        // run is cancelled; what earlier steps received stays on the track.
+        let signed_out = hosted_step && paid_calls_stopped(ctx);
+        if signed_out {
+            log::info!(
+                "executor: step '{}' not sent: the user signed out",
+                ctx.step.action_id
+            );
+        }
+        let raced = if signed_out {
+            drop(generate_future);
+            None
+        } else {
+            until_stopped(race_stop.as_ref(), generate_future).await
+        };
+        let Some(generate_result) = raced else {
             // Release the inference slot, then end the step. The run's owner
             // (lifecycle) sees the stop and cancels the run; this failure is
             // never shown or retried.
@@ -1107,6 +1128,17 @@ impl StepExecutor {
 
         let response = match generate_result {
             Ok(r) => r,
+            // Handoff 4 task 14: refused by the sign-out check in
+            // hosted_step_call (a sign-out that landed after the check above).
+            // Nothing was sent and nothing was shown, so the step just stops.
+            Err(_)
+                if hosted_step
+                    && paid_calls_stopped(ctx)
+                    && !stream_tail.cancelled
+                    && stream_tail.received_text.is_empty() =>
+            {
+                return Ok(Some(stopped_failure(ctx)));
+            }
             Err(e) => {
                 // items.id=715: a streamed reply that ended badly or was
                 // cancelled was still SHOWN, so Gate 2 flags what the user
@@ -2758,6 +2790,12 @@ async fn hosted_step_call<Tz: chrono::TimeZone>(
         plan_cap_micros: plan_cap_micros(ctx),
     };
 
+    // Handoff 4 task 14: the last point before anything is reserved or sent.
+    if paid_calls_stopped(ctx) {
+        return Err(ConductorError::Provider {
+            plain_language: "You signed out, so this request was not sent.".to_owned(),
+        });
+    }
     let result = match stream {
         None => metered_generate(client, &call, &hosted_request, &spend, tz).await,
         Some(parts) => {
@@ -3019,6 +3057,12 @@ async fn until_stopped<T>(
         }
         None => Some(fut.await),
     }
+}
+
+/// Whether an explicit sign-out has stopped this run's paid calls (handoff 4
+/// task 14): its lease's paid-call token is tripped.
+fn paid_calls_stopped(ctx: &StepContext) -> bool {
+    ctx.paid_stop.as_ref().is_some_and(|t| t.is_cancelled())
 }
 
 /// The failure mode of a step that was stopped (items.id=778, 816). Built only
@@ -5266,6 +5310,7 @@ mod tests {
         pt.seal();
         let ctx = StepContext {
             stop: None,
+            paid_stop: None,
             step: ActionDefinition {
                 action_id: "s1".to_owned(),
                 display_name: "Step 1".to_owned(),
@@ -5340,6 +5385,7 @@ mod tests {
         pt.seal();
         let ctx = StepContext {
             stop: None,
+            paid_stop: None,
             step: ActionDefinition {
                 action_id: "s1".to_owned(),
                 display_name: "Step 1".to_owned(),
@@ -5400,6 +5446,7 @@ mod tests {
         let pt = PersonalTrack::new();
         let ctx = StepContext {
             stop: None,
+            paid_stop: None,
             step: ActionDefinition {
                 action_id: "s1".to_owned(),
                 display_name: "Step 1".to_owned(),
@@ -5472,6 +5519,7 @@ mod tests {
         use crate::conductor::tokens::{ActionDefinition, StepType};
         StepContext {
             stop: None,
+            paid_stop: None,
             step: ActionDefinition {
                 action_id: "s1".to_owned(),
                 display_name: "Step 1".to_owned(),
@@ -6238,6 +6286,134 @@ mod tests {
                 .unwrap_err();
             assert_eq!(block_code(&err), "spend_block.cap_required");
             assert_eq!(server.connections(), 0);
+        })
+        .await;
+    }
+
+    /// Wire a run's lease into its step context the way lifecycle does.
+    fn wire_lease(ctx: &mut StepContext, lease: &crate::auth::writer_gate::WriterLease) {
+        ctx.stop = Some(lease.stop_token().clone());
+        ctx.paid_stop = Some(lease.paid_stop_token().clone());
+    }
+
+    async fn call_hosted_ctx(
+        pool: &sqlx::SqlitePool,
+        model: &ProviderModel,
+        ctx: &StepContext,
+    ) -> Result<GenerateResponse, ConductorError> {
+        hosted_step_call(
+            &loopback_client(),
+            pool,
+            ctx,
+            "fixture-host-a",
+            model,
+            &generate_request("hello there"),
+            &ReviewedPrompt::for_test("hello there"),
+            &chrono::Utc,
+            loopback_build,
+            None,
+        )
+        .await
+    }
+
+    /// Handoff 4 task 14: after an explicit sign-out a run's next paid call is
+    /// not sent; after an idle lock it is (an approved run may finish).
+    #[tokio::test]
+    async fn t14_after_sign_out_a_runs_next_paid_call_is_not_sent() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok(), loopback_chat_ok()]);
+            let (key_hex, model) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            grant_consent(&pool, &key_hex, false).await;
+            set_cost_limit(&key_hex, spend_store::LimitPeriod::Month, 5_000_000, false).await;
+            let registry = crate::auth::registry::KeyRegistry::default();
+            let groups = crate::auth::registry::GroupKeyRegistry::default();
+            let sessions = crate::provider_credentials::session::ConnectSessions::default();
+
+            // Idle lock: the run's next call still goes out.
+            let lease = crate::auth::writer_gate::acquire(
+                SPEND_USER,
+                crate::auth::writer_gate::Kind::FocusRun,
+            )
+            .unwrap();
+            let mut ctx = hosted_ctx(RunAttendance::Attended, &key_hex);
+            wire_lease(&mut ctx, &lease);
+            crate::auth::idle_timeout::lock_session(
+                &pool,
+                &registry,
+                &groups,
+                &sessions,
+                Some(SPEND_USER),
+                crate::auth::idle_timeout::LockReason::Idle,
+            )
+            .await
+            .unwrap();
+            assert!(call_hosted_ctx(&pool, &model, &ctx).await.is_ok());
+            assert_eq!(server.connections(), 1);
+            drop(lease);
+
+            // Sign-out: it does not.
+            let lease = crate::auth::writer_gate::acquire(
+                SPEND_USER,
+                crate::auth::writer_gate::Kind::FocusRun,
+            )
+            .unwrap();
+            let mut ctx = hosted_ctx(RunAttendance::Attended, &key_hex);
+            wire_lease(&mut ctx, &lease);
+            crate::auth::idle_timeout::lock_session(
+                &pool,
+                &registry,
+                &groups,
+                &sessions,
+                Some(SPEND_USER),
+                crate::auth::idle_timeout::LockReason::LoggedOut,
+            )
+            .await
+            .unwrap();
+            assert!(call_hosted_ctx(&pool, &model, &ctx).await.is_err());
+            assert_eq!(server.connections(), 1, "nothing more reached the provider");
+        })
+        .await;
+    }
+
+    /// Handoff 4 task 14: a paid call already under way when the user signs out
+    /// is not cut off; its reply comes back (so the run saves it) and the ledger
+    /// is settled with the real usage.
+    #[tokio::test]
+    async fn t14_a_call_under_way_at_sign_out_finishes_and_its_reply_is_kept() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![
+                loopback_chat_ok().with_delay(std::time::Duration::from_millis(400))
+            ]);
+            let (key_hex, model) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            grant_consent(&pool, &key_hex, false).await;
+            set_cost_limit(&key_hex, spend_store::LimitPeriod::Month, 5_000_000, false).await;
+            let lease = crate::auth::writer_gate::acquire(
+                SPEND_USER,
+                crate::auth::writer_gate::Kind::FocusRun,
+            )
+            .unwrap();
+            let mut ctx = hosted_ctx(RunAttendance::Attended, &key_hex);
+            wire_lease(&mut ctx, &lease);
+            let (result, ()) = tokio::join!(call_hosted_ctx(&pool, &model, &ctx), async {
+                server
+                    .wait_for_request(std::time::Duration::from_secs(5))
+                    .await;
+                assert_eq!(crate::auth::writer_gate::stop_paid_calls(SPEND_USER), 1);
+            });
+            let reply = result.expect("the call under way finishes");
+            assert_eq!(reply.content, "ok");
+            assert!(!lease.stop_token().is_cancelled(), "the run itself goes on");
+            use sqlx::Row;
+            let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
+            let outcome: String = sqlx::query("SELECT outcome FROM provider_usage_ledger")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(outcome, "ok", "settled as a completed call");
+            // And the next call of the same run is not sent.
+            assert!(call_hosted_ctx(&pool, &model, &ctx).await.is_err());
+            assert_eq!(server.connections(), 1);
         })
         .await;
     }
@@ -7773,7 +7949,9 @@ mod tests {
                 .unwrap();
                 let (outcome, source, _, tout, _, _) = only_ledger_row(&key_hex).await;
                 assert_eq!((outcome.as_str(), source.as_str()), ("ok", "estimated"));
-                assert_eq!(tout, 3, "ceil(11 bytes / 4)");
+                // Handoff 5 task 20 (S-1): with no usage the call settles at the
+                // reserved worst case, so its output is the limit that was sent.
+                assert_eq!(tout, 128, "the reserved output limit");
             })
             .await;
         }

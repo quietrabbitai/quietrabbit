@@ -1977,6 +1977,10 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// rehydrate_focus_run from that marker; taken by execute(), which reviews the
     /// recorded output again before it runs the next step.
     pub(crate) promotion_review_pending: Option<String>,
+    /// items.id=576: positions on the task track of steps that were recorded
+    /// but did not finish: their step or its Gate 3 review failed. Their text
+    /// is never saved by keep_paid_replies_after_sign_out.
+    rejected_steps: std::collections::HashSet<usize>,
     /// items.id=1028 R1: set by rehydrate_focus_run when the run resumes AT a
     /// parked step. execute() checkpoints as soon as a step completes, so that
     /// the parking snapshot stops being the latest one.
@@ -2075,6 +2079,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             resume_basis: None,
             resume_claimed: false,
             promotion_review_pending: None,
+            rejected_steps: std::collections::HashSet::new(),
             checkpoint_resumed_step: false,
             pass_start_absent: None,
             lease: None,
@@ -3358,8 +3363,9 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         // first, with the user's answers now stored; the step is not run again.
         if let Some(action_id) = self.promotion_review_pending.take() {
             if let Some(failure) = self.review_recorded_step(&action_id).await? {
+                self.reject_recorded_step(&action_id);
                 if self.failure_ends_run(&failure) {
-                    return Ok(Some(self.stopped_result()));
+                    return Ok(Some(self.stopped().await));
                 }
                 if failure.action == FailureAction::Degrade {
                     self._checkpointing_suspended = true;
@@ -3380,7 +3386,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
 
             // items.id=778: the user chose 'Stop and save' for a key rotation.
             if self.stop_requested() {
-                return Ok(Some(self.stopped_result()));
+                return Ok(Some(self.stopped().await));
             }
 
             // Clone step to release focus_def borrow before &mut self calls below.
@@ -3561,7 +3567,9 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 }));
             }
 
+            let recorded_before = self.recorded_steps();
             let step_failure = self.execute_step(&step, i).await?;
+            self.reject_unfinished_steps(recorded_before, step_failure.is_some());
 
             // items.id=778: a step that failed because it was stopped is not a
             // failure to park or retry; the run is cancelled. items.id=816: a
@@ -3571,7 +3579,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 .as_ref()
                 .is_some_and(|f| self.failure_ends_run(f))
             {
-                return Ok(Some(self.stopped_result()));
+                return Ok(Some(self.stopped().await));
             }
 
             if let Some(failure) = step_failure {
@@ -3654,6 +3662,134 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// only by `stopped_failure` in executor.rs.
     fn failure_ends_run(&self, failure: &FailureResult) -> bool {
         self.stop_requested() || is_user_stop(failure)
+    }
+
+    /// End a stopped run (items.id=778, 816; handoff 4 task 14): every stop
+    /// path in execute() returns this.
+    async fn stopped(&mut self) -> RunResult {
+        self.keep_paid_replies_after_sign_out().await;
+        self.stopped_result()
+    }
+
+    /// Whether an explicit sign-out stopped this run's paid calls (handoff 4
+    /// task 14): its lease's paid-call token is tripped while its own stop
+    /// token is not. A user's Cancel or a rotation's stop trips the stop token,
+    /// and with it the paid-call token, which is its child.
+    fn signed_out(&self) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|l| l.paid_stop_token().is_cancelled() && !l.stop_token().is_cancelled())
+    }
+
+    fn recorded_steps(&self) -> usize {
+        self.task_track.as_ref().map_or(0, |t| t.steps().len())
+    }
+
+    /// Mark what one execute_step call recorded and did not finish: everything
+    /// if it failed (Step 13 fails after Step 12 recorded the text), and every
+    /// copy but the last if a retry recorded the step again.
+    fn reject_unfinished_steps(&mut self, recorded_before: usize, failed: bool) {
+        let now = self.recorded_steps();
+        let end = if failed { now } else { now.saturating_sub(1) };
+        self.rejected_steps.extend(recorded_before..end);
+    }
+
+    /// Mark the recorded step whose Gate 3 review did not pass on resume.
+    fn reject_recorded_step(&mut self, action_id: &str) {
+        let position = self
+            .task_track
+            .as_ref()
+            .and_then(|t| t.steps().iter().rposition(|s| s.action_id == action_id));
+        self.rejected_steps.extend(position);
+    }
+
+    /// The replies of the steps that used a hosted model and finished, in the
+    /// order they ran, separated by a blank line.
+    fn paid_replies(&self) -> String {
+        let Some(track) = self.task_track.as_ref() else {
+            return String::new();
+        };
+        track
+            .steps()
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                s.routing_tier_used >= 2
+                    && !s.content.trim().is_empty()
+                    && !self.rejected_steps.contains(i)
+            })
+            .map(|(_, s)| s.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// items.id=576 option A (Jason): a run stopped by a sign-out keeps the
+    /// replies already received from its earlier paid steps. Every finished
+    /// hosted step's text goes on the chat's reply row, in order, marked
+    /// `cancelled`; a local step's text is not saved. Text a stopped stream
+    /// already left on the row stays, after them (decisions.id=883). The crisis
+    /// resources go with it, as they go with any finished reply. A run with no
+    /// chat reply row keeps nothing; a failed write is reported like any lost
+    /// reply.
+    async fn keep_paid_replies_after_sign_out(&self) {
+        if !self.signed_out() {
+            return;
+        }
+        let mut content = self.paid_replies();
+        if content.is_empty() {
+            return;
+        }
+        let (Some(run_id), Some(key_hex)) = (self.focus_run_id.as_deref(), self.key_hex.as_deref())
+        else {
+            return;
+        };
+        // A read that fails leaves nothing to append; the write below then
+        // fails the same way and is reported.
+        if let Ok(Some(reply)) =
+            crate::persistence::message_store::find_assistant_message_by_focus_run_id(
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+                run_id,
+            )
+            .await
+        {
+            if !reply.is_error && !reply.content.is_empty() {
+                content.push_str("\n\n");
+                content.push_str(&reply.content);
+            }
+        }
+        if self.crisis_floor_triggered {
+            content.push_str("\n\n");
+            content.push_str(&crate::conductor::crisis::resource_block());
+        }
+        let kept = crate::write_failure::retry_transient(|| async {
+            crate::persistence::message_store::set_reply_outcome(
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+                run_id,
+                crate::persistence::message_store::ReplyStatus::Cancelled,
+                Some(&content),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+        .await;
+        match kept {
+            Ok(false) => {} // not a chat send: there is no reply row to keep it on
+            Ok(true) => log::info!(
+                "lifecycle: run {run_id} stopped by a sign-out; the reply from its earlier \
+                 steps is kept, marked incomplete"
+            ),
+            Err(e) => crate::write_failure::report(
+                self.app_handle.as_ref(),
+                crate::write_failure::Lost::Reply,
+                &format!(
+                    "lifecycle: could not keep the reply of run {run_id} after a sign-out: {e}"
+                ),
+            ),
+        }
     }
 
     /// The result of a run stopped for a key rotation: `cancelled`, with no
@@ -4182,6 +4318,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             attendance: self.attendance,
             stream: self.chat_stream.clone(),
             stop: self.lease.as_ref().map(|l| l.stop_token().clone()),
+            paid_stop: self.lease.as_ref().map(|l| l.paid_stop_token().clone()),
             bound: self.chat_binding.clone(),
             store_tokens: self.store_tokens.clone(),
             plan: self.plan.clone(),
@@ -10416,6 +10553,261 @@ mod tests {
             crate::conductor::privacy::logger::TestLogger::for_run(user, "p", ""),
         ));
         run
+    }
+
+    mod sign_out_keep_tests {
+        // src-tauri/src/conductor/sign_out_keep_tests.rs
+        //
+        // Handoff 5 task 21 (a), items.id=576 option A (Jason): when an explicit
+        // sign-out stops a multi-step run, the replies already received from earlier
+        // paid steps are saved, marked incomplete. Before this, handoff 4's sign-out
+        // patch (0010) cancelled the run and dropped them.
+        //
+        // These drive the stop path itself (`stopped`), which every stop in execute()
+        // returns through. No step runs, so no model is needed.
+
+        use super::super::*;
+        use super::{one_step_run, with_temp_data_root, CRISIS_TEST_KEY_HEX};
+        use crate::persistence::message_store::{self, ReplyStatus};
+
+        const CHAT: &str = "chat-576";
+
+        /// A run with one completed step on its track, and a chat reply row waiting
+        /// for it, as a chat send leaves it.
+        async fn run_with_a_finished_step(
+            user: &str,
+            tier_used: i32,
+            content: &str,
+        ) -> FocusRun<crate::conductor::privacy::logger::TestLogger> {
+            let mut run = one_step_run(user);
+            let run_id = run.focus_run_id.clone().unwrap();
+            crate::persistence::migrations::migrate_messages_db(user, "p", CRISIS_TEST_KEY_HEX)
+                .await
+                .unwrap();
+            message_store::save_message(user, "p", CRISIS_TEST_KEY_HEX, CHAT, "user", "hi", None)
+                .await
+                .unwrap();
+            message_store::save_message(
+                user,
+                "p",
+                CRISIS_TEST_KEY_HEX,
+                CHAT,
+                "assistant",
+                "",
+                Some(&run_id),
+            )
+            .await
+            .unwrap();
+            run.task_track.as_mut().unwrap().add_step(TaskStep {
+                action_id: "s0".to_owned(),
+                output_var: Some("draft".to_owned()),
+                content: content.to_owned(),
+                sensitivity_severity: 1,
+                routing_tier_used: tier_used,
+                personal_flagged: false,
+                audit_unavailable: false,
+                truncated: false,
+            });
+            run.attach_lease(
+                crate::auth::writer_gate::acquire(user, crate::auth::writer_gate::Kind::FocusRun)
+                    .unwrap(),
+            )
+            .unwrap();
+            run
+        }
+
+        async fn reply_of(
+            user: &str,
+            run: &FocusRun<crate::conductor::privacy::logger::TestLogger>,
+        ) -> message_store::MessageRecord {
+            message_store::find_assistant_message_by_focus_run_id(
+                user,
+                "p",
+                CRISIS_TEST_KEY_HEX,
+                run.focus_run_id.as_deref().unwrap(),
+            )
+            .await
+            .unwrap()
+            .expect("the reply row")
+        }
+
+        #[tokio::test]
+        async fn t576_a_sign_out_keeps_the_reply_of_an_earlier_paid_step_marked_incomplete() {
+            with_temp_data_root(async {
+                let user = "u-576-paid";
+                let mut run = run_with_a_finished_step(user, 2, "The paid draft.").await;
+                assert_eq!(crate::auth::writer_gate::stop_paid_calls(user), 1);
+
+                let result = run.stopped().await;
+                assert_eq!(result.status, "cancelled");
+
+                let reply = reply_of(user, &run).await;
+                assert_eq!(reply.content, "The paid draft.", "the paid reply is saved");
+                assert_eq!(
+                    reply.reply_status,
+                    ReplyStatus::Cancelled,
+                    "marked incomplete"
+                );
+                assert!(!reply.is_error);
+
+                // The chat reply's finalize step leaves the kept text alone.
+                let run_id = run.focus_run_id.clone().unwrap();
+                crate::commands::messages::finalize_chat_reply(
+                    user,
+                    "p",
+                    CRISIS_TEST_KEY_HEX,
+                    &run_id,
+                    &Ok(result),
+                    None,
+                )
+                .await;
+                let reply = reply_of(user, &run).await;
+                assert_eq!(reply.content, "The paid draft.");
+                assert_eq!(reply.reply_status, ReplyStatus::Cancelled);
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn t576_the_crisis_resources_stay_with_a_kept_reply() {
+            with_temp_data_root(async {
+                let user = "u-576-crisis";
+                let mut run = run_with_a_finished_step(user, 3, "The paid draft.").await;
+                run.crisis_floor_triggered = true;
+                crate::auth::writer_gate::stop_paid_calls(user);
+                run.stopped().await;
+                let reply = reply_of(user, &run).await;
+                assert!(reply.content.starts_with("The paid draft.\n\n"));
+                assert!(reply
+                    .content
+                    .ends_with(&crate::conductor::crisis::resource_block()));
+            })
+            .await;
+        }
+
+        /// Only a sign-out keeps them: a user's Cancel or a rotation's stop is
+        /// unchanged (nothing is written over the empty reply row here).
+        #[tokio::test]
+        async fn t576_a_cancel_or_rotation_stop_keeps_nothing_new() {
+            with_temp_data_root(async {
+                let user = "u-576-cancel";
+                let mut run = run_with_a_finished_step(user, 2, "The paid draft.").await;
+                run.lease.as_ref().unwrap().stop_token().cancel();
+                assert_eq!(run.stopped().await.status, "cancelled");
+                assert_eq!(reply_of(user, &run).await.content, "");
+            })
+            .await;
+        }
+
+        fn step(id: &str, tier_used: i32, content: &str) -> TaskStep {
+            TaskStep {
+                action_id: id.to_owned(),
+                output_var: Some(id.to_owned()),
+                content: content.to_owned(),
+                sensitivity_severity: 1,
+                routing_tier_used: tier_used,
+                personal_flagged: false,
+                audit_unavailable: false,
+                truncated: false,
+            }
+        }
+
+        /// Every finished paid reply is kept, in order; a local step between
+        /// them is not.
+        #[tokio::test]
+        async fn t576_every_paid_reply_is_kept_in_order_without_local_text() {
+            with_temp_data_root(async {
+                let user = "u-576-two";
+                let mut run = run_with_a_finished_step(user, 2, "First paid reply.").await;
+                let track = run.task_track.as_mut().unwrap();
+                track.add_step(step("s1", 1, "A local check."));
+                track.add_step(step("s2", 2, "Second paid reply."));
+                crate::auth::writer_gate::stop_paid_calls(user);
+                run.stopped().await;
+                assert_eq!(
+                    reply_of(user, &run).await.content,
+                    "First paid reply.\n\nSecond paid reply."
+                );
+            })
+            .await;
+        }
+
+        /// A step recorded and then failed (Gate 3 runs after the text is
+        /// recorded), or recorded again by a retry, is not saved.
+        #[tokio::test]
+        async fn t576_a_step_that_failed_or_awaits_its_review_is_never_saved() {
+            with_temp_data_root(async {
+                let user = "u-576-unfinished";
+                let mut run = run_with_a_finished_step(user, 2, "Finished reply.").await;
+                let before = run.recorded_steps();
+                let track = run.task_track.as_mut().unwrap();
+                track.add_step(step("s1", 2, "Superseded by a retry."));
+                track.add_step(step("s1", 2, "Retried reply."));
+                run.reject_unfinished_steps(before, false);
+
+                let before = run.recorded_steps();
+                run.task_track
+                    .as_mut()
+                    .unwrap()
+                    .add_step(step("s2", 2, "Failed step."));
+                run.reject_unfinished_steps(before, true);
+
+                // The resume path: the recorded step's review did not pass.
+                run.task_track
+                    .as_mut()
+                    .unwrap()
+                    .add_step(step("s3", 2, "Awaiting review."));
+                run.reject_recorded_step("s3");
+
+                crate::auth::writer_gate::stop_paid_calls(user);
+                run.stopped().await;
+                assert_eq!(
+                    reply_of(user, &run).await.content,
+                    "Finished reply.\n\nRetried reply."
+                );
+            })
+            .await;
+        }
+
+        /// What a stopped stream already showed stays, after the earlier replies.
+        #[tokio::test]
+        async fn t576_text_already_shown_stays_after_the_earlier_replies() {
+            with_temp_data_root(async {
+                let user = "u-576-shown";
+                let mut run = run_with_a_finished_step(user, 2, "The paid draft.").await;
+                message_store::set_reply_outcome(
+                    user,
+                    "p",
+                    CRISIS_TEST_KEY_HEX,
+                    run.focus_run_id.as_deref().unwrap(),
+                    ReplyStatus::Cancelled,
+                    Some("Half a sec"),
+                )
+                .await
+                .unwrap();
+                crate::auth::writer_gate::stop_paid_calls(user);
+                run.stopped().await;
+                assert_eq!(
+                    reply_of(user, &run).await.content,
+                    "The paid draft.\n\nHalf a sec"
+                );
+            })
+            .await;
+        }
+
+        /// A run whose earlier steps were all local spent nothing: the rule is about
+        /// paid replies, so nothing is kept (as before).
+        #[tokio::test]
+        async fn t576_with_no_earlier_paid_step_nothing_is_kept() {
+            with_temp_data_root(async {
+                let user = "u-576-local";
+                let mut run = run_with_a_finished_step(user, 1, "A local draft.").await;
+                crate::auth::writer_gate::stop_paid_calls(user);
+                assert_eq!(run.stopped().await.status, "cancelled");
+                assert_eq!(reply_of(user, &run).await.content, "");
+            })
+            .await;
+        }
     }
 
     /// items.id=816: a user's cancel, by run id, stops a run the way a rotation's

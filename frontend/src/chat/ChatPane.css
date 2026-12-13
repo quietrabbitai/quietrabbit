@@ -64,6 +64,13 @@
   word-break: break-word;
 }
 
+.chat-pane__incomplete-note {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .chat-pane__message--unsent {
   opacity: 0.6;
 }

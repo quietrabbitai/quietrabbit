@@ -18,6 +18,7 @@ import { CrossPersonaConfirmModal, type CrossPersonaFactDecision } from './Cross
 import {
   classifyRunStatus,
   emptyReplyNotice,
+  isIncompleteReply,
   findInFlightAssistantMessage,
 } from './lateReplyRecovery'
 import { cancelRetryWait } from './retryWait'
@@ -1364,6 +1365,11 @@ export function ChatPane({
                             : emptyReplyNotice(m, deadRunIds) === 'didNotFinish'
                               ? t('navShell.chat.replyDidNotFinish')
                               : m.content}
+                    </span>
+                  )}
+                  {isIncompleteReply(m) && m.id !== liveMessageId && (
+                    <span className="chat-pane__incomplete-note">
+                      {t('navShell.chat.replyIncomplete')}
                     </span>
                   )}
                 </li>

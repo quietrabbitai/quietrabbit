@@ -103,6 +103,7 @@ fn ctx(
 ) -> StepContext {
     StepContext {
         stop: None,
+        paid_stop: None,
         step: step.clone(),
         focus_id: FOCUS.to_owned(),
         focus_run_id: "canary-run".to_owned(),

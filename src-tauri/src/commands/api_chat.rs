@@ -592,9 +592,11 @@ pub async fn send_api_chat_message(
     // Streamed, with a cancel token the caller reaches through
     // cancel_chat_stream (items.id=715).
     // A 'Stop and save' for a key rotation (items.id=778) trips the lease's
-    // token, which cancels the stream like the Stop button does.
+    // token, which cancels the stream like the Stop button does. The stream is
+    // a child of the lease's paid-call token, itself a child of that token, so
+    // an explicit sign-out (handoff 4 task 14) ends the stream the same way.
     run.chat_stream = Some(match run.lease.as_ref() {
-        Some(lease) => chat_registry.register_child_of(&user_id, &run_id, lease.stop_token()),
+        Some(lease) => chat_registry.register_child_of(&user_id, &run_id, lease.paid_stop_token()),
         None => chat_registry.register(&user_id, &run_id),
     });
 

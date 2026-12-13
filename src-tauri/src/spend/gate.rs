@@ -576,16 +576,20 @@ pub fn settlement_for(reserved: &Reserved, attempt: &HostedAttempt) -> SettleAct
     }
 
     match &attempt.result {
-        // A successful answer whose response carried no usage: charge QR's
-        // own estimate and say so.
+        // A successful answer whose response carried no usage (S-1,
+        // items.id=1034): the visible text says nothing about hidden
+        // reasoning, which providers bill as output, so the call is charged
+        // the reserved worst case (the whole output limit) and flagged as an
+        // estimate. Charging the visible text let caps and budgets keep
+        // clearing calls after real spend had passed them.
         Ok(o) => {
             let prompt = reserved.input_tokens;
-            let completion = (o.response.content.len() as u64).div_ceil(4);
+            let completion = reserved.output_limit;
             SettleAction::Settle(Settlement {
                 tokens_in: clamp_i64(prompt),
                 tokens_out: clamp_i64(completion),
                 reasoning_tokens: None,
-                cost_micros: cost_of(&reserved.quote, prompt, completion),
+                cost_micros: reserved.worst_case_micros.max(0),
                 outcome: if o.truncated {
                     LedgerOutcome::Truncated
                 } else {

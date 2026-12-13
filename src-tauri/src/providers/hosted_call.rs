@@ -110,6 +110,11 @@ const OPENAI_LIMIT_KEYS: [&str; 2] = ["max_completion_tokens", "max_tokens"];
 /// Option keys a row may never set (the client owns them).
 const FORBIDDEN_OPTION_KEYS: [&str; 3] = ["model", "messages", "stream"];
 
+/// Option keys that ask for several answers per call, each billed as output
+/// (S-3, items.id=1034). The pre-flight worst case is priced for one answer,
+/// so a row or a provider's required options may set one only to 1 (or null).
+const OUTPUT_MULTIPLIER_KEYS: [&str; 2] = ["n", "best_of"];
+
 /// Header names a row may never set.
 const FORBIDDEN_HEADER_NAMES: [&str; 8] = [
     "host",
@@ -656,6 +661,17 @@ fn parse_options(
         }
     }
     let merged = merge_required_options(route, dialect, obj)?;
+    // S-3 (items.id=1034): checked on the merged options, so a provider's
+    // required options cannot set a multiplier either.
+    for k in OUTPUT_MULTIPLIER_KEYS {
+        if let Some(v) = merged.get(k) {
+            if !(v.is_null() || v.as_u64() == Some(1)) {
+                return Err(fail(
+                    "this model's request options ask for more than one answer per call",
+                ));
+            }
+        }
+    }
     // items.id=715: `stream_options` is honored only on streamed calls and is
     // dropped from whole-body calls. A row may replace the default or, with
     // JSON null, remove it for a provider that rejects it.

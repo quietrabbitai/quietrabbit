@@ -26,8 +26,10 @@
 //     (including before the first byte)                    -> Interrupt
 //   cancel before dispatch        Err, reached_provider false -> Release
 // Only a FINAL usage figure counts as usage (an Anthropic message_start
-// figure is not final; the OpenAI-style usage frame is). Cancel never maps to
-// Release once the request may have been sent.
+// figure is not final; an OpenAI-style usage object is final only on the
+// frame with the finish reason or a later one, S-2), and only on a Done
+// ending: every other ending drops it. Cancel never maps to Release once the
+// request may have been sent.
 //
 // NO AUTO-RETRY AFTER TEXT WAS SHOWN: a failure after the first delta is a
 // terminal `StreamInterrupted`. NO AUTO-RETRY OF A POSSIBLY BILLED CALL
@@ -329,17 +331,22 @@ impl StreamDecoder {
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             return Err(Fault::Upstream(classify_error(err)));
         }
-        // A usage object on any frame (usually the last, with an empty or
-        // single-choice body) is the accounting frame.
-        if let Some(u) = extract_usage(Dialect::OpenaiChat, &v) {
-            self.usage_final = Some(u);
-        }
         let choice = &v["choices"][0];
         if let Some(reason) = choice["finish_reason"].as_str() {
             if reason == "error" {
                 return Err(Fault::Upstream(Upstream::Other));
             }
             self.finish_reason = Some(reason.to_owned());
+        }
+        // The accounting frame (usually the last, with an empty or
+        // single-choice body). S-2 (items.id=1034): some servers send a
+        // running usage object on every chunk, so a usage object counts as
+        // final only on the frame that carries the finish reason or on a
+        // later one; an earlier, running figure is ignored.
+        if self.finish_reason.is_some() {
+            if let Some(u) = extract_usage(Dialect::OpenaiChat, &v) {
+                self.usage_final = Some(u);
+            }
         }
         match choice["delta"]["content"].as_str() {
             Some(t) if !t.is_empty() => Ok(Step::Text(t.to_owned())),
@@ -879,7 +886,11 @@ impl HostedClient {
         StreamAttempt {
             attempt: HostedAttempt {
                 result,
-                usage,
+                // S-2 (items.id=1034): any ending but Done keeps the reserved
+                // worst case. The provider may go on generating, and billing,
+                // after a cut, a timeout or a cancel, so a usage figure seen
+                // before it is not what the call cost.
+                usage: None,
                 rate_limit,
                 http_status,
                 reached_provider: true,

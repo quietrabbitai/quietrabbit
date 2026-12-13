@@ -66,3 +66,16 @@ export function emptyReplyNotice(
   if (m.focus_run_id && deadRunIds.has(m.focus_run_id)) return 'didNotFinish'
   return null
 }
+
+/** Handoff 5 task 21 (items.id=576): a reply that kept its text but did not
+ *  finish -- a sign-out stopped the run after earlier paid steps, or a stream
+ *  was stopped or cut. It shows its text with a note under it, so it is not
+ *  read as a finished answer. Read from the saved row. */
+export function isIncompleteReply(m: MessageInfo): boolean {
+  return (
+    m.sender === 'assistant' &&
+    !m.is_error &&
+    m.content !== '' &&
+    (m.reply_status === 'cancelled' || m.reply_status === 'cut')
+  )
+}

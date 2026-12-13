@@ -177,6 +177,17 @@ pub async fn lock_session(
         "lock_session: locking user={user_id:?} reason={}",
         reason.as_str()
     );
+    // Handoff 4 task 14: an explicit sign-out stops further paid hosted calls,
+    // API Chat streams included. Every other lock (idle, the ceiling, an epoch
+    // change) lets approved runs finish, as before.
+    if reason == LockReason::LoggedOut {
+        if let Some(user_id) = user_id {
+            let n = crate::auth::writer_gate::stop_paid_calls(user_id);
+            if n > 0 {
+                log::info!("lock_session: sign-out stopped paid calls for {n} run(s)");
+            }
+        }
+    }
     key_registry.clear().await;
     // items.id=714: same boundary as commands::auth::logout -- a connect
     // dialog's session and any clipboard text held for an unconfirmed key end
@@ -1101,6 +1112,65 @@ mod tests {
         .await
         .unwrap();
         assert!(sessions.is_empty());
+    }
+
+    /// The token commands::api_chat makes an API Chat stream a child of.
+    fn api_chat_parent(
+        lease: &crate::auth::writer_gate::WriterLease,
+    ) -> &tokio_util::sync::CancellationToken {
+        lease.paid_stop_token()
+    }
+
+    /// Whether the run's executor refuses its next paid call.
+    fn paid_calls_stopped(lease: &crate::auth::writer_gate::WriterLease) -> bool {
+        lease.paid_stop_token().is_cancelled()
+    }
+
+    // Handoff 4 task 14: an explicit sign-out stops a run's paid calls,
+    // including an API Chat stream, and an idle lock lets the run finish. The
+    // stream is wired the way commands::api_chat wires it.
+    #[tokio::test]
+    async fn t14_sign_out_stops_paid_calls_and_an_idle_lock_does_not() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        let group_key_registry = app.state::<GroupKeyRegistry>();
+        let pool = app.state::<sqlx::SqlitePool>();
+        let sessions = ConnectSessions::default();
+        let streams = crate::chat_stream::ChatStreamRegistry::default();
+        use crate::auth::writer_gate::{acquire, Kind};
+
+        for (user, reason, stops) in [
+            ("t14-signs-out", LockReason::LoggedOut, true),
+            ("t14-goes-idle", LockReason::Idle, false),
+        ] {
+            let run = acquire(user, Kind::FocusRun).unwrap();
+            let reply = acquire(user, Kind::Reply).unwrap();
+            let stream = streams.register_child_of(user, "run-1", api_chat_parent(&reply));
+            lock_session(
+                &pool,
+                &registry,
+                &group_key_registry,
+                &sessions,
+                Some(user),
+                reason,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                stream.token().is_cancelled(),
+                stops,
+                "{user}: the API Chat stream"
+            );
+            assert_eq!(
+                paid_calls_stopped(&run),
+                stops,
+                "{user}: the run's paid calls"
+            );
+            // Neither lock trips the run's own stop: an approved run keeps
+            // its local work and a reply already received still saves.
+            assert!(!run.stop_token().is_cancelled(), "{user}");
+        }
     }
 
     #[test]

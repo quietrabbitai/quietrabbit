@@ -769,8 +769,8 @@ fn a_malformed_answer_that_carried_usage_is_still_charged() {
 
 #[test]
 fn a_success_with_no_usage_is_charged_a_flagged_estimate() {
-    // 40 bytes of content -> 10 estimated output tokens; input is the
-    // pre-flight estimate.
+    // S-1 (items.id=1034): the estimate is the reserved worst case, the
+    // pre-flight input and the whole output limit, whatever the visible text.
     let content = "x".repeat(40);
     let s = settled(&attempt(
         Ok(ok_outcome(&content, false)),
@@ -780,9 +780,9 @@ fn a_success_with_no_usage_is_charged_a_flagged_estimate() {
     ));
     assert_eq!(s.usage_source, UsageSource::Estimated);
     assert_eq!(s.tokens_in, 1000);
-    assert_eq!(s.tokens_out, 10);
+    assert_eq!(s.tokens_out, 1000);
     assert_eq!(s.outcome, LedgerOutcome::Ok);
-    assert_eq!(s.cost_micros, 500 + 15);
+    assert_eq!(s.cost_micros, 2000);
 }
 
 #[test]
@@ -2000,3 +2000,7 @@ fn the_plan_cap_sits_after_the_checks_before_the_reserve_and_can_only_refuse() {
         "the field and the one check"
     );
 }
+
+// Handoff 5, task 20 (items.id=1034 riders S-1, S-2, S-3): spend accounting.
+#[path = "settle_findings_tests.rs"]
+mod settle_findings_tests;
