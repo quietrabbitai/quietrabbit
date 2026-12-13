@@ -1125,13 +1125,17 @@ fn only_a_busy_file_or_a_stuck_sidecar_is_transient() {
     assert!(RotationError::Busy {
         rel_path: "x".into()
     }
-    .is_transient());
+    .is_transient(false));
     assert!(RotationError::LeftoverSidecar {
         rel_path: "x".into()
     }
-    .is_transient());
-    assert!(RotationError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock)).is_transient());
-    assert!(!RotationError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)).is_transient());
+    .is_transient(false));
+    assert!(
+        RotationError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock)).is_transient(false)
+    );
+    assert!(
+        !RotationError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)).is_transient(false)
+    );
     for hard in [
         RotationError::EpochChanged,
         RotationError::Item {
@@ -1144,7 +1148,7 @@ fn only_a_busy_file_or_a_stuck_sidecar_is_transient() {
         },
         RotationError::ActiveRuns(1),
     ] {
-        assert!(!hard.is_transient(), "{hard:?}");
+        assert!(!hard.is_transient(false), "{hard:?}");
     }
 }
 
@@ -1176,6 +1180,181 @@ async fn a_failure_that_outlasts_the_retries_rolls_back_and_changes_nothing() {
     let (_, left) = env.transient_failures.as_ref().unwrap();
     assert_eq!(left.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_rolled_back(&fx).await;
+}
+
+// -- items.id=798 (review AUTH-7): a file another program has open ----------
+
+/// Windows' access denied, sharing violation and lock violation.
+const WINDOWS_IN_USE: [i32; 3] = [5, 32, 33];
+
+fn os_error(code: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(code)
+}
+
+#[test]
+fn a_file_in_use_is_transient_on_windows_only() {
+    for code in WINDOWS_IN_USE {
+        assert!(
+            RotationError::Io(os_error(code)).is_transient(true),
+            "{code}"
+        );
+        assert!(
+            !RotationError::Io(os_error(code)).is_transient(false),
+            "{code}"
+        );
+    }
+    // 2 is "not found" on both, 112 is Windows' "disk full".
+    for code in [2, 112] {
+        assert!(
+            !RotationError::Io(os_error(code)).is_transient(true),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn an_io_error_from_a_database_step_keeps_its_kind() {
+    let err = file_err("personal.db", io::RekeyError::Io(os_error(32)));
+    assert!(
+        matches!(&err, RotationError::Io(e) if e.raw_os_error() == Some(32)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_sharing_violation_that_passes_is_retried_and_the_rotation_completes() {
+    let fx = Fixture::new().await;
+    let mut env = fx.env();
+    env.retry_backoff = no_wait();
+    env.windows_errors = true;
+    env.transient_os_error = Some(32);
+    env.transient_failures = Some((1, std::sync::atomic::AtomicUsize::new(REKEY_ATTEMPTS - 1)));
+    let outcome = run_rotation(&env, &fx.dek, 1, Fixture::change_password())
+        .await
+        .unwrap();
+    assert_completed(&fx, &outcome.new_dek).await;
+}
+
+#[tokio::test]
+async fn a_sharing_violation_that_stays_is_given_up_and_the_data_is_as_it_was() {
+    let fx = Fixture::new().await;
+    let mut env = fx.env();
+    env.retry_backoff = no_wait();
+    env.windows_errors = true;
+    env.transient_os_error = Some(32);
+    // Every one of the item's tries fails. A further try would succeed, so a
+    // loop that did not stop would complete the rotation.
+    env.transient_failures = Some((1, std::sync::atomic::AtomicUsize::new(REKEY_ATTEMPTS)));
+    let err = run_rotation(&env, &fx.dek, 1, Fixture::change_password())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::RolledBack { .. }), "{err:?}");
+    assert_rolled_back(&fx).await;
+}
+
+#[tokio::test]
+async fn the_same_error_is_not_retried_where_it_means_something_else() {
+    let fx = Fixture::new().await;
+    let mut env = fx.env();
+    env.retry_backoff = no_wait();
+    env.windows_errors = false;
+    env.transient_os_error = Some(32);
+    // One failure: a retry would get past it and complete the rotation.
+    env.transient_failures = Some((1, std::sync::atomic::AtomicUsize::new(1)));
+    let err = run_rotation(&env, &fx.dek, 1, Fixture::change_password())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::RolledBack { .. }), "{err:?}");
+    assert_rolled_back(&fx).await;
+}
+
+/// The undo can hit the same lock. The rotation then stays pending, every file
+/// opens under one of the two keys, and the next unlock finishes the undo.
+#[tokio::test]
+async fn a_lock_that_also_stops_the_undo_loses_nothing_and_resume_finishes_it() {
+    let fx = Fixture::new().await;
+    let mut env = fx.env();
+    env.retry_backoff = no_wait();
+    env.windows_errors = true;
+    env.transient_os_error = Some(32);
+    env.transient_failures = Some((1, std::sync::atomic::AtomicUsize::new(2 * REKEY_ATTEMPTS)));
+    let err = run_rotation(&env, &fx.dek, 1, Fixture::change_password())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::NeedsResume { .. }), "{err:?}");
+    let live = fx.unlock_live(PASSWORD).await.unwrap();
+    assert_eq!(*live, *fx.dek, "the old password still works");
+    let resumed = fx.resume_with_new_password().await.unwrap();
+    assert!(matches!(resumed, ResumeOutcome::RolledBack));
+    assert_rolled_back(&fx).await;
+}
+
+/// A real filesystem failure while a blob is rewritten: its directory cannot
+/// be written, so no new file can be put there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_blob_that_cannot_be_rewritten_is_left_readable_and_all_else_is_undone() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new().await;
+    let blob = fx
+        .expected
+        .iter()
+        .find(|e| {
+            matches!(
+                io::target_for_rel_path(&e.rel_path),
+                Some(ItemTarget::Blob(_))
+            )
+        })
+        .expect("the fixture has a blob");
+    let dir = fx
+        .user_dir
+        .join(&blob.rel_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    // The planted .tmp files would be removed first; clear them while we can.
+    for tmp in io::inventory(&fx.user_dir).await.unwrap().stale_tmp {
+        std::fs::remove_file(tmp).unwrap();
+    }
+    mode(0o500);
+    // Root ignores the mode, and then there is no failure to see.
+    if std::fs::File::create(dir.join("probe")).is_ok() {
+        mode(0o700);
+        return;
+    }
+    let result = fx.rotate(Fixture::change_password()).await;
+    mode(0o700);
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, RotationError::RolledBack { cause } if cause.starts_with("I/O error")),
+        "{err:?}"
+    );
+    assert_rolled_back(&fx).await;
+}
+
+#[tokio::test]
+async fn a_file_operation_outside_an_item_has_the_same_bounded_retry() {
+    let fx = Fixture::new().await;
+    let mut env = fx.env();
+    env.retry_backoff = no_wait();
+    env.windows_errors = true;
+    for (failures, wanted_calls, ok) in [
+        (REKEY_ATTEMPTS - 1, REKEY_ATTEMPTS, true),
+        (REKEY_ATTEMPTS + 3, REKEY_ATTEMPTS, false),
+    ] {
+        let mut calls = 0;
+        let result = retry_io(&env, || {
+            calls += 1;
+            if calls <= failures {
+                Err(os_error(5))
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!((calls, result.is_ok()), (wanted_calls, ok), "{failures}");
+    }
 }
 
 #[tokio::test]
@@ -3471,4 +3650,20 @@ async fn setting_aside_a_personas_facts_stops_sharing_from_it() {
             .unwrap();
     conn.close().await.unwrap();
     assert_eq!(left, ["in", "out2"]);
+}
+
+/// A delete or rename that really fails with a Windows code cannot be made on
+/// the test machines, so the two calls outside move_item are checked as text.
+#[test]
+fn the_cleanup_and_set_aside_steps_go_through_the_retry() {
+    let engine = include_str!("../key_rotation.rs");
+    for needle in [
+        "retry_io(run.env, || io::remove_if_exists(tmp)).await?;",
+        "retry_io(run.env, || io::set_aside(&abs, run.from_epoch)).await?;",
+    ] {
+        assert!(
+            engine.contains(needle),
+            "the engine no longer has `{needle}`"
+        );
+    }
 }

@@ -38,6 +38,7 @@ use std::sync::{Arc, OnceLock, Weak};
 #[cfg(test)]
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::ConnectOptions;
+use sqlx::Connection;
 use sqlx::SqliteConnection;
 use thiserror::Error;
 
@@ -2074,8 +2075,14 @@ async fn migrate_db_file(
         return Ok(0);
     }
     let mut conn = open_raw(db_path).await?;
-    let applied = run_migrations_at(&mut conn, prefix, key_hex, Some(db_path)).await?;
-    drop(conn);
+    let applied = run_migrations_at(&mut conn, prefix, key_hex, Some(db_path)).await;
+    // close(), not drop: a dropped connection closes later on its own thread,
+    // and Windows refuses to rename a file that is still open (review DB1-8).
+    // Closed after a failed migration too.
+    if let Err(e) = conn.close().await {
+        log::warn!("migrations: closing {} failed: {e}", db_path.display());
+    }
+    let applied = applied?;
     record_migrated(db_path, prefix, key_hex);
     Ok(applied)
 }
@@ -2356,6 +2363,23 @@ pub async fn migrate_focus_storage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// items.id=798 (review DB1-8): the migrator's connection is closed, not
+    /// left to close later, when migrate_db_file returns.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_migrated_database_is_no_longer_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in 0..20 {
+            let path = tmp.path().join(format!("closed-{n}.db"));
+            migrate_db_file(&path, "shared", None).await.unwrap();
+            let held = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+                .any(|target| target.starts_with(tmp.path()));
+            assert!(!held, "{} is still open", path.display());
+        }
+    }
 
     // -- parse_statements parity tests --------------------------------------
 
