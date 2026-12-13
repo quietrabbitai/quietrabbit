@@ -387,6 +387,50 @@ pub fn sqlcipher_opt_out_warning() -> String {
     )
 }
 
+// -- items.id=798: old Ollama copies in the cargo output directory -------------
+
+/// Removes what earlier builds left in `profile_dir`, the cargo output
+/// directory, and returns one line for each that could not be removed:
+/// - `ollama/`, so a file dropped by a new pin, or a copy that is no longer
+///   staged, cannot be left behind and launched. Removing (not overwriting)
+///   also works on Linux while a sidecar from this directory is running.
+/// - the old externalBin copies: a file named `ollama`, which stands where the
+///   directory now goes, and `qr-ollama` (`qr-ollama.exe` for Windows).
+pub fn remove_old_ollama_copies(profile_dir: &Path, target_os: &str) -> Vec<String> {
+    let exe = if target_os == "windows" { ".exe" } else { "" };
+    let mut problems = Vec::new();
+    for name in ["ollama".to_owned(), format!("qr-ollama{exe}")] {
+        let path = profile_dir.join(name);
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        let removed = if meta.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = removed {
+            problems.push(format!("failed to remove the old {path:?}: {e}"));
+        }
+    }
+    problems
+}
+
+/// Whether a copy that could not be removed fails the build. Windows cannot
+/// delete a program that is running, which is the ordinary case in a dev loop,
+/// so only there, and only in a debug build, the build goes on.
+pub fn old_ollama_copy_is_fatal(windows_host: bool, release: bool) -> bool {
+    !windows_host || release
+}
+
+/// The cargo:warning text for a copy that was left behind.
+pub fn old_ollama_copy_warning(problem: &str) -> String {
+    format!(
+        "cargo:warning={problem}. The old copy stays and the staged Ollama is not copied \
+         over it. Stop the running app and build again."
+    )
+}
+
 // -- items.id=998: the staged ggml libraries -----------------------------------
 
 /// How privacy-filter.cpp is configured and built, run from its checkout. The

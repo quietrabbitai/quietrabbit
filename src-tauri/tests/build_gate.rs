@@ -27,6 +27,7 @@ use build_gate::{
     windows_static_sqlcipher_problems, SqlcipherGate, StaticSqlcipherEnv, SYSTEM_SQLCIPHER_OPT_OUT,
 };
 use build_gate::{no_pane_host_message, require_pane_host};
+use build_gate::{old_ollama_copy_is_fatal, old_ollama_copy_warning, remove_old_ollama_copies};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -1094,4 +1095,74 @@ fn build_rs_runs_the_pane_host_gate_first() {
         code[main + 3],
         r#"std::env::var("PROFILE").ok().as_deref(),"#
     );
+}
+
+// -- items.id=798: old Ollama copies ------------------------------------------
+
+#[test]
+fn old_ollama_copies_are_removed_under_each_targets_names() {
+    for (target_os, sidecar) in [("linux", "qr-ollama"), ("windows", "qr-ollama.exe")] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ollama/bin")).unwrap();
+        std::fs::write(dir.path().join("ollama/bin/x"), b"x").unwrap();
+        std::fs::write(dir.path().join(sidecar), b"x").unwrap();
+        std::fs::write(dir.path().join("kept"), b"x").unwrap();
+        let problems = remove_old_ollama_copies(dir.path(), target_os);
+        assert_eq!(problems, Vec::<String>::new(), "{target_os}");
+        assert!(!dir.path().join("ollama").exists());
+        assert!(!dir.path().join(sidecar).exists(), "{target_os}");
+        assert!(dir.path().join("kept").exists());
+    }
+}
+
+/// A read-only directory makes the removal fail, as a running program does on
+/// Windows. Root ignores the mode, so the test then has nothing to see.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_cannot_be_removed_is_reported_and_the_rest_is_still_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("ollama");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("x"), b"x").unwrap();
+    std::fs::write(dir.path().join("qr-ollama"), b"x").unwrap();
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let is_root = std::fs::File::create(locked.join("probe")).is_ok();
+    let problems = remove_old_ollama_copies(dir.path(), "linux");
+    if !is_root {
+        mode(0o700);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("ollama"), "{problems:?}");
+        assert!(!dir.path().join("qr-ollama").exists());
+    }
+}
+
+#[test]
+fn only_a_windows_debug_build_goes_on_past_a_copy_it_cannot_remove() {
+    assert!(!old_ollama_copy_is_fatal(true, false));
+    assert!(old_ollama_copy_is_fatal(true, true));
+    assert!(old_ollama_copy_is_fatal(false, false));
+    assert!(old_ollama_copy_is_fatal(false, true));
+    let warning = old_ollama_copy_warning("failed to remove x");
+    assert!(warning.starts_with("cargo:warning=failed to remove x"));
+    assert!(warning.contains("Stop the running app"), "{warning}");
+}
+
+/// build.rs has no test target, so what it does with these is checked as text.
+#[test]
+fn build_rs_removes_old_ollama_copies_through_these_functions() {
+    let build_rs = include_str!("../build.rs");
+    for needle in [
+        "let left_behind = remove_old_ollama_copies(release);",
+        "return left_behind.then_some(\"resources/ollama/\");",
+        "build_gate::remove_old_ollama_copies(",
+        "if build_gate::old_ollama_copy_is_fatal(cfg!(windows), release) {",
+        "build_gate::old_ollama_copy_warning(problem)",
+    ] {
+        assert!(
+            build_rs.contains(needle),
+            "build.rs no longer has `{needle}`"
+        );
+    }
 }
