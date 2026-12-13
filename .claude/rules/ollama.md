@@ -140,7 +140,9 @@ possible in principle and was not seen. Windows and macOS are unverified
   without a match, with no opt-out; a debug build warns and drops the resource
   (the test jobs never stage, so they build this way). Both absent-resource
   overrides go into ONE TAURI_CONFIG merged with any value already set. build.rs also removes
-  target/<profile>/ollama and qr-ollama before tauri-build copies.
+  target/<profile>/ollama and qr-ollama before tauri-build copies. A copy that cannot be removed
+  fails the build, except in a Windows debug build (a running program cannot be deleted there):
+  that warns and copies no new Ollama over it (items.id=798).
 - tauri-build copies with fs::copy, so the SONAME symlinks become full copies.
   The packages do the same. ACCEPTED for R1 (items.id=985): the 10 symlinks
   ship as identical copies, +27,907,280 B unpacked per package;

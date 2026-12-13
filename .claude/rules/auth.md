@@ -92,3 +92,10 @@ shared.db is plaintext and writable by anything running as the user.
 - The staged MAC is checked before promotion; the read-back checks the live one. A rotation that
   staged none (promoted before shared_051) owes none, or it could never finish.
 - sharing_keypair envelopes refuse a low-order recipient or ephemeral key (was_contributory).
+
+## Files in use during a key change (items.id=798, review AUTH-7)
+- On Windows, OS errors 5, 32 and 33 (another program has the file open) are transient: the item's
+  bounded retry (REKEY_ATTEMPTS) takes them, and retry_io does the same for the stale-tmp delete and
+  set_aside. An I/O error from a database or blob step stays RotationError::Io so its code is
+  visible. A final failure rolls back; if the undo hits the same lock, the rotation resumes at the
+  next unlock. Not run on Windows. SQLite's own file errors during PRAGMA rekey are not covered.
