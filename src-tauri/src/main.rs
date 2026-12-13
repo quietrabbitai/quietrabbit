@@ -363,15 +363,15 @@ async fn async_main() {
             // a tokio worker thread the first time this app was actually
             // driven end-to-end through a live window (found via
             // WAYLAND_DEBUG repro session, 2026-08-08 -- see items.id=227
-            // investigation). Derived from the same app_data_dir() Tauri
-            // already resolves for the CEF root_cache_path below, so both
-            // land under the same per-install data directory.
+            // investigation). data_root_dir is what the CEF setup below uses
+            // too, so both land under the same per-install data directory
+            // (LocalAppData on Windows, decisions.id=992).
             //
             // items.id=663: recorded with set_data_root(), not an environment
             // variable (std::env::set_var here raced concurrent env reads from
             // the runtime's threads). If the directory cannot be resolved or
             // created, startup stops visibly -- see abort_startup().
-            match app.path().app_data_dir() {
+            match quietrabbit_lib::data_dir_mode::data_root_dir(app) {
                 Ok(dir) => {
                     // Audit M-9: made 0700, and an existing root or instance
                     // directory left open by an earlier version is repaired.
@@ -1055,7 +1055,7 @@ async fn async_main() {
     // CEF init moved here (items.id=202 piece 5, 2026-08-04) from before
     // tauri::Builder::default() -- root_cache_path (CEF's global
     // Settings.root_cache_path, see bootstrap.rs docs) needs
-    // app.path().app_data_dir(), which requires a built App/AppHandle and
+    // the data directory, which requires a built App/AppHandle and
     // does not exist before .build() returns. The prior placement's own
     // comment already claimed this ran "after Tauri's own window exists"
     // and noted "CEF itself does not need a Tauri window to exist first" --
@@ -1065,7 +1065,7 @@ async fn async_main() {
     // no more per-pane cache_path built under it), but CEF's global context
     // still does.
     #[cfg(target_os = "linux")]
-    let app_data_dir = app.path().app_data_dir().unwrap_or_else(|e| {
+    let app_data_dir = quietrabbit_lib::data_dir_mode::data_root_dir(&app).unwrap_or_else(|e| {
         log::warn!(
             "main: could not resolve app_data_dir for cloud_chat_gpu_pane root_cache_path: {e} \
              -- falling back to a temp dir (persistence across restarts will not work \
