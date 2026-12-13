@@ -42,9 +42,8 @@
 //! ever fire); on macOS it only catches a parent already gone at the
 //! fork/exec instant, not one that dies afterward -- there is no primitive
 //! to catch that case there (see the plan's macOS follow-on note). Windows
-//! needs an entirely different mechanism (a Job Object with
-//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and is out of scope here, also
-//! tracked as a follow-on.
+//! has neither: its child is put into a Job Object that kills on close
+//! (`ollama_job`, items.id=1045), which needs no particular thread.
 //!
 //! # Scrubbed environment (items.id=616)
 //! The child does not inherit QR's environment. [`do_spawn`] clears it and
@@ -236,6 +235,46 @@ impl SpawnedChild {
     }
 }
 
+/// The command of a sidecar start. items.id=616: nothing but the allowlist is
+/// inherited; the caller's explicit `envs` are applied last and win.
+fn sidecar_command(
+    program: &OsString,
+    args: &[OsString],
+    envs: &[(OsString, OsString)],
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    cmd.env_clear();
+    for (k, v) in scrub_env(std::env::vars_os()) {
+        cmd.env(k, v);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Windows: the child is in a new Job Object before it runs (`ollama_job`).
+#[cfg(windows)]
+fn do_spawn(
+    program: OsString,
+    args: Vec<OsString>,
+    envs: Vec<(OsString, OsString)>,
+) -> io::Result<SpawnedChild> {
+    let mut cmd = sidecar_command(&program, &args, &envs);
+    // Windows also searches the current directory for libraries, so the
+    // sidecar starts in its own home, not wherever QR was started from.
+    if let Some((_, home)) = envs.iter().find(|(k, _)| k == "HOME") {
+        cmd.current_dir(home);
+    }
+    let (inner, group) = crate::ollama_ownership::spawn_in_new_job(&mut cmd)?;
+    Ok(SpawnedChild {
+        pid: inner.id(),
+        group,
+        inner,
+    })
+}
+
 #[cfg(unix)]
 fn do_spawn(
     program: OsString,
@@ -250,17 +289,7 @@ fn do_spawn(
     // changed, which is exactly the race being guarded against).
     let expected_parent = std::process::id();
 
-    let mut cmd = std::process::Command::new(&program);
-    cmd.args(&args);
-    // items.id=616: nothing but the allowlist is inherited; the caller's
-    // explicit `envs` are applied last and win.
-    cmd.env_clear();
-    for (k, v) in scrub_env(std::env::vars_os()) {
-        cmd.env(k, v);
-    }
-    for (k, v) in &envs {
-        cmd.env(k, v);
-    }
+    let mut cmd = sidecar_command(&program, &args, &envs);
     // pgid 0 -> the kernel uses the new child's own pid as its pgid, so
     // `pid == pgid` below is guaranteed, not just usually true.
     cmd.process_group(0);
@@ -355,6 +384,7 @@ pub async fn spawn_with_pdeathsig(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn parent_still_matches_detects_mismatch() {
         let real = unsafe { libc::getppid() } as u32;
@@ -367,6 +397,7 @@ mod tests {
     /// reasoned about. `pid == pgid` (by construction) and `try_wait`/
     /// `wait` both behave correctly when called from this test's own
     /// (different) runtime, and no zombie is left behind.
+    #[cfg(unix)]
     #[tokio::test]
     async fn child_spawned_on_dedicated_thread_is_usable_from_main_runtime() {
         let mut short_lived =

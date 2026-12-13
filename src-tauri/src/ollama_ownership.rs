@@ -1,5 +1,6 @@
 //! Ownership proof and orphan reclaim for QR's own Ollama sidecar and its
-//! runner subprocesses (items.id=586, items.id=668, decisions.id=863).
+//! runner subprocesses (items.id=586, items.id=668, decisions.id=863). Unix;
+//! Windows uses `ollama_job`, which the crate knows by this module's name there.
 //!
 //! # What QR will signal
 //! QR signals a process only if it is a live member of a process group QR
@@ -71,28 +72,7 @@ pub type SidecarGroup = libc::pid_t;
 // Identity proof
 // ---------------------------------------------------------------------------
 
-/// Executable file names QR's own sidecar and runners may have. The bundled
-/// binary is `qr-ollama` (decisions.id=863); its runner is
-/// `lib/ollama/llama-server` (observed on the pinned 0.40.19 bundle,
-/// items.id=984), and the binary also re-runs itself, which `qr-ollama` covers.
-/// A plain `ollama` is a user's own and is never signalled.
-const MEMBER_EXE_NAMES: &[&str] = &["qr-ollama", "llama-server"];
-
-/// True iff a process whose executable is `exe` may be signalled as a member
-/// of a recorded sidecar group. `None` (the executable could not be read:
-/// permission, timing, a vanished process) is **not provable and never
-/// signalled**.
-pub fn member_is_provable(exe: Option<&Path>) -> bool {
-    let Some(name) = exe.and_then(Path::file_name).and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let name = if cfg!(windows) {
-        name.strip_suffix(".exe").unwrap_or(name)
-    } else {
-        name
-    };
-    MEMBER_EXE_NAMES.contains(&name)
-}
+pub use crate::ollama_members::member_is_provable;
 
 fn member_exe_ok(pid: Pid, sys: &System) -> bool {
     member_is_provable(sys.process(pid).and_then(|p| p.exe()))

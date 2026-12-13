@@ -82,8 +82,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+#[cfg(all(test, unix))]
+use std::sync::atomic::AtomicBool;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicU16};
+use std::sync::atomic::AtomicU16;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -372,7 +374,7 @@ impl OllamaSidecar {
     }
 
     /// Test-only: shorten the readiness window to `probes` x 500 ms.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_ready_probes(mut self, probes: u32) -> Self {
         self.ready_probes = probes;
         self
@@ -1182,8 +1184,11 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::test_support::procs::{is_effectively_dead, named_copy, spawn_sleep_stub};
-    use crate::test_support::{DataRoot, KillGroupOnDrop};
+    use crate::test_support::DataRoot;
+    #[cfg(unix)]
+    use crate::test_support::KillGroupOnDrop;
     use std::net::TcpListener;
 
     #[test]
@@ -1434,6 +1439,7 @@ mod tests {
     /// `try_start` at all. `liveness_tick` itself doesn't care what the
     /// child is, so a plain `sleep` standing in for it exercises the same
     /// logic.
+    #[cfg(unix)]
     #[tokio::test]
     async fn liveness_tick_flips_trust_false_when_child_exits() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -1488,6 +1494,7 @@ mod tests {
     /// leaves a runner behind. With the broad sweep gone the record is the
     /// only way back to that runner, so `liveness_tick` kills the held
     /// child's group (provable members) before it drops the record.
+    #[cfg(unix)]
     #[tokio::test]
     async fn liveness_tick_kills_a_runner_left_behind_when_serve_dies() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -1706,6 +1713,7 @@ mod tests {
 
     // -- wait_for_ready re-check (items.id=616) ------------------------------
 
+    #[cfg(target_os = "linux")]
     /// Serves exactly one HTTP request on a fresh loopback port: reads it,
     /// runs `before_reply`, then answers `200 {}`. Returns the port.
     fn one_shot_ok_server(before_reply: impl FnOnce() + Send + 'static) -> u16 {
@@ -1861,6 +1869,7 @@ mod tests {
         (resources, tokio::sync::Mutex::new(sidecar), policy)
     }
 
+    #[cfg(target_os = "linux")]
     /// Polls `check` every 50 ms until it is true or `limit` passes.
     async fn eventually(limit: Duration, mut check: impl AsyncFnMut() -> bool) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
@@ -1873,6 +1882,7 @@ mod tests {
         false
     }
 
+    #[cfg(target_os = "linux")]
     async fn held_pid(sidecar: &tokio::sync::Mutex<OllamaSidecar>) -> Option<u32> {
         sidecar.lock().await.child.as_ref().map(|c| c.pid)
     }
@@ -2157,8 +2167,10 @@ mod tests {
         assert!(up, "a slow first start was not tried again");
     }
 
+    #[cfg(target_os = "linux")]
     struct AbortOnDrop(tokio::task::AbortHandle);
 
+    #[cfg(target_os = "linux")]
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {
             self.0.abort();
@@ -2266,6 +2278,7 @@ server.serve_forever()
         assert!(crate::ollama_ownership::recorded_groups_for_test().is_empty());
     }
 
+    #[cfg(unix)]
     /// Answers `200 {}` to every request on a fresh loopback port until the
     /// returned guard drops: a foreign process holding a candidate port.
     struct ForeignOkServer {
@@ -2273,6 +2286,7 @@ server.serve_forever()
         stop: std::sync::Arc<AtomicBool>,
     }
 
+    #[cfg(unix)]
     impl ForeignOkServer {
         fn start() -> Self {
             use std::io::{Read, Write};
@@ -2300,6 +2314,7 @@ server.serve_forever()
         }
     }
 
+    #[cfg(unix)]
     impl Drop for ForeignOkServer {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
