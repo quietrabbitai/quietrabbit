@@ -71,7 +71,9 @@
 //! which also arms Linux's `PR_SET_PDEATHSIG`) so `stop()` and the startup
 //! reclaim path can both tear down a runner the `serve` process spawned, not
 //! just `serve` itself -- confirmed empirically that a runner shares
-//! `serve`'s process group rather than starting its own.
+//! `serve`'s process group rather than starting its own. On Windows a Job
+//! Object takes the group's place and nothing is left to reclaim
+//! (`ollama_job`).
 //!
 //! [`is_trusted`] is the single process-wide gate `OllamaClient` checks
 //! before making any network call (see that module): fail-closed by
