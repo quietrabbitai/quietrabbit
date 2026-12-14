@@ -2702,6 +2702,85 @@ mod tests {
         assert!(notice(&h).await.is_empty());
     }
 
+    /// Handoff 5 task 22, R29-2 (PASSES while the flaw exists): assess_db
+    /// counts SQLITE_NOTADB, which is what a wrong key gives, as damage. For a
+    /// restore, one other database that opens is "proof", and a restore never
+    /// asks, so an INTACT database under another key (a Persona folder copied
+    /// back from an older backup, say) is renamed .damaged-eN without a word,
+    /// and the notice calls it damaged. The set-aside copy still opens.
+    #[tokio::test]
+    async fn review_r29_2_a_restore_sets_aside_an_intact_database_under_another_key() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        let user_id = persona_then_sign_out(&h, "Home").await;
+        let path = crate::providers::utils::db_path_personal(&user_id, "persona-1").unwrap();
+        for sidecar in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{sidecar}", path.display()));
+        }
+        let other_key = "5a".repeat(32);
+        let opts = |p: &std::path::Path| {
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(p)
+                .create_if_missing(true)
+                .pragma("key", format!("\"x'{other_key}'\""))
+                .pragma("cipher_compatibility", "4")
+        };
+        {
+            use sqlx::Connection;
+            let mut conn = sqlx::SqliteConnection::connect_with(&opts(&path))
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE kept (v TEXT)")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO kept (v) VALUES ('intact facts')")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
+        }
+
+        h.restore(&words, NEW_PASSWORD).await.unwrap();
+
+        assert!(!path.exists(), "the intact database was moved");
+        let parent = path.parent().unwrap();
+        let set_aside = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("personal.db.damaged-e"))
+                    .is_some_and(|epoch| epoch.chars().all(|c| c.is_ascii_digit()))
+            })
+            .expect("a set-aside copy");
+        {
+            use sqlx::Connection;
+            let mut conn =
+                sqlx::SqliteConnection::connect_with(&opts(&set_aside).create_if_missing(false))
+                    .await
+                    .unwrap();
+            let v: String = sqlx::query_scalar("SELECT v FROM kept")
+                .fetch_one(&mut conn)
+                .await
+                .expect("the 'damaged' copy is intact under its own key");
+            assert_eq!(v, "intact facts");
+            conn.close().await.unwrap();
+        }
+        assert_eq!(h.failures().await, 0);
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(
+            notice(&h).await,
+            [DamagedData {
+                kind: DamagedKind::PersonalFacts,
+                persona_name: Some("Home".to_owned()),
+            }],
+            "the user is told the intact facts were damaged"
+        );
+    }
+
     #[tokio::test]
     async fn a_password_change_asks_before_leaving_a_damaged_database_behind() {
         let h = Harness::new().await;

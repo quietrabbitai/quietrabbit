@@ -186,6 +186,42 @@ mod tests {
         std::fs::write(&root, b"not a directory").unwrap();
         assert!(prepare_data_root(&root).is_err());
     }
+
+    // -- Handoff 5 task 22 (adversarial review of PR 28): these tests PASS while
+    // the flaw exists and should be inverted when it is fixed. --------------
+
+    /// R28-1: a data root that is a symlink to a directory (a user who moved
+    /// the data to another disk) now stops startup. DirBuilder follows the
+    /// link, but symlink_metadata() reads the link itself, so is_dir() is
+    /// false and prepare_data_root() returns "... is not a directory", which
+    /// main.rs turns into "Could not create the data directory". Before
+    /// 7c58cd3 this was create_dir_all(), which accepted the link.
+    #[test]
+    fn review_r28_1_a_symlinked_data_root_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("other-disk");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = tmp.path().join("ai.quietrabbit.app");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = prepare_data_root(&link).unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "{err}");
+    }
+
+    /// R28-1, second case: a real data root whose instance/ is a symlink to a
+    /// private directory is refused the same way.
+    #[test]
+    fn review_r28_1_a_symlinked_instance_dir_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ai.quietrabbit.app");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real = tmp.path().join("instance-elsewhere");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("instance")).unwrap();
+        assert!(prepare_data_root(&root).is_err());
+    }
 }
 
 /// data_root_dir runs only against a built app, which these tests do not have,

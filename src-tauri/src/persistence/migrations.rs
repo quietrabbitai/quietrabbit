@@ -5702,6 +5702,28 @@ mod tests {
         assert_eq!(integrity_check_decision(Some(&gone), 0), Some(false));
     }
 
+    /// Handoff 5 task 22, R29-1 (PASSES while the flaw exists): 5d95c09 says a
+    /// file put in a checked file's place is checked again, but the identity
+    /// is (device, inode, creation time). A copy over the old file (cp, a
+    /// backup tool, std::fs::write) keeps all three, so the new content is
+    /// never checked in this run. Only a rename-replace is caught.
+    #[test]
+    fn review_r29_1_a_file_overwritten_in_place_is_not_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restored.db");
+        std::fs::write(&db, b"the file that passed its check").unwrap();
+        record_integrity_result(&db, true);
+        assert_eq!(integrity_check_decision(Some(&db), 0), None);
+
+        // A backup copied over it in place: different bytes, same inode.
+        std::fs::write(&db, b"different content from a backup").unwrap();
+        assert_eq!(
+            integrity_check_decision(Some(&db), 0),
+            None,
+            "flaw R29-1 no longer reproduces: the overwritten file is checked again"
+        );
+    }
+
     #[test]
     fn the_migration_lock_identity_does_not_change_when_the_host_is_renamed() {
         let cell = OnceLock::new();

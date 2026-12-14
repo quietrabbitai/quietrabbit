@@ -762,4 +762,66 @@ mod tests {
             std::env::set_var("QR_NETWORK_STORAGE", v);
         }
     }
+
+    // -- Handoff 5 task 22 (adversarial review of PR 28): this test PASSES
+    // while the flaw exists and should be inverted when it is fixed. --------
+
+    /// R28-2: the WAL is truncated only in main.rs's RunEvent::Exit handler.
+    /// After a crash, a kill or the forced path in exit_deadline.rs (which
+    /// does not truncate), the deleted rows stay in shared.db-wal, and opening
+    /// shared.db again the way startup does (shared_pool_options, no
+    /// checkpoint) leaves them there for the whole next session.
+    #[tokio::test]
+    async fn review_r28_2_deleted_rows_survive_a_crash_and_the_next_start() {
+        let _lock = ENV_MUTEX.lock().await;
+        let saved = std::env::var("QR_NETWORK_STORAGE").ok();
+        std::env::remove_var("QR_NETWORK_STORAGE");
+
+        const MARKER: &str = "QR-REVIEW-R28-2-DELETED-MARKER";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shared.db");
+        let pool = shared_pool_options()
+            .connect_with(connect_options_unencrypted(&path))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE history (v TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            sqlx::query("INSERT INTO history (v) VALUES (?)")
+                .bind(format!("{MARKER}-{i}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM history")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A crash: no truncate, nothing closed.
+        std::mem::forget(pool);
+
+        // The next start opens shared.db as main.rs does and uses it.
+        let next = shared_pool_options()
+            .connect_with(connect_options_unencrypted(&path))
+            .await
+            .unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history")
+            .fetch_one(&next)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "the rows are deleted as far as SQL can tell");
+        let wal = std::fs::read(tmp.path().join("shared.db-wal")).unwrap_or_default();
+        let found = wal.windows(MARKER.len()).any(|w| w == MARKER.as_bytes());
+        std::mem::forget(next);
+
+        if let Some(v) = saved {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        assert!(
+            found,
+            "flaw R28-2 no longer reproduces: deleted rows were not left in shared.db-wal"
+        );
+    }
 }

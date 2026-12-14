@@ -320,3 +320,108 @@ async fn the_attempt_gate_is_released_on_a_panic_and_on_a_dropped_future() {
         .await
         .expect("released");
 }
+
+// -- Handoff 5 task 22 (adversarial review of PR 29): these tests PASS while
+// the flaw exists and should be inverted when it is fixed. -------------------
+
+/// R29-5: a successful sign-in drops attempt_gate (commands/auth.rs, the Ok
+/// arm of login) before establish_account_dbs and finish_login, and only then
+/// calls reset. Failures counted in between, even one that locks the key, are
+/// wiped by that reset. This is the interleaving, played in order.
+#[tokio::test]
+async fn review_r29_5_a_lock_written_while_a_sign_in_finishes_is_wiped_by_its_reset() {
+    let e = env().await;
+    let key = LockKey::account("Alice");
+    // Attempt::count reads the wall clock, so the story runs just before it.
+    let at = Utc::now() - secs(60);
+    // The real user's right password: the attempt is taken back, the gate
+    // is released.
+    let ok = begin_attempt_at(&e.pool, &key, at).await.unwrap();
+    ok.discard(&e.pool).await;
+    // While the databases are being opened, five wrong guesses are counted
+    // and the fifth locks the key.
+    for i in 0..5 {
+        let a = begin_attempt_at(&e.pool, &key, at + secs(1 + i))
+            .await
+            .unwrap();
+        a.count(&e.pool).await;
+    }
+    assert!(
+        e.left(&key, at + secs(10)).await.is_some(),
+        "the key is locked"
+    );
+    // finish_login returns and the sign-in resets the lockout.
+    reset_at(&e.pool, &key, at + secs(11)).await.unwrap();
+    assert_eq!(
+        e.left(&key, at + secs(12)).await,
+        None,
+        "flaw R29-5 no longer reproduces: the lock survived the reset"
+    );
+    // And the five guesses no longer count toward the next lock.
+    for i in 0..4 {
+        let a = begin_attempt_at(&e.pool, &key, at + secs(13 + i))
+            .await
+            .unwrap();
+        a.count(&e.pool).await;
+    }
+    assert_eq!(e.left(&key, at + secs(20)).await, None);
+}
+
+/// R29-5, the order in source: the gate is dropped before reset_lockout in
+/// login's success arm.
+#[test]
+fn review_r29_5_login_releases_the_gate_before_it_resets_the_lockout() {
+    let source = include_str!("../commands/auth.rs");
+    let ok_arm = &source[source
+        .find("attempt.discard(&pool).await;\n                drop(gate);")
+        .expect("login's success arm")..];
+    let drop_at = ok_arm.find("drop(gate);").unwrap();
+    let reset_at = ok_arm
+        .find("reset_lockout(&pool, &display_name).await;")
+        .unwrap();
+    assert!(drop_at < reset_at);
+    assert!(ok_arm[drop_at..reset_at].contains("establish_account_dbs"));
+}
+
+/// R29-4: every database error in begin_attempt is NotWritten, which login
+/// shows as "couldn't write to your disk ... Make sure the disk isn't full".
+/// Another connection holding shared.db's write lock (no disk problem at all)
+/// gives the same answer once the busy timeout runs out.
+#[tokio::test]
+async fn review_r29_4_a_busy_shared_db_is_reported_as_a_disk_that_could_not_be_written() {
+    use sqlx::Connection;
+    let e = env().await;
+    let path = crate::providers::utils::db_path_shared();
+    let mut holder = sqlx::SqliteConnection::connect_with(
+        &crate::providers::utils::connect_options_unencrypted(&path),
+    )
+    .await
+    .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let short = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            crate::providers::utils::connect_options_unencrypted(&path)
+                .busy_timeout(std::time::Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+    let result = begin_attempt_at(&short, &LockKey::account("Alice"), t0()).await;
+    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+    drop(e);
+    match result {
+        Err(BeginError::NotWritten(detail)) => {
+            assert!(
+                detail.contains("locked") || detail.contains("busy"),
+                "{detail}"
+            )
+        }
+        other => panic!(
+            "flaw R29-4 no longer reproduces: {:?}",
+            other.map(|_| "an attempt")
+        ),
+    }
+}

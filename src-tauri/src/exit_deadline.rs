@@ -204,4 +204,20 @@ mod tests {
             "the runner, holding the model, outlived the forced exit"
         );
     }
+
+    /// Handoff 5 task 22, R28-2 (PASSES while the flaw exists): the forced exit
+    /// path never truncates shared.db's WAL, so a slow exit leaves rows deleted
+    /// this session readable in shared.db-wal.
+    #[test]
+    fn review_r28_2_the_forced_path_does_not_truncate_the_shared_db_wal() {
+        let source = include_str!("exit_deadline.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let body = &production[production.find("fn forced_cleanup() {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("truncate_shared_db_wal"));
+        assert!(!body.contains("wal_checkpoint"));
+    }
 }
