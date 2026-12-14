@@ -71,7 +71,9 @@
 //! which also arms Linux's `PR_SET_PDEATHSIG`) so `stop()` and the startup
 //! reclaim path can both tear down a runner the `serve` process spawned, not
 //! just `serve` itself -- confirmed empirically that a runner shares
-//! `serve`'s process group rather than starting its own.
+//! `serve`'s process group rather than starting its own. On Windows a Job
+//! Object takes the group's place and nothing is left to reclaim
+//! (`ollama_job`).
 //!
 //! [`is_trusted`] is the single process-wide gate `OllamaClient` checks
 //! before making any network call (see that module): fail-closed by
@@ -82,8 +84,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+#[cfg(all(test, unix))]
+use std::sync::atomic::AtomicBool;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicU16};
+use std::sync::atomic::AtomicU16;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -324,7 +328,7 @@ pub fn force_trust_for_test(value: bool) {
 /// One instance lives in `AppState` for the duration of the process,
 /// wrapped in `tokio::sync::Mutex` to sequence startup/shutdown/liveness-
 /// check operations against each other. `SpawnedChild` itself is a plain
-/// `pid`/`pgid` plus a `std::process::Child` handle -- see
+/// `pid`/`SidecarGroup` plus a `std::process::Child` handle -- see
 /// `ollama_spawn_thread`'s own module doc comment for why that, and not
 /// `tokio::process::Child`, is what this holds.
 pub struct OllamaSidecar {
@@ -372,7 +376,7 @@ impl OllamaSidecar {
     }
 
     /// Test-only: shorten the readiness window to `probes` x 500 ms.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_ready_probes(mut self, probes: u32) -> Self {
         self.ready_probes = probes;
         self
@@ -517,15 +521,15 @@ impl OllamaSidecar {
                 child.pid
             );
             withdraw_trust();
-            let (pid, pgid) = (child.pid, child.pgid);
-            let outcome = ollama_ownership::kill_process_group(pgid).await;
+            let pid = child.pid;
+            let outcome = ollama_ownership::kill_process_group(&child.group).await;
             let reaped = reap_bounded(child).await;
             if outcome.survivors == 0 && reaped {
                 ollama_ownership::remove_record(pid);
             } else {
                 log::warn!(
                     "ollama_sidecar: {} sidecar process(es) survived stop (leader reaped: \
-                     {reaped}) -- keeping the record so the next start can reclaim them",
+                     {reaped}) -- keeping the record so the next start can look at it again",
                     outcome.survivors
                 );
             }
@@ -554,22 +558,23 @@ impl OllamaSidecar {
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
-                let (pid, pgid) = (child.pid, child.pgid);
                 log::warn!(
                     "ollama_sidecar: sidecar exited unexpectedly ({status}) -- no longer \
                      trusted"
                 );
-                self.child = None;
+                let gone = self.child.take();
                 withdraw_trust();
-                let outcome = ollama_ownership::kill_process_group(pgid).await;
-                if outcome.survivors == 0 {
-                    ollama_ownership::remove_record(pid);
-                } else {
-                    log::warn!(
-                        "ollama_sidecar: {} runner process(es) of the exited sidecar survived \
-                         -- keeping the record so the next start can reclaim them",
-                        outcome.survivors
-                    );
+                if let Some(gone) = gone {
+                    let outcome = ollama_ownership::kill_process_group(&gone.group).await;
+                    if outcome.survivors == 0 {
+                        ollama_ownership::remove_record(gone.pid);
+                    } else {
+                        log::warn!(
+                            "ollama_sidecar: {} runner process(es) of the exited sidecar \
+                             survived -- keeping the record so the next start can look at it again",
+                            outcome.survivors
+                        );
+                    }
                 }
                 false
             }
@@ -714,7 +719,7 @@ impl OllamaSidecar {
                     return Attempt::SpawnFailed;
                 }
             };
-        ollama_ownership::record_spawn(child.pid, child.pgid);
+        ollama_ownership::record_spawn(child.pid, &child.group);
 
         log::info!(
             "ollama_sidecar: {} spawned (pid {}) on port {port} — polling for ready",
@@ -731,7 +736,7 @@ impl OllamaSidecar {
         // Exited early (a busy port), or alive but silent for the whole
         // window -- release it (provable members only) and drop its record.
         let pid = child.pid;
-        let killed = ollama_ownership::kill_process_group(child.pgid).await;
+        let killed = ollama_ownership::kill_process_group(&child.group).await;
         let reaped = reap_bounded(child).await;
         if killed.survivors == 0 && reaped {
             ollama_ownership::remove_record(pid);
@@ -755,8 +760,8 @@ impl OllamaSidecar {
     /// A 2xx only counts if the child is still running when it arrives
     /// (items.id=616): if our child lost the bind to something already on
     /// the port and exited, the answer came from that other process, and
-    /// reporting ready would make `OllamaClient` trust it. On Linux it also
-    /// counts only if the listening socket on the port is the child's own
+    /// reporting ready would make `OllamaClient` trust it. On Linux and Windows it
+    /// also counts only if the listening socket on the port is the child's own
     /// (PROC-6, [`listener_owner`]): a child still starting is alive while
     /// a foreign listener answers.
     async fn wait_for_ready(child: &mut SpawnedChild, port: u16, probes: u32) -> ReadyOutcome {
@@ -983,9 +988,26 @@ fn listener_owner(port: u16, pid: u32) -> Listener {
     }
 }
 
-/// Not available outside Linux: the earlier check (the child is still alive)
-/// is all there is.
-#[cfg(not(target_os = "linux"))]
+/// Windows: the owners of the listeners on `port`, from the system's TCP table
+/// (`ollama_job::listening_pids`). `serve` itself binds the port, so every
+/// owner must be the child. A table that cannot be read proves nothing.
+#[cfg(windows)]
+fn listener_owner(port: u16, pid: u32) -> Listener {
+    match crate::ollama_ownership::listening_pids(port) {
+        Some(owners) if !owners.is_empty() => {
+            if owners.iter().all(|&owner| owner == pid) {
+                Listener::Child
+            } else {
+                Listener::Foreign
+            }
+        }
+        _ => Listener::Unknown,
+    }
+}
+
+/// Not available on macOS: the earlier check (the child is still alive) is all
+/// there is.
+#[cfg(not(any(target_os = "linux", windows)))]
 fn listener_owner(_port: u16, _pid: u32) -> Listener {
     Listener::Child
 }
@@ -1029,8 +1051,9 @@ fn socket_inode(link: &str) -> Option<u64> {
 /// proves it was run on Ollama 0.40.13; items.id=985 repeats it on the
 /// packaged bundle.
 ///
-/// `HOME` is the sidecar's own directory (see [`sidecar_home`]). Ollama is a Go
-/// program and reads `USERPROFILE` for the home directory on Windows.
+/// `HOME` is the sidecar's own directory (see [`sidecar_home`]). On Windows the
+/// profile and temporary directories point into it too
+/// ([`windows_home_env`]).
 fn sidecar_env(port: u16, models_dir: &Path) -> Vec<(OsString, OsString)> {
     let home = sidecar_home(models_dir).into_os_string();
     let mut envs = vec![
@@ -1044,8 +1067,8 @@ fn sidecar_env(port: u16, models_dir: &Path) -> Vec<(OsString, OsString)> {
         ),
         (OsString::from("OLLAMA_NO_CLOUD"), OsString::from("1")),
     ];
-    if cfg!(target_os = "windows") {
-        envs.push((OsString::from("USERPROFILE"), home.clone()));
+    if cfg!(windows) {
+        envs.extend(windows_home_env(Path::new(&home)));
     }
     envs.push((OsString::from("HOME"), home));
     envs
@@ -1057,14 +1080,38 @@ fn sidecar_home(models_dir: &Path) -> PathBuf {
     models_dir.with_file_name("ollama_home")
 }
 
+/// Where Windows programs look for a home and for temporary files, all under
+/// the sidecar's HOME (items.id=1045). Ollama is a Go program and reads
+/// `USERPROFILE` for its home directory.
+fn windows_home_env(home: &Path) -> Vec<(OsString, OsString)> {
+    let app_data = home.join("AppData");
+    let temp = home.join("Temp");
+    [
+        ("USERPROFILE", home.to_path_buf()),
+        ("APPDATA", app_data.join("Roaming")),
+        ("LOCALAPPDATA", app_data.join("Local")),
+        ("TEMP", temp.clone()),
+        ("TMP", temp),
+    ]
+    .into_iter()
+    .map(|(name, dir)| (OsString::from(name), dir.into_os_string()))
+    .collect()
+}
+
 /// Creates the sidecar's HOME, readable by this user only on unix (it holds the
-/// key pair Ollama generates).
+/// key pair Ollama generates). On Windows it also creates the directories of
+/// [`windows_home_env`], which a program does not create for itself.
 fn prepare_home(home: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if cfg!(windows) {
+        for (_, dir) in windows_home_env(home) {
+            std::fs::create_dir_all(dir)?;
+        }
     }
     Ok(())
 }
@@ -1156,8 +1203,11 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::test_support::procs::{is_effectively_dead, named_copy, spawn_sleep_stub};
-    use crate::test_support::{DataRoot, KillGroupOnDrop};
+    use crate::test_support::DataRoot;
+    #[cfg(unix)]
+    use crate::test_support::KillGroupOnDrop;
     use std::net::TcpListener;
 
     #[test]
@@ -1183,8 +1233,22 @@ mod tests {
         assert!(!PORT_CANDIDATES.contains(&11434));
     }
 
+    /// items.id=1045: Windows' home and temporary directories stay inside the
+    /// sidecar's HOME.
+    #[test]
+    fn windows_home_env_stays_inside_the_sidecar_home() {
+        let home = Path::new("/data/ollama_home");
+        let got = windows_home_env(home);
+        let names: Vec<&str> = got.iter().filter_map(|(k, _)| k.to_str()).collect();
+        assert_eq!(
+            names,
+            ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]
+        );
+        assert!(got.iter().all(|(_, v)| Path::new(v).starts_with(home)));
+    }
+
     /// items.id=848 and items.id=984: every launch gets exactly these
-    /// variables (plus USERPROFILE on Windows), with OLLAMA_HOST following the
+    /// variables (plus [`windows_home_env`] on Windows), with OLLAMA_HOST following the
     /// port being tried and HOME beside the models directory.
     #[test]
     fn sidecar_env_is_host_models_no_cloud_and_home_for_every_port() {
@@ -1198,7 +1262,12 @@ mod tests {
                         v.to_string_lossy().into_owned(),
                     )
                 })
-                .filter(|(k, _)| !(cfg!(windows) && k == "USERPROFILE"))
+                .filter(|(k, _)| {
+                    !(cfg!(windows)
+                        && windows_home_env(Path::new(""))
+                            .iter()
+                            .any(|(name, _)| name == k.as_str()))
+                })
                 .collect();
             assert_eq!(
                 got,
@@ -1206,7 +1275,15 @@ mod tests {
                     ("OLLAMA_HOST".to_owned(), format!("127.0.0.1:{port}")),
                     ("OLLAMA_MODELS".to_owned(), "/data/ollama_models".to_owned()),
                     ("OLLAMA_NO_CLOUD".to_owned(), "1".to_owned()),
-                    ("HOME".to_owned(), "/data/ollama_home".to_owned()),
+                    // Built with `join`, so the separator is the platform's:
+                    // `/data\ollama_home` on Windows, `/data/ollama_home` elsewhere.
+                    (
+                        "HOME".to_owned(),
+                        Path::new("/data")
+                            .join("ollama_home")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
                 ]
             );
         }
@@ -1389,6 +1466,7 @@ mod tests {
     /// `try_start` at all. `liveness_tick` itself doesn't care what the
     /// child is, so a plain `sleep` standing in for it exercises the same
     /// logic.
+    #[cfg(unix)]
     #[tokio::test]
     async fn liveness_tick_flips_trust_false_when_child_exits() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -1403,7 +1481,7 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = KillGroupOnDrop(spawned.pgid);
+        let _kill = KillGroupOnDrop(spawned.group);
         let mut sidecar = OllamaSidecar::with_ports(vec![]);
         sidecar.child = Some(spawned);
         publish_ready(free_port());
@@ -1443,6 +1521,7 @@ mod tests {
     /// leaves a runner behind. With the broad sweep gone the record is the
     /// only way back to that runner, so `liveness_tick` kills the held
     /// child's group (provable members) before it drops the record.
+    #[cfg(unix)]
     #[tokio::test]
     async fn liveness_tick_kills_a_runner_left_behind_when_serve_dies() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -1458,9 +1537,9 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let (pid, pgid) = (serve.pid, serve.pgid);
+        let (pid, pgid) = (serve.pid, serve.group);
         let _kill = KillGroupOnDrop(pgid);
-        crate::ollama_ownership::record_spawn(pid, pgid);
+        crate::ollama_ownership::record_spawn(pid, &pgid);
         // Its runner: a provable member of the same group that outlives it.
         let runner = spawn_sleep_stub(&runner_prog, pgid, &[]);
 
@@ -1633,7 +1712,7 @@ mod tests {
         let got = sidecar
             .start_sidecar(&resources, &root.path().join("ollama_models"))
             .await;
-        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
+        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.group));
 
         assert_eq!(got, Ok(port));
         let home = std::fs::metadata(root.path().join("ollama_home")).unwrap();
@@ -1661,6 +1740,7 @@ mod tests {
 
     // -- wait_for_ready re-check (items.id=616) ------------------------------
 
+    #[cfg(target_os = "linux")]
     /// Serves exactly one HTTP request on a fresh loopback port: reads it,
     /// runs `before_reply`, then answers `200 {}`. Returns the port.
     fn one_shot_ok_server(before_reply: impl FnOnce() + Send + 'static) -> u16 {
@@ -1694,7 +1774,7 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = KillGroupOnDrop(child.pgid);
+        let _kill = KillGroupOnDrop(child.group);
         let foreign = ForeignOkServer::start();
         let port = foreign.port;
 
@@ -1724,7 +1804,7 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = KillGroupOnDrop(child.pgid);
+        let _kill = KillGroupOnDrop(child.group);
         let pid = child.pid;
         // The handler reports its kill/waitid results back here. A panic in
         // the handler thread drops the sender, so `recv` below errors and
@@ -1787,7 +1867,7 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = KillGroupOnDrop(child.pgid);
+        let _kill = KillGroupOnDrop(child.group);
 
         assert_eq!(
             OllamaSidecar::wait_for_ready(&mut child, port, READY_PROBES).await,
@@ -1816,6 +1896,7 @@ mod tests {
         (resources, tokio::sync::Mutex::new(sidecar), policy)
     }
 
+    #[cfg(target_os = "linux")]
     /// Polls `check` every 50 ms until it is true or `limit` passes.
     async fn eventually(limit: Duration, mut check: impl AsyncFnMut() -> bool) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
@@ -1828,6 +1909,7 @@ mod tests {
         false
     }
 
+    #[cfg(target_os = "linux")]
     async fn held_pid(sidecar: &tokio::sync::Mutex<OllamaSidecar>) -> Option<u32> {
         sidecar.lock().await.child.as_ref().map(|c| c.pid)
     }
@@ -2112,8 +2194,10 @@ mod tests {
         assert!(up, "a slow first start was not tried again");
     }
 
+    #[cfg(target_os = "linux")]
     struct AbortOnDrop(tokio::task::AbortHandle);
 
+    #[cfg(target_os = "linux")]
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {
             self.0.abort();
@@ -2184,7 +2268,7 @@ server.serve_forever()
         let got = sidecar
             .start_binary(&stub, &root.path().join("ollama_models"))
             .await;
-        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
+        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.group));
 
         assert_eq!(got, Ok(free));
         assert!(sidecar.child.is_some());
@@ -2221,6 +2305,7 @@ server.serve_forever()
         assert!(crate::ollama_ownership::recorded_groups_for_test().is_empty());
     }
 
+    #[cfg(unix)]
     /// Answers `200 {}` to every request on a fresh loopback port until the
     /// returned guard drops: a foreign process holding a candidate port.
     struct ForeignOkServer {
@@ -2228,6 +2313,7 @@ server.serve_forever()
         stop: std::sync::Arc<AtomicBool>,
     }
 
+    #[cfg(unix)]
     impl ForeignOkServer {
         fn start() -> Self {
             use std::io::{Read, Write};
@@ -2255,6 +2341,7 @@ server.serve_forever()
         }
     }
 
+    #[cfg(unix)]
     impl Drop for ForeignOkServer {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
@@ -2277,7 +2364,7 @@ server.serve_forever()
         let got = sidecar
             .start_binary(&stub, &root.path().join("ollama_models"))
             .await;
-        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.pgid));
+        let _kill = sidecar.child.as_ref().map(|c| KillGroupOnDrop(c.group));
 
         assert_eq!(
             got,

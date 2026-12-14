@@ -112,10 +112,9 @@ CEF there, and the pane commands answer "Cloud Chat is not available on this
 platform yet". `PaneCommand` is shared (pane_command.rs).
 
 ### Windows (items.id=798)
-- What compiles: everything but the Ollama process files (ollama_ownership.rs,
-  ollama_spawn_thread.rs, ollama_sidecar.rs's tests). Windows Ollama ownership
-  will use Job Objects (Jason, 2026-12-12), a separate item after items.id=1034,
-  which then owns the passing Windows check and blocks items.id=700.
+- What compiles: the whole crate, all targets, type check and clippy -D warnings
+  (items.id=1045, which added Windows Ollama ownership; ollama rule file). No
+  CI job runs either; items.id=700 owns the Windows jobs.
 - Type check from Linux (no CI job runs it): `cargo check --locked --offline
   --target x86_64-pc-windows-msvc --features cef/dox --all-targets
   --keep-going` from src-tauri/, with SQLCIPHER_STATIC=1, SQLCIPHER_LIB_DIR=W,
@@ -127,7 +126,8 @@ platform yet". `PaneCommand` is shared (pane_command.rs).
   X86_64_UNKNOWN_LINUX_GNU_OPENSSL_STATIC=0, or the host's openssl-sys (a
   proc-macro dependency) reads the placeholders. cef/dox skips the CEF
   download and build. It writes gen/schemas/windows-schema.json; delete it.
-  Use its own CARGO_TARGET_DIR on a disk. Not a build: MSVC, CEF's C++, the
+  Use its own CARGO_TARGET_DIR on a disk. `cargo clippy` takes the same
+  arguments plus `-- -D warnings`. Not a build: MSVC, CEF's C++, the
   link and any run are untested.
 - build.rs links SQLCipher and OpenSSL statically in EVERY Windows profile,
   with no opt-out (decisions.id=995): sqlcipher_gate answers Static or a panic.

@@ -19,7 +19,15 @@ pub mod group_sync;
 pub mod hardware_probe;
 pub mod ipc;
 pub mod moving_day;
+// Ownership of the Ollama sidecar's processes: a process group on unix, a Job
+// Object on Windows (items.id=1045). Callers name it `ollama_ownership`.
+#[cfg(windows)]
+pub mod ollama_job;
+pub mod ollama_members;
+#[cfg(not(windows))]
 pub mod ollama_ownership;
+#[cfg(windows)]
+pub use ollama_job as ollama_ownership;
 pub mod ollama_sidecar;
 pub mod ollama_spawn_thread;
 pub mod persistence;

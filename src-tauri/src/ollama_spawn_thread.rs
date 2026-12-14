@@ -42,9 +42,8 @@
 //! ever fire); on macOS it only catches a parent already gone at the
 //! fork/exec instant, not one that dies afterward -- there is no primitive
 //! to catch that case there (see the plan's macOS follow-on note). Windows
-//! needs an entirely different mechanism (a Job Object with
-//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and is out of scope here, also
-//! tracked as a follow-on.
+//! has neither: its child is put into a Job Object that kills on close
+//! (`ollama_job`, items.id=1045), which needs no particular thread.
 //!
 //! # Scrubbed environment (items.id=616)
 //! The child does not inherit QR's environment. [`do_spawn`] clears it and
@@ -68,6 +67,8 @@ use std::io;
 use std::process::ExitStatus;
 use std::sync::mpsc as std_mpsc;
 use std::sync::OnceLock;
+
+use crate::ollama_ownership::SidecarGroup;
 
 /// Variables the sidecar may inherit from QR's own environment. Everything
 /// else is dropped (items.id=616). Sources: Ollama's docs/gpu.mdx, docs/faq.mdx
@@ -112,19 +113,62 @@ const INHERITED_ENV: &[&str] = &[
 /// Per-device AMD override: `HSA_OVERRIDE_GFX_VERSION_<N>` (docs/gpu.mdx).
 const HSA_PER_DEVICE_PREFIX: &str = "HSA_OVERRIDE_GFX_VERSION_";
 
+/// The Windows list (items.id=1045, review PROC-10). Windows variable names are
+/// case-insensitive (`Path`, `SystemRoot`), so these are compared ignoring
+/// case. `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA` and `USERPROFILE` are not
+/// inherited: QR points them into the sidecar's own home
+/// (`ollama_sidecar::sidecar_env`).
+const WINDOWS_INHERITED_ENV: &[&str] = &[
+    // Process basics, and what Windows libraries need to load and find
+    // themselves.
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    // NVIDIA, AMD, Vulkan.
+    "CUDA_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "GGML_VK_VISIBLE_DEVICES",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    // Model pulls through a proxy or a custom CA bundle.
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn is_hsa_per_device(name: &str) -> bool {
+    name.strip_prefix(HSA_PER_DEVICE_PREFIX)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_inherited_allowed(name: &str) -> bool {
-    if INHERITED_ENV.contains(&name) {
-        return true;
-    }
-    match name.strip_prefix(HSA_PER_DEVICE_PREFIX) {
-        Some(n) => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()),
-        None => false,
-    }
+    INHERITED_ENV.contains(&name) || is_hsa_per_device(name)
+}
+
+fn is_inherited_allowed_windows(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    WINDOWS_INHERITED_ENV.contains(&upper.as_str()) || is_hsa_per_device(&upper)
 }
 
 /// The allowlisted subset of `vars`, in their original order.
 fn scrub_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
-    vars.filter(|(k, _)| k.to_str().is_some_and(is_inherited_allowed))
+    let allowed = if cfg!(windows) {
+        is_inherited_allowed_windows
+    } else {
+        is_inherited_allowed
+    };
+    vars.filter(|(k, _)| k.to_str().is_some_and(allowed))
         .collect()
 }
 
@@ -158,13 +202,14 @@ fn thread_main(rx: std_mpsc::Receiver<SpawnRequest>) {
     }
 }
 
-/// A child spawned via [`spawn_with_pdeathsig`]. Carries `pid`/`pgid`
-/// (equal, by construction -- see [`do_spawn`]) for callers that signal it
+/// A child spawned via [`spawn_with_pdeathsig`]. Carries its `pid` and its
+/// [`SidecarGroup`] (on unix the pgid, equal to `pid` by construction, see
+/// [`do_spawn`]) for callers that signal it
 /// via `ollama_ownership::kill_process_group`, plus the handle needed to
 /// actually reap it.
 pub struct SpawnedChild {
     pub pid: u32,
-    pub pgid: libc::pid_t,
+    pub group: SidecarGroup,
     inner: std::process::Child,
 }
 
@@ -190,6 +235,46 @@ impl SpawnedChild {
     }
 }
 
+/// The command of a sidecar start. items.id=616: nothing but the allowlist is
+/// inherited; the caller's explicit `envs` are applied last and win.
+fn sidecar_command(
+    program: &OsString,
+    args: &[OsString],
+    envs: &[(OsString, OsString)],
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    cmd.env_clear();
+    for (k, v) in scrub_env(std::env::vars_os()) {
+        cmd.env(k, v);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Windows: the child is in a new Job Object before it runs (`ollama_job`).
+#[cfg(windows)]
+fn do_spawn(
+    program: OsString,
+    args: Vec<OsString>,
+    envs: Vec<(OsString, OsString)>,
+) -> io::Result<SpawnedChild> {
+    let mut cmd = sidecar_command(&program, &args, &envs);
+    // Windows also searches the current directory for libraries, so the
+    // sidecar starts in its own home, not wherever QR was started from.
+    if let Some((_, home)) = envs.iter().find(|(k, _)| k == "HOME") {
+        cmd.current_dir(home);
+    }
+    let (inner, group) = crate::ollama_ownership::spawn_in_new_job(&mut cmd)?;
+    Ok(SpawnedChild {
+        pid: inner.id(),
+        group,
+        inner,
+    })
+}
+
 #[cfg(unix)]
 fn do_spawn(
     program: OsString,
@@ -204,17 +289,7 @@ fn do_spawn(
     // changed, which is exactly the race being guarded against).
     let expected_parent = std::process::id();
 
-    let mut cmd = std::process::Command::new(&program);
-    cmd.args(&args);
-    // items.id=616: nothing but the allowlist is inherited; the caller's
-    // explicit `envs` are applied last and win.
-    cmd.env_clear();
-    for (k, v) in scrub_env(std::env::vars_os()) {
-        cmd.env(k, v);
-    }
-    for (k, v) in &envs {
-        cmd.env(k, v);
-    }
+    let mut cmd = sidecar_command(&program, &args, &envs);
     // pgid 0 -> the kernel uses the new child's own pid as its pgid, so
     // `pid == pgid` below is guaranteed, not just usually true.
     cmd.process_group(0);
@@ -230,7 +305,7 @@ fn do_spawn(
     let pid = inner.id();
     Ok(SpawnedChild {
         pid,
-        pgid: pid as libc::pid_t,
+        group: pid as SidecarGroup,
         inner,
     })
 }
@@ -309,6 +384,7 @@ pub async fn spawn_with_pdeathsig(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn parent_still_matches_detects_mismatch() {
         let real = unsafe { libc::getppid() } as u32;
@@ -321,13 +397,14 @@ mod tests {
     /// reasoned about. `pid == pgid` (by construction) and `try_wait`/
     /// `wait` both behave correctly when called from this test's own
     /// (different) runtime, and no zombie is left behind.
+    #[cfg(unix)]
     #[tokio::test]
     async fn child_spawned_on_dedicated_thread_is_usable_from_main_runtime() {
         let mut short_lived =
             spawn_with_pdeathsig("/bin/sh", vec!["-c".into(), "sleep 0.2".into()], vec![])
                 .await
                 .expect("spawn via dedicated thread should succeed");
-        assert_eq!(short_lived.pid, short_lived.pgid as u32);
+        assert_eq!(short_lived.pid, short_lived.group as u32);
 
         // Non-blocking try_wait, polled from this runtime, before exit.
         assert!(short_lived
@@ -351,10 +428,10 @@ mod tests {
         let long_lived = spawn_with_pdeathsig(stub.as_os_str(), vec!["30".into()], vec![])
             .await
             .expect("spawn via dedicated thread should succeed");
-        let _kill = crate::test_support::KillGroupOnDrop(long_lived.pgid);
+        let _kill = crate::test_support::KillGroupOnDrop(long_lived.group);
         let pid = long_lived.pid;
 
-        crate::ollama_ownership::kill_process_group(long_lived.pgid).await;
+        crate::ollama_ownership::kill_process_group(&long_lived.group).await;
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), long_lived.wait())
             .await
             .expect("wait() after group-kill must not hang")
@@ -390,7 +467,7 @@ mod tests {
         )
         .await
         .expect("python3 is needed by this test");
-        let _kill = crate::test_support::KillGroupOnDrop(child.pgid);
+        let _kill = crate::test_support::KillGroupOnDrop(child.group);
         let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
             .await
             .expect("the probe must finish")
@@ -446,6 +523,47 @@ mod tests {
             "",
         ] {
             assert!(!is_inherited_allowed(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_windows_allowlist_ignores_case_and_keeps_secrets_out() {
+        for yes in [
+            "Path",
+            "PATH",
+            "path",
+            "PATHEXT",
+            "SystemRoot",
+            "windir",
+            "SystemDrive",
+            "ComSpec",
+            "ProgramData",
+            "ProgramFiles",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "Cuda_Visible_Devices",
+            "HSA_OVERRIDE_GFX_VERSION_1",
+            "https_proxy",
+        ] {
+            assert!(is_inherited_allowed_windows(yes), "{yes}");
+        }
+        for no in [
+            "PATHX",
+            "XPATH",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "OLLAMA_HOST",
+            "Ollama_Vulkan",
+            "OPENAI_API_KEY",
+            "HTTP_PROXY",
+            "USERNAME",
+            "",
+        ] {
+            assert!(!is_inherited_allowed_windows(no), "{no}");
         }
     }
 

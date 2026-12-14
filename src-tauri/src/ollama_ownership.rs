@@ -1,5 +1,6 @@
 //! Ownership proof and orphan reclaim for QR's own Ollama sidecar and its
-//! runner subprocesses (items.id=586, items.id=668, decisions.id=863).
+//! runner subprocesses (items.id=586, items.id=668, decisions.id=863). Unix;
+//! Windows uses `ollama_job`, which the crate knows by this module's name there.
 //!
 //! # What QR will signal
 //! QR signals a process only if it is a live member of a process group QR
@@ -62,32 +63,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
+/// The handle of one sidecar start and everything it spawned: a process group
+/// here, a Job Object on Windows (`ollama_job`). Code outside these two
+/// modules only passes it on.
+pub type SidecarGroup = libc::pid_t;
+
 // ---------------------------------------------------------------------------
 // Identity proof
 // ---------------------------------------------------------------------------
 
-/// Executable file names QR's own sidecar and runners may have. The bundled
-/// binary is `qr-ollama` (decisions.id=863); its runner is
-/// `lib/ollama/llama-server` (observed on the pinned 0.40.19 bundle,
-/// items.id=984), and the binary also re-runs itself, which `qr-ollama` covers.
-/// A plain `ollama` is a user's own and is never signalled.
-const MEMBER_EXE_NAMES: &[&str] = &["qr-ollama", "llama-server"];
-
-/// True iff a process whose executable is `exe` may be signalled as a member
-/// of a recorded sidecar group. `None` (the executable could not be read:
-/// permission, timing, a vanished process) is **not provable and never
-/// signalled**.
-pub fn member_is_provable(exe: Option<&Path>) -> bool {
-    let Some(name) = exe.and_then(Path::file_name).and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let name = if cfg!(windows) {
-        name.strip_suffix(".exe").unwrap_or(name)
-    } else {
-        name
-    };
-    MEMBER_EXE_NAMES.contains(&name)
-}
+pub use crate::ollama_members::member_is_provable;
 
 fn member_exe_ok(pid: Pid, sys: &System) -> bool {
     member_is_provable(sys.process(pid).and_then(|p| p.exe()))
@@ -211,8 +196,8 @@ pub struct GroupKill {
 /// pre-fix orphan, a process whose `exe()` could not be read) is never
 /// groupkilled; only the individually-proven members are signalled, one pid
 /// at a time, and everything else in that group is left alone.
-pub async fn kill_process_group(pgid: libc::pid_t) -> GroupKill {
-    let Some(mut sent) = TermSent::send(pgid) else {
+pub async fn kill_process_group(group: &SidecarGroup) -> GroupKill {
+    let Some(mut sent) = TermSent::send(*group) else {
         return GroupKill::default();
     };
     tokio::time::sleep(TERM_GRACE).await;
@@ -225,8 +210,8 @@ pub async fn kill_process_group(pgid: libc::pid_t) -> GroupKill {
 
 /// [`kill_process_group`] for a thread that has no runtime: the forced exit
 /// path (PROC-4). Same checks, same waits, blocking.
-pub fn kill_process_group_blocking(pgid: libc::pid_t) -> GroupKill {
-    let Some(mut sent) = TermSent::send(pgid) else {
+pub fn kill_process_group_blocking(group: &SidecarGroup) -> GroupKill {
+    let Some(mut sent) = TermSent::send(*group) else {
         return GroupKill::default();
     };
     std::thread::sleep(TERM_GRACE);
@@ -363,7 +348,7 @@ pub fn stop_live_group_before_exit() {
     if pgid == 0 {
         return;
     }
-    let outcome = kill_process_group_blocking(pgid);
+    let outcome = kill_process_group_blocking(&pgid);
     log::info!(
         "ollama_ownership: forced exit stopped sidecar group {pgid}: signalled {}, still running {}",
         outcome.signalled,
@@ -459,7 +444,8 @@ fn write_records(records: &[PidfileRecord]) {
 /// before readiness. Also publishes it as the live group for the forced exit.
 /// Best-effort: a failure only means this group cannot be
 /// reclaimed by the next start, not a reason to fail the startup.
-pub fn record_spawn(pid: u32, pgid: libc::pid_t) {
+pub fn record_spawn(pid: u32, group: &SidecarGroup) {
+    let pgid = *group;
     LIVE_GROUP.store(pgid, Ordering::SeqCst);
     let owner_pid = std::process::id();
     let (Some(start_time), Some(owner_start_time)) = (start_time_of(pid), start_time_of(owner_pid))
@@ -583,7 +569,7 @@ pub async fn reclaim_orphans(models_dir: &Path, qr_exe_path: &Path) -> bool {
                     record.pgid,
                     record.pid
                 );
-                let outcome = kill_process_group(record.pgid).await;
+                let outcome = kill_process_group(&record.pgid).await;
                 signalled_any |= outcome.signalled > 0;
                 if outcome.survivors > 0 {
                     keep.push(record);
@@ -776,7 +762,7 @@ mod tests {
         );
 
         // The group kill takes down whatever the plain kill left behind.
-        let outcome = kill_process_group(pgid).await;
+        let outcome = kill_process_group(&pgid).await;
         assert_eq!(
             outcome,
             GroupKill {
@@ -792,9 +778,9 @@ mod tests {
         let own_pgid = unsafe { libc::getpgid(0) };
         // Should log and return without touching anything -- this test's
         // own process surviving to assert afterward IS the assertion.
-        assert_eq!(kill_process_group(own_pgid).await, GroupKill::default());
-        assert_eq!(kill_process_group(1).await, GroupKill::default());
-        assert_eq!(kill_process_group(0).await, GroupKill::default());
+        assert_eq!(kill_process_group(&own_pgid).await, GroupKill::default());
+        assert_eq!(kill_process_group(&1).await, GroupKill::default());
+        assert_eq!(kill_process_group(&0).await, GroupKill::default());
     }
 
     /// items.id=586 fix-up (Jason): a pre-fix orphan can share its process
@@ -815,7 +801,7 @@ mod tests {
         let pgid = leader.id() as libc::pid_t;
         let orphan = spawn_sleep_stub(&runner, pgid, &[]);
 
-        let outcome = kill_process_group(pgid).await;
+        let outcome = kill_process_group(&pgid).await;
 
         assert_eq!(outcome.survivors, 0);
         assert_eq!(outcome.signalled, 1);
@@ -838,7 +824,7 @@ mod tests {
         let pgid = leader.id() as libc::pid_t;
         let member = spawn_sleep_stub(&b, pgid, &[]);
 
-        assert_eq!(kill_process_group(pgid).await, GroupKill::default());
+        assert_eq!(kill_process_group(&pgid).await, GroupKill::default());
         assert!(!is_effectively_dead(leader.id()));
         assert!(!is_effectively_dead(member.id()));
     }
@@ -852,7 +838,7 @@ mod tests {
 
         let child = spawn_sleep(&[], &[]);
         let pgid = unsafe { libc::getpgid(child.id() as libc::pid_t) };
-        record_spawn(child.id(), pgid);
+        record_spawn(child.id(), &pgid);
         let records = read_records();
         assert_eq!(records.len(), 1);
         let r = &records[0];
@@ -864,7 +850,7 @@ mod tests {
 
         // A second sidecar's record does not replace the first's.
         let other = spawn_sleep(&[], &[]);
-        record_spawn(other.id(), pgid);
+        record_spawn(other.id(), &pgid);
         assert_eq!(read_records().len(), 2);
 
         remove_record(child.id());

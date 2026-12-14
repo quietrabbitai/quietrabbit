@@ -1,6 +1,7 @@
 ---
 paths:
   - "src-tauri/src/ollama_*.rs"
+  - "src-tauri/examples/ollama_probe.rs"
   - "src-tauri/src/providers/ollama_client.rs"
   - "src-tauri/src/main.rs"
   - "scripts/ollama/**"
@@ -27,7 +28,8 @@ its own models directory (QR_DATA_ROOT/ollama_models). Port 11434 is probed
 only to log a GPU/RAM contention warning; it never gates or redirects the
 sidecar.
 
-Built today (ollama_sidecar.rs, ollama_ownership.rs; items.id=668):
+Built today (ollama_sidecar.rs, ollama_ownership.rs; items.id=668; Windows differs
+where "Windows ownership" below says so):
 - Port: the sidecar prefers 127.0.0.1:21434 and falls back through 21435-21443
   in order (PORT_CANDIDATES), no manual port setting. Each attempt spawns with
   OLLAMA_HOST=127.0.0.1:{port} and polls /api/tags only while its own child is
@@ -134,6 +136,35 @@ rewrite ollama_sidecar.pid without a cross-process lock; a lost record is
 possible in principle and was not seen. Windows and macOS are unverified
 (items.id=700, 701). deny.toml ignores RUSTSEC-2026-0370/0371/0372 (zbus 5 pin).
 
+## Windows ownership (items.id=1045, decisions.id=999)
+Type-checked and linted from Linux (build-and-ci rule file). NOT yet linked or run
+on Windows: nothing here is proven there.
+- ollama_job.rs takes ollama_ownership.rs's place: lib.rs gives it that name on
+  Windows, so callers are the same. Both hand out a SidecarGroup (unix: the pgid;
+  Windows: the job) with kill_process_group, record_spawn, remove_record,
+  reclaim_orphans and stop_live_group_before_exit. The names a member may have are
+  in ollama_members.rs for both.
+- One Job Object per start, KILL_ON_JOB_CLOSE and no other limit, handle not
+  inheritable. `serve` is created suspended with no console window, assigned,
+  then resumed (threads found by a ToolHelp snapshot: std's thread handle is
+  unstable). A child that cannot be assigned is killed before it runs.
+- Membership is the ownership proof: no name match, no pidfile, no reclaim. A
+  member not named qr-ollama or llama-server is logged and ended with the rest.
+  The kernel ends the job when QR ends for any reason. No graceful stop.
+- Ollama puts each runner into its own job (llm/runner_job_windows.go at 0.40.19)
+  and kills the runner if that fails, so ours must stay nestable: no UI limits.
+  Its GPU discovery runners are only in ours.
+- Port (PROC-6): every listener on the port (GetExtendedTcpTable, IPv4 and IPv6)
+  must be the sidecar's own pid.
+- Environment: WINDOWS_INHERITED_ENV, compared ignoring case. USERPROFILE,
+  APPDATA, LOCALAPPDATA, TEMP and TMP point into ollama_home (created first), and
+  `serve` starts with ollama_home as its current directory.
+- Bundle layout: the staged bin/qr-ollama.exe + lib/ollama needs no change. At
+  0.40.19 Ollama on Windows searches <exe dir>\lib\ollama, then
+  <exe dir>\..\lib\ollama (ml/path.go, llm/llama_binary.go; read, not run).
+- examples/ollama_probe.rs starts the sidecar with no window or account, for a
+  check on a real machine.
+
 ## The pinned bundle (items.id=984, decisions.id=977)
 - Pin: scripts/ollama/pin.json (version, and per platform the asset, size and
   SHA-256). scripts/ollama/stage_ollama.py (Python 3.11+, `zstd` for Linux)
@@ -165,7 +196,8 @@ possible in principle and was not seen. Windows and macOS are unverified
   items.id=951).
 - Bumping the pin: new hashes from upstream's list, re-check the libgomp and
   directory rules, THIRD_PARTY_NOTICES.md, MEMBER_EXE_NAMES against the running
-  process names, OLLAMA_SUPPORT_TABLE_VERSION (a test keeps it equal to the pin),
+  process names, on Windows llm/runner_job_windows.go and ml/path.go (above),
+  OLLAMA_SUPPORT_TABLE_VERSION (a test keeps it equal to the pin),
   and the "Ollama cloud disabled: true" log line and idle capture
   (decisions.id=931).
 - In a dev build the sidecar inherits cargo's LD_LIBRARY_PATH, so llama-server

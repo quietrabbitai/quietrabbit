@@ -189,9 +189,9 @@ mod tests {
         )
         .await
         .expect("spawn should succeed");
-        let _kill = crate::test_support::KillGroupOnDrop(leader.pgid);
-        let runner = spawn_sleep_stub(&runner, leader.pgid, &[]);
-        crate::ollama_ownership::record_spawn(leader.pid, leader.pgid);
+        let _kill = crate::test_support::KillGroupOnDrop(leader.group);
+        let runner = spawn_sleep_stub(&runner, leader.group, &[]);
+        crate::ollama_ownership::record_spawn(leader.pid, &leader.group);
 
         tokio::task::spawn_blocking(forced_cleanup).await.unwrap();
 
