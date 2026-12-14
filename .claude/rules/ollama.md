@@ -101,6 +101,10 @@ where "Windows ownership" below says so):
   packages (items.id=985, 2026-12-05): idle captures on the Ubuntu 24.04 .deb,
   Fedora 45 .rpm and Ubuntu 24.04 AppImage showed no non-loopback connection by
   the sidecar.
+- Allowed web origins (items.id=1035, M-6): every launch sets OLLAMA_ORIGINS to the sidecar's own
+  address. Ollama can only ADD to its built-in list (localhost, 127.0.0.1 and 0.0.0.0 on any port,
+  app://, file://, tauri://, vscode-webview://, vscode-file://), so a page on localhost can still call
+  the unauthenticated API. This stops an inherited value widening it; it is not a lock.
 OllamaClient::base_url() is always http://127.0.0.1:{ollama_sidecar::port()}
 and never reads OLLAMA_HOST or OLLAMA_PORT (items.id=616); take the port from
 ollama_sidecar::port(), never a literal. The sidecar does not inherit QR's
@@ -218,6 +222,14 @@ Related: where the guard does not apply
 the same data directory starts a second sidecar on the next free port and its
 record is kept apart from the first's (neither is signalled).
 
+## Model digest pins (items.id=1035, M-6)
+providers/curated_models.rs PINNED_MODEL_DIGESTS holds the manifest digest (sha256 of the manifest,
+what /api/tags reports) for each curated model and the OCR model. Changing a model means changing its
+line, reviewed like code. The digest is checked after a pull and before every generate and chat call,
+and any difference or unreadable list refuses the call. A pulled copy is deleted only on a real
+mismatch (ollama_client verify_pulled_model); if the list cannot be read the install fails, the copy
+stays and the model is not marked installed. The OCR model is not curated, so the app cannot pull it.
+
 ## Cut-off answers (items.id=1028, NET-9)
 An answer with done_reason "length" (stopped at num_predict or the context window) is
 CompletionStatus::Truncated on /api/generate and /api/chat, never Complete. The Writing Assistant
@@ -233,6 +245,9 @@ generate() and chat() ask for a streamed reply and return it whole. There is no
 total time limit: FIRST_OUTPUT_WAIT (900 s) for the first line, which covers
 loading the model and reading the prompt, and STALL_WAIT (60 s) between lines.
 A timeout is never retried, and once a reply has started no failure is retried.
+One NDJSON line is capped at 2 MiB and the reply text at 8 MiB (review R34-3); past either the call
+ends as OllamaInvalidRequest, which keeps its message and is neither retried nor offered to an external
+service. chat() sends num_predict like generate().
 Before the first line, an error other than a timeout keeps its retryable class.
 Local steps have no delta sink, so nothing is shown until the reply is whole. A
 run waiting for the one inference slot gives up after 60 s ("busy"), and ingest
