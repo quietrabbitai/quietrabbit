@@ -1259,4 +1259,1273 @@ mod tests {
             "target_tier=3 against a LocalOnly ceiling must still block"
         );
     }
+
+    // =======================================================================
+    // items.id=669: command-level tests for every consent-answer command.
+    //
+    // The KeyRegistry-only commands are called directly with the mock app
+    // (test_support::mock_app_with_registry). submit_extract_confirm and
+    // request_chat_copy_gate3_review take a `tauri::AppHandle` (the Wry
+    // runtime), which a MockRuntime app cannot supply, so for those the layer
+    // each command calls is tested instead (see NOTES-669.md for what that
+    // leaves uncovered).
+    // =======================================================================
+
+    use crate::conductor::extract::{ExtractCandidate, SOURCE_CONDUCTOR_BATCH};
+    use crate::persistence::output_store::open_outputs_db;
+    use sqlx::Row;
+
+    const RUN_ID: &str = "run-669";
+
+    /// shared.db migrated and a pool on it. Most consent commands never touch
+    /// shared.db; the mock app still needs a managed pool.
+    async fn shared_pool() -> sqlx::SqlitePool {
+        crate::persistence::migrations::migrate_shared_db()
+            .await
+            .expect("shared.db migration must succeed in test setup");
+        sqlx::SqlitePool::connect_with(crate::providers::utils::connect_options_unencrypted(
+            &crate::providers::utils::db_path_shared(),
+        ))
+        .await
+        .expect("shared.db pool must connect")
+    }
+
+    /// shared.db with the test user and Persona (and so the seeded "quick-ask"
+    /// focus_settings row), as the friction-gate tests above set it up.
+    async fn shared_pool_with_persona() -> sqlx::SqlitePool {
+        let pool = shared_pool().await;
+        crate::auth::user_store::create_user(
+            &pool,
+            USER_ID,
+            "Consent Test User",
+            "user",
+            false,
+            &[0u8; crate::auth::kdf::SALT_LEN],
+            crate::auth::kdf::DEFAULT_ARGON2_MEMORY_KIB,
+            crate::auth::kdf::DEFAULT_ARGON2_ITERATIONS,
+            crate::auth::kdf::DEFAULT_ARGON2_PARALLELISM,
+            &[0u8; 32],
+        )
+        .await
+        .expect("create_user must succeed in test setup");
+        crate::persistence::persona_store::create_persona_anchor_for_test(
+            &pool, PERSONA_ID, USER_ID,
+        )
+        .await
+        .expect("create_persona must succeed in test setup");
+        pool
+    }
+
+    /// A mock app whose KeyRegistry holds the test user's key (logged in).
+    async fn logged_in_app(pool: sqlx::SqlitePool) -> tauri::App<tauri::test::MockRuntime> {
+        let app = mock_app_with_registry(pool);
+        crate::test_support::populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY)
+            .await;
+        app
+    }
+
+    /// A focus_runs row in the test Persona's outputs.db.
+    async fn seed_run(run_id: &str, status: &str) {
+        let mut conn = open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .expect("outputs.db opens");
+        sqlx::query(
+            "INSERT INTO focus_runs (id, focus_id, status, started_at, user_input)
+             VALUES (?, 'quick-ask', ?, ?, 'window text')",
+        )
+        .bind(run_id)
+        .bind(status)
+        .bind(crate::providers::utils::now())
+        .execute(&mut conn)
+        .await
+        .expect("seed focus_runs row");
+    }
+
+    /// (decision_type, decision, abstraction_tier, save_preference, span_id)
+    type ConsentRow = (String, String, Option<i64>, Option<i64>, Option<String>);
+
+    /// Every consent_decisions row of `run_id`, oldest first.
+    async fn consent_rows(run_id: &str) -> Vec<ConsentRow> {
+        let mut conn = open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .expect("outputs.db opens");
+        sqlx::query_as(
+            "SELECT decision_type, decision, abstraction_tier, save_preference, span_id
+             FROM consent_decisions WHERE focus_run_id = ? ORDER BY created_at, rowid",
+        )
+        .bind(run_id)
+        .fetch_all(&mut conn)
+        .await
+        .expect("read consent_decisions")
+    }
+
+    async fn total_consent_rows() -> i64 {
+        let mut conn = open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .expect("outputs.db opens");
+        sqlx::query_scalar("SELECT COUNT(*) FROM consent_decisions")
+            .fetch_one(&mut conn)
+            .await
+            .expect("count consent_decisions")
+    }
+
+    fn gate3_request(run_id: &str, decision: &str) -> SubmitConsentDecisionRequest {
+        SubmitConsentDecisionRequest {
+            run_id: run_id.to_owned(),
+            user_id: USER_ID.to_owned(),
+            persona_id: PERSONA_ID.to_owned(),
+            decision: decision.to_owned(),
+        }
+    }
+
+    fn floor_request(
+        run_id: &str,
+        tier: i32,
+        decision: &str,
+        save: bool,
+    ) -> SubmitFloorConsentDecisionRequest {
+        SubmitFloorConsentDecisionRequest {
+            run_id: run_id.to_owned(),
+            user_id: USER_ID.to_owned(),
+            persona_id: PERSONA_ID.to_owned(),
+            abstraction_tier: tier,
+            decision: decision.to_owned(),
+            save_preference: save,
+        }
+    }
+
+    fn element_request(run_id: &str, decisions_json: &str) -> SubmitElementConsentDecisionRequest {
+        SubmitElementConsentDecisionRequest {
+            run_id: run_id.to_owned(),
+            user_id: USER_ID.to_owned(),
+            persona_id: PERSONA_ID.to_owned(),
+            decisions_json: decisions_json.to_owned(),
+        }
+    }
+
+    fn element_json(span_id: &str, decision: &str, fact_key: Option<&str>, save: bool) -> String {
+        serde_json::json!({
+            "span_id": span_id,
+            "decision": decision,
+            "suggestion_text": "a person",
+            "user_modified_text": null,
+            "category": "private_person",
+            "fact_key": fact_key,
+            "save_for_persona": save,
+        })
+        .to_string()
+    }
+
+    async fn floor_preference() -> Option<personal_store::FloorConsentPreference> {
+        personal_store::read_floor_consent_preference(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .expect("read floor preference")
+    }
+
+    // ----- submit_consent_decision ------------------------------------------
+
+    /// Positive: an approval records exactly one run-level 'gate3' row for the
+    /// run, with the gate3 shape (no tier, no save flag, no span).
+    #[tokio::test]
+    async fn submit_consent_decision_records_one_gate3_row() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
+            .await
+            .expect("an approval is recorded");
+
+        assert_eq!(
+            consent_rows(RUN_ID).await,
+            vec![("gate3".into(), "approved".into(), None, None, None)]
+        );
+    }
+
+    /// Decline path: a 'declined' answer is recorded and releases nothing.
+    /// What a resumed run or a review reads is element_consent rows only; a
+    /// declined gate3 row settles no span and no fact, so every span is asked
+    /// again (the fail-closed direction).
+    #[tokio::test]
+    async fn submit_consent_decision_declined_settles_no_span() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state())
+            .await
+            .expect("a decline is recorded");
+
+        assert_eq!(
+            consent_rows(RUN_ID).await,
+            vec![("gate3".into(), "declined".into(), None, None, None)]
+        );
+        let k = key_hex_str();
+        assert!(
+            output_store::list_element_decisions_for_run(USER_ID, PERSONA_ID, &k, RUN_ID)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no span is answered by a run-level decline"
+        );
+        assert!(output_store::find_consent_decision_for_fact(
+            USER_ID, PERSONA_ID, &k, RUN_ID, "any-fact"
+        )
+        .await
+        .unwrap()
+        .is_none());
+    }
+
+    /// Negative: with nobody logged in the writer gate refuses first, with
+    /// its own GateError::NotLoggedIn, which reads "not logged in" (the same
+    /// text as the command's own key check). Nothing is written.
+    #[tokio::test]
+    async fn submit_consent_decision_not_logged_in_writes_nothing() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(shared_pool().await);
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        let err = submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
+            .await
+            .expect_err("no key, no write");
+        assert_eq!(err, "not logged in");
+        assert_eq!(total_consent_rows().await, 0);
+    }
+
+    /// Negative: an unknown run (focus_run_id is a FOREIGN KEY) and a value
+    /// outside approved/declined (the table CHECK) are refused, and nothing is
+    /// written.
+    #[tokio::test]
+    async fn submit_consent_decision_rejects_unknown_run_and_unknown_decision() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        submit_consent_decision(gate3_request("no-such-run", "approved"), app.state())
+            .await
+            .expect_err("unknown run");
+        for bad in ["proceed", "APPROVED", ""] {
+            submit_consent_decision(gate3_request(RUN_ID, bad), app.state())
+                .await
+                .expect_err("unknown decision");
+        }
+        assert_eq!(total_consent_rows().await, 0);
+    }
+
+    /// Already answered: the table is append-only by design (outputs_001.sql),
+    /// so a second answer adds a second row; the command does not look at the
+    /// run's status (a finished run takes an answer too).
+    #[tokio::test]
+    async fn submit_consent_decision_is_append_only_and_ignores_run_status() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "complete").await;
+
+        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
+            .await
+            .unwrap();
+        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state())
+            .await
+            .unwrap();
+        let decisions: Vec<String> = consent_rows(RUN_ID)
+            .await
+            .into_iter()
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(decisions, ["approved", "declined"]);
+    }
+
+    /// DEFECT (items.id=669 rider 2): PINS TODAY'S WRONG BEHAVIOUR. The
+    /// run-level decision_type='gate3' row that submit_consent_decision writes
+    /// has no reader: every production query of consent_decisions filters on
+    /// decision_type = 'element_consent', and nothing selects 'gate3'. So the
+    /// user's approve/decline answer changes nothing. The fix (read the row,
+    /// or stop writing it and retire the command) must invert or remove this
+    /// test.
+    #[test]
+    fn defect_the_gate3_consent_row_has_no_reader() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let name = path.display().to_string();
+                    if name.ends_with("tests.rs") {
+                        continue;
+                    }
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let prod = text
+                        .split("#[cfg(test)]\nmod tests {")
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    out.push((name, prod));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+
+        let mut readers = 0;
+        for (name, prod) in &files {
+            for (at, _) in prod.match_indices("FROM consent_decisions") {
+                let window: String = prod[at..].chars().take(300).collect();
+                readers += 1;
+                assert!(
+                    window.contains("decision_type = 'element_consent'"),
+                    "{name}: a consent_decisions read that is not element_consent-only: {window}"
+                );
+            }
+            assert!(
+                !prod.contains("decision_type = 'gate3'")
+                    && !prod.contains("decision_type IN ('gate3'"),
+                "{name} reads the gate3 row: the defect is fixed, invert this test"
+            );
+        }
+        assert!(
+            readers >= 3,
+            "the scan must find the known element_consent readers, found {readers}"
+        );
+    }
+
+    // ----- submit_floor_consent_decision ------------------------------------
+
+    /// Positive: "proceed" with save_preference records the floor row and
+    /// saves the standing preference in personal.db, scoped to the tier. A
+    /// second answer replaces the preference and appends a row.
+    #[tokio::test]
+    async fn submit_floor_consent_decision_proceed_with_save_records_and_saves_the_tier() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        submit_floor_consent_decision(floor_request(RUN_ID, 2, "proceed", true), app.state())
+            .await
+            .expect("floor proceed is recorded");
+
+        assert_eq!(
+            consent_rows(RUN_ID).await,
+            vec![("floor".into(), "proceed".into(), Some(2), Some(1), None)]
+        );
+        let pref = floor_preference().await.expect("the preference is saved");
+        assert_eq!(pref.mode, "modified");
+        assert_eq!(pref.abstraction_tier, Some(2));
+        assert_eq!(pref.consent_version, "1");
+
+        submit_floor_consent_decision(floor_request(RUN_ID, 3, "proceed", true), app.state())
+            .await
+            .unwrap();
+        assert_eq!(consent_rows(RUN_ID).await.len(), 2);
+        assert_eq!(floor_preference().await.unwrap().abstraction_tier, Some(3));
+    }
+
+    /// Decline path: "cancel" records the row (with the save flag the user
+    /// ticked, as audit) but never saves a standing consent.
+    #[tokio::test]
+    async fn submit_floor_consent_decision_cancel_never_saves_a_preference() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        submit_floor_consent_decision(floor_request(RUN_ID, 2, "cancel", true), app.state())
+            .await
+            .expect("floor cancel is recorded");
+
+        assert_eq!(
+            consent_rows(RUN_ID).await,
+            vec![("floor".into(), "cancel".into(), Some(2), Some(1), None)]
+        );
+        assert_eq!(floor_preference().await, None, "a cancel saves no consent");
+    }
+
+    /// A "proceed" without save is one-time: the row is written with
+    /// save_preference 0 and no preference is saved (so, as step-privacy.md
+    /// behaviour 1 records, a resumed step asks again).
+    #[tokio::test]
+    async fn submit_floor_consent_decision_proceed_without_save_saves_nothing() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        submit_floor_consent_decision(floor_request(RUN_ID, 1, "proceed", false), app.state())
+            .await
+            .unwrap();
+        assert_eq!(
+            consent_rows(RUN_ID).await,
+            vec![("floor".into(), "proceed".into(), Some(1), Some(0), None)]
+        );
+        assert_eq!(floor_preference().await, None);
+    }
+
+    /// Negative: a tier outside 1..=3, an unknown decision and an unknown run
+    /// are refused by the decision row's write, which comes first, so no
+    /// standing preference is saved either.
+    #[tokio::test]
+    async fn submit_floor_consent_decision_rejects_bad_input_before_saving() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        for req in [
+            floor_request(RUN_ID, 0, "proceed", true),
+            floor_request(RUN_ID, 4, "proceed", true),
+            floor_request(RUN_ID, 2, "approved", true),
+            floor_request("no-such-run", 2, "proceed", true),
+        ] {
+            submit_floor_consent_decision(req, app.state())
+                .await
+                .expect_err("refused");
+        }
+        assert_eq!(total_consent_rows().await, 0);
+        assert_eq!(floor_preference().await, None);
+    }
+
+    #[tokio::test]
+    async fn submit_floor_consent_decision_not_logged_in_writes_nothing() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(shared_pool().await);
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        let err =
+            submit_floor_consent_decision(floor_request(RUN_ID, 2, "proceed", true), app.state())
+                .await
+                .expect_err("no key, no write");
+        assert_eq!(err, "not logged in");
+        assert_eq!(total_consent_rows().await, 0);
+        assert_eq!(floor_preference().await, None);
+    }
+
+    // ----- submit_element_consent_decision ----------------------------------
+
+    /// Positive: one element_consent row per span, read back by the reader
+    /// gate3 and the outbound review use. No save_for_persona, no standing
+    /// preference.
+    #[tokio::test]
+    async fn submit_element_consent_decision_records_one_row_per_span() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let json = format!(
+            "[{},{}]",
+            element_json("s1", "generalize", Some("fact-a"), false),
+            element_json("s2", "keep_private", Some("fact-b"), false)
+        );
+
+        submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
+            .await
+            .expect("decisions are recorded");
+
+        let rows = consent_rows(RUN_ID).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.0 == "element_consent"));
+        let mut read = output_store::list_element_decisions_for_run(
+            USER_ID,
+            PERSONA_ID,
+            &key_hex_str(),
+            RUN_ID,
+        )
+        .await
+        .unwrap();
+        read.sort_by(|a, b| a.span_id.cmp(&b.span_id));
+        let got: Vec<(&str, &str)> = read
+            .iter()
+            .map(|d| (d.span_id.as_str(), d.decision.as_str()))
+            .collect();
+        assert_eq!(got, [("s1", "generalize"), ("s2", "keep_private")]);
+        for fact in ["fact-a", "fact-b"] {
+            assert!(
+                personal_store::find_standing_preference(USER_ID, PERSONA_ID, &key_hex_str(), fact)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no standing preference without save_for_persona"
+            );
+        }
+    }
+
+    /// Decline path: keep_private is recorded as keep_private (never as a
+    /// release), and with "remember this" and a fact key it becomes a
+    /// keep_private standing preference. A remember request with no fact key
+    /// writes no preference.
+    #[tokio::test]
+    async fn submit_element_consent_decision_keep_private_is_remembered_as_keep_private() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let json = format!(
+            "[{},{}]",
+            element_json("s1", "keep_private", Some("fact-a"), true),
+            element_json("s2", "release_original", None, true)
+        );
+
+        submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
+            .await
+            .unwrap();
+
+        let pref =
+            personal_store::find_standing_preference(USER_ID, PERSONA_ID, &key_hex_str(), "fact-a")
+                .await
+                .unwrap()
+                .expect("remembered");
+        assert_eq!(pref.decision, "keep_private");
+        let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pf_standing_preferences")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "the span with no fact key is not remembered");
+    }
+
+    /// Already answered: a later answer for the same span wins in the reader.
+    #[tokio::test]
+    async fn submit_element_consent_decision_later_answer_wins() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+
+        for decision in ["release_original", "keep_private"] {
+            let json = format!("[{}]", element_json("s1", decision, None, false));
+            submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
+                .await
+                .unwrap();
+        }
+        let read = output_store::list_element_decisions_for_run(
+            USER_ID,
+            PERSONA_ID,
+            &key_hex_str(),
+            RUN_ID,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].decision, "keep_private");
+    }
+
+    /// Negative: an empty list, unparseable JSON, an unknown decision kind and
+    /// an unknown run are refused and leave no row.
+    #[tokio::test]
+    async fn submit_element_consent_decision_rejects_bad_input_and_writes_nothing() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let ok = element_json("s1", "generalize", None, false);
+
+        for (run, json) in [
+            (RUN_ID, "[]".to_owned()),
+            (RUN_ID, "not json".to_owned()),
+            (
+                RUN_ID,
+                format!("[{ok},{}]", element_json("s2", "release", None, false)),
+            ),
+            ("no-such-run", format!("[{ok}]")),
+        ] {
+            submit_element_consent_decision(element_request(run, &json), app.state())
+                .await
+                .expect_err("refused");
+        }
+        assert_eq!(total_consent_rows().await, 0);
+    }
+
+    #[tokio::test]
+    async fn submit_element_consent_decision_not_logged_in_writes_nothing() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(shared_pool().await);
+        seed_run(RUN_ID, "awaiting_user").await;
+        let json = format!("[{}]", element_json("s1", "release_original", None, false));
+
+        let err = submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
+            .await
+            .expect_err("no key, no write");
+        assert_eq!(err, "not logged in");
+        assert_eq!(total_consent_rows().await, 0);
+    }
+
+    // ----- submit_chat_copy_consent_decision --------------------------------
+
+    /// A key built the way request_chat_copy_gate3_review builds one.
+    fn copy_review_key() -> String {
+        format!(
+            "{}{}-{}-{}",
+            output_store::COPY_REVIEW_RUN_ID_PREFIX,
+            PERSONA_ID,
+            crate::providers::utils::now(),
+            uuid::Uuid::new_v4()
+        )
+    }
+
+    /// Positive: a copy review's key gets its stub run (focus 'chat-copy',
+    /// status 'complete') and the decisions are recorded under it.
+    #[tokio::test]
+    async fn submit_chat_copy_consent_decision_records_under_a_stub_run() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        let key = copy_review_key();
+        let json = format!("[{}]", element_json("s1", "keep_private", None, false));
+
+        submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
+            .await
+            .expect("copy decisions are recorded");
+
+        let mut conn = open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        let (focus_id, status): (String, String) =
+            sqlx::query_as("SELECT focus_id, status FROM focus_runs WHERE id = ?")
+                .bind(&key)
+                .fetch_one(&mut conn)
+                .await
+                .expect("the stub run exists");
+        assert_eq!(focus_id, output_store::COPY_REVIEW_FOCUS_ID);
+        assert_eq!(status, "complete");
+        let rows = consent_rows(&key).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str()),
+            ("element_consent", "keep_private")
+        );
+    }
+
+    /// Negative: a run id that is not a review key is refused, even for a run
+    /// that exists, so the command cannot write answers into a real Focus run.
+    #[tokio::test]
+    async fn submit_chat_copy_consent_decision_refuses_a_real_run_id() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let json = format!("[{}]", element_json("s1", "release_original", None, false));
+
+        let err = submit_chat_copy_consent_decision(element_request(RUN_ID, &json), app.state())
+            .await
+            .expect_err("not a review key");
+        assert!(err.contains("run_id must start with"), "{err}");
+        assert_eq!(total_consent_rows().await, 0);
+    }
+
+    /// The command also takes an API Chat send's review key (the API Chat
+    /// review records its answers through it, commands/shared_log.rs
+    /// is_review_run). Its own doc comment says it rejects any run_id that is
+    /// not a COPY-review key; this pins what it really accepts.
+    #[tokio::test]
+    async fn submit_chat_copy_consent_decision_also_accepts_an_api_chat_send_key() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        let key = format!(
+            "{}{}-x",
+            output_store::API_SEND_REVIEW_RUN_ID_PREFIX,
+            PERSONA_ID
+        );
+        let json = format!("[{}]", element_json("s1", "generalize", None, false));
+
+        submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
+            .await
+            .expect("an API Chat review key is accepted");
+        assert_eq!(consent_rows(&key).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn submit_chat_copy_consent_decision_not_logged_in_writes_nothing() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(shared_pool().await);
+        let key = copy_review_key();
+        let json = format!("[{}]", element_json("s1", "release_original", None, false));
+
+        let err = submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
+            .await
+            .expect_err("no key, no write");
+        assert_eq!(err, "not logged in");
+        assert_eq!(total_consent_rows().await, 0);
+    }
+
+    // ----- get_pending_cross_persona_confirmations ---------------------------
+
+    async fn seed_fact(field: &str, value: &str, export: bool) {
+        let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        personal_store::create_entity_fact_with_provenance_conn(
+            &mut conn,
+            None,
+            field,
+            value,
+            "personal",
+            "test",
+            if export { "persona-origin" } else { PERSONA_ID },
+            export,
+            export.then_some("persona-origin"),
+            None,
+        )
+        .await
+        .expect("seed fact");
+    }
+
+    fn pending_request() -> GetPendingCrossPersonaConfirmationsRequest {
+        GetPendingCrossPersonaConfirmationsRequest {
+            user_id: USER_ID.to_owned(),
+            persona_id: PERSONA_ID.to_owned(),
+        }
+    }
+
+    /// Positive: only facts flagged for cross-Persona export are listed, with
+    /// their origin, and the IPC projection never carries the value. Nothing
+    /// is written (the confirmation is per-session, decisions.id=546).
+    #[tokio::test]
+    async fn get_pending_cross_persona_confirmations_lists_flagged_facts_without_values() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_fact("employer", "SECRET-EMPLOYER", true).await;
+        seed_fact("home_city", "SECRET-CITY", false).await;
+
+        let listed = get_pending_cross_persona_confirmations(pending_request(), app.state())
+            .await
+            .expect("listed");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].field_name, "employer");
+        assert_eq!(
+            listed[0].origin_persona_id.as_deref(),
+            Some("persona-origin")
+        );
+        let wire = serde_json::to_string(&listed).unwrap();
+        assert!(!wire.contains("SECRET"), "no value crosses IPC: {wire}");
+        assert!(!wire.contains("field_value"), "{wire}");
+    }
+
+    /// Negative: no flagged fact, empty list (the run then has nothing to ask).
+    #[tokio::test]
+    async fn get_pending_cross_persona_confirmations_with_none_flagged_is_empty() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_fact("home_city", "x", false).await;
+
+        let listed = get_pending_cross_persona_confirmations(pending_request(), app.state())
+            .await
+            .unwrap();
+        assert!(listed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_pending_cross_persona_confirmations_not_logged_in_is_refused() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(shared_pool().await);
+
+        let err = get_pending_cross_persona_confirmations(pending_request(), app.state())
+            .await
+            .expect_err("no key, no read");
+        assert_eq!(err, "not logged in");
+    }
+
+    // ----- submit_friction_gate_decision -------------------------------------
+
+    fn loosen_ceiling_request() -> crate::commands::persona::UpdateFocusSettingsRequest {
+        crate::commands::persona::UpdateFocusSettingsRequest {
+            persona_id: PERSONA_ID.to_owned(),
+            focus_id: CLOUD_FRONTIER_DRAFT_FOCUS_ID.to_owned(),
+            context_flow: None,
+            library_visibility: None,
+            privacy_tier: None,
+            max_permitted_tier: Some(ExternalAccess::Unrestricted),
+            focus_profile: None,
+        }
+    }
+
+    async fn friction_rows(pool: &sqlx::SqlitePool) -> Vec<(String, Option<String>)> {
+        sqlx::query_as(
+            "SELECT decision, requested_max_permitted_tier
+             FROM focus_settings_friction_decisions ORDER BY created_at, rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn quick_ask_ceiling(pool: &sqlx::SqlitePool) -> ExternalAccess {
+        focus_settings_store::get_focus_settings(pool, PERSONA_ID, CLOUD_FRONTIER_DRAFT_FOCUS_ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .max_permitted_tier
+    }
+
+    /// Decline path: "cancel" records the answer and applies nothing.
+    #[tokio::test]
+    async fn submit_friction_gate_decision_cancel_records_and_changes_nothing() {
+        let _env = setup().await;
+        let pool = shared_pool_with_persona().await;
+        let app = logged_in_app(pool.clone()).await;
+        let before = quick_ask_ceiling(&pool).await;
+        assert_ne!(before, ExternalAccess::Unrestricted);
+
+        let applied = submit_friction_gate_decision(
+            SubmitFrictionGateDecisionRequest {
+                decision: "cancel".to_owned(),
+                original_request: loosen_ceiling_request(),
+            },
+            app.state(),
+        )
+        .await
+        .expect("cancel is recorded");
+
+        assert!(applied.is_none(), "cancel returns no settings");
+        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(
+            friction_rows(&pool).await,
+            vec![("cancel".to_owned(), Some("unrestricted".to_owned()))]
+        );
+    }
+
+    /// Negative: an answer other than proceed/cancel, an unknown Focus and a
+    /// request that loosens nothing are refused; nothing is recorded or applied.
+    #[tokio::test]
+    async fn submit_friction_gate_decision_rejects_bad_answers_and_writes_nothing() {
+        let _env = setup().await;
+        let pool = shared_pool_with_persona().await;
+        let app = logged_in_app(pool.clone()).await;
+        let before = quick_ask_ceiling(&pool).await;
+
+        let err = submit_friction_gate_decision(
+            SubmitFrictionGateDecisionRequest {
+                decision: "approved".to_owned(),
+                original_request: loosen_ceiling_request(),
+            },
+            app.state(),
+        )
+        .await
+        .expect_err("unknown answer");
+        assert!(err.starts_with("decision must be"), "{err}");
+
+        let mut unknown_focus = loosen_ceiling_request();
+        unknown_focus.focus_id = "no-such-focus".to_owned();
+        let err = submit_friction_gate_decision(
+            SubmitFrictionGateDecisionRequest {
+                decision: "proceed".to_owned(),
+                original_request: unknown_focus,
+            },
+            app.state(),
+        )
+        .await
+        .expect_err("unknown Focus");
+        assert_eq!(err, "not_found");
+
+        // Same ceiling as now: nothing loosens, so there is no gate to answer.
+        let mut no_change = loosen_ceiling_request();
+        no_change.max_permitted_tier = Some(before);
+        submit_friction_gate_decision(
+            SubmitFrictionGateDecisionRequest {
+                decision: "proceed".to_owned(),
+                original_request: no_change,
+            },
+            app.state(),
+        )
+        .await
+        .expect_err("nothing tripped the gate");
+
+        assert!(friction_rows(&pool).await.is_empty());
+        assert_eq!(quick_ask_ceiling(&pool).await, before);
+    }
+
+    /// DEFECT: PINS TODAY'S WRONG BEHAVIOUR. submit_friction_gate_decision
+    /// takes no KeyRegistry and no writer lease, so with NOBODY logged in a
+    /// "proceed" loosens a Persona's external-access ceiling. Its own doc
+    /// comment says it "must not skip a check the first entry point
+    /// enforces", and update_focus_settings (the first entry point) refuses
+    /// with "not logged in". The fix must invert this test (expect
+    /// Err("not logged in") and an unchanged ceiling).
+    #[tokio::test]
+    async fn defect_submit_friction_gate_decision_loosens_settings_with_nobody_logged_in() {
+        let _env = setup().await;
+        let pool = shared_pool_with_persona().await;
+        let app = mock_app_with_registry(pool.clone());
+        assert!(
+            app.state::<KeyRegistry>().user_id().await.is_none(),
+            "nobody is logged in"
+        );
+
+        let applied = submit_friction_gate_decision(
+            SubmitFrictionGateDecisionRequest {
+                decision: "proceed".to_owned(),
+                original_request: loosen_ceiling_request(),
+            },
+            app.state(),
+        )
+        .await
+        .expect("today: applied without a login");
+
+        assert!(applied.is_some());
+        assert_eq!(quick_ask_ceiling(&pool).await, ExternalAccess::Unrestricted);
+    }
+
+    // ----- submit_extract_confirm: the layer it calls ------------------------
+    //
+    // The command cannot be called here (AppHandle<Wry>). These tests drive
+    // the conductor/extract.rs helpers it calls, in its order, and assert what
+    // each branch persists.
+
+    async fn seed_extract_run(run_id: &str, fields: &[(&str, &str, &str)]) -> Vec<i64> {
+        seed_run(run_id, "awaiting_extract_confirm").await;
+        let candidates: Vec<ExtractCandidate> = fields
+            .iter()
+            .map(|(field, value, sensitivity)| ExtractCandidate {
+                field_name: (*field).to_owned(),
+                extracted_value: (*value).to_owned(),
+                sensitivity: (*sensitivity).to_owned(),
+                reason: Some("said in chat".to_owned()),
+                confidence: 0.9,
+                warn_flag: false,
+                source: SOURCE_CONDUCTOR_BATCH.to_owned(),
+            })
+            .collect();
+        extract::persist_candidates(USER_ID, PERSONA_ID, &key_hex_str(), run_id, &candidates)
+            .await
+            .expect("persist candidates")
+    }
+
+    /// The live singleton fact for `field`, if any: (value, source).
+    async fn memory(field: &str) -> Option<(String, String)> {
+        let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT field_value, source FROM entity_facts
+             WHERE entity_id IS NULL AND field_name = ? AND valid_until IS NULL",
+        )
+        .bind(field)
+        .fetch_optional(&mut conn)
+        .await
+        .unwrap()
+        .map(|r| (r.get::<String, _>(0), r.get::<String, _>(1)))
+    }
+
+    /// (status, extracted_value, confirmed_value, persisted_at IS NOT NULL)
+    async fn candidate(id: i64) -> (String, String, Option<String>, bool) {
+        let mut conn = open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        sqlx::query_as(
+            "SELECT status, extracted_value, confirmed_value, persisted_at IS NOT NULL
+             FROM extract_confirm_candidates WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+    }
+
+    /// Confirmed branch: field name and sensitivity come from the DB, the
+    /// user's (edited) value is written to personal.db, and the candidate ends
+    /// confirmed and persisted. The other candidate is untouched.
+    #[tokio::test]
+    async fn extract_confirm_layer_confirmed_candidate_writes_memory() {
+        let _env = setup().await;
+        let k = key_hex_str();
+        let ids = seed_extract_run(
+            RUN_ID,
+            &[
+                ("employer", "Acme", "personal"),
+                ("home_city", "Leeds", "personal"),
+            ],
+        )
+        .await;
+
+        let fields = extract::get_candidate_fields(USER_ID, PERSONA_ID, &k, ids[0])
+            .await
+            .unwrap()
+            .expect("candidate exists");
+        assert_eq!(
+            (fields.field_name.as_str(), fields.sensitivity.as_str()),
+            ("employer", "personal")
+        );
+        extract::persist_confirmed_field(
+            USER_ID,
+            PERSONA_ID,
+            &k,
+            &fields.field_name,
+            "Acme Ltd",
+            &fields.sensitivity,
+        )
+        .await
+        .unwrap();
+        extract::mark_candidate_decided(USER_ID, PERSONA_ID, &k, ids[0], true, Some("Acme Ltd"))
+            .await
+            .unwrap();
+        extract::set_persisted_at(USER_ID, PERSONA_ID, &k, ids[0])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            memory("employer").await,
+            Some(("Acme Ltd".into(), "extract_confirm".into()))
+        );
+        assert_eq!(
+            candidate(ids[0]).await,
+            (
+                "confirmed".into(),
+                "Acme".into(),
+                Some("Acme Ltd".into()),
+                true
+            )
+        );
+        assert!(
+            extract::load_unrecovered_rows(USER_ID, PERSONA_ID, &k, RUN_ID)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let pending: Vec<i64> = extract::load_pending_candidates(USER_ID, PERSONA_ID, &k, RUN_ID)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(pending, [ids[1]]);
+        assert_eq!(memory("home_city").await, None);
+    }
+
+    /// Decline path: a declined candidate is marked declined and writes no
+    /// memory; it is neither pending nor a recovery target afterwards.
+    #[tokio::test]
+    async fn extract_confirm_layer_declined_candidate_writes_no_memory() {
+        let _env = setup().await;
+        let k = key_hex_str();
+        let ids = seed_extract_run(RUN_ID, &[("health_condition", "asthma", "medical")]).await;
+
+        extract::mark_candidate_decided(USER_ID, PERSONA_ID, &k, ids[0], false, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            memory("health_condition").await,
+            None,
+            "a decline stores nothing"
+        );
+        assert_eq!(candidate(ids[0]).await.0, "declined");
+        assert_eq!(
+            extract::count_pending(USER_ID, PERSONA_ID, &k, RUN_ID)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            extract::load_unrecovered_rows(USER_ID, PERSONA_ID, &k, RUN_ID)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Recovery branch: a candidate marked confirmed whose personal.db write
+    /// never finished is a recovery target (with the stored sensitivity and
+    /// confirmed value) until set_persisted_at; replaying the write is
+    /// idempotent.
+    #[tokio::test]
+    async fn extract_confirm_layer_confirmed_but_unpersisted_is_recovered() {
+        let _env = setup().await;
+        let k = key_hex_str();
+        let ids = seed_extract_run(RUN_ID, &[("annual_income", "50k", "financial")]).await;
+
+        extract::mark_candidate_decided(USER_ID, PERSONA_ID, &k, ids[0], true, Some("55k"))
+            .await
+            .unwrap();
+        let unrecovered = extract::load_unrecovered_rows(USER_ID, PERSONA_ID, &k, RUN_ID)
+            .await
+            .unwrap();
+        assert_eq!(
+            unrecovered,
+            vec![(
+                ids[0],
+                "annual_income".into(),
+                "55k".into(),
+                "financial".into()
+            )]
+        );
+        assert_eq!(memory("annual_income").await, None);
+
+        for _ in 0..2 {
+            extract::persist_confirmed_field(
+                USER_ID,
+                PERSONA_ID,
+                &k,
+                "annual_income",
+                "55k",
+                "financial",
+            )
+            .await
+            .unwrap();
+        }
+        extract::set_persisted_at(USER_ID, PERSONA_ID, &k, ids[0])
+            .await
+            .unwrap();
+        assert_eq!(
+            memory("annual_income").await.map(|m| m.0),
+            Some("55k".into())
+        );
+        assert!(
+            extract::load_unrecovered_rows(USER_ID, PERSONA_ID, &k, RUN_ID)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Skip branch: an id that is not a candidate has no fields, and another
+    /// run's candidate is not in this run's processing set (pending or
+    /// unrecovered), so the command skips it without writing.
+    #[tokio::test]
+    async fn extract_confirm_layer_unknown_or_foreign_candidate_is_outside_the_run() {
+        let _env = setup().await;
+        let k = key_hex_str();
+        let mine = seed_extract_run(RUN_ID, &[("employer", "Acme", "personal")]).await;
+        let other = seed_extract_run("run-other", &[("employer", "Other", "personal")]).await;
+
+        assert!(
+            extract::get_candidate_fields(USER_ID, PERSONA_ID, &k, 999_999)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let set: Vec<i64> = extract::load_pending_candidates(USER_ID, PERSONA_ID, &k, RUN_ID)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(set, mine);
+        assert!(!set.contains(&other[0]));
+    }
+
+    /// The IPC shape the command parses: confirmed_value may be null in JSON,
+    /// which is what the command's validation pass rejects for confirmed=true.
+    #[test]
+    fn extract_confirm_decision_parses_the_documented_shape() {
+        let parsed: Vec<ExtractConfirmDecision> = serde_json::from_str(
+            r#"[{"candidate_id":1,"confirmed":true,"extracted_value":"a","confirmed_value":null},
+                {"candidate_id":2,"confirmed":false,"extracted_value":"b","confirmed_value":null}]"#,
+        )
+        .unwrap();
+        assert!(parsed[0].confirmed && parsed[0].confirmed_value.is_none());
+        assert!(!parsed[1].confirmed);
+    }
+
+    /// The body of submit_extract_confirm, from this file's source.
+    fn submit_extract_confirm_source() -> &'static str {
+        let src = include_str!("consent.rs");
+        let start = src
+            .find("pub async fn submit_extract_confirm(")
+            .expect("the command exists");
+        let len = src[start..].find("\n}\n").expect("the command ends");
+        &src[start..start + len]
+    }
+
+    /// DEFECT (items.id=669 rider 1): PINS TODAY'S WRONG BEHAVIOUR.
+    /// submit_extract_confirm loops over the decisions the REQUEST names, not
+    /// over the run's pending candidates, and after the loop checks only for
+    /// confirmed-but-unpersisted rows before setting status='complete'. A
+    /// candidate the request leaves out (or a request with "[]") stays
+    /// 'pending' with its extracted value. The fix (refuse to complete while
+    /// any candidate is pending, or decline/delete the rest) must invert this
+    /// test.
+    #[test]
+    fn defect_submit_extract_confirm_completes_without_checking_for_undecided_candidates() {
+        let body = submit_extract_confirm_source();
+        assert!(
+            body.contains("for d in &decisions {"),
+            "loops over the request"
+        );
+        let after_loop = &body[body
+            .find("let unrecovered_after")
+            .expect("the post-loop guard")..];
+        let complete = after_loop
+            .find("\"complete\"")
+            .expect("the command sets complete");
+        let guard = &after_loop[..complete];
+        assert!(
+            !guard.contains("load_pending_candidates") && !guard.contains("count_pending"),
+            "a pending check before 'complete' exists: the defect is fixed, invert this test"
+        );
+    }
+
+    /// DEFECT (rider 1, consequence): PINS TODAY'S WRONG BEHAVIOUR. A run that
+    /// is set 'complete' (as submit_extract_confirm does) with one candidate
+    /// undecided keeps that candidate 'pending' with its extracted value, and
+    /// the post-output sweep never removes it, however old, because
+    /// 'complete' is outside POST_OUTPUT_STATUSES. A declined candidate's
+    /// extracted value is kept the same way. The fix must invert this test.
+    #[tokio::test]
+    async fn defect_an_undecided_extract_candidate_outlives_the_completed_run() {
+        let _env = setup().await;
+        let k = key_hex_str();
+        let ids = seed_extract_run(
+            RUN_ID,
+            &[
+                ("employer", "Acme", "personal"),
+                ("health_condition", "asthma", "medical"),
+            ],
+        )
+        .await;
+
+        // The request decided only the first candidate (declined).
+        extract::mark_candidate_decided(USER_ID, PERSONA_ID, &k, ids[0], false, None)
+            .await
+            .unwrap();
+        output_store::set_focus_run_status(USER_ID, PERSONA_ID, &k, RUN_ID, "complete")
+            .await
+            .unwrap();
+
+        let far_future = chrono::Utc::now() + chrono::Duration::days(3650);
+        let swept = output_store::sweep_post_output_runs(USER_ID, PERSONA_ID, &k, far_future)
+            .await
+            .unwrap();
+        assert!(swept.settled.is_empty());
+
+        assert_eq!(
+            output_store::get_focus_run_status(USER_ID, PERSONA_ID, &k, RUN_ID)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("complete")
+        );
+        let left = extract::load_pending_candidates(USER_ID, PERSONA_ID, &k, RUN_ID)
+            .await
+            .unwrap();
+        assert_eq!(
+            left.len(),
+            1,
+            "today: the undecided candidate is still pending"
+        );
+        assert_eq!(left[0].id, ids[1]);
+        assert_eq!(left[0].extracted_value, "asthma");
+        assert_eq!(
+            candidate(ids[0]).await.1,
+            "Acme",
+            "today: the declined candidate keeps its extracted value too"
+        );
+    }
+
+    /// DEFECT (rider 1, documentation): PINS TODAY'S DISAGREEMENT. The command
+    /// writes personal.db FIRST and marks the candidate decided second; the
+    /// header of conductor/extract.rs ("Cross-database write sequence") says
+    /// the opposite (mark_candidate_decided is step 1, persist_confirmed_field
+    /// step 2). Whichever order is right, the fix must make the two agree and
+    /// invert this test.
+    #[test]
+    fn defect_extract_confirm_write_order_disagrees_with_the_extract_rs_header() {
+        let body = submit_extract_confirm_source();
+        let persist = body.find("extract::persist_confirmed_field(").unwrap();
+        let mark = body.find("extract::mark_candidate_decided(").unwrap();
+        assert!(persist < mark, "the command writes personal.db first");
+
+        let header = include_str!("../conductor/extract.rs");
+        let header = &header[..header.find("\nuse ").unwrap()];
+        let step1 = header
+            .find("1. mark_candidate_decided()")
+            .expect("header step 1");
+        let step2 = header
+            .find("2. persist_confirmed_field()")
+            .expect("header step 2");
+        assert!(step1 < step2, "the header marks decided first");
+    }
 }
