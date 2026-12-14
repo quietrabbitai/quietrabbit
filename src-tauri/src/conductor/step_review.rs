@@ -193,7 +193,7 @@ fn short(sha: &str) -> &str {
 #[async_trait]
 pub trait ReviewScanner: Send + Sync {
     /// The Privacy Filter is loaded and can classify.
-    fn filter_available(&self) -> bool;
+    async fn filter_available(&self) -> bool;
     /// There is an app handle gate3 can emit the consent request through.
     fn has_app_handle(&self) -> bool;
     /// One gate3 call over the rendered prompt. gate3 emits consent_request itself
@@ -228,12 +228,12 @@ pub struct Gate3Scanner<'a, L: DisclosureLogger> {
 
 #[async_trait]
 impl<L: DisclosureLogger> ReviewScanner for Gate3Scanner<'_, L> {
-    fn filter_available(&self) -> bool {
+    async fn filter_available(&self) -> bool {
         #[cfg(test)]
         if let Some(forced) = forced::get() {
             return forced.available;
         }
-        privacy_filter::is_available()
+        privacy_filter::is_available_off_executor().await
     }
 
     fn has_app_handle(&self) -> bool {
@@ -864,7 +864,7 @@ pub async fn review_prompt<S: ReviewScanner>(
         return ReviewDecision::Park(Park::TooLong);
     }
 
-    if !scanner.filter_available() {
+    if !scanner.filter_available().await {
         log::warn!(
             "step_review_pf_unavailable: run={} action={} prompt_sha={}",
             input.run_id,
@@ -1519,7 +1519,7 @@ pub(crate) mod fake {
 
     #[async_trait]
     impl ReviewScanner for FakeScanner {
-        fn filter_available(&self) -> bool {
+        async fn filter_available(&self) -> bool {
             self.available
         }
         fn has_app_handle(&self) -> bool {

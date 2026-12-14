@@ -460,7 +460,7 @@ pub async fn send_api_chat_message(
     // 4. No Privacy Filter, no outbound review, so no send (decisions.id=864).
     // Without it gate3 would approve everything below severity 3 without
     // scanning, which is not a review.
-    if !privacy_filter::is_available() {
+    if !privacy_filter::is_available_off_executor().await {
         return Err(stop(Code::ApiChatPrivacyFilterUnavailable));
     }
 

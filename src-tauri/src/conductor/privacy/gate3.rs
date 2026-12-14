@@ -317,8 +317,10 @@ pub async fn gate3<L: DisclosureLogger>(
     let fail_closed = privacy_filter::fail_closed_when_unavailable();
     if fail_closed
         && leaves_the_device(target_tier, destination_risk_rating)
-        && privacy_filter::unavailable_action(privacy_filter::is_available(), fail_closed)
-            == privacy_filter::UnavailableAction::Block
+        && privacy_filter::unavailable_action(
+            privacy_filter::is_available_off_executor().await,
+            fail_closed,
+        ) == privacy_filter::UnavailableAction::Block
     {
         return pf_unavailable_block(
             logger,
@@ -334,7 +336,7 @@ pub async fn gate3<L: DisclosureLogger>(
     // Check 2a: Privacy Filter path.
     // Requires PF compiled in, model loaded, and AppHandle for emit.
     // if let: idiomatic; avoids is_some() + unwrap() pattern.
-    if content_sensitivity_severity > 0 && privacy_filter::is_available() {
+    if content_sensitivity_severity > 0 && privacy_filter::is_available_off_executor().await {
         if let Some(handle) = app_handle {
             return gate3_with_pf(
                 logger,

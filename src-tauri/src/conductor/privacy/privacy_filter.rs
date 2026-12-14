@@ -1600,6 +1600,46 @@ mod tests {
         );
     }
 
+    /// COND2-3 (items.id=935): the first is_available() call loads the model,
+    /// so nothing outside this module calls or imports it directly. Async code
+    /// asks is_available_off_executor().
+    #[test]
+    fn no_caller_loads_the_model_on_an_async_worker() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src];
+        let mut offenders = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs")
+                    || path.ends_with("conductor/privacy/privacy_filter.rs")
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
+                for (n, line) in code.lines().enumerate() {
+                    let line = line.trim_start();
+                    let direct = line
+                        .match_indices("privacy_filter::is_available")
+                        .any(|(at, m)| !line[at + m.len()..].starts_with("_off_executor"));
+                    if direct && !line.starts_with("//") {
+                        offenders.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "direct calls of the model load:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     #[cfg(not(privacy_filter_available))]
     #[tokio::test]
     async fn stub_status_is_not_compiled_in_and_agrees_with_is_available() {
