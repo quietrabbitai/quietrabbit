@@ -88,6 +88,10 @@ pub struct Staged {
     pub sha256: String,
     /// The body text as downloaded (what is stored in the history).
     pub body: String,
+    /// items.id=1035 (M-5): the manifest and signature as fetched, stored with
+    /// the body so reconcile can check them again.
+    pub manifest_text: String,
+    pub signature_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +153,34 @@ fn verified_manifest(
         code: codes::ERROR_MANIFEST_INVALID,
         detail: "parse".to_owned(),
     })
+}
+
+/// A verified manifest is JSON, so UTF-8; kept as text in the history.
+fn manifest_utf8(bytes: &[u8]) -> Result<String, Failure> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| Failure {
+        code: codes::ERROR_MANIFEST_INVALID,
+        detail: "utf8".to_owned(),
+    })
+}
+
+/// items.id=1035 (M-5): the stored copy of an applied catalog, checked as it
+/// was when it was applied: the manifest's signature by a trusted key, the
+/// manifest's version, hash and size against the stored body. A row with no
+/// stored signature (applied before shared_053) fails.
+fn verified_history(keys: &[&str], row: &store::HistoryRow) -> Result<CatalogDoc, Failure> {
+    let (Some(manifest_text), Some(signature_text)) = (&row.manifest, &row.signature) else {
+        return fail(codes::ERROR_SIGNATURE_INVALID, "not stored");
+    };
+    let manifest = verified_manifest(keys, manifest_text.as_bytes(), signature_text)?;
+    let body = row.document.as_bytes();
+    if manifest.catalog_version != row.version
+        || !manifest.sha256.eq_ignore_ascii_case(&row.sha256)
+        || hex32(&sha256_of(body)) != row.sha256.to_ascii_lowercase()
+        || body.len() as u64 != manifest.size
+    {
+        return fail(codes::ERROR_ASSET_MISMATCH, "");
+    }
+    parse_body(&manifest, body)
 }
 
 pub(crate) fn parse_body(manifest: &Manifest, body: &[u8]) -> Result<CatalogDoc, Failure> {
@@ -215,6 +247,7 @@ pub async fn check_for_update(
         detail: String::new(),
     })?;
     let manifest = verified_manifest(keys, &manifest_bytes, &signature_text)?;
+    let manifest_text = manifest_utf8(&manifest_bytes)?;
     if !judge_manifest(&manifest, state, schema_version, today)? {
         return Ok(CheckResult::UpToDate);
     }
@@ -263,6 +296,8 @@ pub async fn check_for_update(
         body: String::from_utf8_lossy(&body).into_owned(),
         manifest,
         doc,
+        manifest_text,
+        signature_text,
     })))
 }
 
@@ -290,6 +325,7 @@ pub async fn load_staged(keys: &[&str], stage_dir: &Path, sha256: &str) -> Resul
         detail: String::new(),
     })?;
     let manifest = verified_manifest(keys, &manifest_bytes, &signature_text)?;
+    let manifest_text = manifest_utf8(&manifest_bytes)?;
     if !manifest.sha256.eq_ignore_ascii_case(&sha)
         || hex32(&sha256_of(&body)) != sha
         || body.len() as u64 != manifest.size
@@ -302,6 +338,8 @@ pub async fn load_staged(keys: &[&str], stage_dir: &Path, sha256: &str) -> Resul
         body: String::from_utf8_lossy(&body).into_owned(),
         manifest,
         doc,
+        manifest_text,
+        signature_text,
     })
 }
 
@@ -348,6 +386,7 @@ pub async fn apply_staged(
         staged.manifest.catalog_version,
         &staged.sha256,
         &staged.body,
+        Some((&staged.manifest_text, &staged.signature_text)),
         &undo_json,
         &now.to_rfc3339(),
     )
@@ -395,9 +434,12 @@ pub enum Reconciled {
 }
 
 /// Run once at startup, after the shared.db migrations. It never contacts the
-/// network and never applies anything the user has not already applied.
+/// network and never applies anything the user has not already applied, and
+/// it applies the stored copy only if its signature still verifies against
+/// `keys` (items.id=1035, M-5).
 pub async fn reconcile_after_migration(
     pool: &SqlitePool,
+    keys: &[&str],
     today: NaiveDate,
 ) -> Result<Reconciled, Failure> {
     let mut tx = pool.begin().await?;
@@ -413,8 +455,16 @@ pub async fn reconcile_after_migration(
     let Some(row) = store::get_history(&mut tx, state.applied_version).await? else {
         return Ok(Reconciled::Left);
     };
-    let Ok(doc) = parse_catalog(row.document.as_bytes()) else {
-        return Ok(Reconciled::Left);
+    let doc = match verified_history(keys, &row) {
+        Ok(doc) => doc,
+        Err(f) => {
+            log::warn!(
+                "provider_catalog: applied catalog {} did not verify again ({}), left as it is",
+                state.applied_version,
+                f.code
+            );
+            return Ok(Reconciled::Left);
+        }
     };
     match apply_catalog(&mut tx, &doc, today).await {
         Ok(outcome) => {

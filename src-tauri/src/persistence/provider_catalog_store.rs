@@ -29,6 +29,10 @@ pub struct HistoryRow {
     pub undo: String,
     pub applied_at: String,
     pub rolled_back_at: Option<String>,
+    /// items.id=1035 (M-5): the signed manifest and its signature, as
+    /// fetched. None on rows applied before shared_053.
+    pub manifest: Option<String>,
+    pub signature: Option<String>,
 }
 
 fn to_u64(v: i64) -> u64 {
@@ -62,6 +66,8 @@ fn history_row(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryRow, sqlx::Error>
         undo: row.try_get("undo")?,
         applied_at: row.try_get("applied_at")?,
         rolled_back_at: row.try_get("rolled_back_at")?,
+        manifest: row.try_get("manifest")?,
+        signature: row.try_get("signature")?,
     })
 }
 
@@ -70,7 +76,7 @@ pub async fn latest_history(
     conn: &mut SqliteConnection,
 ) -> Result<Option<HistoryRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT version, sha256, document, undo, applied_at, rolled_back_at
+        "SELECT version, sha256, document, undo, applied_at, rolled_back_at, manifest, signature
            FROM provider_catalog_history
           WHERE rolled_back_at IS NULL
           ORDER BY version DESC LIMIT 1",
@@ -85,7 +91,7 @@ pub async fn get_history(
     version: u64,
 ) -> Result<Option<HistoryRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT version, sha256, document, undo, applied_at, rolled_back_at
+        "SELECT version, sha256, document, undo, applied_at, rolled_back_at, manifest, signature
            FROM provider_catalog_history WHERE version = ?",
     )
     .bind(to_i64(version))
@@ -100,19 +106,23 @@ pub async fn record_apply(
     version: u64,
     sha256: &str,
     document: &str,
+    signed: Option<(&str, &str)>,
     undo_json: &str,
     now: &str,
 ) -> Result<(), sqlx::Error> {
+    let (manifest, signature) = signed.unzip();
     sqlx::query(
         "INSERT OR REPLACE INTO provider_catalog_history
-            (version, sha256, document, undo, applied_at, rolled_back_at)
-         VALUES (?, ?, ?, ?, ?, NULL)",
+            (version, sha256, document, undo, applied_at, rolled_back_at, manifest, signature)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
     )
     .bind(to_i64(version))
     .bind(sha256)
     .bind(document)
     .bind(undo_json)
     .bind(now)
+    .bind(manifest)
+    .bind(signature)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
