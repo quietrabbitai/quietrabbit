@@ -213,6 +213,9 @@ pub struct FrictionGateDetail {
     /// items.id=321: true when max_permitted_tier would numerically
     /// increase -- same loosening direction as privacy_tier.
     pub max_permitted_tier_would_loosen: bool,
+    /// items.id=638: the single-use nonce `submit_friction_gate_decision`
+    /// must present with this same request (commands/friction_nonce.rs).
+    pub nonce: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +509,7 @@ pub async fn update_focus_settings(
             privacy_would_loosen,
             moves_to_protected,
             max_permitted_tier_would_loosen,
+            nonce: crate::commands::friction_nonce::issue(&user_id, &request),
         };
         let detail_json =
             serde_json::to_string(&detail).unwrap_or_else(|_| "friction_gate_blocked".to_owned());
@@ -1096,6 +1100,7 @@ mod tests {
             privacy_would_loosen: true,
             moves_to_protected: false,
             max_permitted_tier_would_loosen: false,
+            nonce: "n1".to_owned(),
         };
 
         let json = serde_json::to_string(&detail).expect("FrictionGateDetail must serialize");

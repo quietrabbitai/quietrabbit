@@ -63,6 +63,7 @@ pub mod document_session;
 pub mod execution;
 pub mod fact_policy;
 pub mod focus_builder;
+pub mod friction_nonce;
 pub mod group;
 pub mod handoff;
 pub mod ingest;

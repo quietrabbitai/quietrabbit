@@ -188,6 +188,8 @@ pub struct RequestChatCopyGate3ReviewRequest {
 pub struct SubmitFrictionGateDecisionRequest {
     /// "proceed" | "cancel"
     pub decision: String,
+    /// items.id=638: the nonce from the FrictionGateDetail this answers.
+    pub nonce: String,
     pub original_request: crate::commands::persona::UpdateFocusSettingsRequest,
 }
 
@@ -363,6 +365,19 @@ pub async fn submit_friction_gate_decision(
     }
 
     let orig = &request.original_request;
+
+    // items.id=638: the decision answers one refused change of a Persona the
+    // session's account belongs to, once: the nonce update_focus_settings
+    // issued with it (commands/friction_nonce.rs). Checked before anything
+    // is read or written.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    crate::auth::session::require_persona_of(&pool, &user_id, &orig.persona_id).await?;
+    if !crate::commands::friction_nonce::take(&user_id, orig, &request.nonce) {
+        return Err(crate::commands::friction_nonce::NONCE_REFUSED.to_owned());
+    }
 
     // Re-read current settings for the audit record's existing_* columns and
     // to recompute which dimension(s) actually trip the gate -- do not trust
@@ -1122,10 +1137,7 @@ mod tests {
         let app = logged_in_app(pool.clone()).await;
         let pool_state = app.state::<sqlx::SqlitePool>();
         let applied = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "proceed".to_owned(),
-                original_request,
-            },
+            decision_request("proceed".to_owned(), original_request),
             pool_state,
             app.state(),
         )
@@ -1225,10 +1237,7 @@ mod tests {
             };
             let pool_state = app.state::<sqlx::SqlitePool>();
             submit_friction_gate_decision(
-                SubmitFrictionGateDecisionRequest {
-                    decision: "proceed".to_owned(),
-                    original_request,
-                },
+                decision_request("proceed".to_owned(), original_request),
                 pool_state,
                 app.state(),
             )
@@ -1394,6 +1403,20 @@ mod tests {
         .await
         .expect("create_persona must succeed in test setup");
         pool
+    }
+
+    /// A friction-gate decision carrying the nonce update_focus_settings
+    /// would have issued for `original_request` (items.id=638).
+    fn decision_request(
+        decision: impl Into<String>,
+        original_request: crate::commands::persona::UpdateFocusSettingsRequest,
+    ) -> SubmitFrictionGateDecisionRequest {
+        let nonce = crate::commands::friction_nonce::issue(USER_ID, &original_request);
+        SubmitFrictionGateDecisionRequest {
+            decision: decision.into(),
+            nonce,
+            original_request,
+        }
     }
 
     /// A mock app whose KeyRegistry holds the test user's key (logged in).
@@ -2187,10 +2210,7 @@ mod tests {
         assert_ne!(before, ExternalAccess::Unrestricted);
 
         let applied = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "cancel".to_owned(),
-                original_request: loosen_ceiling_request(),
-            },
+            decision_request("cancel".to_owned(), loosen_ceiling_request()),
             app.state(),
             app.state(),
         )
@@ -2215,10 +2235,7 @@ mod tests {
         let before = quick_ask_ceiling(&pool).await;
 
         let err = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "approved".to_owned(),
-                original_request: loosen_ceiling_request(),
-            },
+            decision_request("approved".to_owned(), loosen_ceiling_request()),
             app.state(),
             app.state(),
         )
@@ -2229,10 +2246,7 @@ mod tests {
         let mut unknown_focus = loosen_ceiling_request();
         unknown_focus.focus_id = "no-such-focus".to_owned();
         let err = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "proceed".to_owned(),
-                original_request: unknown_focus,
-            },
+            decision_request("proceed".to_owned(), unknown_focus),
             app.state(),
             app.state(),
         )
@@ -2244,10 +2258,7 @@ mod tests {
         let mut no_change = loosen_ceiling_request();
         no_change.max_permitted_tier = Some(before);
         submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "proceed".to_owned(),
-                original_request: no_change,
-            },
+            decision_request("proceed".to_owned(), no_change),
             app.state(),
             app.state(),
         )
@@ -2275,10 +2286,7 @@ mod tests {
 
         for decision in ["proceed", "cancel"] {
             let err = submit_friction_gate_decision(
-                SubmitFrictionGateDecisionRequest {
-                    decision: decision.to_owned(),
-                    original_request: loosen_ceiling_request(),
-                },
+                decision_request(decision.to_owned(), loosen_ceiling_request()),
                 app.state(),
                 app.state(),
             )
@@ -2289,6 +2297,86 @@ mod tests {
 
         assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
         assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
+    }
+
+    /// items.id=638: a decision must carry the nonce update_focus_settings
+    /// issued for this account, Persona, Focus and change, and only once. A
+    /// missing, reused, other-Persona, other-account or other-change nonce is
+    /// refused before anything is read or written, for "proceed" and "cancel".
+    #[tokio::test]
+    async fn submit_friction_gate_decision_needs_its_own_unused_nonce() {
+        const OTHER_PERSONA: &str = "7a3c5e7f-9b1d-4f3a-8c5e-7a9b1c3d5e7f";
+        let _env = setup().await;
+        let pool = shared_pool_with_persona().await;
+        let app = logged_in_app(pool.clone()).await;
+        crate::test_support::grant_persona(&pool, USER_ID, OTHER_PERSONA).await;
+        let before = quick_ask_ceiling(&pool).await;
+        let refused = crate::commands::friction_nonce::NONCE_REFUSED;
+
+        let submit = |decision: &str, nonce: String| SubmitFrictionGateDecisionRequest {
+            decision: decision.to_owned(),
+            nonce,
+            original_request: loosen_ceiling_request(),
+        };
+
+        for decision in ["proceed", "cancel"] {
+            // Missing: none was issued, and an empty one is presented.
+            let err = submit_friction_gate_decision(
+                submit(decision, String::new()),
+                app.state(),
+                app.state(),
+            )
+            .await
+            .expect_err("missing nonce");
+            assert_eq!(err, refused, "missing, {decision}");
+
+            // Issued for another Persona of the same account.
+            let mut elsewhere = loosen_ceiling_request();
+            elsewhere.persona_id = OTHER_PERSONA.to_owned();
+            let nonce = crate::commands::friction_nonce::issue(USER_ID, &elsewhere);
+            let err =
+                submit_friction_gate_decision(submit(decision, nonce), app.state(), app.state())
+                    .await
+                    .expect_err("other Persona's nonce");
+            assert_eq!(err, refused, "other Persona, {decision}");
+
+            // Issued to another account for this very change.
+            let nonce =
+                crate::commands::friction_nonce::issue("someone-else", &loosen_ceiling_request());
+            let err =
+                submit_friction_gate_decision(submit(decision, nonce), app.state(), app.state())
+                    .await
+                    .expect_err("other account's nonce");
+            assert_eq!(err, refused, "other account, {decision}");
+
+            // Issued for a different change on the same Focus.
+            let mut other_change = loosen_ceiling_request();
+            other_change.max_permitted_tier = Some(ExternalAccess::AnonymousRequired);
+            let nonce = crate::commands::friction_nonce::issue(USER_ID, &other_change);
+            let err =
+                submit_friction_gate_decision(submit(decision, nonce), app.state(), app.state())
+                    .await
+                    .expect_err("other change's nonce");
+            assert_eq!(err, refused, "other change, {decision}");
+        }
+        assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
+        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+
+        // Reused: the first answer is taken, the same nonce a second time is not.
+        let nonce = crate::commands::friction_nonce::issue(USER_ID, &loosen_ceiling_request());
+        submit_friction_gate_decision(submit("cancel", nonce.clone()), app.state(), app.state())
+            .await
+            .expect("first use is recorded");
+        let err = submit_friction_gate_decision(submit("proceed", nonce), app.state(), app.state())
+            .await
+            .expect_err("reused nonce");
+        assert_eq!(err, refused);
+        assert_eq!(
+            friction_rows(&pool).await,
+            vec![("cancel".to_owned(), Some("unrestricted".to_owned()))],
+            "only the first answer was recorded"
+        );
+        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
     }
 
     // ----- submit_extract_confirm: the layer it calls ------------------------

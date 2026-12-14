@@ -3513,6 +3513,8 @@ export type SubmitFocusRunResponse = {
 export type SubmitFrictionGateDecisionRequest = {
 	/**  "proceed" | "cancel" */
 	decision: string,
+	/**  items.id=638: the nonce from the FrictionGateDetail this answers. */
+	nonce: string,
 	original_request: UpdateFocusSettingsRequest,
 };
 

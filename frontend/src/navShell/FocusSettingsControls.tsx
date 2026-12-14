@@ -170,10 +170,14 @@ export function FocusSettingsControls({
   }
 
   const handleGateDecision = (decision: 'proceed' | 'cancel') => {
-    if (!pendingRequest) return
+    if (!pendingRequest || !pendingGate) return
     setSaving(true)
     commands
-      .submitFrictionGateDecision({ decision, original_request: pendingRequest })
+      .submitFrictionGateDecision({
+        decision,
+        nonce: pendingGate.nonce,
+        original_request: pendingRequest,
+      })
       .then((result) => {
         setSaving(false)
         if (result.status !== 'ok') {

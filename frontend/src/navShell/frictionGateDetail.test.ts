@@ -21,6 +21,7 @@ function validDetail(): FrictionGateDetail {
     privacy_would_loosen: true,
     moves_to_protected: false,
     max_permitted_tier_would_loosen: false,
+    nonce: 'nonce-1',
   }
 }
 
@@ -72,6 +73,19 @@ assert.equal(
   ),
   null,
   'a bare number for requested_max_permitted_tier must not parse',
+)
+
+// items.id=638: a detail without its nonce cannot be answered, so it does
+// not parse as one.
+assert.equal(
+  parseFrictionGateDetail(JSON.stringify({ ...validDetail(), nonce: undefined })),
+  null,
+  'a detail with no nonce must not parse',
+)
+assert.equal(
+  parseFrictionGateDetail(JSON.stringify({ ...validDetail(), nonce: '' })),
+  null,
+  'a detail with an empty nonce must not parse',
 )
 
 // A non-JSON string is still a plain error message (not_found, tier bounds
