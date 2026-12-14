@@ -447,7 +447,9 @@ async fn remove_member_inner(
 ///
 /// Per-rotation failures (a corrupt envelope, a rekey I/O error) no longer
 /// stop the sweep (items.id=635): each is logged, the persona's other
-/// rotations are still applied, and the failures are returned together at
+/// rotations are still applied (except later ones of a group whose readable
+/// rotation failed, which wait so keys are applied in the order they were
+/// made), and the failures are returned together at
 /// the end (one error as itself, more as SeveralRotationsFailed). A failed
 /// row stays 'pending' and is retried next poll. It is still an Err, unlike
 /// group_sync::engine's push/pull, because a bad rotation row is a
@@ -483,7 +485,8 @@ pub async fn apply_pending_rotations(
 
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, group_id, encrypted_group_key FROM pending_group_key_rotations
-         WHERE recipient_persona_id = ? AND status = 'pending'",
+         WHERE recipient_persona_id = ? AND status = 'pending'
+         ORDER BY rowid",
     )
     .bind(persona_id)
     .fetch_all(&mut *conn)
@@ -492,23 +495,35 @@ pub async fn apply_pending_rotations(
     let owner_user_id = group_invitations::resolve_persona_owner(persona_id, &mut conn).await?;
 
     let mut failures = Vec::new();
+    // Groups whose later rotations wait for an earlier, retryable failure:
+    // applying a newer key first and the older one on the next poll would put
+    // group.db back under a key a member removed since still holds.
+    let mut waiting = std::collections::HashSet::new();
     for (rotation_id, group_id, encrypted_hex) in rows {
+        if waiting.contains(&group_id) {
+            continue;
+        }
         let ctx = RotationCtx {
             persona_id,
             owner_user_id: &owner_user_id,
             personal_key_hex,
             registry: group_key_registry,
         };
-        if let Err(e) = apply_one_rotation(
-            &ctx,
-            &mut conn,
-            sharing_private_key,
-            &rotation_id,
-            &group_id,
-            &encrypted_hex,
-        )
-        .await
-        {
+        // A row whose envelope can't be read can never be applied, so it holds
+        // nothing back.
+        let outcome = match read_rotation_key(sharing_private_key, &rotation_id, &encrypted_hex) {
+            Ok(new_group_key) => {
+                let applied =
+                    apply_one_rotation(&ctx, &mut conn, &rotation_id, &group_id, new_group_key)
+                        .await;
+                if applied.is_err() {
+                    waiting.insert(group_id.clone());
+                }
+                applied
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = outcome {
             log::warn!(
                 "apply_pending_rotations: rotation {rotation_id} for persona={persona_id} \
                  group={group_id} failed and stays pending: {e}"
@@ -531,24 +546,32 @@ struct RotationCtx<'a> {
     registry: &'a GroupKeyRegistry,
 }
 
+/// The new group key a rotation row carries, opened with the Persona's
+/// sharing key.
+fn read_rotation_key(
+    sharing_private_key: &StaticSecret,
+    rotation_id: &str,
+    encrypted_hex: &str,
+) -> Result<[u8; kdf::MASTER_KEY_LEN], GroupMembershipError> {
+    let envelope = hex_decode(rotation_id, encrypted_hex)?;
+    let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &envelope)?;
+    Ok(decode_rotation(&plaintext)
+        .map_err(|e| GroupMembershipError::CorruptPayload(rotation_id.to_owned(), e))?
+        .group_key)
+}
+
 async fn apply_one_rotation(
     ctx: &RotationCtx<'_>,
     conn: &mut SqliteConnection,
-    sharing_private_key: &StaticSecret,
     rotation_id: &str,
     group_id: &str,
-    encrypted_hex: &str,
+    new_group_key: [u8; kdf::MASTER_KEY_LEN],
 ) -> Result<(), GroupMembershipError> {
     let persona_id = ctx.persona_id;
     let Some(mut old_key_hex) = ctx.registry.key_hex_for(persona_id, group_id).await else {
         return Ok(());
     };
 
-    let envelope = hex_decode(rotation_id, encrypted_hex)?;
-    let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &envelope)?;
-    let new_group_key: [u8; kdf::MASTER_KEY_LEN] = decode_rotation(&plaintext)
-        .map_err(|e| GroupMembershipError::CorruptPayload(rotation_id.to_owned(), e))?
-        .group_key;
     let new_key_hex = crate::auth::registry::key_hex(&new_group_key);
 
     // Recovery first: a pending key left by an earlier stopped rotation is
@@ -578,6 +601,12 @@ async fn apply_one_rotation(
                     old_key_hex = pending;
                 }
                 Settled::Current => {}
+                // Going on would write this rotation's pending key over the
+                // only record of the key group.db is under.
+                Settled::PendingUnrecorded(e) => {
+                    replace_registry_key(ctx.registry, persona_id, group_id, &pending).await;
+                    return Err(e.into());
+                }
                 Settled::Unknown => {
                     return Err(GroupMembershipError::NoStoredKeyOpens(
                         rotation_id.to_owned(),
@@ -706,10 +735,13 @@ fn decode_key_hex(s: &str) -> Option<[u8; kdf::MASTER_KEY_LEN]> {
 
 /// Which of a group's two stored keys to use after a stopped rotation
 /// (items.id=635).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Settled {
     /// group.db is under the pending key, which is now promoted.
     Pending,
+    /// group.db is under the pending key, but recording that failed: it is
+    /// still on record only as pending.
+    PendingUnrecorded(PersonalStoreError),
     /// group.db is under the current key (or doesn't exist yet). The pending
     /// key is kept, so the rotation row still pending re-runs (b) to (f).
     Current,
@@ -752,7 +784,7 @@ async fn settle_pending_key(
                          persona={persona_id} group={group_id}: {e}"
                     );
                     // group.db is under the pending key either way.
-                    Settled::Pending
+                    Settled::PendingUnrecorded(e)
                 }
             }
         }
@@ -796,16 +828,18 @@ pub async fn rehydrate_group_keys(
             .filter(|p| *p != row.group_key_hex)
         {
             if decode_key_hex(pending).is_some()
-                && settle_pending_key(
-                    user_id,
-                    persona_id,
-                    personal_key_hex,
-                    &row.group_id,
-                    &row.group_key_hex,
-                    pending,
+                && matches!(
+                    settle_pending_key(
+                        user_id,
+                        persona_id,
+                        personal_key_hex,
+                        &row.group_id,
+                        &row.group_key_hex,
+                        pending,
+                    )
+                    .await,
+                    Settled::Pending | Settled::PendingUnrecorded(_)
                 )
-                .await
-                    == Settled::Pending
             {
                 key_hex = pending.to_owned();
             }
@@ -2161,5 +2195,123 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(docs.len(), 1);
+    }
+
+    /// Run `sql` in the member's personal.db.
+    async fn i635_personal_sql(user: &str, persona: &str, sql: &str) {
+        let mut conn =
+            crate::persistence::personal_store::open_personal_db(user, persona, PERSONAL_KEY_HEX)
+                .await
+                .unwrap();
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+
+    /// A rotation that fails but can be retried holds back the later ones of
+    /// its group: applied after them, it would put group.db back under an
+    /// older key, one a member removed since still holds.
+    #[tokio::test]
+    async fn i635_a_failed_rotation_is_never_applied_after_a_newer_one() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-635-order";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x91).await;
+        let first_key = [0x92u8; kdf::MASTER_KEY_LEN];
+        let newest_key = [0x93u8; kdf::MASTER_KEY_LEN];
+        let first = i635_queue_rotation(pool, &user, &persona, group_id, &first_key).await;
+        let newest = i635_queue_rotation(pool, &user, &persona, group_id, &newest_key).await;
+        // The first rotation can't record its pending key, once.
+        i635_personal_sql(
+            &user,
+            &persona,
+            &format!(
+                "CREATE TRIGGER i635_block BEFORE UPDATE OF pending_group_key_hex ON group_keys
+                 WHEN NEW.pending_group_key_hex = '{}'
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+                crate::auth::registry::key_hex(&first_key)
+            ),
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .expect_err("the first rotation fails");
+        assert_eq!(i635_status(pool, &first).await, "pending");
+        assert_eq!(
+            i635_status(pool, &newest).await,
+            "pending",
+            "the newer rotation waits for the older one"
+        );
+
+        i635_personal_sql(&user, &persona, "DROP TRIGGER i635_block").await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let newest_hex = crate::auth::registry::key_hex(&newest_key);
+        assert_eq!(
+            registry.key_hex_for(&persona, group_id).await.unwrap(),
+            newest_hex
+        );
+        assert!(
+            crate::auth::key_rotation_io::db_opens_under(
+                &i635_group_db(&persona, group_id),
+                &newest_hex
+            )
+            .await
+        );
+        assert_eq!(i635_status(pool, &newest).await, "applied");
+    }
+
+    /// group.db is under the pending key and recording that fails: the next
+    /// rotation must not write its own pending key over the only record of it.
+    #[tokio::test]
+    async fn i635_an_unrecorded_recovered_key_is_not_overwritten() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-635-unrecorded";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0xa1).await;
+        let old_key_hex = registry.key_hex_for(&persona, group_id).await.unwrap();
+        let pending_hex = crate::auth::registry::key_hex(&[0xa2u8; kdf::MASTER_KEY_LEN]);
+        group_key_store::save_pending_group_key(
+            &user,
+            &persona,
+            PERSONAL_KEY_HEX,
+            group_id,
+            &old_key_hex,
+            &pending_hex,
+            "t",
+        )
+        .await
+        .unwrap();
+        group_store::rekey_group_db(&persona, group_id, &old_key_hex, &pending_hex)
+            .await
+            .unwrap();
+        i635_personal_sql(
+            &user,
+            &persona,
+            "CREATE TRIGGER i635_block BEFORE UPDATE OF group_key_hex ON group_keys
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+        )
+        .await;
+        let next_key = [0xa3u8; kdf::MASTER_KEY_LEN];
+        let rotation = i635_queue_rotation(pool, &user, &persona, group_id, &next_key).await;
+
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .expect_err("the recovered key can't be recorded");
+
+        assert_eq!(
+            i635_recorded_keys(&user, &persona, group_id).await,
+            vec![old_key_hex, pending_hex.clone()],
+            "the key group.db is under stays on record"
+        );
+        assert!(
+            crate::auth::key_rotation_io::db_opens_under(
+                &i635_group_db(&persona, group_id),
+                &pending_hex
+            )
+            .await
+        );
+        assert_eq!(i635_status(pool, &rotation).await, "pending");
     }
 }
