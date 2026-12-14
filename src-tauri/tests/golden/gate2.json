@@ -118,14 +118,18 @@
     "response_snippet": "We visited café."
   },
   {
-    "flagged": false,
-    "matched_field_names": [],
+    "flagged": true,
+    "matched_field_names": [
+      "place"
+    ],
     "label": "gate2::unicode_nfd_field_nfc_response",
     "response_snippet": "We visited café."
   },
   {
-    "flagged": false,
-    "matched_field_names": [],
+    "flagged": true,
+    "matched_field_names": [
+      "place"
+    ],
     "label": "gate2::unicode_nfc_field_nfd_response",
     "response_snippet": "We visited café."
   },
