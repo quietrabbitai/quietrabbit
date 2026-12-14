@@ -545,7 +545,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           {copyStatus === 'success' && <p>{t('navShell.libraryPane.copySuccess')}</p>}
           {copyStatus === 'error' && (
             <p role="alert" className="library-pane__copy-error">
-              {copyError}
+              {sharedErrorText(t, copyError ?? '')}
             </p>
           )}
         </div>
@@ -556,7 +556,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           {importStatus === 'success' && <p>{t('navShell.libraryPane.importSuccess')}</p>}
           {importStatus === 'error' && (
             <p role="alert" className="library-pane__copy-error">
-              {importError}
+              {sharedErrorText(t, importError ?? '')}
             </p>
           )}
         </div>

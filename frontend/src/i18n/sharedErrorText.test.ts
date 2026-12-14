@@ -92,6 +92,17 @@ for (const file of walk(SRC_ROOT)) {
   }
 }
 assert.deepEqual(unwrapped, [], 'error templates that show a shared code raw')
+
+// The same holds for a command's error rendered on its own, `{copyError}`.
+const bare: string[] = []
+for (const file of walk(SRC_ROOT)) {
+  const rel = path.relative(SRC_ROOT, file).split(path.sep).join('/')
+  if (SIGN_IN_FILES.has(rel)) continue
+  for (const m of fs.readFileSync(file, 'utf8').matchAll(/^\s*\{(\w+Error)\}\s*$/gm)) {
+    bare.push(`${rel}: {${m[1]}}`)
+  }
+}
+assert.deepEqual(bare, [], 'bare error renders that show a shared code raw')
 assert.ok(wrapped >= 20, `expected the error templates to be found, found ${wrapped}`)
 
 console.log('sharedErrorText.test.ts: all assertions passed')

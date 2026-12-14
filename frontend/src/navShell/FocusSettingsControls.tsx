@@ -182,6 +182,10 @@ export function FocusSettingsControls({
       .then((result) => {
         setSaving(false)
         if (result.status !== 'ok') {
+          // items.id=638: any answer uses up the nonce, so this confirmation
+          // can't be answered again. The draft stays, ready to save again.
+          setPendingGate(null)
+          setPendingRequest(null)
           setSaveError(result.error)
           return
         }

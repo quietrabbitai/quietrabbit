@@ -6,6 +6,7 @@
 //
 // (also wired as part of `npm test`.)
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { parseFrictionGateDetail, type FrictionGateDetail } from './frictionGateDetail.ts'
 
 function validDetail(): FrictionGateDetail {
@@ -91,5 +92,14 @@ assert.equal(
 // A non-JSON string is still a plain error message (not_found, tier bounds
 // check, ...), not a friction-gate detail.
 assert.equal(parseFrictionGateDetail('not_found'), null)
+
+// items.id=638: any answer uses up the nonce, so after a failed decision the
+// open confirmation can never be answered again. It must close, or both of its
+// buttons, Cancel included, fail for good.
+const controls = fs.readFileSync(new URL('./FocusSettingsControls.tsx', import.meta.url), 'utf8')
+const failed = controls.match(/const handleGateDecision[\s\S]*?if \(result\.status !== 'ok'\) \{([\s\S]*?)\n        \}/)
+assert.ok(failed, 'the failed branch of handleGateDecision was not found')
+assert.match(failed[1], /setPendingGate\(null\)/, 'a failed decision must close the confirmation')
+assert.match(failed[1], /setPendingRequest\(null\)/, 'a failed decision must drop its request')
 
 console.log('frictionGateDetail.test.ts: all assertions passed')
