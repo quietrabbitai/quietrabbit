@@ -91,8 +91,10 @@ stops if all content kept private").
   existing arms; later chunks are not scanned and nothing partial is ever sent. Measured with the
   real filter: 16 KiB 1.4 s, 20 KiB 2.5 s, 24 KiB 2.8 s, 32 KiB 4.3 s, 48 KiB 7.2 s; 128 KiB in 9
   chunks 11.9 s (432 of 432 seeded emails found, none twice). The user waits about 12 to 20 s for
-  a prompt near the cap, per review. Not changed: output_scan.rs still makes one call under the
-  timeout (a follow-up can reuse classify_chunked), and PF_TIMEOUT_SECS.
+  a prompt near the cap, per review. PF_TIMEOUT_SECS is unchanged. output_scan.rs uses the same
+  classify_chunked and cap (items.id=935): over the cap a Full scan blocks with
+  output_scan_too_long and pf_error set, so it is scanned again later rather than cached as a
+  permanent block; Light never blocks.
 - F13, REVIEW REUSE (step_review::ReviewReuse). A FINAL step_reviews row is reused only when THIS
   retry loop produced or applied it: the set is owned by RealAttempt, built once per execute(),
   passed to every attempt and never stored. A resume after a park is a new loop, so the step is
@@ -151,3 +153,19 @@ Check 1b blocks when the content leaves the device: target_tier >= 2 OR destinat
 (gate3::leaves_the_device). The chat copy review is target tier 1, destination risk 3. Its release
 tests are compiled only without the filter, so CI's release job (which links it) never runs them:
 QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 cargo test --release --lib -- release_
+
+## Who an answer was for, and what matches (items.id=1035)
+- A RELEASE (send, or a replacement) IS FOR ONE PROVIDER (decisions.id=866 point 1). With a provider
+  on the partition, a remembered release is applied only if the user gave it for that provider
+  (the asked span's step_reviews row); otherwise the span is asked. Keep-private carries to any
+  provider. A standing preference settles a span only when this run holds no user answer for the fact.
+- Answers from a review with no provider (the Step 13 hand-off) therefore do not carry to a hosted
+  step review: it asks again. Pinned by a test.
+- OPEN (L-19): a standing preference from an EARLIER run still applies to any provider;
+  pf_standing_preferences has no provider column.
+- A step-review row is reused only for the provider it was made for.
+- A coreference match whose text differs from the answered one does not carry a release.
+- Gate 2 and the carry scan compare in NFC. Two vectors in tests/golden/gate2.json depart from the
+  Python oracle on purpose (rust-architecture rule file).
+- The first privacy_filter::is_available() call loads the model. Async code calls
+  is_available_off_executor(); a source scan in privacy_filter.rs refuses a direct call anywhere else.

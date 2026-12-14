@@ -125,6 +125,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [cef-packaging](.claude/rules/cef-packaging.md) — CEF in the Linux packages: release staging, layout, AppImage build settings, package check
 - [linux-packaging](.claude/rules/linux-packaging.md) — Linux package metadata: dependency table and check, .rpm repack, description, .deb AppArmor profile and scripts
 - [cloud-chat-pane-scale](.claude/rules/cloud-chat-pane-scale.md) — Cloud Chat pane scale: view pixels and k, page zoom, why CEF's device scale and creation-time zoom do not work, re-check steps
+- [cloud-chat-pane-privacy](.claude/rules/cloud-chat-pane-privacy.md) — Cloud Chat pane: gated caches, host-only logs, origin clearing, console and Chromium log, topics and WebRTC
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every
