@@ -718,3 +718,46 @@ fn a_held_park_is_a_record_with_no_text_and_the_debug_is_redacted() {
     let shown = format!("{m:?}");
     assert!(!shown.contains("standard") && !shown.contains("draft"));
 }
+
+// items.id=1030 DB1-5: cancel_focus_run's status change, snapshot purge, park clear and
+// step-review supersede are one transaction. A failure part-way leaves the run as it was
+// (not cancelled with its input already cleared), and the error reaches the caller.
+#[tokio::test]
+async fn a_cancel_that_fails_part_way_changes_nothing() {
+    with_root(async {
+        let mut a = run_with(KEY, None);
+        a.handle_step_failure(too_weak(1)).await.unwrap();
+        let mut c = conn().await;
+        let before: String = sqlx::query_scalar("SELECT status FROM focus_runs WHERE id = ?")
+            .bind(run_id(&a))
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_ne!(before, "cancelled");
+        // The snapshot purge, the step after the status change, now fails.
+        sqlx::query("DROP TABLE focus_run_snapshots")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        drop(c);
+
+        let result = output_store::cancel_focus_run(USER, PERSONA, KEY, &run_id(&a)).await;
+        assert!(result.is_err(), "the failure is reported");
+
+        let mut c = conn().await;
+        let after: String = sqlx::query_scalar("SELECT status FROM focus_runs WHERE id = ?")
+            .bind(run_id(&a))
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(
+            after, before,
+            "the run is not left cancelled by half a cancel"
+        );
+        assert!(
+            get_park(&mut c, &run_id(&a)).await.unwrap().is_some(),
+            "its park is still there"
+        );
+    })
+    .await;
+}

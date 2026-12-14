@@ -1210,11 +1210,23 @@ pub async fn cancel_focus_run(
     run_id: &str,
 ) -> Result<(), OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    // items.id=1030 DB1-5: the status change, the snapshot purge, the park clear
+    // and the step-review supersede are one write transaction, so a failure
+    // part-way leaves the run as it was instead of cancelled with snapshots or a
+    // pending review left behind (decisions.id=865).
+    crate::persistence::session_store::begin_write(&mut conn).await?;
+    let result = cancel_focus_run_in_tx(&mut conn, run_id).await;
+    crate::persistence::session_store::finish_write(&mut conn, result).await
+}
 
+async fn cancel_focus_run_in_tx(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<(), OutputStoreError> {
     // Check whether the run exists at all.
     let exists: bool = sqlx::query("SELECT 1 FROM focus_runs WHERE id = ? LIMIT 1")
         .bind(run_id)
-        .fetch_optional(&mut conn)
+        .fetch_optional(&mut *conn)
         .await?
         .is_some();
 
@@ -1230,7 +1242,7 @@ pub async fn cancel_focus_run(
          WHERE id = ? AND status NOT IN ('complete','cancelled','failed')",
     )
     .bind(run_id)
-    .execute(&mut conn)
+    .execute(&mut *conn)
     .await?
     .rows_affected();
 
@@ -1241,13 +1253,13 @@ pub async fn cancel_focus_run(
     if changed > 0 {
         sqlx::query("DELETE FROM focus_run_snapshots WHERE focus_run_id = ?")
             .bind(run_id)
-            .execute(&mut conn)
+            .execute(&mut *conn)
             .await?;
         // items.id=901 stage 7: a cancelled run is not parked any more.
-        clear_park_best_effort(&mut conn, run_id).await;
+        clear_park_best_effort(conn, run_id).await;
         // items.id=884: a cancelled run is not waiting for an answer, so a step
         // review it was parked on is superseded (decisions.id=943 point 4).
-        crate::persistence::step_review_store::supersede_pending_for_run(&mut conn, run_id)
+        crate::persistence::step_review_store::supersede_pending_for_run(conn, run_id)
             .await
             .map_err(|e| match e {
                 crate::persistence::step_review_store::StepReviewStoreError::Database(d) => {
