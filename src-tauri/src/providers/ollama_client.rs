@@ -79,6 +79,19 @@ pub const FIRST_OUTPUT_WAIT: Duration = Duration::from_secs(900);
 /// taken to have stopped (NET-3). There is no limit on the whole reply.
 pub const STALL_WAIT: Duration = Duration::from_secs(60);
 
+/// Review R34-3: the most reply text a streamed local reply may put together,
+/// the same as a hosted reply's cap (hosted_client MAX_RESPONSE_BYTES). There
+/// is still no time limit on the whole reply (NET-3); this bounds its memory.
+pub const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Review R34-3: the longest one NDJSON line of a streamed local reply may
+/// be. Above the hosted per-event cap (256 KiB) on purpose: `/api/generate`'s
+/// final line carries the `context` token list, which grows with `num_ctx`.
+pub const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// What a local reply past [`MAX_REPLY_BYTES`] or [`MAX_LINE_BYTES`] ends with.
+const REPLY_TOO_LONG: &str = "The local AI's reply grew too long, so it was stopped.";
+
 const CONTEXT_WARNING_THRESHOLD_DEFAULT: f64 = 0.75;
 const CONTEXT_HARD_LIMIT_DEFAULT: f64 = 0.95;
 
@@ -483,7 +496,10 @@ impl OllamaClient {
     /// Sends one inference request asking for a streamed reply and puts its
     /// NDJSON lines together (NET-3). `text_of` picks a line's text. Waits up
     /// to `first_output_wait` for the headers and the first line, then up to
-    /// `stall_wait` for each further piece; no limit on the whole reply.
+    /// `stall_wait` for each further piece; no time limit on the whole reply.
+    /// Its size is capped (R34-3): one line at [`MAX_LINE_BYTES`], the reply
+    /// text at [`MAX_REPLY_BYTES`]. Past either cap the read stops with
+    /// `OllamaTimeout`, never retried, like any failure after the reply began.
     ///
     /// Once the reply has started, any failure (a stall, an `{"error": ...}`
     /// line, a broken body, a body that ends before its `done` line) is
@@ -504,6 +520,9 @@ impl OllamaClient {
         };
         let unexpected = || ConductorError::OllamaGeneration {
             plain_language: msg.unexpected.to_owned(),
+        };
+        let too_long = || ConductorError::OllamaTimeout {
+            plain_language: REPLY_TOO_LONG.to_owned(),
         };
 
         let send = self.client.post(url).json(payload).send();
@@ -561,6 +580,9 @@ impl OllamaClient {
             };
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                if pos > MAX_LINE_BYTES {
+                    return Err(too_long());
+                }
                 let line: Vec<u8> = buf.drain(..=pos).collect();
                 match reply.take_line(&line, text_of) {
                     Line::Blank => {}
@@ -570,6 +592,13 @@ impl OllamaClient {
                     }
                     Line::Failed => return Err(if started { stalled() } else { unexpected() }),
                 }
+                if reply.content.len() > MAX_REPLY_BYTES {
+                    return Err(too_long());
+                }
+            }
+            // A line still without its newline may not grow past the cap.
+            if buf.len() > MAX_LINE_BYTES {
+                return Err(too_long());
             }
         }
         // The body ended. Its last line may lack the newline.
@@ -596,8 +625,10 @@ impl OllamaClient {
     /// `_task_type` is required for oracle signature parity — it is used by
     /// routing and evaluation layers but is NOT part of the Ollama chat payload.
     ///
-    /// `num_predict` is intentionally excluded from the chat payload per the
-    /// Python oracle spec (`chat()` constructs only temperature/top_p/num_ctx).
+    /// Review R34-3: `num_predict` is sent, as `generate()` sends it, so a
+    /// model that never stops is cut at the output budget (an answer cut there
+    /// is Truncated, NET-9). The Python oracle's `chat()` left it out; with no
+    /// total time limit since NET-3, that left only the context window.
     ///
     /// Python oracle: `chat()`
     pub async fn chat(
@@ -621,12 +652,9 @@ impl OllamaClient {
             temperature: 0.5,
             top_p: 0.90,
             num_ctx: 2048,
-            // num_predict is oracle default but NOT serialized in chat payload.
-            // Set to oracle default so the struct is valid; excluded from JSON below.
             num_predict: 2048,
         });
 
-        // num_predict intentionally excluded from options block per Python oracle.
         let payload = serde_json::json!({
             "model": model,
             "messages": messages.iter().map(|m| serde_json::json!({
@@ -638,6 +666,7 @@ impl OllamaClient {
                 "temperature": opts.temperature,
                 "top_p": opts.top_p,
                 "num_ctx": opts.num_ctx,
+                "num_predict": opts.num_predict,
             }
         });
 
@@ -1670,6 +1699,134 @@ mod tests {
         let reply = got.expect("a streamed reply");
         assert_eq!(reply.content, "Hello");
         assert_eq!(reply.output_token_count, 2);
+    }
+
+    /// Review R34-3 (was `r34_3_a_streamed_local_reply_has_no_size_limit` in
+    /// the PR #34 review, which passed while the flaw existed): a streamed
+    /// local reply past MAX_REPLY_BYTES is stopped, not accepted whole, and
+    /// is never retried.
+    #[tokio::test]
+    async fn r34_3_a_streamed_local_reply_past_the_size_cap_is_stopped() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let piece = "x".repeat(1024 * 1024);
+        let mut steps = Vec::new();
+        for _ in 0..9 {
+            steps.push(line(
+                serde_json::json!({"model": "local-model", "response": piece, "done": false}),
+            ));
+        }
+        steps.push(line(
+            serde_json::json!({"model": "local-model", "response": "", "done": true, "eval_count": 9}),
+        ));
+        let server = LoopbackServer::start(vec![ndjson(steps)]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::new().generate(&generate_request()).await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        match got {
+            Err(ConductorError::OllamaTimeout { plain_language }) => {
+                assert_eq!(plain_language, REPLY_TOO_LONG);
+            }
+            other => panic!(
+                "a 9 MiB local reply must be stopped: {:?}",
+                other.map(|r| r.content.len())
+            ),
+        }
+    }
+
+    /// R34-3: one line longer than MAX_LINE_BYTES is stopped while it is
+    /// still arriving, with or without its newline.
+    #[tokio::test]
+    async fn r34_3_a_local_reply_line_past_the_line_cap_is_stopped() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let long = "y".repeat(MAX_LINE_BYTES + 1);
+        for steps in [
+            vec![StreamStep::Chunk(long.clone().into_bytes())],
+            vec![StreamStep::Chunk(format!("{long}\n").into_bytes())],
+        ] {
+            let server = LoopbackServer::start(vec![ndjson(steps)]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let got = OllamaClient::new().generate(&generate_request()).await;
+            assert!(
+                matches!(&got, Err(ConductorError::OllamaTimeout { plain_language }) if plain_language == REPLY_TOO_LONG),
+                "{:?}",
+                got.map(|r| r.content.len())
+            );
+        }
+        crate::ollama_sidecar::force_trust_for_test(false);
+    }
+
+    /// R34-3: a reply just under both caps is read whole, final line included.
+    #[tokio::test]
+    async fn r34_3_a_large_reply_under_the_caps_is_read_whole() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let piece = "z".repeat(1024 * 1024);
+        let mut steps = Vec::new();
+        for _ in 0..7 {
+            steps.push(line(
+                serde_json::json!({"model": "local-model", "response": piece, "done": false}),
+            ));
+        }
+        steps.push(line(
+            serde_json::json!({"model": "local-model", "response": "", "done": true,
+                                            "context": vec![1u32; 100_000], "eval_count": 7}),
+        ));
+        let server = LoopbackServer::start(vec![ndjson(steps)]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let got = OllamaClient::new().generate(&generate_request()).await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+        assert_eq!(got.expect("under the caps").content.len(), 7 * 1024 * 1024);
+    }
+
+    /// R34-3: chat() sends an output budget, like generate(): the caller's
+    /// num_predict, else 2048.
+    #[tokio::test]
+    async fn r34_3_chat_sends_num_predict() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let done = || {
+            ndjson(vec![line(serde_json::json!({"model": "local-model",
+                "message": {"role": "assistant", "content": "ok"}, "done": true}))])
+        };
+        let server = LoopbackServer::start(vec![done(), done()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let messages = [ChatMessage {
+            role: crate::providers::types::ChatRole::User,
+            content: "hi".to_owned(),
+        }];
+        let client = OllamaClient::new();
+        client
+            .chat(&messages, "local-model", "generic", None)
+            .await
+            .expect("first");
+        client
+            .chat(
+                &messages,
+                "local-model",
+                "generic",
+                Some(GenerateOptions {
+                    temperature: 0.2,
+                    top_p: 0.9,
+                    num_ctx: 4096,
+                    num_predict: 300,
+                }),
+            )
+            .await
+            .expect("second");
+        crate::ollama_sidecar::force_trust_for_test(false);
+        let sent = server.captured();
+        assert_eq!(
+            sent[0].json()["options"]["num_predict"],
+            serde_json::json!(2048)
+        );
+        assert_eq!(
+            sent[1].json()["options"]["num_predict"],
+            serde_json::json!(300)
+        );
     }
 
     /// Stacking guard (handoff 3, task 8): NET-9 must survive NET-3's
