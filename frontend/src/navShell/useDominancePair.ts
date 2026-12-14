@@ -49,6 +49,8 @@
 
 import { useCallback, useState } from 'react'
 import { commands } from '../bindings'
+import { latestReads } from '../lib/reads'
+import { afterOpen } from './afterPaneOpen'
 import type { DominancePairState } from './navShellConfig'
 
 export interface DominancePairHandle {
@@ -93,10 +95,14 @@ export function useDominancePair(
   setPair: (updater: (prev: DominancePairState) => DominancePairState) => void,
 ): DominancePairHandle {
   const [openError, setOpenError] = useState<string | null>(null)
+  // Handoff 4 task 16 (FE-5): each activate or reclaimChat is a new choice; a
+  // pane that finishes opening after a later choice does not take the focus.
+  const [choices] = useState(latestReads)
 
   const activate = useCallback(
     (providerId: string) => {
       setOpenError(null)
+      const choice = choices.begin()
       if (pair.openProviderIds.includes(providerId)) {
         setPair((prev) => ({ ...prev, dominant: 'cloudChat', activeProviderId: providerId }))
         commands.setActivePane(providerId).then((result) => {
@@ -109,20 +115,15 @@ export function useDominancePair(
           setOpenError(result.error)
           return
         }
-        setPair((prev) => ({
-          ...prev,
-          dominant: 'cloudChat',
-          openProviderIds: prev.openProviderIds.includes(providerId)
-            ? prev.openProviderIds
-            : [...prev.openProviderIds, providerId],
-          activeProviderId: providerId,
-        }))
+        const laterChoiceMade = choice.stale
+        setPair((prev) => afterOpen(prev, providerId, laterChoiceMade))
+        if (laterChoiceMade) return
         commands.setActivePane(providerId).then((setResult) => {
           if (setResult.status !== 'ok') setOpenError(setResult.error)
         })
       })
     },
-    [pair.openProviderIds, setPair],
+    [pair.openProviderIds, setPair, choices],
   )
 
   const close = useCallback(
@@ -144,11 +145,12 @@ export function useDominancePair(
   )
 
   const reclaimChat = useCallback(() => {
+    choices.begin()
     setPair((prev) => ({ ...prev, dominant: 'chat', activeProviderId: null }))
     commands.setActivePane(null).then((result) => {
       if (result.status !== 'ok') setOpenError(result.error)
     })
-  }, [setPair])
+  }, [setPair, choices])
 
   const markCloudChatReady = useCallback(() => {
     setPair((prev) => (prev.dominant === 'cloudChat' ? prev : { ...prev, dominant: 'cloudChat' }))
