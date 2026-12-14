@@ -772,7 +772,7 @@ pub async fn run_periodic_sweep(pool: &sqlx::SqlitePool, key_registry: &KeyRegis
             (
                 k.user_id.clone(),
                 crate::auth::registry::key_hex(&k.data_key),
-                k.sharing_private_key,
+                zeroize::Zeroizing::new(k.sharing_private_key),
             )
         })
         .await
@@ -787,7 +787,7 @@ pub async fn run_periodic_sweep(pool: &sqlx::SqlitePool, key_registry: &KeyRegis
     else {
         return;
     };
-    let sharing_private_key = StaticSecret::from(sharing_private_key_bytes);
+    let sharing_private_key = StaticSecret::from(*sharing_private_key_bytes);
 
     push_all_owned_view_shares(pool, &user_id, &personal_key_hex).await;
     pull_all_accepted_view_shares(pool, &user_id, &personal_key_hex, &sharing_private_key).await;

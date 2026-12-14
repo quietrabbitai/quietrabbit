@@ -450,7 +450,7 @@ pub async fn store_ingested_document(
     )
     .await?;
     let (master_key, key_hex_str) = key_registry
-        .with_key(|k| (k.data_key, key_hex(&k.data_key)))
+        .with_key(|k| (zeroize::Zeroizing::new(k.data_key), key_hex(&k.data_key)))
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
 
@@ -632,7 +632,7 @@ pub async fn get_ingested_document_bytes(
     crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (master_key, key_hex_str) = key_registry
-        .with_key(|k| (k.data_key, key_hex(&k.data_key)))
+        .with_key(|k| (zeroize::Zeroizing::new(k.data_key), key_hex(&k.data_key)))
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
 

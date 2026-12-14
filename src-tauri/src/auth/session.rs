@@ -22,7 +22,7 @@
 // documented as residual exposure in auth/registry.rs.
 //
 // Which commands may run without a session is listed, with reasons, in
-// SESSION_EXEMPT at the bottom of commands/mod.rs, and a source scan there
+// SESSION_EXEMPT (commands/session_guard.rs), and a source scan there
 // fails when a registered command neither calls `require_session` nor takes a
 // writer lease (which itself refuses with no session) nor is listed.
 
@@ -247,6 +247,18 @@ mod tests {
         );
         assert_eq!(
             require_persona(&pool, &s, "persona-lib-test").await,
+            Err(PERSONA_NOT_FOUND.to_owned())
+        );
+    }
+
+    /// The UUID shape is a rule of its own, not a side effect of the membership
+    /// lookup: an id that is not canonical is refused even when shared.db says
+    /// the account belongs to it.
+    #[tokio::test]
+    async fn a_non_uuid_id_is_refused_even_for_a_member() {
+        let pool = shared_pool_with_membership("user-a", "persona-1").await;
+        assert_eq!(
+            require_persona_of(&pool, "user-a", "persona-1").await,
             Err(PERSONA_NOT_FOUND.to_owned())
         );
     }

@@ -473,18 +473,44 @@ mod tests {
         );
     }
 
-    /// No production code copies a raw key out of a registry: a closure that
-    /// returns `k.data_key`, `k.sharing_private_key` or `k.group_key` bare
-    /// makes an unwiped copy.
+    /// The raw key fields a line of production code copies out by value
+    /// without wrapping them: a registry closure returning one bare or inside
+    /// a tuple. `&k.data_key` (a borrow) and `Zeroizing::new(k.data_key)`
+    /// (a wiped copy) do not count.
+    fn copies_a_raw_key(text: &str) -> bool {
+        let field = r"\w+\.(?:data_key|sharing_private_key|group_key)";
+        let wiped = regex::Regex::new(&format!(r"Zeroizing::new\(\s*{field}\s*,?\s*\)")).unwrap();
+        let raw = regex::Regex::new(&format!(r"[(,|]\s*{field}\s*[,)]")).unwrap();
+        let comment = regex::Regex::new(r"(?m)^\s*//.*$").unwrap();
+        let code = comment.replace_all(text, "");
+        raw.is_match(&wiped.replace_all(&code, "wiped"))
+    }
+
+    /// No production code copies a raw key out of a registry: such a copy is
+    /// never wiped.
     #[test]
     fn no_production_code_copies_a_raw_key_out_of_a_registry() {
-        let raw = regex::Regex::new(
-            r"\|\s*\w+\s*\|\s*\w+\.(?:data_key|sharing_private_key|group_key)\s*\)",
-        )
-        .unwrap();
+        assert!(copies_a_raw_key(".with_key(|k| k.data_key)"));
+        assert!(copies_a_raw_key(
+            ".with_key(|k| (k.data_key, key_hex(&k.data_key)))"
+        ));
+        assert!(copies_a_raw_key(
+            "(\n    k.user_id.clone(),\n    k.sharing_private_key,\n)"
+        ));
+        assert!(!copies_a_raw_key(".with_key(|k| key_hex(&k.data_key))"));
+        assert!(!copies_a_raw_key(
+            "/// from(unlocked_key.sharing_private_key), then"
+        ));
+        assert!(!copies_a_raw_key(
+            ".with_key(|k| Zeroizing::new(k.data_key))"
+        ));
+        assert!(!copies_a_raw_key(
+            "(\n    zeroize::Zeroizing::new(k.group_key),\n)"
+        ));
+
         let found: Vec<String> = production_files()
             .into_iter()
-            .filter(|(_, text)| raw.is_match(text))
+            .filter(|(_, text)| copies_a_raw_key(text))
             .map(|(path, _)| path)
             .collect();
         assert!(found.is_empty(), "raw key copies in: {found:?}");
