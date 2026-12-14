@@ -621,7 +621,6 @@ async fn a_streamed_call_that_times_out_before_any_text_is_never_sent_again() {
     let c = client().with_stream_limits(crate::providers::hosted_stream::StreamLimits {
         headers_timeout: Duration::from_secs(2),
         idle_timeout: Duration::from_millis(300),
-        total_timeout: Duration::from_secs(5),
         ..Default::default()
     });
     let sink = crate::providers::hosted_stream::NullSink;
