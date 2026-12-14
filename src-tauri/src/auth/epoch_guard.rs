@@ -469,6 +469,10 @@ mod tests {
             "defines connect_options_encrypted, opens nothing",
         ),
         (
+            "group_sync/engine_657_tests.rs",
+            "items.id=657 test: reads a sync file's stored journal mode with the group key, no account",
+        ),
+        (
             "persistence/path_segment_tests.rs",
             "items.id=636 test: shows the opener never creates an unsafe path, with a test key and no account",
         ),

@@ -586,9 +586,11 @@ async fn apply_synced_document_conn(
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             content_ref = excluded.content_ref,
-            owner_persona_id = excluded.owner_persona_id,
             updated_at = excluded.updated_at,
             extra_metadata = excluded.extra_metadata",
+        // items.id=657: owner_persona_id is set on first insert only. A
+        // synced update never changes who owns an existing document
+        // (group_sync::engine also refuses such a file before this point).
     )
     .bind(doc.document_id)
     .bind(doc.title)

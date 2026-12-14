@@ -75,6 +75,9 @@ pub enum GroupSyncError {
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// items.id=657: a pulled sync file failed a check and was not applied.
+    #[error("sync file refused: {0}")]
+    Refused(&'static str),
 }
 
 // ---------------------------------------------------------------------------
@@ -127,17 +130,131 @@ fn permission_sync_file_path(
 // Per-document sync file I/O
 // ---------------------------------------------------------------------------
 
+/// L-17: the largest sync file a pull will open. A larger one is skipped
+/// unread.
+pub(crate) const MAX_SYNC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// items.id=657: how far ahead of this computer's clock a pulled document's
+/// updated_at may be. Anything later is refused: once stored, a far-future
+/// time would stop every real update from ever being applied.
+const MAX_CLOCK_SKEW: chrono::Duration = chrono::Duration::minutes(5);
+
+/// `<target>.tmp`, beside the target. The pull sweeps skip it (its
+/// extension is not `qrsync`).
+fn staging_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::path::PathBuf::from(tmp)
+}
+
+/// items.id=657 (NET-1, NET-6, S-3): opens a FRESH sync database at
+/// `<path>.tmp` in rollback-journal mode. A stale `.tmp`, or a link left in
+/// its place, is removed first (removing a link never touches its target).
+async fn open_staging_file(
+    path: &std::path::Path,
+    key_hex: &str,
+) -> Result<(std::path::PathBuf, sqlx::SqliteConnection), GroupSyncError> {
+    use sqlx::ConnectOptions;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let tmp = staging_path(path);
+    match tokio::fs::remove_file(&tmp).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let conn = crate::providers::utils::connect_options_encrypted(&tmp, key_hex)?
+        // DELETE, not WAL: a WAL-mode file makes every reader create -wal
+        // and -shm beside it in the shared folder (NET-6).
+        .pragma("journal_mode", "DELETE")
+        .connect()
+        .await?;
+    Ok((tmp, conn))
+}
+
+/// Closes the staging database, syncs it, and renames it over `path` in one
+/// step, then syncs the folder. The rename replaces a link at `path` rather
+/// than writing through it (S-3). On a failed `fill`, the staging file is
+/// removed and `path` keeps its previous contents.
+async fn finish_staging_file(
+    tmp: &std::path::Path,
+    path: &std::path::Path,
+    conn: sqlx::SqliteConnection,
+    filled: Result<(), GroupSyncError>,
+) -> Result<(), GroupSyncError> {
+    use sqlx::Connection;
+    let closed = conn.close().await;
+    if let Err(e) = filled {
+        let _ = tokio::fs::remove_file(tmp).await;
+        return Err(e);
+    }
+    if let Err(e) = closed {
+        let _ = tokio::fs::remove_file(tmp).await;
+        return Err(e.into());
+    }
+    tokio::fs::File::open(tmp).await?.sync_all().await?;
+    tokio::fs::rename(tmp, path).await?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        tokio::fs::File::open(parent).await?.sync_all().await?;
+    }
+    Ok(())
+}
+
+/// items.id=657 (L-17, S-3): opens a pulled sync file for reading. Only a
+/// regular file (not a link) of at most MAX_SYNC_FILE_BYTES is opened,
+/// read-only and with trusted_schema off, so nothing in the shared folder is
+/// written and the file's schema can't run functions with side effects.
+async fn open_pulled_file(
+    path: &std::path::Path,
+    key_hex: &str,
+) -> Result<sqlx::SqliteConnection, GroupSyncError> {
+    use sqlx::ConnectOptions;
+    let meta = tokio::fs::symlink_metadata(path).await?;
+    if !meta.file_type().is_file() {
+        return Err(GroupSyncError::Refused("not a regular file"));
+    }
+    if meta.len() > MAX_SYNC_FILE_BYTES {
+        return Err(GroupSyncError::Refused("larger than a sync file may be"));
+    }
+    Ok(
+        crate::providers::utils::connect_options_encrypted(path, key_hex)?
+            .create_if_missing(false)
+            .read_only(true)
+            // Immutable: no locks and no -shm, so a file an older version
+            // left in WAL mode is read in place without creating anything
+            // beside it. Safe because every writer now renames a finished
+            // file into place instead of changing it.
+            .immutable(true)
+            .pragma("journal_mode", "DELETE")
+            .pragma("trusted_schema", "OFF")
+            .connect()
+            .await?,
+    )
+}
+
+/// RFC 3339 to an instant, for comparing times written with any offset.
+fn parse_instant(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
 async fn write_sync_file(
     path: &std::path::Path,
     key_hex: &str,
     doc: &DocumentRecord,
 ) -> Result<(), GroupSyncError> {
-    use sqlx::ConnectOptions;
+    // items.id=657: a fresh file every time, renamed into place.
+    let (tmp, mut conn) = open_staging_file(path, key_hex).await?;
+    let filled = fill_sync_file(&mut conn, doc).await;
+    finish_staging_file(&tmp, path, conn, filled).await
+}
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)?
-        .connect()
-        .await?;
-
+async fn fill_sync_file(
+    conn: &mut sqlx::SqliteConnection,
+    doc: &DocumentRecord,
+) -> Result<(), GroupSyncError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS synced_document (
             id                  TEXT PRIMARY KEY,
@@ -149,7 +266,7 @@ async fn write_sync_file(
             extra_metadata      TEXT NOT NULL
         )",
     )
-    .execute(&mut conn)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -170,7 +287,7 @@ async fn write_sync_file(
     .bind(&doc.created_at)
     .bind(&doc.updated_at)
     .bind(&doc.extra_metadata)
-    .execute(&mut conn)
+    .execute(&mut *conn)
     .await?;
 
     Ok(())
@@ -190,13 +307,9 @@ async fn read_sync_file(
     path: &std::path::Path,
     key_hex: &str,
 ) -> Result<SyncedDocument, GroupSyncError> {
-    use sqlx::ConnectOptions;
     use sqlx::Row;
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)?
-        .create_if_missing(false)
-        .connect()
-        .await?;
+    let mut conn = open_pulled_file(path, key_hex).await?;
 
     let row = sqlx::query(
         "SELECT id, title, content, owner_persona_id, created_at, updated_at, extra_metadata
@@ -226,11 +339,20 @@ async fn write_permissions_sync_file(
     key_hex: &str,
     grants: &[PermissionGrant],
 ) -> Result<(), GroupSyncError> {
-    use sqlx::ConnectOptions;
+    // items.id=657: a fresh file renamed into place, its rows written in
+    // one transaction, so a failure leaves the previous manifest whole.
+    let (tmp, mut conn) = open_staging_file(path, key_hex).await?;
+    let filled = fill_permissions_sync_file(&mut conn, path, grants).await;
+    finish_staging_file(&tmp, path, conn, filled).await
+}
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)?
-        .connect()
-        .await?;
+async fn fill_permissions_sync_file(
+    conn: &mut sqlx::SqliteConnection,
+    path: &std::path::Path,
+    grants: &[PermissionGrant],
+) -> Result<(), GroupSyncError> {
+    use sqlx::Connection;
+    let mut tx = conn.begin().await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS synced_permissions (
@@ -241,11 +363,11 @@ async fn write_permissions_sync_file(
             PRIMARY KEY (document_id, persona_id)
         )",
     )
-    .execute(&mut conn)
+    .execute(&mut *tx)
     .await?;
 
     sqlx::query("DELETE FROM synced_permissions")
-        .execute(&mut conn)
+        .execute(&mut *tx)
         .await?;
 
     // document_id isn't passed in explicitly -- callers only ever write one
@@ -269,10 +391,11 @@ async fn write_permissions_sync_file(
         .bind(&g.persona_id)
         .bind(&g.tier)
         .bind(&g.granted_at)
-        .execute(&mut conn)
+        .execute(&mut *tx)
         .await?;
     }
 
+    tx.commit().await?;
     Ok(())
 }
 
@@ -280,13 +403,9 @@ async fn read_permissions_sync_file(
     path: &std::path::Path,
     key_hex: &str,
 ) -> Result<Vec<PermissionGrant>, GroupSyncError> {
-    use sqlx::ConnectOptions;
     use sqlx::Row;
 
-    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)?
-        .create_if_missing(false)
-        .connect()
-        .await?;
+    let mut conn = open_pulled_file(path, key_hex).await?;
 
     let rows = sqlx::query("SELECT persona_id, tier, granted_at FROM synced_permissions")
         .fetch_all(&mut conn)
@@ -709,6 +828,26 @@ async fn apply_one_synced_file(
 ) -> Result<bool, GroupSyncError> {
     let remote = read_sync_file(path, key_hex).await?;
 
+    // items.id=657: the document inside must be the one the file is named
+    // for, so one file can't overwrite another document.
+    if path.file_stem().and_then(std::ffi::OsStr::to_str) != Some(remote.id.as_str()) {
+        return Err(GroupSyncError::Refused(
+            "the document inside does not match the file name",
+        ));
+    }
+    // items.id=657: times are compared as instants. An unreadable time, or
+    // one too far ahead of this computer's clock, is refused.
+    let Some(remote_at) = parse_instant(&remote.updated_at) else {
+        return Err(GroupSyncError::Refused(
+            "its last-changed time can't be read",
+        ));
+    };
+    if remote_at > chrono::Utc::now() + MAX_CLOCK_SKEW {
+        return Err(GroupSyncError::Refused(
+            "its last-changed time is in the future",
+        ));
+    }
+
     // Never pull our own document back over ourselves -- we're the
     // authoritative source for anything we own.
     if remote.owner_persona_id == persona_id {
@@ -723,9 +862,22 @@ async fn apply_one_synced_file(
     let local =
         group_store::get_document_unchecked(persona_id, group_id, key_hex, &remote.id).await?;
 
+    // items.id=657: a sync file can't change who owns a document this
+    // install already has. Checked here rather than left to the store.
+    if let Some(existing) = &local {
+        if existing.owner_persona_id != remote.owner_persona_id {
+            return Err(GroupSyncError::Refused("it changes the document's owner"));
+        }
+    }
+
     let should_apply = match &local {
         None => true,
-        Some(existing) => remote.updated_at.as_str() > existing.updated_at.as_str(),
+        Some(existing) => match parse_instant(&existing.updated_at) {
+            Some(local_at) => remote_at > local_at,
+            // A local time this version can't read (written by hand or by
+            // a much older build): fall back to the old string order.
+            None => remote.updated_at.as_str() > existing.updated_at.as_str(),
+        },
     };
 
     if !should_apply {
@@ -919,6 +1071,10 @@ fn same_grant_set(a: &[PermissionGrant], b: &[PermissionGrant]) -> bool {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[path = "engine_657_tests.rs"]
+mod i657_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1070,7 +1226,11 @@ mod tests {
             let mut conn = group_store::open_group_db("alice", "group-1", KEY_HEX)
                 .await
                 .unwrap();
-            sqlx::query("UPDATE documents SET updated_at = '2099-01-01T00:00:00Z' WHERE id = ?")
+            // items.id=657: a minute ahead, not 2099: a pull now refuses a
+            // time more than a few minutes in the future.
+            let later = (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339();
+            sqlx::query("UPDATE documents SET updated_at = ? WHERE id = ?")
+                .bind(&later)
                 .bind(&doc_id)
                 .execute(&mut conn)
                 .await

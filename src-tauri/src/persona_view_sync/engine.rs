@@ -195,18 +195,18 @@ fn hex_decode(context: &str, s: &str) -> Result<Vec<u8>, PersonaViewSyncError> {
 // Envelope file I/O
 // ---------------------------------------------------------------------------
 
+/// items.id=657 rider (items.id=640): the one shared atomic write, which
+/// also syncs the file before the rename and the folder after it.
 async fn write_envelope_atomic(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> Result<(), PersonaViewSyncError> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp_path = std::path::PathBuf::from(tmp);
-    tokio::fs::write(&tmp_path, bytes).await?;
-    tokio::fs::rename(&tmp_path, path).await?;
+    crate::persistence::ingest_blob::write_file_atomic(path, bytes)
+        .await
+        .map_err(|e| match e {
+            crate::persistence::ingest_blob::IngestBlobError::Io(io) => io,
+            other => std::io::Error::other(other.to_string()),
+        })?;
     Ok(())
 }
 
