@@ -3032,6 +3032,68 @@ mod tests {
         };
     }
 
+    /// The hand-off review between Focus steps names no provider (the next
+    /// step's model isn't chosen yet), so what was answered there is not
+    /// carried to a hosted provider: the step review asks again, remembered or
+    /// not. Another review with no provider still reuses it.
+    #[tokio::test]
+    async fn a_release_given_at_the_hand_off_is_asked_again_for_a_hosted_provider() {
+        for remember in [false, true] {
+            let _lock = crate::test_support::ENV_MUTEX.lock().await;
+            let _root = fresh_root();
+            f_seed_run().await;
+            // No step_reviews row: only the step review writes one.
+            let json = serde_json::json!([{
+                "span_id": "s-hand-off",
+                "decision": "release_original",
+                "suggestion_text": null,
+                "user_modified_text": null,
+                "category": "private_email",
+                "fact_key": p_fact_key(),
+                "save_for_persona": remember,
+            }])
+            .to_string();
+            crate::persistence::output_store::write_element_consent_decisions(
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                F_RUN,
+                &json,
+            )
+            .await
+            .expect("answer");
+
+            let hosted = p_partition("later", "prov-a").await;
+            assert!(
+                unsettled(&hosted),
+                "remember={remember}: {:?}",
+                hosted.auto_resolved
+            );
+
+            let hand_off = partition_with_rule(
+                &TestLogger::new(),
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                "later",
+                F_RUN,
+                3,
+                vec![entity_with("private_email", F_EMAIL)],
+                false,
+                KeptPrivate::StopsContent,
+                &[],
+                None,
+            )
+            .await
+            .expect("partition");
+            assert_eq!(
+                settled_as(&hand_off),
+                Some("release_original"),
+                "remember={remember}"
+            );
+        }
+    }
+
     // (a) the provider changes while the review is parked: same step.
     provider_case!(
         a_release_parked_for_one_provider_is_asked_again_for_another,
