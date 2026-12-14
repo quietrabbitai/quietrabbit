@@ -806,7 +806,19 @@ pub async fn review_prompt<S: ReviewScanner>(
         Err(_) => return block(conn, input, &sha, BlockReason::RecordUnavailable).await,
     };
     if let Some(row) = live {
-        if row.prompt_sha == sha {
+        // OUT-1 (handoff 4 task 10): an answer is bound to the provider its review
+        // was raised for. Another destination is reviewed again (the old review is
+        // superseded below), so the user is asked again for it.
+        let same_provider = row.provider_id.as_deref() == input.provider_id;
+        if row.prompt_sha == sha && !same_provider {
+            log::info!(
+                "step_review_provider_changed: run={} action={} review={} reviewing again",
+                input.run_id,
+                input.action_id,
+                row.review_id
+            );
+        }
+        if row.prompt_sha == sha && same_provider {
             match resume_existing(conn, reuse, input, &sha, &row).await {
                 Existing::Decided(d) => return d,
                 Existing::ReviewAgain => {}
@@ -1297,6 +1309,12 @@ pub struct PendingStepReview {
     /// again.
     pub state: String,
     pub spans: Vec<PendingStepReviewSpan>,
+    /// OUT-1 (handoff 4 task 10): the provider this review is for, so an answer is
+    /// tied to its destination and the modal can name it.
+    pub provider_id: Option<String>,
+    /// The provider's display name, filled in by the command from shared.db; None
+    /// when the review has no provider or the row cannot be read.
+    pub provider_name: Option<String>,
 }
 
 pub const STATE_READY: &str = "ready";
@@ -1326,6 +1344,8 @@ fn view_of(row: StepReviewRow) -> PendingStepReview {
         action_id: row.action_id,
         state: state.to_owned(),
         spans,
+        provider_id: row.provider_id,
+        provider_name: None,
     }
 }
 

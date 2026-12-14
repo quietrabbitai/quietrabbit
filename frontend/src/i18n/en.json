@@ -907,6 +907,7 @@
   },
   "stepReview": {
     "focusContext": "This came up while preparing a request to an outside AI service.",
+    "focusContextNamed": "This came up while preparing a request to {{provider}}, an outside AI service.",
     "declineButton": "Don't send",
     "confirmAllKeptPrivate": "Kept private. The request will be sent without it.",
     "notice": {

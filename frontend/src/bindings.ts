@@ -1073,6 +1073,16 @@ export const commands = {
 	 */
 	state: string,
 	spans: PendingStepReviewSpan[],
+	/**
+	 *  OUT-1 (handoff 4 task 10): the provider this review is for, so an answer is
+	 *  tied to its destination and the modal can name it.
+	 */
+	provider_id: string | null,
+	/**
+	 *  The provider's display name, filled in by the command from shared.db; None
+	 *  when the review has no provider or the row cannot be read.
+	 */
+	provider_name: string | null,
 } | null, string>(__TAURI_INVOKE("get_pending_step_review", { request })),
 	listPendingStepReviews: (personaId: string) => typedError<PendingStepReview[], string>(__TAURI_INVOKE("list_pending_step_reviews", { personaId })),
 	declineStepReview: (request: StepReviewRunRequest) => typedError<boolean, string>(__TAURI_INVOKE("decline_step_review", { request })),
@@ -2483,6 +2493,16 @@ export type PendingStepReview = {
 	 */
 	state: string,
 	spans: PendingStepReviewSpan[],
+	/**
+	 *  OUT-1 (handoff 4 task 10): the provider this review is for, so an answer is
+	 *  tied to its destination and the modal can name it.
+	 */
+	provider_id: string | null,
+	/**
+	 *  The provider's display name, filled in by the command from shared.db; None
+	 *  when the review has no provider or the row cannot be read.
+	 */
+	provider_name: string | null,
 };
 
 /**
