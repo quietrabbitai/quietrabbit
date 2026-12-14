@@ -177,6 +177,13 @@ pub async fn lock_session(
         "lock_session: locking user={user_id:?} reason={}",
         reason.as_str()
     );
+    // Handoff 9 task 2: the key goes first. stop_paid_calls trips only the
+    // leases live when it runs, so a paid call that started between the stop
+    // and the clear, with the key still resident, escaped the stop. With the
+    // key gone first, a command's session check after this point finds no
+    // key, and a call that started before it is stopped below.
+    let remembered = (reason == LockReason::LoggedOut).then(|| key_registry.take_locked_user());
+    key_registry.clear().await;
     // Handoff 4 task 14: an explicit sign-out stops further paid hosted calls,
     // API Chat streams included. Every other lock (idle, the ceiling, an epoch
     // change) lets approved runs finish, as before.
@@ -186,8 +193,7 @@ pub async fn lock_session(
     // account that lock cleared, which the registry remembers. A sign-out of
     // a resident account forgets that earlier account: its lock screen was
     // left, so its runs go on as that lock allowed.
-    if reason == LockReason::LoggedOut {
-        let remembered = key_registry.take_locked_user();
+    if let Some(remembered) = remembered {
         if let Some(stop_for) = user_id.map(str::to_owned).or(remembered) {
             let n = crate::auth::writer_gate::stop_paid_calls(&stop_for);
             if n > 0 {
@@ -197,7 +203,6 @@ pub async fn lock_session(
     } else if let Some(user_id) = user_id {
         key_registry.note_locked_user(user_id);
     }
-    key_registry.clear().await;
     // items.id=714: same boundary as commands::auth::logout -- a connect
     // dialog's session and any clipboard text held for an unconfirmed key end
     // with the unlocked account.
@@ -1180,6 +1185,61 @@ mod tests {
             // its local work and a reply already received still saves.
             assert!(!run.stop_token().is_cancelled(), "{user}");
         }
+    }
+
+    /// Handoff 9 task 2: the key is cleared before the paid calls are stopped.
+    /// A paid call that starts at the last moment the key is still resident
+    /// (here: when the key leaves, from a key-leave observer) is stopped by
+    /// the sign-out. With the stop first, such a lease was taken after the
+    /// stop and kept its paid calls.
+    #[tokio::test]
+    async fn h9_2_a_paid_call_started_before_the_key_leaves_is_stopped() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        let group_key_registry = app.state::<GroupKeyRegistry>();
+        let pool = app.state::<sqlx::SqlitePool>();
+        let sessions = ConnectSessions::default();
+        use crate::auth::writer_gate::{acquire, Kind, WriterLease};
+
+        let user = "h9-2-signs-out";
+        registry
+            .replace(crate::auth::registry::UnlockedKey {
+                user_id: user.to_owned(),
+                data_key: [0x5A; crate::auth::kdf::MASTER_KEY_LEN],
+                key_epoch: 1,
+                sharing_private_key: [0x5B; 32],
+                unlocked_at: "2026-01-01T00:00:00Z".to_owned(),
+            })
+            .await;
+        let late: std::sync::Arc<std::sync::Mutex<Option<WriterLease>>> = Default::default();
+        let slot = late.clone();
+        registry.on_key_leave(move |left| {
+            if left.user_id == "h9-2-signs-out" {
+                *slot.lock().unwrap() = Some(acquire(&left.user_id, Kind::Reply).unwrap());
+            }
+        });
+
+        lock_session(
+            &pool,
+            &registry,
+            &group_key_registry,
+            &sessions,
+            Some(user),
+            LockReason::LoggedOut,
+        )
+        .await
+        .unwrap();
+        assert!(!registry.is_occupied().await, "the key is gone");
+        let late = late.lock().unwrap().take().expect("the observer ran");
+        assert!(
+            paid_calls_stopped(&late),
+            "a paid call started before the key left is stopped"
+        );
+        assert!(
+            !late.stop_token().is_cancelled(),
+            "its own stop is untouched"
+        );
     }
 
     /// Review R34-2 (was `r34_2_a_sign_out_after_an_idle_lock_stops_no_paid_calls`
