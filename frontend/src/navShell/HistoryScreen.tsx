@@ -35,6 +35,7 @@ import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { commands, type ChatInfo, type PersonaInfo } from '../bindings'
 import { LibraryPane } from '../library/LibraryPane'
+import { latestReads } from '../lib/reads'
 import { MyFactsView } from './MyFactsView'
 import { SharedLogView } from './SharedLogView'
 import { PersonaPillRow } from './persona/PersonaPillRow'
@@ -205,7 +206,7 @@ export function HistoryScreen({
           (libraryFilter === null ? (
             <p className="history-screen__notice">{t('navShell.history.noPersonaSelected')}</p>
           ) : (
-            <LibraryPane userId={userId} personaId={libraryFilter} />
+            <LibraryPane key={libraryFilter} userId={userId} personaId={libraryFilter} />
           ))}
         {view === 'facts' &&
           (libraryFilter === null ? (
@@ -224,6 +225,7 @@ export function HistoryScreen({
             <p className="history-screen__notice">{t('navShell.history.noPersonaSelected')}</p>
           ) : (
             <ChatHistoryAction
+              key={libraryFilter}
               userId={userId}
               personaId={libraryFilter}
               onResumeChat={(chat) => onOpenPersonaChat(libraryFilter, chat)}
@@ -270,21 +272,27 @@ function ChatHistoryAction({
   const [chats, setChats] = useState<ChatInfo[]>([])
   const [error, setError] = useState<string | null>(null)
 
+  // Handoff 4 task 16 (FE-4): a refetch on chat activity can overtake an
+  // earlier one; only the newest list is shown.
+  const [chatReads] = useState(latestReads)
   const fetchChats = useCallback(() => {
+    const read = chatReads.begin()
     commands.listChats(userId, personaId).then((result) => {
+      if (read.stale) return
       if (result.status === 'ok') {
         setChats(result.data)
       } else {
         setError(result.error)
       }
     })
-  }, [userId, personaId])
+  }, [userId, personaId, chatReads])
 
   useEffect(() => {
     setChats([])
     setError(null)
     fetchChats()
-  }, [fetchChats])
+    return () => chatReads.cancel()
+  }, [fetchChats, chatReads])
 
   // items.id=546: the effect above only fetches on mount/persona change --
   // a chat updated elsewhere (a message sent while this panel is already
