@@ -704,4 +704,158 @@ mod tests {
         assert_eq!(log_host("not a url"), "-");
         assert_eq!(log_host(""), "-");
     }
+
+    /// Handoff 4 task 17 (audit L-11, items.id=1025): no log line in the Cloud
+    /// Chat pane code carries a page address. A path or query can hold an OAuth
+    /// code, a conversation id or search text, and logs end up in bug reports.
+    /// Addresses go through `log_host`, which keeps the host only.
+    #[test]
+    fn no_log_line_carries_a_page_address() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("commands/cloud_chat_pane.rs")];
+        let mut dirs = vec![src.join("cloud_chat_gpu_pane")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut offenders = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            // Test modules (this one included) are not app logging.
+            let text = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
+            for (line, body) in log_macro_bodies(text) {
+                if let Some(name) = address_name_in(&body) {
+                    offenders.push(format!("{}:{line} logs {name}", file.display()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "log lines that carry a page address (log only log_host(..)):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_address_scan_sees_what_it_should() {
+        let found = |body: &str| address_name_in(body);
+        assert_eq!(found(r#""x {failed_url:?}""#), Some("failed_url".into()));
+        assert_eq!(
+            found(r#""x {:?}", target_url.map(|u| u.to_string())"#),
+            Some("target_url".into())
+        );
+        assert_eq!(found(r#""host={}", log_host(target_url)"#), None);
+        assert_eq!(found(r#""host={}", logged_host(failed_url)"#), None);
+        assert_eq!(found(r#""bounce to the launch url", self.pane_key"#), None);
+        assert_eq!(found(r#""x {}", frame.url()"#), Some("url".into()));
+        let bodies = log_macro_bodies("a\nlog::warn!(\n \"u={url}\"\n);\nlog::info!(\"ok\");");
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0].0, 2);
+    }
+
+    /// (line, body) of every `log::<level>!( .. )` in `text`.
+    fn log_macro_bodies(text: &str) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        for level in ["trace", "debug", "info", "warn", "error"] {
+            let needle = format!("log::{level}!(");
+            let mut from = 0;
+            while let Some(at) = text[from..].find(&needle) {
+                let start = from + at + needle.len();
+                let mut depth = 1;
+                let mut end = start;
+                let mut in_str = false;
+                let bytes = text.as_bytes();
+                while end < bytes.len() && depth > 0 {
+                    let c = bytes[end];
+                    if in_str {
+                        if c == b'\\' {
+                            end += 1;
+                        } else if c == b'"' {
+                            in_str = false;
+                        }
+                    } else if c == b'"' {
+                        in_str = true;
+                    } else if c == b'(' {
+                        depth += 1;
+                    } else if c == b')' {
+                        depth -= 1;
+                    }
+                    end += 1;
+                }
+                let line = text[..from + at].matches('\n').count() + 1;
+                out.push((line, text[start..end.saturating_sub(1)].to_owned()));
+                from = end;
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The first name in a log macro's arguments that looks like an address
+    /// (contains url, uri or href), ignoring words inside string literals but
+    /// not `{name}` captures, and ignoring anything passed through `log_host`
+    /// (or render.rs's `logged_host`, which calls it).
+    fn address_name_in(body: &str) -> Option<String> {
+        // Drop log_host(..) calls, and render.rs's logged_host(..) wrapper.
+        let mut rest = body.to_owned();
+        while let Some(at) = ["log_host(", "logged_host("]
+            .iter()
+            .filter_map(|f| rest.find(f))
+            .min()
+        {
+            let mut depth = 0;
+            let mut end = at;
+            for (i, c) in rest[at..].char_indices() {
+                if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + i + 1;
+                        break;
+                    }
+                }
+            }
+            rest.replace_range(at..end, "");
+        }
+        // Keep code and {captures}; blank out other literal text.
+        let mut code = String::new();
+        let mut in_str = false;
+        let mut in_capture = false;
+        let mut prev = ' ';
+        for c in rest.chars() {
+            if in_str {
+                if in_capture {
+                    if c == '}' {
+                        in_capture = false;
+                        code.push(' ');
+                    } else {
+                        code.push(c);
+                    }
+                } else if c == '{' {
+                    in_capture = true;
+                    code.push(' ');
+                } else if c == '"' && prev != '\\' {
+                    in_str = false;
+                }
+            } else if c == '"' {
+                in_str = true;
+            } else {
+                code.push(c);
+            }
+            prev = c;
+        }
+        code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find(|word| {
+                let w = word.to_ascii_lowercase();
+                w.contains("url") || w.contains("uri") || w.contains("href")
+            })
+            .map(str::to_owned)
+    }
 }

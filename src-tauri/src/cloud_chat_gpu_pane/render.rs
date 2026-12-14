@@ -628,6 +628,12 @@ pub fn test_pane_paint_pending(key: &PaneKey) -> bool {
     PANE_PENDING_PAINT.contains(key)
 }
 
+/// The host of a CEF-supplied page address, for a log line: never its path,
+/// query or fragment (handoff 4 task 17, audit L-11, items.id=1025).
+fn logged_host(address: Option<&CefString>) -> String {
+    address.map_or_else(|| "-".to_owned(), |a| log_host(&a.to_string()))
+}
+
 /// Replaces `winit::dpi::LogicalSize<f32>` (winit dropped from `cloud_chat_gpu_pane`
 /// entirely, items.id=202 real positioning fix, 2026-08-07 -- see
 /// pane_host.rs's module docs) -- same two fields, no winit dependency.
@@ -1559,10 +1565,12 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            // Host only: a sign-in popup's address carries OAuth state
+            // (handoff 4 task 17, audit L-11).
             log::info!(
-                "cloud_chat_gpu_pane::render: on_before_popup fired for pane={} target_url={:?}",
+                "cloud_chat_gpu_pane::render: on_before_popup fired for pane={} host={}",
                 self.handler.pane_key,
-                target_url.map(|u| u.to_string()),
+                logged_host(target_url),
             );
 
             // items.id=873 rule 3: a new tab from a user click goes to the system
@@ -1813,8 +1821,9 @@ wrap_load_handler! {
             failed_url: Option<&cef::CefString>,
         ) {
             log::warn!(
-                "cloud_chat_gpu_pane::render: on_load_error: code={error_code:?} url={failed_url:?} \
-                 text={error_text:?}"
+                "cloud_chat_gpu_pane::render: on_load_error: code={error_code:?} host={} \
+                 text={error_text:?}",
+                logged_host(failed_url),
             );
         }
 
@@ -1907,7 +1916,8 @@ wrap_load_handler! {
         ) {
             log::warn!(
                 "cloud_chat_gpu_pane::render: popup on_load_error: code={error_code:?} \
-                 url={failed_url:?} text={error_text:?}"
+                 host={} text={error_text:?}",
+                logged_host(failed_url),
             );
         }
 
