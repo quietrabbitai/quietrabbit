@@ -781,6 +781,15 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_pane_does_not_list_its_origin_before_the_load() {
+        // Listed at open, the pane's own address made every first open look
+        // like it had site data left over. may_load lists it as the frame
+        // starts to load.
+        let command = source("../commands/cloud_chat_pane.rs");
+        assert!(!command.contains("site_data::note_origin("));
+    }
+
+    #[test]
     fn a_new_pane_holds_its_first_page_until_left_over_data_is_cleared() {
         let host = source("pane_host.rs");
         let open = block(
@@ -794,9 +803,18 @@ mod tests {
             "open_pane loads its first page over site data left from an earlier session"
         );
         assert!(open.contains(".hold_first_load()"));
-        let drain = block(
+        assert!(block(
             &host,
             "    fn drain_ready_browsers(",
+            "
+    }
+
+",
+        )
+        .contains("self.settle_first_loads()"));
+        let drain = block(
+            &host,
+            "    fn settle_first_loads(",
             "
     }
 
