@@ -71,6 +71,9 @@ use thiserror::Error;
 pub enum GroupStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
@@ -85,18 +88,21 @@ pub enum GroupStoreError {
     PermissionDenied(String, String),
     #[error("Document '{0}' is already checked out by a different persona")]
     AlreadyCheckedOut(String),
+    /// items.id=635: re-keying group.db did not finish; the file is left
+    /// under one of the two keys (auth::key_rotation_io::rekey_db_file).
+    #[error("Re-keying the group database failed: {0}")]
+    Rekey(#[from] crate::auth::key_rotation_io::RekeyError),
 }
 
 // ---------------------------------------------------------------------------
 // Path helper
 // ---------------------------------------------------------------------------
 
-fn get_group_db_path(persona_id: &str, group_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("groups")
-        .join(persona_id)
-        .join(group_id)
-        .join("group.db")
+pub(crate) fn get_group_db_path(
+    persona_id: &str,
+    group_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::group_dir(persona_id, group_id)?.join("group.db"))
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +122,7 @@ pub(crate) async fn open_group_db(
     group_id: &str,
     key_hex: &str,
 ) -> Result<SqliteConnection, GroupStoreError> {
-    let db_path = get_group_db_path(persona_id, group_id);
+    let db_path = get_group_db_path(persona_id, group_id)?;
 
     if !db_path.exists() {
         crate::persistence::migrations::migrate_group_db(persona_id, group_id, key_hex).await?;
@@ -131,41 +137,28 @@ pub(crate) async fn open_group_db(
 }
 
 /// Re-encrypt an already-existing group.db in place under a new key
-/// (items.id=288, key rotation on member departure). Opens under
-/// `old_key_hex` (SQLCipher requires the current key be established before
-/// any other operation, same rule open_group_db and every other opener in
-/// this codebase follow), then issues `PRAGMA rekey` to re-encrypt every
-/// page under `new_key_hex`. The caller (auth::group_membership::
-/// apply_pending_rotations) is responsible for having already confirmed
-/// `old_key_hex` is the file's real current key -- passing the wrong key
-/// here fails the same way opening under a wrong key always does elsewhere
-/// in this codebase (a decrypt/integrity failure), not silently.
+/// (items.id=288, key rotation on member departure).
 ///
-/// PRAGMA quoting matches connect_options_encrypted's own proven-correct
-/// form (items.id=206): outer double quotes around the x'...' blob literal.
+/// items.id=635: uses the account re-key's checked sequence
+/// (auth::key_rotation_io::rekey_db_file, items.id=630): open under the old
+/// key, checkpoint the WAL to nothing, switch to rollback-journal mode, PRAGMA
+/// rekey, close, reopen under the new key and check it, and remove any stale
+/// -wal, -shm or -journal file. A plain PRAGMA rekey left the WAL behind and
+/// checked nothing. Another open connection makes it report Busy and change
+/// nothing. The caller (auth::group_membership::apply_pending_rotations)
+/// records both keys first, so a stop at any point here leaves group.db under
+/// one of two keys that are both on record.
 ///
 /// Does not call migrate_group_db first -- unlike open_group_db, a rekey
-/// only makes sense against a file that already exists; create_if_missing
-/// is deliberately false here, not self-healing.
+/// only makes sense against a file that already exists.
 pub(crate) async fn rekey_group_db(
     persona_id: &str,
     group_id: &str,
     old_key_hex: &str,
     new_key_hex: &str,
 ) -> Result<(), GroupStoreError> {
-    let db_path = get_group_db_path(persona_id, group_id);
-
-    let mut conn = crate::providers::utils::connect_options_encrypted(&db_path, old_key_hex)?
-        .create_if_missing(false)
-        .connect()
-        .await?;
-
-    sqlx::query(&crate::persistence::sqlcipher_guard::rekey_statement(
-        new_key_hex,
-    )?)
-    .execute(&mut conn)
-    .await?;
-
+    let db_path = get_group_db_path(persona_id, group_id)?;
+    crate::auth::key_rotation_io::rekey_db_file(&db_path, old_key_hex, new_key_hex).await?;
     Ok(())
 }
 
@@ -584,9 +577,11 @@ async fn apply_synced_document_conn(
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             content_ref = excluded.content_ref,
-            owner_persona_id = excluded.owner_persona_id,
             updated_at = excluded.updated_at,
             extra_metadata = excluded.extra_metadata",
+        // items.id=657: owner_persona_id is set on first insert only. A
+        // synced update never changes who owns an existing document
+        // (group_sync::engine also refuses such a file before this point).
     )
     .bind(doc.document_id)
     .bind(doc.title)
@@ -1813,6 +1808,73 @@ mod tests {
         }
     }
 
+    /// items.id=635: the same round trip on a group.db in WAL mode (the mode
+    /// every opener sets), checking that no journal or WAL file is left beside
+    /// it and that it opens under the new key only.
+    #[tokio::test]
+    async fn rekey_group_db_round_trip_in_wal_mode_leaves_no_journal_beside_it() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let persona_id = "rekey-wal-persona";
+        let group_id = "rekey-wal-group";
+        let old_key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
+        let new_key_hex = "11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff";
+
+        let verify = async {
+            let doc_id = create_document(
+                persona_id,
+                group_id,
+                old_key_hex,
+                persona_id,
+                "Doc",
+                "hello",
+            )
+            .await
+            .unwrap();
+            let path = get_group_db_path(persona_id, group_id).unwrap();
+            let mut conn = open_group_db(persona_id, group_id, old_key_hex)
+                .await
+                .unwrap();
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(
+                mode.to_ascii_lowercase(),
+                "wal",
+                "the test needs a WAL-mode file"
+            );
+            sqlx::Connection::close(conn).await.unwrap();
+
+            rekey_group_db(persona_id, group_id, old_key_hex, new_key_hex)
+                .await
+                .expect("rekey_group_db must succeed on a WAL-mode file");
+
+            for suffix in ["-wal", "-journal"] {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let len = std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0);
+                assert_eq!(len, 0, "nothing may be left in {suffix} after the rekey");
+            }
+            assert!(crate::auth::key_rotation_io::db_opens_under(&path, new_key_hex).await);
+            assert!(!crate::auth::key_rotation_io::db_opens_under(&path, old_key_hex).await);
+            let doc = get_document(persona_id, group_id, new_key_hex, &doc_id)
+                .await
+                .unwrap();
+            assert_eq!(doc.content, "hello");
+        };
+        verify.await;
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
     /// Regression coverage for the same bug class items.id=278 fixed for
     /// personal.db: open_group_db must self-heal a never-yet-created
     /// group.db by running migrate_group_db() itself, not hard-fail with
@@ -1830,7 +1892,7 @@ mod tests {
         let group_id = "self-heal-group";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
-        let db_path = get_group_db_path(persona_id, group_id);
+        let db_path = get_group_db_path(persona_id, group_id).unwrap();
         assert!(
             !db_path.exists(),
             "test setup must start with no db file -- that's the fresh-pair \

@@ -139,33 +139,28 @@ pub fn db_path_shared() -> PathBuf {
 
 /// Path to a user's personal.db (encrypted).
 /// Python oracle: get_data_root() / "users" / user_id / "personas" / persona_id / "personal.db"
-pub fn db_path_personal(user_id: &str, persona_id: &str) -> PathBuf {
-    get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("personal.db")
+pub fn db_path_personal(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("personal.db"))
 }
 
 /// Path to a user's outputs.db (encrypted).
 /// Python oracle: get_data_root() / "users" / user_id / "personas" / persona_id / "outputs.db"
-pub fn db_path_outputs(user_id: &str, persona_id: &str) -> PathBuf {
-    get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("outputs.db")
+pub fn db_path_outputs(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("outputs.db"))
 }
 
 /// Path to a user's integration_keys.db (encrypted).
 /// Python oracle: get_data_root() / "users" / user_id / "integration_keys.db"
-pub fn db_path_integration_keys(user_id: &str) -> PathBuf {
-    get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("integration_keys.db")
+pub fn db_path_integration_keys(
+    user_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::user_dir(user_id)?.join("integration_keys.db"))
 }
 
 /// Path to a user's cloud_chat_cookies.db (encrypted). Per-user, not
@@ -176,11 +171,10 @@ pub fn db_path_integration_keys(user_id: &str) -> PathBuf {
 /// prefix, deliberately left unrenamed there (internal-only, zero
 /// externally-visible cost); only the on-disk filename this function
 /// returns changed, via migrate_tier3_cookies_db's one-time atomic rename.
-pub fn db_path_tier3_cookies(user_id: &str) -> PathBuf {
-    get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("cloud_chat_cookies.db")
+pub fn db_path_tier3_cookies(
+    user_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::user_dir(user_id)?.join("cloud_chat_cookies.db"))
 }
 
 // ---------------------------------------------------------------------------
@@ -277,9 +271,12 @@ pub fn connect_options_encrypted(
     path: &Path,
     key_hex: &str,
 ) -> Result<SqliteConnectOptions, SqlcipherUnavailable> {
+    // items.id=636: a path with a `..` part, a NUL or an unsafe id folder is
+    // never created; opening it fails instead.
+    let creatable = crate::persistence::path_segment::check_db_path(path).is_ok();
     let options = quiet_connect_options()
         .filename(path)
-        .create_if_missing(true);
+        .create_if_missing(creatable);
     // The SQLCipher check, then key and cipher_compatibility (items.id=1001).
     Ok(sqlcipher_guard::keyed(options, key_hex)?
         .pragma("journal_mode", journal_mode_value()) // AFTER key
@@ -554,7 +551,7 @@ mod tests {
         let saved = std::env::var("QR_DATA_ROOT").ok();
 
         std::env::set_var("QR_DATA_ROOT", "/data");
-        let path = db_path_personal("user-1", "persona-abc");
+        let path = db_path_personal("user-1", "persona-abc").unwrap();
         assert_eq!(
             path,
             PathBuf::from("/data/users/user-1/personas/persona-abc/personal.db")
@@ -572,7 +569,7 @@ mod tests {
         let saved = std::env::var("QR_DATA_ROOT").ok();
 
         std::env::set_var("QR_DATA_ROOT", "/data");
-        let path = db_path_outputs("user-1", "persona-abc");
+        let path = db_path_outputs("user-1", "persona-abc").unwrap();
         assert_eq!(
             path,
             PathBuf::from("/data/users/user-1/personas/persona-abc/outputs.db")
@@ -590,7 +587,7 @@ mod tests {
         let saved = std::env::var("QR_DATA_ROOT").ok();
 
         std::env::set_var("QR_DATA_ROOT", "/data");
-        let path = db_path_integration_keys("user-1");
+        let path = db_path_integration_keys("user-1").unwrap();
         assert_eq!(
             path,
             PathBuf::from("/data/users/user-1/integration_keys.db")
@@ -764,5 +761,96 @@ mod tests {
         if let Some(v) = saved {
             std::env::set_var("QR_NETWORK_STORAGE", v);
         }
+    }
+
+    /// R28-2 (items.id=1047), re-verified: after a crash, a kill or the
+    /// forced exit (none of which truncates the WAL) the deleted rows are left
+    /// in shared.db-wal only until the next start. Startup's first open of
+    /// shared.db is migrate_shared_db, whose connection is the only one and is
+    /// closed, so SQLite folds the WAL back and removes it before the pool
+    /// that serves the session is opened. Played in that order here. A dead
+    /// process holds no file open, so the next start runs on a copy of the
+    /// files the crash left: connections leaked in this process would still
+    /// count as open and stop SQLite folding the WAL back.
+    #[tokio::test]
+    async fn the_next_start_clears_rows_a_crash_left_in_the_shared_db_wal() {
+        let _lock = ENV_MUTEX.lock().await;
+        let saved = std::env::var("QR_NETWORK_STORAGE").ok();
+        std::env::remove_var("QR_NETWORK_STORAGE");
+
+        const MARKER: &str = "QR-1047-R28-2-DELETED-MARKER";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shared.db");
+        let wal_has_marker = || {
+            let wal = std::fs::read(tmp.path().join("shared.db-wal")).unwrap_or_default();
+            wal.windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+        };
+        let pool = shared_pool_options()
+            .connect_with(connect_options_unencrypted(&path))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE history (v TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            sqlx::query("INSERT INTO history (v) VALUES (?)")
+                .bind(format!("{MARKER}-{i}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM history")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A crash: no truncate, nothing closed. Only the files are left.
+        assert!(
+            wal_has_marker(),
+            "the crash left the deleted rows in the WAL"
+        );
+        let after = tempfile::tempdir().unwrap();
+        for name in ["shared.db", "shared.db-wal"] {
+            std::fs::copy(tmp.path().join(name), after.path().join(name)).unwrap();
+        }
+        std::mem::forget(pool);
+        let tmp = after;
+        let path = tmp.path().join("shared.db");
+        let wal_has_marker = || {
+            let wal = std::fs::read(tmp.path().join("shared.db-wal")).unwrap_or_default();
+            wal.windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+        };
+
+        // The next start: migrate_shared_db, then the session's pool.
+        crate::persistence::migrations::migrate_shared_db_at(&path)
+            .await
+            .expect("startup migration");
+        let next = shared_pool_options()
+            .connect_with(connect_options_unencrypted(&path))
+            .await
+            .unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history")
+            .fetch_one(&next)
+            .await
+            .unwrap();
+        let found = wal_has_marker();
+        let in_db = std::fs::read(&path)
+            .unwrap()
+            .windows(MARKER.len())
+            .any(|w| w == MARKER.as_bytes());
+        std::mem::forget(next);
+
+        if let Some(v) = saved {
+            std::env::set_var("QR_NETWORK_STORAGE", v);
+        }
+        assert_eq!(rows, 0);
+        assert!(
+            !found,
+            "the next start left the deleted rows in shared.db-wal"
+        );
+        assert!(
+            !in_db,
+            "secure_delete overwrote them when the WAL was folded back"
+        );
     }
 }

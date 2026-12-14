@@ -28,7 +28,9 @@
 //   leaving one in place would send the value anyway.
 // - LIMITS (stated plainly): a text match misses a paraphrase ("the Leeds area" is caught,
 //   "West Yorkshire" is not); a value under 4 characters is not scanned and so not caught;
-//   a substring inside a longer word is caught; case folding is per character.
+//   a substring inside a longer word is caught; case folding is per character. Text
+//   is compared in NFC (COND2-9), so another Unicode form of the same value is caught,
+//   and a value is never found inside one composed character ("Cafe" in "Caf\u{e9}").
 // - Group facts and persona_context are out of scope.
 //
 // DEVICE VALUES (items.id=924, the same mechanism widened, not a second one). A pass
@@ -60,6 +62,7 @@ use crate::conductor::device_seeding::{device_fact_key, DeviceSeed};
 use crate::conductor::personal_fact_bridge::is_bridged_source;
 use crate::conductor::privacy::abstraction::{apply_abstraction, AbstractionLevel};
 use crate::conductor::privacy::allowed_answers::AllowedAnswers;
+use crate::conductor::privacy::canonical_text;
 use crate::conductor::privacy::gate2::scan_matches;
 use crate::conductor::privacy::gate3::{SourceSpan, CARRIED_FIELD_CATEGORY, DEVICE_FIELD_CATEGORY};
 use crate::conductor::privacy::privacy_filter::PfEntityDecoded;
@@ -242,20 +245,38 @@ pub fn classify_devices(prompt: &str, seed: &DeviceSeed) -> CarryHits {
 
 /// Byte ranges of every non-overlapping, case-insensitive (per character) occurrence of
 /// `needle` in `hay`, left to right. A needle under MIN_VALUE_CHARS has none.
+///
+/// COND2-9: both sides are compared in NFC, so a value stored in one Unicode form is
+/// found in a prompt that holds the other; the ranges are byte ranges of the ORIGINAL
+/// `hay` (canonical_text::nfc_with_sources). Where that mapping cannot be built, the
+/// original text is compared as before.
 pub fn occurrences(hay: &str, needle: &str) -> Vec<(usize, usize)> {
-    let n: Vec<char> = needle.chars().collect();
+    let n: Vec<char> = canonical_text::nfc(needle).chars().collect();
     if n.len() < MIN_VALUE_CHARS {
         return Vec::new();
     }
-    let idx: Vec<(usize, char)> = hay.char_indices().collect();
+    let idx: Vec<(char, usize, usize)> = match canonical_text::nfc_with_sources(hay) {
+        Some(mapped) => mapped,
+        None => {
+            let raw: Vec<(usize, char)> = hay.char_indices().collect();
+            raw.iter()
+                .enumerate()
+                .map(|(k, &(b, c))| (c, b, raw.get(k + 1).map_or(hay.len(), |x| x.0)))
+                .collect()
+        }
+    };
     let eq = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
     let mut out = Vec::new();
     let mut i = 0;
     while i + n.len() <= idx.len() {
-        if (0..n.len()).all(|k| eq(idx[i + k].1, n[k])) {
-            let start = idx[i].0;
-            let end = idx.get(i + n.len()).map_or(hay.len(), |(b, _)| *b);
-            out.push((start, end));
+        if (0..n.len()).all(|k| eq(idx[i + k].0, n[k])) {
+            let start = idx[i].1;
+            let end = idx[i + n.len() - 1].2;
+            // Two matches can share one source cluster only when a cluster's NFC is
+            // several characters; keep them apart (non-overlapping ranges).
+            if out.last().is_none_or(|&(_, prev_end)| prev_end <= start) {
+                out.push((start, end));
+            }
             i += n.len();
         } else {
             i += 1;
@@ -338,6 +359,62 @@ mod tests {
 
     fn names(h: &[CarryHit]) -> Vec<&str> {
         h.iter().map(|x| x.field_name.as_str()).collect()
+    }
+
+    /// COND2-9 (handoff 4 task 10): the same text in another Unicode normal form is
+    /// still the same value. A prompt that carries "Chloe" plus a combining diaeresis
+    /// (NFD) holds the stored "Chloë" (NFC), and the reverse; the ranges are byte
+    /// ranges of the ORIGINAL prompt, so removal and spans stay exact.
+    #[test]
+    fn a_value_in_another_normal_form_is_found_with_exact_offsets() {
+        let nfc_value = "Chlo\u{00eb} Brand";
+        let nfd_value = "Chloe\u{0308} Brand";
+        let prompt = format!("Ask {nfd_value} today");
+        let start = "Ask ".len();
+        assert_eq!(
+            occurrences(&prompt, nfc_value),
+            [(start, start + nfd_value.len())]
+        );
+        let prompt = format!("Ask {nfc_value} today");
+        assert_eq!(
+            occurrences(&prompt, nfd_value),
+            [(start, start + nfc_value.len())]
+        );
+        // Removal replaces exactly the original bytes.
+        let hit = CarryHit {
+            field_name: "name".to_owned(),
+            value: nfc_value.to_owned(),
+            suggestion: None,
+            category: CARRIED_FIELD_CATEGORY,
+            allowed: AllowedAnswers::ALL,
+            fact_key: None,
+        };
+        let nfd_prompt = format!("Ask {nfd_value} today");
+        assert_eq!(
+            remove_values(&nfd_prompt, std::slice::from_ref(&hit)),
+            format!("Ask {REMOVED_PLACEHOLDER} today")
+        );
+        let spans = source_spans(&nfd_prompt, std::slice::from_ref(&hit));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].entity.span_text, nfd_value);
+        // The carry trigger (Gate 2's rule) sees it too.
+        let t = track(vec![field(
+            "employer",
+            nfc_value,
+            AbstractionPolicy::NotPermitted,
+            BRIDGE_SOURCE_ID,
+        )]);
+        let h = classify(&[nfd_prompt.as_str()], &t, &[], 2);
+        assert_eq!(names(&h.remove), ["employer"]);
+    }
+
+    /// A value is not found inside a longer canonical character: "Cafe" is not in
+    /// "Caf\u{e9}" (NFC) nor in "Cafe" plus a combining acute (NFD), as before.
+    #[test]
+    fn a_value_is_not_found_inside_a_composed_character() {
+        assert!(occurrences("at Caf\u{e9} now", "Cafe").is_empty());
+        assert!(occurrences("at Cafe\u{0301} now", "Cafe").is_empty());
+        assert_eq!(occurrences("at Cafe now", "Cafe"), [(3, 7)]);
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub fn report_webview_scale(_device_pixel_ratio: f64) {}
 
 pub fn queue_draw() {}
 
-pub fn clear_site_data_all(_tracker: &Arc<Tracker>) {}
+pub fn clear_site_data_all(_tracker: &Arc<Tracker>) -> Option<Vec<String>> {
+    None
+}
 
 pub fn close_all_panes() {}

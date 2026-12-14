@@ -8,7 +8,11 @@
 //   Rust:   value.to_lowercase() in response_lower
 //   Oracle-confirmed behaviours -- do NOT alter:
 //   - German eszett: "Straße".to_lowercase() == "straße"; "STRASSE" does NOT match.
-//   - NFC/NFD mismatch: neither Python nor Rust normalises -- forms must match.
+//   - NFC/NFD mismatch: CHANGED by COND2-9 (handoff 4 task 10). Both sides are now
+//     compared in NFC, so an NFD value matches an NFC reply and the reverse. This
+//     departs from the Python oracle on purpose: the two golden vectors
+//     gate2::unicode_nfd_field_nfc_response and ::unicode_nfc_field_nfd_response now
+//     expect a match.
 //   - Turkish I: Python and Rust both use Unicode tables, not locale.
 //
 // MIN_MATCH_LENGTH = 4: fields with value.chars().count() < 4 are not scanned.
@@ -35,6 +39,7 @@ use indexmap::IndexMap;
 use crate::conductor::tokens::ExternalAccess;
 
 use super::{
+    canonical_text,
     errors::DisclosureLogWriteError,
     logger::{DisclosureLogEntry, DisclosureLogger},
     types::{Gate2Result, PersonalTrack},
@@ -52,7 +57,8 @@ pub fn scan_matches(
     personal_track: &PersonalTrack,
     fields_shared: Option<&[String]>,
 ) -> Vec<(String, u8)> {
-    let response_lower = response_content.to_lowercase();
+    // COND2-9: compare canonically equivalent text (see the header).
+    let response_lower = canonical_text::nfc(response_content).to_lowercase();
 
     // Build shared-field exclusion set (None = no exclusion, all fields scanned).
     let shared_set: Option<std::collections::HashSet<&str>> =
@@ -71,12 +77,13 @@ pub fn scan_matches(
         let value = &personal_field.field_value;
 
         // Skip values below minimum match length.
-        if value.chars().count() < MIN_MATCH_LENGTH {
+        // Counted in NFC (COND2-9), as the carry scan counts it.
+        if canonical_text::nfc(value).chars().count() < MIN_MATCH_LENGTH {
             continue;
         }
 
         // Case-insensitive substring match.
-        if response_lower.contains(&value.to_lowercase()) {
+        if response_lower.contains(&canonical_text::nfc(value).to_lowercase()) {
             matched.push((field_name.clone(), personal_field.sensitivity_severity));
         }
     }
@@ -176,6 +183,25 @@ mod tests {
             hits,
             vec![("home_city".to_owned(), 2), ("diagnosis".to_owned(), 3)]
         );
+    }
+
+    /// COND2-9 (handoff 4 task 10): a value and a reply in different Unicode normal
+    /// forms (NFC "caf\u{e9}s" against NFD "cafe" plus a combining acute) still match.
+    #[test]
+    fn scan_matches_compares_canonically_equivalent_text() {
+        let t = track(&[("place", "Caf\u{00e9} Rouge", 2)]);
+        assert_eq!(
+            scan_matches("We met at cafe\u{0301} rouge.", &t, None),
+            vec![("place".to_owned(), 2)]
+        );
+        let t = track(&[("place", "Cafe\u{0301} Rouge", 2)]);
+        assert_eq!(
+            scan_matches("We met at CAF\u{00c9} ROUGE.", &t, None),
+            vec![("place".to_owned(), 2)]
+        );
+        // A base letter is still not found inside a composed one.
+        let t = track(&[("place", "Cafe Rouge", 2)]);
+        assert!(scan_matches("We met at caf\u{00e9} rouge.", &t, None).is_empty());
     }
 
     #[test]

@@ -118,6 +118,12 @@ assert.equal(loginErrorParams('invalid credentials'), undefined)
 assert.equal(classifyLoginError('account_locked:'), 'other')
 assert.equal(classifyLoginError('account_locked:12x'), 'other')
 assert.equal(classifyLoginError('invalid credentials'), 'invalidCredentials')
+// items.id=1047 (R29-4): an attempt that couldn't be written because the
+// data was busy is told apart from one that couldn't be written at all.
+assert.equal(classifyLoginError('attempt_not_saved'), 'notSaved')
+assert.equal(classifyLoginError('attempt_busy'), 'busy')
+assert.equal(loginErrorSuffix('busy'), 'busy')
+assert.equal(loginErrorSuffix('notSaved'), 'notSaved')
 assert.equal(
   classifyLoginError("This account was created before the data-key format and can't be opened"),
   'legacyAccount',

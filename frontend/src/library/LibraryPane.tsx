@@ -31,6 +31,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
 import { commands, type OutputInfo } from '../bindings'
 import { DocumentRow, getDocumentDisplayName } from './DocumentRow'
+import { latestReads } from '../lib/reads'
 import './LibraryPane.css'
 
 export interface LibraryPaneProps {
@@ -158,6 +159,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   const { t } = useTranslation()
   const [sourceView, setSourceView] = useState<LibrarySourceView>('qr_generated')
   const [otherSourceHasDocs, setOtherSourceHasDocs] = useState(false)
+  // Handoff 4 task 16 (FE-4): one token set per read, newest answer wins.
+  const [listReads] = useState(latestReads)
+  const [probeReads] = useState(latestReads)
+  const [viewReads] = useState(latestReads)
   const [outputs, setOutputs] = useState<OutputInfo[]>([])
   const [listError, setListError] = useState<string | null>(null)
   const [selectedOutputId, setSelectedOutputId] = useState<string | null>(null)
@@ -210,14 +215,18 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     // treats a missing source as 'qr_generated' anyway, but making the
     // param explicit keeps this call site honest about which of the two
     // views it's asking for.
+    // Handoff 4 task 16 (FE-4): an older list never overwrites a newer one.
+    const read = listReads.begin()
     commands.listOutputs(userId, personaId, null, null, null, sourceView).then((result) => {
+      if (read.stale) return
       if (result.status === 'ok') {
         setOutputs(result.data)
       } else {
         setListError(result.error)
       }
     })
-  }, [userId, personaId, sourceView, resetSelection])
+    return () => listReads.cancel()
+  }, [userId, personaId, sourceView, resetSelection, listReads])
 
   // items.id=558: probes the *other* source so the "View imported
   // documents ->" / "View library ->" entry point can stay hidden unless
@@ -227,12 +236,15 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
 
     const otherSource: LibrarySourceView =
       sourceView === 'qr_generated' ? 'external_ingested' : 'qr_generated'
+    const read = probeReads.begin()
     commands.listOutputs(userId, personaId, null, null, null, otherSource).then((result) => {
+      if (read.stale) return
       if (result.status === 'ok') {
         setOtherSourceHasDocs(result.data.length > 0)
       }
     })
-  }, [userId, personaId, sourceView])
+    return () => probeReads.cancel()
+  }, [userId, personaId, sourceView, probeReads])
 
   // View action -- re-fetches via getOutput rather than trusting the list
   // row's own cached content, matching ChatPane's reconcile-over-cache
@@ -241,14 +253,17 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     if (action !== 'view' || selectedOutputId === null) return
     setViewedOutput(null)
     setViewError(null)
+    const read = viewReads.begin()
     commands.getOutput(selectedOutputId, userId, personaId).then((result) => {
+      if (read.stale) return
       if (result.status === 'ok') {
         setViewedOutput(result.data)
       } else {
         setViewError(result.error)
       }
     })
-  }, [action, selectedOutputId, userId, personaId])
+    return () => viewReads.cancel()
+  }, [action, selectedOutputId, userId, personaId, viewReads])
 
   // items.id=573, Surface 1 -- inline actions area: computed for whichever
   // row is selected, regardless of which action (if any) is currently open.
@@ -364,7 +379,9 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
                   return
                 }
                 setImportStatus('success')
+                const read = listReads.begin()
                 commands.listOutputs(userId, personaId, null, null, null, sourceView).then((result) => {
+                  if (read.stale) return
                   if (result.status === 'ok') setOutputs(result.data)
                 })
               })

@@ -351,6 +351,18 @@ function modalSpan(s: PendingStepReviewSpan): ModalSpan {
 
 const TIER_RANK = { low: 0, medium: 1, high: 2 } as const
 
+/** OUT-1 (handoff 4 task 10): the line that says where the request goes. It names
+ *  the provider when the backend knows it, and falls back to the generic line. */
+export function contextLine(
+  review: PendingStepReview,
+  t: (key: string, values?: Record<string, string>) => string,
+): string {
+  const name = review.provider_name?.trim()
+  return name
+    ? t('stepReview.focusContextNamed', { provider: name })
+    : t('stepReview.focusContext')
+}
+
 export function modalPayload(review: PendingStepReview, focusName: string): ModalPayload {
   const spans = review.spans.map(modalSpan)
   // Only used by the modal for an empty list (the worst tier of the spans otherwise).

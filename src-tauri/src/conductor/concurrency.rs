@@ -64,26 +64,33 @@ use tokio::time::timeout;
 pub const MAX_CONCURRENT_INFERENCE: usize = 1;
 
 fn read_max_concurrent_runs() -> usize {
-    env::var("QR_MAX_CONCURRENT_PATHS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3)
+    max_concurrent_runs_from(env::var("QR_MAX_CONCURRENT_PATHS").ok().as_deref())
 }
 
 fn read_run_slot_timeout() -> Duration {
-    let secs = env::var("QR_PATH_SLOT_TIMEOUT")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(30.0);
-    Duration::from_secs_f64(secs)
+    slot_timeout_from(env::var("QR_PATH_SLOT_TIMEOUT").ok().as_deref(), 30.0)
 }
 
 fn read_inference_slot_timeout() -> Duration {
-    let secs = env::var("QR_INFERENCE_SLOT_TIMEOUT")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(60.0);
-    Duration::from_secs_f64(secs)
+    slot_timeout_from(env::var("QR_INFERENCE_SLOT_TIMEOUT").ok().as_deref(), 60.0)
+}
+
+/// QR_MAX_CONCURRENT_PATHS as set, else 3. Zero is not a setting: a scheduler
+/// with no run slots would make every run wait out its timeout
+/// (items.id=1030 COND2-5).
+fn max_concurrent_runs_from(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3)
+}
+
+/// A slot timeout in seconds as set, else `default_secs`. A negative, infinite,
+/// NaN or too-large value falls back to the default; Duration::from_secs_f64
+/// panicked on each (items.id=1030 COND2-5).
+fn slot_timeout_from(raw: Option<&str>, default_secs: f64) -> Duration {
+    raw.and_then(|v| v.trim().parse::<f64>().ok())
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .unwrap_or_else(|| Duration::from_secs_f64(default_secs))
 }
 
 // ---------------------------------------------------------------------------
@@ -322,5 +329,35 @@ impl ConductorScheduler {
 impl Default for ConductorScheduler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    // items.id=1030 COND2-5: a bad value in QR_PATH_SLOT_TIMEOUT,
+    // QR_INFERENCE_SLOT_TIMEOUT or QR_MAX_CONCURRENT_PATHS falls back to the
+    // default instead of panicking at startup or making a scheduler with no
+    // run slots, where every run would wait out its timeout.
+    #[test]
+    fn a_bad_slot_timeout_falls_back_to_the_default() {
+        for raw in ["-1", "inf", "-inf", "NaN", "1e300", "abc"] {
+            let got = std::panic::catch_unwind(|| slot_timeout_from(Some(raw), 30.0));
+            assert_eq!(got.ok(), Some(Duration::from_secs(30)), "{raw}");
+        }
+        assert_eq!(
+            slot_timeout_from(Some("2.5"), 30.0),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(slot_timeout_from(None, 60.0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn zero_run_slots_falls_back_to_the_default() {
+        assert_eq!(max_concurrent_runs_from(Some("0")), 3);
+        assert_eq!(max_concurrent_runs_from(Some("-2")), 3);
+        assert_eq!(max_concurrent_runs_from(Some("5")), 5);
+        assert_eq!(max_concurrent_runs_from(None), 3);
     }
 }

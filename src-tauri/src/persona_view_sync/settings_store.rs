@@ -312,7 +312,7 @@ mod tests {
         .await
         .unwrap();
 
-        let db = crate::providers::utils::db_path_integration_keys("user-1");
+        let db = crate::providers::utils::db_path_integration_keys("user-1").unwrap();
         let mut raw = std::fs::read(&db).unwrap();
         for sidecar in ["-wal", "-shm"] {
             let mut name = db.clone().into_os_string();

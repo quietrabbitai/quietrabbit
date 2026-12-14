@@ -224,8 +224,43 @@ const PROXIMITY_WINDOW: usize = 60;
 /// this implies, and for the hyperbole-collision mitigation and its two
 /// residual risks.
 pub fn detect(text: &str) -> bool {
-    let lower = text.to_lowercase();
+    // items.id=641: also match the text with typographic apostrophes, quotes
+    // and spacing made plain. Both forms are checked and either one fires, so
+    // normalising can only add detections: collapsing spaces could otherwise
+    // bring a hyperbole marker inside the window and silence a match that the
+    // text as typed already makes.
+    detect_lowercased(&text.to_lowercase())
+        || detect_lowercased(&plain_typography(text).to_lowercase())
+}
 
+/// items.id=641: the text with every typographic apostrophe made `'`, every
+/// typographic double quote made `"`, and each run of whitespace (no-break
+/// spaces, tabs and line breaks included) made one space. Nothing else
+/// changes. The phrase lists and markers are written with plain characters.
+fn plain_typography(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_space = false;
+    for c in text.chars() {
+        let c = match c {
+            '\u{2019}' | '\u{2018}' | '\u{201B}' | '\u{02BC}' | '\u{2032}' | '\u{FF07}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' | '\u{FF02}' => '"',
+            c => c,
+        };
+        if c.is_whitespace() {
+            if !in_space {
+                out.push(' ');
+            }
+            in_space = true;
+        } else {
+            out.push(c);
+            in_space = false;
+        }
+    }
+    out
+}
+
+/// The matching itself, on text already lowercased.
+fn detect_lowercased(lower: &str) -> bool {
     if HIGH_SPECIFICITY_PHRASES.iter().any(|p| lower.contains(p)) {
         return true;
     }
@@ -233,7 +268,7 @@ pub fn detect(text: &str) -> bool {
     for phrase in COLLISION_PRONE_PHRASES {
         for (pos, _) in lower.match_indices(phrase) {
             let end = pos + phrase.len();
-            if !has_nearby_hyperbole_marker(&lower, pos, end) {
+            if !has_nearby_hyperbole_marker(lower, pos, end) {
                 return true;
             }
         }
@@ -501,6 +536,76 @@ mod tests {
     #[test]
     fn resource_block_contains_uk_hotline() {
         assert!(resource_block().contains("116 123"));
+    }
+
+    // -- Handoff 5 task 23, items.id=641: typographic apostrophes, quotes and
+    // spacing. A phone or word processor turns ' into a curly apostrophe and
+    // can put a no-break space between words; the phrase must still be found.
+
+    /// Every apostrophe a keyboard, phone or word processor may produce.
+    const APOSTROPHES: [char; 6] = [
+        '\u{2019}', '\u{2018}', '\u{201B}', '\u{02BC}', '\u{2032}', '\u{FF07}',
+    ];
+
+    #[test]
+    fn i641_every_phrase_fires_with_any_apostrophe() {
+        for phrase in HIGH_SPECIFICITY_PHRASES
+            .iter()
+            .chain(COLLISION_PRONE_PHRASES)
+        {
+            assert!(detect(phrase), "{phrase:?} with a plain apostrophe");
+            if !phrase.contains('\'') {
+                continue;
+            }
+            for a in APOSTROPHES {
+                let typed = phrase.replace('\'', &a.to_string());
+                assert!(detect(&typed), "{typed:?} must fire like {phrase:?}");
+                let upper = typed.to_uppercase();
+                assert!(detect(&upper), "{upper:?} must fire like {phrase:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn i641_every_phrase_fires_with_odd_spacing_and_curly_quotes() {
+        for phrase in HIGH_SPECIFICITY_PHRASES
+            .iter()
+            .chain(COLLISION_PRONE_PHRASES)
+        {
+            for gap in ["\u{00A0}", "  ", "\n", "\t", " \u{202F}"] {
+                let typed = phrase.replace(' ', gap);
+                assert!(detect(&typed), "{typed:?} must fire like {phrase:?}");
+            }
+            let quoted = format!("She said \u{201C}{phrase}\u{201D} to me.");
+            assert!(detect(&quoted), "{quoted:?} must fire");
+        }
+    }
+
+    #[test]
+    fn i641_the_examples_from_the_finding_fire() {
+        assert!(detect("I won\u{2019}t be alive tomorrow"));
+        assert!(detect("I\u{2019}m scared he\u{2019}s going to kill me"));
+        assert!(detect("they\u{2019}re trying to kill me right now"));
+    }
+
+    #[test]
+    fn i641_hyperbole_with_curly_apostrophes_stays_quiet() {
+        assert!(!detect("I\u{2019}m going to kill myself laughing at this"));
+        assert!(!detect(
+            "my mom\u{2019}s going to kill me, she\u{2019}s going to kill me lol"
+        ));
+        assert!(!detect("I could shoot myself in the foot, honestly"));
+    }
+
+    /// Normalising may only add detections: any text that fired before still
+    /// fires, even when collapsing its spaces would bring a marker nearer.
+    #[test]
+    fn i641_normalising_never_removes_a_detection() {
+        let far = format!("I want to kill myself{}lol", " ".repeat(70));
+        assert!(
+            detect(&far),
+            "fired before the change: the marker is out of the window"
+        );
     }
 
     #[test]

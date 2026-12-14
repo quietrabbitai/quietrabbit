@@ -64,6 +64,9 @@ pub enum MigrationError {
     Sqlx(#[from] sqlx::Error),
     #[error(transparent)]
     Sqlcipher(#[from] SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     /// A database key could not be derived from the data key
@@ -352,6 +355,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         prefix: "personal",
         version: 12,
         sql: include_str!("../../schema/personal_012.sql"),
+    },
+    SchemaFile {
+        prefix: "personal",
+        version: 13,
+        sql: include_str!("../../schema/personal_013.sql"),
     },
     SchemaFile {
         prefix: "plan_state",
@@ -1314,8 +1322,13 @@ pub async fn schema_version_exists(db_path: &Path, key_hex: Option<&str>) -> boo
 /// already opened and verified, which is what made integrity_check fire
 /// hundreds of times per session before this change.
 ///
-/// An entry is for the file that passed, not for its path: a file put in its
-/// place (restored from a backup, say) is checked again (items.id=1028).
+/// An entry is for the file that passed, not for its path: a file renamed or
+/// moved into its place (restored from a backup, say) is a new file and is
+/// checked again (items.id=1028). A file overwritten IN PLACE (cp onto it,
+/// a write through the same inode) keeps its device, inode and creation time,
+/// so it is not checked again until the next start (items.id=1047, R29-1);
+/// overwriting a database the running app holds open is unsafe anyway, and
+/// the app's own restore clears these entries (forget_migrated_files_of_user).
 static CHECKED_FILES: OnceLock<std::sync::Mutex<HashMap<PathBuf, FileIdentity>>> = OnceLock::new();
 
 fn checked_files() -> &'static std::sync::Mutex<HashMap<PathBuf, FileIdentity>> {
@@ -1471,7 +1484,10 @@ fn record_migrated(path: &Path, prefix: &str, key_hex: Option<&str>) {
 /// so the next open of each migrates it again. Key rotation calls it when it starts
 /// and when it ends, whatever the outcome.
 pub fn forget_migrated_files_of_user(user_id: &str) {
-    let root = get_data_root().join("users").join(user_id);
+    // items.id=636: an unsafe id has no files here to forget.
+    let Ok(root) = crate::persistence::path_segment::user_dir(user_id) else {
+        return;
+    };
     migrated_files()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2065,6 +2081,9 @@ async fn migrate_db_file(
     if key_hex.is_some() {
         sqlcipher_guard::ensure_sqlcipher()?;
     }
+    // items.id=636: the second check, for any path that did not come
+    // through a path_segment builder.
+    crate::persistence::path_segment::check_db_path(db_path)?;
     std::fs::create_dir_all(db_path.parent().unwrap())?;
     let lock = path_lock(db_path);
     let _guard = lock.lock().await;
@@ -2121,12 +2140,8 @@ pub async fn migrate_personal_db(
     persona_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("personal.db");
+    let db_path =
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("personal.db");
     let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::Personal, persona_id)?;
     migrate_db_file(&db_path, "personal", Some(&key)).await
 }
@@ -2146,11 +2161,8 @@ pub async fn migrate_group_db(
     group_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("groups")
-        .join(persona_id)
-        .join(group_id)
-        .join("group.db");
+    let db_path =
+        crate::persistence::path_segment::group_dir(persona_id, group_id)?.join("group.db");
     migrate_db_file(&db_path, "group", Some(key_hex)).await
 }
 
@@ -2160,12 +2172,8 @@ pub async fn migrate_outputs_db(
     persona_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("outputs.db");
+    let db_path =
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("outputs.db");
     let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::Outputs, persona_id)?;
     migrate_db_file(&db_path, "outputs", Some(&key)).await
 }
@@ -2176,12 +2184,8 @@ pub async fn migrate_messages_db(
     persona_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("messages.db");
+    let db_path =
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("messages.db");
     let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::Messages, persona_id)?;
     migrate_db_file(&db_path, "messages", Some(&key)).await
 }
@@ -2204,22 +2208,15 @@ pub async fn migrate_view_cache_db(
     share_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("persona_view_shares")
-        .join(share_id)
-        .join("view_cache.db");
+    let db_path =
+        crate::persistence::path_segment::view_share_dir(user_id, share_id)?.join("view_cache.db");
     let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::ViewCache, share_id)?;
     migrate_db_file(&db_path, "view_cache", Some(&key)).await
 }
 
 /// Migrate a user's integration_keys.db (encrypted). key_hex: bare hex bytes only.
 pub async fn migrate_keys_db(user_id: &str, key_hex: &str) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("integration_keys.db");
+    let db_path = crate::persistence::path_segment::user_dir(user_id)?.join("integration_keys.db");
     let key = subkeys::db_key_hex(
         user_id,
         key_hex,
@@ -2281,7 +2278,7 @@ fn rename_legacy_db_file_if_safe(old_path: &Path, new_path: &Path) {
 /// -- cheap and idempotent once the rename has actually happened (old_path
 /// no longer exists, so the guard short-circuits immediately).
 pub async fn migrate_tier3_cookies_db(user_id: &str, key_hex: &str) -> Result<u32, MigrationError> {
-    let dir = get_data_root().join("users").join(user_id);
+    let dir = crate::persistence::path_segment::user_dir(user_id)?;
     let old_path = dir.join("tier3_cookies.db");
     let db_path = dir.join("cloud_chat_cookies.db");
     rename_legacy_db_file_if_safe(&old_path, &db_path);
@@ -2311,7 +2308,7 @@ pub async fn migrate_domain_context_db(
 ) -> Result<u32, MigrationError> {
     let db_path = crate::persistence::domain_context_store::get_domain_context_path(
         user_id, persona_id, focus_id,
-    );
+    )?;
     let key = subkeys::db_key_hex(
         user_id,
         key_hex,
@@ -2332,7 +2329,7 @@ pub async fn migrate_plan_state_db(
 ) -> Result<u32, MigrationError> {
     let db_path = crate::persistence::topic_store::get_plan_state_path(
         user_id, persona_id, focus_id, topic_id,
-    );
+    )?;
     let key = subkeys::db_key_hex(
         user_id,
         key_hex,
@@ -3186,6 +3183,33 @@ mod tests {
                 ctx.err()
             );
         }
+    }
+
+    /// items.id=1035 (audit M-5): the addresses CallContext::build expects
+    /// (providers::seeded_address, read in memory) are exactly what a shared.db
+    /// migrated on disk holds, so no seeded provider is refused.
+    #[tokio::test]
+    async fn every_seeded_provider_is_anchored() {
+        use crate::providers::seeded_address::seeded_service_address;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        migrate_shared_db_at(&path).await.unwrap();
+        let mut conn = open_raw(&path).await.unwrap();
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, base_url_template FROM providers ORDER BY id")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert!(rows.iter().any(|(_, address)| address.is_some()));
+        for (id, address) in &rows {
+            assert_eq!(
+                seeded_service_address(id).unwrap(),
+                address.as_deref(),
+                "{id}"
+            );
+        }
+        assert_eq!(seeded_service_address("hand_added").unwrap(), None);
     }
 
     /// items.id=724 / items.id=711: a provider whose documentation_gate
@@ -4064,8 +4088,8 @@ mod tests {
 
         assert_eq!(
             result.expect("migration must apply cleanly to a real encrypted file"),
-            12,
-            "personal_001 through personal_012 must all apply in one pass"
+            13,
+            "personal_001 through personal_013 must all apply in one pass"
         );
 
         let mut conn = open_verify_conn(
@@ -4138,7 +4162,7 @@ mod tests {
             std::env::remove_var("QR_DATA_ROOT");
         }
 
-        assert_eq!(first.expect("first migration must succeed"), 12);
+        assert_eq!(first.expect("first migration must succeed"), 13);
         assert_eq!(
             second.expect("second migration on an already-migrated real file must not error"),
             0,
@@ -4981,7 +5005,7 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            12
+            13
         );
 
         sqlx::query("DROP TABLE persona_floor_consent")
@@ -4998,9 +5022,10 @@ mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
+        drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (9, 10, 11, 12)")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (9, 10, 11, 12, 13)")
             .execute(&mut conn)
             .await
             .unwrap();
@@ -5014,7 +5039,7 @@ mod tests {
 
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            4
+            5
         );
         let name: (String,) =
             sqlx::query_as("SELECT group_display_name FROM group_keys WHERE group_id = 'g-1'")
@@ -5049,21 +5074,22 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            12
+            13
         );
         sqlx::query("DROP TABLE consent_audit_records")
             .execute(&mut conn)
             .await
             .unwrap();
+        drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (10, 11, 12)")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (10, 11, 12, 13)")
             .execute(&mut conn)
             .await
             .unwrap();
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            3
+            4
         );
         // The table is there, takes a row, and has the index.
         sqlx::query(
@@ -5097,16 +5123,17 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            12
+            13
         );
+        drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version = 12")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (12, 13)")
             .execute(&mut conn)
             .await
             .unwrap();
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            1
+            2
         );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fact_disclosure_policy")
             .fetch_one(&mut conn)
@@ -5132,6 +5159,55 @@ mod tests {
             0,
             "a second run is a no-op"
         );
+    }
+
+    /// items.id=635: personal_013.sql is additive, so it reaches a database at
+    /// 012 and every existing group key comes out with no pending key. A
+    /// second run is a no-op.
+    #[tokio::test]
+    async fn personal_013_applies_on_top_of_a_personal_012_database_with_no_pending_keys() {
+        let mut conn = make_test_conn().await;
+        assert_eq!(
+            run_migrations(&mut conn, "personal", None).await.unwrap(),
+            13
+        );
+        drop_personal_013(&mut conn).await;
+        sqlx::query("DELETE FROM schema_version WHERE version = 13")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO group_keys (group_id, group_key_hex, created_at) \
+             VALUES ('g-1', 'aa', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            run_migrations(&mut conn, "personal", None).await.unwrap(),
+            1
+        );
+        let pending: Option<String> = sqlx::query_scalar(
+            "SELECT pending_group_key_hex FROM group_keys WHERE group_id = 'g-1'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(pending, None);
+        assert_eq!(
+            run_migrations(&mut conn, "personal", None).await.unwrap(),
+            0,
+            "a second run is a no-op"
+        );
+    }
+
+    /// Undo personal_013.sql's column, so a test can rebuild a database as it
+    /// stood at 012.
+    async fn drop_personal_013(conn: &mut SqliteConnection) {
+        sqlx::query("ALTER TABLE group_keys DROP COLUMN pending_group_key_hex")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 
     /// Undo personal_012.sql's table, so a test can rebuild a database as it
@@ -5164,11 +5240,12 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            12
+            13
         );
+        drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (11, 12)")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (11, 12, 13)")
             .execute(&mut conn)
             .await
             .unwrap();
@@ -5182,7 +5259,7 @@ mod tests {
 
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            2
+            3
         );
         let owner: Option<String> =
             sqlx::query_scalar("SELECT owner_focus FROM entities WHERE id = 'e-old'")
@@ -5630,6 +5707,28 @@ mod tests {
         assert_eq!(integrity_check_decision(Some(&gone), 0), Some(false));
     }
 
+    /// items.id=1047, R29-1: the documented boundary, pending Jason's decision.
+    /// The identity is (device, inode, creation time), so a copy over the old
+    /// file in place (cp, a backup tool, std::fs::write) keeps all three and
+    /// is not checked again in this run; only a rename-replace is. If the
+    /// decision is to catch it, this test is the one to invert.
+    #[test]
+    fn a_file_overwritten_in_place_is_not_checked_again_in_the_same_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restored.db");
+        std::fs::write(&db, b"the file that passed its check").unwrap();
+        record_integrity_result(&db, true);
+        assert_eq!(integrity_check_decision(Some(&db), 0), None);
+
+        // A backup copied over it in place: different bytes, same inode.
+        std::fs::write(&db, b"different content from a backup").unwrap();
+        assert_eq!(
+            integrity_check_decision(Some(&db), 0),
+            None,
+            "an in-place overwrite is not caught until the next start (R29-1)"
+        );
+    }
+
     #[test]
     fn the_migration_lock_identity_does_not_change_when_the_host_is_renamed() {
         let cell = OnceLock::new();
@@ -5677,8 +5776,8 @@ mod tests {
         }
 
         assert_eq!(
-            first.expect("first migration, which applies all 12 real versions, must succeed"),
-            12,
+            first.expect("first migration, which applies all 13 real versions, must succeed"),
+            13,
             "a brand-new personal.db must apply every real migration version on first open"
         );
         assert!(

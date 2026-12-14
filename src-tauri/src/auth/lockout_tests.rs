@@ -320,3 +320,118 @@ async fn the_attempt_gate_is_released_on_a_panic_and_on_a_dropped_future() {
         .await
         .expect("released");
 }
+
+/// R29-5 (items.id=1047): a successful sign-in resets the lockout while it
+/// still holds attempt_gate, so the reset can only clear failures counted
+/// before the right password. Played in the order login now uses: right
+/// password, reset, gate released; then five wrong guesses lock the key, and
+/// that lock stays.
+#[tokio::test]
+async fn a_lock_written_after_a_sign_in_has_reset_the_lockout_survives() {
+    let e = env().await;
+    let key = LockKey::account("Alice");
+    // Attempt::count reads the wall clock, so the story runs just before it.
+    let at = Utc::now() - secs(60);
+    let ok = begin_attempt_at(&e.pool, &key, at).await.unwrap();
+    ok.discard(&e.pool).await;
+    reset_at(&e.pool, &key, at + secs(1)).await.unwrap();
+    // The gate is released here; the databases are opened after it.
+    for i in 0..5 {
+        let a = begin_attempt_at(&e.pool, &key, at + secs(2 + i))
+            .await
+            .unwrap();
+        a.count(&e.pool).await;
+    }
+    assert!(
+        e.left(&key, at + secs(10)).await.is_some(),
+        "five wrong guesses after the sign-in lock the key, and nothing resets it"
+    );
+}
+
+/// R29-5 (items.id=1047), the order in source: in each sign-in success arm
+/// (login and login_with_pending_rotation) the lockout is reset before the
+/// attempt gate is dropped, and nothing after the drop resets it again.
+#[test]
+fn login_resets_the_lockout_before_it_releases_the_attempt_gate() {
+    let source = include_str!("../commands/auth.rs");
+    let arms: Vec<usize> = source
+        .match_indices("attempt.discard(")
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let rest = &source[at..];
+            let line_end = rest.find('\n').unwrap();
+            let next = rest[line_end + 1..].trim_start();
+            next.starts_with("reset_lockout(")
+        })
+        .collect();
+    assert_eq!(arms.len(), 2, "login and login_with_pending_rotation");
+    for at in arms {
+        let arm = &source[at..];
+        let reset = arm.find("reset_lockout(").unwrap();
+        let drop_gate = arm.find("drop(gate);").expect("the gate is dropped");
+        assert!(reset < drop_gate, "reset before the gate is released");
+        let after = &arm[drop_gate..];
+        let arm_end = after.find("\n            }\n").unwrap_or(after.len());
+        assert!(
+            !after[..arm_end].contains("reset_lockout("),
+            "no second reset after the gate is released"
+        );
+    }
+}
+
+/// R29-4 (items.id=1047): another connection holding shared.db's write lock
+/// (no disk problem at all) is answered as Busy once the busy timeout runs
+/// out, not as NotWritten, whose text tells the user to check the disk.
+#[tokio::test]
+async fn a_busy_shared_db_is_reported_as_busy_not_as_a_disk_that_could_not_be_written() {
+    use sqlx::Connection;
+    let e = env().await;
+    let path = crate::providers::utils::db_path_shared();
+    let mut holder = sqlx::SqliteConnection::connect_with(
+        &crate::providers::utils::connect_options_unencrypted(&path),
+    )
+    .await
+    .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let short = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            crate::providers::utils::connect_options_unencrypted(&path)
+                .busy_timeout(std::time::Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+    let result = begin_attempt_at(&short, &LockKey::account("Alice"), t0()).await;
+    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+    drop(e);
+    match result {
+        Err(BeginError::Busy(detail)) => {
+            assert!(
+                detail.contains("locked") || detail.contains("busy"),
+                "{detail}"
+            )
+        }
+        other => panic!("expected Busy, got {:?}", other.map(|_| "an attempt")),
+    }
+}
+
+/// R29-4 (items.id=1047): the classification itself. Only SQLite's busy and
+/// locked codes and a pool that timed out waiting are Busy; anything else,
+/// such as a full disk or an I/O error, stays NotWritten.
+#[test]
+fn only_busy_locked_and_pool_timeouts_count_as_busy() {
+    assert!(is_busy(&sqlx::Error::PoolTimedOut));
+    assert!(!is_busy(&sqlx::Error::RowNotFound));
+    assert!(!is_busy(&sqlx::Error::Io(std::io::Error::other(
+        "disk full"
+    ))));
+    for code in [5, 6, 261, 517, 262] {
+        assert!(sqlite_code_is_busy(code), "{code}");
+    }
+    for code in [10, 13, 19, 1811, 266, 0] {
+        assert!(!sqlite_code_is_busy(code), "{code}");
+    }
+}

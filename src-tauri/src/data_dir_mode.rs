@@ -83,7 +83,8 @@ pub fn restrict_umask() -> u32 {
 }
 
 /// Creates `dir` with mode 0700 if it is missing and repairs the mode of `dir`
-/// and `dir/instance` if group or other bits are set. Returns one warning for
+/// and `dir/instance` if group or other bits are set. Either may be a symlink
+/// to a directory: the directory it points to is checked. Returns one warning for
 /// each of the two that belongs to another account (left as it is). An error
 /// means the directory could not be made or repaired; main.rs stops startup.
 #[cfg(unix)]
@@ -99,7 +100,12 @@ pub fn prepare_data_root(dir: &Path) -> io::Result<Vec<String>> {
     let uid = unsafe { libc::geteuid() };
     let mut warnings = Vec::new();
     for path in [dir.to_path_buf(), dir.join("instance")] {
-        let meta = match std::fs::symlink_metadata(&path) {
+        // items.id=1047 (R28-1): follows a symlink, so a data root or
+        // instance/ moved to another disk and linked back is accepted, and
+        // the directory it points to is the one checked and repaired
+        // (set_permissions follows links too). A link to anything but a
+        // directory is still refused.
+        let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -185,6 +191,58 @@ mod tests {
         let root = tmp.path().join("ai.quietrabbit.app");
         std::fs::write(&root, b"not a directory").unwrap();
         assert!(prepare_data_root(&root).is_err());
+    }
+
+    /// R28-1 (items.id=1047): a data root that is a symlink to a directory
+    /// (moved to another disk, say) is accepted as it was before M-9, and the
+    /// directory it points to is the one whose mode is repaired.
+    #[test]
+    fn a_symlinked_data_root_is_followed_and_its_target_repaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("other-disk");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = tmp.path().join("ai.quietrabbit.app");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let warnings = prepare_data_root(&link).expect("a symlinked data root is accepted");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(mode(&real), 0o700, "the target's mode is repaired");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself is left in place"
+        );
+    }
+
+    /// R28-1 (items.id=1047), second case: a real data root whose instance/ is
+    /// a symlink to a directory is accepted, and the target is repaired.
+    #[test]
+    fn a_symlinked_instance_dir_is_followed_and_its_target_repaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ai.quietrabbit.app");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real = tmp.path().join("instance-elsewhere");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("instance")).unwrap();
+        prepare_data_root(&root).expect("a symlinked instance/ is accepted");
+        assert_eq!(mode(&real), 0o700);
+    }
+
+    /// A symlink to a file is still not a directory, and is refused.
+    #[test]
+    fn a_symlink_to_a_file_is_still_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ai.quietrabbit.app");
+        std::fs::create_dir(&root).unwrap();
+        let file = tmp.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink(&file, root.join("instance")).unwrap();
+        let err = prepare_data_root(&root).unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "{err}");
     }
 }
 

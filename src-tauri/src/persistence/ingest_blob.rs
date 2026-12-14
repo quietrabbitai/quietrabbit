@@ -106,22 +106,31 @@ pub enum IngestBlobError {
 
 /// The directory that holds one persona's ingested documents, one
 /// subdirectory per output id.
-pub fn ingested_documents_dir(user_id: &str, persona_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("ingested_documents")
+pub fn ingested_documents_dir(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?
+            .join("ingested_documents"),
+    )
 }
 
 /// Path to a specific version of an ingested document's encrypted blob.
 /// Mirrors the per-user-per-persona directory convention every
 /// migrate_*_db helper in persistence/migrations.rs already uses.
-pub fn ingest_blob_path(user_id: &str, persona_id: &str, output_id: &str, version: i32) -> PathBuf {
-    ingested_documents_dir(user_id, persona_id)
-        .join(output_id)
-        .join(format!("v{version}.enc"))
+pub fn ingest_blob_path(
+    user_id: &str,
+    persona_id: &str,
+    output_id: &str,
+    version: i32,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(ingested_documents_dir(user_id, persona_id)?
+        .join(crate::persistence::path_segment::check_loose(
+            crate::persistence::path_segment::SegmentKind::Document,
+            output_id,
+        )?)
+        .join(format!("v{version}.enc")))
 }
 
 /// Derive this persona's ingest-blob AEAD key from the data key for an
@@ -445,7 +454,8 @@ pub async fn remove_output_blobs(
     persona_id: &str,
     output_id: &str,
 ) -> std::io::Result<()> {
-    let path = ingest_blob_path(user_id, persona_id, output_id, 1);
+    let path = ingest_blob_path(user_id, persona_id, output_id, 1)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let Some(dir) = path.parent() else {
         return Ok(());
     };
@@ -823,7 +833,7 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         std::env::set_var("QR_DATA_ROOT", tempdir.path());
 
-        let path = ingest_blob_path("user-1", "persona-1", "output-1", 2);
+        let path = ingest_blob_path("user-1", "persona-1", "output-1", 2).unwrap();
         let path_str = path.to_string_lossy();
         assert!(path_str.contains("user-1"));
         assert!(path_str.contains("persona-1"));
@@ -847,9 +857,9 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         std::env::set_var("QR_DATA_ROOT", tempdir.path());
 
-        let v1 = ingest_blob_path("user-a", "persona-a", "out-1", 1);
-        let v2 = ingest_blob_path("user-a", "persona-a", "out-1", 2);
-        let other = ingest_blob_path("user-a", "persona-a", "out-2", 1);
+        let v1 = ingest_blob_path("user-a", "persona-a", "out-1", 1).unwrap();
+        let v2 = ingest_blob_path("user-a", "persona-a", "out-1", 2).unwrap();
+        let other = ingest_blob_path("user-a", "persona-a", "out-2", 1).unwrap();
         for p in [&v1, &v2, &other] {
             write_encrypted_blob(p, &KEY, "user-a", "persona-a", "out-1", 1, b"doc")
                 .await

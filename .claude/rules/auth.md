@@ -20,6 +20,9 @@ paths:
   caller then takes it back (Attempt::discard: right password, or no guess was tested) or counts it
   (Attempt::count, which applies the lock). A lock that could not be written then is applied by the
   next begin_attempt. record_failure is the phrase path's. Count and lock are one transaction.
+- A busy shared.db is not a disk failure (items.id=1047): BeginError::Busy answers `attempt_busy` at
+  sign-in and the existing Busy for a key change. A successful sign-in resets the lockout while the
+  attempt gate is still held.
 - A password path holds lockout::attempt_gate across check, derivation and record, and releases it before
   any rotation or writer drain. verify_password takes the guard as an argument.
 - Reset: a successful SIGN-IN, and a successful restore or cancel BY PHRASE. Nothing else. A change
@@ -55,13 +58,18 @@ paths:
   refuses (DatabaseUnreadable). It is never written to: its item row gets the note DAMAGED, and after
   promotion (before finish, so resume completes it) it is renamed `<name>.damaged-e<old epoch>` with
   its sidecars, which the inventory ignores. No old key is kept, so it can never be opened again.
+- A RESTORE REFUSES a database under another key (items.id=1047): whole pages and none
+  authenticates (key_rotation_io::is_under_another_key), a Persona folder copied back from an older
+  backup, say. Some pages passing, or a file not whole pages, is damage. A damaged first 16 bytes
+  (the salt) reads as another key and is refused too.
 - A restore sets damaged databases aside without asking, and so does a resume. A fresh password change
   or new phrase changes nothing and answers `data_damaged` with the list and a token; the call repeated
   with that token proceeds only if the list is still the same.
 - `quick_check` failing with every page authentic is NOT damage: re-keyed as usual, and not asked to
   pass quick_check afterwards.
 - What was left behind is shown after sign-in until dismissed (user_key_rotation_items.notice_seen,
-  shared_052). The rows are the only record.
+  shared_052). The rows are the only record. The notice lists both damaged databases and documents
+  no key opens (kind saved_result_files).
 - An empty replacement database must never permit more than the lost one did. Lost consents, limits
   and provider choices make the app ask or refuse; every catalogued personal field defaults to omit;
   a Persona with no registry entry reads as "protected". Check this for any new restricting setting
@@ -99,3 +107,13 @@ shared.db is plaintext and writable by anything running as the user.
   set_aside. An I/O error from a database or blob step stays RotationError::Io so its code is
   visible. A final failure rolls back; if the undo hits the same lock, the rotation resumes at the
   next unlock. Not run on Windows. SQLite's own file errors during PRAGMA rekey are not covered.
+
+## Group-key rotation is two-phase (items.id=635)
+auth/group_membership.rs apply_pending_rotations: record the new key as
+group_keys.pending_group_key_hex, re-key group.db with key_rotation_io::rekey_db_file, promote, update
+the registry, mark the row applied. Which key group.db is under is found by opening it, never assumed.
+- A pending key left by a stop is settled before the next rotation and at sign-in
+  (rehydrate_group_keys). If promoting it cannot be written, nothing may write another pending key.
+- A group's rotations apply in the order queued: after a readable row fails, that group's later rows
+  wait. Applying a newer key and then the older one would hand group.db back to a removed member.
+- save_group_key clears the pending key: call it only when stating the key group.db is under.

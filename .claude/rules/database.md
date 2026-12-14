@@ -3,6 +3,7 @@ paths:
   - "src-tauri/src/persistence/**"
   - "src-tauri/schema/**"
   - "src-tauri/src/data_dir_mode.rs"
+  - "src-tauri/src/group_sync/**"
 ---
 
 ## Rust/Tauri Architecture
@@ -106,3 +107,22 @@ the latter; the every_drop_table_is_fk_off_or_audited test enforces this
   (truncate_shared_db_wal, 1 s bound; false means another connection kept it busy).
 - secure_delete is on from the SQLCipher build (-DSQLITE_SECURE_DELETE), not from a pragma; a test in
   providers/utils.rs pins it.
+
+## Ids that become folder names (items.id=636)
+Build every per-account, Persona, group and share folder with persistence::path_segment (user_dir,
+persona_dir, group_dir, view_share_dir), never by joining an id. The strict rule is
+[A-Za-z0-9_-]{1,64}; output, focus and topic ids get check_loose. migrate_db_file and
+connect_options_encrypted check a finished path again. The refusal never echoes the id.
+
+## Group sync files (items.id=657)
+- A file is written fresh to <name>.tmp in rollback-journal mode and renamed over the target.
+- A pull opens read-only and immutable with trusted_schema off, and refuses a link, a file over 64 MiB,
+  a document id that differs from the file name, an owner change, and a last-changed time unreadable or
+  over 5 minutes ahead. A refusal is only logged: nothing on screen says so.
+
+## Provider service addresses (items.id=1035)
+A hosted call requires the provider's address to equal the one this build's own migrations seed
+(providers/seeded_address.rs runs them into an in-memory database; no list in code, decisions.id=872
+point 7). A migration that changes an address needs no code change. The address, headers and required
+options are part of the consent hash, so changing them asks for consent again.
+

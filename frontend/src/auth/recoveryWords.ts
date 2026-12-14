@@ -22,6 +22,17 @@ export function splitWords(text: string): string[] {
     .map((word) => word.toLowerCase())
 }
 
+/** The words to show on the display's first step, or null to start on the
+ *  confirm step (handoff 4 task 16, code review G5-3). Null once the parent
+ *  has dropped the phrase -- the display is remounted after the
+ *  finish-or-stop prompt -- and for an empty phrase, so the person is never
+ *  shown an empty word list. */
+export function wordsToShow(mnemonic: string | null): string[] | null {
+  if (mnemonic === null) return null
+  const words = splitWords(mnemonic)
+  return words.length > 0 ? words : null
+}
+
 /** One typed word, as the backend will compare it. */
 export function normaliseWord(word: string): string {
   return word.trim().toLowerCase()

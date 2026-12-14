@@ -374,7 +374,10 @@ pub fn db_key_for(
 }
 
 /// Delete the OWNER rows of persona_share_sync_settings for `personas` in the
-/// integration_keys.db at `path`. A database without that table has none.
+/// integration_keys.db at `path`, and clear the RECIPIENT rows'
+/// last_synced_at, so the next pull takes the sharer's copy again and refills
+/// the facts that were set aside (R29-F3, items.id=1047). A database without
+/// that table has none.
 pub async fn delete_owner_share_settings(
     path: &Path,
     key_hex: &str,
@@ -397,6 +400,14 @@ pub async fn delete_owner_share_settings(
             sqlx::query(
                 "DELETE FROM persona_share_sync_settings
                  WHERE persona_id = ? AND role = 'owner'",
+            )
+            .bind(persona)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+            sqlx::query(
+                "UPDATE persona_share_sync_settings SET last_synced_at = NULL
+                 WHERE persona_id = ? AND role = 'recipient'",
             )
             .bind(persona)
             .execute(&mut conn)
@@ -859,6 +870,52 @@ async fn structure_sound(conn: &mut SqliteConnection) -> Result<bool, RekeyError
         Err(e) if primary_code(&e) == Some(SQLITE_CORRUPT) => Ok(false),
         Err(e) => Err(busy_or(e)),
     }
+}
+
+/// Whether `path` looks like a whole database written under another key
+/// than `key_hex` (R29-2, items.id=1047): it is a whole number of pages and
+/// no page authenticates. A database of this key with damaged pages still
+/// has pages that do (SQLCipher checks each page's HMAC on its own, so this
+/// reads past a damaged first page), and a file cut short or overwritten
+/// with something else is not whole pages: both are damage, not another key.
+/// A busy file or an answer the check does not explain is an error.
+pub async fn is_under_another_key(path: &Path, key_hex: &str) -> Result<bool, RekeyError> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| RekeyError::Unreadable(e.to_string()))?
+        .len();
+    let mut conn = keyed_options(path, key_hex)?
+        .connect()
+        .await
+        .map_err(busy_or)?;
+    let result = async {
+        // SQLCipher answers its cipher_* pragmas as text.
+        let page_size: String = sqlx::query_scalar("PRAGMA cipher_page_size")
+            .fetch_one(&mut conn)
+            .await
+            .map_err(busy_or)?;
+        let page_size = page_size
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|size| *size > 0)
+            .ok_or_else(|| RekeyError::Unreadable("no page size".to_owned()))?;
+        if len == 0 || len % page_size != 0 {
+            return Ok(false);
+        }
+        let rows = sqlx::query_scalar::<_, String>("PRAGMA cipher_integrity_check")
+            .fetch_all(&mut conn)
+            .await
+            .map_err(busy_or)?;
+        if let Some(other) = rows.iter().find(|row| !is_bad_page_row(row)) {
+            return Err(RekeyError::Unreadable(format!(
+                "the integrity check could not be run: {other}"
+            )));
+        }
+        Ok(rows.len() as u64 == len / page_size)
+    }
+    .await;
+    let _ = conn.close().await;
+    result
 }
 
 /// Health of `path` under `key_hex`. Changes nothing beyond what opening a
@@ -1382,6 +1439,32 @@ mod tests {
             conn.close().await.unwrap();
             None
         }
+    }
+
+    /// R29-2 (items.id=1047): a whole database under another key is told
+    /// apart from a damaged database of this key and from a file that is not
+    /// a database at all.
+    #[tokio::test]
+    async fn a_database_under_another_key_is_told_from_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        make_db(&path, K1, false).await;
+        assert!(!is_under_another_key(&path, K1).await.unwrap());
+        assert!(is_under_another_key(&path, K2).await.unwrap());
+        let mut bytes = std::fs::read(&path).unwrap();
+        for b in &mut bytes[200..216] {
+            *b ^= 0xff;
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert!(
+            !is_under_another_key(&path, K1).await.unwrap(),
+            "a damaged first page leaves the rest authentic"
+        );
+        std::fs::write(&path, b"damaged on disk").unwrap();
+        assert!(
+            !is_under_another_key(&path, K1).await.unwrap(),
+            "a file that is not whole pages is damage"
+        );
     }
 
     async fn row_count(path: &Path, key: &str) -> i64 {

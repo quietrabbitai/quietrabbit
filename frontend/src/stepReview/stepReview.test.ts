@@ -12,6 +12,7 @@ import type { ElementDecision } from '../cloudChatAccess/consentDecisions.ts'
 import {
   INITIAL_STATE,
   MAX_AUTO_RESUMES,
+  contextLine,
   errorKeyOf,
   isStepReviewRunId,
   modalPayload,
@@ -45,6 +46,8 @@ const review = (id: string, state: 'ready' | 'needs_resume' = 'ready', run = RUN
   action_id: 'draft',
   state,
   spans: state === 'ready' ? [span('s1')] : [],
+  provider_id: null,
+  provider_name: null,
 })
 
 const decision = (id: string): ElementDecision => ({
@@ -305,3 +308,16 @@ assert.equal(errorKeyOf('anything else'), 'step_review_unavailable')
 }
 
 console.log('stepReview.test.ts: all assertions passed')
+
+// -- OUT-1 (handoff 4 task 10): the review names its provider when it is known -------
+{
+  const t = (key: string, values?: Record<string, string>) =>
+    values ? `${key}:${JSON.stringify(values)}` : key
+  const base = { review_id: 'r', run_id: RUN, action_id: 'a', state: 'ready', spans: [] }
+  assert.equal(
+    contextLine({ ...base, provider_id: 'p', provider_name: 'Example AI' }, t),
+    'stepReview.focusContextNamed:{"provider":"Example AI"}',
+  )
+  assert.equal(contextLine({ ...base, provider_id: 'p', provider_name: null }, t), 'stepReview.focusContext')
+  assert.equal(contextLine({ ...base, provider_id: null, provider_name: '  ' }, t), 'stepReview.focusContext')
+}

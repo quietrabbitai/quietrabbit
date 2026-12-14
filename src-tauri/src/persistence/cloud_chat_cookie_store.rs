@@ -40,6 +40,9 @@ use thiserror::Error;
 pub enum CloudChatCookieStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -102,7 +105,9 @@ fn row_to_stored_cookie(r: &sqlx::sqlite::SqliteRow) -> Result<StoredCookie, sql
 // Path + DB opener
 // ---------------------------------------------------------------------------
 
-fn get_tier3_cookies_db_path(user_id: &str) -> std::path::PathBuf {
+fn get_tier3_cookies_db_path(
+    user_id: &str,
+) -> Result<std::path::PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
     crate::providers::utils::db_path_tier3_cookies(user_id)
 }
 
@@ -113,7 +118,7 @@ async fn open_tier3_cookies_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, CloudChatCookieStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_tier3_cookies_db_path(user_id);
+    let db_path = get_tier3_cookies_db_path(user_id)?;
 
     if !db_path.exists() {
         crate::persistence::migrations::migrate_tier3_cookies_db(user_id, key_hex).await?;

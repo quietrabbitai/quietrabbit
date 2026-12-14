@@ -2,6 +2,7 @@
 
 pub mod abstraction;
 pub mod allowed_answers;
+pub mod canonical_text;
 pub mod coref;
 pub mod errors;
 pub mod fact_identity;

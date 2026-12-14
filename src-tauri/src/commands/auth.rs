@@ -60,12 +60,10 @@ use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
 use crate::auth::lockout::{self, LockKey};
-use crate::auth::registry::{
-    key_hex, GroupKeyRegistry, KeyRegistry, UnlockedGroupKey, UnlockedKey,
-};
+use crate::auth::registry::{key_hex, GroupKeyRegistry, KeyRegistry, UnlockedKey};
 use crate::auth::sharing_keypair;
 use crate::auth::user_store;
-use crate::persistence::{group_key_store, persona_store};
+use crate::persistence::persona_store;
 
 // ---------------------------------------------------------------------------
 // IPC types
@@ -107,6 +105,11 @@ fn refused_attempt(e: lockout::BeginError) -> String {
         lockout::BeginError::NotWritten(detail) => {
             log::warn!("lockout: couldn't write an attempt: {detail}");
             LOGIN_ATTEMPT_NOT_SAVED.to_owned()
+        }
+        // items.id=1047 (R29-4): a busy database is not a disk problem.
+        lockout::BeginError::Busy(detail) => {
+            log::warn!("lockout: the attempt couldn't be written, shared.db was busy: {detail}");
+            LOGIN_ATTEMPT_BUSY.to_owned()
         }
     }
 }
@@ -194,6 +197,9 @@ pub(crate) async fn dummy_derivation(password: &str) -> Result<(), String> {
 /// `login`'s answer when the attempt could not be written down, so the password
 /// was not checked (items.id=1028). The same whatever the password is.
 pub const LOGIN_ATTEMPT_NOT_SAVED: &str = "attempt_not_saved";
+/// items.id=1047 (R29-4): the attempt couldn't be written because shared.db was
+/// busy. The password was not checked; trying again shortly can work.
+pub const LOGIN_ATTEMPT_BUSY: &str = "attempt_busy";
 
 /// `login`'s locked answer: this prefix, then the seconds left.
 pub const LOGIN_ACCOUNT_LOCKED_PREFIX: &str = "account_locked:";
@@ -407,7 +413,11 @@ pub async fn login(
                 Err(format!("couldn't verify credentials: {e}"))
             }
             Ok(dek) => {
+                // items.id=1047 (R29-5): reset while the attempt gate is still
+                // held. After the gate is released another attempt may count a
+                // failure or write a lock, and a later reset would wipe it.
                 attempt.discard(&pool).await;
+                reset_lockout(&pool, &display_name).await;
                 drop(gate);
                 // Idempotent create-or-migrate: a crash between
                 // create_user_with_wrapper() and the file creation in the
@@ -431,7 +441,6 @@ pub async fn login(
                     &pool,
                 )
                 .await?;
-                reset_lockout(&pool, &display_name).await;
                 Ok(())
             }
         }
@@ -504,7 +513,9 @@ async fn login_with_pending_rotation(
     .await
     {
         Ok(unlock) => {
+            // items.id=1047 (R29-5): under the gate, as in login.
             attempt.discard(pool).await;
+            reset_lockout(pool, display_name).await;
             drop(gate);
             let env = RotationEnv::new(
                 pool,
@@ -531,7 +542,6 @@ async fn login_with_pending_rotation(
                         pool,
                     )
                     .await?;
-                    reset_lockout(pool, display_name).await;
                     Ok(())
                 }
                 Ok(ResumeOutcome::RolledBack) => Err(LOGIN_ROTATION_ROLLED_BACK.to_owned()),
@@ -694,23 +704,6 @@ async fn establish_account_dbs(
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-/// Decode a stored group_key_hex value into raw key bytes, or None if it's
-/// malformed (odd length, non-hex characters, or the wrong decoded length).
-/// Local to this module, matching this codebase's established convention of
-/// duplicating this small hex-decode loop per module rather than factoring
-/// out a shared utility (existing independent copies: auth/sharing_keypair.rs,
-/// auth/group_invitations.rs, auth/group_membership.rs, auth/user_store.rs).
-fn hex_decode_group_key(s: &str) -> Option<[u8; kdf::MASTER_KEY_LEN]> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes: Option<Vec<u8>> = (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect();
-    bytes?.try_into().ok()
 }
 
 pub(crate) async fn finish_login(
@@ -972,36 +965,22 @@ async fn install_session(
     let personal_key_hex = key_hex(&data_key);
     if let Some(personas) = &personas {
         for persona_id in personas {
-            match group_key_store::list_group_keys(user_id, persona_id, &personal_key_hex).await {
-                Ok(rows) => {
-                    for row in rows {
-                        let Some(group_key) = hex_decode_group_key(&row.group_key_hex) else {
-                            log::warn!(
-                                "finish_login: malformed group_key_hex for persona={} \
-                                 group={} -- skipping this row",
-                                persona_id,
-                                row.group_id
-                            );
-                            continue;
-                        };
-                        group_key_registry
-                            .replace(
-                                persona_id,
-                                &row.group_id,
-                                UnlockedGroupKey {
-                                    group_id: row.group_id.clone(),
-                                    group_key,
-                                    unlocked_at: now.to_owned(),
-                                },
-                            )
-                            .await;
-                    }
-                }
-                Err(e) => log::warn!(
+            // items.id=635: also settles a group-key rotation that a stop
+            // left half done, by opening each such group.db.
+            if let Err(e) = crate::auth::group_membership::rehydrate_group_keys(
+                user_id,
+                persona_id,
+                &personal_key_hex,
+                group_key_registry,
+                now,
+            )
+            .await
+            {
+                log::warn!(
                     "finish_login: couldn't read group_keys for persona={}: {e} -- \
                      skipping this persona",
                     persona_id
-                ),
+                );
             }
         }
     }
@@ -1373,6 +1352,8 @@ pub async fn get_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::registry::UnlockedGroupKey;
+    use crate::persistence::group_key_store;
     use tauri::Manager;
 
     // Shared across every test module that mutates QR_DATA_ROOT (items.id=
@@ -2369,8 +2350,8 @@ mod tests {
         // Remove every per-account store. The old check opened
         // integration_keys.db and would have reported an I/O-style failure
         // here. The wrap tag needs no file.
-        let ik = crate::providers::utils::db_path_integration_keys(&user_id);
-        let ck = crate::providers::utils::db_path_tier3_cookies(&user_id);
+        let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
+        let ck = crate::providers::utils::db_path_tier3_cookies(&user_id).unwrap();
         for p in [&ik, &ck] {
             for suffix in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
@@ -2451,8 +2432,8 @@ mod tests {
 
         // The state a crash between create_user_with_wrapper() and the
         // first database creation leaves behind: complete rows, no files.
-        let ik = crate::providers::utils::db_path_integration_keys(&user_id);
-        let ck = crate::providers::utils::db_path_tier3_cookies(&user_id);
+        let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
+        let ck = crate::providers::utils::db_path_tier3_cookies(&user_id).unwrap();
         for p in [&ik, &ck] {
             for suffix in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
@@ -2515,7 +2496,8 @@ mod tests {
 
         // A directory where the cookies database file belongs: opening it
         // as a database fails, after integration_keys.db has been created.
-        std::fs::create_dir_all(crate::providers::utils::db_path_tier3_cookies(&user_id)).unwrap();
+        std::fs::create_dir_all(crate::providers::utils::db_path_tier3_cookies(&user_id).unwrap())
+            .unwrap();
 
         let result =
             create_account_atomically(&_env.pool, &user_id, "Alice", &[1u8; 16], &material).await;
@@ -2529,8 +2511,10 @@ mod tests {
         let user_id = uuid::Uuid::new_v4().to_string();
         let material = test_material(&user_id);
 
-        std::fs::create_dir_all(crate::providers::utils::db_path_integration_keys(&user_id))
-            .unwrap();
+        std::fs::create_dir_all(
+            crate::providers::utils::db_path_integration_keys(&user_id).unwrap(),
+        )
+        .unwrap();
 
         let result =
             create_account_atomically(&_env.pool, &user_id, "Alice", &[1u8; 16], &material).await;
@@ -2628,8 +2612,12 @@ mod tests {
         let user_id = registry.with_key(|k| k.user_id.clone()).await.unwrap();
 
         assert!(user_store::has_any_users(&_env.pool).await.unwrap());
-        assert!(crate::providers::utils::db_path_integration_keys(&user_id).exists());
-        assert!(crate::providers::utils::db_path_tier3_cookies(&user_id).exists());
+        assert!(crate::providers::utils::db_path_integration_keys(&user_id)
+            .unwrap()
+            .exists());
+        assert!(crate::providers::utils::db_path_tier3_cookies(&user_id)
+            .unwrap()
+            .exists());
         assert!(user_store::get_key_wrapper_state(&_env.pool, &user_id)
             .await
             .unwrap()
@@ -2646,7 +2634,7 @@ mod tests {
         let user_id = registry.with_key(|k| k.user_id.clone()).await.unwrap();
         registry.clear().await;
 
-        let ik = crate::providers::utils::db_path_integration_keys(&user_id);
+        let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", ik.display()));
         }
@@ -3092,7 +3080,7 @@ mod tests {
         .await
         .expect("outputs.db migration must succeed");
 
-        let db_path = crate::providers::utils::db_path_outputs(&user.id, &persona_id);
+        let db_path = crate::providers::utils::db_path_outputs(&user.id, &persona_id).unwrap();
         let run_id = uuid::Uuid::new_v4().to_string();
         let expired_id = uuid::Uuid::new_v4().to_string();
         {
@@ -3254,7 +3242,7 @@ mod tests {
         use sqlx::ConnectOptions;
 
         crate::providers::utils::connect_options_encrypted(
-            &crate::providers::utils::db_path_outputs(user_id, persona_id),
+            &crate::providers::utils::db_path_outputs(user_id, persona_id).unwrap(),
             &crate::auth::subkeys::test_key_hex(
                 user_id,
                 personal_key_hex,
@@ -3444,7 +3432,8 @@ mod tests {
         use crate::persistence::output_store;
         let output_id = uuid::Uuid::new_v4().to_string();
         let path =
-            crate::persistence::ingest_blob::ingest_blob_path(user_id, persona_id, &output_id, 1);
+            crate::persistence::ingest_blob::ingest_blob_path(user_id, persona_id, &output_id, 1)
+                .unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"x").unwrap();
         let run = output_store::create_ingest_focus_run(user_id, persona_id, key_hex)

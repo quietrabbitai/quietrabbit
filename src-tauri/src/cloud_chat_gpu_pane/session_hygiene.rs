@@ -261,30 +261,38 @@ async fn run_cleanup(app: &tauri::AppHandle, left: &KeyLeft) {
 
     // 1. Site data, while the browsers still exist. The tracker lives on the
     // main thread; only its receiver comes back here.
-    let (sent_tx, sent_rx) = oneshot::channel::<oneshot::Receiver<()>>();
+    // The origins the clear covered come back with it; they are forgotten
+    // only once the clear is confirmed (audit M-13), so an unconfirmed or
+    // unsent clear leaves them listed for the next one.
+    let (sent_tx, sent_rx) = oneshot::channel::<(oneshot::Receiver<()>, Option<Vec<String>>)>();
     let queued = app.run_on_main_thread(move || {
         let (tracker, done) = site_data::Tracker::new();
-        super::pane_host::clear_site_data_all(&tracker);
+        let sent = super::pane_host::clear_site_data_all(&tracker);
         tracker.release();
-        let _ = sent_tx.send(done);
+        let _ = sent_tx.send((done, sent));
     });
+    let mut cleared: Option<Vec<String>> = None;
     if queued.is_ok() {
         let started = tokio::time::Instant::now();
         match tokio::time::timeout(SITE_DATA_TIMEOUT, async {
             match sent_rx.await {
-                Ok(done) => done.await.is_ok(),
-                Err(_) => false,
+                Ok((done, sent)) => done.await.is_ok().then_some(sent).flatten(),
+                Err(_) => None,
             }
         })
         .await
         {
-            Ok(true) => log::info!(
-                "session_hygiene: site data cleared in {:?}",
-                started.elapsed()
-            ),
-            Ok(false) | Err(_) => {
+            Ok(Some(origins)) => {
+                log::info!(
+                    "session_hygiene: site data cleared in {:?}",
+                    started.elapsed()
+                );
+                cleared = Some(origins);
+            }
+            Ok(None) | Err(_) => {
                 log::warn!(
-                    "session_hygiene: site data clear was not confirmed, closing panes anyway"
+                    "session_hygiene: site data clear was not sent or not confirmed, closing \
+                     panes anyway; the origins stay listed for the next clear"
                 )
             }
         }
@@ -297,7 +305,9 @@ async fn run_cleanup(app: &tauri::AppHandle, left: &KeyLeft) {
         log::warn!("session_hygiene: could not reach the main thread to close panes: {e}");
     }
     clear_open();
-    site_data::forget_all();
+    if let Some(origins) = cleared {
+        site_data::forget_origins(&origins);
+    }
 
     // 3. and 4. The jar, twice.
     let first = delete_all_cookies().await;

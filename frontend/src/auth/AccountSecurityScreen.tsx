@@ -13,6 +13,7 @@ import { commands } from '../bindings'
 import { acquireBlockingOverlay } from './blockingOverlay'
 import { ChangePasswordForm } from './ChangePasswordForm'
 import { NewRecoveryPhraseFlow } from './NewRecoveryPhraseFlow'
+import { SavedProviderKeys } from './SavedProviderKeys'
 import type { SignOutNotice } from './rotationErrors'
 import { useDialogFocus } from './useDialogFocus'
 
@@ -25,7 +26,11 @@ export interface AccountSecurityScreenProps {
 export function AccountSecurityScreen({ onClose, onSignOut }: AccountSecurityScreenProps) {
   const { t } = useTranslation()
   const panelRef = useRef<HTMLDialogElement>(null)
-  const [busy, setBusy] = useState(false)
+  // One flag per flow (handoff 4 task 16, G5-4): one flow finishing must not
+  // clear the other's busy state.
+  const [passwordBusy, setPasswordBusy] = useState(false)
+  const [phraseBusy, setPhraseBusy] = useState(false)
+  const busy = passwordBusy || phraseBusy
   const [displayName, setDisplayName] = useState('')
   const [newPhraseOpen, setNewPhraseOpen] = useState(false)
 
@@ -66,7 +71,7 @@ export function AccountSecurityScreen({ onClose, onSignOut }: AccountSecurityScr
 
         <section className="account-security__section">
           <h3 className="account-security__heading">{t('auth.accountSecurity.changePassword.heading')}</h3>
-          <ChangePasswordForm displayName={displayName} onBusyChange={setBusy} onSignOut={onSignOut} />
+          <ChangePasswordForm displayName={displayName} onBusyChange={setPasswordBusy} onSignOut={onSignOut} />
         </section>
 
         <section className="account-security__section">
@@ -74,7 +79,7 @@ export function AccountSecurityScreen({ onClose, onSignOut }: AccountSecurityScr
           {newPhraseOpen ? (
             <NewRecoveryPhraseFlow
               onClose={() => setNewPhraseOpen(false)}
-              onBusyChange={setBusy}
+              onBusyChange={setPhraseBusy}
               onSignOut={onSignOut}
             />
           ) : (
@@ -85,6 +90,11 @@ export function AccountSecurityScreen({ onClose, onSignOut }: AccountSecurityScr
               </button>
             </>
           )}
+        </section>
+
+        <section className="account-security__section">
+          <h3 className="account-security__heading">{t('auth.accountSecurity.providerKeys.heading')}</h3>
+          <SavedProviderKeys busy={busy} />
         </section>
 
         <div className="account-security__footer">

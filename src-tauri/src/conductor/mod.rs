@@ -1,5 +1,7 @@
 // src-tauri/src/conductor/mod.rs
 
+#[cfg(test)]
+mod authorize_tests;
 pub mod block_dispatch;
 pub mod bound_spec;
 pub mod carry_scan;
@@ -51,9 +53,13 @@ pub mod run_plan;
 pub mod run_retention;
 pub mod run_settings;
 pub mod scheduled_sweep;
+#[cfg(test)]
+mod scheduled_sweep_tests;
 pub mod sections;
 pub mod seeding;
 pub mod step_review;
+#[cfg(test)]
+mod step_review_provider_tests;
 pub mod step_treatment;
 pub mod store_op;
 #[cfg(test)]

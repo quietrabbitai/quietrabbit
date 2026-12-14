@@ -381,7 +381,7 @@ mod tests {
             .unwrap();
         assert_eq!(got.folder_path, "/mnt/SENTINEL-GROUP-PATH");
 
-        let db = crate::providers::utils::db_path_integration_keys(CTX.user_id);
+        let db = crate::providers::utils::db_path_integration_keys(CTX.user_id).unwrap();
         let mut raw = std::fs::read(&db).unwrap();
         for sidecar in ["-wal", "-shm"] {
             let mut name = db.clone().into_os_string();

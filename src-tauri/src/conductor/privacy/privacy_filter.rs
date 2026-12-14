@@ -1033,14 +1033,21 @@ impl From<crate::privacy_model::install::FailReason> for PrivacyFilterUnavailabl
     }
 }
 
+/// is_available() for async code (code review COND2-3): the first call loads
+/// the model (about 1.6 GB), so it runs on the blocking pool, never on a
+/// tokio worker. A panicked load counts as unavailable.
+pub async fn is_available_off_executor() -> bool {
+    tokio::task::spawn_blocking(is_available)
+        .await
+        .unwrap_or(false)
+}
+
 /// The status `get_health` and the retry command report. Loading the model
 /// (is_available, first call) runs on the blocking pool, never on the async
 /// executor.
 pub async fn status() -> PrivacyFilterStatus {
     let install = crate::privacy_model::runtime::current_state();
-    let available = tokio::task::spawn_blocking(is_available)
-        .await
-        .unwrap_or(false);
+    let available = is_available_off_executor().await;
     status_from(cfg!(privacy_filter_available), available, install)
 }
 
@@ -1590,6 +1597,46 @@ mod tests {
                 reason: PrivacyFilterUnavailableReason::ModelUnavailable
             }),
             r#"{"kind":"unavailable","reason":"model_unavailable"}"#
+        );
+    }
+
+    /// COND2-3 (items.id=935): the first is_available() call loads the model,
+    /// so nothing outside this module calls or imports it directly. Async code
+    /// asks is_available_off_executor().
+    #[test]
+    fn no_caller_loads_the_model_on_an_async_worker() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src];
+        let mut offenders = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs")
+                    || path.ends_with("conductor/privacy/privacy_filter.rs")
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
+                for (n, line) in code.lines().enumerate() {
+                    let line = line.trim_start();
+                    let direct = line
+                        .match_indices("privacy_filter::is_available")
+                        .any(|(at, m)| !line[at + m.len()..].starts_with("_off_executor"));
+                    if direct && !line.starts_with("//") {
+                        offenders.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "direct calls of the model load:\n{}",
+            offenders.join("\n")
         );
     }
 

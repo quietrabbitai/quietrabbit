@@ -287,6 +287,9 @@ pub(super) struct PaneState {
     /// `Creating`/`Uninitialized` (mirrors why `active_pane` is tracked on
     /// `PaneManager` rather than queried from GTK/CEF state each time).
     zoom_level: f64,
+    /// The pane render handler's generation, retired when the pane closes
+    /// (cache_gate).
+    generation: u64,
 }
 
 /// items.id=234: lifecycle of one popup's CEF browser. Unlike
@@ -335,6 +338,9 @@ pub(super) struct PopupState {
     /// plan, Judgment call 6.5: no page-initiated popup resize support).
     pub(super) rect: PaneRectFraction,
     last_applied_size: Option<(u32, u32)>,
+    /// The popup render handler's generation, retired when the popup closes
+    /// however it closes (cache_gate).
+    generation: u64,
 }
 
 /// One notification `drain_popup_requests`/`drain_popup_events`/
@@ -522,6 +528,7 @@ impl PaneManager {
 
         let (render_handler, browser_size) =
             PaneRenderHandler::new(initial_logical_size, key.clone(), self.app_handle.clone());
+        let generation = render_handler.generation();
 
         // No per-pane RequestContext (items.id=224 resolution,
         // decisions.id=711): CEF's Chrome-runtime ChromeBrowserContext
@@ -584,6 +591,7 @@ impl PaneManager {
                 browser_ready_rx: Some(rx),
                 last_applied_size: None,
                 zoom_level: DEFAULT_ZOOM_LEVEL,
+                generation,
             },
         );
         self.open_pane_count.fetch_add(1, Ordering::Relaxed);
@@ -619,9 +627,7 @@ impl PaneManager {
                 host.close_browser(true as _);
             }
         }
-        crate::cloud_chat_gpu_pane::render::remove_pane_texture(key);
-        crate::cloud_chat_gpu_pane::render::remove_pane_pending_paint(key);
-        crate::cloud_chat_gpu_pane::render::remove_pane_selected_text(key);
+        crate::cloud_chat_gpu_pane::render::forget_pane(key, pane.generation);
         self.open_pane_count.fetch_sub(1, Ordering::Relaxed);
         // force_close_popup above already dropped this pane's own popup, if
         // any -- clear last_focus for either variant keyed to this pane
@@ -645,18 +651,20 @@ impl PaneManager {
     /// global profile, so one pane's browser is enough for all origins,
     /// including those of panes already closed; with no browser up there is
     /// nothing to send it through.
-    fn clear_site_data_all(&self, tracker: &Arc<crate::cloud_chat_gpu_pane::site_data::Tracker>) {
+    fn clear_site_data_all(
+        &self,
+        tracker: &Arc<crate::cloud_chat_gpu_pane::site_data::Tracker>,
+    ) -> Option<Vec<String>> {
         let host = self
             .panes
             .values()
             .find_map(|pane| pane.browser_lifecycle.browser().and_then(|b| b.host()));
         match host {
             Some(host) => {
-                crate::cloud_chat_gpu_pane::site_data::request_clear(
-                    &host,
-                    &crate::cloud_chat_gpu_pane::site_data::all_origins(),
-                    tracker,
-                );
+                let origins = crate::cloud_chat_gpu_pane::site_data::all_origins();
+                crate::cloud_chat_gpu_pane::site_data::warn_if_origins_not_recorded();
+                crate::cloud_chat_gpu_pane::site_data::request_clear(&host, &origins, tracker);
+                Some(origins)
             }
             None => {
                 let leftover = crate::cloud_chat_gpu_pane::site_data::all_origins();
@@ -667,6 +675,7 @@ impl PaneManager {
                         leftover.len()
                     );
                 }
+                None
             }
         }
     }
@@ -927,9 +936,7 @@ impl PaneManager {
             host.send_capture_lost_event();
             host.close_browser(true as _);
         }
-        crate::cloud_chat_gpu_pane::render::remove_popup_texture(key);
-        crate::cloud_chat_gpu_pane::render::remove_popup_pending_paint(key);
-        crate::cloud_chat_gpu_pane::render::remove_popup_selected_text(key);
+        crate::cloud_chat_gpu_pane::render::forget_popup(key, popup.generation);
 
         if let Some(host) = self
             .panes
@@ -979,6 +986,7 @@ impl PaneManager {
                     size: req.size,
                     rect,
                     last_applied_size: None,
+                    generation: req.generation,
                 },
             );
             notifications.push(PopupNotification::Opened {
@@ -1019,13 +1027,7 @@ impl PaneManager {
             self.apply_zoom(&key);
         }
 
-        let mut notifications = Vec::new();
-        for key in closed_keys {
-            self.popups.remove(&key);
-            crate::cloud_chat_gpu_pane::render::remove_popup_texture(&key);
-            notifications.push(PopupNotification::Closed { key });
-        }
-        notifications
+        finish_self_closed_popups(&mut self.popups, closed_keys)
     }
 
     /// items.id=234: drains `PaneLoadHandler::on_load_start`'s navigate-away
@@ -1536,6 +1538,25 @@ fn active_popup_layout<'a>(
         .filter(|(k, _)| Some(*k) == active)
         .map(|(k, rect)| (k.clone(), rect))
         .collect()
+}
+
+/// Forgets every popup that closed itself (`window.close()`, typically at the
+/// end of a sign-in): its state, and everything it left in the caches, the
+/// same as a popup the person closed (PANE-9). Before this, a self-closed
+/// popup's selected text and last paint stayed in memory until the next popup
+/// under the same pane replaced them, past sign-out.
+fn finish_self_closed_popups(
+    popups: &mut HashMap<PaneKey, PopupState>,
+    closed_keys: Vec<PaneKey>,
+) -> Vec<PopupNotification> {
+    let mut notifications = Vec::new();
+    for key in closed_keys {
+        if let Some(popup) = popups.remove(&key) {
+            crate::cloud_chat_gpu_pane::render::forget_popup(&key, popup.generation);
+        }
+        notifications.push(PopupNotification::Closed { key });
+    }
+    notifications
 }
 
 /// Pumps `send_external_begin_frame()` for every open pane and popup
@@ -2283,13 +2304,17 @@ pub fn queue_draw() {
 }
 
 /// Main thread only, like `dispatch`. Sends every open pane's site-data clear
-/// and reports through `tracker` (items.id=622).
-pub fn clear_site_data_all(tracker: &Arc<crate::cloud_chat_gpu_pane::site_data::Tracker>) {
+/// and reports through `tracker` (items.id=622). Returns the origins the clear
+/// was sent for, or `None` when no browser was up to send it through; the
+/// caller forgets them only once `tracker` confirms (audit M-13).
+pub fn clear_site_data_all(
+    tracker: &Arc<crate::cloud_chat_gpu_pane::site_data::Tracker>,
+) -> Option<Vec<String>> {
     HOST.with(|h| {
-        if let Some(host) = h.borrow().as_ref() {
-            host.manager.borrow().clear_site_data_all(tracker);
-        }
-    });
+        h.borrow()
+            .as_ref()
+            .and_then(|host| host.manager.borrow().clear_site_data_all(tracker))
+    })
 }
 
 /// Closes every currently-open pane. Same main-thread-only contract as
@@ -2311,6 +2336,10 @@ pub fn close_all_panes() {
             }
         }
     });
+    // Handoff 4 task 17: each close above forgot its own pane and popup; this
+    // drops anything left over, so no selected text or paint outlives
+    // sign-out.
+    crate::cloud_chat_gpu_pane::render::forget_all_pane_caches();
 }
 
 #[cfg(test)]
@@ -2571,5 +2600,90 @@ mod boundary_tests {
         assert_eq!(drawn(Some(&b)), std::slice::from_ref(&b));
         assert!(drawn(None).is_empty());
         assert!(drawn(Some(&"c".to_string())).is_empty());
+    }
+
+    fn test_popup_state(generation: u64) -> PopupState {
+        let (_tx, events_rx) = std::sync::mpsc::channel();
+        PopupState {
+            lifecycle: PopupLifecycleState::Creating,
+            events_rx,
+            size: Arc::new(Mutex::new(
+                crate::cloud_chat_gpu_pane::render::LogicalSize::default(),
+            )),
+            rect: PaneRectFraction {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            last_applied_size: None,
+            generation,
+        }
+    }
+
+    /// PANE-9: reproduced against the old code first (handoff 4 task 17).
+    #[test]
+    fn a_popup_that_closes_itself_leaves_no_selected_text_or_paint_behind() {
+        use crate::cloud_chat_gpu_pane::{cache_gate, render};
+        let key: PaneKey = "selfclose-test".to_string();
+        let generation = cache_gate::next_generation();
+        // What the popup's handlers had cached while it was open.
+        render::test_cache_popup(&key, generation, "signed-in text the person selected");
+        let mut popups = HashMap::new();
+        popups.insert(key.clone(), test_popup_state(generation));
+
+        let notes = finish_self_closed_popups(&mut popups, vec![key.clone()]);
+
+        assert_eq!(notes.len(), 1);
+        assert!(popups.is_empty());
+        assert_eq!(
+            render::popup_selected_text(&key),
+            None,
+            "selected text outlived the popup"
+        );
+        assert!(
+            !render::test_popup_paint_pending(&key),
+            "a paint outlived the popup"
+        );
+        // A selection or paint CEF delivers after the close is dropped.
+        render::test_cache_popup(&key, generation, "late");
+        assert_eq!(render::popup_selected_text(&key), None);
+        assert!(!render::test_popup_paint_pending(&key));
+        // The next popup under the same pane still works.
+        let next = cache_gate::next_generation();
+        render::test_cache_popup(&key, next, "next popup");
+        assert_eq!(
+            render::popup_selected_text(&key).as_deref(),
+            Some("next popup")
+        );
+        render::forget_popup(&key, next);
+    }
+
+    #[test]
+    fn a_closed_panes_late_selection_is_not_kept() {
+        use crate::cloud_chat_gpu_pane::{cache_gate, render};
+        let key: PaneKey = "pane-close-test".to_string();
+        let generation = cache_gate::next_generation();
+        render::test_cache_pane(&key, generation, "selected in the pane");
+        render::forget_pane(&key, generation);
+        assert_eq!(render::pane_selected_text(&key), None);
+        assert!(!render::test_pane_paint_pending(&key));
+        render::test_cache_pane(&key, generation, "arrived after the close");
+        assert_eq!(render::pane_selected_text(&key), None);
+        assert!(!render::test_pane_paint_pending(&key));
+    }
+
+    #[test]
+    fn forgetting_all_caches_leaves_no_selection_or_paint() {
+        use crate::cloud_chat_gpu_pane::{cache_gate, render};
+        let (pane, popup): (PaneKey, PaneKey) = ("all-pane".into(), "all-popup".into());
+        let generation = cache_gate::next_generation();
+        render::test_cache_pane(&pane, generation, "pane text");
+        render::test_cache_popup(&popup, generation, "popup text");
+        render::forget_all_pane_caches();
+        assert_eq!(render::pane_selected_text(&pane), None);
+        assert_eq!(render::popup_selected_text(&popup), None);
+        assert!(!render::test_pane_paint_pending(&pane));
+        assert!(!render::test_popup_paint_pending(&popup));
     }
 }

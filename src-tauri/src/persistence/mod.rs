@@ -38,6 +38,9 @@ pub mod model_capability_store;
 pub mod output_store;
 pub mod owned_entity_store;
 pub mod pass_artifact_store;
+pub mod path_segment;
+#[cfg(test)]
+mod path_segment_tests;
 pub mod persona_import_alias_store;
 pub mod persona_registry_store;
 pub mod persona_store;

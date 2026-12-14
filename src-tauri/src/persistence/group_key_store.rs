@@ -17,6 +17,15 @@
 //     volatile -- see auth/registry.rs's own module header).
 //   delete_group_key: auth::group_membership::remove_member, alongside its
 //     existing GroupKeyRegistry::clear call.
+//   save_pending_group_key / promote_pending_group_key / get_group_key
+//     (items.id=635): auth::group_membership's two-phase rotation and its
+//     recovery on login.
+//
+// TWO-PHASE ROTATION (items.id=635, personal_013.sql): a rotation first
+// records its new key in pending_group_key_hex next to the key group.db is
+// under now, re-keys group.db, and only then promotes the pending key. The
+// old key is never overwritten before group.db is known to open under the
+// new one, so one of the two stored keys always opens it.
 //
 // UPSERT, not plain INSERT: group_id is the table's PRIMARY KEY, and both
 // write call sites can legitimately retarget the same row -- accept_
@@ -41,6 +50,9 @@ pub struct GroupKeyRow {
     /// The group's name, written when the Persona joined (items.id=661). ''
     /// for a row written before the column existed.
     pub group_display_name: String,
+    /// The new key of a rotation that has not finished (items.id=635), or
+    /// None. See this module's header (TWO-PHASE ROTATION).
+    pub pending_group_key_hex: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -53,7 +65,10 @@ pub struct GroupKeyRow {
 /// `group_display_name` (items.id=661): the group's name, now kept here in the
 /// Persona's encrypted personal.db instead of in the plaintext shared.db
 /// invitation row. `Some` sets it (joining or creating a group), `None` leaves
-/// an existing name as it is (a key rotation changes the key, not the name).
+/// an existing name as it is.
+///
+/// Saving a key outright also clears any pending rotation key for the group
+/// (items.id=635): the caller is stating the key group.db is under.
 pub async fn save_group_key(
     user_id: &str,
     persona_id: &str,
@@ -71,7 +86,8 @@ pub async fn save_group_key(
          ON CONFLICT(group_id) DO UPDATE SET
              group_key_hex = excluded.group_key_hex,
              created_at = excluded.created_at,
-             group_display_name = COALESCE(?, group_display_name)",
+             group_display_name = COALESCE(?, group_display_name),
+             pending_group_key_hex = NULL",
     )
     .bind(group_id)
     .bind(group_key_hex)
@@ -82,6 +98,61 @@ pub async fn save_group_key(
     .await?;
 
     Ok(())
+}
+
+/// Phase one of a rotation (items.id=635): record `new_key_hex` as the
+/// group's pending key, leaving the key group.db is under now in
+/// group_key_hex. Where the group has no row yet, one is written with
+/// `current_key_hex` as its key, so both keys are on record before group.db
+/// is touched. An existing group_key_hex is never changed here.
+pub async fn save_pending_group_key(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    group_id: &str,
+    current_key_hex: &str,
+    new_key_hex: &str,
+    created_at: &str,
+) -> Result<(), PersonalStoreError> {
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+
+    sqlx::query(
+        "INSERT INTO group_keys (group_id, group_key_hex, created_at, pending_group_key_hex)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(group_id) DO UPDATE SET
+             pending_group_key_hex = excluded.pending_group_key_hex",
+    )
+    .bind(group_id)
+    .bind(current_key_hex)
+    .bind(created_at)
+    .bind(new_key_hex)
+    .execute(&mut conn)
+    .await?;
+
+    Ok(())
+}
+
+/// The last phase of a rotation (items.id=635): `new_key_hex` becomes the
+/// group's key and the pending key is cleared. Call only once group.db is
+/// known to open under `new_key_hex` (or does not exist yet).
+pub async fn promote_pending_group_key(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    group_id: &str,
+    new_key_hex: &str,
+    created_at: &str,
+) -> Result<(), PersonalStoreError> {
+    save_group_key(
+        user_id,
+        persona_id,
+        key_hex,
+        group_id,
+        new_key_hex,
+        created_at,
+        None,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -123,21 +194,50 @@ pub async fn list_group_keys(
     let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
 
     let rows = sqlx::query(
-        "SELECT group_id, group_key_hex, created_at, group_display_name FROM group_keys",
+        "SELECT group_id, group_key_hex, created_at, group_display_name, \
+         pending_group_key_hex FROM group_keys",
     )
     .fetch_all(&mut conn)
     .await?;
 
     let mut result = Vec::with_capacity(rows.len());
     for r in rows {
-        result.push(GroupKeyRow {
-            group_id: r.try_get("group_id")?,
-            group_key_hex: r.try_get("group_key_hex")?,
-            created_at: r.try_get("created_at")?,
-            group_display_name: r.try_get("group_display_name")?,
-        });
+        result.push(row_from(&r)?);
     }
     Ok(result)
+}
+
+/// One group's durable key row for `persona_id`, if any (items.id=635).
+pub async fn get_group_key(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    group_id: &str,
+) -> Result<Option<GroupKeyRow>, PersonalStoreError> {
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+
+    let row = sqlx::query(
+        "SELECT group_id, group_key_hex, created_at, group_display_name, \
+         pending_group_key_hex FROM group_keys WHERE group_id = ?",
+    )
+    .bind(group_id)
+    .fetch_optional(&mut conn)
+    .await?;
+
+    Ok(match row {
+        Some(r) => Some(row_from(&r)?),
+        None => None,
+    })
+}
+
+fn row_from(r: &sqlx::sqlite::SqliteRow) -> Result<GroupKeyRow, sqlx::Error> {
+    Ok(GroupKeyRow {
+        group_id: r.try_get("group_id")?,
+        group_key_hex: r.try_get("group_key_hex")?,
+        created_at: r.try_get("created_at")?,
+        group_display_name: r.try_get("group_display_name")?,
+        pending_group_key_hex: r.try_get("pending_group_key_hex")?,
+    })
 }
 
 // ---------------------------------------------------------------------------

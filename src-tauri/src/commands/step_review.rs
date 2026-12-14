@@ -131,9 +131,24 @@ pub(crate) async fn get_pending_step_review_for_session(
     let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
         .await
         .map_err(|e| unavailable("open outputs.db", e))?;
-    step_review::pending_view(&mut conn, run_id)
+    let mut view = step_review::pending_view(&mut conn, run_id)
         .await
-        .map_err(|e| unavailable("read pending review", e))
+        .map_err(|e| unavailable("read pending review", e))?;
+    if let Some(v) = view.as_mut() {
+        name_provider(pool, v).await;
+    }
+    Ok(view)
+}
+
+/// OUT-1 (handoff 4 task 10): the provider's display name, so the review names who
+/// the request goes to. A provider row that cannot be read leaves it unnamed.
+async fn name_provider(pool: &sqlx::SqlitePool, view: &mut PendingStepReview) {
+    let Some(id) = view.provider_id.as_deref() else {
+        return;
+    };
+    if let Ok(Some(p)) = crate::persistence::provider_store::get_provider(pool, id).await {
+        view.provider_name = Some(p.display_name);
+    }
 }
 
 #[tauri::command]
@@ -158,9 +173,13 @@ pub(crate) async fn list_pending_step_reviews_for_session(
     let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
         .await
         .map_err(|e| unavailable("open outputs.db", e))?;
-    step_review::pending_views(&mut conn)
+    let mut views = step_review::pending_views(&mut conn)
         .await
-        .map_err(|e| unavailable("list pending reviews", e))
+        .map_err(|e| unavailable("list pending reviews", e))?;
+    for v in &mut views {
+        name_provider(pool, v).await;
+    }
+    Ok(views)
 }
 
 #[tauri::command]
@@ -412,6 +431,49 @@ mod tests {
         let view = get(&e, &e.persona, &run).await.unwrap().unwrap();
         assert_eq!(view.state, STATE_NEEDS_RESUME);
         assert!(view.spans.is_empty(), "no text without the held spans");
+    }
+
+    /// OUT-1 (handoff 4 task 10): the pending review names its provider, by the
+    /// display name in shared.db, in both reads; a provider id with no row stays
+    /// unnamed.
+    #[tokio::test]
+    async fn the_pending_review_names_its_provider() {
+        let e = env().await;
+        let (pid, name): (String, String) =
+            sqlx::query_as("SELECT id, display_name FROM providers ORDER BY id LIMIT 1")
+                .fetch_one(&e.pool)
+                .await
+                .unwrap();
+        for (provider, expected) in [(pid.as_str(), Some(name.as_str())), ("no-such", None)] {
+            let run = uuid::Uuid::new_v4().to_string();
+            run_row(&e, &run).await;
+            let mut c = conn(&e).await;
+            store::insert_review(
+                &mut c,
+                &store::NewReview {
+                    focus_run_id: &run,
+                    action_id: "draft",
+                    prompt_sha: &step_review::sha256_hex(PROMPT),
+                    prompt_len: PROMPT.len(),
+                    spans: &store::StoredSpans::default(),
+                    counts: store::Counts::default(),
+                    outcome: ReviewOutcome::Pending,
+                    reason: None,
+                    outbound_sha: None,
+                    outbound_len: None,
+                    provider_id: Some(provider),
+                },
+            )
+            .await
+            .unwrap();
+            drop(c);
+            let view = get(&e, &e.persona, &run).await.unwrap().unwrap();
+            assert_eq!(view.provider_id.as_deref(), Some(provider));
+            assert_eq!(view.provider_name.as_deref(), expected);
+            let listed = list(&e, &e.persona).await.unwrap();
+            let row = listed.iter().find(|v| v.run_id == run).unwrap();
+            assert_eq!(row.provider_name.as_deref(), expected);
+        }
     }
 
     async fn list(e: &Env, persona: &str) -> Result<Vec<PendingStepReview>, String> {

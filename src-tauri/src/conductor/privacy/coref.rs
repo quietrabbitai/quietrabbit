@@ -127,6 +127,36 @@ pub fn resolve_within_conversation(
         .map(|(_, mention)| mention.fact_key.clone())
 }
 
+/// M-8 (handoff 4 task 10): whether two mention texts are the same value,
+/// as opposed to two mentions that coreference merged ("John Smith" and "Mary
+/// Smith" share a head word; "12 Main Street" and "40 Oak Street" do too).
+/// Compares the NFC form, case-folded, with runs of whitespace collapsed.
+pub fn same_value(a: &str, b: &str) -> bool {
+    fn canon(t: &str) -> String {
+        crate::conductor::privacy::canonical_text::nfc(t)
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    canon(a) == canon(b)
+}
+
+/// Like [`resolve_within_conversation`], and also says whether some earlier
+/// mention with that fact key has the same value as `new_span_text`
+/// ([`same_value`]). `Some((key, false))` is a merge of different texts.
+pub fn resolve_within_conversation_checked(
+    prior_mentions: &[PfFactMention],
+    new_category: &str,
+    new_span_text: &str,
+) -> Option<(String, bool)> {
+    let key = resolve_within_conversation(prior_mentions, new_category, new_span_text)?;
+    let same = prior_mentions
+        .iter()
+        .any(|m| m.fact_key == key && same_value(&m.original_text, new_span_text));
+    Some((key, same))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +204,27 @@ mod tests {
         assert_eq!(
             resolve_within_conversation(&prior, "private_person", "he"),
             Some("fact-1".to_owned())
+        );
+    }
+
+    /// M-8: the default sieves merge a shared surname and a shared street
+    /// word. The checked resolver reports these as different values.
+    #[test]
+    fn shared_surname_and_street_word_merge_but_are_not_the_same_value() {
+        let prior = vec![mention("private_person", "fact-1", "John Smith")];
+        assert_eq!(
+            resolve_within_conversation_checked(&prior, "private_person", "Mary Smith"),
+            Some(("fact-1".to_owned(), false))
+        );
+        let prior = vec![mention("private_address", "fact-2", "12 Main Street")];
+        assert_eq!(
+            resolve_within_conversation_checked(&prior, "private_address", "40 Oak Street"),
+            Some(("fact-2".to_owned(), false))
+        );
+        let prior = vec![mention("private_person", "fact-1", "John Smith")];
+        assert_eq!(
+            resolve_within_conversation_checked(&prior, "private_person", "JOHN\tSmith"),
+            Some(("fact-1".to_owned(), true))
         );
     }
 

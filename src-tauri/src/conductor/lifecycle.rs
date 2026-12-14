@@ -119,6 +119,9 @@ use crate::providers::utils::{connect_options_encrypted, db_path_outputs, now};
 pub enum LifecycleError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -1758,7 +1761,7 @@ async fn open_outputs_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, LifecycleError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let path = db_path_outputs(user_id, persona_id);
+    let path = db_path_outputs(user_id, persona_id)?;
 
     if !path.exists() {
         crate::persistence::migrations::migrate_outputs_db(user_id, persona_id, key_hex)
@@ -3615,6 +3618,9 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             {
                 if let Err(e) = self.write_checkpoint(&step.action_id).await {
                     log::warn!("lifecycle: periodic checkpoint write failed: {e}");
+                    // items.id=1047 (R29-F2): the parking snapshot is still the
+                    // latest one, so the next completed step tries again.
+                    self.checkpoint_resumed_step = resumed_step_done;
                 }
                 checkpoint_counter = 0;
             }
@@ -6037,7 +6043,11 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
                 resume_at_step,
             );
             run.promotion_review_pending = review_pending.then(|| action_id.clone());
-            run.checkpoint_resumed_step = resume_at_step;
+            // items.id=1047 (R29-F1): every resume from a parking snapshot,
+            // AT the parked step or after a recorded one (a consent park),
+            // checkpoints at the next completed step, so that the parking
+            // snapshot stops being the latest one.
+            run.checkpoint_resumed_step = parked;
             (task_track, shared_state, resume_at)
         }
         None => (TaskTrack::new(), SharedStateTrack::new(), 0),
@@ -9901,6 +9911,56 @@ mod tests {
         assert_eq!(parked, None, "a snapshot of a running run");
     }
 
+    /// items.id=1047 R29-F2: when the at-once checkpoint of a resumed parked
+    /// step cannot be written, the request is kept, so the step after it tries
+    /// again instead of leaving the parking snapshot the latest until the next
+    /// periodic one.
+    #[tokio::test]
+    async fn a_failed_checkpoint_of_a_resumed_parked_step_is_tried_again() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let saved_every = std::env::var("QR_CHECKPOINT_EVERY_N_STEPS").ok();
+        std::env::remove_var("QR_CHECKPOINT_EVERY_N_STEPS");
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let mut run =
+            rehydrate_after_checkpoint("awaiting_user", CheckpointPark::AwaitingUser).await;
+        assert!(run.checkpoint_resumed_step, "resumed AT the parked step");
+        {
+            let mut conn = open_outputs_db(&run.user_id, &run.persona_id, RESUME_TEST_KEY_HEX)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER block_snapshots BEFORE INSERT ON focus_run_snapshots
+                 BEGIN SELECT RAISE(FAIL, 'blocked'); END",
+            )
+            .execute(&mut conn)
+            .await
+            .expect("trigger");
+        }
+        let mut def = single_tier3_step_focus_def();
+        def.steps = vec![hand_built_cb06_step()];
+        run.focus_def = Some(def);
+        run.task_track
+            .as_mut()
+            .unwrap()
+            .add_step(draft_step("the assessed draft"));
+        run.execute().await.expect("execute must not error");
+        let kept = run.checkpoint_resumed_step;
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+        if let Some(v) = saved_every {
+            std::env::set_var("QR_CHECKPOINT_EVERY_N_STEPS", v);
+        }
+
+        assert!(kept, "the failed at-once checkpoint is asked for again");
+    }
+
     /// COND1-1 (and the consequence of COND1-2 part b): a run whose status says
     /// awaiting_user but whose latest snapshot is a periodic one (written AFTER "draft"
     /// completed, the parking write having failed) must resume AFTER "draft", not run
@@ -10126,6 +10186,9 @@ mod tests {
             "the consent park came after \"draft\" ran: resume AFTER it"
         );
         assert_eq!(run.task_track.as_ref().unwrap().steps().len(), 1);
+        // items.id=1047 R29-F1: the first step that completes after the review
+        // is checkpointed at once, so the parking snapshot stops being the latest.
+        assert!(run.checkpoint_resumed_step);
 
         let result = run
             .resume_execution()

@@ -112,6 +112,9 @@ fn phone_pattern() -> &'static Regex {
 pub enum PersonalStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -136,13 +139,11 @@ pub enum PersonalStoreError {
 // Path helper
 // ---------------------------------------------------------------------------
 
-fn get_personal_db_path(user_id: &str, persona_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("personal.db")
+fn get_personal_db_path(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("personal.db"))
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +169,7 @@ pub(crate) async fn open_personal_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, PersonalStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_personal_db_path(user_id, persona_id);
+    let db_path = get_personal_db_path(user_id, persona_id)?;
 
     // BUG FOUND + FIXED (items.id=389, same class as items.id=384 slice 7's
     // message_store.rs fix): this used to be `if !db_path.exists()`, which
@@ -1744,7 +1745,7 @@ mod tests {
         std::env::set_var("QR_DATA_ROOT", tempdir.path());
         let user_id = "test-user";
         let persona_id = "test-persona";
-        let db_path = get_personal_db_path(user_id, persona_id);
+        let db_path = get_personal_db_path(user_id, persona_id).unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap())
             .expect("failed to create parent dirs for test db");
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
@@ -1802,7 +1803,7 @@ mod tests {
         let created = open_personal_db(user_id, persona_id, key_hex)
             .await
             .map(drop);
-        let db_path = get_personal_db_path(user_id, persona_id);
+        let db_path = get_personal_db_path(user_id, persona_id).unwrap();
 
         async fn readable(path: &std::path::Path, key: &str) -> bool {
             let Ok(mut conn) = SqliteConnectOptions::new()
@@ -1863,7 +1864,7 @@ mod tests {
         let persona_id = "self-heal-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
-        let db_path = get_personal_db_path(user_id, persona_id);
+        let db_path = get_personal_db_path(user_id, persona_id).unwrap();
         assert!(
             !db_path.exists(),
             "test setup must start with no db file -- that's the fresh-persona case under test"
@@ -1921,7 +1922,7 @@ mod tests {
         let user_id = "stale-v1-user";
         let persona_id = "stale-v1-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
-        let db_path = get_personal_db_path(user_id, persona_id);
+        let db_path = get_personal_db_path(user_id, persona_id).unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap())
             .expect("failed to create parent dirs for test db");
 

@@ -29,6 +29,9 @@ use crate::persistence::entity_store::Entity;
 pub enum ViewCacheStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -88,13 +91,11 @@ fn row_to_meta(r: &sqlx::sqlite::SqliteRow) -> Result<ViewCacheMeta, ViewCacheSt
 // DB opener
 // ---------------------------------------------------------------------------
 
-fn get_view_cache_db_path(user_id: &str, share_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("persona_view_shares")
-        .join(share_id)
-        .join("view_cache.db")
+fn get_view_cache_db_path(
+    user_id: &str,
+    share_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::view_share_dir(user_id, share_id)?.join("view_cache.db"))
 }
 
 /// Open view_cache.db with SQLCipher key, migrating on first open -- same
@@ -107,7 +108,7 @@ pub(crate) async fn open_view_cache_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, ViewCacheStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_view_cache_db_path(user_id, share_id);
+    let db_path = get_view_cache_db_path(user_id, share_id)?;
 
     if !db_path.exists() {
         crate::persistence::migrations::migrate_view_cache_db(user_id, share_id, key_hex).await?;

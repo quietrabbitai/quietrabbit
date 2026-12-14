@@ -45,6 +45,7 @@ use cef::*;
 use cef::ImplContextMenuParams;
 use wgpu::util::DeviceExt;
 
+use crate::cloud_chat_gpu_pane::cache_gate::GatedCache;
 use crate::cloud_chat_gpu_pane::linux::gl_target::{
     capture_accelerated_paint, DupedAcceleratedPaintInfo,
 };
@@ -177,13 +178,13 @@ impl Compositor {
         // stash the next frame, so a slow import would leave it blocked
         // for the whole drain, not just a moment -- collecting first keeps
         // the lock held only as long as it takes to drain the map.
-        let pending_panes: Vec<_> = lock_recover(&PANE_PENDING_PAINT).drain().collect();
+        let pending_panes = PANE_PENDING_PAINT.take_all();
         for (key, paint) in pending_panes {
             if let Some(resolved) = resolve_bind_group(&self.device, &self.queue, paint) {
                 PANE_TEXTURES.lock().unwrap().insert(key, resolved);
             }
         }
-        let pending_popups: Vec<_> = lock_recover(&POPUP_PENDING_PAINT).drain().collect();
+        let pending_popups = POPUP_PENDING_PAINT.take_all();
         for (key, paint) in pending_popups {
             if let Some(resolved) = resolve_bind_group(&self.device, &self.queue, paint) {
                 POPUP_TEXTURES.lock().unwrap().insert(key, resolved);
@@ -367,7 +368,7 @@ static PANE_TEXTURES: LazyLock<Mutex<HashMap<PaneKey, PaneTextureEntry>>> =
 /// render() only ever reads its own key), but removing eagerly costs
 /// nothing and closes off the failure mode by construction rather than by
 /// argument.
-pub fn remove_pane_texture(key: &PaneKey) {
+fn remove_pane_texture(key: &PaneKey) {
     PANE_TEXTURES.lock().unwrap().remove(key);
 }
 
@@ -380,7 +381,7 @@ static POPUP_TEXTURES: LazyLock<Mutex<HashMap<PaneKey, PaneTextureEntry>>> =
 
 /// Mirrors `remove_pane_texture` -- must be called as part of a popup's own
 /// teardown (`pane_host.rs`'s `force_close_popup`).
-pub fn remove_popup_texture(key: &PaneKey) {
+fn remove_popup_texture(key: &PaneKey) {
     POPUP_TEXTURES.lock().unwrap().remove(key);
 }
 
@@ -512,8 +513,9 @@ fn resolve_bind_group(
 /// Mirrors `PANE_TEXTURES`'s own doc: a plain (not `thread_local!`) static
 /// so CEF's UI thread (writer) and the main/GTK thread (reader, via
 /// `RenderState::render()`) observe the same map.
-static PANE_PENDING_PAINT: LazyLock<Mutex<HashMap<PaneKey, PendingPaint>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+///
+/// Gated (cache_gate): a paint from a pane already closed is dropped.
+static PANE_PENDING_PAINT: LazyLock<GatedCache<PendingPaint>> = LazyLock::new(GatedCache::new);
 
 /// items.id=369: the OS clipboard has no route into a windowless/OSR CEF
 /// pane on Wayland -- `wl_data_device.set_selection` requires the serial of
@@ -526,20 +528,14 @@ static PANE_PENDING_PAINT: LazyLock<Mutex<HashMap<PaneKey, PendingPaint>>> =
 /// QR's own already-working native clipboard path (a real, focused GTK/
 /// Tauri surface, unlike the pane). Same plain-static/writer-thread-vs-
 /// reader-thread shape as `PANE_PENDING_PAINT` above.
-static PANE_SELECTED_TEXT: LazyLock<Mutex<HashMap<PaneKey, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+///
+/// Gated (cache_gate): a selection reported by a pane already closed is
+/// dropped, so it cannot be copied from the next pane under the same key.
+static PANE_SELECTED_TEXT: LazyLock<GatedCache<String>> = LazyLock::new(GatedCache::new);
 
 /// Read by `pane_host.rs`'s `KeyEvent` dispatch on Ctrl+C/Ctrl+X.
 pub fn pane_selected_text(key: &PaneKey) -> Option<String> {
-    lock_recover(&PANE_SELECTED_TEXT).get(key).cloned()
-}
-
-/// Mirrors `remove_pane_pending_paint` -- must be called as part of a
-/// pane's own teardown (`pane_host.rs`'s `close_pane`), so a later reopen of
-/// the same `PaneKey` doesn't inherit a stale selection from the pane that
-/// used to hold it.
-pub fn remove_pane_selected_text(key: &PaneKey) {
-    lock_recover(&PANE_SELECTED_TEXT).remove(key);
+    PANE_SELECTED_TEXT.get(key)
 }
 
 /// items.id=379: mirrors `PANE_SELECTED_TEXT` exactly, but for an open
@@ -549,40 +545,93 @@ pub fn remove_pane_selected_text(key: &PaneKey) {
 /// (Wayland-safe) way a pane's own selection already does -- see
 /// `PaneContextMenuHandler`'s own doc for why CEF's internal clipboard
 /// write can't be trusted here.
-static POPUP_SELECTED_TEXT: LazyLock<Mutex<HashMap<PaneKey, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static POPUP_SELECTED_TEXT: LazyLock<GatedCache<String>> = LazyLock::new(GatedCache::new);
 
 /// Read by `pane_host.rs`'s context-menu Copy/Cut handling.
 pub fn popup_selected_text(key: &PaneKey) -> Option<String> {
-    lock_recover(&POPUP_SELECTED_TEXT).get(key).cloned()
-}
-
-/// Mirrors `remove_pane_selected_text` -- must be called as part of a
-/// popup's own teardown (`pane_host.rs`'s `force_close_popup`).
-pub fn remove_popup_selected_text(key: &PaneKey) {
-    lock_recover(&POPUP_SELECTED_TEXT).remove(key);
+    POPUP_SELECTED_TEXT.get(key)
 }
 
 /// Mirrors `POPUP_TEXTURES`'s own doc: keyed by the *parent* pane's
 /// `PaneKey`, same as `POPUP_TEXTURES` itself.
-static POPUP_PENDING_PAINT: LazyLock<Mutex<HashMap<PaneKey, PendingPaint>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static POPUP_PENDING_PAINT: LazyLock<GatedCache<PendingPaint>> = LazyLock::new(GatedCache::new);
 
-/// Drops a closed pane's not-yet-drained capture, if any -- must be called
-/// as part of that pane's teardown (`pane_host.rs`'s `close_pane`),
-/// alongside `remove_pane_texture`. `PendingPaint::Drop` closes any owned
-/// fds; without this call they'd sit in the map, undrained (the pane no
-/// longer has a live entry in `layout` for `render()`'s dirty-tracking to
-/// pick up), until process exit.
-pub fn remove_pane_pending_paint(key: &PaneKey) {
-    lock_recover(&PANE_PENDING_PAINT).remove(key);
+/// Everything a closed pane leaves in the caches: its texture, its
+/// not-yet-drawn paint (`PendingPaint::Drop` closes any owned fds) and its
+/// selected text. Retires `generation`, the pane's render handler, so a paint
+/// or selection CEF delivers after the close cannot repopulate them and be
+/// shown or copied in the next pane opened under the same key (cache_gate).
+/// Called from `pane_host.rs`'s `close_pane`.
+pub fn forget_pane(key: &PaneKey, generation: u64) {
+    remove_pane_texture(key);
+    PANE_PENDING_PAINT.retire(key, generation);
+    PANE_SELECTED_TEXT.retire(key, generation);
 }
 
-/// Mirrors `remove_pane_pending_paint` -- must be called as part of a
-/// popup's own teardown (`pane_host.rs`'s `force_close_popup`), alongside
-/// `remove_popup_texture`.
-pub fn remove_popup_pending_paint(key: &PaneKey) {
-    lock_recover(&POPUP_PENDING_PAINT).remove(key);
+/// The same for a popup, keyed by its parent pane, however it closed: the
+/// person's close, its parent closing or navigating away, a second popup
+/// replacing it, or the popup closing itself (`window.close()` after a
+/// sign-in). Called from `pane_host.rs`.
+pub fn forget_popup(key: &PaneKey, generation: u64) {
+    remove_popup_texture(key);
+    POPUP_PENDING_PAINT.retire(key, generation);
+    POPUP_SELECTED_TEXT.retire(key, generation);
+}
+
+/// Drops every pane's and popup's not-yet-drawn paint and selected text, and
+/// their textures. Called after every pane has been closed at once (sign-out
+/// and app exit), as a backstop to the per-pane `forget_pane`.
+pub fn forget_all_pane_caches() {
+    PANE_PENDING_PAINT.clear_all();
+    POPUP_PENDING_PAINT.clear_all();
+    PANE_SELECTED_TEXT.clear_all();
+    POPUP_SELECTED_TEXT.clear_all();
+    lock_recover(&PANE_TEXTURES).clear();
+    lock_recover(&POPUP_TEXTURES).clear();
+}
+
+#[cfg(test)]
+pub fn test_cache_popup(key: &PaneKey, generation: u64, text: &str) {
+    POPUP_SELECTED_TEXT.put(key, generation, text.to_owned());
+    POPUP_PENDING_PAINT.put(
+        key,
+        generation,
+        PendingPaint::Software {
+            pixels: vec![0; 4],
+            width: 1,
+            height: 1,
+        },
+    );
+}
+
+#[cfg(test)]
+pub fn test_cache_pane(key: &PaneKey, generation: u64, text: &str) {
+    PANE_SELECTED_TEXT.put(key, generation, text.to_owned());
+    PANE_PENDING_PAINT.put(
+        key,
+        generation,
+        PendingPaint::Software {
+            pixels: vec![0; 4],
+            width: 1,
+            height: 1,
+        },
+    );
+}
+
+#[cfg(test)]
+pub fn test_popup_paint_pending(key: &PaneKey) -> bool {
+    POPUP_PENDING_PAINT.contains(key)
+}
+
+#[cfg(test)]
+pub fn test_pane_paint_pending(key: &PaneKey) -> bool {
+    PANE_PENDING_PAINT.contains(key)
+}
+
+/// The host of a CEF-supplied page address, for a log line: never its path,
+/// query or fragment (handoff 4 task 17, audit L-11, items.id=1025).
+fn logged_host(address: Option<&CefString>) -> String {
+    address.map_or_else(|| "-".to_owned(), |a| log_host(&a.to_string()))
 }
 
 /// Replaces `winit::dpi::LogicalSize<f32>` (winit dropped from `cloud_chat_gpu_pane`
@@ -660,6 +709,9 @@ pub struct PopupRequested {
     pub events_rx: std::sync::mpsc::Receiver<PopupLifecycleEvent>,
     pub size: Arc<Mutex<LogicalSize>>,
     pub features: PopupFeatureInts,
+    /// The popup render handler's generation, retired when the popup closes
+    /// (cache_gate).
+    pub generation: u64,
 }
 
 /// CEF `RenderHandler` implementation: receives paint callbacks and imports
@@ -678,6 +730,9 @@ pub struct PaneRenderHandler {
     /// UI thread) write into. See PaneKey docs (cloud_chat_gpu_pane::mod) -- this is
     /// the provider ID the pane this handler belongs to was opened for.
     pane_key: PaneKey,
+    /// This handler's generation (cache_gate): its writes are dropped once
+    /// `forget_pane` retires it.
+    generation: u64,
     /// items.id=334: needed for `request_redraw` -- see its own doc.
     app_handle: tauri::AppHandle,
 }
@@ -694,10 +749,16 @@ impl PaneRenderHandler {
                 size_check: Arc::default(),
                 size: size.clone(),
                 pane_key,
+                generation: super::cache_gate::next_generation(),
                 app_handle,
             },
             size,
         )
+    }
+
+    /// The generation `close_pane` retires (cache_gate).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -771,8 +832,7 @@ wrap_render_handler! {
                 return;
             };
             let pending = PendingPaint::Accelerated { info };
-            lock_recover(&PANE_PENDING_PAINT)
-                .insert(self.handler.pane_key.clone(), pending);
+            PANE_PENDING_PAINT.put(&self.handler.pane_key, self.handler.generation, pending);
             request_redraw(&self.handler.app_handle);
         }
 
@@ -813,8 +873,7 @@ wrap_render_handler! {
                 width: width as u32,
                 height: height as u32,
             };
-            lock_recover(&PANE_PENDING_PAINT)
-                .insert(self.handler.pane_key.clone(), pending);
+            PANE_PENDING_PAINT.put(&self.handler.pane_key, self.handler.generation, pending);
             request_redraw(&self.handler.app_handle);
         }
 
@@ -832,8 +891,7 @@ wrap_render_handler! {
             _selected_range: Option<&Range>,
         ) {
             let text = selected_text.map(|s| s.to_string()).unwrap_or_default();
-            lock_recover(&PANE_SELECTED_TEXT)
-                .insert(self.handler.pane_key.clone(), text);
+            PANE_SELECTED_TEXT.put(&self.handler.pane_key, self.handler.generation, text);
         }
     }
 }
@@ -875,6 +933,9 @@ pub struct PopupRenderHandler {
     /// ref-counting clones it) but every clone must observe the same
     /// "already sent" state.
     captured: Arc<AtomicBool>,
+    /// This handler's generation (cache_gate), carried to `pane_host` in
+    /// `PopupRequested` and retired by `forget_popup`.
+    generation: u64,
     /// items.id=334: needed for `request_redraw` -- see its own doc.
     app_handle: tauri::AppHandle,
 }
@@ -894,10 +955,16 @@ impl PopupRenderHandler {
                 pane_key,
                 events_tx,
                 captured: Arc::new(AtomicBool::new(false)),
+                generation: super::cache_gate::next_generation(),
                 app_handle,
             },
             size,
         )
+    }
+
+    /// The generation `forget_popup` retires (cache_gate).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn maybe_capture(&self, browser: &Option<&mut Browser>) {
@@ -972,8 +1039,7 @@ wrap_render_handler! {
                 return;
             };
             let pending = PendingPaint::Accelerated { info };
-            lock_recover(&POPUP_PENDING_PAINT)
-                .insert(self.handler.pane_key.clone(), pending);
+            POPUP_PENDING_PAINT.put(&self.handler.pane_key, self.handler.generation, pending);
             request_redraw(&self.handler.app_handle);
         }
 
@@ -1007,8 +1073,7 @@ wrap_render_handler! {
                 width: width as u32,
                 height: height as u32,
             };
-            lock_recover(&POPUP_PENDING_PAINT)
-                .insert(self.handler.pane_key.clone(), pending);
+            POPUP_PENDING_PAINT.put(&self.handler.pane_key, self.handler.generation, pending);
             request_redraw(&self.handler.app_handle);
         }
 
@@ -1022,8 +1087,7 @@ wrap_render_handler! {
             _selected_range: Option<&Range>,
         ) {
             let text = selected_text.map(|s| s.to_string()).unwrap_or_default();
-            lock_recover(&POPUP_SELECTED_TEXT)
-                .insert(self.handler.pane_key.clone(), text);
+            POPUP_SELECTED_TEXT.put(&self.handler.pane_key, self.handler.generation, text);
         }
     }
 }
@@ -1073,6 +1137,7 @@ wrap_client! {
         load_handler: LoadHandler,
         context_menu_handler: ContextMenuHandler,
         request_handler: RequestHandler,
+        display_handler: DisplayHandler,
     }
 
     impl Client {
@@ -1095,6 +1160,11 @@ wrap_client! {
 
         fn context_menu_handler(&self) -> Option<cef::ContextMenuHandler> {
             Some(self.context_menu_handler.clone())
+        }
+
+        // Handoff 4 task 17 (audit M-14): swallows the page's console output.
+        fn display_handler(&self) -> Option<cef::DisplayHandler> {
+            Some(self.display_handler.clone())
         }
     }
 }
@@ -1128,6 +1198,7 @@ impl ClientBuilder {
                 context_menu_tx,
             )),
             RequestHandlerBuilder::build(nav, true),
+            ConsoleSilencer::new(),
         )
     }
 }
@@ -1146,6 +1217,7 @@ wrap_client! {
         load_handler: LoadHandler,
         context_menu_handler: ContextMenuHandler,
         request_handler: RequestHandler,
+        display_handler: DisplayHandler,
     }
 
     impl Client {
@@ -1171,6 +1243,11 @@ wrap_client! {
         fn context_menu_handler(&self) -> Option<cef::ContextMenuHandler> {
             Some(self.context_menu_handler.clone())
         }
+
+        // Handoff 4 task 17 (audit M-14): swallows the page's console output.
+        fn display_handler(&self) -> Option<cef::DisplayHandler> {
+            Some(self.display_handler.clone())
+        }
     }
 }
 
@@ -1195,7 +1272,31 @@ impl PopupClientBuilder {
                 context_menu_tx,
             )),
             RequestHandlerBuilder::build(nav, false),
+            ConsoleSilencer::new(),
         )
+    }
+}
+
+// Handoff 4 task 17 (audit M-14): a provider page's console messages can
+// hold page text (prompts, replies, account details). Without a handler CEF
+// writes them to its log, which reaches stderr and from there the system
+// journal, or a debug.log beside the executable. Returning true stops CEF
+// from writing them anywhere; nothing in Quiet Rabbit reads them. A plain
+// comment for the same reason as `PopupClientBuilder`'s.
+wrap_display_handler! {
+    pub(crate) struct ConsoleSilencer;
+
+    impl DisplayHandler {
+        fn on_console_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            _level: LogSeverity,
+            _message: Option<&CefString>,
+            _source: Option<&CefString>,
+            _line: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            true as _
+        }
     }
 }
 
@@ -1501,10 +1602,12 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            // Host only: a sign-in popup's address carries OAuth state
+            // (handoff 4 task 17, audit L-11).
             log::info!(
-                "cloud_chat_gpu_pane::render: on_before_popup fired for pane={} target_url={:?}",
+                "cloud_chat_gpu_pane::render: on_before_popup fired for pane={} host={}",
                 self.handler.pane_key,
-                target_url.map(|u| u.to_string()),
+                logged_host(target_url),
             );
 
             // items.id=873 rule 3: a new tab from a user click goes to the system
@@ -1564,6 +1667,7 @@ wrap_life_span_handler! {
                 self.handler.app_handle.clone(),
             );
 
+            let generation = render_handler.generation();
             if let Some(client_slot) = client {
                 *client_slot = Some(PopupClientBuilder::build(
                     render_handler,
@@ -1580,6 +1684,7 @@ wrap_life_span_handler! {
                 events_rx,
                 size,
                 features,
+                generation,
             });
 
             0
@@ -1753,8 +1858,9 @@ wrap_load_handler! {
             failed_url: Option<&cef::CefString>,
         ) {
             log::warn!(
-                "cloud_chat_gpu_pane::render: on_load_error: code={error_code:?} url={failed_url:?} \
-                 text={error_text:?}"
+                "cloud_chat_gpu_pane::render: on_load_error: code={error_code:?} host={} \
+                 text={error_text:?}",
+                logged_host(failed_url),
             );
         }
 
@@ -1847,7 +1953,8 @@ wrap_load_handler! {
         ) {
             log::warn!(
                 "cloud_chat_gpu_pane::render: popup on_load_error: code={error_code:?} \
-                 url={failed_url:?} text={error_text:?}"
+                 host={} text={error_text:?}",
+                logged_host(failed_url),
             );
         }
 
@@ -1858,6 +1965,15 @@ wrap_load_handler! {
             http_status_code: ::std::os::raw::c_int,
         ) {
             log::info!("cloud_chat_gpu_pane::render: popup on_load_end: status={http_status_code}");
+            // Handoff 4 task 17 (audit M-13): a sign-in popup's origins are
+            // recorded under its parent pane, so the pane's clears reach them.
+            if let Some(frame) = frame.as_deref() {
+                let url: cef::CefString = (&frame.url()).into();
+                crate::cloud_chat_gpu_pane::site_data::note_origin(
+                    &self.handler.pane_key,
+                    &url.to_string(),
+                );
+            }
             signal_main_frame_load(frame, &self.handler.pane_key, &self.handler.page_loaded_tx);
         }
 

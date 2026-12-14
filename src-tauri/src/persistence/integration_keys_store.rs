@@ -55,6 +55,9 @@ use thiserror::Error;
 pub enum IntegrationKeysStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -159,7 +162,9 @@ fn row_to_integration_key(r: &sqlx::sqlite::SqliteRow) -> Result<IntegrationKey,
 // Path + DB opener
 // ---------------------------------------------------------------------------
 
-fn get_integration_keys_db_path(user_id: &str) -> PathBuf {
+fn get_integration_keys_db_path(
+    user_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
     crate::providers::utils::db_path_integration_keys(user_id)
 }
 
@@ -172,7 +177,7 @@ pub(crate) async fn open_integration_keys_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, IntegrationKeysStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_integration_keys_db_path(user_id);
+    let db_path = get_integration_keys_db_path(user_id)?;
 
     // Always migrate, not only when the file is missing (items.id=389, the
     // same bug personal_store.rs and output_store.rs fixed): an
@@ -233,7 +238,54 @@ pub async fn active_key_provider_ids(
     active_key_provider_ids_conn(&mut conn, key_type).await
 }
 
-async fn active_key_provider_ids_conn(
+/// K-1 (handoff 4 task 10): remove every saved credential of `provider` of
+/// `key_type`, user-global and per-Persona alike. Each row is kept for its id but
+/// its credential is BLANKED and it is made inactive, so no lookup finds it and the
+/// value is no longer in the table. `secure_delete` is switched on for the
+/// connection so the old cell bytes are overwritten, and the WAL is checkpointed
+/// afterwards. Returns how many rows changed. Removing a provider with no saved
+/// key is not an error. Non-secret metadata (`extra_metadata`, e.g. an account
+/// id variable) is kept.
+pub async fn remove_keys_for_provider(
+    user_id: &str,
+    key_hex: &str,
+    provider: &str,
+    key_type: &str,
+) -> Result<u64, IntegrationKeysStoreError> {
+    let mut conn = open_integration_keys_db(user_id, key_hex).await?;
+    sqlx::query("PRAGMA secure_delete = ON")
+        .execute(&mut conn)
+        .await?;
+    let n = remove_keys_for_provider_conn(&mut conn, provider, key_type).await?;
+    // The old value can still sit in a WAL frame until a checkpoint copies the
+    // blanked page back; TRUNCATE also empties the WAL file. A failure here leaves
+    // the row blank and inactive, so it is logged, not returned.
+    if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&mut conn)
+        .await
+    {
+        log::warn!("remove provider key: WAL checkpoint failed: {e}");
+    }
+    Ok(n)
+}
+
+pub(crate) async fn remove_keys_for_provider_conn(
+    conn: &mut SqliteConnection,
+    provider: &str,
+    key_type: &str,
+) -> Result<u64, IntegrationKeysStoreError> {
+    let res = sqlx::query(
+        "UPDATE integration_keys SET credential = '', is_active = 0
+         WHERE provider = ? AND key_type = ? AND (credential != '' OR is_active = 1)",
+    )
+    .bind(provider)
+    .bind(key_type)
+    .execute(&mut *conn)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub(crate) async fn active_key_provider_ids_conn(
     conn: &mut SqliteConnection,
     key_type: &str,
 ) -> Result<Vec<String>, IntegrationKeysStoreError> {
@@ -265,7 +317,8 @@ async fn get_active_key_conn(
                 extra_metadata
          FROM integration_keys
          WHERE provider = ? AND key_type = ? AND is_active = 1
-           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)",
+           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
     .bind(provider)
     .bind(key_type)
@@ -323,6 +376,28 @@ async fn upsert_key_conn(
     auth_type: Option<&str>,
     expires_at: Option<&str>,
 ) -> Result<(), IntegrationKeysStoreError> {
+    // items.id=1030 DB2-4/DB2-5: the existence check and the write below are one
+    // BEGIN IMMEDIATE transaction. Without it, two saves of the same global key
+    // at once both read "no row" and both insert (the UNIQUE cannot stop it,
+    // see the note below), leaving a second row with no error.
+    crate::persistence::session_store::begin_write(conn).await?;
+    let result = upsert_key_in_tx(
+        conn, provider, key_type, credential, persona_id, auth_type, expires_at,
+    )
+    .await;
+    crate::persistence::session_store::finish_write(conn, result).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_key_in_tx(
+    conn: &mut SqliteConnection,
+    provider: &str,
+    key_type: &str,
+    credential: &str,
+    persona_id: Option<&str>,
+    auth_type: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<(), IntegrationKeysStoreError> {
     let now = crate::providers::utils::now();
     // NOTE: NOT an ON CONFLICT upsert. SQLite's UNIQUE constraint treats
     // NULL as distinct from every other value including another NULL, so
@@ -338,7 +413,8 @@ async fn upsert_key_conn(
     let existing_id: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM integration_keys
          WHERE provider = ? AND key_type = ? AND integration_id = '_default'
-           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)",
+           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
     .bind(provider)
     .bind(key_type)
@@ -584,6 +660,84 @@ mod tests {
         .await
         .unwrap();
         conn
+    }
+
+    /// K-1 (handoff 4 task 10): a removed key is blank and inactive in every scope,
+    /// no lookup finds it, another provider's key is untouched, and removing again
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_removed_key_is_blanked_inactive_and_found_by_no_lookup() {
+        let mut conn = seeded_conn().await;
+        for (provider, persona) in [
+            ("fixture-host-a", None),
+            ("fixture-host-a", Some("persona-1")),
+            ("fixture-host-b", None),
+        ] {
+            upsert_key_conn(
+                &mut conn,
+                provider,
+                TEST_KEY_TYPE,
+                "sk-secret-value",
+                persona,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let n = remove_keys_for_provider_conn(&mut conn, "fixture-host-a", TEST_KEY_TYPE)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        for persona in [None, Some("persona-1")] {
+            assert!(
+                get_active_key_conn(&mut conn, "fixture-host-a", TEST_KEY_TYPE, persona)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let left: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT provider, credential, is_active FROM integration_keys ORDER BY provider",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        for (provider, credential, active) in &left {
+            if provider == "fixture-host-a" {
+                assert_eq!((credential.as_str(), *active), ("", 0));
+            } else {
+                assert_eq!((credential.as_str(), *active), ("sk-secret-value", 1));
+            }
+        }
+        assert_eq!(
+            active_key_provider_ids_conn(&mut conn, TEST_KEY_TYPE)
+                .await
+                .unwrap(),
+            ["fixture-host-b"]
+        );
+        let again = remove_keys_for_provider_conn(&mut conn, "fixture-host-a", TEST_KEY_TYPE)
+            .await
+            .unwrap();
+        assert_eq!(again, 0);
+        // Saving a new key afterwards makes it active again.
+        upsert_key_conn(
+            &mut conn,
+            "fixture-host-a",
+            TEST_KEY_TYPE,
+            "sk-new",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            get_active_key_conn(&mut conn, "fixture-host-a", TEST_KEY_TYPE, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -1028,7 +1182,7 @@ mod tests {
 
         {
             let mut conn = crate::providers::utils::connect_options_encrypted(
-                &get_integration_keys_db_path(user_id),
+                &get_integration_keys_db_path(user_id).unwrap(),
                 &crate::auth::subkeys::test_key_hex(
                     user_id,
                     TEST_KEY_HEX,
@@ -1078,13 +1232,13 @@ mod tests {
 
         // Efficiency 1 Fix A: this process already migrated the file, so the next open
         // would skip it; the test changed the file behind the open's back.
-        crate::persistence::migrations::forget_migrated_for_test(&get_integration_keys_db_path(
-            user_id,
-        ));
+        crate::persistence::migrations::forget_migrated_for_test(
+            &get_integration_keys_db_path(user_id).unwrap(),
+        );
         let found = get_active_key(user_id, TEST_KEY_HEX, "openai", "api_key", None).await;
 
         let mut conn = crate::providers::utils::connect_options_encrypted(
-            &get_integration_keys_db_path(user_id),
+            &get_integration_keys_db_path(user_id).unwrap(),
             &crate::auth::subkeys::test_key_hex(
                 user_id,
                 TEST_KEY_HEX,
@@ -1361,5 +1515,86 @@ mod tests {
         let shown = format!("{n:?} {n:#?}");
         assert!(!shown.contains(secret), "{shown}");
         assert!(!shown.contains("acct-not-printed"), "{shown}");
+    }
+
+    /// items.id=1030 DB2-4/DB2-5: two saves of the same user-global key at once
+    /// (persona_id NULL, which the UNIQUE does not cover) used to read "no row"
+    /// on both connections and insert two rows. Twenty rounds of two parallel
+    /// saves on two connections to one file must each leave one row.
+    #[tokio::test]
+    async fn two_saves_of_one_global_key_at_once_leave_one_row() {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::ConnectOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .busy_timeout(std::time::Duration::from_secs(10));
+        let mut setup = opts.connect().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE integration_keys (
+                id TEXT PRIMARY KEY, provider TEXT NOT NULL, key_type TEXT NOT NULL,
+                integration_id TEXT NOT NULL DEFAULT '_default',
+                credential_label TEXT NOT NULL, credential TEXT NOT NULL, persona_id TEXT,
+                auth_type TEXT, expires_at TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, last_verified_at TEXT,
+                extra_metadata TEXT NOT NULL DEFAULT '{}',
+                UNIQUE (provider, key_type, integration_id, persona_id))",
+        )
+        .execute(&mut setup)
+        .await
+        .unwrap();
+        let mut a = opts.connect().await.unwrap();
+        let mut b = opts.connect().await.unwrap();
+        let mut duplicated_rounds = 0;
+        for round in 0..20 {
+            let provider = format!("fixture-host-{round}");
+            let (ra, rb) = tokio::join!(
+                upsert_key_conn(&mut a, &provider, TEST_KEY_TYPE, "sk-a", None, None, None),
+                upsert_key_conn(&mut b, &provider, TEST_KEY_TYPE, "sk-b", None, None, None),
+            );
+            ra.unwrap();
+            rb.unwrap();
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM integration_keys WHERE provider = ?")
+                    .bind(&provider)
+                    .fetch_one(&mut setup)
+                    .await
+                    .unwrap();
+            if rows != 1 {
+                duplicated_rounds += 1;
+            }
+        }
+        assert_eq!(duplicated_rounds, 0, "rounds that stored a second row");
+    }
+
+    /// items.id=1030 DB2-5: with duplicate rows already stored (by the race
+    /// above, before the fix), the lookup returns the newest save, every time.
+    #[tokio::test]
+    async fn the_lookup_returns_the_newest_of_duplicate_rows() {
+        let mut conn = seeded_conn().await;
+        for (id, credential, at) in [
+            ("b-row", "sk-older", "2026-12-01T00:00:00Z"),
+            ("a-row", "sk-newer", "2026-12-02T00:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO integration_keys
+                    (id, provider, key_type, credential_label, credential, persona_id, created_at)
+                 VALUES (?, 'fixture-host', ?, 'x', ?, NULL, ?)",
+            )
+            .bind(id)
+            .bind(TEST_KEY_TYPE)
+            .bind(credential)
+            .bind(at)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let key = get_active_key_conn(&mut conn, "fixture-host", TEST_KEY_TYPE, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.credential, "sk-newer");
     }
 }

@@ -1001,6 +1001,14 @@ export const commands = {
 	 */
 	saveProviderKey: (request: SaveKeyRequest) => typedError<SaveOutcome, string>(__TAURI_INVOKE("save_provider_key", { request })),
 	/**
+	 *  Remove the saved key for `provider_id`: the stored value is blanked and the
+	 *  row made inactive, so no request can use it. Returns whether a key was
+	 *  removed. Behind the writer gate, like saving.
+	 */
+	removeProviderKey: (providerId: string) => typedError<boolean, string>(__TAURI_INVOKE("remove_provider_key", { providerId })),
+	/**  The providers that have a saved key, for the settings list. Names only. */
+	listSavedProviderKeys: () => typedError<SavedProviderKey[], string>(__TAURI_INVOKE("list_saved_provider_keys")),
+	/**
 	 *  Close the dialog's session and drop any clipboard text it held. Ending an
 	 *  unknown session is a no-op.
 	 */
@@ -1073,6 +1081,16 @@ export const commands = {
 	 */
 	state: string,
 	spans: PendingStepReviewSpan[],
+	/**
+	 *  OUT-1 (handoff 4 task 10): the provider this review is for, so an answer is
+	 *  tied to its destination and the modal can name it.
+	 */
+	provider_id: string | null,
+	/**
+	 *  The provider's display name, filled in by the command from shared.db; None
+	 *  when the review has no provider or the row cannot be read.
+	 */
+	provider_name: string | null,
 } | null, string>(__TAURI_INVOKE("get_pending_step_review", { request })),
 	listPendingStepReviews: (personaId: string) => typedError<PendingStepReview[], string>(__TAURI_INVOKE("list_pending_step_reviews", { personaId })),
 	declineStepReview: (request: StepReviewRunRequest) => typedError<boolean, string>(__TAURI_INVOKE("decline_step_review", { request })),
@@ -1505,8 +1523,10 @@ export type DamagedData = {
 	persona_name: string | null,
 };
 
-/**  What a damaged database held. No path or id. */
-export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins";
+/**  What a damaged database or document held. No path or id. */
+export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins" | 
+/**  A saved result's file (a document no key opens). R29-3, items.id=1047. */
+"saved_result_files";
 
 /**  A case kept for the device, as a summary. No id: R1 has no per-case action. */
 export type DeviceCase = {
@@ -2483,6 +2503,16 @@ export type PendingStepReview = {
 	 */
 	state: string,
 	spans: PendingStepReviewSpan[],
+	/**
+	 *  OUT-1 (handoff 4 task 10): the provider this review is for, so an answer is
+	 *  tied to its destination and the modal can name it.
+	 */
+	provider_id: string | null,
+	/**
+	 *  The provider's display name, filled in by the command from shared.db; None
+	 *  when the review has no provider or the row cannot be read.
+	 */
+	provider_name: string | null,
 };
 
 /**
@@ -3133,6 +3163,13 @@ export type SaveKeyRequest = {
 export type SaveOutcome = {
 	verified: boolean,
 	check: CheckState,
+};
+
+/**  A provider that has a saved key. Never carries the key or any part of it. */
+export type SavedProviderKey = {
+	provider_id: string,
+	/**  The provider's display name, or its id when the catalog has no row. */
+	display_name: string,
 };
 
 export type ScopeKind = "all" | "provider" | "persona" | "focus";

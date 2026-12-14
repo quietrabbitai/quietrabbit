@@ -27,7 +27,7 @@ import { useTranslation } from 'react-i18next'
 import { acquireBlockingOverlay } from '../auth/blockingOverlay'
 import { PrivacyGuardianModal } from '../cloudChatAccess/PrivacyGuardianModal'
 import './StepReviewHost.css'
-import { errorKeyOf, modalPayload } from './stepReview'
+import { contextLine, errorKeyOf, modalPayload } from './stepReview'
 import { useStepReview } from './useStepReview'
 
 export interface StepReviewHostProps {
@@ -50,18 +50,19 @@ export function StepReviewHost({ userId, personaId }: StepReviewHostProps) {
 
   if (current.kind === 'modal') {
     const { runId } = current
+    const context = contextLine(current.review, t)
     return (
       <PrivacyGuardianModal
         key={current.review.review_id}
         open
-        payload={modalPayload(current.review, t('stepReview.focusContext'))}
+        payload={modalPayload(current.review, context)}
         onResolve={(decisions) => review.answer(runId, decisions)}
         // The scanning state this cancels never occurs here: the modal only opens once
         // the backend has the spans.
         onCancel={() => undefined}
         onDecline={current.sending ? undefined : () => review.decline(runId)}
         labels={{
-          focusContext: t('stepReview.focusContext'),
+          focusContext: context,
           declineButton: t('stepReview.declineButton'),
           confirmAllKeptPrivate: t('stepReview.confirmAllKeptPrivate'),
         }}

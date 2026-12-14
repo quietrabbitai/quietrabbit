@@ -193,7 +193,7 @@ fn short(sha: &str) -> &str {
 #[async_trait]
 pub trait ReviewScanner: Send + Sync {
     /// The Privacy Filter is loaded and can classify.
-    fn filter_available(&self) -> bool;
+    async fn filter_available(&self) -> bool;
     /// There is an app handle gate3 can emit the consent request through.
     fn has_app_handle(&self) -> bool;
     /// One gate3 call over the rendered prompt. gate3 emits consent_request itself
@@ -228,12 +228,12 @@ pub struct Gate3Scanner<'a, L: DisclosureLogger> {
 
 #[async_trait]
 impl<L: DisclosureLogger> ReviewScanner for Gate3Scanner<'_, L> {
-    fn filter_available(&self) -> bool {
+    async fn filter_available(&self) -> bool {
         #[cfg(test)]
         if let Some(forced) = forced::get() {
             return forced.available;
         }
-        privacy_filter::is_available()
+        privacy_filter::is_available_off_executor().await
     }
 
     fn has_app_handle(&self) -> bool {
@@ -806,7 +806,19 @@ pub async fn review_prompt<S: ReviewScanner>(
         Err(_) => return block(conn, input, &sha, BlockReason::RecordUnavailable).await,
     };
     if let Some(row) = live {
-        if row.prompt_sha == sha {
+        // OUT-1 (handoff 4 task 10): an answer is bound to the provider its review
+        // was raised for. Another destination is reviewed again (the old review is
+        // superseded below), so the user is asked again for it.
+        let same_provider = row.provider_id.as_deref() == input.provider_id;
+        if row.prompt_sha == sha && !same_provider {
+            log::info!(
+                "step_review_provider_changed: run={} action={} review={} reviewing again",
+                input.run_id,
+                input.action_id,
+                row.review_id
+            );
+        }
+        if row.prompt_sha == sha && same_provider {
             match resume_existing(conn, reuse, input, &sha, &row).await {
                 Existing::Decided(d) => return d,
                 Existing::ReviewAgain => {}
@@ -852,7 +864,7 @@ pub async fn review_prompt<S: ReviewScanner>(
         return ReviewDecision::Park(Park::TooLong);
     }
 
-    if !scanner.filter_available() {
+    if !scanner.filter_available().await {
         log::warn!(
             "step_review_pf_unavailable: run={} action={} prompt_sha={}",
             input.run_id,
@@ -1297,6 +1309,12 @@ pub struct PendingStepReview {
     /// again.
     pub state: String,
     pub spans: Vec<PendingStepReviewSpan>,
+    /// OUT-1 (handoff 4 task 10): the provider this review is for, so an answer is
+    /// tied to its destination and the modal can name it.
+    pub provider_id: Option<String>,
+    /// The provider's display name, filled in by the command from shared.db; None
+    /// when the review has no provider or the row cannot be read.
+    pub provider_name: Option<String>,
 }
 
 pub const STATE_READY: &str = "ready";
@@ -1326,6 +1344,8 @@ fn view_of(row: StepReviewRow) -> PendingStepReview {
         action_id: row.action_id,
         state: state.to_owned(),
         spans,
+        provider_id: row.provider_id,
+        provider_name: None,
     }
 }
 
@@ -1499,7 +1519,7 @@ pub(crate) mod fake {
 
     #[async_trait]
     impl ReviewScanner for FakeScanner {
-        fn filter_available(&self) -> bool {
+        async fn filter_available(&self) -> bool {
             self.available
         }
         fn has_app_handle(&self) -> bool {

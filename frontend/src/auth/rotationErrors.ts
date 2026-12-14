@@ -166,6 +166,8 @@ export type LoginProblem =
   | 'resumeFailed'
   | 'locked'
   | 'notSaved'
+  /** items.id=1047: the attempt couldn't be written, the data was busy. */
+  | 'busy'
   | 'invalidCredentials'
   | 'legacyAccount'
   /** Anything else keeps today's wording: auth.loginError with the message. */
@@ -181,6 +183,7 @@ const LOGIN_STRINGS: Record<string, LoginProblem> = {
   rotation_rolled_back: 'rolledBack',
   rotation_resume_failed: 'resumeFailed',
   attempt_not_saved: 'notSaved',
+  attempt_busy: 'busy',
   'invalid credentials': 'invalidCredentials',
   "This account was created before the data-key format and can't be opened": 'legacyAccount',
 }
@@ -211,6 +214,8 @@ export function loginErrorSuffix(problem: LoginProblem): string | null {
       return 'accountLocked'
     case 'notSaved':
       return 'notSaved'
+    case 'busy':
+      return 'busy'
     case 'invalidCredentials':
       return 'invalidCredentials'
     case 'legacyAccount':
@@ -229,6 +234,7 @@ export function allLoginErrorSuffixes(): string[] {
     'resumeFailed',
     'locked',
     'notSaved',
+    'busy',
     'invalidCredentials',
     'legacyAccount',
     'other',

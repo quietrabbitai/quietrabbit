@@ -72,3 +72,13 @@
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
 }
+
+.account-security__list {
+  list-style: none;
+  margin: 0 0 0.5rem;
+  padding: 0;
+}
+
+.account-security__list li {
+  margin-bottom: 0.4rem;
+}

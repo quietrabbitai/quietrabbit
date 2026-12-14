@@ -219,6 +219,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::provider_credentials::open_provider_page,
         commands::provider_credentials::check_clipboard_for_key,
         commands::provider_credentials::save_provider_key,
+        commands::provider_credentials::remove_provider_key,
+        commands::provider_credentials::list_saved_provider_keys,
         commands::provider_credentials::end_provider_connect,
         commands::provider_credentials::start_oauth_connect,
         commands::provider_credentials::submit_oauth_code,

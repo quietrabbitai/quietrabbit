@@ -145,6 +145,30 @@ pub enum BeginError {
     Locked(u32),
     #[error("the attempt couldn't be written: {0}")]
     NotWritten(String),
+    /// items.id=1047 R29-4: shared.db was busy (another connection held its
+    /// write lock past the busy timeout, or the pool had no free connection).
+    /// Nothing is wrong with the disk; trying again later can work.
+    #[error("the attempt couldn't be written, the database was busy: {0}")]
+    Busy(String),
+}
+
+/// Whether a database error means shared.db was busy rather than unwritable.
+pub(crate) fn is_busy(e: &sqlx::Error) -> bool {
+    match e {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db) => db
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(sqlite_code_is_busy),
+        _ => false,
+    }
+}
+
+/// SQLite's busy and locked result codes, primary or extended.
+/// SQLITE_BUSY is 5 and SQLITE_LOCKED 6; extended codes keep the primary code
+/// in their low byte (SQLITE_BUSY_SNAPSHOT is 517, SQLITE_LOCKED_SHAREDCACHE 262).
+pub(crate) fn sqlite_code_is_busy(code: i32) -> bool {
+    matches!(code & 0xff, 5 | 6)
 }
 
 /// Put an attempt on `key` on file, before its password is checked. The caller
@@ -181,7 +205,13 @@ async fn begin_attempt_at(
     key: &LockKey,
     now: DateTime<Utc>,
 ) -> Result<Attempt, BeginError> {
-    let not_written = |e: sqlx::Error| BeginError::NotWritten(e.to_string());
+    let not_written = |e: sqlx::Error| {
+        if is_busy(&e) {
+            BeginError::Busy(e.to_string())
+        } else {
+            BeginError::NotWritten(e.to_string())
+        }
+    };
     let mut tx = pool.begin().await.map_err(not_written)?;
     // Written first, so the transaction holds the write lock before it reads.
     clamp_counted_from(&mut tx, key, now)

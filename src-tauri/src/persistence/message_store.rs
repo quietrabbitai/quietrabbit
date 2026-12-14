@@ -107,6 +107,9 @@ impl ReplyStatus {
 pub enum MessageStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -129,13 +132,11 @@ pub enum MessageStoreError {
 // Path helper
 // ---------------------------------------------------------------------------
 
-pub(crate) fn get_messages_db_path(user_id: &str, persona_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("messages.db")
+pub(crate) fn get_messages_db_path(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("messages.db"))
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +173,7 @@ pub(crate) async fn open_messages_db(
         ));
     }
 
-    let db_path = get_messages_db_path(user_id, persona_id);
+    let db_path = get_messages_db_path(user_id, persona_id)?;
 
     // BUG FOUND + FIXED (2026-09-01 live verification pass, items.id=384
     // slice 7): this used to be `if !db_path.exists()`, which only ever
@@ -860,7 +861,7 @@ mod tests {
 
         let user_id = "user-stale-v1-test";
         let persona_id = "persona-stale-v1-test";
-        let db_path = get_messages_db_path(user_id, persona_id);
+        let db_path = get_messages_db_path(user_id, persona_id).unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
 
         {
@@ -949,7 +950,7 @@ mod tests {
 
         let user_id = "user-005-test";
         let persona_id = "persona-005-test";
-        let db_path = get_messages_db_path(user_id, persona_id);
+        let db_path = get_messages_db_path(user_id, persona_id).unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
 
         // (id, status, risk) -- every value the old CHECK allowed, plus NULL.

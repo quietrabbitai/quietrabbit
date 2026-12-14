@@ -202,7 +202,7 @@ impl Fixture {
             ("out-1", 2, "second version, retained"),
             ("out-2", 1, "another document"),
         ] {
-            let path = ingest_blob::ingest_blob_path(USER, PERSONA, output, version);
+            let path = ingest_blob::ingest_blob_path(USER, PERSONA, output, version).unwrap();
             ingest_blob::write_encrypted_blob(
                 &path,
                 &self.dek,
@@ -220,8 +220,9 @@ impl Fixture {
             });
         }
         // A stale .tmp from an earlier interrupted write: old-key ciphertext.
-        let stale =
-            ingest_blob::stale_tmp_path(&ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 1));
+        let stale = ingest_blob::stale_tmp_path(
+            &ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 1).unwrap(),
+        );
         std::fs::write(stale, b"stale old ciphertext").unwrap();
     }
 
@@ -465,7 +466,7 @@ async fn password_change_rekeys_everything_and_the_old_password_opens_nothing() 
             .await
             .is_err()
     );
-    let blob = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 2);
+    let blob = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 2).unwrap();
     assert_eq!(
         ingest_blob::read_encrypted_blob(&blob, &outcome.new_dek, USER, PERSONA, "out-1", 2)
             .await
@@ -1673,7 +1674,7 @@ async fn a_stale_tmp_planted_mid_blob_is_removed_on_resume() {
     .await
     .unwrap_err();
     // The crash left junk beside a blob that is still to be rewritten.
-    let blob = ingest_blob::ingest_blob_path(USER, PERSONA, "out-2", 1);
+    let blob = ingest_blob::ingest_blob_path(USER, PERSONA, "out-2", 1).unwrap();
     std::fs::write(ingest_blob::stale_tmp_path(&blob), b"partial write").unwrap();
 
     let ResumeOutcome::Completed(outcome) = fx.resume_with_new_password().await.unwrap() else {
@@ -2538,7 +2539,7 @@ async fn a_resumed_rollback_walks_a_failed_item_though_others_are_rolled_back() 
 #[tokio::test]
 async fn retained_prior_versions_and_stale_tmp_files_are_handled() {
     let fx = Fixture::new().await;
-    let v1 = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 1);
+    let v1 = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 1).unwrap();
     assert!(
         ingest_blob::stale_tmp_path(&v1).exists(),
         "setup plants a .tmp"
@@ -2547,7 +2548,7 @@ async fn retained_prior_versions_and_stale_tmp_files_are_handled() {
     assert!(!ingest_blob::stale_tmp_path(&v1).exists(), ".tmp deleted");
     // v1 AND the retained v2 both open under the new key only.
     for version in [1, 2] {
-        let path = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", version);
+        let path = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", version).unwrap();
         assert!(ingest_blob::blob_opens_under(
             &path,
             USER,
@@ -3666,4 +3667,81 @@ fn the_cleanup_and_set_aside_steps_go_through_the_retry() {
             "the engine no longer has `{needle}`"
         );
     }
+}
+
+/// R29-3 (items.id=1047): a document that opens under neither key is left
+/// behind in the same restore (noted OPENS_UNDER_NEITHER). The damaged-data
+/// notice lists it with the damaged database, so its footer ("Everything else
+/// was carried over") is true.
+#[tokio::test]
+async fn a_document_left_behind_is_in_the_damaged_data_notice() {
+    let mut fx = Fixture::new().await;
+    let blob = plant_damaged_blob(&fx);
+    let rel = format!("personas/{PERSONA}/personal.db");
+    damage_page(&fx.user_dir.join(&rel), 2);
+    fx.forget(&rel);
+    let request = fx.restore_request();
+    fx.rotate(request).await.expect("the restore completes");
+
+    let shown = super::notice_rel_paths(&fx.pool, USER).await.unwrap();
+    assert_eq!(shown, [rel, blob_rel("out-3", 1)]);
+    assert_eq!(
+        std::fs::read(&blob).unwrap(),
+        DAMAGED,
+        "the document was not carried over"
+    );
+    super::dismiss_notice(&fx.pool, USER).await.unwrap();
+    assert!(super::notice_rel_paths(&fx.pool, USER)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// R29-F3 (items.id=1047): setting a Persona's facts aside clears the
+/// recipient ('in') share row's last_synced_at, so the next pull takes the
+/// sharer's envelope again (persona_sync's pull_if_newer pulls when it is
+/// unset) and refills the emptied copy without the sharer changing anything.
+/// The owner rows are still deleted.
+#[tokio::test]
+async fn a_set_aside_recipient_share_pulls_again() {
+    let mut fx = Fixture::new().await;
+    let keys = fx.db_key("integration_keys.db", &fx.dek.clone(), 1);
+    let mut conn = open_keyed(&fx.user_dir.join("integration_keys.db"), &keys).await;
+    sqlx::query(
+        "INSERT INTO persona_share_sync_settings
+         (persona_id, share_id, role, folder_path, last_synced_at, updated_at)
+         VALUES (?, 'in', 'recipient', '/tmp/shared', '2026-06-01T00:00:00Z',
+                 '2026-01-01T00:00:00Z'),
+                (?, 'out', 'owner', '/tmp/shared', '2026-06-01T00:00:00Z',
+                 '2026-01-01T00:00:00Z')",
+    )
+    .bind(PERSONA)
+    .bind(PERSONA)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let rel = format!("personas/{PERSONA}/personal.db");
+    damage_page(&fx.user_dir.join(&rel), 2);
+    fx.forget(&rel);
+    let request = fx.restore_request();
+    let outcome = fx.rotate(request).await.expect("the restore completes");
+
+    let keys = fx.db_key("integration_keys.db", &outcome.new_dek, 2);
+    let mut conn = open_keyed(&fx.user_dir.join("integration_keys.db"), &keys).await;
+    let kept: Option<String> = sqlx::query_scalar(
+        "SELECT last_synced_at FROM persona_share_sync_settings WHERE share_id = 'in'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let owners: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM persona_share_sync_settings WHERE role = 'owner'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(kept, None, "the recipient copy is pulled again");
+    assert_eq!(owners, 0, "the owner rows are gone");
 }

@@ -144,6 +144,9 @@ pub struct OutputRecord {
 pub enum OutputStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -168,13 +171,11 @@ pub enum OutputStoreError {
 // Path helper
 // ---------------------------------------------------------------------------
 
-fn get_outputs_db_path(user_id: &str, persona_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("outputs.db")
+fn get_outputs_db_path(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("outputs.db"))
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +272,7 @@ async fn open_outputs_db_with(
     retry_on_lock: bool,
 ) -> Result<SqliteConnection, OutputStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_outputs_db_path(user_id, persona_id);
+    let db_path = get_outputs_db_path(user_id, persona_id)?;
 
     // BUG FOUND + FIXED (items.id=412 live verification pass, same class as
     // items.id=384 slice 7's message_store.rs fix and items.id=389's
@@ -732,7 +733,7 @@ pub async fn get_focus_last_used(
     key_hex: &str,
     focus_id: &str,
 ) -> Option<String> {
-    if key_hex.is_empty() || !get_outputs_db_path(user_id, persona_id).exists() {
+    if key_hex.is_empty() || !get_outputs_db_path(user_id, persona_id).is_ok_and(|p| p.exists()) {
         return None;
     }
 
@@ -774,7 +775,7 @@ pub async fn get_last_used_map(
     persona_id: &str,
     key_hex: &str,
 ) -> std::collections::HashMap<String, String> {
-    if key_hex.is_empty() || !get_outputs_db_path(user_id, persona_id).exists() {
+    if key_hex.is_empty() || !get_outputs_db_path(user_id, persona_id).is_ok_and(|p| p.exists()) {
         return std::collections::HashMap::new();
     }
 
@@ -1130,7 +1131,7 @@ pub async fn sweep_deleted_blobs(
 ) -> Result<BlobSweep, OutputStoreError> {
     let io = |e: std::io::Error| OutputStoreError::Validation(e.to_string());
     let mut sweep = BlobSweep::default();
-    let dir = crate::persistence::ingest_blob::ingested_documents_dir(user_id, persona_id);
+    let dir = crate::persistence::ingest_blob::ingested_documents_dir(user_id, persona_id)?;
     let mut entries = match tokio::fs::read_dir(&dir).await {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sweep),
@@ -1209,11 +1210,23 @@ pub async fn cancel_focus_run(
     run_id: &str,
 ) -> Result<(), OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    // items.id=1030 DB1-5: the status change, the snapshot purge, the park clear
+    // and the step-review supersede are one write transaction, so a failure
+    // part-way leaves the run as it was instead of cancelled with snapshots or a
+    // pending review left behind (decisions.id=865).
+    crate::persistence::session_store::begin_write(&mut conn).await?;
+    let result = cancel_focus_run_in_tx(&mut conn, run_id).await;
+    crate::persistence::session_store::finish_write(&mut conn, result).await
+}
 
+async fn cancel_focus_run_in_tx(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<(), OutputStoreError> {
     // Check whether the run exists at all.
     let exists: bool = sqlx::query("SELECT 1 FROM focus_runs WHERE id = ? LIMIT 1")
         .bind(run_id)
-        .fetch_optional(&mut conn)
+        .fetch_optional(&mut *conn)
         .await?
         .is_some();
 
@@ -1229,7 +1242,7 @@ pub async fn cancel_focus_run(
          WHERE id = ? AND status NOT IN ('complete','cancelled','failed')",
     )
     .bind(run_id)
-    .execute(&mut conn)
+    .execute(&mut *conn)
     .await?
     .rows_affected();
 
@@ -1240,13 +1253,13 @@ pub async fn cancel_focus_run(
     if changed > 0 {
         sqlx::query("DELETE FROM focus_run_snapshots WHERE focus_run_id = ?")
             .bind(run_id)
-            .execute(&mut conn)
+            .execute(&mut *conn)
             .await?;
         // items.id=901 stage 7: a cancelled run is not parked any more.
-        clear_park_best_effort(&mut conn, run_id).await;
+        clear_park_best_effort(conn, run_id).await;
         // items.id=884: a cancelled run is not waiting for an answer, so a step
         // review it was parked on is superseded (decisions.id=943 point 4).
-        crate::persistence::step_review_store::supersede_pending_for_run(&mut conn, run_id)
+        crate::persistence::step_review_store::supersede_pending_for_run(conn, run_id)
             .await
             .map_err(|e| match e {
                 crate::persistence::step_review_store::StepReviewStoreError::Database(d) => {
@@ -2000,7 +2013,7 @@ pub async fn find_consent_decision_for_fact(
                 (save_preference IS NOT NULL AND original_text IS NULL) AS user_written
          FROM consent_decisions
          WHERE focus_run_id = ? AND fact_key = ? AND decision_type = 'element_consent'
-         ORDER BY created_at DESC LIMIT 1",
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
     .bind(focus_run_id)
     .bind(fact_key)
@@ -2016,6 +2029,55 @@ pub async fn find_consent_decision_for_fact(
             user_written: r.try_get::<i64, _>("user_written")? != 0,
         })),
     }
+}
+
+/// items.id=1035: every answer the USER gave for `fact_key` in this run, newest
+/// first, each with the provider of the step review that asked its span (None
+/// when no review row names one). An auto-reapplied row is not an answer (it
+/// has no save_preference and carries the span text).
+pub async fn list_user_answers_for_fact(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    fact_key: &str,
+) -> Result<Vec<(Option<String>, PriorFactDecision)>, OutputStoreError> {
+    if key_hex.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let asked_for =
+        crate::persistence::step_review_store::asked_span_providers(&mut conn, focus_run_id)
+            .await
+            .map_err(|e| OutputStoreError::Validation(format!("step reviews unreadable: {e}")))?;
+
+    let rows = sqlx::query(
+        "SELECT decision, suggestion_text, user_modified_text, span_id
+         FROM consent_decisions
+         WHERE focus_run_id = ? AND fact_key = ? AND decision_type = 'element_consent'
+           AND save_preference IS NOT NULL AND original_text IS NULL
+         ORDER BY created_at DESC, rowid DESC",
+    )
+    .bind(focus_run_id)
+    .bind(fact_key)
+    .fetch_all(&mut conn)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let span_id: Option<String> = r.try_get("span_id")?;
+        let provider = span_id.and_then(|s| asked_for.get(&s).cloned());
+        out.push((
+            provider,
+            PriorFactDecision {
+                decision: r.try_get("decision")?,
+                suggestion_text: r.try_get("suggestion_text")?,
+                user_modified_text: r.try_get("user_modified_text")?,
+                user_written: true,
+            },
+        ));
+    }
+    Ok(out)
 }
 
 /// items.id=923 (F1): the decision the USER gave for `fact_key` at the review
@@ -3222,7 +3284,7 @@ mod tests {
         let persona_id = "self-heal-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
-        let db_path = get_outputs_db_path(user_id, persona_id);
+        let db_path = get_outputs_db_path(user_id, persona_id).unwrap();
         assert!(
             !db_path.exists(),
             "test setup must start with no db file -- that's the fresh-persona case under test"
@@ -3276,7 +3338,7 @@ mod tests {
         let user_id = "stale-pre-source-user";
         let persona_id = "stale-pre-source-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
-        let db_path = get_outputs_db_path(user_id, persona_id);
+        let db_path = get_outputs_db_path(user_id, persona_id).unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap())
             .expect("failed to create parent dirs for test db");
 
@@ -4184,6 +4246,54 @@ mod tests {
                 .unwrap();
         assert!(same_run.is_some());
 
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// items.id=1030 G3-7: two decisions on one fact with the same created_at
+    /// (same second, or a clock step back) resolve to the one written last.
+    #[tokio::test]
+    async fn the_latest_decision_for_a_fact_wins_a_created_at_tie() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let (user_id, persona_id) = ("tie-user", "tie-persona");
+        let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quick-ask")
+            .await
+            .unwrap();
+        for decision in ["keep_private", "release_original"] {
+            write_auto_reapplied_consent_decision(
+                user_id,
+                persona_id,
+                key_hex,
+                "run-a",
+                decision,
+                None,
+                None,
+                "private_person",
+                "hash-person-1",
+                "Jane Doe",
+            )
+            .await
+            .unwrap();
+        }
+        let mut conn = open_outputs_db(user_id, persona_id, key_hex).await.unwrap();
+        sqlx::query("UPDATE consent_decisions SET created_at = '2026-12-13T00:00:00Z'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let found =
+            find_consent_decision_for_fact(user_id, persona_id, key_hex, "run-a", "hash-person-1")
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(found.decision, "release_original");
         if let Some(v) = saved_root {
             std::env::set_var("QR_DATA_ROOT", v);
         } else {

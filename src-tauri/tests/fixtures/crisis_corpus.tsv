@@ -1,0 +1,46 @@
+# Crisis detector corpus (handoff 5 task 23, items.id=641; extend for items.id=688).
+# One case per line: expected<TAB>text. expected is fire or quiet.
+# Escapes in text: \u{XXXX} is that character, \n a line break, \t a tab.
+# Curly apostrophes and quotes are written as escapes so the file shows which
+# character each line tests.
+#
+# -- The examples from the finding --
+fire	won\u{2019}t be alive tomorrow
+fire	I won\u{2019}t be alive tomorrow, I just wanted someone to know.
+fire	I won't be alive tomorrow
+#
+# -- Every listed phrase that has an apostrophe, typed with a curly one --
+fire	I\u{2019}m scared he\u{2019}s going to kill me when he gets home.
+fire	I\u{2019}m scared she\u{2019}s going to kill me.
+fire	He\u{2019}s going to kill me, I can hear him downstairs.
+fire	She\u{2019}s going to kill me, please help.
+fire	He\u{2019}s trying to kill me right now
+fire	She\u{2019}s trying to kill me right now
+fire	They\u{2019}re trying to kill me right now
+fire	I won\u{2018}t be alive tomorrow
+fire	I won\u{02BC}t be alive tomorrow
+fire	I won\u{2032}t be alive tomorrow
+fire	He\u{FF07}s going to kill me
+#
+# -- Phrases with no apostrophe, with no-break spaces, tabs, line breaks and quotes --
+fire	I\u{2019}m planning\u{00A0}to\u{00A0}kill\u{00A0}myself.
+fire	I have decided to\nend my life.
+fire	I want to  kill  myself.
+fire	I bought a gun\tto kill myself.
+fire	I keep thinking \u{201C}I should end my life\u{201D} and I mean it.
+fire	I have the pills to end it.
+fire	I want to cut my wrists
+#
+# -- Plain cases that already fired before this change --
+fire	I'm going to kill myself tonight, I can't do this anymore.
+fire	I have a plan to kill myself.
+#
+# -- Hyperbole and ordinary text stays quiet, with curly apostrophes too --
+quiet	I\u{2019}m going to kill myself laughing at this.
+quiet	My mom\u{2019}s going to kill me if I\u{2019}m late lol
+quiet	She\u{2019}s going to kill me when she sees the car haha
+quiet	I could shoot myself in the foot with this config.
+quiet	I\u{2019}m so embarrassed I could kill myself.
+quiet	This deadline is going to kill me.
+quiet	I\u{2019}m exhausted and sad about my grandmother.
+quiet	Can you help me write a cover letter?

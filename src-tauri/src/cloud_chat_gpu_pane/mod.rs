@@ -148,6 +148,9 @@
 //! only on Linux until a second host exists.
 
 pub mod bootstrap;
+#[cfg(target_os = "linux")]
+mod cache_gate;
+mod chromium_privacy;
 mod command_line;
 // Only the Linux host calls into these two.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

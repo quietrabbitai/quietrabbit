@@ -143,13 +143,11 @@ pub struct PersistedCandidate {
 // DB opener (module-local)
 // ---------------------------------------------------------------------------
 
-fn get_outputs_db_path(user_id: &str, persona_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("outputs.db")
+fn get_outputs_db_path(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("outputs.db"))
 }
 
 /// Open outputs.db with SQLCipher key.
@@ -162,7 +160,8 @@ async fn open_outputs_db(
     crate::auth::epoch_guard::ensure_current(user_id)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-    let db_path = get_outputs_db_path(user_id, persona_id);
+    let db_path = get_outputs_db_path(user_id, persona_id)
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
 
     if !db_path.exists() {
         crate::persistence::migrations::migrate_outputs_db(user_id, persona_id, key_hex)

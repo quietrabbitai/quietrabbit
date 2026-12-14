@@ -52,6 +52,10 @@ pub enum ExportPasswordError {
     AccountLocked { retry_after_secs: u32 },
     #[error("Quiet Rabbit couldn't write to disk, so the password was not checked")]
     AttemptNotSaved,
+    /// items.id=1047 (R29-4): the attempt couldn't be written because the
+    /// shared database was busy. Nothing was checked or counted.
+    #[error("the data was busy, so the password was not checked")]
+    DataBusy,
     #[error("a change to the account's password or recovery phrase is not finished")]
     RotationInProgress,
     /// A lock, sign-out, new sign-in or cancel happened during the check. The
@@ -147,6 +151,7 @@ async fn is_account_password(
         }
         Err(KeyRotationError::RotationInProgress) => Err(ExportPasswordError::RotationInProgress),
         Err(KeyRotationError::AttemptNotSaved) => Err(ExportPasswordError::AttemptNotSaved),
+        Err(KeyRotationError::Busy) => Err(ExportPasswordError::DataBusy),
         Err(_) => Err(ExportPasswordError::Internal),
     }
 }

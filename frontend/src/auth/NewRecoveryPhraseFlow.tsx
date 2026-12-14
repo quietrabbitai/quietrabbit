@@ -210,9 +210,10 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
         {/* Hidden, not unmounted, so the shown words' state survives. */}
         <div hidden={damaged !== null}>
         <RecoveryPhraseDisplay
-          // Only mounted with a phrase in hand; `mnemonic` is null after the
-          // words are hidden, and the display no longer reads it by then.
-          mnemonic={pending.mnemonic ?? ''}
+          // `mnemonic` is null after the words are hidden. Back from the
+          // finish-or-stop prompt the display is mounted again and must start
+          // on the confirm step, not show an empty list (G5-3).
+          mnemonic={pending.mnemonic}
           confirmPositions={pending.positions}
           onWordsHidden={() => setPending((prev) => (prev ? { ...prev, mnemonic: null } : prev))}
           onConfirm={(answers) => handleConfirm(answers)}

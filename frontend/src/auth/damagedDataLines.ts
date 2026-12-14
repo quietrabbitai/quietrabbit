@@ -15,6 +15,7 @@ const SUFFIX: Record<DamagedKind, string> = {
   shared_copy: 'sharedCopy',
   saved_connections: 'savedConnections',
   cloud_chat_sign_ins: 'cloudChatSignIns',
+  saved_result_files: 'savedResultFiles',
 }
 
 export interface DamagedLine {

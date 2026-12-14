@@ -22,3 +22,8 @@ Tauri app handle wired into the Conductor actor at startup for push events.
 Privacy gates (Gate1–4) verified against Python oracle via golden vectors in
 src-tauri/tests/golden/. Rust output must match bit-identically.
 Port gates FIRST before anything else.
+
+One recorded exception (items.id=1035, COND2-9, decided by Chat-PM): Gate 2 compares
+both sides in NFC, so `gate2::unicode_nfd_field_nfc_response` and
+`gate2::unicode_nfc_field_nfd_response` in golden/gate2.json expect a match, where the
+Python oracle missed it. Do not "restore" them to the oracle's answer.

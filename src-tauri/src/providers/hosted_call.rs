@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::persistence::provider_store::{ModelStatus, Provider, ProviderModel};
 use crate::providers::errors::ProviderError;
+use crate::providers::seeded_address::seeded_service_address;
 
 // ---------------------------------------------------------------------------
 // Wire formats
@@ -295,6 +296,9 @@ impl CallContext {
             .as_deref()
             .ok_or_else(|| fail("it has no service address"))?;
         let declared = declared_variables(route)?;
+        if !allow_loopback_http {
+            check_seeded_address(route, template)?;
+        }
         let base = resolve_base_url(
             route,
             template,
@@ -475,6 +479,33 @@ fn declared_variables(route: &HostedRoute) -> Result<Vec<String>, ProviderError>
         }
         Some(_) => Err(misconfigured(route, "its variable list is invalid")),
     }
+}
+
+/// Audit M-5 (items.id=1035): refuse a provider whose service address is not
+/// the one this build seeds for its id (providers::seeded_address, read from
+/// the embedded migrations), or that the build does not seed at all (fail
+/// closed, also when the seeded addresses cannot be read). The whole template is
+/// compared, not only the host: a changed path on the same host can reach
+/// another endpoint or account. Test builds let the `fixture-` ids that unit
+/// tests construct through, so those tests keep checking the address rules
+/// below; no such exception exists in a release build.
+fn check_seeded_address(route: &HostedRoute, template: &str) -> Result<(), ProviderError> {
+    #[cfg(test)]
+    if route.provider_id.starts_with("fixture-") {
+        return Ok(());
+    }
+    match seeded_service_address(&route.provider_id) {
+        Ok(Some(seeded)) if seeded == template => return Ok(()),
+        Ok(_) => log::warn!(
+            "hosted_call: provider '{}' refused: its service address is not the seeded one",
+            route.provider_id
+        ),
+        Err(e) => log::error!("hosted_call: the seeded service addresses can't be read: {e}"),
+    }
+    Err(misconfigured(
+        route,
+        "its service address is not the one this version of Quiet Rabbit came with",
+    ))
 }
 
 /// Substitute `{name}` placeholders into the PATH of the template and return
@@ -884,6 +915,49 @@ mod tests {
                 "template {template:?} must be rejected, got {out:?}"
             );
         }
+    }
+
+    /// Handoff 5 task 21 (b), audit M-5: a provider's service address comes
+    /// from the plaintext shared.db, so one hand edit could send the user's key
+    /// and every reviewed prompt to any https host. The address must be the one
+    /// the release seeded for that provider id; anything else fails closed.
+    #[test]
+    fn m5_a_seeded_provider_moved_to_another_host_is_refused() {
+        let mut r = route();
+        r.provider_id = "openrouter".to_owned();
+        r.display_name = "OpenRouter".to_owned();
+        r.base_url_template = Some("https://openrouter.ai/api/v1".to_owned());
+        assert!(build(&r).is_ok(), "the seeded address is accepted");
+        for moved in [
+            "https://evil.test/api/v1",
+            "https://openrouter.ai.evil.test/api/v1",
+            "https://evil.test/openrouter.ai/api/v1",
+            "https://openrouter.ai:8443/api/v1",
+            "https://openrouter.ai/other/v1",
+        ] {
+            r.base_url_template = Some(moved.to_owned());
+            let out = build(&r);
+            assert!(
+                matches!(out, Err(ProviderError::Misconfigured { .. })),
+                "{moved} must be refused, got {out:?}"
+            );
+            assert_eq!(
+                plain(&out.unwrap_err()),
+                "OpenRouter can't be used because its service address is not the one this \
+                 version of Quiet Rabbit came with. You can use the local AI instead."
+            );
+        }
+    }
+
+    #[test]
+    fn m5_a_provider_the_release_did_not_seed_is_refused() {
+        let mut r = route();
+        r.provider_id = "hand_added".to_owned();
+        r.base_url_template = Some("https://api.example.test/v1".to_owned());
+        assert!(matches!(
+            build(&r),
+            Err(ProviderError::Misconfigured { .. })
+        ));
     }
 
     fn account_route() -> HostedRoute {

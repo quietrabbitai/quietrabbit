@@ -111,6 +111,9 @@ pub struct PromotableRun {
 pub enum TopicStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -140,13 +143,19 @@ pub fn ensure_focus_dirs(
     focus_id: &str,
     topic_id: Option<&str>,
 ) -> Result<(PathBuf, Option<PathBuf>), TopicStoreError> {
-    let focus_dir = crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
+    let focus_dir = crate::persistence::path_segment::persona_dir(user_id, persona_id)?
         .join("focuses")
-        .join(focus_id);
+        .join(crate::persistence::path_segment::check_loose(
+            crate::persistence::path_segment::SegmentKind::Focus,
+            focus_id,
+        )?);
+    // items.id=636: the topic id is checked before the focus folder is made.
+    if let Some(tid) = topic_id {
+        crate::persistence::path_segment::check_loose(
+            crate::persistence::path_segment::SegmentKind::Topic,
+            tid,
+        )?;
+    }
     std::fs::create_dir_all(&focus_dir)?;
 
     let topic_dir = if let Some(tid) = topic_id {
@@ -166,17 +175,21 @@ pub fn get_plan_state_path(
     persona_id: &str,
     focus_id: &str,
     topic_id: &str,
-) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("focuses")
-        .join(focus_id)
-        .join("topics")
-        .join(topic_id)
-        .join("plan_state.db")
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?
+            .join("focuses")
+            .join(crate::persistence::path_segment::check_loose(
+                crate::persistence::path_segment::SegmentKind::Focus,
+                focus_id,
+            )?)
+            .join("topics")
+            .join(crate::persistence::path_segment::check_loose(
+                crate::persistence::path_segment::SegmentKind::Topic,
+                topic_id,
+            )?)
+            .join("plan_state.db"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -247,12 +260,8 @@ async fn open_outputs_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, TopicStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("outputs.db");
+    let db_path =
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("outputs.db");
 
     if !db_path.exists() {
         crate::persistence::migrations::migrate_outputs_db(user_id, persona_id, key_hex).await?;
@@ -297,7 +306,7 @@ pub async fn create_topic(
         let formatted = Utc::now().format("%Y-%m-%d %H:%M").to_string();
         format!("{} \u{2014} {}", focus_id, formatted)
     });
-    let plan_state_path = get_plan_state_path(user_id, persona_id, focus_id, &topic_id)
+    let plan_state_path = get_plan_state_path(user_id, persona_id, focus_id, &topic_id)?
         .to_string_lossy()
         .to_string();
 
