@@ -43,7 +43,8 @@ pub(crate) async fn persist_ingested_document(
     // A new document's first blob; matches the storage_version=1 that
     // save_ingested_output inserts below.
     let version = 1;
-    let storage_path = ingest_blob::ingest_blob_path(user_id, persona_id, output_id, version);
+    let storage_path = ingest_blob::ingest_blob_path(user_id, persona_id, output_id, version)
+        .map_err(|e| e.to_string())?;
 
     let saved = async {
         ingest_blob::write_encrypted_blob(

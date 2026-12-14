@@ -202,7 +202,7 @@ impl Fixture {
             ("out-1", 2, "second version, retained"),
             ("out-2", 1, "another document"),
         ] {
-            let path = ingest_blob::ingest_blob_path(USER, PERSONA, output, version);
+            let path = ingest_blob::ingest_blob_path(USER, PERSONA, output, version).unwrap();
             ingest_blob::write_encrypted_blob(
                 &path,
                 &self.dek,
@@ -220,8 +220,9 @@ impl Fixture {
             });
         }
         // A stale .tmp from an earlier interrupted write: old-key ciphertext.
-        let stale =
-            ingest_blob::stale_tmp_path(&ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 1));
+        let stale = ingest_blob::stale_tmp_path(
+            &ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 1).unwrap(),
+        );
         std::fs::write(stale, b"stale old ciphertext").unwrap();
     }
 
@@ -465,7 +466,7 @@ async fn password_change_rekeys_everything_and_the_old_password_opens_nothing() 
             .await
             .is_err()
     );
-    let blob = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 2);
+    let blob = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 2).unwrap();
     assert_eq!(
         ingest_blob::read_encrypted_blob(&blob, &outcome.new_dek, USER, PERSONA, "out-1", 2)
             .await
@@ -1673,7 +1674,7 @@ async fn a_stale_tmp_planted_mid_blob_is_removed_on_resume() {
     .await
     .unwrap_err();
     // The crash left junk beside a blob that is still to be rewritten.
-    let blob = ingest_blob::ingest_blob_path(USER, PERSONA, "out-2", 1);
+    let blob = ingest_blob::ingest_blob_path(USER, PERSONA, "out-2", 1).unwrap();
     std::fs::write(ingest_blob::stale_tmp_path(&blob), b"partial write").unwrap();
 
     let ResumeOutcome::Completed(outcome) = fx.resume_with_new_password().await.unwrap() else {
@@ -2538,7 +2539,7 @@ async fn a_resumed_rollback_walks_a_failed_item_though_others_are_rolled_back() 
 #[tokio::test]
 async fn retained_prior_versions_and_stale_tmp_files_are_handled() {
     let fx = Fixture::new().await;
-    let v1 = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 1);
+    let v1 = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", 1).unwrap();
     assert!(
         ingest_blob::stale_tmp_path(&v1).exists(),
         "setup plants a .tmp"
@@ -2547,7 +2548,7 @@ async fn retained_prior_versions_and_stale_tmp_files_are_handled() {
     assert!(!ingest_blob::stale_tmp_path(&v1).exists(), ".tmp deleted");
     // v1 AND the retained v2 both open under the new key only.
     for version in [1, 2] {
-        let path = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", version);
+        let path = ingest_blob::ingest_blob_path(USER, PERSONA, "out-1", version).unwrap();
         assert!(ingest_blob::blob_opens_under(
             &path,
             USER,

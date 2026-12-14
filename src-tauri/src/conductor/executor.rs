@@ -4553,7 +4553,7 @@ mod tests {
             .unwrap();
             // Nothing writes extra_metadata yet (items.id=714): set it directly.
             let mut conn = crate::providers::utils::connect_options_encrypted(
-                &crate::providers::utils::db_path_integration_keys("user-y"),
+                &crate::providers::utils::db_path_integration_keys("user-y").unwrap(),
                 &crate::auth::subkeys::test_key_hex(
                     "user-y",
                     &key_hex,
@@ -10802,7 +10802,8 @@ mod tests {
             .expect("domain_context.db");
             let path = crate::persistence::domain_context_store::get_domain_context_path(
                 user, persona, focus,
-            );
+            )
+            .unwrap();
             let db_key = crate::auth::subkeys::db_key_hex(
                 user,
                 &key_hex,

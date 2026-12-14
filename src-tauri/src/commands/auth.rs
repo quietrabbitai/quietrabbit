@@ -2369,8 +2369,8 @@ mod tests {
         // Remove every per-account store. The old check opened
         // integration_keys.db and would have reported an I/O-style failure
         // here. The wrap tag needs no file.
-        let ik = crate::providers::utils::db_path_integration_keys(&user_id);
-        let ck = crate::providers::utils::db_path_tier3_cookies(&user_id);
+        let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
+        let ck = crate::providers::utils::db_path_tier3_cookies(&user_id).unwrap();
         for p in [&ik, &ck] {
             for suffix in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
@@ -2451,8 +2451,8 @@ mod tests {
 
         // The state a crash between create_user_with_wrapper() and the
         // first database creation leaves behind: complete rows, no files.
-        let ik = crate::providers::utils::db_path_integration_keys(&user_id);
-        let ck = crate::providers::utils::db_path_tier3_cookies(&user_id);
+        let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
+        let ck = crate::providers::utils::db_path_tier3_cookies(&user_id).unwrap();
         for p in [&ik, &ck] {
             for suffix in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
@@ -2515,7 +2515,8 @@ mod tests {
 
         // A directory where the cookies database file belongs: opening it
         // as a database fails, after integration_keys.db has been created.
-        std::fs::create_dir_all(crate::providers::utils::db_path_tier3_cookies(&user_id)).unwrap();
+        std::fs::create_dir_all(crate::providers::utils::db_path_tier3_cookies(&user_id).unwrap())
+            .unwrap();
 
         let result =
             create_account_atomically(&_env.pool, &user_id, "Alice", &[1u8; 16], &material).await;
@@ -2529,8 +2530,10 @@ mod tests {
         let user_id = uuid::Uuid::new_v4().to_string();
         let material = test_material(&user_id);
 
-        std::fs::create_dir_all(crate::providers::utils::db_path_integration_keys(&user_id))
-            .unwrap();
+        std::fs::create_dir_all(
+            crate::providers::utils::db_path_integration_keys(&user_id).unwrap(),
+        )
+        .unwrap();
 
         let result =
             create_account_atomically(&_env.pool, &user_id, "Alice", &[1u8; 16], &material).await;
@@ -2628,8 +2631,12 @@ mod tests {
         let user_id = registry.with_key(|k| k.user_id.clone()).await.unwrap();
 
         assert!(user_store::has_any_users(&_env.pool).await.unwrap());
-        assert!(crate::providers::utils::db_path_integration_keys(&user_id).exists());
-        assert!(crate::providers::utils::db_path_tier3_cookies(&user_id).exists());
+        assert!(crate::providers::utils::db_path_integration_keys(&user_id)
+            .unwrap()
+            .exists());
+        assert!(crate::providers::utils::db_path_tier3_cookies(&user_id)
+            .unwrap()
+            .exists());
         assert!(user_store::get_key_wrapper_state(&_env.pool, &user_id)
             .await
             .unwrap()
@@ -2646,7 +2653,7 @@ mod tests {
         let user_id = registry.with_key(|k| k.user_id.clone()).await.unwrap();
         registry.clear().await;
 
-        let ik = crate::providers::utils::db_path_integration_keys(&user_id);
+        let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", ik.display()));
         }
@@ -3092,7 +3099,7 @@ mod tests {
         .await
         .expect("outputs.db migration must succeed");
 
-        let db_path = crate::providers::utils::db_path_outputs(&user.id, &persona_id);
+        let db_path = crate::providers::utils::db_path_outputs(&user.id, &persona_id).unwrap();
         let run_id = uuid::Uuid::new_v4().to_string();
         let expired_id = uuid::Uuid::new_v4().to_string();
         {
@@ -3254,7 +3261,7 @@ mod tests {
         use sqlx::ConnectOptions;
 
         crate::providers::utils::connect_options_encrypted(
-            &crate::providers::utils::db_path_outputs(user_id, persona_id),
+            &crate::providers::utils::db_path_outputs(user_id, persona_id).unwrap(),
             &crate::auth::subkeys::test_key_hex(
                 user_id,
                 personal_key_hex,
@@ -3444,7 +3451,8 @@ mod tests {
         use crate::persistence::output_store;
         let output_id = uuid::Uuid::new_v4().to_string();
         let path =
-            crate::persistence::ingest_blob::ingest_blob_path(user_id, persona_id, &output_id, 1);
+            crate::persistence::ingest_blob::ingest_blob_path(user_id, persona_id, &output_id, 1)
+                .unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"x").unwrap();
         let run = output_store::create_ingest_focus_run(user_id, persona_id, key_hex)

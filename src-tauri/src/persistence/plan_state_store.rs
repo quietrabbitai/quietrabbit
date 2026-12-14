@@ -162,6 +162,9 @@ pub struct StateCeilingStatus {
 pub enum PlanStateStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -198,7 +201,7 @@ async fn open_plan_state_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, PlanStateStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
 
     if !db_path.exists() {
         crate::persistence::migrations::migrate_plan_state_db(
@@ -252,7 +255,7 @@ pub async fn ensure_plan_state_db(
     .map_err(|e| PlanStateStoreError::Migration(e.to_string()))?;
     Ok(get_plan_state_db_path(
         user_id, persona_id, focus_id, topic_id,
-    ))
+    )?)
 }
 
 // ---------------------------------------------------------------------------
@@ -269,7 +272,7 @@ pub async fn get_topic_header(
     topic_id: &str,
     key_hex: &str,
 ) -> Result<Option<TopicHeader>, PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(None);
     }
@@ -350,7 +353,7 @@ pub async fn update_topic_header(
     name: Option<&str>,
     increment_session: bool,
 ) -> Result<(), PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(());
     }
@@ -417,7 +420,7 @@ pub async fn get_eligible_blocks(
     max_tokens: Option<i32>,
     block_types: Option<Vec<String>>,
 ) -> Result<Vec<PlanStateBlock>, PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(vec![]);
     }
@@ -523,7 +526,7 @@ pub async fn get_sensitivity_ceiling(
         return Ok("standard".to_owned());
     }
 
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok("standard".to_owned());
     }
@@ -689,7 +692,7 @@ pub async fn archive_all_blocks(
     topic_id: &str,
     key_hex: &str,
 ) -> Result<u64, PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(0);
     }
@@ -764,7 +767,7 @@ pub async fn consume_handoff_token(
     key_hex: &str,
     token_id: &str,
 ) -> Result<bool, PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(false);
     }
@@ -796,7 +799,7 @@ pub async fn expire_overdue_handoff_tokens(
     topic_id: &str,
     key_hex: &str,
 ) -> Result<u64, PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(0);
     }
@@ -830,7 +833,7 @@ pub async fn get_state_ceiling_status(
     topic_id: &str,
     key_hex: &str,
 ) -> Result<Option<StateCeilingStatus>, PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(None);
     }
@@ -864,7 +867,7 @@ pub async fn record_ceiling_notification_sent(
     topic_id: &str,
     key_hex: &str,
 ) -> Result<(), PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(());
     }
@@ -892,7 +895,7 @@ pub async fn record_ceiling_user_response(
     key_hex: &str,
     response: &str,
 ) -> Result<(), PlanStateStoreError> {
-    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id);
+    let db_path = get_plan_state_db_path(user_id, persona_id, focus_id, topic_id)?;
     if !db_path.exists() {
         return Ok(());
     }

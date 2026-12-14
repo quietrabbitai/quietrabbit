@@ -71,6 +71,9 @@ use thiserror::Error;
 pub enum GroupStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
@@ -91,12 +94,11 @@ pub enum GroupStoreError {
 // Path helper
 // ---------------------------------------------------------------------------
 
-fn get_group_db_path(persona_id: &str, group_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("groups")
-        .join(persona_id)
-        .join(group_id)
-        .join("group.db")
+fn get_group_db_path(
+    persona_id: &str,
+    group_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::group_dir(persona_id, group_id)?.join("group.db"))
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +118,7 @@ pub(crate) async fn open_group_db(
     group_id: &str,
     key_hex: &str,
 ) -> Result<SqliteConnection, GroupStoreError> {
-    let db_path = get_group_db_path(persona_id, group_id);
+    let db_path = get_group_db_path(persona_id, group_id)?;
 
     if !db_path.exists() {
         crate::persistence::migrations::migrate_group_db(persona_id, group_id, key_hex).await?;
@@ -153,7 +155,7 @@ pub(crate) async fn rekey_group_db(
     old_key_hex: &str,
     new_key_hex: &str,
 ) -> Result<(), GroupStoreError> {
-    let db_path = get_group_db_path(persona_id, group_id);
+    let db_path = get_group_db_path(persona_id, group_id)?;
 
     let mut conn = crate::providers::utils::connect_options_encrypted(&db_path, old_key_hex)?
         .create_if_missing(false)
@@ -1830,7 +1832,7 @@ mod tests {
         let group_id = "self-heal-group";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
-        let db_path = get_group_db_path(persona_id, group_id);
+        let db_path = get_group_db_path(persona_id, group_id).unwrap();
         assert!(
             !db_path.exists(),
             "test setup must start with no db file -- that's the fresh-pair \

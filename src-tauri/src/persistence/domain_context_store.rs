@@ -41,6 +41,9 @@ use thiserror::Error;
 pub enum DomainContextStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -145,15 +148,20 @@ fn get_eligible_scopes(execution_tier: i32) -> &'static [&'static str] {
 // Path helper
 // ---------------------------------------------------------------------------
 
-pub(crate) fn get_domain_context_path(user_id: &str, persona_id: &str, focus_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("focuses")
-        .join(focus_id)
-        .join("domain_context.db")
+pub(crate) fn get_domain_context_path(
+    user_id: &str,
+    persona_id: &str,
+    focus_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?
+            .join("focuses")
+            .join(crate::persistence::path_segment::check_loose(
+                crate::persistence::path_segment::SegmentKind::Focus,
+                focus_id,
+            )?)
+            .join("domain_context.db"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +187,7 @@ async fn open_domain_context_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, DomainContextStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_domain_context_path(user_id, persona_id, focus_id);
+    let db_path = get_domain_context_path(user_id, persona_id, focus_id)?;
 
     if !db_path.exists() {
         crate::persistence::migrations::migrate_domain_context_db(
@@ -257,7 +265,7 @@ pub async fn ensure_domain_context_db(
     focus_id: &str,
     key_hex: &str,
 ) -> Result<PathBuf, DomainContextStoreError> {
-    let db_path = get_domain_context_path(user_id, persona_id, focus_id);
+    let db_path = get_domain_context_path(user_id, persona_id, focus_id)?;
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -286,7 +294,7 @@ pub async fn get_eligible_blocks(
     execution_tier: i32,
     max_tokens: Option<i32>,
 ) -> Result<Vec<DomainContextBlock>, DomainContextStoreError> {
-    let db_path = get_domain_context_path(user_id, persona_id, focus_id);
+    let db_path = get_domain_context_path(user_id, persona_id, focus_id)?;
     if !db_path.exists() {
         return Ok(vec![]);
     }
@@ -370,7 +378,7 @@ pub async fn get_standing_summary(
     focus_id: &str,
     key_hex: &str,
 ) -> Result<Option<StandingSummary>, DomainContextStoreError> {
-    let db_path = get_domain_context_path(user_id, persona_id, focus_id);
+    let db_path = get_domain_context_path(user_id, persona_id, focus_id)?;
     if !db_path.exists() {
         return Ok(None);
     }
@@ -421,7 +429,7 @@ pub async fn list_pending_extractions(
     focus_id: &str,
     key_hex: &str,
 ) -> Result<Vec<PendingExtraction>, DomainContextStoreError> {
-    let db_path = get_domain_context_path(user_id, persona_id, focus_id);
+    let db_path = get_domain_context_path(user_id, persona_id, focus_id)?;
     if !db_path.exists() {
         return Ok(vec![]);
     }
@@ -672,7 +680,7 @@ pub async fn revoke_block(
     reason: &str,
 ) -> Result<bool, DomainContextStoreError> {
     let timestamp = crate::providers::utils::now();
-    let db_path = get_domain_context_path(user_id, persona_id, focus_id);
+    let db_path = get_domain_context_path(user_id, persona_id, focus_id)?;
     if !db_path.exists() {
         return Ok(false);
     }

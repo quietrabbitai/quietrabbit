@@ -469,6 +469,10 @@ mod tests {
             "defines connect_options_encrypted, opens nothing",
         ),
         (
+            "persistence/path_segment_tests.rs",
+            "items.id=636 test: shows the opener never creates an unsafe path, with a test key and no account",
+        ),
+        (
             "persistence/migrations.rs",
             "create/migrate helpers, run at account creation and unlock",
         ),

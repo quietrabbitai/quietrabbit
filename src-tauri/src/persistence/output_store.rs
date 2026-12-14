@@ -144,6 +144,9 @@ pub struct OutputRecord {
 pub enum OutputStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -168,13 +171,11 @@ pub enum OutputStoreError {
 // Path helper
 // ---------------------------------------------------------------------------
 
-fn get_outputs_db_path(user_id: &str, persona_id: &str) -> PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("outputs.db")
+fn get_outputs_db_path(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("outputs.db"))
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +272,7 @@ async fn open_outputs_db_with(
     retry_on_lock: bool,
 ) -> Result<SqliteConnection, OutputStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_outputs_db_path(user_id, persona_id);
+    let db_path = get_outputs_db_path(user_id, persona_id)?;
 
     // BUG FOUND + FIXED (items.id=412 live verification pass, same class as
     // items.id=384 slice 7's message_store.rs fix and items.id=389's
@@ -732,7 +733,7 @@ pub async fn get_focus_last_used(
     key_hex: &str,
     focus_id: &str,
 ) -> Option<String> {
-    if key_hex.is_empty() || !get_outputs_db_path(user_id, persona_id).exists() {
+    if key_hex.is_empty() || !get_outputs_db_path(user_id, persona_id).is_ok_and(|p| p.exists()) {
         return None;
     }
 
@@ -774,7 +775,7 @@ pub async fn get_last_used_map(
     persona_id: &str,
     key_hex: &str,
 ) -> std::collections::HashMap<String, String> {
-    if key_hex.is_empty() || !get_outputs_db_path(user_id, persona_id).exists() {
+    if key_hex.is_empty() || !get_outputs_db_path(user_id, persona_id).is_ok_and(|p| p.exists()) {
         return std::collections::HashMap::new();
     }
 
@@ -1130,7 +1131,7 @@ pub async fn sweep_deleted_blobs(
 ) -> Result<BlobSweep, OutputStoreError> {
     let io = |e: std::io::Error| OutputStoreError::Validation(e.to_string());
     let mut sweep = BlobSweep::default();
-    let dir = crate::persistence::ingest_blob::ingested_documents_dir(user_id, persona_id);
+    let dir = crate::persistence::ingest_blob::ingested_documents_dir(user_id, persona_id)?;
     let mut entries = match tokio::fs::read_dir(&dir).await {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sweep),
@@ -3271,7 +3272,7 @@ mod tests {
         let persona_id = "self-heal-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
-        let db_path = get_outputs_db_path(user_id, persona_id);
+        let db_path = get_outputs_db_path(user_id, persona_id).unwrap();
         assert!(
             !db_path.exists(),
             "test setup must start with no db file -- that's the fresh-persona case under test"
@@ -3325,7 +3326,7 @@ mod tests {
         let user_id = "stale-pre-source-user";
         let persona_id = "stale-pre-source-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
-        let db_path = get_outputs_db_path(user_id, persona_id);
+        let db_path = get_outputs_db_path(user_id, persona_id).unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap())
             .expect("failed to create parent dirs for test db");
 

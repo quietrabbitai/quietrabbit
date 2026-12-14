@@ -2679,7 +2679,7 @@ mod tests {
         let h = Harness::new().await;
         let words = h.account().await;
         let user_id = persona_then_sign_out(&h, "Home").await;
-        let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1");
+        let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1").unwrap();
         std::fs::write(&damaged, b"damaged on disk").unwrap();
 
         h.restore(&words, NEW_PASSWORD).await.unwrap();
@@ -2707,7 +2707,7 @@ mod tests {
         let h = Harness::new().await;
         h.account().await;
         let user_id = persona_then_sign_out(&h, "Home").await;
-        let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1");
+        let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1").unwrap();
         std::fs::write(&damaged, b"damaged on disk").unwrap();
         h.login(PASSWORD).await.unwrap();
 
@@ -2749,6 +2749,7 @@ mod tests {
         let words = h.account().await;
         let user_id = persona_then_sign_out(&h, "Home").await;
         let keys = crate::providers::utils::db_path_personal(&user_id, "persona-1")
+            .unwrap()
             .ancestors()
             .nth(3)
             .unwrap()

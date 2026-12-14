@@ -127,6 +127,7 @@ async fn draft_count(conn: &mut SqliteConnection) -> usize {
 
 fn blob_root() -> std::path::PathBuf {
     ingest_blob::ingest_blob_path(USER, PERSONA, "x", 1)
+        .unwrap()
         .parent()
         .and_then(|p| p.parent())
         .unwrap()

@@ -345,6 +345,10 @@ mod tests {
             "defines connect_options_encrypted, opens nothing",
         ),
         (
+            "persistence/path_segment_tests.rs",
+            "items.id=636 test: shows the opener never creates an unsafe path, with a test key and no account",
+        ),
+        (
             "persistence/group_store.rs",
             "group.db is keyed by the random group key, not a DEK subkey",
         ),

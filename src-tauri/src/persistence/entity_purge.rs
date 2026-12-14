@@ -118,6 +118,9 @@ pub enum PurgeError {
     Output(#[from] output_store::OutputStoreError),
     #[error("{0}")]
     Validation(String),
+    /// items.id=636: an id that can't be a folder name; nothing was opened.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
 }
 
 /// What a purge removed (or, from `preview_purge`, will remove).
@@ -700,13 +703,12 @@ pub async fn purge_all_devices(
     Ok(totals)
 }
 
-fn persona_file(user_id: &str, persona_id: &str, name: &str) -> std::path::PathBuf {
-    crate::persistence::migrations::get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join(name)
+fn persona_file(
+    user_id: &str,
+    persona_id: &str,
+    name: &str,
+) -> Result<std::path::PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join(name))
 }
 
 /// reconcile for one persona, opening its two databases only if both files exist
@@ -717,8 +719,8 @@ pub async fn reconcile_persona(
     persona_id: &str,
     key_hex: &str,
 ) -> Result<ReconcileReport, PurgeError> {
-    if !persona_file(user_id, persona_id, "personal.db").exists()
-        || !persona_file(user_id, persona_id, "outputs.db").exists()
+    if !persona_file(user_id, persona_id, "personal.db")?.exists()
+        || !persona_file(user_id, persona_id, "outputs.db")?.exists()
     {
         return Ok(ReconcileReport::default());
     }

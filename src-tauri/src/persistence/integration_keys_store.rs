@@ -55,6 +55,9 @@ use thiserror::Error;
 pub enum IntegrationKeysStoreError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -159,7 +162,9 @@ fn row_to_integration_key(r: &sqlx::sqlite::SqliteRow) -> Result<IntegrationKey,
 // Path + DB opener
 // ---------------------------------------------------------------------------
 
-fn get_integration_keys_db_path(user_id: &str) -> PathBuf {
+fn get_integration_keys_db_path(
+    user_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
     crate::providers::utils::db_path_integration_keys(user_id)
 }
 
@@ -172,7 +177,7 @@ pub(crate) async fn open_integration_keys_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, IntegrationKeysStoreError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let db_path = get_integration_keys_db_path(user_id);
+    let db_path = get_integration_keys_db_path(user_id)?;
 
     // Always migrate, not only when the file is missing (items.id=389, the
     // same bug personal_store.rs and output_store.rs fixed): an
@@ -1153,7 +1158,7 @@ mod tests {
 
         {
             let mut conn = crate::providers::utils::connect_options_encrypted(
-                &get_integration_keys_db_path(user_id),
+                &get_integration_keys_db_path(user_id).unwrap(),
                 &crate::auth::subkeys::test_key_hex(
                     user_id,
                     TEST_KEY_HEX,
@@ -1203,13 +1208,13 @@ mod tests {
 
         // Efficiency 1 Fix A: this process already migrated the file, so the next open
         // would skip it; the test changed the file behind the open's back.
-        crate::persistence::migrations::forget_migrated_for_test(&get_integration_keys_db_path(
-            user_id,
-        ));
+        crate::persistence::migrations::forget_migrated_for_test(
+            &get_integration_keys_db_path(user_id).unwrap(),
+        );
         let found = get_active_key(user_id, TEST_KEY_HEX, "openai", "api_key", None).await;
 
         let mut conn = crate::providers::utils::connect_options_encrypted(
-            &get_integration_keys_db_path(user_id),
+            &get_integration_keys_db_path(user_id).unwrap(),
             &crate::auth::subkeys::test_key_hex(
                 user_id,
                 TEST_KEY_HEX,

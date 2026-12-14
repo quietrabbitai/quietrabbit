@@ -139,33 +139,28 @@ pub fn db_path_shared() -> PathBuf {
 
 /// Path to a user's personal.db (encrypted).
 /// Python oracle: get_data_root() / "users" / user_id / "personas" / persona_id / "personal.db"
-pub fn db_path_personal(user_id: &str, persona_id: &str) -> PathBuf {
-    get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("personal.db")
+pub fn db_path_personal(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("personal.db"))
 }
 
 /// Path to a user's outputs.db (encrypted).
 /// Python oracle: get_data_root() / "users" / user_id / "personas" / persona_id / "outputs.db"
-pub fn db_path_outputs(user_id: &str, persona_id: &str) -> PathBuf {
-    get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("outputs.db")
+pub fn db_path_outputs(
+    user_id: &str,
+    persona_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("outputs.db"))
 }
 
 /// Path to a user's integration_keys.db (encrypted).
 /// Python oracle: get_data_root() / "users" / user_id / "integration_keys.db"
-pub fn db_path_integration_keys(user_id: &str) -> PathBuf {
-    get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("integration_keys.db")
+pub fn db_path_integration_keys(
+    user_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::user_dir(user_id)?.join("integration_keys.db"))
 }
 
 /// Path to a user's cloud_chat_cookies.db (encrypted). Per-user, not
@@ -176,11 +171,10 @@ pub fn db_path_integration_keys(user_id: &str) -> PathBuf {
 /// prefix, deliberately left unrenamed there (internal-only, zero
 /// externally-visible cost); only the on-disk filename this function
 /// returns changed, via migrate_tier3_cookies_db's one-time atomic rename.
-pub fn db_path_tier3_cookies(user_id: &str) -> PathBuf {
-    get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("cloud_chat_cookies.db")
+pub fn db_path_tier3_cookies(
+    user_id: &str,
+) -> Result<PathBuf, crate::persistence::path_segment::UnsafePathSegment> {
+    Ok(crate::persistence::path_segment::user_dir(user_id)?.join("cloud_chat_cookies.db"))
 }
 
 // ---------------------------------------------------------------------------
@@ -277,9 +271,12 @@ pub fn connect_options_encrypted(
     path: &Path,
     key_hex: &str,
 ) -> Result<SqliteConnectOptions, SqlcipherUnavailable> {
+    // items.id=636: a path with a `..` part, a NUL or an unsafe id folder is
+    // never created; opening it fails instead.
+    let creatable = crate::persistence::path_segment::check_db_path(path).is_ok();
     let options = quiet_connect_options()
         .filename(path)
-        .create_if_missing(true);
+        .create_if_missing(creatable);
     // The SQLCipher check, then key and cipher_compatibility (items.id=1001).
     Ok(sqlcipher_guard::keyed(options, key_hex)?
         .pragma("journal_mode", journal_mode_value()) // AFTER key
@@ -554,7 +551,7 @@ mod tests {
         let saved = std::env::var("QR_DATA_ROOT").ok();
 
         std::env::set_var("QR_DATA_ROOT", "/data");
-        let path = db_path_personal("user-1", "persona-abc");
+        let path = db_path_personal("user-1", "persona-abc").unwrap();
         assert_eq!(
             path,
             PathBuf::from("/data/users/user-1/personas/persona-abc/personal.db")
@@ -572,7 +569,7 @@ mod tests {
         let saved = std::env::var("QR_DATA_ROOT").ok();
 
         std::env::set_var("QR_DATA_ROOT", "/data");
-        let path = db_path_outputs("user-1", "persona-abc");
+        let path = db_path_outputs("user-1", "persona-abc").unwrap();
         assert_eq!(
             path,
             PathBuf::from("/data/users/user-1/personas/persona-abc/outputs.db")
@@ -590,7 +587,7 @@ mod tests {
         let saved = std::env::var("QR_DATA_ROOT").ok();
 
         std::env::set_var("QR_DATA_ROOT", "/data");
-        let path = db_path_integration_keys("user-1");
+        let path = db_path_integration_keys("user-1").unwrap();
         assert_eq!(
             path,
             PathBuf::from("/data/users/user-1/integration_keys.db")

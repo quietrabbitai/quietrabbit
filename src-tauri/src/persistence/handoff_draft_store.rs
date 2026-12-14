@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(read_draft(&mut c, FOCUS, &id).await.unwrap().as_str(), text);
 
         // The blob is the same bytes.
-        let path = ingest_blob::ingest_blob_path(USER, PERSONA, &id, 1);
+        let path = ingest_blob::ingest_blob_path(USER, PERSONA, &id, 1).unwrap();
         let plain = ingest_blob::read_encrypted_blob(&path, &KEY, USER, PERSONA, &id, 1)
             .await
             .unwrap();
@@ -375,6 +375,7 @@ mod tests {
         ));
         // No blob directory was ever created for this persona.
         let blob_root = ingest_blob::ingest_blob_path(USER, PERSONA, "x", 1)
+            .unwrap()
             .parent()
             .and_then(|p| p.parent())
             .unwrap()
@@ -538,7 +539,7 @@ mod tests {
     // -- delete removes the bytes (items.id=643, decisions.id=859) -------------
 
     fn blob_dir(id: &str) -> std::path::PathBuf {
-        let mut path = ingest_blob::ingest_blob_path(USER, PERSONA, id, 1);
+        let mut path = ingest_blob::ingest_blob_path(USER, PERSONA, id, 1).unwrap();
         path.pop();
         path
     }

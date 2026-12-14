@@ -1040,6 +1040,7 @@ mod tests {
 
     fn blob_dir(output_id: &str) -> std::path::PathBuf {
         ingest_blob::ingest_blob_path(TEST_USER, TEST_PERSONA, output_id, 1)
+            .unwrap()
             .parent()
             .unwrap()
             .to_path_buf()
@@ -1070,7 +1071,7 @@ mod tests {
 
         persist("out-ok", &key, "general").await.expect("must save");
 
-        let path = ingest_blob::ingest_blob_path(TEST_USER, TEST_PERSONA, "out-ok", 1);
+        let path = ingest_blob::ingest_blob_path(TEST_USER, TEST_PERSONA, "out-ok", 1).unwrap();
         let plain = ingest_blob::read_encrypted_blob(
             &path,
             &TEST_DATA_KEY,

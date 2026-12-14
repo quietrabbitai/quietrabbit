@@ -119,6 +119,9 @@ use crate::providers::utils::{connect_options_encrypted, db_path_outputs, now};
 pub enum LifecycleError {
     #[error(transparent)]
     Sqlcipher(#[from] crate::persistence::sqlcipher_guard::SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     /// The account's key epoch changed since this session unlocked
     /// (auth::epoch_guard, items.id=629).
     #[error("{0}")]
@@ -1758,7 +1761,7 @@ async fn open_outputs_db(
     key_hex: &str,
 ) -> Result<SqliteConnection, LifecycleError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
-    let path = db_path_outputs(user_id, persona_id);
+    let path = db_path_outputs(user_id, persona_id)?;
 
     if !path.exists() {
         crate::persistence::migrations::migrate_outputs_db(user_id, persona_id, key_hex)

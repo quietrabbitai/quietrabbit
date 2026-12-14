@@ -42,7 +42,7 @@ fn new_id() -> String {
 
 /// A directory under ingested_documents with two version files.
 fn files(name: &str) -> PathBuf {
-    let dir = ingested_documents_dir(USER, PERSONA).join(name);
+    let dir = ingested_documents_dir(USER, PERSONA).unwrap().join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("v1.enc"), b"x").unwrap();
     std::fs::write(dir.join("v2.enc"), b"x").unwrap();
@@ -64,7 +64,9 @@ async fn document(set: &str) -> PathBuf {
         "personal",
         "writing-assistant",
         None,
-        &ingest_blob_path(USER, PERSONA, &id, 1).to_string_lossy(),
+        &ingest_blob_path(USER, PERSONA, &id, 1)
+            .unwrap()
+            .to_string_lossy(),
         "a.txt",
         None,
     )
@@ -126,7 +128,9 @@ async fn leaves_alone_and_counts_what_no_row_shows_deleted() {
     let unknown = files(&new_id());
     let not_an_id = files("notes");
     let uppercase = files(&new_id().to_uppercase());
-    let stray = ingested_documents_dir(USER, PERSONA).join(new_id());
+    let stray = ingested_documents_dir(USER, PERSONA)
+        .unwrap()
+        .join(new_id());
     std::fs::write(&stray, b"x").unwrap();
     assert_eq!(sweep().await, counts(1, 0, 4));
     for path in [&unknown, &not_an_id, &uppercase, &stray] {

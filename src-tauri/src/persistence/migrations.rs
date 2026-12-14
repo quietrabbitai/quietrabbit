@@ -64,6 +64,9 @@ pub enum MigrationError {
     Sqlx(#[from] sqlx::Error),
     #[error(transparent)]
     Sqlcipher(#[from] SqlcipherUnavailable),
+    /// items.id=636: an id that can't be a folder name; nothing was created.
+    #[error(transparent)]
+    UnsafePath(#[from] crate::persistence::path_segment::UnsafePathSegment),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     /// A database key could not be derived from the data key
@@ -1471,7 +1474,10 @@ fn record_migrated(path: &Path, prefix: &str, key_hex: Option<&str>) {
 /// so the next open of each migrates it again. Key rotation calls it when it starts
 /// and when it ends, whatever the outcome.
 pub fn forget_migrated_files_of_user(user_id: &str) {
-    let root = get_data_root().join("users").join(user_id);
+    // items.id=636: an unsafe id has no files here to forget.
+    let Ok(root) = crate::persistence::path_segment::user_dir(user_id) else {
+        return;
+    };
     migrated_files()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2065,6 +2071,9 @@ async fn migrate_db_file(
     if key_hex.is_some() {
         sqlcipher_guard::ensure_sqlcipher()?;
     }
+    // items.id=636: the second check, for any path that did not come
+    // through a path_segment builder.
+    crate::persistence::path_segment::check_db_path(db_path)?;
     std::fs::create_dir_all(db_path.parent().unwrap())?;
     let lock = path_lock(db_path);
     let _guard = lock.lock().await;
@@ -2121,12 +2130,8 @@ pub async fn migrate_personal_db(
     persona_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("personal.db");
+    let db_path =
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("personal.db");
     let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::Personal, persona_id)?;
     migrate_db_file(&db_path, "personal", Some(&key)).await
 }
@@ -2146,11 +2151,8 @@ pub async fn migrate_group_db(
     group_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("groups")
-        .join(persona_id)
-        .join(group_id)
-        .join("group.db");
+    let db_path =
+        crate::persistence::path_segment::group_dir(persona_id, group_id)?.join("group.db");
     migrate_db_file(&db_path, "group", Some(key_hex)).await
 }
 
@@ -2160,12 +2162,8 @@ pub async fn migrate_outputs_db(
     persona_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("outputs.db");
+    let db_path =
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("outputs.db");
     let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::Outputs, persona_id)?;
     migrate_db_file(&db_path, "outputs", Some(&key)).await
 }
@@ -2176,12 +2174,8 @@ pub async fn migrate_messages_db(
     persona_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("personas")
-        .join(persona_id)
-        .join("messages.db");
+    let db_path =
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)?.join("messages.db");
     let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::Messages, persona_id)?;
     migrate_db_file(&db_path, "messages", Some(&key)).await
 }
@@ -2204,22 +2198,15 @@ pub async fn migrate_view_cache_db(
     share_id: &str,
     key_hex: &str,
 ) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("persona_view_shares")
-        .join(share_id)
-        .join("view_cache.db");
+    let db_path =
+        crate::persistence::path_segment::view_share_dir(user_id, share_id)?.join("view_cache.db");
     let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::ViewCache, share_id)?;
     migrate_db_file(&db_path, "view_cache", Some(&key)).await
 }
 
 /// Migrate a user's integration_keys.db (encrypted). key_hex: bare hex bytes only.
 pub async fn migrate_keys_db(user_id: &str, key_hex: &str) -> Result<u32, MigrationError> {
-    let db_path = get_data_root()
-        .join("users")
-        .join(user_id)
-        .join("integration_keys.db");
+    let db_path = crate::persistence::path_segment::user_dir(user_id)?.join("integration_keys.db");
     let key = subkeys::db_key_hex(
         user_id,
         key_hex,
@@ -2281,7 +2268,7 @@ fn rename_legacy_db_file_if_safe(old_path: &Path, new_path: &Path) {
 /// -- cheap and idempotent once the rename has actually happened (old_path
 /// no longer exists, so the guard short-circuits immediately).
 pub async fn migrate_tier3_cookies_db(user_id: &str, key_hex: &str) -> Result<u32, MigrationError> {
-    let dir = get_data_root().join("users").join(user_id);
+    let dir = crate::persistence::path_segment::user_dir(user_id)?;
     let old_path = dir.join("tier3_cookies.db");
     let db_path = dir.join("cloud_chat_cookies.db");
     rename_legacy_db_file_if_safe(&old_path, &db_path);
@@ -2311,7 +2298,7 @@ pub async fn migrate_domain_context_db(
 ) -> Result<u32, MigrationError> {
     let db_path = crate::persistence::domain_context_store::get_domain_context_path(
         user_id, persona_id, focus_id,
-    );
+    )?;
     let key = subkeys::db_key_hex(
         user_id,
         key_hex,
@@ -2332,7 +2319,7 @@ pub async fn migrate_plan_state_db(
 ) -> Result<u32, MigrationError> {
     let db_path = crate::persistence::topic_store::get_plan_state_path(
         user_id, persona_id, focus_id, topic_id,
-    );
+    )?;
     let key = subkeys::db_key_hex(
         user_id,
         key_hex,
