@@ -84,16 +84,16 @@ function useDocumentLineage(
     const backward: Promise<OutputInfo | null> =
       output.document_relationship === 'fork' && output.parent_output_id !== null
         ? commands
-            .getOutput(output.parent_output_id, userId, personaId)
+            .getOutput(output.parent_output_id,personaId)
             .then((r) => (r.status === 'ok' ? r.data : null))
         : output.document_relationship === 'update'
           ? commands
-              .getPredecessor(output.id, userId, personaId)
+              .getPredecessor(output.id,personaId)
               .then((r) => (r.status === 'ok' ? r.data : null))
           : Promise.resolve(null)
 
     const forward = commands
-      .listForwardLinks(output.id, userId, personaId)
+      .listForwardLinks(output.id,personaId)
       .then((r) => (r.status === 'ok' ? r.data : []))
 
     Promise.all([backward, forward]).then(([b, f]) => {
@@ -217,7 +217,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     // views it's asking for.
     // Handoff 4 task 16 (FE-4): an older list never overwrites a newer one.
     const read = listReads.begin()
-    commands.listOutputs(userId, personaId, null, null, null, sourceView).then((result) => {
+    commands.listOutputs(personaId, null, null, null, sourceView).then((result) => {
       if (read.stale) return
       if (result.status === 'ok') {
         setOutputs(result.data)
@@ -237,7 +237,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     const otherSource: LibrarySourceView =
       sourceView === 'qr_generated' ? 'external_ingested' : 'qr_generated'
     const read = probeReads.begin()
-    commands.listOutputs(userId, personaId, null, null, null, otherSource).then((result) => {
+    commands.listOutputs(personaId, null, null, null, otherSource).then((result) => {
       if (read.stale) return
       if (result.status === 'ok') {
         setOtherSourceHasDocs(result.data.length > 0)
@@ -254,7 +254,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setViewedOutput(null)
     setViewError(null)
     const read = viewReads.begin()
-    commands.getOutput(selectedOutputId, userId, personaId).then((result) => {
+    commands.getOutput(selectedOutputId,personaId).then((result) => {
       if (read.stale) return
       if (result.status === 'ok') {
         setViewedOutput(result.data)
@@ -309,7 +309,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction('copy')
     setCopyStatus('pending')
     setCopyError(null)
-    commands.copyOutputToClipboard(selectedOutputId, userId, personaId).then((result) => {
+    commands.copyOutputToClipboard(selectedOutputId,personaId).then((result) => {
       if (result.status === 'ok') {
         setCopyStatus('success')
       } else {
@@ -319,7 +319,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         setCopyError(result.error)
       }
     })
-  }, [selectedOutputId, userId, personaId])
+  }, [selectedOutputId, personaId])
 
   // Import new version (decisions.id=827/items.id=565): the native picker
   // itself is the only gate -- no extra confirmation dialog, and no
@@ -356,7 +356,6 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
 
         return commands
           .storeIngestedDocument(
-            userId,
             personaId,
             focusSlug,
             selected.project_entity_id,
@@ -371,7 +370,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
               return
             }
             return commands
-              .updateActiveDocument(storeResult.data.output_id, selectedOutputId, userId, personaId)
+              .updateActiveDocument(storeResult.data.output_id, selectedOutputId,personaId)
               .then((linkResult) => {
                 if (linkResult.status !== 'ok') {
                   setImportStatus('error')
@@ -380,7 +379,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
                 }
                 setImportStatus('success')
                 const read = listReads.begin()
-                commands.listOutputs(userId, personaId, null, null, null, sourceView).then((result) => {
+                commands.listOutputs(personaId, null, null, null, sourceView).then((result) => {
                   if (read.stale) return
                   if (result.status === 'ok') setOutputs(result.data)
                 })
@@ -392,7 +391,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         setImportStatus('error')
         setImportError(err instanceof Error ? err.message : String(err))
       })
-  }, [selectedOutputId, userId, personaId, outputs, sourceView, t])
+  }, [selectedOutputId, personaId, outputs, sourceView, t])
 
   // items.id=558: the discoverable entry point toggles between the two
   // views -- no separate "close" affordance needed, since re-clicking it

@@ -113,7 +113,7 @@ export function FocusSettingsControls({
     let cancelled = false
     setSettings(null)
     setLoadError(null)
-    commands.getFocusSettings(userId, personaId, focusId).then((result) => {
+    commands.getFocusSettings(personaId, focusId).then((result) => {
       if (cancelled) return
       if (result.status === 'ok') {
         setSettings(result.data)
@@ -153,7 +153,7 @@ export function FocusSettingsControls({
     }
     setSaving(true)
     setSaveError(null)
-    commands.updateFocusSettings(userId, request).then((result) => {
+    commands.updateFocusSettings(request).then((result) => {
       setSaving(false)
       if (result.status === 'ok') {
         applyResult(result.data)

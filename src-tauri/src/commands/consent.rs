@@ -87,6 +87,9 @@ use crate::providers::utils::now;
 #[derive(Debug, Deserialize, Type)]
 pub struct SubmitConsentDecisionRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     /// "approved" | "declined"
@@ -96,6 +99,9 @@ pub struct SubmitConsentDecisionRequest {
 #[derive(Debug, Deserialize, Type)]
 pub struct SubmitFloorConsentDecisionRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub abstraction_tier: i32,
@@ -108,6 +114,9 @@ pub struct SubmitFloorConsentDecisionRequest {
 #[derive(Debug, Deserialize, Type)]
 pub struct SubmitElementConsentDecisionRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     /// JSON-serialized Vec<ElementDecision> produced by the frontend.
@@ -122,6 +131,9 @@ pub struct SubmitElementConsentDecisionRequest {
 #[derive(Debug, Deserialize, Type)]
 pub struct SubmitExtractConfirmRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     /// JSON-serialized Vec<ExtractConfirmDecision>.
@@ -134,6 +146,9 @@ pub struct SubmitExtractConfirmRequest {
 
 #[derive(Debug, Deserialize, Type)]
 pub struct GetPendingCrossPersonaConfirmationsRequest {
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
 }
@@ -151,6 +166,9 @@ pub(crate) const COPY_REVIEW_DESTINATION_RISK: u8 = 3;
 /// cross-message selection has no single message row to read from.
 #[derive(Debug, Deserialize, Type)]
 pub struct RequestChatCopyGate3ReviewRequest {
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub content_text: String,
@@ -199,9 +217,14 @@ pub struct PendingCrossPersonaFact {
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_consent_decision(
-    request: SubmitConsentDecisionRequest,
+    mut request: SubmitConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -222,9 +245,14 @@ pub async fn submit_consent_decision(
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_floor_consent_decision(
-    request: SubmitFloorConsentDecisionRequest,
+    mut request: SubmitFloorConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -264,9 +292,14 @@ pub async fn submit_floor_consent_decision(
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_element_consent_decision(
-    request: SubmitElementConsentDecisionRequest,
+    mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -437,9 +470,14 @@ pub async fn submit_friction_gate_decision(
 #[specta::specta]
 pub async fn submit_extract_confirm(
     app_handle: tauri::AppHandle,
-    request: SubmitExtractConfirmRequest,
+    mut request: SubmitExtractConfirmRequest,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     use tauri::Emitter;
 
@@ -647,9 +685,14 @@ pub async fn submit_extract_confirm(
 #[tauri::command]
 #[specta::specta]
 pub async fn get_pending_cross_persona_confirmations(
-    request: GetPendingCrossPersonaConfirmationsRequest,
+    mut request: GetPendingCrossPersonaConfirmationsRequest,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<Vec<PendingCrossPersonaFact>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -742,10 +785,15 @@ const CLOUD_FRONTIER_DRAFT_FOCUS_ID: &str = "quick-ask";
 #[specta::specta]
 pub async fn request_chat_copy_gate3_review(
     app_handle: tauri::AppHandle,
-    request: RequestChatCopyGate3ReviewRequest,
+    mut request: RequestChatCopyGate3ReviewRequest,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Gate3ReviewResult, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -827,9 +875,14 @@ pub async fn request_chat_copy_gate3_review(
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_chat_copy_consent_decision(
-    request: SubmitElementConsentDecisionRequest,
+    mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))

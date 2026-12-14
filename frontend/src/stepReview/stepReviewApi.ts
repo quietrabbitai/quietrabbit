@@ -42,12 +42,11 @@ export async function listPendingReviews(personaId: string): Promise<Listed> {
 
 /** resume_run: asks the run to carry on from the step it parked on. */
 export async function resumeParkedRun(
-  userId: string,
   personaId: string,
   runId: string,
 ): Promise<Done> {
   try {
-    const r = await commands.resumeRun({ run_id: runId, user_id: userId, persona_id: personaId })
+    const r = await commands.resumeRun({ run_id: runId, persona_id: personaId })
     return r.status === 'ok' ? { status: 'ok' } : { status: 'error', error: r.error }
   } catch (e) {
     return { status: 'error', error: message(e) }
@@ -58,7 +57,6 @@ export async function resumeParkedRun(
  *  (submit_element_consent_decision), then the run resumed. The server applies the
  *  recorded answers to the text it renders: nothing here supplies that text. */
 export async function sendAnswers(
-  userId: string,
   personaId: string,
   runId: string,
   decisions: ElementDecision[],
@@ -66,7 +64,6 @@ export async function sendAnswers(
   try {
     const recorded = await commands.submitElementConsentDecision({
       run_id: runId,
-      user_id: userId,
       persona_id: personaId,
       decisions_json: JSON.stringify(decisions),
     })
@@ -74,7 +71,7 @@ export async function sendAnswers(
   } catch (e) {
     return { status: 'error', error: message(e) }
   }
-  return resumeParkedRun(userId, personaId, runId)
+  return resumeParkedRun(personaId, runId)
 }
 
 /** decline_step_review: refuses the pending review and the backend cancels the run.

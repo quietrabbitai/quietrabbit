@@ -294,4 +294,54 @@ mod tests {
             Some(not_logged_in)
         );
     }
+    /// items.id=638: no registered command takes the account from the
+    /// webview: no `user_id` argument, and every deserialized request
+    /// struct's `user_id` field is `#[serde(skip)]` (the command fills it
+    /// from the session).
+    #[test]
+    fn no_command_reads_a_user_id_from_the_webview() {
+        let mut with_arg = Vec::new();
+        let mut signatures = String::new();
+        let user_id_arg = regex::Regex::new(r"\buser_id\s*:").unwrap();
+        for (m, n) in registered() {
+            let path = src_dir().join("commands").join(format!("{m}.rs"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            let body = fn_text(production_text(&text), &n).unwrap_or("");
+            let sig = &body[..body.find(") ->").unwrap_or(body.len())];
+            signatures.push_str(sig);
+            if user_id_arg.is_match(sig) {
+                with_arg.push(format!("{m}::{n}"));
+            }
+        }
+        assert!(
+            with_arg.is_empty(),
+            "commands still take user_id: {with_arg:?}"
+        );
+
+        let mut unskipped = Vec::new();
+        let dir = src_dir().join("commands");
+        let derive = regex::Regex::new(r"(?s)#\[derive\([^)]*\bDeserialize\b[^)]*\)\]\s*(?:#\[[^\]]*\]\s*)*pub struct (\w+)\s*\{(.*?)\n\}").unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for c in derive.captures_iter(&text) {
+                // Only a struct a registered command takes as an argument.
+                if !signatures.contains(&format!(": {}", &c[1])) {
+                    continue;
+                }
+                let fields = &c[2];
+                if let Some(at) = fields.find("pub user_id:") {
+                    let before = fields[..at].trim_end();
+                    let last = before.lines().last().unwrap_or("").trim();
+                    if last != "#[serde(skip)]" {
+                        unskipped.push(format!("{}: {}", path.display(), &c[1]));
+                    }
+                }
+            }
+        }
+        assert!(
+            unskipped.is_empty(),
+            "request structs with a webview user_id: {unskipped:?}"
+        );
+    }
 }

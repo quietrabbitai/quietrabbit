@@ -45,6 +45,9 @@ use crate::persistence::{chat_binding_store, chat_store, message_store, output_s
 /// per command rather than a growing positional-arg list.
 #[derive(Debug, Deserialize, Type)]
 pub struct SendMessageRequest {
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub context_key: String,
@@ -593,11 +596,15 @@ pub(crate) async fn finalize_chat_reply(
 #[tauri::command]
 #[specta::specta]
 pub async fn list_messages(
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     context_key: String,
 ) -> Result<Vec<MessageInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -618,8 +625,13 @@ pub async fn send_message(
     pool: tauri::State<'_, sqlx::SqlitePool>,
     key_registry: State<'_, KeyRegistry>,
     plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
-    request: SendMessageRequest,
+    mut request: SendMessageRequest,
 ) -> Result<Vec<MessageInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let SendMessageRequest {
         user_id,
         persona_id,
@@ -1246,7 +1258,6 @@ mod tests {
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
 
         let results = list_messages(
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry,
             "persona-hub-persona-1".to_owned(),
@@ -1269,14 +1280,9 @@ mod tests {
         let registry = app.state::<KeyRegistry>();
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
 
-        let results = list_messages(
-            USER_ID.to_owned(),
-            PERSONA_ID.to_owned(),
-            registry,
-            "never-sent-to".to_owned(),
-        )
-        .await
-        .expect("list_messages command must succeed");
+        let results = list_messages(PERSONA_ID.to_owned(), registry, "never-sent-to".to_owned())
+            .await
+            .expect("list_messages command must succeed");
 
         assert!(results.is_empty());
     }

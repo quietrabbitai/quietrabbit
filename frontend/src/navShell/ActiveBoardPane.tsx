@@ -84,7 +84,7 @@ export function ActiveBoardPane({ userId, dense = false, activePersonaId }: Acti
     setTopics([])
     setHighPriorityIds(new Set())
 
-    commands.listPersonas(userId).then((personaResult) => {
+    commands.listPersonas().then((personaResult) => {
       if (cancelled) return
       if (personaResult.status !== 'ok') {
         setLoadError(personaResult.error)
@@ -95,7 +95,7 @@ export function ActiveBoardPane({ userId, dense = false, activePersonaId }: Acti
       Promise.all(
         personaResult.data.map((persona) =>
           commands
-            .getActiveBoard(userId, persona.id)
+            .getActiveBoard(persona.id)
             .then((boardResult) => ({ persona, boardResult })),
         ),
       ).then((results) => {

@@ -5,7 +5,7 @@ import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	submitFocusRun: (request: SubmitFocusRunRequest) => typedError<SubmitFocusRunResponse, string>(__TAURI_INVOKE("submit_focus_run", { request })),
-	getRunOutput: (runId: string, userId: string, personaId: string) => typedError<GetRunOutputResponse, string>(__TAURI_INVOKE("get_run_output", { runId, userId, personaId })),
+	getRunOutput: (runId: string, personaId: string) => typedError<GetRunOutputResponse, string>(__TAURI_INVOKE("get_run_output", { runId, personaId })),
 	/**
 	 *  items.id=587 (late-reply recovery): the frontend's only other read,
 	 *  get_run_output above, answers "does real output exist yet" -- it has no
@@ -24,8 +24,8 @@ export const commands = {
 	 *  Returns Ok(None) if run_id doesn't exist in focus_runs at all (never an
 	 *  error -- "unknown" is a normal, expected answer here, not a failure).
 	 */
-	getRunStatus: (runId: string, userId: string, personaId: string) => typedError<string | null, string>(__TAURI_INVOKE("get_run_status", { runId, userId, personaId })),
-	cancelRun: (runId: string, userId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_run", { runId, userId, personaId })),
+	getRunStatus: (runId: string, personaId: string) => typedError<string | null, string>(__TAURI_INVOKE("get_run_status", { runId, personaId })),
+	cancelRun: (runId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_run", { runId, personaId })),
 	/**
 	 *  Resume a paused focus run.
 	 * 
@@ -245,14 +245,14 @@ export const commands = {
 	getOnboardingFocusSuggestions: (personas: string[]) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_onboarding_focus_suggestions", { personas })),
 	submitOnboardingPersonaSelection: (personas: string[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_persona_selection", { personas })),
 	submitOnboardingFocusSelection: (focusSelections: NotImplementedPlaceholder[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_focus_selection", { focusSelections })),
-	listPersonas: (userId: string) => typedError<PersonaInfo[], string>(__TAURI_INVOKE("list_personas", { userId })),
+	listPersonas: () => typedError<PersonaInfo[], string>(__TAURI_INVOKE("list_personas")),
 	createPersona: (request: CreatePersonaRequest) => typedError<CreatePersonaResponse, string>(__TAURI_INVOKE("create_persona", { request })),
-	listFocuses: (userId: string, personaId: string) => typedError<FocusInfo[], string>(__TAURI_INVOKE("list_focuses", { userId, personaId })),
+	listFocuses: (personaId: string) => typedError<FocusInfo[], string>(__TAURI_INVOKE("list_focuses", { personaId })),
 	/**
 	 *  get_focus_settings takes both persona_id and focus_id — the store key is
 	 *  composite. The IPC spec lists focus_id only (higher-level abstraction).
 	 */
-	getFocusSettings: (userId: string, personaId: string, focusId: string) => typedError<FocusInfo, string>(__TAURI_INVOKE("get_focus_settings", { userId, personaId, focusId })),
+	getFocusSettings: (personaId: string, focusId: string) => typedError<FocusInfo, string>(__TAURI_INVOKE("get_focus_settings", { personaId, focusId })),
 	/**
 	 *  Applies a Focus settings change directly, UNLESS the change would loosen
 	 *  privacy_tier or move focus_profile to 'protected' -- in which case this
@@ -269,13 +269,13 @@ export const commands = {
 	 *  but the structured shape is what submit_friction_gate_decision expects
 	 *  to be built from.
 	 */
-	updateFocusSettings: (userId: string, request: UpdateFocusSettingsRequest) => typedError<FocusInfo, string>(__TAURI_INVOKE("update_focus_settings", { userId, request })),
-	getActiveBoard: (userId: string, personaId: string) => typedError<ActiveBoardResponse, string>(__TAURI_INVOKE("get_active_board", { userId, personaId })),
-	getTopicList: (focusId: string, userId: string, personaId: string) => typedError<TopicInfo[], string>(__TAURI_INVOKE("get_topic_list", { focusId, userId, personaId })),
+	updateFocusSettings: (request: UpdateFocusSettingsRequest) => typedError<FocusInfo, string>(__TAURI_INVOKE("update_focus_settings", { request })),
+	getActiveBoard: (personaId: string) => typedError<ActiveBoardResponse, string>(__TAURI_INVOKE("get_active_board", { personaId })),
+	getTopicList: (focusId: string, personaId: string) => typedError<TopicInfo[], string>(__TAURI_INVOKE("get_topic_list", { focusId, personaId })),
 	updateTopicState: (request: UpdateTopicStateRequest) => typedError<null, string>(__TAURI_INVOKE("update_topic_state", { request })),
-	getPersonalFields: (personaId: string, userId: string) => typedError<PersonalFieldInfo[], string>(__TAURI_INVOKE("get_personal_fields", { personaId, userId })),
+	getPersonalFields: (personaId: string) => typedError<PersonalFieldInfo[], string>(__TAURI_INVOKE("get_personal_fields", { personaId })),
 	updatePersonalField: (request: UpdatePersonalFieldRequest) => typedError<PersonalFieldInfo, string>(__TAURI_INVOKE("update_personal_field", { request })),
-	getVoiceProfile: (personaId: string, userId: string) => typedError<VoiceProfileInfo, string>(__TAURI_INVOKE("get_voice_profile", { personaId, userId })),
+	getVoiceProfile: (personaId: string) => typedError<VoiceProfileInfo, string>(__TAURI_INVOKE("get_voice_profile", { personaId })),
 	/**
 	 *  Lists active outputs, optionally filtered by focus_id, topic_id, and/or
 	 *  output_type. Wired to output_store::list_outputs() (items.id=91, part 1).
@@ -291,14 +291,14 @@ export const commands = {
 	 *  results -- outputs owned by a 'protected' Focus are excluded (items.id=230).
 	 *  See module header.
 	 */
-	listOutputs: (userId: string, personaId: string, focusId: string | null, topicId: string | null, outputType: string | null, source: string | null) => typedError<OutputInfo[], string>(__TAURI_INVOKE("list_outputs", { userId, personaId, focusId, topicId, outputType, source })),
+	listOutputs: (personaId: string, focusId: string | null, topicId: string | null, outputType: string | null, source: string | null) => typedError<OutputInfo[], string>(__TAURI_INVOKE("list_outputs", { personaId, focusId, topicId, outputType, source })),
 	/**
 	 *  Enforces focus_settings.focus_profile visibility -- an output owned by a
 	 *  'protected' Focus returns the same "not_found" error a genuinely missing
 	 *  id would (items.id=230); a Protected output must not be distinguishable
 	 *  from a nonexistent one by its error.
 	 */
-	getOutput: (outputId: string, userId: string, personaId: string) => typedError<OutputInfo, string>(__TAURI_INVOKE("get_output", { outputId, userId, personaId })),
+	getOutput: (outputId: string, personaId: string) => typedError<OutputInfo, string>(__TAURI_INVOKE("get_output", { outputId, personaId })),
 	/**
 	 *  Deletes an output (items.id=91, part 2, complete 2026-07-26). Soft-delete
 	 *  only for the row -- content is zeroed and deleted_at set; the row is never
@@ -310,13 +310,13 @@ export const commands = {
 	 *  output_store::delete_output's doc comment for why this is deliberately
 	 *  out of scope for R1.
 	 */
-	deleteOutput: (outputId: string, userId: string, personaId: string, deepPurge: boolean | null) => typedError<null, string>(__TAURI_INVOKE("delete_output", { outputId, userId, personaId, deepPurge })),
+	deleteOutput: (outputId: string, personaId: string, deepPurge: boolean | null) => typedError<null, string>(__TAURI_INVOKE("delete_output", { outputId, personaId, deepPurge })),
 	/**
 	 *  Thin IPC wrapper -- the actual system-clipboard write via
 	 *  tauri-plugin-clipboard-manager. See prepare_clipboard_copy for the real
 	 *  (tested) logic.
 	 */
-	copyOutputToClipboard: (outputId: string, userId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("copy_output_to_clipboard", { outputId, userId, personaId })),
+	copyOutputToClipboard: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("copy_output_to_clipboard", { outputId, personaId })),
 	/**
 	 *  Fires the Library Export action (decisions.id=421/826, items.id=557):
 	 *  finalized -> potentially-stale, stamps exported_at. Same shape as
@@ -324,7 +324,7 @@ export const commands = {
 	 *  existing precedent for a mutating Library command (unlike the read-path
 	 *  get_output/list_outputs above, which do check it).
 	 */
-	exportOutput: (outputId: string, userId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("export_output", { outputId, userId, personaId })),
+	exportOutput: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("export_output", { outputId, personaId })),
 	/**
 	 *  Wires the Library "Update active document" action (decisions.id=826,
 	 *  items.id=557): `output_id` becomes canonical (document_relationship set
@@ -333,7 +333,7 @@ export const commands = {
 	 *  supersede a qr_generated one and vice versa (the decoupling
 	 *  decisions.id=826 asked for).
 	 */
-	updateActiveDocument: (outputId: string, previousOutputId: string, userId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("update_active_document", { outputId, previousOutputId, userId, personaId })),
+	updateActiveDocument: (outputId: string, previousOutputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("update_active_document", { outputId, previousOutputId, personaId })),
 	/**
 	 *  Forward set of `output_id` -- every row that names it as predecessor
 	 *  (items.id=572; fork children via `parent_output_id`, update successor via
@@ -343,7 +343,7 @@ export const commands = {
 	 *  (items.id=230) -- a Protected-Focus row is dropped from the set rather
 	 *  than surfaced.
 	 */
-	listForwardLinks: (outputId: string, userId: string, personaId: string) => typedError<OutputInfo[], string>(__TAURI_INVOKE("list_forward_links", { outputId, userId, personaId })),
+	listForwardLinks: (outputId: string, personaId: string) => typedError<OutputInfo[], string>(__TAURI_INVOKE("list_forward_links", { outputId, personaId })),
 	/**
 	 *  Backward link for an `update`-type row -- the row it superseded, if any
 	 *  (items.id=572; see output_store::find_predecessor for why this needs its
@@ -353,7 +353,7 @@ export const commands = {
 	 *  visibility (items.id=230) -- the two are not distinguishable, matching
 	 *  get_output's existing not-found convention.
 	 */
-	getPredecessor: (outputId: string, userId: string, personaId: string) => typedError<{
+	getPredecessor: (outputId: string, personaId: string) => typedError<{
 	id: string,
 	focus_run_id: string,
 	output_type: string,
@@ -386,7 +386,7 @@ export const commands = {
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
 	exported_at: string | null,
-} | null, string>(__TAURI_INVOKE("get_predecessor", { outputId, userId, personaId })),
+} | null, string>(__TAURI_INVOKE("get_predecessor", { outputId, personaId })),
 	getFocusBuilderSession: (focusId: string | null) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_focus_builder_session", { focusId })),
 	submitFocusBuilderStep: (sessionId: string, input: NotImplementedPlaceholder) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("submit_focus_builder_step", { sessionId, input })),
 	/**
@@ -778,7 +778,7 @@ export const commands = {
 	 */
 	closeCloudChatPopup: (providerId: string) => typedError<null, string>(__TAURI_INVOKE("close_cloud_chat_popup", { providerId })),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
-	listMessages: (userId: string, personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { userId, personaId, contextKey })),
+	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
 	/**
 	 *  Configure (or reconfigure) this install's folder-sync destination for a
 	 *  (persona_id, group_id) pair. Upsert -- see
@@ -907,7 +907,7 @@ export const commands = {
 	 *  extraction pass, out of scope here), so silently defaulting to "general"
 	 *  for a potentially sensitive upload would be the wrong failure direction.
 	 */
-	storeIngestedDocument: (userId: string, personaId: string, focusSlug: string, projectEntityId: string | null, sensitivity: string, content: string | null, filePath: string | null) => typedError<StoreIngestedDocumentResponse, string>(__TAURI_INVOKE("store_ingested_document", { userId, personaId, focusSlug, projectEntityId, sensitivity, content, filePath })),
+	storeIngestedDocument: (personaId: string, focusSlug: string, projectEntityId: string | null, sensitivity: string, content: string | null, filePath: string | null) => typedError<StoreIngestedDocumentResponse, string>(__TAURI_INVOKE("store_ingested_document", { personaId, focusSlug, projectEntityId, sensitivity, content, filePath })),
 	/**
 	 *  Retrieve an ingested document's current-version bytes, decrypted.
 	 *  Applies the same Focus-profile visibility check as
@@ -920,14 +920,14 @@ export const commands = {
 	 *  sizes; a known, accepted efficiency tradeoff for larger files, not fixed
 	 *  here.
 	 */
-	getIngestedDocumentBytes: (outputId: string, userId: string, personaId: string) => typedError<number[], string>(__TAURI_INVOKE("get_ingested_document_bytes", { outputId, userId, personaId })),
+	getIngestedDocumentBytes: (outputId: string, personaId: string) => typedError<number[], string>(__TAURI_INVOKE("get_ingested_document_bytes", { outputId, personaId })),
 	/**  Lists a Persona's non-archived chats, most-recent-first. */
-	listChats: (userId: string, personaId: string) => typedError<ChatInfo[], string>(__TAURI_INVOKE("list_chats", { userId, personaId })),
+	listChats: (personaId: string) => typedError<ChatInfo[], string>(__TAURI_INVOKE("list_chats", { personaId })),
 	/**
 	 *  Archives a chat. decisions.id=739: explicit action only, never
 	 *  implicit or bundled with create_chat -- see that command's own doc.
 	 */
-	archiveChat: (userId: string, personaId: string, chatId: string) => typedError<null, string>(__TAURI_INVOKE("archive_chat", { userId, personaId, chatId })),
+	archiveChat: (personaId: string, chatId: string) => typedError<null, string>(__TAURI_INVOKE("archive_chat", { personaId, chatId })),
 	listLocalModels: () => typedError<LocalModelSummary[], string>(__TAURI_INVOKE("list_local_models")),
 	/**
 	 *  Starts a background pull and returns a `task_id` immediately -- the
@@ -1501,7 +1501,6 @@ export type CostEstimate = {
 };
 
 export type CreateApiChatRequest = {
-	user_id: string,
 	persona_id: string,
 	provider_id: string,
 	model_id: string,
@@ -1513,7 +1512,6 @@ export type CreateApiChatResponse = {
 };
 
 export type CreatePersonaRequest = {
-	user_id: string,
 	name: string,
 	color: string | null,
 	persona_type: string | null,
@@ -1843,7 +1841,6 @@ export type Gate3ReviewResult = {
 };
 
 export type GetPendingCrossPersonaConfirmationsRequest = {
-	user_id: string,
 	persona_id: string,
 };
 
@@ -2960,7 +2957,6 @@ export type RecoveryKeyDisplay = {
 export type ReenterStepRequest = {
 	run_id: string,
 	target_action_id: string,
-	user_id: string,
 	persona_id: string,
 };
 
@@ -3021,7 +3017,6 @@ export type RemovedSection = {
  *  cross-message selection has no single message row to read from.
  */
 export type RequestChatCopyGate3ReviewRequest = {
-	user_id: string,
 	persona_id: string,
 	content_text: string,
 };
@@ -3041,7 +3036,6 @@ export type ResolverAnswerView = {
 
 export type ResumeRunRequest = {
 	run_id: string,
-	user_id: string,
 	persona_id: string,
 };
 
@@ -3227,7 +3221,6 @@ export type SendApiChatOutcome =
 { type: "review_required"; review_key: string };
 
 export type SendApiChatRequest = {
-	user_id: string,
 	persona_id: string,
 	context_key: string,
 	/**  The user's turn, exactly as typed. */
@@ -3255,7 +3248,6 @@ export type SendApiChatRequest = {
  *  per command rather than a growing positional-arg list.
  */
 export type SendMessageRequest = {
-	user_id: string,
 	persona_id: string,
 	context_key: string,
 	content: string,
@@ -3434,7 +3426,6 @@ export type StrategyView = {
 
 export type SubmitConsentDecisionRequest = {
 	run_id: string,
-	user_id: string,
 	persona_id: string,
 	/**  "approved" | "declined" */
 	decision: string,
@@ -3442,7 +3433,6 @@ export type SubmitConsentDecisionRequest = {
 
 export type SubmitElementConsentDecisionRequest = {
 	run_id: string,
-	user_id: string,
 	persona_id: string,
 	/**
 	 *  JSON-serialized Vec<ElementDecision> produced by the frontend.
@@ -3457,7 +3447,6 @@ export type SubmitElementConsentDecisionRequest = {
 
 export type SubmitExtractConfirmRequest = {
 	run_id: string,
-	user_id: string,
 	persona_id: string,
 	/**
 	 *  JSON-serialized Vec<ExtractConfirmDecision>.
@@ -3471,7 +3460,6 @@ export type SubmitExtractConfirmRequest = {
 
 export type SubmitFloorConsentDecisionRequest = {
 	run_id: string,
-	user_id: string,
 	persona_id: string,
 	abstraction_tier: number,
 	/**  "proceed" | "cancel" */
@@ -3483,7 +3471,6 @@ export type SubmitFloorConsentDecisionRequest = {
 export type SubmitFocusRunRequest = {
 	focus_id: string,
 	user_input: string,
-	user_id: string,
 	persona_id: string,
 	topic_id: string | null,
 	/**
@@ -3551,7 +3538,6 @@ export type UpdateFocusSettingsRequest = {
 
 export type UpdatePersonalFieldRequest = {
 	persona_id: string,
-	user_id: string,
 	field_name: string,
 	value: string,
 	/**
@@ -3563,7 +3549,6 @@ export type UpdatePersonalFieldRequest = {
 
 export type UpdateTopicStateRequest = {
 	topic_id: string,
-	user_id: string,
 	persona_id: string,
 	state: string,
 };

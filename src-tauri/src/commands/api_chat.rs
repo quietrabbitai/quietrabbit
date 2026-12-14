@@ -59,6 +59,9 @@ use crate::spend::codes::Code;
 
 #[derive(Debug, Deserialize, Type)]
 pub struct CreateApiChatRequest {
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub provider_id: String,
@@ -73,6 +76,9 @@ pub struct CreateApiChatResponse {
 
 #[derive(Debug, Deserialize, Type)]
 pub struct SendApiChatRequest {
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub context_key: String,
@@ -283,8 +289,13 @@ pub(crate) async fn create_api_chat_inner(
 pub async fn create_api_chat(
     pool: State<'_, sqlx::SqlitePool>,
     key_registry: State<'_, KeyRegistry>,
-    request: CreateApiChatRequest,
+    mut request: CreateApiChatRequest,
 ) -> Result<CreateApiChatResponse, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -427,8 +438,13 @@ pub async fn send_api_chat_message(
     chat_registry: State<'_, ChatStreamRegistry>,
     review_registry: State<'_, ReviewRegistry>,
     plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
-    request: SendApiChatRequest,
+    mut request: SendApiChatRequest,
 ) -> Result<SendApiChatOutcome, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let SendApiChatRequest {
         user_id,
         persona_id,

@@ -42,6 +42,9 @@ pub struct PersonalFieldInfo {
 #[derive(Debug, Deserialize, Type)]
 pub struct UpdatePersonalFieldRequest {
     pub persona_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub field_name: String,
     pub value: String,
@@ -68,9 +71,13 @@ pub struct VoiceProfileInfo {
 #[specta::specta]
 pub async fn get_personal_fields(
     persona_id: String,
-    user_id: String,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<Vec<PersonalFieldInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -126,9 +133,14 @@ async fn store_user_field(
 #[tauri::command]
 #[specta::specta]
 pub async fn update_personal_field(
-    request: UpdatePersonalFieldRequest,
+    mut request: UpdatePersonalFieldRequest,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<PersonalFieldInfo, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -160,9 +172,13 @@ pub async fn update_personal_field(
 #[specta::specta]
 pub async fn get_voice_profile(
     persona_id: String,
-    user_id: String,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<VoiceProfileInfo, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))

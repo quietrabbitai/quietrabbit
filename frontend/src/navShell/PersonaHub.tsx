@@ -42,7 +42,7 @@ export function PersonaHub({
   useEffect(() => {
     setFocuses([])
     setError(null)
-    commands.listFocuses(userId, personaId).then((result) => {
+    commands.listFocuses(personaId).then((result) => {
       if (result.status === 'ok') {
         setFocuses(result.data)
       } else {

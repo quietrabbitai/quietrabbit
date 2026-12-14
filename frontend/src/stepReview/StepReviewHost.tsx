@@ -31,13 +31,12 @@ import { contextLine, errorKeyOf, modalPayload } from './stepReview'
 import { useStepReview } from './useStepReview'
 
 export interface StepReviewHostProps {
-  userId: string
   personaId: string
 }
 
-export function StepReviewHost({ userId, personaId }: StepReviewHostProps) {
+export function StepReviewHost({ personaId }: StepReviewHostProps) {
   const { t } = useTranslation()
-  const review = useStepReview({ userId, personaId })
+  const review = useStepReview({ personaId })
   const current = review.shown
   const visible = current !== null
 

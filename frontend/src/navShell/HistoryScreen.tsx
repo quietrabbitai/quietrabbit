@@ -226,7 +226,6 @@ export function HistoryScreen({
           ) : (
             <ChatHistoryAction
               key={libraryFilter}
-              userId={userId}
               personaId={libraryFilter}
               onResumeChat={(chat) => onOpenPersonaChat(libraryFilter, chat)}
             />
@@ -260,11 +259,9 @@ export function HistoryScreen({
 }
 
 function ChatHistoryAction({
-  userId,
   personaId,
   onResumeChat,
 }: {
-  userId: string
   personaId: string
   onResumeChat: (chat: ChatInfo) => void
 }) {
@@ -277,7 +274,7 @@ function ChatHistoryAction({
   const [chatReads] = useState(latestReads)
   const fetchChats = useCallback(() => {
     const read = chatReads.begin()
-    commands.listChats(userId, personaId).then((result) => {
+    commands.listChats(personaId).then((result) => {
       if (read.stale) return
       if (result.status === 'ok') {
         setChats(result.data)
@@ -285,7 +282,7 @@ function ChatHistoryAction({
         setError(result.error)
       }
     })
-  }, [userId, personaId, chatReads])
+  }, [personaId, chatReads])
 
   useEffect(() => {
     setChats([])

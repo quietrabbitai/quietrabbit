@@ -77,7 +77,7 @@ export function NavShell({ onSignOut }: NavShellProps) {
     // that invariant holds.
     const userId = getCurrentUserId()
     if (!userId) return
-    commands.listPersonas(userId).then((result) => {
+    commands.listPersonas().then((result) => {
       if (result.status === 'ok') {
         setPersonas(result.data)
       } else {
@@ -205,7 +205,6 @@ export function NavShell({ onSignOut }: NavShellProps) {
       {navState.activePersonaId && (
         <StepReviewHost
           key={navState.activePersonaId}
-          userId={requireCurrentUserId()}
           personaId={navState.activePersonaId}
         />
       )}

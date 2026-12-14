@@ -80,6 +80,9 @@ pub struct ActiveBoardResponse {
 #[derive(Debug, Deserialize, Type)]
 pub struct UpdateTopicStateRequest {
     pub topic_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub state: String,
@@ -118,11 +121,15 @@ fn topic_is_high_priority(topic: &Topic, focus_def: &FocusDefinition, now: DateT
 #[tauri::command]
 #[specta::specta]
 pub async fn get_active_board(
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<ActiveBoardResponse, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -170,10 +177,14 @@ pub async fn get_active_board(
 #[specta::specta]
 pub async fn get_topic_list(
     focus_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<Vec<TopicInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -191,9 +202,14 @@ pub async fn get_topic_list(
 #[tauri::command]
 #[specta::specta]
 pub async fn update_topic_state(
-    request: UpdateTopicStateRequest,
+    mut request: UpdateTopicStateRequest,
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     const VALID_STATES: &[&str] = &["Active", "Paused", "Waiting on you", "Complete", "Closed"];
     if !VALID_STATES.contains(&request.state.as_str()) {
