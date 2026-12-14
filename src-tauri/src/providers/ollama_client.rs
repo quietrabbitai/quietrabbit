@@ -499,7 +499,8 @@ impl OllamaClient {
     /// `stall_wait` for each further piece; no time limit on the whole reply.
     /// Its size is capped (R34-3): one line at [`MAX_LINE_BYTES`], the reply
     /// text at [`MAX_REPLY_BYTES`]. Past either cap the read stops with
-    /// `OllamaTimeout`, never retried, like any failure after the reply began.
+    /// `OllamaInvalidRequest`: the step stops with that message, with no retry
+    /// and no offer of an external service.
     ///
     /// Once the reply has started, any failure (a stall, an `{"error": ...}`
     /// line, a broken body, a body that ends before its `done` line) is
@@ -521,7 +522,7 @@ impl OllamaClient {
         let unexpected = || ConductorError::OllamaGeneration {
             plain_language: msg.unexpected.to_owned(),
         };
-        let too_long = || ConductorError::OllamaTimeout {
+        let too_long = || ConductorError::OllamaInvalidRequest {
             plain_language: REPLY_TOO_LONG.to_owned(),
         };
 
@@ -1726,7 +1727,9 @@ mod tests {
         crate::ollama_sidecar::force_trust_for_test(false);
 
         match got {
-            Err(ConductorError::OllamaTimeout { plain_language }) => {
+            // Not OllamaTimeout: that one is replaced by the "stopped
+            // responding" text where an external service can be offered.
+            Err(ConductorError::OllamaInvalidRequest { plain_language }) => {
                 assert_eq!(plain_language, REPLY_TOO_LONG);
             }
             other => panic!(
@@ -1751,7 +1754,7 @@ mod tests {
             let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
             let got = OllamaClient::new().generate(&generate_request()).await;
             assert!(
-                matches!(&got, Err(ConductorError::OllamaTimeout { plain_language }) if plain_language == REPLY_TOO_LONG),
+                matches!(&got, Err(ConductorError::OllamaInvalidRequest { plain_language }) if plain_language == REPLY_TOO_LONG),
                 "{:?}",
                 got.map(|r| r.content.len())
             );
