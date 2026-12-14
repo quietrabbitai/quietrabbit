@@ -13,6 +13,7 @@ import { commands } from '../bindings'
 import { acquireBlockingOverlay } from './blockingOverlay'
 import { ChangePasswordForm } from './ChangePasswordForm'
 import { NewRecoveryPhraseFlow } from './NewRecoveryPhraseFlow'
+import { SavedProviderKeys } from './SavedProviderKeys'
 import type { SignOutNotice } from './rotationErrors'
 import { useDialogFocus } from './useDialogFocus'
 
@@ -85,6 +86,11 @@ export function AccountSecurityScreen({ onClose, onSignOut }: AccountSecurityScr
               </button>
             </>
           )}
+        </section>
+
+        <section className="account-security__section">
+          <h3 className="account-security__heading">{t('auth.accountSecurity.providerKeys.heading')}</h3>
+          <SavedProviderKeys busy={busy} />
         </section>
 
         <div className="account-security__footer">

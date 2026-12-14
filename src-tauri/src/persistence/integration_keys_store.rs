@@ -233,7 +233,54 @@ pub async fn active_key_provider_ids(
     active_key_provider_ids_conn(&mut conn, key_type).await
 }
 
-async fn active_key_provider_ids_conn(
+/// K-1 (handoff 4 task 10): remove every saved credential of `provider` of
+/// `key_type`, user-global and per-Persona alike. Each row is kept for its id but
+/// its credential is BLANKED and it is made inactive, so no lookup finds it and the
+/// value is no longer in the table. `secure_delete` is switched on for the
+/// connection so the old cell bytes are overwritten, and the WAL is checkpointed
+/// afterwards. Returns how many rows changed. Removing a provider with no saved
+/// key is not an error. Non-secret metadata (`extra_metadata`, e.g. an account
+/// id variable) is kept.
+pub async fn remove_keys_for_provider(
+    user_id: &str,
+    key_hex: &str,
+    provider: &str,
+    key_type: &str,
+) -> Result<u64, IntegrationKeysStoreError> {
+    let mut conn = open_integration_keys_db(user_id, key_hex).await?;
+    sqlx::query("PRAGMA secure_delete = ON")
+        .execute(&mut conn)
+        .await?;
+    let n = remove_keys_for_provider_conn(&mut conn, provider, key_type).await?;
+    // The old value can still sit in a WAL frame until a checkpoint copies the
+    // blanked page back; TRUNCATE also empties the WAL file. A failure here leaves
+    // the row blank and inactive, so it is logged, not returned.
+    if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&mut conn)
+        .await
+    {
+        log::warn!("remove provider key: WAL checkpoint failed: {e}");
+    }
+    Ok(n)
+}
+
+pub(crate) async fn remove_keys_for_provider_conn(
+    conn: &mut SqliteConnection,
+    provider: &str,
+    key_type: &str,
+) -> Result<u64, IntegrationKeysStoreError> {
+    let res = sqlx::query(
+        "UPDATE integration_keys SET credential = '', is_active = 0
+         WHERE provider = ? AND key_type = ? AND (credential != '' OR is_active = 1)",
+    )
+    .bind(provider)
+    .bind(key_type)
+    .execute(&mut *conn)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub(crate) async fn active_key_provider_ids_conn(
     conn: &mut SqliteConnection,
     key_type: &str,
 ) -> Result<Vec<String>, IntegrationKeysStoreError> {
@@ -584,6 +631,84 @@ mod tests {
         .await
         .unwrap();
         conn
+    }
+
+    /// K-1 (handoff 4 task 10): a removed key is blank and inactive in every scope,
+    /// no lookup finds it, another provider's key is untouched, and removing again
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_removed_key_is_blanked_inactive_and_found_by_no_lookup() {
+        let mut conn = seeded_conn().await;
+        for (provider, persona) in [
+            ("fixture-host-a", None),
+            ("fixture-host-a", Some("persona-1")),
+            ("fixture-host-b", None),
+        ] {
+            upsert_key_conn(
+                &mut conn,
+                provider,
+                TEST_KEY_TYPE,
+                "sk-secret-value",
+                persona,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let n = remove_keys_for_provider_conn(&mut conn, "fixture-host-a", TEST_KEY_TYPE)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        for persona in [None, Some("persona-1")] {
+            assert!(
+                get_active_key_conn(&mut conn, "fixture-host-a", TEST_KEY_TYPE, persona)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let left: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT provider, credential, is_active FROM integration_keys ORDER BY provider",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        for (provider, credential, active) in &left {
+            if provider == "fixture-host-a" {
+                assert_eq!((credential.as_str(), *active), ("", 0));
+            } else {
+                assert_eq!((credential.as_str(), *active), ("sk-secret-value", 1));
+            }
+        }
+        assert_eq!(
+            active_key_provider_ids_conn(&mut conn, TEST_KEY_TYPE)
+                .await
+                .unwrap(),
+            ["fixture-host-b"]
+        );
+        let again = remove_keys_for_provider_conn(&mut conn, "fixture-host-a", TEST_KEY_TYPE)
+            .await
+            .unwrap();
+        assert_eq!(again, 0);
+        // Saving a new key afterwards makes it active again.
+        upsert_key_conn(
+            &mut conn,
+            "fixture-host-a",
+            TEST_KEY_TYPE,
+            "sk-new",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            get_active_key_conn(&mut conn, "fixture-host-a", TEST_KEY_TYPE, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

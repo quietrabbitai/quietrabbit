@@ -496,6 +496,89 @@ pub async fn save_provider_key(
 }
 
 // ---------------------------------------------------------------------------
+// remove_provider_key / list_saved_provider_keys (K-1, handoff 4 task 10)
+// ---------------------------------------------------------------------------
+
+/// A provider that has a saved key. Never carries the key or any part of it.
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct SavedProviderKey {
+    pub provider_id: String,
+    /// The provider's display name, or its id when the catalog has no row.
+    pub display_name: String,
+}
+
+pub(crate) async fn list_saved_keys_impl(
+    pool: &sqlx::SqlitePool,
+    conn: &mut SqliteConnection,
+) -> Result<Vec<SavedProviderKey>, String> {
+    let ids = crate::persistence::integration_keys_store::active_key_provider_ids_conn(
+        conn,
+        crate::persistence::integration_keys_store::QR_HOSTED_KEY_TYPE,
+    )
+    .await
+    .map_err(|e| internal("list saved keys", e))?;
+    let mut out = Vec::with_capacity(ids.len());
+    for provider_id in ids {
+        let display_name = provider_store::get_provider(pool, &provider_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.display_name)
+            .unwrap_or_else(|| provider_id.clone());
+        out.push(SavedProviderKey {
+            provider_id,
+            display_name,
+        });
+    }
+    out.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    Ok(out)
+}
+
+/// The providers that have a saved key, for the settings list. Names only.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_saved_provider_keys(
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<Vec<SavedProviderKey>, String> {
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex_str) = key_registry
+        .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    let mut conn = open_integration_keys_db(&user_id, &key_hex_str)
+        .await
+        .map_err(|e| internal("open key store", e))?;
+    list_saved_keys_impl(&pool, &mut conn).await
+}
+
+/// Remove the saved key for `provider_id`: the stored value is blanked and the
+/// row made inactive, so no request can use it. Returns whether a key was
+/// removed. Behind the writer gate, like saving.
+#[tauri::command]
+#[specta::specta]
+pub async fn remove_provider_key(
+    provider_id: String,
+    key_registry: State<'_, KeyRegistry>,
+) -> Result<bool, String> {
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex_str) = key_registry
+        .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    let n = crate::persistence::integration_keys_store::remove_keys_for_provider(
+        &user_id,
+        &key_hex_str,
+        &provider_id,
+        crate::persistence::integration_keys_store::QR_HOSTED_KEY_TYPE,
+    )
+    .await
+    .map_err(|e| internal("remove key", e))?;
+    log::info!("provider key removed provider={provider_id} rows={n}");
+    Ok(n > 0)
+}
+
+// ---------------------------------------------------------------------------
 // end_provider_connect
 // ---------------------------------------------------------------------------
 

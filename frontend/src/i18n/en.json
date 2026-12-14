@@ -64,6 +64,19 @@
         "intro": "Your 24-word recovery phrase opens your data if you forget your password. If someone else may have seen it, create a new one: the old words then stop opening your current data.",
         "open": "Create a new recovery phrase"
       },
+      "providerKeys": {
+        "heading": "Saved API keys",
+        "intro": "API keys you saved for outside AI services. Removing one deletes the saved key from this computer. Requests to that service stop until you save a key again. To stop the key working everywhere, also delete it on the service's own website.",
+        "none": "You have no saved API keys.",
+        "loadFailed": "Your saved API keys couldn't be listed. Close this panel and open it again to retry.",
+        "remove": "Remove",
+        "confirm": "Remove the saved key for {{provider}}?",
+        "confirmRemove": "Remove key",
+        "keep": "Keep it",
+        "removed": "The saved key for {{provider}} was removed.",
+        "alreadyGone": "There was no saved key for {{provider}} any more.",
+        "failed": "The key for {{provider}} couldn't be removed. Please try again."
+      },
       "changePassword": {
         "heading": "Change password",
         "intro": "Changing your password re-locks all of your data under a new key, so the old password stops opening it from then on. This can take a while for a large account. Copies or backups made before the change can still be opened with your old password, and nothing can change that. If you keep copies, make fresh ones after the change and delete the old ones.",

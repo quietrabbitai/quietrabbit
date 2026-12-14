@@ -1001,6 +1001,14 @@ export const commands = {
 	 */
 	saveProviderKey: (request: SaveKeyRequest) => typedError<SaveOutcome, string>(__TAURI_INVOKE("save_provider_key", { request })),
 	/**
+	 *  Remove the saved key for `provider_id`: the stored value is blanked and the
+	 *  row made inactive, so no request can use it. Returns whether a key was
+	 *  removed. Behind the writer gate, like saving.
+	 */
+	removeProviderKey: (providerId: string) => typedError<boolean, string>(__TAURI_INVOKE("remove_provider_key", { providerId })),
+	/**  The providers that have a saved key, for the settings list. Names only. */
+	listSavedProviderKeys: () => typedError<SavedProviderKey[], string>(__TAURI_INVOKE("list_saved_provider_keys")),
+	/**
 	 *  Close the dialog's session and drop any clipboard text it held. Ending an
 	 *  unknown session is a no-op.
 	 */
@@ -3153,6 +3161,13 @@ export type SaveKeyRequest = {
 export type SaveOutcome = {
 	verified: boolean,
 	check: CheckState,
+};
+
+/**  A provider that has a saved key. Never carries the key or any part of it. */
+export type SavedProviderKey = {
+	provider_id: string,
+	/**  The provider's display name, or its id when the catalog has no row. */
+	display_name: string,
 };
 
 export type ScopeKind = "all" | "provider" | "persona" | "focus";
