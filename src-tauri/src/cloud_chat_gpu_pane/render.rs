@@ -1453,16 +1453,29 @@ wrap_request_handler! {
             _user_gesture: ::std::os::raw::c_int,
             is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
+            // items.id=1025 (M-13): every frame of a pane or its popup lists its
+            // origin before it loads, so a clear can reach what it stores; a
+            // frame whose origin cannot be listed (the list is full) does not load.
+            let url = request
+                .as_deref()
+                .map(|r| CefString::from(&r.url()).to_string())
+                .unwrap_or_default();
+            if !crate::cloud_chat_gpu_pane::site_data::may_load(self.nav.pane_key(), &url) {
+                log::warn!(
+                    "cloud_chat_gpu_pane::render: a frame load was refused: the list of origins \
+                     to clear is full"
+                );
+                return 1;
+            }
             if !self.gate_main_frame {
                 return 0;
             }
-            let (Some(frame), Some(request)) = (frame, request) else {
+            let (Some(frame), Some(_)) = (frame, request) else {
                 return 0;
             };
             if frame.is_main() == 0 {
                 return 0;
             }
-            let url = CefString::from(&request.url()).to_string();
             if self.nav.main_frame_target(frame, &url, is_redirect != 0) { 1 } else { 0 }
         }
 

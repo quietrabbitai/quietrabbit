@@ -150,6 +150,9 @@ enum PendingAction {
 pub(super) struct BrowserLifecycle {
     state: BrowserLifecycleState,
     pending: Vec<PendingAction>,
+    /// items.id=1025 (M-13): the queued actions wait, after the browser is
+    /// created, for site data left from an earlier session to be cleared.
+    hold_first_load: bool,
 }
 
 impl BrowserLifecycle {
@@ -157,7 +160,42 @@ impl BrowserLifecycle {
         Self {
             state: BrowserLifecycleState::Uninitialized,
             pending: Vec::new(),
+            hold_first_load: false,
         }
+    }
+
+    /// Keep the queued actions (the first page load) back until
+    /// `release_first_load` or `drop_first_load`.
+    fn hold_first_load(&mut self) {
+        self.hold_first_load = true;
+    }
+
+    fn is_holding_first_load(&self) -> bool {
+        self.hold_first_load
+    }
+
+    /// The clear was answered: apply what was queued.
+    fn release_first_load(&mut self) {
+        self.hold_first_load = false;
+        if let BrowserLifecycleState::Ready(browser) = &self.state {
+            let browser = browser.clone();
+            for action in self.pending.drain(..) {
+                if let Err(e) = apply_action(&browser, &action) {
+                    log::warn!(
+                        "cloud_chat_gpu_pane: queued action failed on drain: {action:?}: {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The clear was not answered: the page is not loaded (the pane stays
+    /// blank; closing it and opening it again tries the clear again). The
+    /// other queued actions still apply.
+    fn drop_first_load(&mut self) {
+        self.pending
+            .retain(|a| !matches!(a, PendingAction::Navigate(_)));
+        self.release_first_load();
     }
 
     /// `true` (and transitions to `Creating`) only the first time this is
@@ -180,6 +218,9 @@ impl BrowserLifecycle {
     /// `Uninitialized`/`Creating`.
     fn on_created(&mut self, browser: cef::Browser) {
         self.state = BrowserLifecycleState::Ready(browser.clone());
+        if self.hold_first_load {
+            return;
+        }
         for action in self.pending.drain(..) {
             if let Err(e) = apply_action(&browser, &action) {
                 log::warn!("cloud_chat_gpu_pane: queued action failed on drain: {action:?}: {e}");
@@ -189,7 +230,7 @@ impl BrowserLifecycle {
 
     fn enqueue(&mut self, action: PendingAction) {
         match &self.state {
-            BrowserLifecycleState::Ready(browser) => {
+            BrowserLifecycleState::Ready(browser) if !self.hold_first_load => {
                 if let Err(e) = apply_action(browser, &action) {
                     log::warn!("cloud_chat_gpu_pane: action failed immediately: {action:?}: {e}");
                 }
@@ -270,6 +311,9 @@ pub(super) struct PaneState {
     /// render tick (`PaneHost::tick`), same role as the old
     /// design's per-tick `pump()`.
     browser_ready_rx: Option<std::sync::mpsc::Receiver<cef::Browser>>,
+    /// items.id=1025 (M-13): the clear sent before this pane's first page
+    /// load, while it is waiting to be answered.
+    first_load_clear: Option<crate::cloud_chat_gpu_pane::site_data::FirstLoadClear>,
     /// The physical pixel size (whole window content area x this pane's own
     /// `PaneRectFraction`) last applied to `browser_size`/CEF's
     /// `was_resized()`. Compared against the freshly-computed size on every
@@ -538,6 +582,15 @@ impl PaneManager {
         // at the QR application layer instead -- see
         // commands/cloud_chat_pane.rs::open_cloud_chat_gpu_panes/close_cloud_chat_gpu_pane.
         let mut browser_lifecycle = BrowserLifecycle::new();
+        // items.id=1025 (M-13): origins still listed with no other pane open
+        // are left from an earlier session; the first page waits for their
+        // site data to be cleared through this pane's browser.
+        if crate::cloud_chat_gpu_pane::site_data::must_clear_before_first_load(
+            self.panes.len(),
+            crate::cloud_chat_gpu_pane::site_data::all_origins().len(),
+        ) {
+            browser_lifecycle.hold_first_load();
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         browser_lifecycle.start_creation();
         let created = cef::browser_host_create_browser(
@@ -589,6 +642,7 @@ impl PaneManager {
                 browser_lifecycle,
                 browser_size,
                 browser_ready_rx: Some(rx),
+                first_load_clear: None,
                 last_applied_size: None,
                 zoom_level: DEFAULT_ZOOM_LEVEL,
                 generation,
@@ -827,13 +881,53 @@ impl PaneManager {
     /// last tick (see render.rs's LifeSpanHandler docs). Called once per
     /// render tick.
     fn drain_ready_browsers(&mut self) {
+        use crate::cloud_chat_gpu_pane::site_data::{self, FirstLoad, FirstLoadClear};
         for pane in self.panes.values_mut() {
             if let Some(rx) = pane.browser_ready_rx.as_ref() {
                 if let Ok(browser) = rx.try_recv() {
                     log::info!(
                         "cloud_chat_gpu_pane::pane_host: browser delivered via on_after_created"
                     );
+                    let host = browser.host();
                     pane.browser_lifecycle.on_created(browser);
+                    // items.id=1025 (M-13): clear what an earlier session left
+                    // before the first page loads.
+                    if pane.browser_lifecycle.is_holding_first_load() {
+                        if let Some(host) = host.as_ref() {
+                            let (tracker, done) = site_data::Tracker::new();
+                            let origins = site_data::all_origins();
+                            site_data::request_clear(host, &origins, &tracker);
+                            tracker.release();
+                            pane.first_load_clear = Some(FirstLoadClear::new(
+                                origins,
+                                done,
+                                std::time::Instant::now() + site_data::FIRST_LOAD_CLEAR_WAIT,
+                            ));
+                        } else {
+                            log::warn!(
+                                "cloud_chat_gpu_pane::pane_host: no host to clear site data left \
+                                 from an earlier session through; the pane's page is not loaded"
+                            );
+                            pane.browser_lifecycle.drop_first_load();
+                        }
+                    }
+                }
+            }
+            if let Some(clear) = pane.first_load_clear.as_mut() {
+                match clear.poll(std::time::Instant::now()) {
+                    FirstLoad::Waiting => {}
+                    FirstLoad::Cleared => {
+                        pane.first_load_clear = None;
+                        pane.browser_lifecycle.release_first_load();
+                    }
+                    FirstLoad::NotCleared => {
+                        log::warn!(
+                            "cloud_chat_gpu_pane::pane_host: site data left from an earlier \
+                             session was not cleared in time; the pane's page is not loaded"
+                        );
+                        pane.first_load_clear = None;
+                        pane.browser_lifecycle.drop_first_load();
+                    }
                 }
             }
         }
