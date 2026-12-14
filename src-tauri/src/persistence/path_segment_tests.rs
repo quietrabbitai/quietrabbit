@@ -245,3 +245,17 @@ async fn i636_the_encrypted_opener_never_creates_an_unsafe_path() {
     assert!(options.connect().await.is_err());
     assert!(!root.data.join("escape.db").exists());
 }
+
+/// The second check (path_segment::check_db_path) stands even for a path no
+/// builder made: the migrator refuses it before it creates any folder.
+#[tokio::test]
+async fn i636_the_migrator_refuses_a_finished_path_that_climbs_out() {
+    let _lock = crate::test_support::ENV_MUTEX.lock().await;
+    let root = Root::new();
+    let climbing = root.data.join("users").join("..").join("escape.db");
+    refused(
+        crate::persistence::migrations::migrate_shared_db_at(&climbing).await,
+        "a finished path with ..",
+    );
+    only_the_data_folder(&root, "a finished path with ..");
+}

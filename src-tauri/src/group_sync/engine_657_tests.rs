@@ -389,8 +389,11 @@ async fn i657_l17_an_oversized_sync_file_is_skipped_unread() {
     assert_eq!(s.applied, 0);
     assert_eq!(s.skipped, 1);
     assert!(
-        read_sync_file(&path, KEY_HEX).await.is_err(),
-        "the reader itself refuses an oversized file"
+        matches!(
+            read_sync_file(&path, KEY_HEX).await,
+            Err(GroupSyncError::Refused("larger than a sync file may be"))
+        ),
+        "refused for its size, not for failing to open"
     );
 }
 
