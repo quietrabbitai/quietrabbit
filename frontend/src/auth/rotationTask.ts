@@ -8,7 +8,7 @@
 // reloaded mid-rotation -- the overlay reports the outcome itself, from
 // getRotationStatus, in generic wording.
 
-import type { RotationKind } from './rotationProgress.ts'
+import type { RotationKind } from './rotationOverlayState.ts'
 
 let current: RotationKind | null = null
 let owner: symbol | null = null

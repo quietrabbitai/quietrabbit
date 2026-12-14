@@ -1,5 +1,5 @@
 // Plain-assertion test for factSharingController.ts (items.id=960 unit 2), same
-// convention as factSharing.test.ts: Node's built-in TypeScript support, fake
+// convention as factSharingBlock.test.ts: Node's built-in TypeScript support, fake
 // commands answered by hand.
 //
 //   node --experimental-strip-types src/navShell/factSharingController.test.ts

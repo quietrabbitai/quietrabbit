@@ -1,7 +1,7 @@
 // Pure logic behind the key-rotation progress overlay (items.id=769 stage 1).
 // No React, no Tauri: RotationProgress.tsx feeds it events and status reads
 // and renders what it returns, so every rule below runs on plain Node in
-// rotationProgress.test.ts.
+// rotationOverlayState.test.ts.
 //
 // The "task-progress" payload is NOT in bindings.ts (tauri-specta only
 // exports command and type signatures that appear in a command, and the event

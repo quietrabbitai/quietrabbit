@@ -1,6 +1,6 @@
 // The Tech Support device library screen (items.id=891 stage 7, decisions.id=509,
 // 520): the pure logic the components use. No React, no Tauri, so a plain node test
-// covers it (deviceLibrary.test.ts).
+// covers it (deviceLibraryRules.test.ts).
 //
 // DEVICES ARE NAMED BY THEIR HANDLE. Every command takes the E-XXXXXXXX handle the
 // backend returns in the list; the UI never sees or sends an internal id. The

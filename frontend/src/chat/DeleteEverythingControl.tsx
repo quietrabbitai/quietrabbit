@@ -14,7 +14,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { DevicePurgeSummary } from '../bindings'
 import { purgeEveryDevice } from './deviceLibraryApi'
-import { deviceErrorKind, isRetryable } from './deviceLibrary'
+import { deviceErrorKind, isRetryable } from './deviceLibraryRules'
 import './DeleteEverythingControl.css'
 
 export interface DeleteEverythingControlProps {
