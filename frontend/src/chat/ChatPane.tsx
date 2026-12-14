@@ -42,6 +42,7 @@ import {
 } from '../cloudChatAccess/PrivacyGuardianModal'
 import { latestReads, sendGuard as newSendGuard, type ReadToken } from '../lib/reads'
 import './ChatPane.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface ChatPaneProps {
   /** Matches MiddleZone's own contextKey prop verbatim -- the caller-owned
@@ -1380,7 +1381,7 @@ export function ChatPane({
         <div className="chat-pane__transcript" ref={transcriptRef}>
           {loadError && (
             <p role="alert">
-              {t('navShell.chat.loadError', { message: loadError })}
+              {t('navShell.chat.loadError', { message: sharedErrorText(t, loadError) })}
             </p>
           )}
           {messages.length === 0 && !loadError && (
@@ -1487,23 +1488,23 @@ export function ChatPane({
           )}
           {tryAgainError && (
             <p role="alert" className="chat-pane__send-error">
-              {t('navShell.chat.finalFailure.tryAgainError', { message: tryAgainError.message })}
+              {t('navShell.chat.finalFailure.tryAgainError', { message: sharedErrorText(t, tryAgainError.message) })}
             </p>
           )}
           {retryCancelError && retryCancelError.runId === activeRunId && (
             <p role="alert" className="chat-pane__send-error">
-              {t('navShell.chat.retryWait.cancelError', { message: retryCancelError.message })}
+              {t('navShell.chat.retryWait.cancelError', { message: sharedErrorText(t, retryCancelError.message) })}
             </p>
           )}
           {sendError && (
             <p role="alert" className="chat-pane__send-error">
-              {t('navShell.chat.sendError', { message: sendError })}
+              {t('navShell.chat.sendError', { message: sharedErrorText(t, sendError) })}
             </p>
           )}
           {crossPersonaCheckError && (
             <p role="alert" className="chat-pane__send-error">
               {t('navShell.chat.crossPersonaConfirmCheckError', {
-                message: crossPersonaCheckError,
+                message: sharedErrorText(t, crossPersonaCheckError),
               })}
             </p>
           )}

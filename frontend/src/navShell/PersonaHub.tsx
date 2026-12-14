@@ -21,6 +21,7 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands, type FocusInfo } from '../bindings'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface PersonaHubProps {
   userId: string
@@ -56,7 +57,7 @@ export function PersonaHub({
       <h2>{t('navShell.personaHub.focusesHeading')}</h2>
       {error && (
         <p role="alert">
-          {t('navShell.personaHub.focusLoadError', { message: error })}
+          {t('navShell.personaHub.focusLoadError', { message: sharedErrorText(t, error) })}
         </p>
       )}
       {focuses.length === 0 && !error && (

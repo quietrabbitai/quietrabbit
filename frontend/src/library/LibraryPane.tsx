@@ -33,6 +33,7 @@ import { commands, type OutputInfo } from '../bindings'
 import { DocumentRow, getDocumentDisplayName } from './DocumentRow'
 import { latestReads } from '../lib/reads'
 import './LibraryPane.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface LibraryPaneProps {
   userId: string
@@ -463,7 +464,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         )}
       </div>
       {listError && (
-        <p role="alert">{t('navShell.libraryPane.listLoadError', { message: listError })}</p>
+        <p role="alert">{t('navShell.libraryPane.listLoadError', { message: sharedErrorText(t, listError) })}</p>
       )}
       {outputs.length === 0 && !listError && (
         <p>
@@ -533,7 +534,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           )}
           {viewError && (
             <p role="alert">
-              {t('navShell.libraryPane.detailLoadError', { message: viewError })}
+              {t('navShell.libraryPane.detailLoadError', { message: sharedErrorText(t, viewError) })}
             </p>
           )}
           {viewedOutput && <pre className="library-pane__content">{viewedOutput.content}</pre>}

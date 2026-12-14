@@ -16,6 +16,7 @@ import type { DevicePurgeSummary } from '../bindings'
 import { purgeEveryDevice } from './deviceLibraryApi'
 import { deviceErrorKind, isRetryable } from './deviceLibraryRules'
 import './DeleteEverythingControl.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface DeleteEverythingControlProps {
   personaId: string
@@ -93,7 +94,7 @@ export function DeleteEverythingControl({ personaId, focusId }: DeleteEverything
           {error.retryable
             ? t('navShell.chat.collectionConsent.manage.deleteAll.error.runsRunning')
             : t('navShell.chat.collectionConsent.manage.deleteAll.error.other', {
-                message: error.message,
+                message: sharedErrorText(t, error.message),
               })}
         </p>
       )}

@@ -43,6 +43,7 @@ import {
 import { scopedReads } from '../lib/reads'
 import { ClearConsentHistoryDialog } from './ClearConsentHistoryDialog'
 import './SharedLogView.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface SharedLogViewProps {
   personaId: string
@@ -150,7 +151,7 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
         setClearError(
           result.error === 'nothing_to_clear'
             ? t('navShell.shared.clearNothing')
-            : t('navShell.shared.clearError', { message: result.error }),
+            : t('navShell.shared.clearError', { message: sharedErrorText(t, result.error) }),
         )
       }
     })
@@ -159,7 +160,7 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
   const filtersChanged = windowSel !== 'last30' || focusFilter !== null || providerFilter !== null
 
   if (error) {
-    return <p role="alert">{t('navShell.shared.loadError', { message: error })}</p>
+    return <p role="alert">{t('navShell.shared.loadError', { message: sharedErrorText(t, error) })}</p>
   }
   if (summary === null) {
     return <p className="history-screen__notice">{t('navShell.shared.loading')}</p>

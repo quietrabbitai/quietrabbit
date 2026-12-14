@@ -26,6 +26,7 @@ import {
   type UpdateFocusSettingsRequest,
 } from '../bindings'
 import { parseFrictionGateDetail, type FrictionGateDetail } from './frictionGateDetail.ts'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 const PRIVACY_TIER_VALUES: PrivacyPreference[] = ['red', 'yellow', 'green']
 
@@ -200,7 +201,7 @@ export function FocusSettingsControls({
   }
 
   if (loadError) {
-    return <p role="alert">{t('navShell.focusSettings.loadError', { message: loadError })}</p>
+    return <p role="alert">{t('navShell.focusSettings.loadError', { message: sharedErrorText(t, loadError) })}</p>
   }
   if (!settings) {
     return <p>{t('navShell.focusSettings.loading')}</p>
@@ -248,7 +249,7 @@ export function FocusSettingsControls({
       </button>
 
       {saveError && (
-        <p role="alert">{t('navShell.focusSettings.saveError', { message: saveError })}</p>
+        <p role="alert">{t('navShell.focusSettings.saveError', { message: sharedErrorText(t, saveError) })}</p>
       )}
 
       {pendingGate && (

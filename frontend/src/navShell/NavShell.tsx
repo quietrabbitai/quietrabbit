@@ -51,6 +51,7 @@ import {
   type DominancePairState,
   type NavState,
 } from './navShellConfig'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface NavShellProps {
   /** Sign out of the session, optionally leaving a message on the login screen.
@@ -157,7 +158,7 @@ export function NavShell({ onSignOut }: NavShellProps) {
     <main className="nav-shell">
       {personaError && (
         <p role="alert" className="nav-shell__persona-load-error">
-          {t('navShell.personaLoadError', { message: personaError })}
+          {t('navShell.personaLoadError', { message: sharedErrorText(t, personaError) })}
         </p>
       )}
       {showPrivacyCheckBanner(privacyFilter) && (

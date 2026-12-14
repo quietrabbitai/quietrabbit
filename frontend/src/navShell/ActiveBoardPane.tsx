@@ -41,6 +41,7 @@ import { commands, type PersonaInfo, type TopicInfo } from '../bindings'
 import { PersonaPillRow } from './persona/PersonaPillRow'
 import { usePersonaLocalFilter } from './persona/usePersonaLocalFilter'
 import './ActiveBoardPane.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 interface BoardTopic {
   topic: TopicInfo
@@ -146,7 +147,7 @@ export function ActiveBoardPane({ userId, dense = false, activePersonaId }: Acti
 
       {loadError && (
         <p role="alert">
-          {t('navShell.activeBoardPane.loadError', { message: loadError })}
+          {t('navShell.activeBoardPane.loadError', { message: sharedErrorText(t, loadError) })}
         </p>
       )}
 

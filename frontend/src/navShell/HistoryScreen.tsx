@@ -42,6 +42,7 @@ import { PersonaPillRow } from './persona/PersonaPillRow'
 import { usePersonaLocalFilter } from './persona/usePersonaLocalFilter'
 import '../chat/ChatHistoryList.css'
 import './HistoryScreen.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 /** Hand-declared, not generated: ChatActivityUpdatedPayload
  *  (commands/messages.rs) is emitted via AppHandle::emit(), not
@@ -322,7 +323,7 @@ function ChatHistoryAction({
   return (
     <div className="history-screen__chat-history">
       {error && (
-        <p role="alert">{t('navShell.chatHistoryList.loadError', { message: error })}</p>
+        <p role="alert">{t('navShell.chatHistoryList.loadError', { message: sharedErrorText(t, error) })}</p>
       )}
       {chats.length === 0 && !error && (
         <p className="history-screen__empty">{t('navShell.chatHistoryList.empty')}</p>
