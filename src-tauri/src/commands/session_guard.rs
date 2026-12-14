@@ -15,17 +15,20 @@
 //
 // THE LIST. Chat-PM signed off five entries on 2026-10-09 (items.id=638):
 // login, get_session, get_health, get_capability_profile and
-// get_hardware_profile. Every later entry needs a stated reason and Chat-PM
-// sign-off; the ones below marked `signed_off: false` are proposals from
-// handoff 7 awaiting that sign-off. Each is pre-login by nature: refusing it
-// with no session would break the flow it exists for.
+// get_hardware_profile; the eight proposed by handoff 7 (logout, the four
+// key-rotation recovery commands and cancel_writer_wait, the two Cloud Chat
+// close commands) on 2026-12-14; and release_primary_selection (added by
+// items.id=1035 M-15) on 2026-12-14. Every later entry needs a stated reason
+// and Chat-PM sign-off, and is added with `signed_off: false` until it has
+// one. Each is pre-login by nature or only ends something: refusing it with
+// no session would break the flow it exists for.
 
 /// One command allowed to run with no session.
 pub struct SessionExempt {
     /// `module::function`, as registered in ipc.rs.
     pub command: &'static str,
     pub reason: &'static str,
-    /// True for the entries Chat-PM signed off (items.id=638, 2026-10-09).
+    /// True once Chat-PM has signed the entry off (items.id=638).
     pub signed_off: bool,
 }
 
@@ -60,49 +63,56 @@ pub const SESSION_EXEMPT: &[SessionExempt] = &[
         command: "auth::logout",
         reason: "sign-out must work from the lock screen after an idle lock has already \
                  cleared the key (items.id=778 ruling: ending a session is never refused)",
-        signed_off: false,
+        signed_off: true,
     },
     SessionExempt {
         command: "key_rotation::restore_with_recovery_phrase",
         reason: "the forgotten-password path: runs before sign-in and verifies the recovery \
                  phrase itself",
-        signed_off: false,
+        signed_off: true,
     },
     SessionExempt {
         command: "key_rotation::cancel_interrupted_rotation_with_password",
         reason: "unlock-time recovery of an interrupted key change: runs before sign-in and \
                  verifies the password itself",
-        signed_off: false,
+        signed_off: true,
     },
     SessionExempt {
         command: "key_rotation::cancel_interrupted_rotation_with_phrase",
         reason: "unlock-time recovery of an interrupted key change: runs before sign-in and \
                  verifies the recovery phrase itself",
-        signed_off: false,
+        signed_off: true,
     },
     SessionExempt {
         command: "key_rotation::get_rotation_status",
         reason: "polled by the progress screen during the restore rotation, which runs before \
                  sign-in; reads no secret and no account database without a session",
-        signed_off: false,
+        signed_off: true,
     },
     SessionExempt {
         command: "key_rotation::cancel_writer_wait",
         reason: "cancels a wait only; the restore rotation's writer wait runs before sign-in, \
                  where it passes no user and cancels any wait",
-        signed_off: false,
+        signed_off: true,
     },
     SessionExempt {
         command: "cloud_chat_pane::close_cloud_chat_pane",
         reason: "closing only: takes a pane off screen and frees it; refusing it after a \
                  lock would leave a signed-in provider page showing",
-        signed_off: false,
+        signed_off: true,
     },
     SessionExempt {
         command: "cloud_chat_pane::close_cloud_chat_popup",
         reason: "closing only: closes a provider's sign-in popup; refusing it after a lock \
                  would leave the popup showing",
-        signed_off: false,
+        signed_off: true,
+    },
+    SessionExempt {
+        command: "system::release_primary_selection",
+        reason: "only gives up the Linux PRIMARY selection this app holds (items.id=1035 M-15): \
+                 reads no user data and only removes exposure; synchronous on purpose, as GTK \
+                 needs the main thread, so it cannot await a session check",
+        signed_off: true,
     },
 ];
 
@@ -202,21 +212,38 @@ mod tests {
         }
     }
 
+    /// Every exempt entry is one Chat-PM signed off (items.id=638: the five
+    /// on 2026-10-09, the eight from handoff 7 and release_primary_selection on
+    /// 2026-12-14). A new entry fails here until it is signed off and added.
     #[test]
-    fn the_signed_off_exempt_list_is_the_five_chat_pm_approved() {
-        let signed: Vec<&str> = SESSION_EXEMPT
+    fn the_exempt_list_is_the_chat_pm_signed_off_fourteen() {
+        let listed: Vec<(&str, bool)> = SESSION_EXEMPT
             .iter()
-            .filter(|e| e.signed_off)
-            .map(|e| e.command)
+            .map(|e| (e.command, e.signed_off))
             .collect();
         assert_eq!(
-            signed,
+            listed,
             [
-                "auth::login",
-                "auth::get_session",
-                "system::get_health",
-                "system::get_capability_profile",
-                "system::get_hardware_profile",
+                ("auth::login", true),
+                ("auth::get_session", true),
+                ("system::get_health", true),
+                ("system::get_capability_profile", true),
+                ("system::get_hardware_profile", true),
+                ("auth::logout", true),
+                ("key_rotation::restore_with_recovery_phrase", true),
+                (
+                    "key_rotation::cancel_interrupted_rotation_with_password",
+                    true
+                ),
+                (
+                    "key_rotation::cancel_interrupted_rotation_with_phrase",
+                    true
+                ),
+                ("key_rotation::get_rotation_status", true),
+                ("key_rotation::cancel_writer_wait", true),
+                ("cloud_chat_pane::close_cloud_chat_pane", true),
+                ("cloud_chat_pane::close_cloud_chat_popup", true),
+                ("system::release_primary_selection", true),
             ]
         );
     }
