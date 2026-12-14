@@ -1928,6 +1928,15 @@ wrap_load_handler! {
             http_status_code: ::std::os::raw::c_int,
         ) {
             log::info!("cloud_chat_gpu_pane::render: popup on_load_end: status={http_status_code}");
+            // Handoff 4 task 17 (audit M-13): a sign-in popup's origins are
+            // recorded under its parent pane, so the pane's clears reach them.
+            if let Some(frame) = frame.as_deref() {
+                let url: cef::CefString = (&frame.url()).into();
+                crate::cloud_chat_gpu_pane::site_data::note_origin(
+                    &self.handler.pane_key,
+                    &url.to_string(),
+                );
+            }
             signal_main_frame_load(frame, &self.handler.pane_key, &self.handler.page_loaded_tx);
         }
 

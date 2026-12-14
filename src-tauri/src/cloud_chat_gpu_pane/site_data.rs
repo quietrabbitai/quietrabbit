@@ -9,8 +9,8 @@
 //! `STORAGE_TYPES_WITHOUT_COOKIES`), so this module
 //!
 //! - remembers which origins each pane has loaded (`note_origin`, fed by the
-//!   pane's load handler, plus the provider's launch origin; kept until the
-//!   key-leave cleanup, `forget_all`), and
+//!   pane's and its popup's load handlers, plus the provider's launch origin;
+//!   kept until a clear that covered them is confirmed, `forget_origins`), and
 //! - sends those clears, and `Network.clearBrowserCache`, through a pane's
 //!   `BrowserHost` (`request_clear`), reporting when every answer has come back
 //!   (`Tracker`), so the caller can close the panes after. It runs when an
@@ -51,10 +51,16 @@ use super::{lock_recover, PaneKey};
 const STORAGE_TYPES_WITHOUT_COOKIES: &str = "appcache,file_systems,indexeddb,local_storage,\
      shader_cache,websql,service_workers,cache_storage";
 
-/// Origins one pane is remembered for. A page that opens more than this many
-/// distinct origins is not a provider's chat page; the rest are not cleared
-/// individually (the tmpfs profile still ends with the run).
-const MAX_ORIGINS_PER_PANE: usize = 64;
+/// Origins one pane is remembered for, its popups' included. A page that opens
+/// more than this many distinct origins is not a provider's chat page; the rest
+/// cannot be cleared individually (DevTools has no "every origin" clear), so
+/// they are counted (`origins_not_recorded`) and the clear says so in the log.
+/// The tmpfs profile still ends with the run. Was 64 (handoff 4 task 17, audit
+/// M-13): a sign-in through a popup adds its own hosts and their frames.
+const MAX_ORIGINS_PER_PANE: usize = 512;
+
+/// Origins seen after a pane's list was full, since the last clear.
+static ORIGINS_NOT_RECORDED: AtomicUsize = AtomicUsize::new(0);
 
 static ORIGINS: Mutex<Option<HashMap<PaneKey, BTreeSet<String>>>> = Mutex::new(None);
 
@@ -96,7 +102,7 @@ pub fn origin_of(url: &str) -> Option<String> {
     Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
 }
 
-/// Remember the origin of `url` as one `key`'s pane has loaded.
+/// Remember the origin of `url` as one `key`'s pane, or its popup, has loaded.
 pub fn note_origin(key: &str, url: &str) {
     let Some(origin) = origin_of(url) else {
         return;
@@ -108,7 +114,15 @@ pub fn note_origin(key: &str, url: &str) {
         .or_default();
     if set.len() < MAX_ORIGINS_PER_PANE {
         set.insert(origin);
+    } else if !set.contains(&origin) {
+        ORIGINS_NOT_RECORDED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// How many origins were seen after a pane's list was full since the last
+/// confirmed clear. Their site data is not cleared individually.
+pub fn origins_not_recorded() -> usize {
+    ORIGINS_NOT_RECORDED.load(Ordering::Relaxed)
 }
 
 /// The origins remembered for `key`, in a stable order.
@@ -136,10 +150,33 @@ pub fn forget(key: &str) {
     }
 }
 
-/// Forget every pane's origins.
-pub fn forget_all() {
+/// Forget `cleared`, the origins a confirmed clear covered, from every pane's
+/// list; origins recorded since the clear was sent stay. Called only once the
+/// clear has been answered (audit M-13): an unconfirmed clear leaves the list
+/// as it is, so the next clear (the last pane closing, or the next key leave)
+/// sends those origins again.
+pub fn forget_origins(cleared: &[String]) {
     if let Some(map) = lock_recover(&ORIGINS).as_mut() {
-        map.clear();
+        for set in map.values_mut() {
+            for origin in cleared {
+                set.remove(origin);
+            }
+        }
+        map.retain(|_, set| !set.is_empty());
+    }
+    ORIGINS_NOT_RECORDED.store(0, Ordering::Relaxed);
+}
+
+/// Log, without naming any host, that some origins could not be cleared
+/// because they were never recorded.
+pub fn warn_if_origins_not_recorded() {
+    let missed = origins_not_recorded();
+    if missed > 0 {
+        log::warn!(
+            "cloud_chat_gpu_pane::site_data: {missed} origin(s) loaded after a pane's list of \
+             {MAX_ORIGINS_PER_PANE} was full are not cleared individually; their site data \
+             stays in the profile until the app exits"
+        );
     }
 }
 
@@ -175,10 +212,9 @@ impl Drop for LastCloseClearSuppressed {
 pub(super) fn clear_all_then_close(host: BrowserHost, surface: &dyn PaneSurface) {
     let (tracker, mut done) = Tracker::new();
     let origins = all_origins();
+    warn_if_origins_not_recorded();
     request_clear(&host, &origins, &tracker);
     tracker.release();
-    // Everything recorded is being cleared; nothing is left to remember.
-    forget_all();
     let started = Instant::now();
     let deadline = started + CLOSE_WAIT;
     surface.run_on_main_every(CLOSE_POLL, Box::new(move || {
@@ -195,10 +231,12 @@ pub(super) fn clear_all_then_close(host: BrowserHost, surface: &dyn PaneSurface)
                     origins.len(),
                     started.elapsed()
                 );
+                // Only now is it safe to stop remembering them (audit M-13).
+                forget_origins(&origins);
             } else {
                 log::warn!(
                     "cloud_chat_gpu_pane::site_data: site data clear not confirmed in {CLOSE_WAIT:?}, \
-                     closing the browser anyway"
+                     closing the browser anyway; the origins stay listed for the next clear"
                 );
             }
             host.close_browser(true as _);
@@ -457,14 +495,35 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_stops_remembering_after_the_cap() {
+    fn a_pane_stops_remembering_after_the_cap_and_counts_the_rest() {
         let key = "site-data-test-cap";
         forget(key);
+        let before = origins_not_recorded();
         for i in 0..(MAX_ORIGINS_PER_PANE + 10) {
             note_origin(key, &format!("https://h{i}.example/"));
         }
+        // Seeing one already listed again is not a miss.
+        note_origin(key, "https://h0.example/again");
         assert_eq!(origins_for(key).len(), MAX_ORIGINS_PER_PANE);
+        assert!(origins_not_recorded() >= before + 10);
         forget(key);
+    }
+
+    #[test]
+    fn a_confirmed_clear_forgets_only_what_it_covered() {
+        let (a, b) = ("site-data-test-forget-a", "site-data-test-forget-b");
+        note_origin(a, "https://covered-a.example/");
+        note_origin(b, "https://covered-b.example/");
+        let sent = vec![
+            "https://covered-a.example".to_owned(),
+            "https://covered-b.example".to_owned(),
+        ];
+        // Loaded while the clear was in flight.
+        note_origin(a, "https://late-a.example/");
+        forget_origins(&sent);
+        assert_eq!(origins_for(a), vec!["https://late-a.example".to_owned()]);
+        assert!(origins_for(b).is_empty());
+        forget(a);
     }
 
     #[test]
@@ -529,5 +588,77 @@ mod tests {
         let (tracker, rx) = Tracker::new();
         tracker.release();
         assert!(rx.await.is_ok());
+    }
+
+    // Handoff 4 task 17, audit M-13. The first three were written against the
+    // old code and failed there.
+
+    fn source(file: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/cloud_chat_gpu_pane")
+            .join(file);
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The text from `start` up to the next line that is exactly `end`.
+    fn block<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+        let from = text
+            .find(start)
+            .unwrap_or_else(|| panic!("{start} not found"));
+        let rest = &text[from..];
+        let to = rest.find(end).unwrap_or(rest.len());
+        &rest[..to]
+    }
+
+    #[test]
+    fn popup_pages_record_their_origins_too() {
+        let render = source("render.rs");
+        let popup_loads = block(
+            &render,
+            "handler: PopupLoadHandler,",
+            "\nimpl PopupLoadHandlerBuilder",
+        );
+        assert!(
+            popup_loads.contains("note_origin("),
+            "a sign-in popup's origins are never recorded, so sign-out never clears them"
+        );
+    }
+
+    #[test]
+    fn the_origin_list_is_kept_until_the_clear_is_confirmed() {
+        let site_data = source("site_data.rs");
+        let close = block(
+            &site_data,
+            "fn clear_all_then_close(",
+            "surface.run_on_main_every",
+        );
+        assert!(
+            !close.contains("forget"),
+            "clear_all_then_close forgets the origins before the clear is answered"
+        );
+        let hygiene = source("session_hygiene.rs");
+        let cleanup = block(&hygiene, "async fn run_cleanup(", "\n}\n");
+        assert!(
+            !cleanup.contains("forget_all()"),
+            "the key-leave cleanup forgets every origin whether or not the clear was confirmed"
+        );
+    }
+
+    #[test]
+    fn a_sign_in_that_loads_many_origins_has_them_all_cleared() {
+        let key = "site-data-test-many";
+        forget(key);
+        for i in 0..100 {
+            note_origin(key, &format!("https://many{i}.example/"));
+        }
+        let all = all_origins();
+        let missing = (0..100)
+            .filter(|i| !all.contains(&format!("https://many{i}.example")))
+            .count();
+        assert_eq!(
+            missing, 0,
+            "{missing} of 100 origins would never be cleared"
+        );
+        forget(key);
     }
 }

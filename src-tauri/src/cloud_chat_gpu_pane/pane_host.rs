@@ -651,18 +651,20 @@ impl PaneManager {
     /// global profile, so one pane's browser is enough for all origins,
     /// including those of panes already closed; with no browser up there is
     /// nothing to send it through.
-    fn clear_site_data_all(&self, tracker: &Arc<crate::cloud_chat_gpu_pane::site_data::Tracker>) {
+    fn clear_site_data_all(
+        &self,
+        tracker: &Arc<crate::cloud_chat_gpu_pane::site_data::Tracker>,
+    ) -> Option<Vec<String>> {
         let host = self
             .panes
             .values()
             .find_map(|pane| pane.browser_lifecycle.browser().and_then(|b| b.host()));
         match host {
             Some(host) => {
-                crate::cloud_chat_gpu_pane::site_data::request_clear(
-                    &host,
-                    &crate::cloud_chat_gpu_pane::site_data::all_origins(),
-                    tracker,
-                );
+                let origins = crate::cloud_chat_gpu_pane::site_data::all_origins();
+                crate::cloud_chat_gpu_pane::site_data::warn_if_origins_not_recorded();
+                crate::cloud_chat_gpu_pane::site_data::request_clear(&host, &origins, tracker);
+                Some(origins)
             }
             None => {
                 let leftover = crate::cloud_chat_gpu_pane::site_data::all_origins();
@@ -673,6 +675,7 @@ impl PaneManager {
                         leftover.len()
                     );
                 }
+                None
             }
         }
     }
@@ -2301,13 +2304,17 @@ pub fn queue_draw() {
 }
 
 /// Main thread only, like `dispatch`. Sends every open pane's site-data clear
-/// and reports through `tracker` (items.id=622).
-pub fn clear_site_data_all(tracker: &Arc<crate::cloud_chat_gpu_pane::site_data::Tracker>) {
+/// and reports through `tracker` (items.id=622). Returns the origins the clear
+/// was sent for, or `None` when no browser was up to send it through; the
+/// caller forgets them only once `tracker` confirms (audit M-13).
+pub fn clear_site_data_all(
+    tracker: &Arc<crate::cloud_chat_gpu_pane::site_data::Tracker>,
+) -> Option<Vec<String>> {
     HOST.with(|h| {
-        if let Some(host) = h.borrow().as_ref() {
-            host.manager.borrow().clear_site_data_all(tracker);
-        }
-    });
+        h.borrow()
+            .as_ref()
+            .and_then(|host| host.manager.borrow().clear_site_data_all(tracker))
+    })
 }
 
 /// Closes every currently-open pane. Same main-thread-only contract as
