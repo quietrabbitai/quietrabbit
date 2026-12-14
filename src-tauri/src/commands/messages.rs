@@ -598,6 +598,7 @@ pub(crate) async fn finalize_chat_reply(
 pub async fn list_messages(
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
     context_key: String,
 ) -> Result<Vec<MessageInfo>, String> {
     // items.id=638: the account comes from the session, never from the webview.
@@ -605,6 +606,8 @@ pub async fn list_messages(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -632,6 +635,8 @@ pub async fn send_message(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let SendMessageRequest {
         user_id,
         persona_id,
@@ -1194,7 +1199,7 @@ mod tests {
     use tauri::Manager;
 
     const USER_ID: &str = "user-msgcmd-test";
-    const PERSONA_ID: &str = "persona-msgcmd-test";
+    const PERSONA_ID: &str = "9c1e3a5b-7d9f-4b1d-a3c5-e7f9a1b3c5d7";
     const MASTER_KEY: [u8; crate::auth::kdf::MASTER_KEY_LEN] =
         [0xEFu8; crate::auth::kdf::MASTER_KEY_LEN];
 
@@ -1251,15 +1256,16 @@ mod tests {
         .await
         .expect("save_message must succeed");
 
-        let app = mock_app_with_registry(sqlx::SqlitePool::connect_lazy_with(
-            sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"),
-        ));
+        let app = mock_app_with_registry(
+            crate::test_support::memory_pool_with_persona(USER_ID, PERSONA_ID).await,
+        );
         let registry = app.state::<KeyRegistry>();
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
 
         let results = list_messages(
             PERSONA_ID.to_owned(),
             registry,
+            app.state(),
             "persona-hub-persona-1".to_owned(),
         )
         .await
@@ -1274,15 +1280,20 @@ mod tests {
     async fn list_messages_command_returns_empty_vec_for_unknown_context_key() {
         let _env = setup().await;
 
-        let app = mock_app_with_registry(sqlx::SqlitePool::connect_lazy_with(
-            sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"),
-        ));
+        let app = mock_app_with_registry(
+            crate::test_support::memory_pool_with_persona(USER_ID, PERSONA_ID).await,
+        );
         let registry = app.state::<KeyRegistry>();
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
 
-        let results = list_messages(PERSONA_ID.to_owned(), registry, "never-sent-to".to_owned())
-            .await
-            .expect("list_messages command must succeed");
+        let results = list_messages(
+            PERSONA_ID.to_owned(),
+            registry,
+            app.state(),
+            "never-sent-to".to_owned(),
+        )
+        .await
+        .expect("list_messages command must succeed");
 
         assert!(results.is_empty());
     }

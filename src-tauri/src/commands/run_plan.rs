@@ -616,6 +616,9 @@ pub async fn get_run_plan(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<RunPlanView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {
@@ -682,6 +685,10 @@ pub async fn approve_run_plan(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<RunPlanApprovalView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &request.persona_id)
+        .await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {
@@ -826,6 +833,9 @@ pub async fn get_run_plan_approval(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<RunPlanApprovalView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {
@@ -881,6 +891,9 @@ pub async fn revoke_run_plan_approval(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<RunPlanRevocationView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {
@@ -948,6 +961,9 @@ pub async fn get_run_park(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<Option<RunParkView>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {

@@ -344,4 +344,73 @@ mod tests {
             "request structs with a webview user_id: {unskipped:?}"
         );
     }
+    /// items.id=638: every registered command that takes a Persona id, as an
+    /// argument or in its request, checks it against the session's account.
+    #[test]
+    fn every_command_that_takes_a_persona_id_checks_it() {
+        let field = regex::Regex::new(r"(?s)pub struct (\w+)\s*\{([^}]*)\}").unwrap();
+        let mut with_persona = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(src_dir().join("commands")).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for c in field.captures_iter(&text) {
+                if c[2].contains("pub persona_id:") {
+                    with_persona.insert(c[1].to_owned());
+                }
+            }
+        }
+        let arg = regex::Regex::new(r"\bpersona_id\s*:").unwrap();
+        let mut unchecked = Vec::new();
+        for (m, n) in registered() {
+            let path = src_dir().join("commands").join(format!("{m}.rs"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            let body = fn_text(production_text(&text), &n).unwrap_or("");
+            let sig = &body[..body.find(") ->").unwrap_or(body.len())];
+            let takes =
+                arg.is_match(sig) || with_persona.iter().any(|s| sig.contains(&format!(": {s}")));
+            if takes && !body.contains("require_persona") {
+                unchecked.push(format!("{m}::{n}"));
+            }
+        }
+        assert!(
+            unchecked.is_empty(),
+            "commands that take a persona_id unchecked: {unchecked:?}"
+        );
+    }
+
+    /// The check itself on commands that had none on 9a9f2b9: another
+    /// account's Persona, and an id that is not a canonical UUID, both answer
+    /// "persona_not_found", before anything is read.
+    #[tokio::test]
+    async fn another_accounts_persona_is_refused_like_a_missing_one() {
+        use tauri::Manager;
+        const THEIRS: &str = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let pool = crate::test_support::memory_pool_with_persona("someone-else", THEIRS).await;
+        let app = crate::test_support::mock_app_with_registry(pool);
+        crate::test_support::populate_registry(
+            &app.state::<crate::auth::registry::KeyRegistry>(),
+            "user-a",
+            [0x5Au8; crate::auth::kdf::MASTER_KEY_LEN],
+        )
+        .await;
+        for persona in [THEIRS, "../user-a", "persona-1"] {
+            let chats =
+                crate::commands::chats::list_chats(persona.to_owned(), app.state(), app.state())
+                    .await;
+            assert_eq!(
+                chats.err().as_deref(),
+                Some(crate::auth::session::PERSONA_NOT_FOUND)
+            );
+            let folder = crate::commands::group::get_group_sync_folder(
+                persona.to_owned(),
+                "group-1".to_owned(),
+                app.state(),
+                app.state(),
+            )
+            .await;
+            assert_eq!(
+                folder.err().as_deref(),
+                Some(crate::auth::session::PERSONA_NOT_FOUND)
+            );
+        }
+    }
 }

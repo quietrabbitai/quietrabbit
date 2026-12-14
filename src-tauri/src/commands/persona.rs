@@ -334,6 +334,8 @@ pub async fn list_focuses(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -384,6 +386,8 @@ pub async fn get_focus_settings(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -436,6 +440,8 @@ pub async fn update_focus_settings(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -552,7 +558,7 @@ mod tests {
     use tauri::Manager;
 
     const USER_ID: &str = "user-persona-test";
-    const PERSONA_ID: &str = "persona-persona-test";
+    const PERSONA_ID: &str = "3a8e7d61-2f4b-4b9c-8e1d-5c6f7a8b9c0d";
     const MASTER_KEY: [u8; crate::auth::kdf::MASTER_KEY_LEN] =
         [0xABu8; crate::auth::kdf::MASTER_KEY_LEN];
 

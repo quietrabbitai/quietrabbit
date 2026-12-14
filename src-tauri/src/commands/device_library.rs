@@ -559,6 +559,9 @@ pub async fn list_devices(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<DeviceSummary>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     list_devices_for_session(&pool, &user_id, &key_hex, &persona_id, &focus_id).await
@@ -573,6 +576,9 @@ pub async fn get_device_sheet(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<DeviceSheet, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     get_device_sheet_for_session(&pool, &user_id, &key_hex, &persona_id, &focus_id, &device).await
@@ -587,6 +593,9 @@ pub async fn preview_device_purge(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<DevicePurgeSummary, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     preview_device_purge_for_session(&pool, &user_id, &key_hex, &persona_id, &focus_id, &device)
@@ -605,6 +614,9 @@ pub async fn purge_device(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<DevicePurgeSummary, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     purge_device_for_session(
@@ -630,6 +642,9 @@ pub async fn purge_all_devices(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<DevicePurgeSummary, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     purge_all_devices_for_session(
@@ -653,6 +668,9 @@ pub async fn rename_device(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<DeviceSummary, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     rename_device_for_session(
@@ -678,6 +696,9 @@ pub async fn set_device_fact(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<DeviceFact, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     set_device_fact_for_session(
@@ -703,6 +724,9 @@ pub async fn clear_device_fact(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     clear_device_fact_for_session(

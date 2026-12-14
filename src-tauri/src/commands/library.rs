@@ -184,6 +184,8 @@ pub async fn list_outputs(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -244,6 +246,8 @@ pub async fn get_output(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -282,6 +286,8 @@ pub async fn list_forward_links(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -322,6 +328,8 @@ pub async fn get_predecessor(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -359,6 +367,7 @@ pub async fn delete_output(
     output_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
     deep_purge: Option<bool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
@@ -366,6 +375,8 @@ pub async fn delete_output(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -388,12 +399,15 @@ pub async fn export_output(
     output_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
     let user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -418,12 +432,15 @@ pub async fn update_active_document(
     previous_output_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
     let user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -567,6 +584,8 @@ pub async fn copy_output_to_clipboard(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -595,7 +614,7 @@ mod tests {
     use tauri::Manager;
 
     const USER_ID: &str = "user-lib-test";
-    const PERSONA_ID: &str = "persona-lib-test";
+    const PERSONA_ID: &str = "6f1c2b9e-4d3a-4c1e-9b7f-0a5e8d2c1b40";
     const MASTER_KEY: [u8; crate::auth::kdf::MASTER_KEY_LEN] =
         [0xCDu8; crate::auth::kdf::MASTER_KEY_LEN];
 

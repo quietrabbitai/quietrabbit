@@ -130,6 +130,8 @@ pub async fn get_active_board(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -179,12 +181,15 @@ pub async fn get_topic_list(
     focus_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<TopicInfo>, String> {
     // items.id=638: the account comes from the session, never from the webview.
     let user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -204,12 +209,15 @@ pub async fn get_topic_list(
 pub async fn update_topic_state(
     mut request: UpdateTopicStateRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     const VALID_STATES: &[&str] = &["Active", "Paused", "Waiting on you", "Complete", "Closed"];
     if !VALID_STATES.contains(&request.state.as_str()) {

@@ -99,6 +99,60 @@ pub async fn insert_persona_anchor(pool: &sqlx::SqlitePool, persona_id: &str) {
         .expect("persona anchor row");
 }
 
+#[cfg(test)]
+/// items.id=638: makes `user_id` a member of `persona_id` in shared.db (the
+/// users, personas and user_personas rows, each only if missing), for a
+/// fixture that calls a command which now checks Persona ownership.
+pub async fn grant_persona(pool: &sqlx::SqlitePool, user_id: &str, persona_id: &str) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO users (id, display_name, created_at) \
+         VALUES (?, ?, '2026-01-01T00:00:00Z')",
+    )
+    .bind(user_id)
+    .bind(format!("fixture {user_id}"))
+    .execute(pool)
+    .await
+    .expect("fixture user row");
+    sqlx::query(
+        "INSERT OR IGNORE INTO personas (id, created_at) VALUES (?, '2026-01-01T00:00:00Z')",
+    )
+    .bind(persona_id)
+    .execute(pool)
+    .await
+    .expect("fixture persona row");
+    sqlx::query(
+        "INSERT OR IGNORE INTO user_personas (user_id, persona_id, joined_at) \
+         VALUES (?, ?, '2026-01-01T00:00:00Z')",
+    )
+    .bind(user_id)
+    .bind(persona_id)
+    .execute(pool)
+    .await
+    .expect("fixture membership row");
+}
+
+#[cfg(test)]
+/// items.id=638: an in-memory shared.db stand-in holding only the membership
+/// tables, with `user_id` a member of `persona_id`, for a command test that
+/// needs nothing else from shared.db.
+pub async fn memory_pool_with_persona(user_id: &str, persona_id: &str) -> sqlx::SqlitePool {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("in-memory pool");
+    for ddl in [
+        "CREATE TABLE users (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, created_at TEXT NOT NULL)",
+        "CREATE TABLE personas (id TEXT PRIMARY KEY, created_at TEXT NOT NULL)",
+        "CREATE TABLE user_personas (user_id TEXT NOT NULL, persona_id TEXT NOT NULL, \
+         joined_at TEXT NOT NULL, PRIMARY KEY (user_id, persona_id))",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.expect("membership table");
+    }
+    grant_persona(&pool, user_id, persona_id).await;
+    pool
+}
+
 // ---------------------------------------------------------------------------
 // Child-process helpers for the Ollama sidecar tests (items.id=668)
 //

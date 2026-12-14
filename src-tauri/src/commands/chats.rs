@@ -82,12 +82,15 @@ fn to_chat_info(
 pub async fn list_chats(
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<ChatInfo>, String> {
     // items.id=638: the account comes from the session, never from the webview.
     let user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -119,6 +122,7 @@ pub async fn archive_chat(
     persona_id: String,
     chat_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
     plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
@@ -126,6 +130,8 @@ pub async fn archive_chat(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))

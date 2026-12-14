@@ -1132,6 +1132,12 @@ pub async fn estimate_cost(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<CostEstimate, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    if let Some(persona_id) = request.persona_id.as_deref() {
+        crate::auth::session::require_persona_of(&pool, persona_session.user_id(), persona_id)
+            .await?;
+    }
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex_str) = session(&key_registry).await?;
     let cat = load_catalog(&pool, &request.provider_id).await?;

@@ -219,12 +219,15 @@ pub struct PendingCrossPersonaFact {
 pub async fn submit_consent_decision(
     mut request: SubmitConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -247,12 +250,15 @@ pub async fn submit_consent_decision(
 pub async fn submit_floor_consent_decision(
     mut request: SubmitFloorConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -294,12 +300,15 @@ pub async fn submit_floor_consent_decision(
 pub async fn submit_element_consent_decision(
     mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -472,12 +481,15 @@ pub async fn submit_extract_confirm(
     app_handle: tauri::AppHandle,
     mut request: SubmitExtractConfirmRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     use tauri::Emitter;
 
@@ -687,12 +699,15 @@ pub async fn submit_extract_confirm(
 pub async fn get_pending_cross_persona_confirmations(
     mut request: GetPendingCrossPersonaConfirmationsRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<PendingCrossPersonaFact>, String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -794,6 +809,8 @@ pub async fn request_chat_copy_gate3_review(
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -877,12 +894,15 @@ pub async fn request_chat_copy_gate3_review(
 pub async fn submit_chat_copy_consent_decision(
     mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
         .user_id()
         .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -930,7 +950,7 @@ mod tests {
     use tauri::Manager;
 
     const USER_ID: &str = "user-consent-test";
-    const PERSONA_ID: &str = "persona-consent-test";
+    const PERSONA_ID: &str = "2d4f6b8d-0f2b-4d6f-b8d0-2f4b6d8f0b2d";
     const MASTER_KEY: [u8; crate::auth::kdf::MASTER_KEY_LEN] =
         [0x12u8; crate::auth::kdf::MASTER_KEY_LEN];
 
@@ -1378,6 +1398,9 @@ mod tests {
 
     /// A mock app whose KeyRegistry holds the test user's key (logged in).
     async fn logged_in_app(pool: sqlx::SqlitePool) -> tauri::App<tauri::test::MockRuntime> {
+        // items.id=638: the commands check that the session's account belongs
+        // to the Persona.
+        crate::test_support::grant_persona(&pool, USER_ID, PERSONA_ID).await;
         let app = mock_app_with_registry(pool);
         crate::test_support::populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY)
             .await;
@@ -1492,7 +1515,7 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
+        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state(), app.state())
             .await
             .expect("an approval is recorded");
 
@@ -1512,7 +1535,7 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state())
+        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state(), app.state())
             .await
             .expect("a decline is recorded");
 
@@ -1545,9 +1568,10 @@ mod tests {
         let app = mock_app_with_registry(shared_pool().await);
         seed_run(RUN_ID, "awaiting_user").await;
 
-        let err = submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
-            .await
-            .expect_err("no key, no write");
+        let err =
+            submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state(), app.state())
+                .await
+                .expect_err("no key, no write");
         assert_eq!(err, "not logged in");
         assert_eq!(total_consent_rows().await, 0);
     }
@@ -1561,11 +1585,15 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_consent_decision(gate3_request("no-such-run", "approved"), app.state())
-            .await
-            .expect_err("unknown run");
+        submit_consent_decision(
+            gate3_request("no-such-run", "approved"),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("unknown run");
         for bad in ["proceed", "APPROVED", ""] {
-            submit_consent_decision(gate3_request(RUN_ID, bad), app.state())
+            submit_consent_decision(gate3_request(RUN_ID, bad), app.state(), app.state())
                 .await
                 .expect_err("unknown decision");
         }
@@ -1581,10 +1609,10 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "complete").await;
 
-        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
+        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state(), app.state())
             .await
             .unwrap();
-        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state())
+        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state(), app.state())
             .await
             .unwrap();
         let decisions: Vec<String> = consent_rows(RUN_ID)
@@ -1663,9 +1691,13 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_floor_consent_decision(floor_request(RUN_ID, 2, "proceed", true), app.state())
-            .await
-            .expect("floor proceed is recorded");
+        submit_floor_consent_decision(
+            floor_request(RUN_ID, 2, "proceed", true),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("floor proceed is recorded");
 
         assert_eq!(
             consent_rows(RUN_ID).await,
@@ -1676,9 +1708,13 @@ mod tests {
         assert_eq!(pref.abstraction_tier, Some(2));
         assert_eq!(pref.consent_version, "1");
 
-        submit_floor_consent_decision(floor_request(RUN_ID, 3, "proceed", true), app.state())
-            .await
-            .unwrap();
+        submit_floor_consent_decision(
+            floor_request(RUN_ID, 3, "proceed", true),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
         assert_eq!(consent_rows(RUN_ID).await.len(), 2);
         assert_eq!(floor_preference().await.unwrap().abstraction_tier, Some(3));
     }
@@ -1691,9 +1727,13 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_floor_consent_decision(floor_request(RUN_ID, 2, "cancel", true), app.state())
-            .await
-            .expect("floor cancel is recorded");
+        submit_floor_consent_decision(
+            floor_request(RUN_ID, 2, "cancel", true),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("floor cancel is recorded");
 
         assert_eq!(
             consent_rows(RUN_ID).await,
@@ -1711,9 +1751,13 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_floor_consent_decision(floor_request(RUN_ID, 1, "proceed", false), app.state())
-            .await
-            .unwrap();
+        submit_floor_consent_decision(
+            floor_request(RUN_ID, 1, "proceed", false),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             consent_rows(RUN_ID).await,
             vec![("floor".into(), "proceed".into(), Some(1), Some(0), None)]
@@ -1736,7 +1780,7 @@ mod tests {
             floor_request(RUN_ID, 2, "approved", true),
             floor_request("no-such-run", 2, "proceed", true),
         ] {
-            submit_floor_consent_decision(req, app.state())
+            submit_floor_consent_decision(req, app.state(), app.state())
                 .await
                 .expect_err("refused");
         }
@@ -1750,10 +1794,13 @@ mod tests {
         let app = mock_app_with_registry(shared_pool().await);
         seed_run(RUN_ID, "awaiting_user").await;
 
-        let err =
-            submit_floor_consent_decision(floor_request(RUN_ID, 2, "proceed", true), app.state())
-                .await
-                .expect_err("no key, no write");
+        let err = submit_floor_consent_decision(
+            floor_request(RUN_ID, 2, "proceed", true),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("no key, no write");
         assert_eq!(err, "not logged in");
         assert_eq!(total_consent_rows().await, 0);
         assert_eq!(floor_preference().await, None);
@@ -1775,7 +1822,7 @@ mod tests {
             element_json("s2", "keep_private", Some("fact-b"), false)
         );
 
-        submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
+        submit_element_consent_decision(element_request(RUN_ID, &json), app.state(), app.state())
             .await
             .expect("decisions are recorded");
 
@@ -1822,7 +1869,7 @@ mod tests {
             element_json("s2", "release_original", None, true)
         );
 
-        submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
+        submit_element_consent_decision(element_request(RUN_ID, &json), app.state(), app.state())
             .await
             .unwrap();
 
@@ -1851,9 +1898,13 @@ mod tests {
 
         for decision in ["release_original", "keep_private"] {
             let json = format!("[{}]", element_json("s1", decision, None, false));
-            submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
-                .await
-                .unwrap();
+            submit_element_consent_decision(
+                element_request(RUN_ID, &json),
+                app.state(),
+                app.state(),
+            )
+            .await
+            .unwrap();
         }
         let read = output_store::list_element_decisions_for_run(
             USER_ID,
@@ -1885,7 +1936,7 @@ mod tests {
             ),
             ("no-such-run", format!("[{ok}]")),
         ] {
-            submit_element_consent_decision(element_request(run, &json), app.state())
+            submit_element_consent_decision(element_request(run, &json), app.state(), app.state())
                 .await
                 .expect_err("refused");
         }
@@ -1899,9 +1950,13 @@ mod tests {
         seed_run(RUN_ID, "awaiting_user").await;
         let json = format!("[{}]", element_json("s1", "release_original", None, false));
 
-        let err = submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
-            .await
-            .expect_err("no key, no write");
+        let err = submit_element_consent_decision(
+            element_request(RUN_ID, &json),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("no key, no write");
         assert_eq!(err, "not logged in");
         assert_eq!(total_consent_rows().await, 0);
     }
@@ -1928,7 +1983,7 @@ mod tests {
         let key = copy_review_key();
         let json = format!("[{}]", element_json("s1", "keep_private", None, false));
 
-        submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
+        submit_chat_copy_consent_decision(element_request(&key, &json), app.state(), app.state())
             .await
             .expect("copy decisions are recorded");
 
@@ -1960,9 +2015,13 @@ mod tests {
         seed_run(RUN_ID, "awaiting_user").await;
         let json = format!("[{}]", element_json("s1", "release_original", None, false));
 
-        let err = submit_chat_copy_consent_decision(element_request(RUN_ID, &json), app.state())
-            .await
-            .expect_err("not a review key");
+        let err = submit_chat_copy_consent_decision(
+            element_request(RUN_ID, &json),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("not a review key");
         assert!(err.contains("run_id must start with"), "{err}");
         assert_eq!(total_consent_rows().await, 0);
     }
@@ -1982,7 +2041,7 @@ mod tests {
         );
         let json = format!("[{}]", element_json("s1", "generalize", None, false));
 
-        submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
+        submit_chat_copy_consent_decision(element_request(&key, &json), app.state(), app.state())
             .await
             .expect("an API Chat review key is accepted");
         assert_eq!(consent_rows(&key).await.len(), 1);
@@ -1995,9 +2054,13 @@ mod tests {
         let key = copy_review_key();
         let json = format!("[{}]", element_json("s1", "release_original", None, false));
 
-        let err = submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
-            .await
-            .expect_err("no key, no write");
+        let err = submit_chat_copy_consent_decision(
+            element_request(&key, &json),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("no key, no write");
         assert_eq!(err, "not logged in");
         assert_eq!(total_consent_rows().await, 0);
     }
@@ -2041,9 +2104,10 @@ mod tests {
         seed_fact("employer", "SECRET-EMPLOYER", true).await;
         seed_fact("home_city", "SECRET-CITY", false).await;
 
-        let listed = get_pending_cross_persona_confirmations(pending_request(), app.state())
-            .await
-            .expect("listed");
+        let listed =
+            get_pending_cross_persona_confirmations(pending_request(), app.state(), app.state())
+                .await
+                .expect("listed");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].field_name, "employer");
         assert_eq!(
@@ -2062,9 +2126,10 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_fact("home_city", "x", false).await;
 
-        let listed = get_pending_cross_persona_confirmations(pending_request(), app.state())
-            .await
-            .unwrap();
+        let listed =
+            get_pending_cross_persona_confirmations(pending_request(), app.state(), app.state())
+                .await
+                .unwrap();
         assert!(listed.is_empty());
     }
 
@@ -2073,9 +2138,10 @@ mod tests {
         let _env = setup().await;
         let app = mock_app_with_registry(shared_pool().await);
 
-        let err = get_pending_cross_persona_confirmations(pending_request(), app.state())
-            .await
-            .expect_err("no key, no read");
+        let err =
+            get_pending_cross_persona_confirmations(pending_request(), app.state(), app.state())
+                .await
+                .expect_err("no key, no read");
         assert_eq!(err, "not logged in");
     }
 
