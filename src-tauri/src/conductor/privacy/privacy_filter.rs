@@ -1033,14 +1033,21 @@ impl From<crate::privacy_model::install::FailReason> for PrivacyFilterUnavailabl
     }
 }
 
+/// is_available() for async code (code review COND2-3): the first call loads
+/// the model (about 1.6 GB), so it runs on the blocking pool, never on a
+/// tokio worker. A panicked load counts as unavailable.
+pub async fn is_available_off_executor() -> bool {
+    tokio::task::spawn_blocking(is_available)
+        .await
+        .unwrap_or(false)
+}
+
 /// The status `get_health` and the retry command report. Loading the model
 /// (is_available, first call) runs on the blocking pool, never on the async
 /// executor.
 pub async fn status() -> PrivacyFilterStatus {
     let install = crate::privacy_model::runtime::current_state();
-    let available = tokio::task::spawn_blocking(is_available)
-        .await
-        .unwrap_or(false);
+    let available = is_available_off_executor().await;
     status_from(cfg!(privacy_filter_available), available, install)
 }
 

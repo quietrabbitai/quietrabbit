@@ -23,7 +23,7 @@
 //   output_scan_full                KeptBack only when override_declined = 1
 //                                   (a blocked export), otherwise Hidden
 //   output_scan_light, _light_legacy, _pf_error, _pf_unavailable,
-//   _full_legacy                    Hidden
+//   _too_long, _full_legacy         Hidden
 //   provenance_cross_persona_omitted  Excluded (written at execution_tier 1)
 //   gate3_consent_pending           Hidden: found by the writer scan after the plan (it is
 //                                   written when a review is raised, before the prompt;
@@ -55,7 +55,7 @@ pub const EXCLUDED_BY_TIER: [&str; 1] = ["provenance_cross_persona_omitted"];
 
 /// Every disclosure_log event_type a writer emits (read from the writers and pinned
 /// by a source scan: gate1, gate2, gate3, executor, output_scan, lifecycle).
-pub const DISCLOSURE_EVENTS: [&str; 24] = [
+pub const DISCLOSURE_EVENTS: [&str; 25] = [
     "gate1_pass",
     "gate2_contamination_detected",
     "gate3_tier_ceiling_block",
@@ -80,6 +80,7 @@ pub const DISCLOSURE_EVENTS: [&str; 24] = [
     "output_scan_full_legacy",
     "output_scan_pf_error",
     "output_scan_pf_unavailable",
+    "output_scan_too_long",
 ];
 
 /// The sentence of an unknown or empty event type.
@@ -114,7 +115,9 @@ pub fn classify_disclosure(event_type: &str, override_declined: bool) -> Classif
         | "output_scan_light_legacy"
         | "output_scan_full"
         | "output_scan_full_legacy" => item(Hidden, "bg.scanRan"),
-        "output_scan_pf_error" | "output_scan_pf_unavailable" => item(Hidden, "bg.scanNotRun"),
+        "output_scan_pf_error" | "output_scan_pf_unavailable" | "output_scan_too_long" => {
+            item(Hidden, "bg.scanNotRun")
+        }
         e if EXCLUDED_BY_TIER.contains(&e) => Classified::Excluded,
         _ => item(Hidden, UNKNOWN_KEY),
     }

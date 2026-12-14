@@ -157,9 +157,7 @@ pub async fn scan_output<L: DisclosureLogger>(
     // COND2-3: the first is_available() call loads the model (about 1.6 GB),
     // so it runs on the blocking pool. A panicked load counts as unavailable,
     // which blocks a Full scan in a release build.
-    let available = tokio::task::spawn_blocking(privacy_filter::is_available)
-        .await
-        .unwrap_or(false);
+    let available = privacy_filter::is_available_off_executor().await;
     match privacy_filter::unavailable_action(
         available,
         privacy_filter::fail_closed_when_unavailable(),
@@ -1122,16 +1120,12 @@ mod tests {
     #[test]
     fn scan_output_loads_the_model_off_the_async_workers() {
         let body = source_of_fn("scan_output<");
-        let direct = body
-            .match_indices("is_available()")
-            .filter(|(i, _)| !body[..*i].ends_with("spawn_blocking(privacy_filter::"))
-            .count();
-        assert_eq!(
-            direct, 0,
+        assert!(
+            !body.contains("is_available()"),
             "scan_output calls is_available() on the async executor"
         );
         assert!(
-            body.contains("spawn_blocking(privacy_filter::is_available)"),
+            body.contains("privacy_filter::is_available_off_executor().await"),
             "scan_output must ask for the filter on the blocking pool"
         );
     }
@@ -1217,10 +1211,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn pf_enabled_long_output_is_scanned_whole() {
-        let available = tokio::task::spawn_blocking(privacy_filter::is_available)
-            .await
-            .unwrap();
-        assert!(available, "the Privacy Filter model did not load");
+        assert!(
+            privacy_filter::is_available_off_executor().await,
+            "the Privacy Filter model did not load"
+        );
         // Warm up (the first call pays one-time setup).
         let _ = privacy_filter::run_classify_blocking(long_prose(2048), 0.0).await;
         for kib in [8usize, 64, 96] {
