@@ -763,23 +763,28 @@ mod tests {
         }
     }
 
-    // -- Handoff 5 task 22 (adversarial review of PR 28): this test PASSES
-    // while the flaw exists and should be inverted when it is fixed. --------
-
-    /// R28-2: the WAL is truncated only in main.rs's RunEvent::Exit handler.
-    /// After a crash, a kill or the forced path in exit_deadline.rs (which
-    /// does not truncate), the deleted rows stay in shared.db-wal, and opening
-    /// shared.db again the way startup does (shared_pool_options, no
-    /// checkpoint) leaves them there for the whole next session.
+    /// R28-2 (items.id=1047), re-verified: after a crash, a kill or the
+    /// forced exit (none of which truncates the WAL) the deleted rows are left
+    /// in shared.db-wal only until the next start. Startup's first open of
+    /// shared.db is migrate_shared_db, whose connection is the only one and is
+    /// closed, so SQLite folds the WAL back and removes it before the pool
+    /// that serves the session is opened. Played in that order here. A dead
+    /// process holds no file open, so the next start runs on a copy of the
+    /// files the crash left: connections leaked in this process would still
+    /// count as open and stop SQLite folding the WAL back.
     #[tokio::test]
-    async fn review_r28_2_deleted_rows_survive_a_crash_and_the_next_start() {
+    async fn the_next_start_clears_rows_a_crash_left_in_the_shared_db_wal() {
         let _lock = ENV_MUTEX.lock().await;
         let saved = std::env::var("QR_NETWORK_STORAGE").ok();
         std::env::remove_var("QR_NETWORK_STORAGE");
 
-        const MARKER: &str = "QR-REVIEW-R28-2-DELETED-MARKER";
+        const MARKER: &str = "QR-1047-R28-2-DELETED-MARKER";
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("shared.db");
+        let wal_has_marker = || {
+            let wal = std::fs::read(tmp.path().join("shared.db-wal")).unwrap_or_default();
+            wal.windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+        };
         let pool = shared_pool_options()
             .connect_with(connect_options_unencrypted(&path))
             .await
@@ -799,10 +804,27 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        // A crash: no truncate, nothing closed.
+        // A crash: no truncate, nothing closed. Only the files are left.
+        assert!(
+            wal_has_marker(),
+            "the crash left the deleted rows in the WAL"
+        );
+        let after = tempfile::tempdir().unwrap();
+        for name in ["shared.db", "shared.db-wal"] {
+            std::fs::copy(tmp.path().join(name), after.path().join(name)).unwrap();
+        }
         std::mem::forget(pool);
+        let tmp = after;
+        let path = tmp.path().join("shared.db");
+        let wal_has_marker = || {
+            let wal = std::fs::read(tmp.path().join("shared.db-wal")).unwrap_or_default();
+            wal.windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+        };
 
-        // The next start opens shared.db as main.rs does and uses it.
+        // The next start: migrate_shared_db, then the session's pool.
+        crate::persistence::migrations::migrate_shared_db_at(&path)
+            .await
+            .expect("startup migration");
         let next = shared_pool_options()
             .connect_with(connect_options_unencrypted(&path))
             .await
@@ -811,17 +833,24 @@ mod tests {
             .fetch_one(&next)
             .await
             .unwrap();
-        assert_eq!(rows, 0, "the rows are deleted as far as SQL can tell");
-        let wal = std::fs::read(tmp.path().join("shared.db-wal")).unwrap_or_default();
-        let found = wal.windows(MARKER.len()).any(|w| w == MARKER.as_bytes());
+        let found = wal_has_marker();
+        let in_db = std::fs::read(&path)
+            .unwrap()
+            .windows(MARKER.len())
+            .any(|w| w == MARKER.as_bytes());
         std::mem::forget(next);
 
         if let Some(v) = saved {
             std::env::set_var("QR_NETWORK_STORAGE", v);
         }
+        assert_eq!(rows, 0);
         assert!(
-            found,
-            "flaw R28-2 no longer reproduces: deleted rows were not left in shared.db-wal"
+            !found,
+            "the next start left the deleted rows in shared.db-wal"
+        );
+        assert!(
+            !in_db,
+            "secure_delete overwrote them when the WAL was folded back"
         );
     }
 }

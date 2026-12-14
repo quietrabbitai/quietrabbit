@@ -3669,52 +3669,41 @@ fn the_cleanup_and_set_aside_steps_go_through_the_retry() {
     }
 }
 
-// -- Handoff 5 task 22 (adversarial review of PR 29): these tests PASS while
-// the flaw exists and should be inverted when it is fixed. -------------------
-
-/// R29-3: the notice lists only items noted DAMAGED, and its footer says
-/// "Everything else was carried over" (en.json damagedData.noticeFooter). A
-/// document that opens under neither key is also left behind in the same
-/// restore, noted OPENS_UNDER_NEITHER, and nothing ever shows that note.
+/// R29-3 (items.id=1047): a document that opens under neither key is left
+/// behind in the same restore (noted OPENS_UNDER_NEITHER). The damaged-data
+/// notice lists it with the damaged database, so its footer ("Everything else
+/// was carried over") is true.
 #[tokio::test]
-async fn review_r29_3_a_document_left_behind_is_missing_from_the_damaged_data_notice() {
+async fn a_document_left_behind_is_in_the_damaged_data_notice() {
     let mut fx = Fixture::new().await;
     let blob = plant_damaged_blob(&fx);
     let rel = format!("personas/{PERSONA}/personal.db");
     damage_page(&fx.user_dir.join(&rel), 2);
     fx.forget(&rel);
     let request = fx.restore_request();
-    let outcome = fx.rotate(request).await.expect("the restore completes");
+    fx.rotate(request).await.expect("the restore completes");
 
-    let shown = user_store::list_unseen_item_notes(&fx.pool, USER, super::DAMAGED)
-        .await
-        .unwrap();
-    assert_eq!(shown, [rel], "only the database is in the notice");
-    let left_behind: Option<String> = sqlx::query_scalar(
-        "SELECT error FROM user_key_rotation_items WHERE rotation_id = ? AND rel_path = ?",
-    )
-    .bind(&outcome.rotation_id)
-    .bind(blob_rel("out-3", 1))
-    .fetch_one(&fx.pool)
-    .await
-    .unwrap();
-    assert_eq!(left_behind.as_deref(), Some(OPENS_UNDER_NEITHER));
+    let shown = super::notice_rel_paths(&fx.pool, USER).await.unwrap();
+    assert_eq!(shown, [rel, blob_rel("out-3", 1)]);
     assert_eq!(
         std::fs::read(&blob).unwrap(),
         DAMAGED,
         "the document was not carried over"
     );
-    let footer = include_str!("../../../../frontend/src/i18n/en.json");
-    assert!(footer.contains("Everything else was carried over."));
+    super::dismiss_notice(&fx.pool, USER).await.unwrap();
+    assert!(super::notice_rel_paths(&fx.pool, USER)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
-/// R29-F3: setting a Persona's facts aside keeps the recipient ('in') share
-/// row with its last_synced_at, so a recipient whose synced copy was set aside
-/// never pulls the sharer's unchanged envelope again (persona_sync's
-/// pull_if_newer needs emitted_at > last_synced_at), although the notice says
-/// live sharing "needs to be set up again".
+/// R29-F3 (items.id=1047): setting a Persona's facts aside clears the
+/// recipient ('in') share row's last_synced_at, so the next pull takes the
+/// sharer's envelope again (persona_sync's pull_if_newer pulls when it is
+/// unset) and refills the emptied copy without the sharer changing anything.
+/// The owner rows are still deleted.
 #[tokio::test]
-async fn review_r29_f3_a_set_aside_recipient_share_keeps_its_last_sync_time() {
+async fn a_set_aside_recipient_share_pulls_again() {
     let mut fx = Fixture::new().await;
     let keys = fx.db_key("integration_keys.db", &fx.dek.clone(), 1);
     let mut conn = open_keyed(&fx.user_dir.join("integration_keys.db"), &keys).await;
@@ -3722,8 +3711,11 @@ async fn review_r29_f3_a_set_aside_recipient_share_keeps_its_last_sync_time() {
         "INSERT INTO persona_share_sync_settings
          (persona_id, share_id, role, folder_path, last_synced_at, updated_at)
          VALUES (?, 'in', 'recipient', '/tmp/shared', '2026-06-01T00:00:00Z',
+                 '2026-01-01T00:00:00Z'),
+                (?, 'out', 'owner', '/tmp/shared', '2026-06-01T00:00:00Z',
                  '2026-01-01T00:00:00Z')",
     )
+    .bind(PERSONA)
     .bind(PERSONA)
     .execute(&mut conn)
     .await
@@ -3744,6 +3736,12 @@ async fn review_r29_f3_a_set_aside_recipient_share_keeps_its_last_sync_time() {
     .fetch_one(&mut conn)
     .await
     .unwrap();
+    let owners: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM persona_share_sync_settings WHERE role = 'owner'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
     conn.close().await.unwrap();
-    assert_eq!(kept.as_deref(), Some("2026-06-01T00:00:00Z"));
+    assert_eq!(kept, None, "the recipient copy is pulled again");
+    assert_eq!(owners, 0, "the owner rows are gone");
 }

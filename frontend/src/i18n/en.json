@@ -11,6 +11,7 @@
       "accountLocked_one": "Too many failed attempts. Try again in {{count}} minute.",
       "accountLocked_other": "Too many failed attempts. Try again in {{count}} minutes.",
       "notSaved": "Quiet Rabbit couldn't write to your disk, so it didn't check your password. Make sure the disk isn't full, then try again.",
+      "busy": "Quiet Rabbit couldn't record this sign-in attempt because its data was in use, so it didn't check your password. Wait a moment, then try again.",
       "invalidCredentials": "That display name and password didn't match.",
       "legacyAccount": "This account was created before the data-key format and can't be opened.",
       "rolledBack": "Nothing was changed. Your old password still works.",
@@ -164,7 +165,8 @@
         "topicState": "The working state of a Topic in {{persona}} is damaged and can't be carried over.",
         "sharedCopy": "A copy of a Persona shared with you is damaged and can't be carried over. It only comes back after the person sharing it changes something.",
         "savedConnections": "Your saved connections, keys and Persona names are damaged and can't be carried over.",
-        "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and can't be carried over."
+        "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and can't be carried over.",
+        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and can't be carried over."
       },
       "notice": {
         "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
@@ -174,7 +176,8 @@
         "topicState": "The working state of a Topic in {{persona}} is damaged and couldn't be carried over.",
         "sharedCopy": "A copy of a Persona shared with you is damaged and couldn't be carried over. It only comes back after the person sharing it changes something.",
         "savedConnections": "Your saved connections, keys and Persona names are damaged and couldn't be carried over.",
-        "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and couldn't be carried over."
+        "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and couldn't be carried over.",
+        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and couldn't be carried over."
       }
     },
     "rotationErrors": {

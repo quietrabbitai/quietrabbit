@@ -106,6 +106,11 @@ fn refused_attempt(e: lockout::BeginError) -> String {
             log::warn!("lockout: couldn't write an attempt: {detail}");
             LOGIN_ATTEMPT_NOT_SAVED.to_owned()
         }
+        // items.id=1047 (R29-4): a busy database is not a disk problem.
+        lockout::BeginError::Busy(detail) => {
+            log::warn!("lockout: the attempt couldn't be written, shared.db was busy: {detail}");
+            LOGIN_ATTEMPT_BUSY.to_owned()
+        }
     }
 }
 
@@ -192,6 +197,9 @@ pub(crate) async fn dummy_derivation(password: &str) -> Result<(), String> {
 /// `login`'s answer when the attempt could not be written down, so the password
 /// was not checked (items.id=1028). The same whatever the password is.
 pub const LOGIN_ATTEMPT_NOT_SAVED: &str = "attempt_not_saved";
+/// items.id=1047 (R29-4): the attempt couldn't be written because shared.db was
+/// busy. The password was not checked; trying again shortly can work.
+pub const LOGIN_ATTEMPT_BUSY: &str = "attempt_busy";
 
 /// `login`'s locked answer: this prefix, then the seconds left.
 pub const LOGIN_ACCOUNT_LOCKED_PREFIX: &str = "account_locked:";
@@ -405,7 +413,11 @@ pub async fn login(
                 Err(format!("couldn't verify credentials: {e}"))
             }
             Ok(dek) => {
+                // items.id=1047 (R29-5): reset while the attempt gate is still
+                // held. After the gate is released another attempt may count a
+                // failure or write a lock, and a later reset would wipe it.
                 attempt.discard(&pool).await;
+                reset_lockout(&pool, &display_name).await;
                 drop(gate);
                 // Idempotent create-or-migrate: a crash between
                 // create_user_with_wrapper() and the file creation in the
@@ -429,7 +441,6 @@ pub async fn login(
                     &pool,
                 )
                 .await?;
-                reset_lockout(&pool, &display_name).await;
                 Ok(())
             }
         }
@@ -502,7 +513,9 @@ async fn login_with_pending_rotation(
     .await
     {
         Ok(unlock) => {
+            // items.id=1047 (R29-5): under the gate, as in login.
             attempt.discard(pool).await;
+            reset_lockout(pool, display_name).await;
             drop(gate);
             let env = RotationEnv::new(
                 pool,
@@ -529,7 +542,6 @@ async fn login_with_pending_rotation(
                         pool,
                     )
                     .await?;
-                    reset_lockout(pool, display_name).await;
                     Ok(())
                 }
                 Ok(ResumeOutcome::RolledBack) => Err(LOGIN_ROTATION_ROLLED_BACK.to_owned()),

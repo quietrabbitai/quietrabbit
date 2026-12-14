@@ -1322,8 +1322,13 @@ pub async fn schema_version_exists(db_path: &Path, key_hex: Option<&str>) -> boo
 /// already opened and verified, which is what made integrity_check fire
 /// hundreds of times per session before this change.
 ///
-/// An entry is for the file that passed, not for its path: a file put in its
-/// place (restored from a backup, say) is checked again (items.id=1028).
+/// An entry is for the file that passed, not for its path: a file renamed or
+/// moved into its place (restored from a backup, say) is a new file and is
+/// checked again (items.id=1028). A file overwritten IN PLACE (cp onto it,
+/// a write through the same inode) keeps its device, inode and creation time,
+/// so it is not checked again until the next start (items.id=1047, R29-1);
+/// overwriting a database the running app holds open is unsafe anyway, and
+/// the app's own restore clears these entries (forget_migrated_files_of_user).
 static CHECKED_FILES: OnceLock<std::sync::Mutex<HashMap<PathBuf, FileIdentity>>> = OnceLock::new();
 
 fn checked_files() -> &'static std::sync::Mutex<HashMap<PathBuf, FileIdentity>> {
@@ -5702,13 +5707,13 @@ mod tests {
         assert_eq!(integrity_check_decision(Some(&gone), 0), Some(false));
     }
 
-    /// Handoff 5 task 22, R29-1 (PASSES while the flaw exists): 5d95c09 says a
-    /// file put in a checked file's place is checked again, but the identity
-    /// is (device, inode, creation time). A copy over the old file (cp, a
-    /// backup tool, std::fs::write) keeps all three, so the new content is
-    /// never checked in this run. Only a rename-replace is caught.
+    /// items.id=1047, R29-1: the documented boundary, pending Jason's decision.
+    /// The identity is (device, inode, creation time), so a copy over the old
+    /// file in place (cp, a backup tool, std::fs::write) keeps all three and
+    /// is not checked again in this run; only a rename-replace is. If the
+    /// decision is to catch it, this test is the one to invert.
     #[test]
-    fn review_r29_1_a_file_overwritten_in_place_is_not_checked_again() {
+    fn a_file_overwritten_in_place_is_not_checked_again_in_the_same_run() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("restored.db");
         std::fs::write(&db, b"the file that passed its check").unwrap();
@@ -5720,7 +5725,7 @@ mod tests {
         assert_eq!(
             integrity_check_decision(Some(&db), 0),
             None,
-            "flaw R29-1 no longer reproduces: the overwritten file is checked again"
+            "an in-place overwrite is not caught until the next start (R29-1)"
         );
     }
 

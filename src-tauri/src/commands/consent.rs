@@ -307,7 +307,12 @@ pub async fn submit_element_consent_decision(
 pub async fn submit_friction_gate_decision(
     request: SubmitFrictionGateDecisionRequest,
     pool: State<'_, sqlx::SqlitePool>,
+    key_registry: State<'_, KeyRegistry>,
 ) -> Result<Option<crate::commands::persona::FocusInfo>, String> {
+    // items.id=1047 (D3): both answers write (an audit row; "proceed" also the
+    // settings), so the decision needs a signed-in account and a writer lease,
+    // like update_focus_settings, the first entry point of the same change.
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     if !matches!(request.decision.as_str(), "proceed" | "cancel") {
         return Err(format!(
             "decision must be 'proceed' or 'cancel', got '{}'",
@@ -1041,7 +1046,7 @@ mod tests {
             focus_profile: None,
         };
 
-        let app = mock_app_with_registry(pool.clone());
+        let app = logged_in_app(pool.clone()).await;
         let pool_state = app.state::<sqlx::SqlitePool>();
         let applied = submit_friction_gate_decision(
             SubmitFrictionGateDecisionRequest {
@@ -1049,6 +1054,7 @@ mod tests {
                 original_request,
             },
             pool_state,
+            app.state(),
         )
         .await
         .expect("submit_friction_gate_decision must succeed for a max_permitted_tier-only trip")
@@ -1107,7 +1113,7 @@ mod tests {
         .await
         .expect("create_persona must succeed in test setup");
 
-        let app = mock_app_with_registry(pool.clone());
+        let app = logged_in_app(pool.clone()).await;
         for (start, version) in [
             (focus_settings_store::CollectionConsent::Granted, 1),
             (focus_settings_store::CollectionConsent::NotAsked, 0),
@@ -1151,6 +1157,7 @@ mod tests {
                     original_request,
                 },
                 pool_state,
+                app.state(),
             )
             .await
             .expect("the decision applies")
@@ -2066,6 +2073,7 @@ mod tests {
                 original_request: loosen_ceiling_request(),
             },
             app.state(),
+            app.state(),
         )
         .await
         .expect("cancel is recorded");
@@ -2093,6 +2101,7 @@ mod tests {
                 original_request: loosen_ceiling_request(),
             },
             app.state(),
+            app.state(),
         )
         .await
         .expect_err("unknown answer");
@@ -2105,6 +2114,7 @@ mod tests {
                 decision: "proceed".to_owned(),
                 original_request: unknown_focus,
             },
+            app.state(),
             app.state(),
         )
         .await
@@ -2120,6 +2130,7 @@ mod tests {
                 original_request: no_change,
             },
             app.state(),
+            app.state(),
         )
         .await
         .expect_err("nothing tripped the gate");
@@ -2128,15 +2139,12 @@ mod tests {
         assert_eq!(quick_ask_ceiling(&pool).await, before);
     }
 
-    /// DEFECT: PINS TODAY'S WRONG BEHAVIOUR. submit_friction_gate_decision
-    /// takes no KeyRegistry and no writer lease, so with NOBODY logged in a
-    /// "proceed" loosens a Persona's external-access ceiling. Its own doc
-    /// comment says it "must not skip a check the first entry point
-    /// enforces", and update_focus_settings (the first entry point) refuses
-    /// with "not logged in". The fix must invert this test (expect
-    /// Err("not logged in") and an unchanged ceiling).
+    /// items.id=1047 (D3): with nobody logged in, the decision is refused
+    /// with the same "not logged in" that update_focus_settings (the first
+    /// entry point) gives, whether it is "proceed" or "cancel" (both write
+    /// an audit row). Nothing is recorded and the ceiling is unchanged.
     #[tokio::test]
-    async fn defect_submit_friction_gate_decision_loosens_settings_with_nobody_logged_in() {
+    async fn submit_friction_gate_decision_refuses_when_nobody_is_logged_in() {
         let _env = setup().await;
         let pool = shared_pool_with_persona().await;
         let app = mock_app_with_registry(pool.clone());
@@ -2144,19 +2152,24 @@ mod tests {
             app.state::<KeyRegistry>().user_id().await.is_none(),
             "nobody is logged in"
         );
+        let before = quick_ask_ceiling(&pool).await;
 
-        let applied = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "proceed".to_owned(),
-                original_request: loosen_ceiling_request(),
-            },
-            app.state(),
-        )
-        .await
-        .expect("today: applied without a login");
+        for decision in ["proceed", "cancel"] {
+            let err = submit_friction_gate_decision(
+                SubmitFrictionGateDecisionRequest {
+                    decision: decision.to_owned(),
+                    original_request: loosen_ceiling_request(),
+                },
+                app.state(),
+                app.state(),
+            )
+            .await
+            .expect_err("a decision needs a signed-in account");
+            assert_eq!(err, "not logged in", "{decision}");
+        }
 
-        assert!(applied.is_some());
-        assert_eq!(quick_ask_ceiling(&pool).await, ExternalAccess::Unrestricted);
+        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
     }
 
     // ----- submit_extract_confirm: the layer it calls ------------------------

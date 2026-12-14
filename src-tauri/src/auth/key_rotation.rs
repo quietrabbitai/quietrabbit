@@ -1064,6 +1064,35 @@ const OPENS_UNDER_NEITHER: &str = "opens under neither key; left as it is";
 /// The item row's note for a damaged database (items.id=1028).
 pub const DAMAGED: &str = "damaged; set aside";
 
+/// The notes the damaged-data notice lists, in the order it lists them:
+/// damaged databases set aside, then documents no key opens. Both were left
+/// behind by a finished change, so the notice's "everything else was carried
+/// over" holds only if it names both (R29-3, items.id=1047).
+const NOTICE_NOTES: [&str; 2] = [DAMAGED, OPENS_UNDER_NEITHER];
+
+/// The items the damaged-data notice lists and has not been dismissed.
+pub async fn notice_rel_paths(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+) -> Result<Vec<String>, user_store::UserStoreError> {
+    let mut paths = Vec::new();
+    for note in NOTICE_NOTES {
+        paths.extend(user_store::list_unseen_item_notes(pool, user_id, note).await?);
+    }
+    Ok(paths)
+}
+
+/// Dismiss everything notice_rel_paths lists.
+pub async fn dismiss_notice(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+) -> Result<(), user_store::UserStoreError> {
+    for note in NOTICE_NOTES {
+        user_store::mark_item_notes_seen(pool, user_id, note).await?;
+    }
+    Ok(())
+}
+
 fn is_set_aside_item(item: &RotationItem) -> bool {
     item.error.as_deref() == Some(DAMAGED)
 }
@@ -1591,10 +1620,30 @@ async fn preflight(
             match io::assess_db(&item.abs_path, &key).await {
                 // An empty file opens under any key and proves nothing.
                 Ok(DbHealth::Sound | DbHealth::StructureOnly) => proven |= item.bytes > 0,
-                Ok(DbHealth::Damaged) => damaged.push((
-                    item.rel_path.clone(),
-                    "a page does not authenticate".to_owned(),
-                )),
+                Ok(DbHealth::Damaged) => {
+                    // items.id=1047 (R29-2): a restore sets damaged databases
+                    // aside without asking, so it refuses one that looks like
+                    // a whole database under another key (a Persona folder
+                    // copied back from an older backup, say): whole pages, and
+                    // none opens with the account's key. That is refused with
+                    // nothing changed, as any unreadable database is.
+                    if kind == RotationKind::Restore {
+                        match io::is_under_another_key(&item.abs_path, &key).await {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                return Err(unreadable(
+                                    "no page of it opens with the account's key".to_owned(),
+                                ))
+                            }
+                            Err(io::RekeyError::Busy) => return Err(busy()),
+                            Err(e) => return Err(unreadable(e.to_string())),
+                        }
+                    }
+                    damaged.push((
+                        item.rel_path.clone(),
+                        "a page does not authenticate".to_owned(),
+                    ))
+                }
                 Err(io::RekeyError::Busy) => return Err(busy()),
                 Err(e) => return Err(unreadable(e.to_string())),
             }

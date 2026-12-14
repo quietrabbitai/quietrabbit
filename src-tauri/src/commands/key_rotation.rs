@@ -106,7 +106,7 @@ use crate::task_progress::{emit_progress, TaskProgressPayload};
 // IPC types
 // ---------------------------------------------------------------------------
 
-/// What a damaged database held. No path or id.
+/// What a damaged database or document held. No path or id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum DamagedKind {
@@ -118,6 +118,8 @@ pub enum DamagedKind {
     SharedCopy,
     SavedConnections,
     CloudChatSignIns,
+    /// A saved result's file (a document no key opens). R29-3, items.id=1047.
+    SavedResultFiles,
 }
 
 /// One line of the damaged-data list.
@@ -131,8 +133,9 @@ pub struct DamagedData {
 fn damaged_kind(rel_path: &str) -> Option<(DamagedKind, Option<String>)> {
     use crate::auth::key_rotation_io::{self as io, ItemTarget};
     use crate::auth::subkeys::DbPurpose;
-    let ItemTarget::Db(t) = io::target_for_rel_path(rel_path)? else {
-        return None;
+    let t = match io::target_for_rel_path(rel_path)? {
+        ItemTarget::Db(t) => t,
+        ItemTarget::Blob(b) => return Some((DamagedKind::SavedResultFiles, Some(b.persona_id))),
     };
     let kind = match t.purpose {
         DbPurpose::Messages => DamagedKind::ChatHistory,
@@ -550,6 +553,12 @@ fn refused_attempt(e: lockout::BeginError) -> KeyRotationError {
         lockout::BeginError::NotWritten(detail) => {
             log::warn!("lockout: couldn't write an attempt: {detail}");
             KeyRotationError::AttemptNotSaved
+        }
+        // items.id=1047 (R29-4): shared.db was busy, which is the existing
+        // Busy answer ("busy with something else ... Nothing was changed").
+        lockout::BeginError::Busy(detail) => {
+            log::warn!("lockout: the attempt couldn't be written, shared.db was busy: {detail}");
+            KeyRotationError::Busy
         }
     }
 }
@@ -1052,7 +1061,7 @@ pub async fn get_damaged_data_notice(
         .await
         .map_err(|_| KeyRotationError::RotationInProgress)?;
     let resident = resident(&key_registry).await?;
-    let paths = user_store::list_unseen_item_notes(&pool, &resident.user_id, key_rotation::DAMAGED)
+    let paths = key_rotation::notice_rel_paths(&pool, &resident.user_id)
         .await
         .map_err(|e| internal("notice", e))?;
     if paths.is_empty() {
@@ -1071,7 +1080,7 @@ pub async fn dismiss_damaged_data_notice(
         .await
         .map_err(|_| KeyRotationError::RotationInProgress)?;
     let resident = resident(&key_registry).await?;
-    user_store::mark_item_notes_seen(&pool, &resident.user_id, key_rotation::DAMAGED)
+    key_rotation::dismiss_notice(&pool, &resident.user_id)
         .await
         .map_err(|e| internal("notice", e))
 }
@@ -2702,14 +2711,13 @@ mod tests {
         assert!(notice(&h).await.is_empty());
     }
 
-    /// Handoff 5 task 22, R29-2 (PASSES while the flaw exists): assess_db
-    /// counts SQLITE_NOTADB, which is what a wrong key gives, as damage. For a
-    /// restore, one other database that opens is "proof", and a restore never
-    /// asks, so an INTACT database under another key (a Persona folder copied
-    /// back from an older backup, say) is renamed .damaged-eN without a word,
-    /// and the notice calls it damaged. The set-aside copy still opens.
+    /// items.id=1047 R29-2: a whole database none of whose pages opens under
+    /// the account's key may be intact under another key (a Persona folder copied
+    /// back from an older backup, say). A restore never asks, so it refuses,
+    /// as it did before items.id=1028, and moves nothing: the file stays where
+    /// it is and still opens under its own key, and no damage is reported.
     #[tokio::test]
-    async fn review_r29_2_a_restore_sets_aside_an_intact_database_under_another_key() {
+    async fn a_restore_refuses_a_database_that_does_not_open_under_the_key() {
         let h = Harness::new().await;
         let words = h.account().await;
         let user_id = persona_then_sign_out(&h, "Home").await;
@@ -2741,44 +2749,35 @@ mod tests {
             conn.close().await.unwrap();
         }
 
-        h.restore(&words, NEW_PASSWORD).await.unwrap();
+        assert_eq!(
+            h.restore(&words, NEW_PASSWORD).await,
+            Err(KeyRotationError::DatabaseUnreadable)
+        );
 
-        assert!(!path.exists(), "the intact database was moved");
+        assert!(path.exists(), "the database was not moved");
         let parent = path.parent().unwrap();
         let set_aside = std::fs::read_dir(parent)
             .unwrap()
             .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_prefix("personal.db.damaged-e"))
-                    .is_some_and(|epoch| epoch.chars().all(|c| c.is_ascii_digit()))
-            })
-            .expect("a set-aside copy");
+            .any(|e| e.file_name().to_string_lossy().contains(".damaged-e"));
+        assert!(!set_aside, "nothing was set aside");
         {
             use sqlx::Connection;
             let mut conn =
-                sqlx::SqliteConnection::connect_with(&opts(&set_aside).create_if_missing(false))
+                sqlx::SqliteConnection::connect_with(&opts(&path).create_if_missing(false))
                     .await
                     .unwrap();
             let v: String = sqlx::query_scalar("SELECT v FROM kept")
                 .fetch_one(&mut conn)
                 .await
-                .expect("the 'damaged' copy is intact under its own key");
+                .expect("still intact under its own key");
             assert_eq!(v, "intact facts");
             conn.close().await.unwrap();
         }
-        assert_eq!(h.failures().await, 0);
-        h.login(NEW_PASSWORD).await.unwrap();
-        assert_eq!(
-            notice(&h).await,
-            [DamagedData {
-                kind: DamagedKind::PersonalFacts,
-                persona_name: Some("Home".to_owned()),
-            }],
-            "the user is told the intact facts were damaged"
-        );
+        h.login(PASSWORD)
+            .await
+            .expect("the old password still signs in");
+        assert!(notice(&h).await.is_empty(), "no damage is reported");
     }
 
     #[tokio::test]

@@ -1523,8 +1523,10 @@ export type DamagedData = {
 	persona_name: string | null,
 };
 
-/**  What a damaged database held. No path or id. */
-export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins";
+/**  What a damaged database or document held. No path or id. */
+export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins" | 
+/**  A saved result's file (a document no key opens). R29-3, items.id=1047. */
+"saved_result_files";
 
 /**  A case kept for the device, as a summary. No id: R1 has no per-case action. */
 export type DeviceCase = {
