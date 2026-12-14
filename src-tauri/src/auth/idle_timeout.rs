@@ -1128,11 +1128,12 @@ mod tests {
         assert!(sessions.is_empty());
     }
 
-    /// The token commands::api_chat makes an API Chat stream a child of.
+    /// The token commands::api_chat makes an API Chat stream a child of
+    /// (pinned there by h9_4_a_sign_out_does_not_end_the_api_chat_call_in_flight).
     fn api_chat_parent(
         lease: &crate::auth::writer_gate::WriterLease,
     ) -> &tokio_util::sync::CancellationToken {
-        lease.paid_stop_token()
+        lease.stop_token()
     }
 
     /// Whether the run's executor refuses its next paid call.
@@ -1140,9 +1141,11 @@ mod tests {
         lease.paid_stop_token().is_cancelled()
     }
 
-    // Handoff 4 task 14: an explicit sign-out stops a run's paid calls,
-    // including an API Chat stream, and an idle lock lets the run finish. The
-    // stream is wired the way commands::api_chat wires it.
+    // Handoff 4 task 14: an explicit sign-out stops a run's further paid
+    // calls, and an idle lock lets the run finish. Handoff 9 task 4 (Jason):
+    // an API Chat call in flight finishes after a sign-out too, as a Focus
+    // run's does, and the reply's next paid call is refused. The stream is
+    // wired the way commands::api_chat wires it.
     #[tokio::test]
     async fn t14_sign_out_stops_paid_calls_and_an_idle_lock_does_not() {
         let _env = setup().await;
@@ -1171,10 +1174,14 @@ mod tests {
             )
             .await
             .unwrap();
+            assert!(
+                !stream.token().is_cancelled(),
+                "{user}: the API Chat call in flight finishes"
+            );
             assert_eq!(
-                stream.token().is_cancelled(),
+                paid_calls_stopped(&reply),
                 stops,
-                "{user}: the API Chat stream"
+                "{user}: the API Chat reply's next paid call"
             );
             assert_eq!(
                 paid_calls_stopped(&run),

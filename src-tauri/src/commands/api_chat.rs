@@ -612,11 +612,13 @@ pub async fn send_api_chat_message(
     // Streamed, with a cancel token the caller reaches through
     // cancel_chat_stream (items.id=715).
     // A 'Stop and save' for a key rotation (items.id=778) trips the lease's
-    // token, which cancels the stream like the Stop button does. The stream is
-    // a child of the lease's paid-call token, itself a child of that token, so
-    // an explicit sign-out (handoff 4 task 14) ends the stream the same way.
+    // token, which cancels the stream like the Stop button does. Handoff 9
+    // task 4 (Jason): an explicit sign-out lets the call in flight finish, as
+    // a Focus run's does. The stream is a child of the lease's own stop token,
+    // not its paid-call token, so a sign-out does not end it; the executor
+    // refuses the run's next paid call (a retry) on the tripped paid token.
     run.chat_stream = Some(match run.lease.as_ref() {
-        Some(lease) => chat_registry.register_child_of(&user_id, &run_id, lease.paid_stop_token()),
+        Some(lease) => chat_registry.register_child_of(&user_id, &run_id, lease.stop_token()),
         None => chat_registry.register(&user_id, &run_id),
     });
 
@@ -664,6 +666,21 @@ mod tests {
     };
     use crate::providers::hosted_client::LiveModel;
     use crate::test_support::ENV_MUTEX;
+
+    /// Handoff 9 task 4: the wiring above, pinned. A sign-out trips only the
+    /// paid-call token, so a stream that is not its child finishes; a stream
+    /// tied to it would end at the sign-out.
+    #[test]
+    fn h9_4_a_sign_out_does_not_end_the_api_chat_call_in_flight() {
+        let src = include_str!("api_chat.rs");
+        let production = &src[..src.find("#[cfg(test)]\nmod tests").expect("tests")];
+        assert!(production
+            .contains("chat_registry.register_child_of(&user_id, &run_id, lease.stop_token())"));
+        assert!(
+            !production.contains("paid_stop_token()"),
+            "no API Chat stream is tied to the paid-call token"
+        );
+    }
 
     const USER: &str = "api-user";
     const PERSONA: &str = "api-persona";
