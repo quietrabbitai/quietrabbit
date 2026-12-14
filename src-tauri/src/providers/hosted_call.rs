@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::persistence::provider_store::{ModelStatus, Provider, ProviderModel};
 use crate::providers::errors::ProviderError;
+use crate::providers::seeded_address::seeded_service_address;
 
 // ---------------------------------------------------------------------------
 // Wire formats
@@ -480,64 +481,35 @@ fn declared_variables(route: &HostedRoute) -> Result<Vec<String>, ProviderError>
     }
 }
 
-/// Substitute `{name}` placeholders into the PATH of the template and return
-/// the base URL without a trailing slash.
-/// Handoff 5 task 21 (b), audit M-5: the service address each provider was
-/// seeded with by this release's own migrations, exactly as seeded (the
-/// placeholders stay). `base_url_template` is a release-only column: a signed
-/// catalog cannot change it (provider_catalog/format.rs), so a live row that
-/// differs from this list was edited by hand in the plaintext shared.db, the
-/// threat provider_credentials/url_policy.rs already names. A test
-/// (`every_seeded_provider_is_anchored`, persistence/migrations.rs) migrates a
-/// fresh shared.db and checks this list against it both ways, so a migration
-/// that changes an address must change this list too.
-pub(crate) const SEEDED_SERVICE_ADDRESSES: &[(&str, &str)] = &[
-    ("anthropic_api", "https://api.anthropic.com"),
-    (
-        "cloudflare_workers_ai",
-        "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
-    ),
-    ("deepinfra", "https://api.deepinfra.com/v1/openai"),
-    ("fireworks", "https://api.fireworks.ai/inference/v1"),
-    (
-        "gemini_api",
-        "https://generativelanguage.googleapis.com/v1beta/openai/",
-    ),
-    ("groq", "https://api.groq.com/openai/v1"),
-    ("mistral", "https://api.mistral.ai/v1"),
-    ("ollama_cloud", "https://ollama.com/v1"),
-    ("openrouter", "https://openrouter.ai/api/v1"),
-    ("sambanova", "https://api.sambanova.ai/v1"),
-];
-
-/// Refuse a provider whose service address is not the one this release seeded
-/// for its id, or that the release did not seed at all (fail closed). The whole
-/// template is compared, not only the host: a changed path on the same host
-/// can reach another endpoint or account. Test builds let the `fixture-` ids
-/// that unit tests construct through, so those tests keep checking the
-/// address rules below; no such exception exists in a release build.
+/// Audit M-5 (items.id=1035): refuse a provider whose service address is not
+/// the one this build seeds for its id (providers::seeded_address, read from
+/// the embedded migrations), or that the build does not seed at all (fail
+/// closed, also when the seeded addresses cannot be read). The whole template is
+/// compared, not only the host: a changed path on the same host can reach
+/// another endpoint or account. Test builds let the `fixture-` ids that unit
+/// tests construct through, so those tests keep checking the address rules
+/// below; no such exception exists in a release build.
 fn check_seeded_address(route: &HostedRoute, template: &str) -> Result<(), ProviderError> {
     #[cfg(test)]
     if route.provider_id.starts_with("fixture-") {
         return Ok(());
     }
-    let seeded = SEEDED_SERVICE_ADDRESSES
-        .iter()
-        .find(|(id, _)| *id == route.provider_id)
-        .map(|(_, address)| *address);
-    if seeded == Some(template) {
-        return Ok(());
+    match seeded_service_address(&route.provider_id) {
+        Ok(Some(seeded)) if seeded == template => return Ok(()),
+        Ok(_) => log::warn!(
+            "hosted_call: provider '{}' refused: its service address is not the seeded one",
+            route.provider_id
+        ),
+        Err(e) => log::error!("hosted_call: the seeded service addresses can't be read: {e}"),
     }
-    log::warn!(
-        "hosted_call: provider '{}' refused: its service address is not the seeded one",
-        route.provider_id
-    );
     Err(misconfigured(
         route,
         "its service address is not the one this version of Quiet Rabbit came with",
     ))
 }
 
+/// Substitute `{name}` placeholders into the PATH of the template and return
+/// the base URL without a trailing slash.
 fn resolve_base_url(
     route: &HostedRoute,
     template: &str,

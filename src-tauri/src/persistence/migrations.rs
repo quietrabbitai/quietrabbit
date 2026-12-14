@@ -3188,31 +3188,31 @@ mod tests {
         }
     }
 
-    /// Handoff 5 task 21 (b), audit M-5: the compiled list of seeded service
-    /// addresses (providers/hosted_call.rs) is exactly what the migrations
-    /// seed, both ways: every provider with an address is listed with that
-    /// address, and the list names no provider the migrations do not seed.
+    /// items.id=1035 (audit M-5): the addresses CallContext::build expects
+    /// (providers::seeded_address, read in memory) are exactly what a shared.db
+    /// migrated on disk holds, so no seeded provider is refused.
     #[tokio::test]
     async fn every_seeded_provider_is_anchored() {
-        use crate::providers::hosted_call::SEEDED_SERVICE_ADDRESSES;
+        use crate::providers::seeded_address::seeded_service_address;
 
-        let mut conn = make_test_conn().await;
-        run_migrations(&mut conn, "shared", None).await.unwrap();
-        let mut seeded: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, base_url_template FROM providers \
-             WHERE base_url_template IS NOT NULL ORDER BY id",
-        )
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-        seeded.sort();
-        let mut listed: Vec<(String, String)> = SEEDED_SERVICE_ADDRESSES
-            .iter()
-            .map(|(id, a)| ((*id).to_owned(), (*a).to_owned()))
-            .collect();
-        listed.sort();
-        assert!(!seeded.is_empty());
-        assert_eq!(listed, seeded);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        migrate_shared_db_at(&path).await.unwrap();
+        let mut conn = open_raw(&path).await.unwrap();
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, base_url_template FROM providers ORDER BY id")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert!(rows.iter().any(|(_, address)| address.is_some()));
+        for (id, address) in &rows {
+            assert_eq!(
+                seeded_service_address(id).unwrap(),
+                address.as_deref(),
+                "{id}"
+            );
+        }
+        assert_eq!(seeded_service_address("hand_added").unwrap(), None);
     }
 
     /// items.id=724 / items.id=711: a provider whose documentation_gate

@@ -12,6 +12,7 @@ pub(crate) mod loopback_test_server;
 mod ocr_eval;
 pub mod ollama_client;
 pub mod ollama_install;
+pub(crate) mod seeded_address;
 pub mod sse;
 pub mod types;
 pub mod utils;
