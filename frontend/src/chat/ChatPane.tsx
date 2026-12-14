@@ -39,6 +39,7 @@ import {
   type ConsentRequestPayload,
   type ElementDecision,
 } from '../cloudChatAccess/PrivacyGuardianModal'
+import { latestReads, sendGuard as newSendGuard, type ReadToken } from '../lib/reads'
 import './ChatPane.css'
 
 export interface ChatPaneProps {
@@ -315,6 +316,16 @@ export function ChatPane({
    *  fallback visible instead of silent. Cleared on the next send attempt,
    *  same convention as sendError. */
   const [crossPersonaCheckError, setCrossPersonaCheckError] = useState<string | null>(null)
+  /** Handoff 4 task 16. One token per chat (contextKey, Persona, user): it
+   *  goes stale when the chat changes, so a late answer for the old chat --
+   *  its transcript (FE-2) or a send's reply (FE-4) -- is dropped instead of
+   *  painted onto the new one. */
+  const [chatReads] = useState(latestReads)
+  const chatTokenRef = useRef<ReadToken | null>(null)
+  /** At most one send at a time (FE-3): a second Enter while the first is
+   *  still checking or sending does nothing. */
+  const [sendGuard] = useState(newSendGuard)
+  const [sending, setSending] = useState(false)
 
   const isGenerating = activeRunId !== null
   // items.id=831: Try again's bookkeeping counts only while its run is the
@@ -339,13 +350,19 @@ export function ChatPane({
     setContentTimedOut(false)
     setDeadRunIds(new Set())
     setProvenanceOmitted(false)
+    // G5-6: a cross-Persona prompt raised for the chat being left is
+    // answered as cancelled, which stops that send and keeps its draft.
+    crossPersonaResolverRef.current?.(null)
+    setPendingCrossPersonaFacts(null)
 
-    let cancelledOnMount = false
+    const read = chatReads.begin()
+    chatTokenRef.current = read
     const mountRecheckTimeoutIds: number[] = []
 
     setLoadError(null)
     commands.listMessages(userId, personaId, contextKey).then(
       (result) => {
+        if (read.stale) return
         if (result.status === 'ok') {
           setMessages(result.data)
           // items.id=587 (late-reply recovery): a fresh mount has no way to
@@ -370,7 +387,7 @@ export function ChatPane({
             const runId = inFlight.focus_run_id
             const inFlightId = inFlight.id
             commands.getRunStatus(runId, userId, personaId).then((statusResult) => {
-              if (cancelledOnMount) return
+              if (read.stale) return
               const status = statusResult.status === 'ok' ? statusResult.data : null
               const runClass = classifyRunStatus(status)
               if (runClass === 'active') {
@@ -399,9 +416,9 @@ export function ChatPane({
               const MOUNT_RECHECK_ATTEMPTS = 3
               let attempt = 0
               const tryContent = () => {
-                if (cancelledOnMount) return
+                if (read.stale) return
                 commands.listMessages(userId, personaId, contextKey).then((recheck) => {
-                  if (cancelledOnMount) return
+                  if (read.stale) return
                   if (recheck.status === 'ok') {
                     const freshRow = recheck.data.find((m) => m.id === inFlightId)
                     if (freshRow?.content) {
@@ -429,10 +446,10 @@ export function ChatPane({
     )
 
     return () => {
-      cancelledOnMount = true
+      chatReads.cancel()
       mountRecheckTimeoutIds.forEach((id) => window.clearTimeout(id))
     }
-  }, [contextKey, userId, personaId])
+  }, [contextKey, userId, personaId, chatReads])
 
   // First listen() call in this frontend (see this file's header comment on
   // RunStatusPayload) -- effect-returns-cleanup-closure shape, matching
@@ -787,20 +804,28 @@ export function ChatPane({
   const handleSend = useCallback(() => {
     const text = draft.trim()
     if (!text) return
+    // FE-3: the cross-Persona check below is awaited before the draft is
+    // cleared, so without this a second Enter sent the same turn again.
+    if (!sendGuard.tryBegin()) return
+    setSending(true)
+    // FE-4: the chat this send belongs to; its answer is dropped if the
+    // person has moved to another chat or Persona meanwhile.
+    const chat = chatTokenRef.current ?? chatReads.begin()
 
     setSendError(null)
     setCrossPersonaCheckError(null)
-    resolveCrossPersonaConfirmation().then((confirmedFactIds) => {
-      if (confirmedFactIds === null) {
-        // User cancelled the confirmation prompt -- abort the send. Draft
-        // text is untouched (never cleared before this point), matching the
-        // rest of this file's "don't lose what the user typed" convention.
-        return
-      }
-      setDraft('')
-      setProvenanceOmitted(false)
-      commands
-        .sendMessage({
+    resolveCrossPersonaConfirmation()
+      .then(async (confirmedFactIds) => {
+        if (confirmedFactIds === null || chat.stale) {
+          // User cancelled the confirmation prompt, or left this chat while
+          // it was up -- abort the send. Draft text is untouched (never
+          // cleared before this point), matching the rest of this file's
+          // "don't lose what the user typed" convention.
+          return
+        }
+        setDraft('')
+        setProvenanceOmitted(false)
+        const result = await commands.sendMessage({
           user_id: userId,
           persona_id: personaId,
           context_key: contextKey,
@@ -808,19 +833,25 @@ export function ChatPane({
           focus_id: focusId,
           confirmed_cross_persona_fact_ids: confirmedFactIds,
         })
-        .then((result) => {
-          if (result.status === 'ok') {
-            setMessages(result.data)
-            const lastAssistant = [...result.data]
-              .reverse()
-              .find((m) => m.sender === 'assistant')
-            setActiveRunId(lastAssistant?.focus_run_id ?? null)
-          } else {
-            setSendError(result.error)
-          }
-        })
-    })
-  }, [draft, userId, personaId, contextKey, focusId, resolveCrossPersonaConfirmation])
+        if (chat.stale) return
+        if (result.status === 'ok') {
+          setMessages(result.data)
+          const lastAssistant = [...result.data]
+            .reverse()
+            .find((m) => m.sender === 'assistant')
+          setActiveRunId(lastAssistant?.focus_run_id ?? null)
+        } else {
+          setSendError(result.error)
+          // IPC-3: the draft was cleared for the send; a refused send puts
+          // it back unless the person has started typing something new.
+          setDraft((current) => (current === '' ? text : current))
+        }
+      })
+      .finally(() => {
+        sendGuard.end()
+        setSending(false)
+      })
+  }, [draft, userId, personaId, contextKey, focusId, resolveCrossPersonaConfirmation, sendGuard, chatReads])
 
   // The transcript row that should render liveContent instead of its own
   // (still-empty, not-yet-backfilled) content -- the placeholder assistant
@@ -1523,7 +1554,7 @@ export function ChatPane({
             if (collapsed) onExpand?.()
           }}
         />
-        <button type="submit" disabled={draft.trim().length === 0}>
+        <button type="submit" disabled={draft.trim().length === 0 || sending}>
           {t('navShell.chat.sendButton')}
         </button>
       </form>
