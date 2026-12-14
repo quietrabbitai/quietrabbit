@@ -20,7 +20,11 @@ use crate::spend::codes::{Code, WarningTier};
 use crate::spend::price::{parse_pricing, PriceQuote};
 
 /// Prefix of the hashed document. Bump it to force re-consent for everyone.
-pub const HASH_VERSION: &str = "qr-provider-attrs-v1";
+///
+/// v2 (handoff 4 task 10, audit M-5): the document also covers the provider's
+/// service address, extra headers and required request options. The bump makes
+/// every stored consent ask again once.
+pub const HASH_VERSION: &str = "qr-provider-attrs-v2";
 
 /// Token-limit keys. They are excluded from the hash: a change of the output
 /// limit changes cost exposure, which the caps govern, not privacy.
@@ -408,6 +412,17 @@ pub fn attributes_document(
                 "disclosures": gate.get("disclosures").cloned().unwrap_or(Value::Null),
                 "jurisdiction": gate.get("jurisdiction").cloned().unwrap_or(Value::Null),
             },
+            // M-5: where requests go and what goes with every one. These come
+            // from plaintext shared.db, which the signed catalog cannot change;
+            // a hand edit changes the hash and the gate asks again.
+            "routing": {
+                "base_url_template": provider.base_url_template,
+                "extra_headers": provider.extra_headers.clone().unwrap_or(Value::Null),
+                "required_request_options": provider
+                    .required_request_options
+                    .clone()
+                    .unwrap_or(Value::Null),
+            },
         },
         "models": model_docs,
     })
@@ -416,7 +431,8 @@ pub fn attributes_document(
 /// SHA-256 (lower-case hex) of the canonical attributes document.
 ///
 /// Included: every disclosed provider attribute, the curated destination risk
-/// rating, the documentation-gate disclosure fields, and for EVERY non-retired
+/// rating, the documentation-gate disclosure fields, the provider's service
+/// address template, extra headers and required request options (M-5), and for EVERY non-retired
 /// model of the provider its three privacy overrides, its cost class and the
 /// non-limit part of its request options. Excluded on purpose: as-of dates,
 /// price amounts, token limits and display names, which change without
@@ -476,6 +492,61 @@ mod tests {
             &texts(false),
         );
         assert_eq!(h, swapped);
+    }
+
+    /// M-5 (handoff 4 task 10): where requests go and the provider-wide options
+    /// sent with every request come from plaintext shared.db. A change to any of
+    /// them must change the hash, so the gate asks for consent again.
+    #[test]
+    fn routing_fields_change_the_hash() {
+        let h = base_hash();
+        let models = [model("fixture-model-a"), model("fixture-model-b")];
+        let t = texts(false);
+        let base = Provider {
+            base_url_template: Some("https://api.fixture.invalid/v1".to_owned()),
+            extra_headers: Some(json!({"X-Fixture": "1"})),
+            required_request_options: Some(json!({"provider": {"data_collection": "deny"}})),
+            ..provider()
+        };
+        let with_routing = attributes_hash(&base, &models, &t);
+        assert_ne!(h, with_routing, "routing fields are part of the document");
+        let changed: Vec<(&str, Provider)> = vec![
+            (
+                "host",
+                Provider {
+                    base_url_template: Some("https://elsewhere.invalid/v1".to_owned()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "path",
+                Provider {
+                    base_url_template: Some("https://api.fixture.invalid/v2".to_owned()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "header",
+                Provider {
+                    extra_headers: Some(json!({"X-Other": "1"})),
+                    ..base.clone()
+                },
+            ),
+            (
+                "required_options_dropped",
+                Provider {
+                    required_request_options: None,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (name, p) in changed {
+            assert_ne!(
+                with_routing,
+                attributes_hash(&p, &models, &t),
+                "{name} must change the hash"
+            );
+        }
     }
 
     #[test]
