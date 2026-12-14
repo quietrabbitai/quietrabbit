@@ -1594,6 +1594,12 @@ mod tests {
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
         (
+            "appimage_mount.rs::a_tool_still_open_for_writing_is_run_once_it_is_closed",
+            "items.id=1054: a test. The thread only drops the test's own write handle on a \
+             temporary script after 150 ms, so the unmount retry sees ETXTBSY end. It touches \
+             no store.",
+        ),
+        (
             "commands/ingest.rs::extract_text",
             "items.id=837: the non-Linux in-process fallback (until items.id=838). It is awaited \
              inline by store_ingested_document, which holds the Ingest lease across the whole \

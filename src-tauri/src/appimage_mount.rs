@@ -197,10 +197,21 @@ fn find_tool(_dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// How long to wait before trying the spawn again after "text file busy".
+const BUSY_RETRY: Duration = Duration::from_millis(10);
+
 /// Runs `<tool> -u -z -- <mount>` from `/`, with the app's library path
 /// removed, and gives up after `wait`.
+///
+/// items.id=1054: a spawn that fails with ETXTBSY ("text file busy": the
+/// file is still open for writing somewhere, e.g. in a process that forked
+/// before the writer closed it and has not yet reached its own exec) is tried
+/// again until `wait` runs out. The same deadline covers the spawn and the
+/// run.
 fn run_unmount(tool: &Path, mount: &Path, wait: Duration) -> Outcome {
-    let mut child = match Command::new(tool)
+    let deadline = Instant::now() + wait;
+    let mut command = Command::new(tool);
+    command
         .args(["-u", "-z", "--"])
         .arg(mount)
         .current_dir("/")
@@ -208,13 +219,16 @@ fn run_unmount(tool: &Path, mount: &Path, wait: Duration) -> Outcome {
         .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => return Outcome::Failed(format!("spawn: {error}")),
+        .stderr(Stdio::null());
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error) if is_text_file_busy(&error) && Instant::now() < deadline => {
+                std::thread::sleep(BUSY_RETRY);
+            }
+            Err(error) => return Outcome::Failed(format!("spawn: {error}")),
+        }
     };
-    let deadline = Instant::now() + wait;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Outcome::Detached,
@@ -228,6 +242,16 @@ fn run_unmount(tool: &Path, mount: &Path, wait: Duration) -> Outcome {
             Err(error) => return Outcome::Failed(format!("wait: {error}")),
         }
     }
+}
+
+#[cfg(unix)]
+fn is_text_file_busy(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn is_text_file_busy(_error: &std::io::Error) -> bool {
+    false
 }
 
 #[cfg(all(test, unix))]
@@ -382,6 +406,60 @@ mod tests {
     fn a_missing_tool_is_reported_not_fatal() {
         assert_eq!(find_tool(&[PathBuf::from("/nonexistent-dir")]), None);
         assert_eq!(find_tool(&[]), None);
+    }
+
+    /// items.id=1054: the tool is still open for writing when the unmount
+    /// starts (what a sibling test's fork does to a script this test has
+    /// just written). The spawn is tried again until the file is closed.
+    #[test]
+    fn a_tool_still_open_for_writing_is_run_once_it_is_closed() {
+        let (tmp, mount, info) = fake_mount();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let record = tmp.path().join("args");
+        let tool = script(
+            &bin,
+            "fusermount3",
+            &format!("echo \"$@\" > '{}'", record.display()),
+        );
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&tool)
+            .unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(writer);
+        });
+        let exe = mount.join("usr/bin/quietrabbit");
+        let out = detach(&inputs(&mount, &exe, &info, Some(&bin)), SHORT);
+        closer.join().unwrap();
+        assert_eq!(out, Outcome::Detached);
+        assert!(record.exists(), "the tool never ran");
+        assert!(!mount.exists());
+    }
+
+    /// items.id=1054: a tool that stays busy is given up on at the deadline,
+    /// with the spawn error, not retried for ever.
+    #[test]
+    fn a_tool_that_stays_busy_fails_at_the_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = script(tmp.path(), "fusermount3", "exit 0");
+        let _writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&tool)
+            .unwrap();
+        let started = Instant::now();
+        let out = run_unmount(&tool, Path::new("/tmp"), Duration::from_millis(200));
+        let took = started.elapsed();
+        assert!(
+            matches!(&out, Outcome::Failed(m) if m.starts_with("spawn:")),
+            "{out:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(200),
+            "gave up early: {took:?}"
+        );
+        assert!(took < Duration::from_millis(1500), "kept trying: {took:?}");
     }
 
     /// A real slow executable: killed after the wait, and the call returns.
