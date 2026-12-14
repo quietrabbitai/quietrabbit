@@ -317,7 +317,8 @@ async fn get_active_key_conn(
                 extra_metadata
          FROM integration_keys
          WHERE provider = ? AND key_type = ? AND is_active = 1
-           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)",
+           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
     .bind(provider)
     .bind(key_type)
@@ -375,6 +376,28 @@ async fn upsert_key_conn(
     auth_type: Option<&str>,
     expires_at: Option<&str>,
 ) -> Result<(), IntegrationKeysStoreError> {
+    // items.id=1030 DB2-4/DB2-5: the existence check and the write below are one
+    // BEGIN IMMEDIATE transaction. Without it, two saves of the same global key
+    // at once both read "no row" and both insert (the UNIQUE cannot stop it,
+    // see the note below), leaving a second row with no error.
+    crate::persistence::session_store::begin_write(conn).await?;
+    let result = upsert_key_in_tx(
+        conn, provider, key_type, credential, persona_id, auth_type, expires_at,
+    )
+    .await;
+    crate::persistence::session_store::finish_write(conn, result).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_key_in_tx(
+    conn: &mut SqliteConnection,
+    provider: &str,
+    key_type: &str,
+    credential: &str,
+    persona_id: Option<&str>,
+    auth_type: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<(), IntegrationKeysStoreError> {
     let now = crate::providers::utils::now();
     // NOTE: NOT an ON CONFLICT upsert. SQLite's UNIQUE constraint treats
     // NULL as distinct from every other value including another NULL, so
@@ -390,7 +413,8 @@ async fn upsert_key_conn(
     let existing_id: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM integration_keys
          WHERE provider = ? AND key_type = ? AND integration_id = '_default'
-           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)",
+           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
     .bind(provider)
     .bind(key_type)
@@ -1491,5 +1515,86 @@ mod tests {
         let shown = format!("{n:?} {n:#?}");
         assert!(!shown.contains(secret), "{shown}");
         assert!(!shown.contains("acct-not-printed"), "{shown}");
+    }
+
+    /// items.id=1030 DB2-4/DB2-5: two saves of the same user-global key at once
+    /// (persona_id NULL, which the UNIQUE does not cover) used to read "no row"
+    /// on both connections and insert two rows. Twenty rounds of two parallel
+    /// saves on two connections to one file must each leave one row.
+    #[tokio::test]
+    async fn two_saves_of_one_global_key_at_once_leave_one_row() {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::ConnectOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .busy_timeout(std::time::Duration::from_secs(10));
+        let mut setup = opts.connect().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE integration_keys (
+                id TEXT PRIMARY KEY, provider TEXT NOT NULL, key_type TEXT NOT NULL,
+                integration_id TEXT NOT NULL DEFAULT '_default',
+                credential_label TEXT NOT NULL, credential TEXT NOT NULL, persona_id TEXT,
+                auth_type TEXT, expires_at TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, last_verified_at TEXT,
+                extra_metadata TEXT NOT NULL DEFAULT '{}',
+                UNIQUE (provider, key_type, integration_id, persona_id))",
+        )
+        .execute(&mut setup)
+        .await
+        .unwrap();
+        let mut a = opts.connect().await.unwrap();
+        let mut b = opts.connect().await.unwrap();
+        let mut duplicated_rounds = 0;
+        for round in 0..20 {
+            let provider = format!("fixture-host-{round}");
+            let (ra, rb) = tokio::join!(
+                upsert_key_conn(&mut a, &provider, TEST_KEY_TYPE, "sk-a", None, None, None),
+                upsert_key_conn(&mut b, &provider, TEST_KEY_TYPE, "sk-b", None, None, None),
+            );
+            ra.unwrap();
+            rb.unwrap();
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM integration_keys WHERE provider = ?")
+                    .bind(&provider)
+                    .fetch_one(&mut setup)
+                    .await
+                    .unwrap();
+            if rows != 1 {
+                duplicated_rounds += 1;
+            }
+        }
+        assert_eq!(duplicated_rounds, 0, "rounds that stored a second row");
+    }
+
+    /// items.id=1030 DB2-5: with duplicate rows already stored (by the race
+    /// above, before the fix), the lookup returns the newest save, every time.
+    #[tokio::test]
+    async fn the_lookup_returns_the_newest_of_duplicate_rows() {
+        let mut conn = seeded_conn().await;
+        for (id, credential, at) in [
+            ("b-row", "sk-older", "2026-12-01T00:00:00Z"),
+            ("a-row", "sk-newer", "2026-12-02T00:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO integration_keys
+                    (id, provider, key_type, credential_label, credential, persona_id, created_at)
+                 VALUES (?, 'fixture-host', ?, 'x', ?, NULL, ?)",
+            )
+            .bind(id)
+            .bind(TEST_KEY_TYPE)
+            .bind(credential)
+            .bind(at)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let key = get_active_key_conn(&mut conn, "fixture-host", TEST_KEY_TYPE, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.credential, "sk-newer");
     }
 }
