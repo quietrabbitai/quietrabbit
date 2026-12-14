@@ -539,6 +539,13 @@ export const commands = {
 	getHardwareProfile: () => typedError<HardwareProfile, string>(__TAURI_INVOKE("get_hardware_profile")),
 	getProviderRecommendation: () => typedError<ProviderRecommendation, string>(__TAURI_INVOKE("get_provider_recommendation")),
 	/**
+	 *  items.id=1035 (M-15): gives up the Linux PRIMARY selection if this app
+	 *  holds it. Called by the frontend for a selection in the chat transcript
+	 *  (see primary_selection.rs). Takes nothing, returns nothing and reads no
+	 *  user data. Does nothing on other platforms.
+	 */
+	releasePrimarySelection: () => __TAURI_INVOKE<void>("release_primary_selection"),
+	/**
 	 *  Start the setup task if none is running, and return the status right after.
 	 *  Idempotent: while a run is alive it only reports. Errs (with text for logs,
 	 *  not for display) for a build without the filter or with a developer model.

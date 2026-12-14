@@ -7,8 +7,7 @@
 //   node --experimental-strip-types src/chat/transcriptDragOut.test.ts
 //
 // (also wired as part of `npm test`.) Linux PRIMARY selection (select, then
-// middle-click paste elsewhere) is NOT covered here or fixed: it could not be
-// reproduced without a WebKitGTK runtime.
+// middle-click paste elsewhere) is covered by transcriptSelection.test.ts.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 

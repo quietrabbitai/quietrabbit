@@ -32,6 +32,7 @@ import {
 import { useFinalFailures } from './useFinalFailure'
 import { FinalFailureNotice } from './FinalFailureNotice'
 import { findLastCopyableReply } from './copyLastResponse'
+import { selectionTouches, watchTranscriptSelection } from './transcriptSelection'
 import { applyAllCopyDecisions, COPY_REVIEW_RUN_ID_PREFIX } from './copyDecisions'
 import { devSimulatedCopyFlag } from './devSimulatedCopyFlag'
 import {
@@ -1153,17 +1154,28 @@ export function ChatPane({
   const blockTranscriptDrag = (e: React.DragEvent) => {
     e.preventDefault()
   }
+  // M-15 (items.id=1035): a transcript selection also leaves through the
+  // Linux PRIMARY selection (middle-click paste); see transcriptSelection.ts.
+  useEffect(
+    () =>
+      watchTranscriptSelection(
+        document,
+        () => messageListRef.current,
+        () => void commands.releasePrimarySelection(),
+      ),
+    [],
+  )
   useEffect(() => {
     const handleDocumentCopy = (e: ClipboardEvent) => {
       const listEl = messageListRef.current
       if (!listEl) return
 
       const selection = window.getSelection()
-      const text = selection?.toString() ?? ''
-      if (!text || !selection || selection.rangeCount === 0) return
+      // Copy unrelated to this transcript (or nothing selected): left alone.
+      if (!selection || !selectionTouches(listEl, selection)) return
 
+      const text = selection.toString()
       const range = selection.getRangeAt(0)
-      if (!range.intersectsNode(listEl)) return // copy is unrelated to this transcript
 
       e.preventDefault() // synchronous, before any async work
 
