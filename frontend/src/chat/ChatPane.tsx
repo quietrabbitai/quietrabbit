@@ -1115,6 +1115,13 @@ export function ChatPane({
   // handler had implicitly, just made explicit now that this listens
   // app-wide.
   const messageListRef = useRef<HTMLUListElement>(null)
+  // M-15 (handoff 4 task 10): dragging selected transcript text into another
+  // window fires no `copy` event, so it would leave without the review above.
+  // A drag out of the transcript is refused; copying goes through Ctrl+C or
+  // the Copy last response button, which are reviewed.
+  const blockTranscriptDrag = (e: React.DragEvent) => {
+    e.preventDefault()
+  }
   useEffect(() => {
     const handleDocumentCopy = (e: ClipboardEvent) => {
       const listEl = messageListRef.current
@@ -1340,7 +1347,7 @@ export function ChatPane({
           {messages.length === 0 && !loadError && (
             <p>{t('navShell.chat.emptyTranscript')}</p>
           )}
-          <ul className="chat-pane__message-list" ref={messageListRef}>
+          <ul className="chat-pane__message-list" ref={messageListRef} onDragStart={blockTranscriptDrag}>
             {messages.map((m) => {
               return (
                 <li
