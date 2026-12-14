@@ -68,7 +68,6 @@ async fn stream_attempt(steps: Vec<StreamStep>) -> HostedAttempt {
         headers_timeout: std::time::Duration::from_secs(5),
         idle_timeout: std::time::Duration::from_secs(5),
         max_event_bytes: crate::providers::sse::MAX_EVENT_BYTES,
-        ..StreamLimits::default()
     });
     client
         .generate_stream_metered(

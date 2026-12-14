@@ -17,6 +17,7 @@ use crate::persistence::provider_catalog_store as store;
 use crate::persistence::provider_store::{
     create_provider, NewProvider, PrivacyGuardianDefaultLevel, ProviderMode,
 };
+use crate::pinned_asset::{hex32, sha256_of};
 
 const HOST_A: &str = "fixture-host-a";
 const HOST_B: &str = "fixture-host-b";
@@ -998,6 +999,8 @@ async fn apply_recorded(pool: &SqlitePool, d: &CatalogDoc) -> Outcome {
         doc: d.clone(),
         sha256: "0".repeat(64),
         body,
+        manifest_text: String::new(),
+        signature_text: String::new(),
     };
     apply_staged(pool, &staged, today(), now()).await.unwrap()
 }
@@ -1128,6 +1131,8 @@ async fn a_failed_apply_records_nothing_and_changes_nothing() {
             doc: d,
             sha256: "0".repeat(64),
             body: "{}".to_owned(),
+            manifest_text: String::new(),
+            signature_text: String::new(),
         };
         let err = apply_staged(&pool, &staged, today(), now())
             .await
@@ -1377,6 +1382,7 @@ async fn reconcile_forgets_a_catalog_the_release_has_overtaken() {
             &"0".repeat(64),
             &serde_json::to_string(&json!({"format":1,"catalog_version":baseline_version()}))
                 .unwrap(),
+            None,
             &serde_json::to_string(&out.undo).unwrap(),
             "2026-10-20T00:00:00Z",
         )
@@ -1384,7 +1390,9 @@ async fn reconcile_forgets_a_catalog_the_release_has_overtaken() {
         .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(
-            reconcile_after_migration(&pool, today()).await.unwrap(),
+            reconcile_after_migration(&pool, &[], today())
+                .await
+                .unwrap(),
             Reconciled::Superseded
         );
         let mut conn = pool.acquire().await.unwrap();
@@ -1398,14 +1406,17 @@ async fn reconcile_forgets_a_catalog_the_release_has_overtaken() {
 }
 
 #[tokio::test]
-async fn reconcile_applies_a_newer_catalog_again_over_a_migration() {
+async fn reconcile_leaves_a_catalog_stored_without_its_signature() {
+    // items.id=1035 (M-5): a row applied before shared_053 kept no manifest or
+    // signature, so it cannot be checked again and is not re-applied.
     with_db(|pool| async move {
         seed(&pool).await;
         assert_eq!(
-            reconcile_after_migration(&pool, today()).await.unwrap(),
+            reconcile_after_migration(&pool, &[], today())
+                .await
+                .unwrap(),
             Reconciled::Nothing
         );
-        // A real catalog document so the stored text can be parsed again.
         let text = json!({"format":1,"catalog_version":2026101501u64,"models":[{
             "provider_id": HOST_B, "model_id": "only",
             "pricing": price("0.6", "1.6", "2026-10-15")}]})
@@ -1416,8 +1427,9 @@ async fn reconcile_applies_a_newer_catalog_again_over_a_migration() {
         store::record_apply(
             &mut tx,
             2026101501,
-            &"0".repeat(64),
+            &hex32(&sha256_of(text.as_bytes())),
             &text,
+            None,
             &serde_json::to_string(&out.undo).unwrap(),
             "2026-10-20T00:00:00Z",
         )
@@ -1425,41 +1437,22 @@ async fn reconcile_applies_a_newer_catalog_again_over_a_migration() {
         .unwrap();
         tx.commit().await.unwrap();
         let id = format!("{HOST_B}:only");
-        let applied_price = col_text(&pool, "provider_models", &id, "pricing").await;
-
-        // Reconcile with nothing disturbed: a no-op.
-        assert_eq!(
-            reconcile_after_migration(&pool, today()).await.unwrap(),
-            Reconciled::Reapplied { changed: 0 }
-        );
-        // A release migration rewrites the row (older as-of, so the catalog's
-        // own newer price must win again).
         sqlx::query("UPDATE provider_models SET pricing = ? WHERE id = ?")
             .bind(PAID)
             .bind(&id)
             .execute(&pool)
             .await
             .unwrap();
-        let r = reconcile_after_migration(&pool, today()).await.unwrap();
-        assert_eq!(r, Reconciled::Reapplied { changed: 1 });
         assert_eq!(
-            col_text(&pool, "provider_models", &id, "pricing").await,
-            applied_price
+            reconcile_after_migration(&pool, &["any key"], today())
+                .await
+                .unwrap(),
+            Reconciled::Left
         );
-
-        // A release migration that is NEWER than the catalog is not overwritten.
-        let newer = r#"{"input_per_mtok":7,"output_per_mtok":8,"currency":"USD","cache":null,"tiers":null,"as_of":"2026-10-19","source_url":null,"source":"curated"}"#;
-        sqlx::query("UPDATE provider_models SET pricing = ? WHERE id = ?")
-            .bind(newer)
-            .bind(&id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let r = reconcile_after_migration(&pool, today()).await.unwrap();
-        assert_eq!(r, Reconciled::Reapplied { changed: 0 });
         assert_eq!(
             col_text(&pool, "provider_models", &id, "pricing").await,
-            Some(newer.to_owned())
+            Some(PAID.to_owned()),
+            "the migration's row stays"
         );
     })
     .await;
@@ -2682,5 +2675,158 @@ mod signed {
             .await
             .unwrap_err();
         assert_eq!(err.code, codes::ERROR_NO_TRUSTED_KEY);
+    }
+
+    // -- reconcile re-verifies the stored copy (items.id=1035, M-5) ---------
+
+    /// Applies the fixture catalog through the real staged path.
+    async fn apply_signed(pool: &SqlitePool) {
+        let (stage, _dir, _server) = staged_dir().await;
+        let staged = load_staged(&[PUB_A], stage.path(), &body_sha())
+            .await
+            .expect("staged files verify");
+        apply_staged(pool, &staged, today(), now()).await.unwrap();
+    }
+
+    /// A release migration that rebuilds the rows: model-2's price goes back
+    /// to the seeded one and the model the catalog added is gone. (A catalog
+    /// that adds a model can only be applied again once that model is gone:
+    /// otherwise apply refuses with model_exists, which is not what is tested.)
+    async fn migration_rewrites_model_2(pool: &SqlitePool) -> String {
+        let id = format!("{HOST_A}:model-2");
+        sqlx::query("UPDATE provider_models SET pricing = ? WHERE id = ?")
+            .bind(PAID)
+            .bind(&id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM provider_models WHERE id = ?")
+            .bind(format!("{HOST_A}:model-4"))
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn reconcile_applies_a_signed_catalog_again_over_a_migration() {
+        with_db(|pool| async move {
+            seed(&pool).await;
+            apply_signed(&pool).await;
+            let id = format!("{HOST_A}:model-2");
+            let applied = col_text(&pool, "provider_models", &id, "pricing").await;
+            migration_rewrites_model_2(&pool).await;
+            assert!(matches!(
+                reconcile_after_migration(&pool, &[PUB_A], today()).await.unwrap(),
+                Reconciled::Reapplied { changed } if changed > 0
+            ));
+            assert_eq!(
+                col_text(&pool, "provider_models", &id, "pricing").await,
+                applied
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_stored_catalog_changed_after_it_was_applied() {
+        with_db(|pool| async move {
+            seed(&pool).await;
+            apply_signed(&pool).await;
+            // The stored text is edited in shared.db: a lower price for model-2.
+            let edited = String::from_utf8(BODY.to_vec())
+                .unwrap()
+                .replace("\"0.10\"", "\"0.01\"");
+            assert_ne!(edited.as_bytes(), BODY);
+            sqlx::query("UPDATE provider_catalog_history SET document = ?")
+                .bind(&edited)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let id = migration_rewrites_model_2(&pool).await;
+            assert_eq!(
+                reconcile_after_migration(&pool, &[PUB_A], today())
+                    .await
+                    .unwrap(),
+                Reconciled::Left
+            );
+            assert_eq!(
+                col_text(&pool, "provider_models", &id, "pricing").await,
+                Some(PAID.to_owned()),
+                "nothing from the edited copy is written"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_stored_catalog_whose_key_is_no_longer_trusted() {
+        with_db(|pool| async move {
+            seed(&pool).await;
+            apply_signed(&pool).await;
+            let id = migration_rewrites_model_2(&pool).await;
+            // The release dropped key A: only key B is trusted now.
+            assert_eq!(
+                reconcile_after_migration(&pool, &[PUB_B], today())
+                    .await
+                    .unwrap(),
+                Reconciled::Left
+            );
+            // And with no trusted key at all (the shipped list today).
+            assert_eq!(
+                reconcile_after_migration(&pool, TRUSTED_PUBLIC_KEYS, today())
+                    .await
+                    .unwrap(),
+                Reconciled::Left
+            );
+            assert_eq!(
+                col_text(&pool, "provider_models", &id, "pricing").await,
+                Some(PAID.to_owned())
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_stored_manifest_or_signature_changed_after_apply() {
+        with_db(|pool| async move {
+            seed(&pool).await;
+            apply_signed(&pool).await;
+            let id = migration_rewrites_model_2(&pool).await;
+            for (col, value) in [
+                ("manifest", String::from_utf8(flip(MANIFEST, 30)).unwrap()),
+                ("signature", SIG_B.to_owned()),
+            ] {
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query(&format!("UPDATE provider_catalog_history SET {col} = ?"))
+                    .bind(&value)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!(
+                    reconcile_after_migration(&pool, &[PUB_A], today())
+                        .await
+                        .unwrap(),
+                    Reconciled::Left,
+                    "{col}"
+                );
+                // Put the good value back before the next case.
+                let good = match col {
+                    "manifest" => String::from_utf8(MANIFEST.to_vec()).unwrap(),
+                    _ => SIG_A.to_owned(),
+                };
+                sqlx::query(&format!("UPDATE provider_catalog_history SET {col} = ?"))
+                    .bind(good)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                col_text(&pool, "provider_models", &id, "pricing").await,
+                Some(PAID.to_owned())
+            );
+        })
+        .await;
     }
 }

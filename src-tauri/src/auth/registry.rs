@@ -146,6 +146,12 @@ pub struct KeyRegistry {
     /// The export file password, between its check and the export (items.id=966
     /// unit 4). Emptied by clear() and by replace(): auth::export_password_slot.
     export_password: ExportPasswordSlot,
+    /// The account whose key the last lock that was not a sign-out cleared
+    /// (idle, the ceiling, an epoch change), until a sign-out takes it or a
+    /// later lock replaces it. Lets a sign-out pressed on the lock screen,
+    /// when no key is resident, still stop that account's paid calls
+    /// (review R34-2). An account id only, no key material.
+    locked_user: std::sync::Mutex<Option<String>>,
 }
 
 /// The shown-but-unconfirmed new recovery phrase.
@@ -253,6 +259,22 @@ impl KeyRegistry {
                 reason: KeyLeaveReason::Cleared,
             });
         }
+    }
+
+    /// Remember `user_id` as the account a lock just cleared (R34-2).
+    pub fn note_locked_user(&self, user_id: &str) {
+        *self
+            .locked_user
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(user_id.to_owned());
+    }
+
+    /// The account the last lock cleared, if any, and forget it (R34-2).
+    pub fn take_locked_user(&self) -> Option<String> {
+        self.locked_user
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     // -- The export file password (items.id=966 unit 4) -----------------------

@@ -51,18 +51,108 @@ use super::{lock_recover, PaneKey};
 const STORAGE_TYPES_WITHOUT_COOKIES: &str = "appcache,file_systems,indexeddb,local_storage,\
      shader_cache,websql,service_workers,cache_storage";
 
-/// Origins one pane is remembered for, its popups' included. A page that opens
-/// more than this many distinct origins is not a provider's chat page; the rest
-/// cannot be cleared individually (DevTools has no "every origin" clear), so
-/// they are counted (`origins_not_recorded`) and the clear says so in the log.
-/// The tmpfs profile still ends with the run. Was 64 (handoff 4 task 17, audit
-/// M-13): a sign-in through a popup adds its own hosts and their frames.
-const MAX_ORIGINS_PER_PANE: usize = 512;
+/// Distinct origins remembered across every pane, popups included, until a
+/// confirmed clear. DevTools has no "every origin" clear, so an origin that is
+/// not listed could never be cleared: a frame whose origin cannot be listed is
+/// not loaded at all (`may_load`, called from every frame's `on_before_browse`).
+/// items.id=1025 (M-13): was 512 per pane, past which origins loaded anyway and
+/// kept their site data until the app quit. A provider's chat page and its
+/// sign-in use a few dozen; this bound only keeps a runaway page from growing
+/// the list without limit (about 300 KB at most).
+const MAX_ORIGINS_TOTAL: usize = 4096;
 
-/// Origins seen after a pane's list was full, since the last clear.
+/// Origins refused because the list was full, since the last clear.
 static ORIGINS_NOT_RECORDED: AtomicUsize = AtomicUsize::new(0);
 
-static ORIGINS: Mutex<Option<HashMap<PaneKey, BTreeSet<String>>>> = Mutex::new(None);
+static ORIGINS: Mutex<Option<OriginBook>> = Mutex::new(None);
+
+/// What `OriginBook::record` did with a URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// Not an http(s) URL: it has no site data to clear.
+    NoOrigin,
+    /// Listed (now or already), so a clear will reach it.
+    Listed,
+    /// New, and the list is full: it must not load.
+    Full,
+}
+
+/// Which pane loaded which origin. Plain data, so the cap can be tested with a
+/// small one.
+#[derive(Debug)]
+pub struct OriginBook {
+    by_pane: HashMap<PaneKey, BTreeSet<String>>,
+    cap: usize,
+}
+
+impl OriginBook {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            by_pane: HashMap::new(),
+            cap,
+        }
+    }
+
+    fn is_listed(&self, origin: &str) -> bool {
+        self.by_pane.values().any(|set| set.contains(origin))
+    }
+
+    fn distinct(&self) -> usize {
+        self.all().len()
+    }
+
+    /// List `url`'s origin under `key`, unless the list is full and the origin
+    /// is new everywhere.
+    pub fn record(&mut self, key: &str, url: &str) -> Recorded {
+        let Some(origin) = origin_of(url) else {
+            return Recorded::NoOrigin;
+        };
+        if !self.is_listed(&origin) && self.distinct() >= self.cap {
+            return Recorded::Full;
+        }
+        self.by_pane
+            .entry(key.to_owned())
+            .or_default()
+            .insert(origin);
+        Recorded::Listed
+    }
+
+    pub fn for_pane(&self, key: &str) -> Vec<String> {
+        self.by_pane
+            .get(key)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn all(&self) -> Vec<String> {
+        let set: BTreeSet<&String> = self.by_pane.values().flatten().collect();
+        set.into_iter().cloned().collect()
+    }
+
+    pub fn forget_pane(&mut self, key: &str) {
+        self.by_pane.remove(key);
+    }
+
+    pub fn forget(&mut self, cleared: &[String]) {
+        for set in self.by_pane.values_mut() {
+            for origin in cleared {
+                set.remove(origin);
+            }
+        }
+        self.by_pane.retain(|_, set| !set.is_empty());
+    }
+}
+
+fn record(key: &str, url: &str) -> Recorded {
+    let mut book = lock_recover(&ORIGINS);
+    let recorded = book
+        .get_or_insert_with(|| OriginBook::new(MAX_ORIGINS_TOTAL))
+        .record(key, url);
+    if recorded == Recorded::Full {
+        ORIGINS_NOT_RECORDED.fetch_add(1, Ordering::Relaxed);
+    }
+    recorded
+}
 
 /// Whether closing the last open pane clears the site data of every recorded
 /// origin. Switched off while all panes are closed at once (key leave, which has
@@ -103,24 +193,20 @@ pub fn origin_of(url: &str) -> Option<String> {
 }
 
 /// Remember the origin of `url` as one `key`'s pane, or its popup, has loaded.
+/// Called after a load; `may_load` has already listed it before the load began.
 pub fn note_origin(key: &str, url: &str) {
-    let Some(origin) = origin_of(url) else {
-        return;
-    };
-    let mut map = lock_recover(&ORIGINS);
-    let set = map
-        .get_or_insert_with(HashMap::new)
-        .entry(key.to_owned())
-        .or_default();
-    if set.len() < MAX_ORIGINS_PER_PANE {
-        set.insert(origin);
-    } else if !set.contains(&origin) {
-        ORIGINS_NOT_RECORDED.fetch_add(1, Ordering::Relaxed);
-    }
+    let _ = record(key, url);
 }
 
-/// How many origins were seen after a pane's list was full since the last
-/// confirmed clear. Their site data is not cleared individually.
+/// items.id=1025 (M-13): whether a frame of `key`'s pane or popup may start
+/// loading `url`. Lists its origin first, so a clear can reach whatever the
+/// frame stores; refuses only when the origin is new and the list is full.
+pub fn may_load(key: &str, url: &str) -> bool {
+    record(key, url) != Recorded::Full
+}
+
+/// How many loads were refused because the list was full since the last
+/// confirmed clear.
 pub fn origins_not_recorded() -> usize {
     ORIGINS_NOT_RECORDED.load(Ordering::Relaxed)
 }
@@ -129,24 +215,24 @@ pub fn origins_not_recorded() -> usize {
 pub fn origins_for(key: &str) -> Vec<String> {
     lock_recover(&ORIGINS)
         .as_ref()
-        .and_then(|m| m.get(key))
-        .map(|s| s.iter().cloned().collect())
+        .map(|b| b.for_pane(key))
         .unwrap_or_default()
 }
 
 /// Every origin any pane has loaded, deduplicated, in a stable order.
 pub fn all_origins() -> Vec<String> {
-    let map = lock_recover(&ORIGINS);
-    let set: BTreeSet<&String> = map.iter().flat_map(|m| m.values()).flatten().collect();
-    set.into_iter().cloned().collect()
+    lock_recover(&ORIGINS)
+        .as_ref()
+        .map(OriginBook::all)
+        .unwrap_or_default()
 }
 
 /// Forget `key`'s origins. Not called when a pane closes: its site data stays
 /// until a key leaves, and the cleanup then needs the origin.
 #[cfg(test)]
 pub fn forget(key: &str) {
-    if let Some(map) = lock_recover(&ORIGINS).as_mut() {
-        map.remove(key);
+    if let Some(book) = lock_recover(&ORIGINS).as_mut() {
+        book.forget_pane(key);
     }
 }
 
@@ -156,27 +242,84 @@ pub fn forget(key: &str) {
 /// as it is, so the next clear (the last pane closing, or the next key leave)
 /// sends those origins again.
 pub fn forget_origins(cleared: &[String]) {
-    if let Some(map) = lock_recover(&ORIGINS).as_mut() {
-        for set in map.values_mut() {
-            for origin in cleared {
-                set.remove(origin);
-            }
-        }
-        map.retain(|_, set| !set.is_empty());
+    if let Some(book) = lock_recover(&ORIGINS).as_mut() {
+        book.forget(cleared);
     }
     ORIGINS_NOT_RECORDED.store(0, Ordering::Relaxed);
 }
 
-/// Log, without naming any host, that some origins could not be cleared
-/// because they were never recorded.
+/// Log, without naming any host, that loads were refused because the list of
+/// origins to clear was full.
 pub fn warn_if_origins_not_recorded() {
     let missed = origins_not_recorded();
     if missed > 0 {
         log::warn!(
-            "cloud_chat_gpu_pane::site_data: {missed} origin(s) loaded after a pane's list of \
-             {MAX_ORIGINS_PER_PANE} was full are not cleared individually; their site data \
-             stays in the profile until the app exits"
+            "cloud_chat_gpu_pane::site_data: {missed} frame load(s) refused because the list of \
+             {MAX_ORIGINS_TOTAL} origins to clear was full"
         );
+    }
+}
+
+/// How long a new pane's first page waits for site data left from an earlier
+/// session to be cleared. Measured clears answer in milliseconds (items.id=622).
+#[cfg(target_os = "linux")]
+pub const FIRST_LOAD_CLEAR_WAIT: Duration = Duration::from_millis(3000);
+
+/// items.id=1025 (M-13): whether a pane being opened must clear listed site
+/// data before its first page loads. Origins still listed with no other pane
+/// open are left from an earlier session: a key that left with no pane to
+/// clear through, or a last-pane clear that was not answered. A new pane (maybe
+/// for another account) must not load a page over them. With another pane
+/// open, the same account is still using them, so they stay.
+pub fn must_clear_before_first_load(other_panes_open: usize, origins_listed: usize) -> bool {
+    other_panes_open == 0 && origins_listed > 0
+}
+
+/// Where a first-load clear stands.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FirstLoad {
+    Waiting,
+    /// Every call was answered: the page may load. The origins are forgotten.
+    Cleared,
+    /// No answer in time: the page must not load.
+    NotCleared,
+}
+
+/// A clear sent before a new pane's first page load, polled each render tick.
+pub struct FirstLoadClear {
+    origins: Vec<String>,
+    done: oneshot::Receiver<()>,
+    deadline: std::time::Instant,
+}
+
+impl FirstLoadClear {
+    /// Wraps a clear already sent for `origins`, answered through `done`.
+    pub fn new(
+        origins: Vec<String>,
+        done: oneshot::Receiver<()>,
+        deadline: std::time::Instant,
+    ) -> Self {
+        Self {
+            origins,
+            done,
+            deadline,
+        }
+    }
+
+    pub fn poll(&mut self, now: std::time::Instant) -> FirstLoad {
+        match self.done.try_recv() {
+            Ok(()) => {
+                // Only now is it safe to stop remembering them (audit M-13).
+                forget_origins(&self.origins);
+                FirstLoad::Cleared
+            }
+            // The tracker went away without firing: nothing confirmed.
+            Err(oneshot::error::TryRecvError::Closed) => FirstLoad::NotCleared,
+            Err(oneshot::error::TryRecvError::Empty) if now >= self.deadline => {
+                FirstLoad::NotCleared
+            }
+            Err(oneshot::error::TryRecvError::Empty) => FirstLoad::Waiting,
+        }
     }
 }
 
@@ -495,18 +638,192 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_stops_remembering_after_the_cap_and_counts_the_rest() {
-        let key = "site-data-test-cap";
-        forget(key);
-        let before = origins_not_recorded();
-        for i in 0..(MAX_ORIGINS_PER_PANE + 10) {
-            note_origin(key, &format!("https://h{i}.example/"));
+    fn past_the_cap_a_new_origin_is_refused_and_a_listed_one_still_loads() {
+        let mut book = OriginBook::new(3);
+        for i in 0..3 {
+            assert_eq!(
+                book.record("p", &format!("https://h{i}.example/")),
+                Recorded::Listed
+            );
         }
-        // Seeing one already listed again is not a miss.
-        note_origin(key, "https://h0.example/again");
-        assert_eq!(origins_for(key).len(), MAX_ORIGINS_PER_PANE);
-        assert!(origins_not_recorded() >= before + 10);
+        assert_eq!(book.record("p", "https://h3.example/"), Recorded::Full);
+        assert_eq!(
+            book.record("q", "https://h4.example/"),
+            Recorded::Full,
+            "the cap is total"
+        );
+        // Listed already (by any pane): loads, and nothing grows.
+        assert_eq!(
+            book.record("p", "https://h0.example/again"),
+            Recorded::Listed
+        );
+        assert_eq!(book.record("q", "https://h1.example/"), Recorded::Listed);
+        assert_eq!(book.all().len(), 3);
+        assert_eq!(book.record("p", "about:blank"), Recorded::NoOrigin);
+        // A confirmed clear makes room again.
+        book.forget(&["https://h2.example".to_owned()]);
+        assert_eq!(book.record("p", "https://h3.example/"), Recorded::Listed);
+    }
+
+    #[test]
+    fn every_origin_a_page_may_load_is_listed_for_the_clear() {
+        // items.id=1025 (M-13): on 9a9f2b9 origins past 512 per pane loaded and
+        // were never listed, so their site data survived every clear.
+        let key = "site-data-test-past-512";
         forget(key);
+        for i in 0..600 {
+            let url = format!("https://past{i}.example/");
+            assert!(may_load(key, &url), "{url}");
+        }
+        let listed = origins_for(key);
+        assert_eq!(listed.len(), 600, "every origin allowed to load is listed");
+        forget(key);
+    }
+
+    #[test]
+    fn a_new_pane_clears_left_over_site_data_before_its_first_page() {
+        assert!(
+            must_clear_before_first_load(0, 1),
+            "left from an earlier session"
+        );
+        assert!(!must_clear_before_first_load(0, 0), "nothing listed");
+        assert!(
+            !must_clear_before_first_load(1, 5),
+            "another pane is using them"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_load_clear_lets_the_page_load_only_once_answered() {
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_secs(10);
+
+        let (tracker, done) = Tracker::new();
+        tracker.add(1);
+        let mut clear = FirstLoadClear::new(vec![], done, later);
+        tracker.release();
+        assert_eq!(
+            clear.poll(now),
+            FirstLoad::Waiting,
+            "one answer outstanding"
+        );
+        tracker.one_done();
+        assert_eq!(clear.poll(now), FirstLoad::Cleared);
+
+        let (tracker, done) = Tracker::new();
+        tracker.add(1);
+        tracker.release();
+        let mut clear = FirstLoadClear::new(vec![], done, later);
+        assert_eq!(
+            clear.poll(later),
+            FirstLoad::NotCleared,
+            "no answer in time"
+        );
+
+        let (tracker, done) = Tracker::new();
+        let mut clear = FirstLoadClear::new(vec![], done, later);
+        drop(tracker);
+        assert_eq!(
+            clear.poll(now),
+            FirstLoad::NotCleared,
+            "the tracker went away"
+        );
+    }
+
+    #[test]
+    fn a_first_load_clear_forgets_its_origins_only_when_cleared() {
+        let key = "site-data-test-first-load";
+        forget(key);
+        note_origin(key, "https://left-over.example/");
+        let now = std::time::Instant::now();
+        let (tracker, done) = Tracker::new();
+        tracker.add(1);
+        tracker.release();
+        let mut clear =
+            FirstLoadClear::new(vec!["https://left-over.example".to_owned()], done, now);
+        assert_eq!(clear.poll(now), FirstLoad::NotCleared);
+        assert_eq!(
+            origins_for(key).len(),
+            1,
+            "an unanswered clear forgets nothing"
+        );
+
+        let (tracker, done) = Tracker::new();
+        let mut clear = FirstLoadClear::new(
+            vec!["https://left-over.example".to_owned()],
+            done,
+            now + std::time::Duration::from_secs(10),
+        );
+        tracker.release();
+        assert_eq!(clear.poll(now), FirstLoad::Cleared);
+        assert!(origins_for(key).is_empty());
+    }
+
+    #[test]
+    fn every_frame_load_is_checked_against_the_list_before_it_starts() {
+        let render = source("render.rs");
+        let browse = block(
+            &render,
+            "fn on_before_browse(",
+            "
+        fn on_open_urlfrom_tab(",
+        );
+        let check = browse.find("site_data::may_load(").expect(
+            "on_before_browse lets a frame load an origin that cannot be listed for the clear",
+        );
+        let gate = browse
+            .find("if !self.gate_main_frame")
+            .expect("main-frame gate");
+        assert!(
+            check < gate,
+            "the check runs for popups and subframes too, before any early return"
+        );
+    }
+
+    #[test]
+    fn opening_a_pane_does_not_list_its_origin_before_the_load() {
+        // Listed at open, the pane's own address made every first open look
+        // like it had site data left over. may_load lists it as the frame
+        // starts to load.
+        let command = source("../commands/cloud_chat_pane.rs");
+        assert!(!command.contains("site_data::note_origin("));
+    }
+
+    #[test]
+    fn a_new_pane_holds_its_first_page_until_left_over_data_is_cleared() {
+        let host = source("pane_host.rs");
+        let open = block(
+            &host,
+            "    fn open_pane(",
+            "
+    fn close_pane(",
+        );
+        assert!(
+            open.contains("must_clear_before_first_load("),
+            "open_pane loads its first page over site data left from an earlier session"
+        );
+        assert!(open.contains(".hold_first_load()"));
+        assert!(block(
+            &host,
+            "    fn drain_ready_browsers(",
+            "
+    }
+
+",
+        )
+        .contains("self.settle_first_loads()"));
+        let drain = block(
+            &host,
+            "    fn settle_first_loads(",
+            "
+    }
+
+",
+        );
+        assert!(drain.contains("FirstLoadClear::new("));
+        assert!(drain.contains("FirstLoad::Cleared"));
+        assert!(drain.contains(".release_first_load()"));
+        assert!(drain.contains(".drop_first_load()"));
     }
 
     #[test]

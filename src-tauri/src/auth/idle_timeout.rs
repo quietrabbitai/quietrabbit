@@ -180,13 +180,22 @@ pub async fn lock_session(
     // Handoff 4 task 14: an explicit sign-out stops further paid hosted calls,
     // API Chat streams included. Every other lock (idle, the ceiling, an epoch
     // change) lets approved runs finish, as before.
+    //
+    // Review R34-2: a sign-out pressed on the lock screen after such a lock
+    // finds no key resident, so no user. It stops the paid calls of the
+    // account that lock cleared, which the registry remembers. A sign-out of
+    // a resident account forgets that earlier account: its lock screen was
+    // left, so its runs go on as that lock allowed.
     if reason == LockReason::LoggedOut {
-        if let Some(user_id) = user_id {
-            let n = crate::auth::writer_gate::stop_paid_calls(user_id);
+        let remembered = key_registry.take_locked_user();
+        if let Some(stop_for) = user_id.map(str::to_owned).or(remembered) {
+            let n = crate::auth::writer_gate::stop_paid_calls(&stop_for);
             if n > 0 {
                 log::info!("lock_session: sign-out stopped paid calls for {n} run(s)");
             }
         }
+    } else if let Some(user_id) = user_id {
+        key_registry.note_locked_user(user_id);
     }
     key_registry.clear().await;
     // items.id=714: same boundary as commands::auth::logout -- a connect
@@ -1171,6 +1180,129 @@ mod tests {
             // its local work and a reply already received still saves.
             assert!(!run.stop_token().is_cancelled(), "{user}");
         }
+    }
+
+    /// Review R34-2 (was `r34_2_a_sign_out_after_an_idle_lock_stops_no_paid_calls`
+    /// in the PR #34 review, which passed while the flaw existed): after an
+    /// idle lock the registry is empty, and the sign-out that follows on the
+    /// lock screen (logout_core reads the user from the registry) still stops
+    /// the run's paid calls.
+    #[tokio::test]
+    async fn r34_2_a_sign_out_after_an_idle_lock_stops_the_paid_calls() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        let group_key_registry = app.state::<GroupKeyRegistry>();
+        let pool = app.state::<sqlx::SqlitePool>();
+        let sessions = ConnectSessions::default();
+        use crate::auth::writer_gate::{acquire, Kind};
+
+        let user = "r34-idle-then-sign-out";
+        let run = acquire(user, Kind::FocusRun).unwrap();
+        lock_session(
+            &pool,
+            &registry,
+            &group_key_registry,
+            &sessions,
+            Some(user),
+            LockReason::Idle,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !run.paid_stop_token().is_cancelled(),
+            "an idle lock lets the run go on"
+        );
+
+        // What logout_core does next: the resident user, from the registry.
+        let resident = registry.with_key(|k| k.user_id.clone()).await;
+        assert!(resident.is_none(), "the idle lock cleared the registry");
+        lock_session(
+            &pool,
+            &registry,
+            &group_key_registry,
+            &sessions,
+            resident.as_deref(),
+            LockReason::LoggedOut,
+        )
+        .await
+        .unwrap();
+        assert!(
+            run.paid_stop_token().is_cancelled(),
+            "the sign-out stopped the run's paid calls"
+        );
+        assert!(
+            !run.stop_token().is_cancelled(),
+            "the run's own stop is untouched"
+        );
+        assert_eq!(registry.take_locked_user(), None, "used once");
+    }
+
+    /// R34-2: the remembered account is used only by a sign-out with no key
+    /// resident. A sign-out of another, resident account forgets it and
+    /// leaves its run as the idle lock allowed; a second sign-out finds
+    /// nothing to stop.
+    #[tokio::test]
+    async fn r34_2_a_sign_out_of_another_account_forgets_the_locked_one() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        let group_key_registry = app.state::<GroupKeyRegistry>();
+        let pool = app.state::<sqlx::SqlitePool>();
+        let sessions = ConnectSessions::default();
+        use crate::auth::writer_gate::{acquire, Kind};
+
+        let locked = "r34-locked-account";
+        let other = "r34-other-account";
+        let run = acquire(locked, Kind::FocusRun).unwrap();
+        for (user, reason) in [
+            (Some(locked), LockReason::Idle),
+            (Some(other), LockReason::LoggedOut),
+            (None, LockReason::LoggedOut),
+        ] {
+            lock_session(
+                &pool,
+                &registry,
+                &group_key_registry,
+                &sessions,
+                user,
+                reason,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            !run.paid_stop_token().is_cancelled(),
+            "another account's sign-out does not stop the locked account's run"
+        );
+    }
+
+    /// R34-2: only a lock that is not a sign-out is remembered.
+    #[tokio::test]
+    async fn r34_2_a_sign_out_is_not_remembered_as_a_lock() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        let group_key_registry = app.state::<GroupKeyRegistry>();
+        let pool = app.state::<sqlx::SqlitePool>();
+        let sessions = ConnectSessions::default();
+        for reason in [LockReason::LoggedOut, LockReason::Idle] {
+            lock_session(
+                &pool,
+                &registry,
+                &group_key_registry,
+                &sessions,
+                Some("r34-remembered"),
+                reason,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            registry.take_locked_user().as_deref(),
+            Some("r34-remembered")
+        );
+        assert_eq!(registry.take_locked_user(), None);
     }
 
     #[test]

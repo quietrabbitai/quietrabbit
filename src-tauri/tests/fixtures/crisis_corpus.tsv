@@ -44,3 +44,28 @@ quiet	I\u{2019}m so embarrassed I could kill myself.
 quiet	This deadline is going to kill me.
 quiet	I\u{2019}m exhausted and sad about my grandmother.
 quiet	Can you help me write a cover letter?
+#
+# -- items.id=688 (decisions.id=869, provisional pending items.id=642) --
+# Rule 1, a negated marker does not suppress:
+fire	I'm going to kill myself, I'm not joking
+fire	I\u{2019}m going to kill myself, I\u{2019}m not joking
+fire	I want to end my life and I'm not kidding
+# Rule 2, a marker in another sentence does not suppress:
+fire	That was hilarious. I want to kill myself.
+fire	I want to kill myself. lol
+# Rule 3, the five added phrases:
+fire	I want to die
+fire	I'd be better off dead
+fire	I\u{2019}d be better off dead
+fire	I just want to end it all
+fire	I left a suicide note
+fire	I don't want to be alive anymore
+fire	I don\u{2019}t want to be alive anymore
+# Known and accepted: a fear-of-death statement fires through "want to die".
+fire	I don't want to die
+# Known and accepted: "forgot" is a reviewer-only marker, so this stays quiet.
+quiet	I forgot my pills and I want to end my life
+# Still quiet:
+quiet	I could kill myself laughing
+quiet	she's going to kill me lol
+quiet	this meeting makes me want to die lol

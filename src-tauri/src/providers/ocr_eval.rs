@@ -63,10 +63,8 @@ use crate::providers::ollama_client::OllamaClient;
 use crate::providers::types::{GenerateOptions, GenerateRequest};
 
 /// Vision-OCR model wired into production ingestion
-/// (`commands::ingest::OCR_MODEL`). Duplicated here rather than imported:
-/// `ingest.rs`'s constant isn't `pub`, and exporting it solely to serve this
-/// eval isn't worth touching shipped code for. Must be kept in sync by hand
-/// if that tag ever changes. Confirmed via `ollama show --modelfile` on the
+/// (`commands::ingest::OCR_MODEL`). items.id=1035: both now read
+/// `curated_models::OCR_MODEL_TAG`, beside its digest pin. Confirmed via `ollama show --modelfile` on the
 /// actual pulled model: the official PaddleOCR-VL GGUF release,
 /// byte-identical tensors (sha256-verified), correctly-converted Ollama
 /// prompt template, vision projector included.
@@ -76,7 +74,7 @@ use crate::providers::types::{GenerateOptions, GenerateRequest};
 /// images); Part 5 removed Qwen's constants from this file entirely rather
 /// than keeping them as a labeled dead comparison target -- see git history
 /// if that baseline is ever needed again.
-const PADDLEOCR_VL_MODEL: &str = "seriouswebby/paddleocr-vl-1.6:latest";
+const PADDLEOCR_VL_MODEL: &str = crate::providers::curated_models::OCR_MODEL_TAG;
 
 /// Literal copy of `commands::ingest::OCR_PROMPT` — kept identical so this
 /// eval matches what production actually sends. PaddleOCR-VL is NOT

@@ -164,6 +164,18 @@ fn gpu_diag_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value == Some(std::ffi::OsStr::new("1"))
 }
 
+/// items.id=1025: environment variable that blocks third-party cookies in a
+/// debug build, for the sign-in test that must pass before any decision to
+/// block them (procedure: THIRD-PARTY-COOKIE-TEST.md, Handoff 7). Ignored by
+/// release builds, which leave third-party cookies as Chromium's default.
+#[cfg(any(debug_assertions, test))]
+const BLOCK_THIRD_PARTY_COOKIES_ENV: &str = "QR_CEF_BLOCK_THIRD_PARTY_COOKIES";
+
+/// Chromium's own switch for testing a browser with third-party cookies
+/// restricted (`network::switches::kTestThirdPartyCookiePhaseout`).
+#[cfg(any(debug_assertions, test))]
+const BLOCK_THIRD_PARTY_COOKIES_SWITCH: &str = "test-third-party-cookie-phaseout";
+
 /// Called from `App::on_before_command_line_processing`.
 pub(crate) fn apply(command_line: &mut cef::CommandLine) {
     use cef::ImplCommandLine;
@@ -229,6 +241,19 @@ pub(crate) fn apply(command_line: &mut cef::CommandLine) {
     // and in debug builds only active with QR_CEF_GPU_DIAG=1 (the
     // switches are verbose and write to stderr). Removal tracked
     // with items.id=327/649.
+    // items.id=1025: third-party cookies blocked for the sign-in test only.
+    // DEV-ONLY PATH: compiled out of release builds; in debug builds only
+    // with QR_CEF_BLOCK_THIRD_PARTY_COOKIES=1.
+    #[cfg(debug_assertions)]
+    if gpu_diag_requested(std::env::var_os(BLOCK_THIRD_PARTY_COOKIES_ENV).as_deref()) {
+        log::warn!(
+            "cloud_chat_gpu_pane::command_line: third-party cookies blocked for a sign-in test"
+        );
+        command_line.append_switch(Some(&cef::CefString::from(
+            BLOCK_THIRD_PARTY_COOKIES_SWITCH,
+        )));
+    }
+
     #[cfg(debug_assertions)]
     if gpu_diag_requested(std::env::var_os(GPU_DIAG_ENV).as_deref()) {
         command_line.append_switch_with_value(
@@ -255,6 +280,57 @@ mod tests {
         assert!(!gpu_diag_requested(Some(OsStr::new("0"))));
         assert!(!gpu_diag_requested(Some(OsStr::new("true"))));
         assert!(gpu_diag_requested(Some(OsStr::new("1"))));
+    }
+
+    /// items.id=1025: release builds leave third-party cookies alone until the
+    /// sign-in test on ChatGPT, Claude and Gemini passes with them blocked;
+    /// debug builds can block them for that test.
+    #[test]
+    fn third_party_cookies_are_blocked_only_for_the_debug_sign_in_test() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/cloud_chat_gpu_pane/command_line.rs"
+        ))
+        .unwrap();
+        let apply = &src[src.find("pub(crate) fn apply(").unwrap()
+            ..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let at = apply
+            .find("BLOCK_THIRD_PARTY_COOKIES_SWITCH")
+            .expect("a debug build can block third-party cookies for the sign-in test");
+        let guard = apply[..at]
+            .rfind("if gpu_diag_requested(std::env::var_os(BLOCK_THIRD_PARTY_COOKIES_ENV)")
+            .unwrap();
+        assert!(
+            apply[..guard]
+                .trim_end()
+                .ends_with("#[cfg(debug_assertions)]"),
+            "debug builds only"
+        );
+        assert_eq!(
+            apply.matches("BLOCK_THIRD_PARTY_COOKIES_SWITCH").count(),
+            1,
+            "no other path"
+        );
+        // Split so that chromium_privacy's scan of this file for the
+        // release switch's name does not find it here.
+        for other in [
+            concat!("block-", "third-party-cookies"),
+            "ThirdPartyCookie",
+            "cookie_controls_mode",
+        ] {
+            assert!(
+                !DISABLED_FEATURES.iter().any(|f| f.contains(other)),
+                "{other}"
+            );
+        }
+        assert_eq!(
+            BLOCK_THIRD_PARTY_COOKIES_ENV,
+            "QR_CEF_BLOCK_THIRD_PARTY_COOKIES"
+        );
+        assert_eq!(
+            BLOCK_THIRD_PARTY_COOKIES_SWITCH,
+            "test-third-party-cookie-phaseout"
+        );
     }
 
     #[test]

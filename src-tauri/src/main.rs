@@ -498,6 +498,7 @@ async fn async_main() {
                                     tokio::runtime::Handle::current().block_on(
                                         quietrabbit_lib::provider_catalog::flow::reconcile_after_migration(
                                             &reconcile_pool,
+                                            quietrabbit_lib::provider_catalog::verify::TRUSTED_PUBLIC_KEYS,
                                             chrono::Local::now().date_naive(),
                                         ),
                                     )

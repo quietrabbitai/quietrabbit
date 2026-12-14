@@ -468,6 +468,8 @@ mod tests {
             doc,
             sha256: "0".repeat(64),
             body: text,
+            manifest_text: String::new(),
+            signature_text: String::new(),
         }
     }
 

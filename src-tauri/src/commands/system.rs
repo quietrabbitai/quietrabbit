@@ -2,7 +2,7 @@
 //
 // Group 12 — System.
 // Commands: get_health, get_capability_profile, get_hardware_profile,
-// get_provider_recommendation.
+// get_provider_recommendation, release_primary_selection.
 //
 // get_health: checks Ollama availability and returns provider health status.
 //   ollama_source: "system" | "sidecar" | "unavailable" — written during app
@@ -347,6 +347,22 @@ pub async fn get_provider_recommendation(
 // field) plus this function. Harness mirrors qr_hosted.rs's own test module
 // (setup/mock_app_with_registry/populate_registry) -- same real
 // SQLCipher-file-backed integration_keys.db, same reasoning for why.
+// ---------------------------------------------------------------------------
+// release_primary_selection
+// ---------------------------------------------------------------------------
+
+/// items.id=1035 (M-15): gives up the Linux PRIMARY selection if this app
+/// holds it. Called by the frontend for a selection in the chat transcript
+/// (see primary_selection.rs). Takes nothing, returns nothing and reads no
+/// user data. Does nothing on other platforms.
+// Not `async`: a synchronous command runs on the main thread, which GTK needs.
+#[tauri::command]
+#[specta::specta]
+pub fn release_primary_selection() {
+    #[cfg(target_os = "linux")]
+    crate::primary_selection::release(&crate::primary_selection::GtkPrimary);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

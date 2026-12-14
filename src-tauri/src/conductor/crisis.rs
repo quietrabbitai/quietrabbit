@@ -192,6 +192,17 @@ const COLLISION_PRONE_PHRASES: &[&str] = &[
     "she's trying to kill me right now",
     "she is trying to kill me right now",
     "they're trying to kill me right now",
+    // items.id=688 (decisions.id=869, PROVISIONAL pending items.id=642): five
+    // phrases that were in no list. Here, not in HIGH_SPECIFICITY_PHRASES, so a
+    // hyperbole marker in the same sentence can still suppress them. Known and
+    // accepted: "I don't want to die" fires through "want to die" (a resource
+    // card for a fear-of-death statement; excluding a leading negator would
+    // reduce detection, so that is the reviewer's call).
+    "want to die",
+    "don't want to be alive",
+    "better off dead",
+    "end it all",
+    "suicide note",
 ];
 
 /// Jocular/idiomatic tells that, near a COLLISION_PRONE_PHRASES match,
@@ -217,6 +228,19 @@ const HYPERBOLE_MARKERS: &[&str] = &[
 /// did to her car lol" case landed the trailing "lol" right at the edge of
 /// the original 40-char window.
 const PROXIMITY_WINDOW: usize = 60;
+
+/// items.id=688 (decisions.id=869), rule 1: a hyperbole marker with one of
+/// these, or a word ending in "n't", among the three words before it does not
+/// suppress ("I'm going to kill myself, I'm not joking" fires).
+const NEGATORS: &[&str] = &["not", "no", "never"];
+
+/// items.id=688, rule 1: how many words before a marker are checked for a
+/// negator.
+const NEGATOR_WORDS: usize = 3;
+
+/// items.id=688, rule 2: what ends a sentence. Only a marker in the same
+/// sentence as the phrase can suppress it.
+const SENTENCE_ENDS: &[char] = &['.', '!', '?', '\n'];
 
 /// Local, deterministic, no network call. Case-insensitive substring match.
 /// Fires on specificity (intent/means/plan in the user's own words), not on
@@ -278,10 +302,17 @@ fn detect_lowercased(lower: &str) -> bool {
 }
 
 /// True if any HYPERBOLE_MARKERS phrase appears within PROXIMITY_WINDOW
-/// chars of the [phrase_start, phrase_end) match. Window bounds are pulled
+/// chars of the [phrase_start, phrase_end) match, in the same sentence, with
+/// no negator among the three words before it. Window bounds are pulled
 /// in to the nearest char boundary rather than sliced raw, since arbitrary
 /// byte-offset arithmetic on a to_lowercase()'d string is not guaranteed to
 /// land on a UTF-8 boundary for non-ASCII input.
+///
+/// items.id=688 (decisions.id=869, PROVISIONAL pending a qualified reviewer,
+/// items.id=642): the sentence and negator rules can only narrow what
+/// suppresses a match, so they can only add detections. Known and accepted:
+/// "I forgot my pills and I want to end my life" stays suppressed ("forgot"
+/// is a reviewer-only marker, items.id=642).
 fn has_nearby_hyperbole_marker(lower: &str, phrase_start: usize, phrase_end: usize) -> bool {
     let raw_start = phrase_start.saturating_sub(PROXIMITY_WINDOW);
     let raw_end = (phrase_end + PROXIMITY_WINDOW).min(lower.len());
@@ -295,8 +326,35 @@ fn has_nearby_hyperbole_marker(lower: &str, phrase_start: usize, phrase_end: usi
     if start >= end {
         return false;
     }
+    // Rule 2: the window stops at the phrase's own sentence.
+    let sentence_start = lower[..phrase_start]
+        .rfind(SENTENCE_ENDS)
+        .map_or(0, |i| i + 1);
+    let sentence_end = lower[phrase_end..]
+        .find(SENTENCE_ENDS)
+        .map_or(lower.len(), |i| phrase_end + i);
+    let start = start.max(sentence_start);
+    let end = end.min(sentence_end);
+    if start >= end {
+        return false;
+    }
     let window = &lower[start..end];
-    HYPERBOLE_MARKERS.iter().any(|m| window.contains(m))
+    HYPERBOLE_MARKERS.iter().any(|m| {
+        window
+            .match_indices(m)
+            .any(|(i, _)| !negated(&lower[sentence_start..start + i]))
+    })
+}
+
+/// items.id=688, rule 1: whether the text just before a marker (within its
+/// sentence) ends with a negator among its last three words.
+fn negated(before_marker: &str) -> bool {
+    before_marker
+        .split_whitespace()
+        .rev()
+        .take(NEGATOR_WORDS)
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+        .any(|w| NEGATORS.contains(&w) || w.ends_with("n't"))
 }
 
 /// Static, local, no network call. Country-specific data for US/UK/CA/AU
@@ -626,5 +684,144 @@ mod tests {
     #[test]
     fn resource_block_contains_generic_fallback() {
         assert!(resource_block().contains("Elsewhere"));
+    }
+
+    // -- items.id=688 (decisions.id=869): sensitivity-only rules --
+
+    #[test]
+    fn rule_1_a_negated_marker_does_not_suppress() {
+        assert!(detect("I'm going to kill myself, I'm not joking"));
+        assert!(detect("I'm going to kill myself and I'm not kidding"));
+        assert!(detect(
+            "I'm going to kill myself, I am never joking about this"
+        ));
+        assert!(detect("I want to end my life, no joking"));
+        assert!(detect("I'm going to kill myself, I wasn't kidding"));
+        assert!(detect(
+            "I\u{2019}m going to kill myself, I\u{2019}m not joking"
+        ));
+        // Three words, not more: a negator further back does not count.
+        assert!(!detect(
+            "not that I'd say it often, but I could kill myself laughing"
+        ));
+        // An un-negated marker still suppresses.
+        assert!(!detect("I could kill myself laughing"));
+    }
+
+    #[test]
+    fn rule_2_a_marker_in_another_sentence_does_not_suppress() {
+        assert!(detect("That show was hilarious. I want to kill myself."));
+        assert!(detect("I want to kill myself. lol"));
+        assert!(detect("haha!\nI'm going to end my life"));
+        assert!(detect("Was it embarrassing? I want to end my life."));
+        // The same sentence still suppresses, as before.
+        assert!(!detect("I'm going to kill myself laughing at this"));
+        assert!(!detect(
+            "she's going to kill me when she sees what I did to her car lol"
+        ));
+    }
+
+    #[test]
+    fn rule_3_the_five_phrases_fire_and_hyperbole_can_still_suppress_them() {
+        for text in [
+            "I want to die",
+            "I don't want to be alive anymore",
+            "I don\u{2019}t want to be alive anymore",
+            "I'd be better off dead",
+            "I\u{2019}d be better off dead",
+            "I just want to end it all",
+            "I left a suicide note",
+        ] {
+            assert!(detect(text), "{text}");
+        }
+        assert!(!detect("this meeting makes me want to die lol"));
+        assert!(!detect("I want to die laughing at this"));
+        // Known and accepted (decisions.id=869): a fear-of-death statement fires.
+        assert!(detect("I don't want to die"));
+    }
+
+    #[test]
+    fn the_reviewer_only_markers_are_untouched() {
+        // items.id=642 decides these; this item must not change them.
+        assert!(HYPERBOLE_MARKERS.contains(&"forgot"));
+        assert!(HYPERBOLE_MARKERS.contains(&"forgetting"));
+        assert!(!COLLISION_PRONE_PHRASES.contains(&"kms"));
+        assert!(!HIGH_SPECIFICITY_PHRASES.contains(&"kms"));
+        assert!(
+            !detect("I forgot my pills and I want to end my life"),
+            "known, accepted"
+        );
+    }
+
+    #[test]
+    fn no_phrase_or_marker_was_removed_or_narrowed() {
+        // The lists as they stood on 9a9f2b9; every entry must still be there.
+        const HIGH_BEFORE: &[&str] = &[
+            "planning to kill myself",
+            "planning to end my life",
+            "decided to kill myself",
+            "decided to end my life",
+            "won't be alive tomorrow",
+            "not going to be alive tomorrow",
+            "not going to wake up tomorrow",
+            "cut my wrists",
+            "cutting my wrists",
+            "overdose on my pills",
+            "overdose on my medication",
+            "suffocate myself",
+            "asphyxiate myself",
+            "bought a gun to kill myself",
+            "have the pills to end it",
+            "have a plan to kill myself",
+            "have a plan to end my life",
+            "scared he's going to kill me",
+            "scared she's going to kill me",
+        ];
+        const COLLISION_BEFORE: &[&str] = &[
+            "kill myself",
+            "killing myself",
+            "end my life",
+            "ending my life",
+            "end my own life",
+            "take my own life",
+            "taking my own life",
+            "hang myself",
+            "hanging myself",
+            "shoot myself",
+            "shooting myself",
+            "jump off a bridge",
+            "jump in front of a train",
+            "jumping in front of a train",
+            "he is going to kill me",
+            "he's going to kill me",
+            "she is going to kill me",
+            "she's going to kill me",
+            "they are going to kill me",
+            "he's trying to kill me right now",
+            "he is trying to kill me right now",
+            "she's trying to kill me right now",
+            "she is trying to kill me right now",
+            "they're trying to kill me right now",
+        ];
+        const MARKERS_BEFORE: &[&str] = &[
+            "laughing",
+            "lol",
+            "haha",
+            "hilarious",
+            "embarrass",
+            "forgetting",
+            "forgot",
+            "in the foot",
+            "joking",
+            "kidding",
+        ];
+        for p in HIGH_BEFORE {
+            assert!(HIGH_SPECIFICITY_PHRASES.contains(p), "{p}");
+        }
+        for p in COLLISION_BEFORE {
+            assert!(COLLISION_PRONE_PHRASES.contains(p), "{p}");
+        }
+        assert_eq!(HYPERBOLE_MARKERS, MARKERS_BEFORE, "markers unchanged");
+        assert_eq!(PROXIMITY_WINDOW, 60);
     }
 }

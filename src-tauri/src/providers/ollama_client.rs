@@ -79,6 +79,19 @@ pub const FIRST_OUTPUT_WAIT: Duration = Duration::from_secs(900);
 /// taken to have stopped (NET-3). There is no limit on the whole reply.
 pub const STALL_WAIT: Duration = Duration::from_secs(60);
 
+/// Review R34-3: the most reply text a streamed local reply may put together,
+/// the same as a hosted reply's cap (hosted_client MAX_RESPONSE_BYTES). There
+/// is still no time limit on the whole reply (NET-3); this bounds its memory.
+pub const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Review R34-3: the longest one NDJSON line of a streamed local reply may
+/// be. Above the hosted per-event cap (256 KiB) on purpose: `/api/generate`'s
+/// final line carries the `context` token list, which grows with `num_ctx`.
+pub const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// What a local reply past [`MAX_REPLY_BYTES`] or [`MAX_LINE_BYTES`] ends with.
+const REPLY_TOO_LONG: &str = "The local AI's reply grew too long, so it was stopped.";
+
 const CONTEXT_WARNING_THRESHOLD_DEFAULT: f64 = 0.75;
 const CONTEXT_HARD_LIMIT_DEFAULT: f64 = 0.95;
 
@@ -210,6 +223,67 @@ pub(crate) fn trusted_base_url() -> Option<String> {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// items.id=1035 (M-6): the digest pin
+// ---------------------------------------------------------------------------
+
+/// What `/api/tags` says about one pinned model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinCheck {
+    /// Installed, and its digest is the pinned one.
+    Matches,
+    /// QR has no pin for this tag, so it must not run it.
+    NotPinned,
+    /// Ollama does not list the tag.
+    NotInstalled,
+    /// Installed under a digest other than the pinned one (shown in the log).
+    Mismatch(String),
+    /// `/api/tags` could not be read.
+    Unreadable,
+}
+
+/// Test seam: the check runs in production always. In tests it runs only
+/// while a [`DigestCheckGuard`] is held, because the loopback test servers
+/// answer requests in order and would otherwise all need an `/api/tags`
+/// answer first. Tests that hold the guard hold `test_support::ENV_MUTEX`.
+#[cfg(test)]
+static DIGEST_CHECK_IN_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the digest check on for one test.
+#[cfg(test)]
+pub(crate) struct DigestCheckGuard;
+
+#[cfg(test)]
+impl DigestCheckGuard {
+    pub(crate) fn on() -> Self {
+        DIGEST_CHECK_IN_TESTS.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DigestCheckGuard {
+    fn drop(&mut self) {
+        DIGEST_CHECK_IN_TESTS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn digest_check_on() -> bool {
+    #[cfg(test)]
+    {
+        DIGEST_CHECK_IN_TESTS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// The plain-language refusal when a local model is not the checked one.
+const MODEL_NOT_VERIFIED: &str = "This AI model on your computer isn't the version Quiet \
+    Rabbit checked, so it wasn't used.";
 
 // ---------------------------------------------------------------------------
 // Client
@@ -367,6 +441,7 @@ impl OllamaClient {
                     .to_owned(),
             });
         };
+        self.require_pinned_model(&base, &request.model_id).await?;
 
         let options = request.options.clone().unwrap_or(GenerateOptions {
             temperature: 0.5,
@@ -421,7 +496,11 @@ impl OllamaClient {
     /// Sends one inference request asking for a streamed reply and puts its
     /// NDJSON lines together (NET-3). `text_of` picks a line's text. Waits up
     /// to `first_output_wait` for the headers and the first line, then up to
-    /// `stall_wait` for each further piece; no limit on the whole reply.
+    /// `stall_wait` for each further piece; no time limit on the whole reply.
+    /// Its size is capped (R34-3): one line at [`MAX_LINE_BYTES`], the reply
+    /// text at [`MAX_REPLY_BYTES`]. Past either cap the read stops with
+    /// `OllamaInvalidRequest`: the step stops with that message, with no retry
+    /// and no offer of an external service.
     ///
     /// Once the reply has started, any failure (a stall, an `{"error": ...}`
     /// line, a broken body, a body that ends before its `done` line) is
@@ -442,6 +521,9 @@ impl OllamaClient {
         };
         let unexpected = || ConductorError::OllamaGeneration {
             plain_language: msg.unexpected.to_owned(),
+        };
+        let too_long = || ConductorError::OllamaInvalidRequest {
+            plain_language: REPLY_TOO_LONG.to_owned(),
         };
 
         let send = self.client.post(url).json(payload).send();
@@ -499,6 +581,9 @@ impl OllamaClient {
             };
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                if pos > MAX_LINE_BYTES {
+                    return Err(too_long());
+                }
                 let line: Vec<u8> = buf.drain(..=pos).collect();
                 match reply.take_line(&line, text_of) {
                     Line::Blank => {}
@@ -508,6 +593,13 @@ impl OllamaClient {
                     }
                     Line::Failed => return Err(if started { stalled() } else { unexpected() }),
                 }
+                if reply.content.len() > MAX_REPLY_BYTES {
+                    return Err(too_long());
+                }
+            }
+            // A line still without its newline may not grow past the cap.
+            if buf.len() > MAX_LINE_BYTES {
+                return Err(too_long());
             }
         }
         // The body ended. Its last line may lack the newline.
@@ -534,8 +626,10 @@ impl OllamaClient {
     /// `_task_type` is required for oracle signature parity — it is used by
     /// routing and evaluation layers but is NOT part of the Ollama chat payload.
     ///
-    /// `num_predict` is intentionally excluded from the chat payload per the
-    /// Python oracle spec (`chat()` constructs only temperature/top_p/num_ctx).
+    /// Review R34-3: `num_predict` is sent, as `generate()` sends it, so a
+    /// model that never stops is cut at the output budget (an answer cut there
+    /// is Truncated, NET-9). The Python oracle's `chat()` left it out; with no
+    /// total time limit since NET-3, that left only the context window.
     ///
     /// Python oracle: `chat()`
     pub async fn chat(
@@ -553,17 +647,15 @@ impl OllamaClient {
                 plain_language: "The local AI isn't responding. Please try again.".to_owned(),
             });
         };
+        self.require_pinned_model(&base, model).await?;
 
         let opts = options.unwrap_or(GenerateOptions {
             temperature: 0.5,
             top_p: 0.90,
             num_ctx: 2048,
-            // num_predict is oracle default but NOT serialized in chat payload.
-            // Set to oracle default so the struct is valid; excluded from JSON below.
             num_predict: 2048,
         });
 
-        // num_predict intentionally excluded from options block per Python oracle.
         let payload = serde_json::json!({
             "model": model,
             "messages": messages.iter().map(|m| serde_json::json!({
@@ -575,6 +667,7 @@ impl OllamaClient {
                 "temperature": opts.temperature,
                 "top_p": opts.top_p,
                 "num_ctx": opts.num_ctx,
+                "num_predict": opts.num_predict,
             }
         });
 
@@ -762,20 +855,108 @@ impl OllamaClient {
     /// the model as a whole via `/api/tags`.
     pub async fn get_model_digest(&self, tag: &str) -> Option<String> {
         let base = trusted_base_url()?;
+        self.installed_digest(&base, tag).await.ok().flatten()
+    }
 
+    /// `Ok(Some(digest))` when `/api/tags` lists exactly `tag`, `Ok(None)`
+    /// when it does not, `Err(())` when the list could not be read.
+    async fn installed_digest(&self, base: &str, tag: &str) -> Result<Option<String>, ()> {
         let url = format!("{base}/api/tags");
-        let resp = self.health_client.get(&url).send().await.ok()?;
+        let resp = self.health_client.get(&url).send().await.map_err(|_| ())?;
         if !resp.status().is_success() {
-            return None;
+            return Err(());
         }
-        let data: Value = resp.json().await.ok()?;
-        data.get("models")?
-            .as_array()?
+        let data: Value = resp.json().await.map_err(|_| ())?;
+        let models = data.get("models").and_then(Value::as_array).ok_or(())?;
+        Ok(models
             .iter()
             .find(|m| m.get("name").and_then(|n| n.as_str()) == Some(tag))
             .and_then(|m| m.get("digest"))
             .and_then(|d| d.as_str())
-            .map(str::to_owned)
+            .map(str::to_owned))
+    }
+
+    /// items.id=1035 (M-6): whether the installed `tag` has its pinned
+    /// manifest digest, read from the sidecar at `base` now.
+    pub async fn check_pinned_digest(&self, base: &str, tag: &str) -> PinCheck {
+        if crate::providers::curated_models::pinned_digest(tag).is_none() {
+            return PinCheck::NotPinned;
+        }
+        match self.installed_digest(base, tag).await {
+            Err(()) => PinCheck::Unreadable,
+            Ok(None) => PinCheck::NotInstalled,
+            Ok(Some(d)) if crate::providers::curated_models::digest_matches_pin(tag, &d) => {
+                PinCheck::Matches
+            }
+            Ok(Some(d)) => PinCheck::Mismatch(d),
+        }
+    }
+
+    /// items.id=1035 (M-6): after a pull, the pulled model must have its
+    /// pinned digest. Returns the digest to record. A different digest deletes
+    /// the pulled copy (best effort); any other outcome keeps it. Either way
+    /// the pull fails closed.
+    pub async fn verify_pulled_model(&self, tag: &str) -> Result<Option<String>, OllamaModelError> {
+        if !digest_check_on() {
+            return Ok(self.get_model_digest(tag).await);
+        }
+        let Some(base) = trusted_base_url() else {
+            return Err(OllamaModelError::SidecarUntrusted);
+        };
+        match self.check_pinned_digest(&base, tag).await {
+            PinCheck::Matches => {
+                Ok(crate::providers::curated_models::pinned_digest(tag).map(str::to_owned))
+            }
+            PinCheck::Mismatch(found) => {
+                log::warn!(
+                    "ollama_client: pulled '{tag}' has digest {found}, not the pinned one; \
+                     removing it (items.id=1035)"
+                );
+                if let Err(e) = self.delete_model(tag).await {
+                    log::warn!("ollama_client: could not remove '{tag}' after the check: {e}");
+                }
+                Err(OllamaModelError::DigestMismatch)
+            }
+            other => {
+                log::warn!(
+                    "ollama_client: pulled '{tag}' could not be checked ({other:?}); the install \
+                     fails and the copy is kept (items.id=1035)"
+                );
+                Err(OllamaModelError::ModelListUnreadable)
+            }
+        }
+    }
+
+    /// Refuses, before any inference call, a model QR has no pin for or one
+    /// whose installed digest is not the pinned one (fail closed).
+    async fn require_pinned_model(&self, base: &str, tag: &str) -> Result<(), ConductorError> {
+        if !digest_check_on() {
+            return Ok(());
+        }
+        match self.check_pinned_digest(base, tag).await {
+            PinCheck::Matches => Ok(()),
+            PinCheck::NotInstalled => Err(ConductorError::OllamaModelMissing {
+                plain_language: "Quiet Rabbit's local models aren't installed yet.".to_owned(),
+            }),
+            PinCheck::Unreadable => Err(ConductorError::OllamaUnavailable {
+                plain_language: "The local AI isn't responding. Please try again.".to_owned(),
+            }),
+            PinCheck::NotPinned => {
+                log::warn!("ollama_client: refusing '{tag}': no digest pin (items.id=1035)");
+                Err(ConductorError::OllamaInvalidRequest {
+                    plain_language: MODEL_NOT_VERIFIED.to_owned(),
+                })
+            }
+            PinCheck::Mismatch(found) => {
+                log::warn!(
+                    "ollama_client: refusing '{tag}': installed digest {found} is not the pinned \
+                     one (items.id=1035)"
+                );
+                Err(ConductorError::OllamaInvalidRequest {
+                    plain_language: MODEL_NOT_VERIFIED.to_owned(),
+                })
+            }
+        }
     }
 
     /// Delete a locally installed model via `/api/delete`.
@@ -957,6 +1138,16 @@ pub enum OllamaModelError {
     /// (decisions.id=840: only curated models, only from registry.ollama.ai).
     #[error("that model is not in Quiet Rabbit's curated list; refusing to pull it")]
     ModelNotCurated,
+    /// items.id=1035 (M-6): after a pull, the model Ollama lists does not
+    /// have its pinned manifest digest. The pulled copy is removed.
+    #[error("The downloaded model wasn't the version Quiet Rabbit checked, so it was removed.")]
+    DigestMismatch,
+    /// items.id=1035 (M-6): after a pull, the pulled model could not be
+    /// checked: the model list could not be read, or does not show it. The
+    /// install fails; nothing is removed, and `require_pinned_model` still
+    /// refuses the model until its digest matches.
+    #[error("The local AI isn't responding. Please try again.")]
+    ModelListUnreadable,
 }
 
 /// The plain-language messages of one inference call's errors.
@@ -1340,6 +1531,145 @@ mod tests {
         assert_eq!(reply.output_token_count, 2);
     }
 
+    // -- items.id=1035 (M-6): the digest pin --------------------------------
+
+    fn tags_listing(tag: &str, digest: &str) -> Canned {
+        Canned::json(
+            200,
+            &serde_json::json!({"models": [{"name": tag, "model": tag, "digest": digest}]})
+                .to_string(),
+        )
+    }
+
+    fn pinned_request(tag: &str) -> GenerateRequest {
+        GenerateRequest {
+            model_id: tag.to_owned(),
+            ..generate_request()
+        }
+    }
+
+    fn a_reply() -> Canned {
+        ndjson(vec![line(serde_json::json!({
+            "model": "llama3.2:3b", "response": "ok", "done": true,
+            "prompt_eval_count": 1, "eval_count": 1
+        }))])
+    }
+
+    /// The model runs only when `/api/tags` shows its pinned digest, and the
+    /// check is made before the inference request.
+    #[tokio::test]
+    async fn generate_and_chat_run_a_model_with_its_pinned_digest() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _check = DigestCheckGuard::on();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let pin = crate::providers::curated_models::pinned_digest("llama3.2:3b").unwrap();
+        let server = LoopbackServer::start(vec![
+            tags_listing("llama3.2:3b", pin),
+            a_reply(),
+            tags_listing("llama3.2:3b", &format!("sha256:{pin}")),
+            ndjson(vec![line(serde_json::json!({
+                "model": "llama3.2:3b", "message": {"role": "assistant", "content": "ok"},
+                "done": true
+            }))]),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let client = OllamaClient::new();
+        let generated = client.generate(&pinned_request("llama3.2:3b")).await;
+        let chatted = client
+            .chat(
+                &[ChatMessage {
+                    role: crate::providers::types::ChatRole::User,
+                    content: "hi".to_owned(),
+                }],
+                "llama3.2:3b",
+                "generic",
+                None,
+            )
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(generated.expect("pinned model runs").content, "ok");
+        assert_eq!(chatted.expect("pinned model runs").content, "ok");
+        let paths: Vec<String> = server.captured().into_iter().map(|c| c.path).collect();
+        assert_eq!(
+            paths,
+            ["/api/tags", "/api/generate", "/api/tags", "/api/chat"]
+        );
+    }
+
+    /// Fail closed: a different digest, a model Ollama does not list, a tag
+    /// with no pin and an unreadable list all refuse, and no inference
+    /// request is made.
+    #[tokio::test]
+    async fn generate_refuses_a_model_without_its_pinned_digest() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _check = DigestCheckGuard::on();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let other = "0".repeat(64);
+        let ocr_pin = crate::providers::curated_models::pinned_digest(
+            crate::providers::curated_models::OCR_MODEL_TAG,
+        )
+        .unwrap();
+        let cases: Vec<(&str, Canned, &str)> = vec![
+            (
+                "llama3.2:3b",
+                tags_listing("llama3.2:3b", &other),
+                "invalid",
+            ),
+            // The OCR model's pin does not open a chat model.
+            (
+                "llama3.1:8b",
+                tags_listing("llama3.1:8b", ocr_pin),
+                "invalid",
+            ),
+            (
+                "llama3.2:3b",
+                tags_listing("llama3.1:8b", &other),
+                "missing",
+            ),
+            ("llama3.2:3b", Canned::json(500, "{}"), "unavailable"),
+            (
+                "llama3.2:3b",
+                Canned::json(200, "{\"nope\": 1}"),
+                "unavailable",
+            ),
+        ];
+        for (tag, tags, want) in cases {
+            let server = LoopbackServer::start(vec![tags, a_reply()]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let got = OllamaClient::new().generate(&pinned_request(tag)).await;
+            let kind = match got {
+                Err(ConductorError::OllamaInvalidRequest { plain_language }) => {
+                    assert_eq!(plain_language, MODEL_NOT_VERIFIED);
+                    "invalid"
+                }
+                Err(ConductorError::OllamaModelMissing { .. }) => "missing",
+                Err(ConductorError::OllamaUnavailable { .. }) => "unavailable",
+                other => panic!("{tag}: expected a refusal, got {other:?}"),
+            };
+            assert_eq!(kind, want, "{tag}");
+            let paths: Vec<String> = server.captured().into_iter().map(|c| c.path).collect();
+            assert_eq!(paths, ["/api/tags"], "{tag}: no inference request");
+        }
+
+        // No pin at all: refused before any request.
+        let server = LoopbackServer::start(vec![a_reply()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let got = OllamaClient::new()
+            .generate(&pinned_request("llama3.2:1b"))
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+        assert!(
+            matches!(got, Err(ConductorError::OllamaInvalidRequest { .. })),
+            "{got:?}"
+        );
+        assert!(
+            server.captured().is_empty(),
+            "nothing is asked of the sidecar"
+        );
+    }
+
     /// NET-3: the same for `/api/chat`, whose lines carry `message.content`.
     #[tokio::test]
     async fn chat_asks_for_a_streamed_reply_and_reads_its_lines() {
@@ -1370,6 +1700,136 @@ mod tests {
         let reply = got.expect("a streamed reply");
         assert_eq!(reply.content, "Hello");
         assert_eq!(reply.output_token_count, 2);
+    }
+
+    /// Review R34-3 (was `r34_3_a_streamed_local_reply_has_no_size_limit` in
+    /// the PR #34 review, which passed while the flaw existed): a streamed
+    /// local reply past MAX_REPLY_BYTES is stopped, not accepted whole, and
+    /// is never retried.
+    #[tokio::test]
+    async fn r34_3_a_streamed_local_reply_past_the_size_cap_is_stopped() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let piece = "x".repeat(1024 * 1024);
+        let mut steps = Vec::new();
+        for _ in 0..9 {
+            steps.push(line(
+                serde_json::json!({"model": "local-model", "response": piece, "done": false}),
+            ));
+        }
+        steps.push(line(
+            serde_json::json!({"model": "local-model", "response": "", "done": true, "eval_count": 9}),
+        ));
+        let server = LoopbackServer::start(vec![ndjson(steps)]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::new().generate(&generate_request()).await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        match got {
+            // Not OllamaTimeout: that one is replaced by the "stopped
+            // responding" text where an external service can be offered.
+            Err(ConductorError::OllamaInvalidRequest { plain_language }) => {
+                assert_eq!(plain_language, REPLY_TOO_LONG);
+            }
+            other => panic!(
+                "a 9 MiB local reply must be stopped: {:?}",
+                other.map(|r| r.content.len())
+            ),
+        }
+    }
+
+    /// R34-3: one line longer than MAX_LINE_BYTES is stopped while it is
+    /// still arriving, with or without its newline.
+    #[tokio::test]
+    async fn r34_3_a_local_reply_line_past_the_line_cap_is_stopped() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let long = "y".repeat(MAX_LINE_BYTES + 1);
+        for steps in [
+            vec![StreamStep::Chunk(long.clone().into_bytes())],
+            vec![StreamStep::Chunk(format!("{long}\n").into_bytes())],
+        ] {
+            let server = LoopbackServer::start(vec![ndjson(steps)]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let got = OllamaClient::new().generate(&generate_request()).await;
+            assert!(
+                matches!(&got, Err(ConductorError::OllamaInvalidRequest { plain_language }) if plain_language == REPLY_TOO_LONG),
+                "{:?}",
+                got.map(|r| r.content.len())
+            );
+        }
+        crate::ollama_sidecar::force_trust_for_test(false);
+    }
+
+    /// R34-3: a reply just under both caps is read whole, final line included.
+    #[tokio::test]
+    async fn r34_3_a_large_reply_under_the_caps_is_read_whole() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let piece = "z".repeat(1024 * 1024);
+        let mut steps = Vec::new();
+        for _ in 0..7 {
+            steps.push(line(
+                serde_json::json!({"model": "local-model", "response": piece, "done": false}),
+            ));
+        }
+        steps.push(line(
+            serde_json::json!({"model": "local-model", "response": "", "done": true,
+                                            "context": vec![1u32; 100_000], "eval_count": 7}),
+        ));
+        let server = LoopbackServer::start(vec![ndjson(steps)]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let got = OllamaClient::new().generate(&generate_request()).await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+        assert_eq!(got.expect("under the caps").content.len(), 7 * 1024 * 1024);
+    }
+
+    /// R34-3: chat() sends an output budget, like generate(): the caller's
+    /// num_predict, else 2048.
+    #[tokio::test]
+    async fn r34_3_chat_sends_num_predict() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let done = || {
+            ndjson(vec![line(serde_json::json!({"model": "local-model",
+                "message": {"role": "assistant", "content": "ok"}, "done": true}))])
+        };
+        let server = LoopbackServer::start(vec![done(), done()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let messages = [ChatMessage {
+            role: crate::providers::types::ChatRole::User,
+            content: "hi".to_owned(),
+        }];
+        let client = OllamaClient::new();
+        client
+            .chat(&messages, "local-model", "generic", None)
+            .await
+            .expect("first");
+        client
+            .chat(
+                &messages,
+                "local-model",
+                "generic",
+                Some(GenerateOptions {
+                    temperature: 0.2,
+                    top_p: 0.9,
+                    num_ctx: 4096,
+                    num_predict: 300,
+                }),
+            )
+            .await
+            .expect("second");
+        crate::ollama_sidecar::force_trust_for_test(false);
+        let sent = server.captured();
+        assert_eq!(
+            sent[0].json()["options"]["num_predict"],
+            serde_json::json!(2048)
+        );
+        assert_eq!(
+            sent[1].json()["options"]["num_predict"],
+            serde_json::json!(300)
+        );
     }
 
     /// Stacking guard (handoff 3, task 8): NET-9 must survive NET-3's

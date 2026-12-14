@@ -43,8 +43,11 @@
 // source-scan test pins that no log macro in this file takes text.
 //
 // HOSTILE INPUT: bounded in time and size. Headers wait, gap between chunks,
-// total duration, wire bytes, accumulated text, one event and one line all
-// have caps (StreamLimits, sse.rs); nothing here panics on any byte stream.
+// wire bytes, accumulated text, one event and one line all have caps
+// (StreamLimits, sse.rs); nothing here panics on any byte stream. There is no
+// limit on the whole call (items.id=1034 U1, review R34-1, Jason's ruling of
+// 2026-12-13): a reply that is still arriving is never cut, only a stall ends
+// it. The user's stop ends any call.
 
 use std::time::{Duration, Instant};
 
@@ -74,9 +77,9 @@ pub struct StreamLimits {
     /// Wait for the response headers.
     pub headers_timeout: Duration,
     /// Longest gap between received chunks (a keepalive comment counts).
+    /// The only time limit once the headers are in: there is no limit on
+    /// the whole call (R34-1).
     pub idle_timeout: Duration,
-    /// Longest the whole call may take, headers to the last byte.
-    pub total_timeout: Duration,
     /// Cap on one SSE line, and on one event's data plus name.
     pub max_event_bytes: usize,
 }
@@ -86,7 +89,6 @@ impl Default for StreamLimits {
         Self {
             headers_timeout: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(60),
-            total_timeout: Duration::from_secs(600),
             max_event_bytes: MAX_EVENT_BYTES,
         }
     }
@@ -681,7 +683,9 @@ impl HostedClient {
                     &url,
                     headers,
                     Some(body),
-                    Some(limits.total_timeout),
+                    // R34-1: no whole-request timeout. reqwest's would also
+                    // cover the body and cut a reply still being written.
+                    None,
                 ),
             ) => Some(r),
         };

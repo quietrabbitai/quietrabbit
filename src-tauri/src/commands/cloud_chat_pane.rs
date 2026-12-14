@@ -76,7 +76,6 @@ use crate::cloud_chat_gpu_pane::bootstrap::{cef_available, ensure_cef_available}
 use crate::cloud_chat_gpu_pane::lock_recover;
 use crate::cloud_chat_gpu_pane::pane_host::{self, PaneCommand};
 use crate::cloud_chat_gpu_pane::session_hygiene::{self, JarGuard};
-use crate::cloud_chat_gpu_pane::site_data;
 use crate::cloud_chat_gpu_pane::PaneKey;
 use crate::persistence::cloud_chat_cookie_store::{self, StoredCookie};
 use crate::persistence::provider_store;
@@ -897,7 +896,6 @@ pub async fn open_cloud_chat_panes(
         // items.id=622: remembered for the periodic cookie snapshot and for
         // clearing this provider's site data when the pane goes.
         session_hygiene::note_open(&provider_id);
-        site_data::note_origin(&provider_id, &launch_url);
         app_handle
             .run_on_main_thread(move || {
                 pane_host::dispatch(PaneCommand::Open {

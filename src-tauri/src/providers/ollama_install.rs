@@ -145,11 +145,17 @@ pub async fn run_install<R: tauri::Runtime>(
         }
     }
 
-    // Re-query /api/tags for the model's own reported digest rather than
-    // trusting any digest seen mid-stream (see get_model_digest's doc
-    // comment) -- None is acceptable here, this column is bug-report/
-    // support tracing only, never read by routing logic.
-    let digest = client.get_model_digest(local_model_tag).await;
+    // items.id=1035 (M-6): re-query /api/tags for the model's own digest
+    // (not one seen mid-stream, see get_model_digest's doc comment) and
+    // require the pinned one. Anything else removes the pulled copy and
+    // fails the install closed.
+    let digest = match client.verify_pulled_model(local_model_tag).await {
+        Ok(digest) => digest,
+        Err(e) => {
+            emit_failed(handle, task_id, &e);
+            return Err(e.into());
+        }
+    };
     if let Err(e) =
         provider_store::set_local_model_installed(pool, provider_id, digest.as_deref()).await
     {
@@ -409,6 +415,112 @@ mod tests {
         );
         drop(events_guard);
         assert_failed_feed_after_pull(&events, &err);
+    }
+
+    /// items.id=1035 (M-6): a pulled model whose digest is not the pinned one
+    /// is removed and the install fails closed, before anything is recorded.
+    #[tokio::test]
+    async fn a_pull_with_the_wrong_digest_is_removed_and_fails() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::set(true);
+        let _check = crate::providers::ollama_client::DigestCheckGuard::on();
+        let tag = CURATED_LOCAL_MODEL_TAGS[0];
+        let tags = serde_json::json!({"models": [{"name": tag, "digest": "0".repeat(64)}]});
+        let server = LoopbackServer::start(vec![
+            Canned::json(200, "{\"status\":\"success\"}\n"),
+            Canned::json(200, &tags.to_string()),
+            Canned::json(200, "{}"),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+        let app = tauri::test::mock_app();
+        let events = collect_events(&app);
+        let pool = memory_pool().await;
+        // Closed: any attempt to record the install would fail differently.
+        pool.close().await;
+
+        let err = run(&app, &pool, tag).await.unwrap_err();
+        assert!(
+            matches!(err, InstallError::Ollama(OllamaModelError::DigestMismatch)),
+            "{err:?}"
+        );
+        let sent: Vec<(String, String)> = server
+            .captured()
+            .into_iter()
+            .map(|c| (c.method, c.path))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("POST".to_owned(), "/api/pull".to_owned()),
+                ("GET".to_owned(), "/api/tags".to_owned()),
+                ("DELETE".to_owned(), "/api/delete".to_owned()),
+            ]
+        );
+        assert_failed_feed_after_pull(&events, &err);
+    }
+
+    /// Only a real digest mismatch removes the pulled model: when the list
+    /// cannot be read, or does not show the model, the install fails closed
+    /// and nothing is deleted or recorded.
+    #[tokio::test]
+    async fn a_pull_that_cannot_be_checked_fails_and_keeps_the_model() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::set(true);
+        let _check = crate::providers::ollama_client::DigestCheckGuard::on();
+        let tag = CURATED_LOCAL_MODEL_TAGS[0];
+        for (case, tags) in [
+            ("unreadable", Canned::json(500, "{}")),
+            ("not listed", Canned::json(200, "{\"models\": []}")),
+        ] {
+            let server = LoopbackServer::start(vec![
+                Canned::json(200, "{\"status\":\"success\"}\n"),
+                tags,
+                Canned::json(200, "{}"),
+            ]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+            let app = tauri::test::mock_app();
+            let events = collect_events(&app);
+            let pool = memory_pool().await;
+            // Closed: any attempt to record the install would fail differently.
+            pool.close().await;
+
+            let err = run(&app, &pool, tag).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    InstallError::Ollama(OllamaModelError::ModelListUnreadable)
+                ),
+                "{case}: {err:?}"
+            );
+            let paths: Vec<String> = server.captured().into_iter().map(|c| c.path).collect();
+            assert_eq!(paths, ["/api/pull", "/api/tags"], "{case}: nothing deleted");
+            assert_failed_feed_after_pull(&events, &err);
+        }
+    }
+
+    /// With the pinned digest the install goes on to record it (the closed
+    /// pool then fails the write, which shows the check passed).
+    #[tokio::test]
+    async fn a_pull_with_the_pinned_digest_goes_on_to_record_it() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::set(true);
+        let _check = crate::providers::ollama_client::DigestCheckGuard::on();
+        let tag = CURATED_LOCAL_MODEL_TAGS[0];
+        let pin = crate::providers::curated_models::pinned_digest(tag).unwrap();
+        let tags = serde_json::json!({"models": [{"name": tag, "digest": pin}]});
+        let server = LoopbackServer::start(vec![
+            Canned::json(200, "{\"status\":\"success\"}\n"),
+            Canned::json(200, &tags.to_string()),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+        let app = tauri::test::mock_app();
+        let _events = collect_events(&app);
+        let pool = memory_pool().await;
+        pool.close().await;
+
+        let err = run(&app, &pool, tag).await.unwrap_err();
+        assert!(matches!(err, InstallError::Store(_)), "{err:?}");
+        assert_eq!(server.captured().len(), 2, "no delete");
     }
 
     /// Like `assert_failed_feed`, for a pull that streamed first: the feed may

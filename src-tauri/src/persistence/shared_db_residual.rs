@@ -298,6 +298,10 @@ pub const RESIDUAL_SHARED_SCHEMA: &[ResidualTable] = &[
             "undo",
             "applied_at",
             "rolled_back_at",
+            // items.id=1035 (M-5): the published, signed manifest and its
+            // signature, identical for every install that applied the catalog.
+            "manifest",
+            "signature",
         ],
     },
     ResidualTable {

@@ -1,0 +1,21 @@
+---
+paths:
+  - "frontend/src/chat/transcriptSelection.ts"
+  - "frontend/src/chat/transcriptDragOut.test.ts"
+  - "frontend/src/chat/ChatPane.tsx"
+  - "src-tauri/src/primary_selection.rs"
+---
+
+## Transcript text and the Linux PRIMARY selection (items.id=1035, M-15)
+- Selecting text offers it to other apps through PRIMARY (middle-click paste) with no copy event, so the
+  copy review never sees it. ChatPane reports every selection that intersects the transcript list (the
+  copy review's own test) to release_primary_selection, which clears PRIMARY only when a window of this
+  app owns it.
+- Transcript only, never the whole app (Jason): releasing PRIMARY makes WebKitGTK drop the selection in
+  a text box. Text typed in a box stays on PRIMARY.
+- Ownership: gdk selection_owner_get returns a foreign window for another app's selection on X11 and
+  none for it on Wayland. The GDK owner-change event carries no owner on Wayland, so do not guard on it.
+- The release comes after the selection is made. Seen on KDE Wayland: Klipper did not record the
+  transcript selection. Under XWayland the emptied PRIMARY was filled again with the clipboard's own
+  content (not the selection).
+- release_primary_selection is a sync command (GTK main thread) with no session check.

@@ -65,7 +65,6 @@ fn limits() -> StreamLimits {
     StreamLimits {
         headers_timeout: Duration::from_secs(5),
         idle_timeout: Duration::from_secs(5),
-        total_timeout: Duration::from_secs(20),
         max_event_bytes: MAX_EVENT_BYTES,
     }
 }
@@ -607,20 +606,49 @@ async fn chat_stream_idle_timeout_before_any_text_is_not_resent() {
     assert!(matches!(err_of(&a), ProviderError::NotResent { .. }));
 }
 
+/// R34-1 (items.id=1034 U1, Jason's ruling of 2026-12-13): no limit on the
+/// whole streamed call. A reply still being written, no gap longer than
+/// 100 ms, runs well past what the idle wait would allow in total and is
+/// kept whole. On 9a9f2b9 it was cut at StreamLimits.total_timeout.
 #[tokio::test]
-async fn chat_stream_total_deadline_stops_a_keepalive_that_never_ends() {
-    let server = LoopbackServer::start(vec![Canned::sse(vec![StreamStep::Hold(
-        Duration::from_secs(20),
-    )])]);
+async fn chat_stream_a_reply_still_being_written_is_never_cut() {
+    let mut steps = Vec::new();
+    for _ in 0..15 {
+        steps.push(StreamStep::Chunk(chat_delta("word ")));
+        steps.push(StreamStep::Pause(Duration::from_millis(100)));
+    }
+    steps.push(StreamStep::Chunk(chat_finish("stop")));
+    steps.push(StreamStep::Chunk(done()));
+    let server = LoopbackServer::start(vec![Canned::sse(steps)]);
     let c = client().with_stream_limits(StreamLimits {
-        total_timeout: Duration::from_millis(400),
+        idle_timeout: Duration::from_millis(400),
         ..limits()
     });
     let started = Instant::now();
     let a = run(&c, &chat_route(&server.base()), &Rec::default()).await;
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(matches!(err_of(&a), ProviderError::NotResent { .. }));
-    assert!(a.attempt.reached_provider);
+    assert!(started.elapsed() > Duration::from_millis(1000));
+    let out = a.attempt.result.as_ref().expect("the reply was never cut");
+    assert_eq!(out.response.content, "word ".repeat(15));
+}
+
+/// R34-1: the streamed request sets no whole-request timeout (reqwest's
+/// would also cover the body).
+#[test]
+fn the_streamed_request_has_no_whole_call_timeout() {
+    let src = include_str!("hosted_stream.rs");
+    let prod = src.split("#[cfg(test)]").next().unwrap();
+    assert!(!prod.contains("total_timeout"));
+    let call = prod
+        .split("self.send_raw(")
+        .nth(1)
+        .and_then(|rest| rest.split("=> Some(r)").next())
+        .expect("the streamed call goes through send_raw");
+    let args: Vec<&str> = call
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect();
+    assert_eq!(args.get(4), Some(&"None,"), "{args:?}");
 }
 
 #[tokio::test]
