@@ -2,7 +2,11 @@
 //! code, with no window and no account, so process ownership can be checked on
 //! a real machine. Never shipped; no test runs it.
 //!
-//!   cargo run --example ollama_probe -- <resource_dir> <scratch_data_dir> [model...]
+//!   cargo build --example ollama_probe
+//!   target/debug/examples/ollama_probe <resource_dir> <scratch_data_dir> [model...]
+//!
+//! Run the built exe itself, not `cargo run`: cargo holds a job object of its
+//! own, which would change what the probe shows about process ownership.
 //!
 //! `<resource_dir>` holds `ollama/` as staged by `scripts/ollama/stage_ollama.py`
 //! (`src-tauri/resources`). The data directory must be a scratch one. Each

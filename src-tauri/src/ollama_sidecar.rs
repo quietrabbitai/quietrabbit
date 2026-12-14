@@ -529,7 +529,7 @@ impl OllamaSidecar {
             } else {
                 log::warn!(
                     "ollama_sidecar: {} sidecar process(es) survived stop (leader reaped: \
-                     {reaped}) -- keeping the record so the next start can reclaim them",
+                     {reaped}) -- keeping the record so the next start can look at it again",
                     outcome.survivors
                 );
             }
@@ -571,7 +571,7 @@ impl OllamaSidecar {
                     } else {
                         log::warn!(
                             "ollama_sidecar: {} runner process(es) of the exited sidecar \
-                             survived -- keeping the record so the next start can reclaim them",
+                             survived -- keeping the record so the next start can look at it again",
                             outcome.survivors
                         );
                     }
@@ -1275,7 +1275,15 @@ mod tests {
                     ("OLLAMA_HOST".to_owned(), format!("127.0.0.1:{port}")),
                     ("OLLAMA_MODELS".to_owned(), "/data/ollama_models".to_owned()),
                     ("OLLAMA_NO_CLOUD".to_owned(), "1".to_owned()),
-                    ("HOME".to_owned(), "/data/ollama_home".to_owned()),
+                    // Built with `join`, so the separator is the platform's:
+                    // `/data\ollama_home` on Windows, `/data/ollama_home` elsewhere.
+                    (
+                        "HOME".to_owned(),
+                        Path::new("/data")
+                            .join("ollama_home")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
                 ]
             );
         }
