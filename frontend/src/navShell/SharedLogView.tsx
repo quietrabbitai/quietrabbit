@@ -40,6 +40,7 @@ import {
   tagLabel,
   type T,
 } from './sharedLogFormat'
+import { scopedReads } from '../lib/reads'
 import { ClearConsentHistoryDialog } from './ClearConsentHistoryDialog'
 import './SharedLogView.css'
 
@@ -70,6 +71,10 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
   const [clearError, setClearError] = useState<string | null>(null)
   // Bumped after a purge so the summary is read again.
   const [reloadKey, setReloadKey] = useState(0)
+  // One read per open group and filter (handoff 4 task 16, FE-1).
+  const [groupReads] = useState(scopedReads)
+  // Bumped after Clear history forgets what was read, so open groups load again.
+  const [loadRound, setLoadRound] = useState(0)
   // Minutes east of UTC, so a day is the user's own calendar day.
   const offset = useMemo(() => -new Date().getTimezoneOffset(), [])
   const filterSig = `${windowSel}|${focusFilter ?? ''}|${providerFilter ?? ''}`
@@ -94,27 +99,33 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
     setItems({})
   }, [filterSig])
 
-  // Load the items of every open group that has none yet.
+  // Load the items of every open group not yet read for this Persona and
+  // filter (FE-1: the effect used to depend on `items`, so setting 'loading'
+  // re-ran it and its cleanup dropped the only answer). Each group is read
+  // once per scope; a new scope (the filter effect above clears `items`)
+  // drops answers still in flight and reads the open groups again.
   useEffect(() => {
-    let cancelled = false
+    const scope = `${personaId}|${filterSig}|${offset}`
     for (const key of openGroups) {
-      if (items[key] !== undefined) continue
+      const read = groupReads.claim(scope, key)
+      if (read === null) continue
       const [day, focusId] = key.split('|')
       setItems((prev) => ({ ...prev, [key]: 'loading' }))
       commands
         .getSharedLogGroupItems(personaId, day, focusId, offset, providerFilter)
         .then((result) => {
-          if (cancelled) return
+          if (read.stale) return
           setItems((prev) => ({
             ...prev,
             [key]: result.status === 'ok' ? result.data : 'error',
           }))
         })
     }
-    return () => {
-      cancelled = true
-    }
-  }, [openGroups, items, personaId, offset, providerFilter])
+  }, [openGroups, groupReads, loadRound, personaId, filterSig, offset, providerFilter])
+
+  // Gone: drop answers still in flight and forget what was read, so a remount
+  // (React's development double run included) reads again.
+  useEffect(() => () => groupReads.reset(), [groupReads])
 
   function toggle(set: Set<string>, key: string, apply: (s: Set<string>) => void) {
     const next = new Set(set)
@@ -131,7 +142,9 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
       if (result.status === 'ok') {
         setClearOpen(false)
         setManageOpen(false)
+        groupReads.reset()
         setItems({})
+        setLoadRound((round) => round + 1)
         setReloadKey((k) => k + 1)
       } else {
         setClearError(
