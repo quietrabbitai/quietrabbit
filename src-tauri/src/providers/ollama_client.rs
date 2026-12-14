@@ -269,8 +269,8 @@ fn digest_check_on() -> bool {
 }
 
 /// The plain-language refusal when a local model is not the checked one.
-const MODEL_NOT_VERIFIED: &str = "This local model isn't the version Quiet Rabbit checked, so \
-    it won't be used. Remove it and install it again.";
+const MODEL_NOT_VERIFIED: &str = "This AI model on your computer isn't the version Quiet \
+    Rabbit checked, so it wasn't used.";
 
 // ---------------------------------------------------------------------------
 // Client
@@ -863,8 +863,9 @@ impl OllamaClient {
     }
 
     /// items.id=1035 (M-6): after a pull, the pulled model must have its
-    /// pinned digest. Returns the digest to record. On anything else the
-    /// pulled copy is deleted (best effort) and the pull fails closed.
+    /// pinned digest. Returns the digest to record. A different digest deletes
+    /// the pulled copy (best effort); any other outcome keeps it. Either way
+    /// the pull fails closed.
     pub async fn verify_pulled_model(&self, tag: &str) -> Result<Option<String>, OllamaModelError> {
         if !digest_check_on() {
             return Ok(self.get_model_digest(tag).await);
@@ -876,15 +877,22 @@ impl OllamaClient {
             PinCheck::Matches => {
                 Ok(crate::providers::curated_models::pinned_digest(tag).map(str::to_owned))
             }
-            other => {
+            PinCheck::Mismatch(found) => {
                 log::warn!(
-                    "ollama_client: pulled '{tag}' failed its digest check ({other:?}); \
+                    "ollama_client: pulled '{tag}' has digest {found}, not the pinned one; \
                      removing it (items.id=1035)"
                 );
                 if let Err(e) = self.delete_model(tag).await {
                     log::warn!("ollama_client: could not remove '{tag}' after the check: {e}");
                 }
                 Err(OllamaModelError::DigestMismatch)
+            }
+            other => {
+                log::warn!(
+                    "ollama_client: pulled '{tag}' could not be checked ({other:?}); the install \
+                     fails and the copy is kept (items.id=1035)"
+                );
+                Err(OllamaModelError::ModelListUnreadable)
             }
         }
     }
@@ -1101,10 +1109,15 @@ pub enum OllamaModelError {
     #[error("that model is not in Quiet Rabbit's curated list; refusing to pull it")]
     ModelNotCurated,
     /// items.id=1035 (M-6): after a pull, the model Ollama lists does not
-    /// have its pinned manifest digest (or is missing, or the list could not
-    /// be read). The pulled copy is removed.
-    #[error("the downloaded model is not the version Quiet Rabbit checked, so it was removed")]
+    /// have its pinned manifest digest. The pulled copy is removed.
+    #[error("The downloaded model wasn't the version Quiet Rabbit checked, so it was removed.")]
     DigestMismatch,
+    /// items.id=1035 (M-6): after a pull, the pulled model could not be
+    /// checked: the model list could not be read, or does not show it. The
+    /// install fails; nothing is removed, and `require_pinned_model` still
+    /// refuses the model until its digest matches.
+    #[error("The local AI isn't responding. Please try again.")]
+    ModelListUnreadable,
 }
 
 /// The plain-language messages of one inference call's errors.

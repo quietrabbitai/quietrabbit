@@ -459,6 +459,45 @@ mod tests {
         assert_failed_feed_after_pull(&events, &err);
     }
 
+    /// Only a real digest mismatch removes the pulled model: when the list
+    /// cannot be read, or does not show the model, the install fails closed
+    /// and nothing is deleted or recorded.
+    #[tokio::test]
+    async fn a_pull_that_cannot_be_checked_fails_and_keeps_the_model() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::set(true);
+        let _check = crate::providers::ollama_client::DigestCheckGuard::on();
+        let tag = CURATED_LOCAL_MODEL_TAGS[0];
+        for (case, tags) in [
+            ("unreadable", Canned::json(500, "{}")),
+            ("not listed", Canned::json(200, "{\"models\": []}")),
+        ] {
+            let server = LoopbackServer::start(vec![
+                Canned::json(200, "{\"status\":\"success\"}\n"),
+                tags,
+                Canned::json(200, "{}"),
+            ]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+            let app = tauri::test::mock_app();
+            let events = collect_events(&app);
+            let pool = memory_pool().await;
+            // Closed: any attempt to record the install would fail differently.
+            pool.close().await;
+
+            let err = run(&app, &pool, tag).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    InstallError::Ollama(OllamaModelError::ModelListUnreadable)
+                ),
+                "{case}: {err:?}"
+            );
+            let paths: Vec<String> = server.captured().into_iter().map(|c| c.path).collect();
+            assert_eq!(paths, ["/api/pull", "/api/tags"], "{case}: nothing deleted");
+            assert_failed_feed_after_pull(&events, &err);
+        }
+    }
+
     /// With the pinned digest the install goes on to record it (the closed
     /// pool then fails the write, which shows the check passed).
     #[tokio::test]
