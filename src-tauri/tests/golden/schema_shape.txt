@@ -702,6 +702,7 @@ TABLE group_keys
   group_key_hex TEXT notnull=1 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
   group_display_name TEXT notnull=1 pk=0 default=Some("''")
+  pending_group_key_hex TEXT notnull=0 pk=0 default=None
 TABLE migration_lock
   id INTEGER notnull=0 pk=1 default=None
   locked_at TEXT notnull=0 pk=0 default=None

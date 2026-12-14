@@ -357,6 +357,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/personal_012.sql"),
     },
     SchemaFile {
+        prefix: "personal",
+        version: 13,
+        sql: include_str!("../../schema/personal_013.sql"),
+    },
+    SchemaFile {
         prefix: "plan_state",
         version: 1,
         sql: include_str!("../../schema/plan_state_001.sql"),
@@ -4078,8 +4083,8 @@ mod tests {
 
         assert_eq!(
             result.expect("migration must apply cleanly to a real encrypted file"),
-            12,
-            "personal_001 through personal_012 must all apply in one pass"
+            13,
+            "personal_001 through personal_013 must all apply in one pass"
         );
 
         let mut conn = open_verify_conn(
@@ -4152,7 +4157,7 @@ mod tests {
             std::env::remove_var("QR_DATA_ROOT");
         }
 
-        assert_eq!(first.expect("first migration must succeed"), 12);
+        assert_eq!(first.expect("first migration must succeed"), 13);
         assert_eq!(
             second.expect("second migration on an already-migrated real file must not error"),
             0,
@@ -4995,7 +5000,7 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            12
+            13
         );
 
         sqlx::query("DROP TABLE persona_floor_consent")
@@ -5012,9 +5017,10 @@ mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
+        drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (9, 10, 11, 12)")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (9, 10, 11, 12, 13)")
             .execute(&mut conn)
             .await
             .unwrap();
@@ -5028,7 +5034,7 @@ mod tests {
 
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            4
+            5
         );
         let name: (String,) =
             sqlx::query_as("SELECT group_display_name FROM group_keys WHERE group_id = 'g-1'")
@@ -5063,21 +5069,22 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            12
+            13
         );
         sqlx::query("DROP TABLE consent_audit_records")
             .execute(&mut conn)
             .await
             .unwrap();
+        drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (10, 11, 12)")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (10, 11, 12, 13)")
             .execute(&mut conn)
             .await
             .unwrap();
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            3
+            4
         );
         // The table is there, takes a row, and has the index.
         sqlx::query(
@@ -5111,16 +5118,17 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            12
+            13
         );
+        drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version = 12")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (12, 13)")
             .execute(&mut conn)
             .await
             .unwrap();
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            1
+            2
         );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fact_disclosure_policy")
             .fetch_one(&mut conn)
@@ -5146,6 +5154,55 @@ mod tests {
             0,
             "a second run is a no-op"
         );
+    }
+
+    /// items.id=635: personal_013.sql is additive, so it reaches a database at
+    /// 012 and every existing group key comes out with no pending key. A
+    /// second run is a no-op.
+    #[tokio::test]
+    async fn personal_013_applies_on_top_of_a_personal_012_database_with_no_pending_keys() {
+        let mut conn = make_test_conn().await;
+        assert_eq!(
+            run_migrations(&mut conn, "personal", None).await.unwrap(),
+            13
+        );
+        drop_personal_013(&mut conn).await;
+        sqlx::query("DELETE FROM schema_version WHERE version = 13")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO group_keys (group_id, group_key_hex, created_at) \
+             VALUES ('g-1', 'aa', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            run_migrations(&mut conn, "personal", None).await.unwrap(),
+            1
+        );
+        let pending: Option<String> = sqlx::query_scalar(
+            "SELECT pending_group_key_hex FROM group_keys WHERE group_id = 'g-1'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(pending, None);
+        assert_eq!(
+            run_migrations(&mut conn, "personal", None).await.unwrap(),
+            0,
+            "a second run is a no-op"
+        );
+    }
+
+    /// Undo personal_013.sql's column, so a test can rebuild a database as it
+    /// stood at 012.
+    async fn drop_personal_013(conn: &mut SqliteConnection) {
+        sqlx::query("ALTER TABLE group_keys DROP COLUMN pending_group_key_hex")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 
     /// Undo personal_012.sql's table, so a test can rebuild a database as it
@@ -5178,11 +5235,12 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            12
+            13
         );
+        drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (11, 12)")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (11, 12, 13)")
             .execute(&mut conn)
             .await
             .unwrap();
@@ -5196,7 +5254,7 @@ mod tests {
 
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            2
+            3
         );
         let owner: Option<String> =
             sqlx::query_scalar("SELECT owner_focus FROM entities WHERE id = 'e-old'")
@@ -5691,8 +5749,8 @@ mod tests {
         }
 
         assert_eq!(
-            first.expect("first migration, which applies all 12 real versions, must succeed"),
-            12,
+            first.expect("first migration, which applies all 13 real versions, must succeed"),
+            13,
             "a brand-new personal.db must apply every real migration version on first open"
         );
         assert!(

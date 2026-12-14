@@ -60,12 +60,10 @@ use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
 use crate::auth::lockout::{self, LockKey};
-use crate::auth::registry::{
-    key_hex, GroupKeyRegistry, KeyRegistry, UnlockedGroupKey, UnlockedKey,
-};
+use crate::auth::registry::{key_hex, GroupKeyRegistry, KeyRegistry, UnlockedKey};
 use crate::auth::sharing_keypair;
 use crate::auth::user_store;
-use crate::persistence::{group_key_store, persona_store};
+use crate::persistence::persona_store;
 
 // ---------------------------------------------------------------------------
 // IPC types
@@ -696,23 +694,6 @@ async fn establish_account_dbs(
     Ok(())
 }
 
-/// Decode a stored group_key_hex value into raw key bytes, or None if it's
-/// malformed (odd length, non-hex characters, or the wrong decoded length).
-/// Local to this module, matching this codebase's established convention of
-/// duplicating this small hex-decode loop per module rather than factoring
-/// out a shared utility (existing independent copies: auth/sharing_keypair.rs,
-/// auth/group_invitations.rs, auth/group_membership.rs, auth/user_store.rs).
-fn hex_decode_group_key(s: &str) -> Option<[u8; kdf::MASTER_KEY_LEN]> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes: Option<Vec<u8>> = (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect();
-    bytes?.try_into().ok()
-}
-
 pub(crate) async fn finish_login(
     user_id: &str,
     data_key: [u8; kdf::MASTER_KEY_LEN],
@@ -972,36 +953,22 @@ async fn install_session(
     let personal_key_hex = key_hex(&data_key);
     if let Some(personas) = &personas {
         for persona_id in personas {
-            match group_key_store::list_group_keys(user_id, persona_id, &personal_key_hex).await {
-                Ok(rows) => {
-                    for row in rows {
-                        let Some(group_key) = hex_decode_group_key(&row.group_key_hex) else {
-                            log::warn!(
-                                "finish_login: malformed group_key_hex for persona={} \
-                                 group={} -- skipping this row",
-                                persona_id,
-                                row.group_id
-                            );
-                            continue;
-                        };
-                        group_key_registry
-                            .replace(
-                                persona_id,
-                                &row.group_id,
-                                UnlockedGroupKey {
-                                    group_id: row.group_id.clone(),
-                                    group_key,
-                                    unlocked_at: now.to_owned(),
-                                },
-                            )
-                            .await;
-                    }
-                }
-                Err(e) => log::warn!(
+            // items.id=635: also settles a group-key rotation that a stop
+            // left half done, by opening each such group.db.
+            if let Err(e) = crate::auth::group_membership::rehydrate_group_keys(
+                user_id,
+                persona_id,
+                &personal_key_hex,
+                group_key_registry,
+                now,
+            )
+            .await
+            {
+                log::warn!(
                     "finish_login: couldn't read group_keys for persona={}: {e} -- \
                      skipping this persona",
                     persona_id
-                ),
+                );
             }
         }
     }
@@ -1373,6 +1340,8 @@ pub async fn get_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::registry::UnlockedGroupKey;
+    use crate::persistence::group_key_store;
     use tauri::Manager;
 
     // Shared across every test module that mutates QR_DATA_ROOT (items.id=
