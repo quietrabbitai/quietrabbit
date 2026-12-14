@@ -42,7 +42,8 @@ use std::time::Duration;
 use tauri::{Listener, Manager};
 
 use crate::commands::cloud_chat_pane::{
-    set_active_pane, set_pane_layout, PaneLayoutEntry, PaneLayoutState, PaneRectFraction,
+    set_active_pane_unguarded, set_pane_layout_unguarded, PaneLayoutEntry, PaneLayoutState,
+    PaneRectFraction,
 };
 
 pub(crate) const OPEN_PANE_FLAG: &str = "--qr-rig-open-pane";
@@ -236,7 +237,7 @@ pub fn spawn(app: &tauri::AppHandle, open_pane_count: Arc<AtomicUsize>, opts: Ri
 /// Does what the frontend does to change which pane is on screen: activates it (or none), then
 /// reports the layout, one entry for the shown pane and none when no pane is on screen.
 async fn put_on_screen(app: &tauri::AppHandle, shown: Option<&str>) {
-    if let Err(e) = set_active_pane(shown.map(str::to_string), app.clone()).await {
+    if let Err(e) = set_active_pane_unguarded(shown.map(str::to_string), app.clone()).await {
         log::warn!("rig_hooks: set_active_pane failed: {e}");
     }
     let layout = shown
@@ -250,7 +251,8 @@ async fn put_on_screen(app: &tauri::AppHandle, shown: Option<&str>) {
         .get_webview_window("main")
         .and_then(|w| w.scale_factor().ok())
         .unwrap_or(1.0);
-    let result = set_pane_layout(layout, scale, app.state::<PaneLayoutState>(), app.clone()).await;
+    let result =
+        set_pane_layout_unguarded(layout, scale, app.state::<PaneLayoutState>(), app.clone()).await;
     match (result, shown) {
         (Ok(()), Some(id)) => log::info!("rig_hooks: showing the pane of provider={id}"),
         (Ok(()), None) => log::info!("rig_hooks: no pane on screen"),
@@ -274,7 +276,7 @@ async fn open_until_every_pane_exists(
     let wanted = provider_ids.len();
     let names = provider_ids.join(",");
     for attempt in 1..=OPEN_GIVE_UP_AFTER {
-        let result = crate::commands::cloud_chat_pane::open_cloud_chat_panes(
+        let result = crate::commands::cloud_chat_pane::open_cloud_chat_panes_unguarded(
             provider_ids.to_vec(),
             app.state::<crate::auth::registry::KeyRegistry>(),
             app.clone(),

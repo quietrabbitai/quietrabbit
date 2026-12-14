@@ -1270,6 +1270,8 @@ pub async fn record_activity(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     let user_id = key_registry.with_key(|k| k.user_id.clone()).await;
     if let Some(user_id) = user_id {
         let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
@@ -1302,6 +1304,8 @@ pub async fn record_activity(
 pub async fn get_recovery_key_display(
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<RecoveryKeyDisplay, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     if !key_registry.is_occupied().await {
         return Err("not logged in".to_owned());
     }

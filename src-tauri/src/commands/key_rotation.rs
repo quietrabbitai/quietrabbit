@@ -748,6 +748,10 @@ pub async fn change_password(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::NotLoggedIn)?;
     let (result, lock) = change_password_core(
         old_password,
         new_password,
@@ -871,6 +875,10 @@ pub async fn begin_new_recovery_phrase(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<NewRecoveryPhrase, KeyRotationError> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::NotLoggedIn)?;
     let password = Zeroizing::new(password);
     authorise_session_change(&key_registry, &pool, &password).await?;
 
@@ -898,6 +906,10 @@ pub async fn begin_new_recovery_phrase(
 pub async fn cancel_new_recovery_phrase(
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::NotLoggedIn)?;
     drop(key_registry.take_pending_new_phrase().await);
     Ok(())
 }
@@ -925,6 +937,10 @@ pub async fn confirm_new_recovery_phrase(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::NotLoggedIn)?;
     let (result, lock) = confirm_new_recovery_phrase_core(
         password,
         answers,

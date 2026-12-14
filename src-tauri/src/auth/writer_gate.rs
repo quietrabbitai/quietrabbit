@@ -1309,6 +1309,12 @@ mod tests {
     // reason, fails the build.
     // ------------------------------------------------------------------
 
+    /// items.id=638: commands that took no KeyRegistry before and now take it
+    /// only to check that a session exists. They open no account database
+    /// (they never read the key), so a rotation cannot lose their writes.
+    const SESSION_CHECK_ONLY: &str =
+        "items.id=638: takes KeyRegistry only for require_session; reads no key, opens no account database";
+
     /// Registered IPC commands that take the session's KeyRegistry but do not
     /// take a lease, each with the reason it is safe (or required) to skip.
     const COMMAND_EXEMPT: &[(&str, &str)] = &[
@@ -1364,6 +1370,35 @@ mod tests {
             "chat_stream::cancel_chat_stream",
             "trips an in-memory stream token only; it must keep working while a drain waits",
         ),
+        (
+            "cloud_chat_pane::open_cloud_chat_panes",
+            "items.id=638: a session-checking wrapper; the lease is taken in open_cloud_chat_panes_unguarded, which it calls",
+        ),
+        ("onboarding::get_onboarding_focus_suggestions", SESSION_CHECK_ONLY),
+        ("onboarding::submit_onboarding_persona_selection", SESSION_CHECK_ONLY),
+        ("onboarding::submit_onboarding_focus_selection", SESSION_CHECK_ONLY),
+        ("focus_builder::get_focus_builder_session", SESSION_CHECK_ONLY),
+        ("focus_builder::submit_focus_builder_step", SESSION_CHECK_ONLY),
+        ("notifications::dismiss_notification", SESSION_CHECK_ONLY),
+        ("privacy_model::retry_privacy_model_setup", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::list_active_providers", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::set_pane_layout", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::set_active_pane", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_pane_mouse_click", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_pane_mouse_move", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_pane_mouse_wheel", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_pane_key", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::adjust_pane_zoom", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_popup_mouse_click", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_popup_mouse_move", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_popup_mouse_wheel", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_popup_key", SESSION_CHECK_ONLY),
+        ("model_install::list_local_models", SESSION_CHECK_ONLY),
+        ("model_install::install_local_model", SESSION_CHECK_ONLY),
+        ("model_install::cancel_local_model_install", SESSION_CHECK_ONLY),
+        ("model_install::enable_local_model", SESSION_CHECK_ONLY),
+        ("model_install::disable_local_model", SESSION_CHECK_ONLY),
+        ("model_install::delete_local_model", SESSION_CHECK_ONLY),
     ];
 
     /// Non-test source files that spawn work and take no lease, each with why.

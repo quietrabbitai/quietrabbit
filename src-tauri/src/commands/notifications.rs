@@ -8,6 +8,11 @@
 
 #[tauri::command]
 #[specta::specta]
-pub async fn dismiss_notification(_notification_id: String) -> Result<(), String> {
+pub async fn dismiss_notification(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    _notification_id: String,
+) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     Err("not_implemented".to_string())
 }
