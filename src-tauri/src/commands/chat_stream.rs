@@ -36,6 +36,8 @@ pub async fn cancel_chat_stream(
     key_registry: State<'_, KeyRegistry>,
     run_id: String,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     let user = key_registry
         .with_key(|k| k.user_id.clone())
         .await

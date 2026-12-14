@@ -110,8 +110,11 @@ async fn require_local_model(pool: &sqlx::SqlitePool, id: &str) -> Result<Provid
 #[tauri::command]
 #[specta::specta]
 pub async fn list_local_models(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<LocalModelSummary>, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     let providers = provider_store::list_providers_by_type(&pool, "local_model")
         .await
         .map_err(|e| e.to_string())?;
@@ -152,11 +155,14 @@ fn ensure_curated_tag(provider_id: &str, tag: &str) -> Result<(), String> {
 #[tauri::command]
 #[specta::specta]
 pub async fn install_local_model(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
     registry: tauri::State<'_, Mutex<PullCancellationRegistry>>,
     app: tauri::AppHandle,
     id: String,
 ) -> Result<String, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     let provider = require_local_model(&pool, &id).await?;
     if provider.installed {
         return Err(format!("'{id}' is already installed"));
@@ -205,9 +211,12 @@ pub async fn install_local_model(
 #[tauri::command]
 #[specta::specta]
 pub async fn cancel_local_model_install(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     registry: tauri::State<'_, Mutex<PullCancellationRegistry>>,
     task_id: String,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     registry.lock().await.cancel(&task_id);
     Ok(())
 }
@@ -215,9 +224,12 @@ pub async fn cancel_local_model_install(
 #[tauri::command]
 #[specta::specta]
 pub async fn enable_local_model(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
     id: String,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     require_local_model(&pool, &id).await?;
     provider_store::set_local_model_disabled(&pool, &id, false)
         .await
@@ -227,9 +239,12 @@ pub async fn enable_local_model(
 #[tauri::command]
 #[specta::specta]
 pub async fn disable_local_model(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
     id: String,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     require_local_model(&pool, &id).await?;
     provider_store::set_local_model_disabled(&pool, &id, true)
         .await
@@ -243,10 +258,13 @@ pub async fn disable_local_model(
 #[tauri::command]
 #[specta::specta]
 pub async fn delete_local_model(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
     client: tauri::State<'_, OllamaClient>,
     id: String,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     let provider = require_local_model(&pool, &id).await?;
     let local_model_tag = provider
         .local_model_tag

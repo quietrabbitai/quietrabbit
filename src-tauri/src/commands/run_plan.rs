@@ -78,7 +78,7 @@ use crate::conductor::run_plan::{
     bar_str, destination_str, Offer, OfferStanding, OfferStrategy, Pin, PlanStep, ResolverAnswer,
     RunPlan,
 };
-use crate::persistence::{output_store, persona_store, run_park_store, session_store};
+use crate::persistence::{output_store, run_park_store, session_store};
 
 /// Every error string this module returns.
 pub const ERROR_CODES: [&str; 11] = [
@@ -276,25 +276,22 @@ fn unavailable(what: &str) -> String {
     "plan_unavailable".to_owned()
 }
 
-/// The Persona id must be a canonical UUID AND belong to the signed-in user. The two
-/// failures answer alike. Private on purpose, like the other commands' copies, so
-/// items.id=638 can lift it into one shared check.
+/// The Persona id must be a canonical UUID AND belong to the signed-in user; the
+/// two failures answer alike (persona_not_found). The check is the shared one
+/// (auth::session::check_persona, items.id=638); a failed lookup keeps this
+/// module's own answer.
 async fn require_persona(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     persona_id: &str,
 ) -> Result<(), String> {
-    let canonical = uuid::Uuid::parse_str(persona_id)
-        .map(|u| u.hyphenated().to_string() == persona_id)
-        .unwrap_or(false);
-    if !canonical {
-        return Err("persona_not_found".to_owned());
-    }
-    match persona_store::is_user_in_persona(pool, user_id, persona_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("persona_not_found".to_owned()),
-        Err(_) => Err(unavailable("persona lookup")),
-    }
+    use crate::auth::session::{check_persona, PersonaCheck, PERSONA_NOT_FOUND};
+    check_persona(pool, user_id, persona_id)
+        .await
+        .map_err(|err| match err {
+            PersonaCheck::NotFound => PERSONA_NOT_FOUND.to_owned(),
+            PersonaCheck::Lookup(_) => unavailable("persona lookup"),
+        })
 }
 
 /// A Focus slug: lowercase letters, digits, '-' and '_', 1 to 64 characters.
@@ -619,6 +616,9 @@ pub async fn get_run_plan(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<RunPlanView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {
@@ -685,6 +685,10 @@ pub async fn approve_run_plan(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<RunPlanApprovalView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &request.persona_id)
+        .await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {
@@ -829,6 +833,9 @@ pub async fn get_run_plan_approval(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<RunPlanApprovalView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {
@@ -884,6 +891,9 @@ pub async fn revoke_run_plan_approval(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<RunPlanRevocationView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {
@@ -951,6 +961,9 @@ pub async fn get_run_park(
     scheduler: State<'_, Arc<ConductorScheduler>>,
     plan_memory: State<'_, PlanMemory>,
 ) -> Result<Option<RunParkView>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     let env = PlanEnv {

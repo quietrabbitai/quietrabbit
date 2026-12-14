@@ -747,8 +747,11 @@ pub(crate) async fn snapshot_open_panes(app: &tauri::AppHandle) {
 #[tauri::command]
 #[specta::specta]
 pub async fn list_active_providers(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<CloudChatProviderSummary>, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     let providers = provider_store::list_active_providers(&pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -820,6 +823,20 @@ fn summarize_for_rail(p: provider_store::Provider) -> Option<CloudChatProviderSu
 #[tauri::command]
 #[specta::specta]
 pub async fn open_cloud_chat_panes(
+    provider_ids: Vec<String>,
+    key_registry: State<'_, KeyRegistry>,
+    app_handle: tauri::AppHandle,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else. The webview opens
+    // panes only when signed in; the logged-out open below is the rig's.
+    crate::auth::session::require_session(&key_registry).await?;
+    open_cloud_chat_panes_unguarded(provider_ids, key_registry, app_handle, pool).await
+}
+
+/// The body of `open_cloud_chat_panes` without the session guard: for the
+/// debug-only verification rig (rig_hooks.rs), which opens panes logged out.
+pub(crate) async fn open_cloud_chat_panes_unguarded(
     provider_ids: Vec<String>,
     key_registry: State<'_, KeyRegistry>,
     app_handle: tauri::AppHandle,
@@ -1019,6 +1036,18 @@ pub async fn close_cloud_chat_pane(
 #[tauri::command]
 #[specta::specta]
 pub async fn set_active_pane(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    provider_id: Option<String>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    set_active_pane_unguarded(provider_id, app_handle).await
+}
+
+/// The body of `set_active_pane` without the session guard: for the debug-only
+/// verification rig (rig_hooks.rs), which drives panes logged out.
+pub(crate) async fn set_active_pane_unguarded(
     provider_id: Option<String>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
@@ -1054,6 +1083,20 @@ pub async fn set_active_pane(
 #[tauri::command]
 #[specta::specta]
 pub async fn set_pane_layout(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    layout: Vec<PaneLayoutEntry>,
+    device_pixel_ratio: f64,
+    layout_state: State<'_, PaneLayoutState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    set_pane_layout_unguarded(layout, device_pixel_ratio, layout_state, app_handle).await
+}
+
+/// The body of `set_pane_layout` without the session guard: for the debug-only
+/// verification rig (rig_hooks.rs), which drives panes logged out.
+pub(crate) async fn set_pane_layout_unguarded(
     layout: Vec<PaneLayoutEntry>,
     device_pixel_ratio: f64,
     layout_state: State<'_, PaneLayoutState>,
@@ -1106,6 +1149,7 @@ pub async fn set_pane_layout(
 // frontend's paneLayout.ts call site for no readability gain.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_pane_mouse_click(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     x: f64,
     y: f64,
@@ -1116,6 +1160,8 @@ pub async fn forward_pane_mouse_click(
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {
@@ -1140,9 +1186,11 @@ pub async fn forward_pane_mouse_click(
 /// in-process at whatever rate the OS reported; this path crosses an IPC
 /// boundary per call, so batching to the frame rate the compositor can
 /// actually show avoids flooding it without a perceptible behavior change.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 #[specta::specta]
 pub async fn forward_pane_mouse_move(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     x: f64,
     y: f64,
@@ -1151,6 +1199,8 @@ pub async fn forward_pane_mouse_move(
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {
@@ -1171,9 +1221,11 @@ pub async fn forward_pane_mouse_move(
 /// Unlike mouse-move, not throttled by the frontend -- CEF's own
 /// scroll-momentum handling needs per-event delta fidelity, the same reason
 /// the deleted GDK scroll handler forwarded every `scroll-event` unthrottled.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 #[specta::specta]
 pub async fn forward_pane_mouse_wheel(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     x: f64,
     y: f64,
@@ -1182,6 +1234,8 @@ pub async fn forward_pane_mouse_wheel(
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {
@@ -1224,6 +1278,7 @@ pub async fn forward_pane_mouse_wheel(
 #[tauri::command]
 #[specta::specta]
 pub async fn forward_pane_key(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     event_type: PaneKeyEventType,
     windows_key_code: i32,
@@ -1231,6 +1286,8 @@ pub async fn forward_pane_key(
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {
@@ -1257,10 +1314,13 @@ pub async fn forward_pane_key(
 #[tauri::command]
 #[specta::specta]
 pub async fn adjust_pane_zoom(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     direction: ZoomDirection,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {
@@ -1284,6 +1344,7 @@ pub async fn adjust_pane_zoom(
 #[tauri::command]
 #[specta::specta]
 pub async fn forward_popup_key(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     event_type: PaneKeyEventType,
     windows_key_code: i32,
@@ -1291,6 +1352,8 @@ pub async fn forward_popup_key(
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {
@@ -1316,6 +1379,7 @@ pub async fn forward_popup_key(
 // the DOM event shape 1:1, a wrapper struct would just move the sprawl.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_popup_mouse_click(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     x: f64,
     y: f64,
@@ -1326,6 +1390,8 @@ pub async fn forward_popup_mouse_click(
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {
@@ -1344,9 +1410,11 @@ pub async fn forward_popup_mouse_click(
 }
 
 /// items.id=234: popup counterpart to `forward_pane_mouse_move`.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 #[specta::specta]
 pub async fn forward_popup_mouse_move(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     x: f64,
     y: f64,
@@ -1355,6 +1423,8 @@ pub async fn forward_popup_mouse_move(
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {
@@ -1371,9 +1441,11 @@ pub async fn forward_popup_mouse_move(
 }
 
 /// items.id=234: popup counterpart to `forward_pane_mouse_wheel`.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 #[specta::specta]
 pub async fn forward_popup_mouse_wheel(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     x: f64,
     y: f64,
@@ -1382,6 +1454,8 @@ pub async fn forward_popup_mouse_wheel(
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     ensure_cef_available()?;
     app_handle
         .run_on_main_thread(move || {

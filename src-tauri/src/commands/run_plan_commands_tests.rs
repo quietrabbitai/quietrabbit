@@ -6,8 +6,8 @@
 use serde_json::Value;
 
 use super::*;
-use crate::auth::registry::key_hex;
 use crate::conductor::run_park::ParkRecord;
+use crate::persistence::persona_store;
 use crate::persistence::session_store::latch_write_suppressed;
 use crate::spend::codes::Code;
 use crate::test_support::ENV_MUTEX;
@@ -101,7 +101,7 @@ async fn env() -> Env {
         ))
         .await
         .expect("pool");
-    let key = key_hex(&MASTER_KEY);
+    let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
     let user = add_user(&pool, "Plan User").await;
     let persona = uuid::Uuid::new_v4().to_string();
     persona_store::create_persona(&pool, &persona, "P", "personal", &user, &key, None)

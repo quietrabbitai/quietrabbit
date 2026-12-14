@@ -62,6 +62,7 @@ import {
   fetchActiveProviders,
   type Provider,
 } from '../cloudChatAccess/cloudChatAccessConfig'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 // items.id=234 -- host-owned popup subsystem. Hand-declared, not generated:
 // event payloads, not command args, same convention as
@@ -938,7 +939,7 @@ export function CloudChatAccessPane({
             {providerError && (
               <p role="alert">
                 {t('navShell.cloudChatAccessPane.providerError', {
-                  message: providerError,
+                  message: sharedErrorText(t, providerError),
                 })}
               </p>
             )}
@@ -1068,7 +1069,7 @@ export function CloudChatAccessPane({
 
       {openError && (
         <p role="alert">
-          {t('navShell.cloudChatAccessPane.openError', { message: openError })}
+          {t('navShell.cloudChatAccessPane.openError', { message: sharedErrorText(t, openError) })}
         </p>
       )}
     </div>

@@ -66,6 +66,9 @@ use crate::persistence::output_store;
 pub struct SubmitFocusRunRequest {
     pub focus_id: String,
     pub user_input: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub topic_id: Option<String>,
@@ -123,6 +126,9 @@ pub struct GetRunOutputResponse {
 #[derive(Debug, Deserialize, Type)]
 pub struct ResumeRunRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
 }
@@ -131,6 +137,9 @@ pub struct ResumeRunRequest {
 pub struct ReenterStepRequest {
     pub run_id: String,
     pub target_action_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
 }
@@ -374,8 +383,15 @@ pub async fn submit_focus_run(
     pool: tauri::State<'_, sqlx::SqlitePool>,
     key_registry: State<'_, KeyRegistry>,
     plan_memory: State<'_, PlanMemory>,
-    request: SubmitFocusRunRequest,
+    mut request: SubmitFocusRunRequest,
 ) -> Result<SubmitFocusRunResponse, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
         .await
@@ -396,7 +412,7 @@ pub async fn submit_focus_run(
         app_handle,
         scheduler,
         pool,
-        key_hex_str,
+        crate::auth::registry::unwiped_copy(&key_hex_str),
         crisis_detected,
         None,
         None, // submit_focus_run belongs to no chat
@@ -430,10 +446,17 @@ pub async fn submit_focus_run(
 #[specta::specta]
 pub async fn get_run_output(
     run_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<GetRunOutputResponse, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -478,10 +501,17 @@ pub async fn get_run_output(
 #[specta::specta]
 pub async fn get_run_status(
     run_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Option<String>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -497,10 +527,17 @@ pub async fn get_run_status(
 #[specta::specta]
 pub async fn cancel_run(
     run_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -620,8 +657,15 @@ pub async fn resume_run(
     scheduler: tauri::State<'_, Arc<ConductorScheduler>>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
     key_registry: State<'_, KeyRegistry>,
-    request: ResumeRunRequest,
+    mut request: ResumeRunRequest,
 ) -> Result<String, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     use crate::conductor::extract;
     use crate::conductor::privacy::types::ExtractedCandidate as IpcCandidate;
     use crate::persistence::output_store::get_focus_run_status;
@@ -705,7 +749,7 @@ pub async fn resume_run(
                 request.run_id.clone(),
                 pool.inner().clone(),
                 scheduler,
-                Some(key_hex_str.clone()),
+                Some(crate::auth::registry::unwiped_copy(&key_hex_str)),
                 std::collections::HashSet::new(),
                 Some(app_handle.clone()),
             )
@@ -883,8 +927,15 @@ pub async fn reenter_step(
     scheduler: tauri::State<'_, Arc<ConductorScheduler>>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
     key_registry: State<'_, KeyRegistry>,
-    request: ReenterStepRequest,
+    mut request: ReenterStepRequest,
 ) -> Result<ReenterStepResponse, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     use crate::persistence::output_store::get_focus_run_status;
 
@@ -924,7 +975,7 @@ pub async fn reenter_step(
         request.run_id.clone(),
         pool.inner().clone(),
         scheduler,
-        Some(key_hex_str.clone()),
+        Some(crate::auth::registry::unwiped_copy(&key_hex_str)),
         std::collections::HashSet::new(),
         Some(app_handle.clone()),
     )

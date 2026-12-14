@@ -23,7 +23,7 @@ use sqlx::{ConnectOptions, Connection, Row};
 
 use crate::auth::kdf;
 use crate::auth::persona_sharing::{self, ShareType};
-use crate::auth::registry::{key_hex, GroupKeyRegistry, KeyRegistry, UnlockedKey};
+use crate::auth::registry::{GroupKeyRegistry, KeyRegistry, UnlockedKey};
 use crate::auth::sharing_keypair;
 use crate::auth::{group_creation, group_invitations, group_membership};
 use crate::group_sync::settings_store::GroupSyncCtx;
@@ -186,7 +186,7 @@ async fn make_account(
     )
     .await
     .expect("create_user");
-    let key_hex = key_hex(&master_key);
+    let key_hex = crate::auth::registry::key_hex_plain(&master_key);
     let persona_id = uuid::Uuid::new_v4().to_string();
     persona_store::create_persona(
         pool,

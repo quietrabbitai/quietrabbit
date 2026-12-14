@@ -41,6 +41,7 @@ import { commands, type PersonaInfo, type TopicInfo } from '../bindings'
 import { PersonaPillRow } from './persona/PersonaPillRow'
 import { usePersonaLocalFilter } from './persona/usePersonaLocalFilter'
 import './ActiveBoardPane.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 interface BoardTopic {
   topic: TopicInfo
@@ -84,7 +85,7 @@ export function ActiveBoardPane({ userId, dense = false, activePersonaId }: Acti
     setTopics([])
     setHighPriorityIds(new Set())
 
-    commands.listPersonas(userId).then((personaResult) => {
+    commands.listPersonas().then((personaResult) => {
       if (cancelled) return
       if (personaResult.status !== 'ok') {
         setLoadError(personaResult.error)
@@ -95,7 +96,7 @@ export function ActiveBoardPane({ userId, dense = false, activePersonaId }: Acti
       Promise.all(
         personaResult.data.map((persona) =>
           commands
-            .getActiveBoard(userId, persona.id)
+            .getActiveBoard(persona.id)
             .then((boardResult) => ({ persona, boardResult })),
         ),
       ).then((results) => {
@@ -146,7 +147,7 @@ export function ActiveBoardPane({ userId, dense = false, activePersonaId }: Acti
 
       {loadError && (
         <p role="alert">
-          {t('navShell.activeBoardPane.loadError', { message: loadError })}
+          {t('navShell.activeBoardPane.loadError', { message: sharedErrorText(t, loadError) })}
         </p>
       )}
 

@@ -63,7 +63,11 @@ pub async fn set_group_sync_folder(
     group_id: String,
     folder_path: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex_str) =
         crate::commands::persona::session_user_and_key(&key_registry).await?;
@@ -86,7 +90,11 @@ pub async fn get_group_sync_folder(
     persona_id: String,
     group_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Option<GroupSyncSettingsInfo>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex_str) =
         crate::commands::persona::session_user_and_key(&key_registry).await?;
@@ -208,7 +216,11 @@ pub async fn set_group_fact_source_opt_in(
     group_id: String,
     opted_in: bool,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex_str) = key_registry
         .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
@@ -242,7 +254,11 @@ pub async fn set_group_fact_source_opt_in(
 pub async fn get_group_fact_sources(
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<String>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex_str) = key_registry
         .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
@@ -268,7 +284,11 @@ pub async fn get_group_fact_sources(
 pub async fn list_persona_group_ids(
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<String>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex_str) = key_registry
         .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
@@ -287,6 +307,9 @@ pub async fn list_persona_group_ids(
 
 #[cfg(test)]
 mod tests {
+    /// items.id=638: commands check Persona ownership, so the fixture Persona
+    /// is a canonical UUID that "user-1" belongs to.
+    const PERSONA_1: &str = "8b2d4f6a-1c3e-4a5b-9d7f-2e4c6a8b0d1f";
     use super::*;
     use crate::test_support::{mock_app_with_registry, populate_registry, ENV_MUTEX};
     use tauri::Manager;
@@ -323,6 +346,7 @@ mod tests {
             ))
             .await
             .expect("shared.db pool must connect");
+        crate::test_support::grant_persona(&pool, "user-1", PERSONA_1).await;
 
         TestEnv {
             _tempdir: tempdir,
@@ -347,9 +371,14 @@ mod tests {
             [0x11u8; crate::auth::kdf::MASTER_KEY_LEN],
         )
         .await;
-        let result = get_group_sync_folder("persona-1".to_owned(), "group-1".to_owned(), registry)
-            .await
-            .expect("get_group_sync_folder must succeed");
+        let result = get_group_sync_folder(
+            PERSONA_1.to_owned(),
+            "group-1".to_owned(),
+            registry,
+            app.state(),
+        )
+        .await
+        .expect("get_group_sync_folder must succeed");
         assert!(result.is_none());
     }
 
@@ -365,18 +394,24 @@ mod tests {
         )
         .await;
         set_group_sync_folder(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "group-1".to_owned(),
             "/mnt/nas/family".to_owned(),
             registry.clone(),
+            app.state(),
         )
         .await
         .expect("set_group_sync_folder must succeed");
 
-        let info = get_group_sync_folder("persona-1".to_owned(), "group-1".to_owned(), registry)
-            .await
-            .expect("get_group_sync_folder must succeed")
-            .expect("settings must exist after set_group_sync_folder");
+        let info = get_group_sync_folder(
+            PERSONA_1.to_owned(),
+            "group-1".to_owned(),
+            registry,
+            app.state(),
+        )
+        .await
+        .expect("get_group_sync_folder must succeed")
+        .expect("settings must exist after set_group_sync_folder");
         assert_eq!(info.folder_path, "/mnt/nas/family");
         assert!(info.last_synced_at.is_none());
         assert!(info.last_error.is_none());
@@ -394,10 +429,11 @@ mod tests {
         )
         .await;
         let result = set_group_sync_folder(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "group-1".to_owned(),
             "   ".to_owned(),
             registry,
+            app.state(),
         )
         .await;
         assert!(result.is_err());
@@ -417,7 +453,7 @@ mod tests {
         )
         .await;
 
-        let result = get_group_fact_sources("persona-1".to_owned(), registry)
+        let result = get_group_fact_sources(PERSONA_1.to_owned(), registry, app.state())
             .await
             .expect("get_group_fact_sources must succeed");
         assert!(result.is_empty());
@@ -436,15 +472,16 @@ mod tests {
         .await;
 
         set_group_fact_source_opt_in(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "group-1".to_owned(),
             true,
             registry.clone(),
+            app.state(),
         )
         .await
         .expect("set_group_fact_source_opt_in must succeed");
 
-        let result = get_group_fact_sources("persona-1".to_owned(), registry)
+        let result = get_group_fact_sources(PERSONA_1.to_owned(), registry, app.state())
             .await
             .expect("get_group_fact_sources must succeed");
         assert_eq!(result, vec!["group-1".to_owned()]);
@@ -463,23 +500,25 @@ mod tests {
         .await;
 
         set_group_fact_source_opt_in(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "group-1".to_owned(),
             true,
             registry.clone(),
+            app.state(),
         )
         .await
         .unwrap();
         set_group_fact_source_opt_in(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "group-1".to_owned(),
             false,
             registry.clone(),
+            app.state(),
         )
         .await
         .expect("opting out must succeed");
 
-        let result = get_group_fact_sources("persona-1".to_owned(), registry)
+        let result = get_group_fact_sources(PERSONA_1.to_owned(), registry, app.state())
             .await
             .unwrap();
         assert!(result.is_empty());
@@ -499,7 +538,7 @@ mod tests {
         )
         .await;
 
-        let result = list_persona_group_ids("persona-1".to_owned(), registry)
+        let result = list_persona_group_ids(PERSONA_1.to_owned(), registry, app.state())
             .await
             .expect("list_persona_group_ids must succeed");
         assert!(result.is_empty());
@@ -516,7 +555,7 @@ mod tests {
 
         group_key_store::save_group_key(
             "user-1",
-            "persona-1",
+            PERSONA_1,
             &key_hex_str,
             "group-abc",
             "deadbeef",
@@ -526,7 +565,7 @@ mod tests {
         .await
         .expect("save_group_key must succeed");
 
-        let result = list_persona_group_ids("persona-1".to_owned(), registry)
+        let result = list_persona_group_ids(PERSONA_1.to_owned(), registry, app.state())
             .await
             .expect("list_persona_group_ids must succeed");
         assert_eq!(result, vec!["group-abc".to_owned()]);
@@ -536,13 +575,15 @@ mod tests {
     async fn set_group_fact_source_opt_in_fails_cleanly_when_not_logged_in() {
         let app = tauri::test::mock_app();
         app.manage(KeyRegistry::default());
+        app.manage(sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap());
         let registry = app.state::<KeyRegistry>();
 
         let result = set_group_fact_source_opt_in(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "group-1".to_owned(),
             true,
             registry,
+            app.state(),
         )
         .await;
         assert!(result.is_err());

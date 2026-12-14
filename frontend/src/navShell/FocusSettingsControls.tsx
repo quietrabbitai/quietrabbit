@@ -26,6 +26,7 @@ import {
   type UpdateFocusSettingsRequest,
 } from '../bindings'
 import { parseFrictionGateDetail, type FrictionGateDetail } from './frictionGateDetail.ts'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 const PRIVACY_TIER_VALUES: PrivacyPreference[] = ['red', 'yellow', 'green']
 
@@ -113,7 +114,7 @@ export function FocusSettingsControls({
     let cancelled = false
     setSettings(null)
     setLoadError(null)
-    commands.getFocusSettings(userId, personaId, focusId).then((result) => {
+    commands.getFocusSettings(personaId, focusId).then((result) => {
       if (cancelled) return
       if (result.status === 'ok') {
         setSettings(result.data)
@@ -153,7 +154,7 @@ export function FocusSettingsControls({
     }
     setSaving(true)
     setSaveError(null)
-    commands.updateFocusSettings(userId, request).then((result) => {
+    commands.updateFocusSettings(request).then((result) => {
       setSaving(false)
       if (result.status === 'ok') {
         applyResult(result.data)
@@ -170,13 +171,21 @@ export function FocusSettingsControls({
   }
 
   const handleGateDecision = (decision: 'proceed' | 'cancel') => {
-    if (!pendingRequest) return
+    if (!pendingRequest || !pendingGate) return
     setSaving(true)
     commands
-      .submitFrictionGateDecision({ decision, original_request: pendingRequest })
+      .submitFrictionGateDecision({
+        decision,
+        nonce: pendingGate.nonce,
+        original_request: pendingRequest,
+      })
       .then((result) => {
         setSaving(false)
         if (result.status !== 'ok') {
+          // items.id=638: any answer uses up the nonce, so this confirmation
+          // can't be answered again. The draft stays, ready to save again.
+          setPendingGate(null)
+          setPendingRequest(null)
           setSaveError(result.error)
           return
         }
@@ -196,7 +205,7 @@ export function FocusSettingsControls({
   }
 
   if (loadError) {
-    return <p role="alert">{t('navShell.focusSettings.loadError', { message: loadError })}</p>
+    return <p role="alert">{t('navShell.focusSettings.loadError', { message: sharedErrorText(t, loadError) })}</p>
   }
   if (!settings) {
     return <p>{t('navShell.focusSettings.loading')}</p>
@@ -244,7 +253,7 @@ export function FocusSettingsControls({
       </button>
 
       {saveError && (
-        <p role="alert">{t('navShell.focusSettings.saveError', { message: saveError })}</p>
+        <p role="alert">{t('navShell.focusSettings.saveError', { message: sharedErrorText(t, saveError) })}</p>
       )}
 
       {pendingGate && (

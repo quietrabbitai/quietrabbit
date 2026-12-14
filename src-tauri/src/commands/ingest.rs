@@ -422,15 +422,22 @@ pub struct StoreIngestedDocumentResponse {
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
 pub async fn store_ingested_document(
     app_handle: tauri::AppHandle,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
     focus_slug: String,
     project_entity_id: Option<String>,
     sensitivity: String,
     content: Option<String>,
     file_path: Option<String>,
 ) -> Result<StoreIngestedDocumentResponse, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     if content.is_some() == file_path.is_some() {
         return Err("exactly one of content or file_path is required".to_owned());
     }
@@ -443,7 +450,7 @@ pub async fn store_ingested_document(
     )
     .await?;
     let (master_key, key_hex_str) = key_registry
-        .with_key(|k| (k.data_key, key_hex(&k.data_key)))
+        .with_key(|k| (zeroize::Zeroizing::new(k.data_key), key_hex(&k.data_key)))
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
 
@@ -612,14 +619,20 @@ pub async fn store_ingested_document(
 #[specta::specta]
 pub async fn get_ingested_document_bytes(
     output_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<u8>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (master_key, key_hex_str) = key_registry
-        .with_key(|k| (k.data_key, key_hex(&k.data_key)))
+        .with_key(|k| (zeroize::Zeroizing::new(k.data_key), key_hex(&k.data_key)))
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
 

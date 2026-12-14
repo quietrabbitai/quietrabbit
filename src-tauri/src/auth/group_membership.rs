@@ -585,7 +585,7 @@ async fn apply_one_rotation(
     )
     .await?
     {
-        if let Some(pending) = row.pending_group_key_hex.filter(|p| *p != new_key_hex) {
+        if let Some(pending) = row.pending_group_key_hex.filter(|p| *p != *new_key_hex) {
             match settle_pending_key(
                 ctx.owner_user_id,
                 persona_id,
@@ -598,7 +598,7 @@ async fn apply_one_rotation(
             {
                 Settled::Pending => {
                     replace_registry_key(ctx.registry, persona_id, group_id, &pending).await;
-                    old_key_hex = pending;
+                    old_key_hex = zeroize::Zeroizing::new(pending);
                 }
                 Settled::Current => {}
                 // Going on would write this rotation's pending key over the
@@ -1356,7 +1356,7 @@ mod tests {
         let departing_master_key = [0xE1u8; kdf::MASTER_KEY_LEN];
         let (departing_user, departing_persona, departing_private_key) =
             make_user_with_persona(pool, "Departing", 0xE1).await;
-        let departing_key_hex = crate::auth::registry::key_hex(&departing_master_key);
+        let departing_key_hex = crate::auth::registry::key_hex_plain(&departing_master_key);
 
         let group_id = "group-self-departure-1";
         let group_key = [0xE2u8; kdf::MASTER_KEY_LEN];
@@ -1446,7 +1446,7 @@ mod tests {
         let departing_master_key = [0xE4u8; kdf::MASTER_KEY_LEN];
         let (departing_user, departing_persona, departing_private_key) =
             make_user_with_persona(pool, "Departing", 0xE4).await;
-        let departing_key_hex = crate::auth::registry::key_hex(&departing_master_key);
+        let departing_key_hex = crate::auth::registry::key_hex_plain(&departing_master_key);
 
         let group_id = "group-remote-departure-1";
         let group_key = [0xE5u8; kdf::MASTER_KEY_LEN];
@@ -1898,9 +1898,11 @@ mod tests {
         let registry = GroupKeyRegistry::default();
         let group_id = "group-635-a";
         let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x41).await;
-        let old_key_hex = registry.key_hex_for(&persona, group_id).await.unwrap();
+        let old_key_hex = crate::auth::registry::unwiped_copy(
+            &registry.key_hex_for(&persona, group_id).await.unwrap(),
+        );
         let new_key = [0x4fu8; kdf::MASTER_KEY_LEN];
-        let new_key_hex = crate::auth::registry::key_hex(&new_key);
+        let new_key_hex = crate::auth::registry::key_hex_plain(&new_key);
         let rotation_id = i635_queue_rotation(pool, &user, &persona, group_id, &new_key).await;
 
         let mut holder = group_store::open_group_db(&persona, group_id, &old_key_hex)
@@ -1935,7 +1937,11 @@ mod tests {
             vec![new_key_hex.clone()]
         );
         assert_eq!(
-            registry.key_hex_for(&persona, group_id).await.unwrap(),
+            registry
+                .key_hex_for(&persona, group_id)
+                .await
+                .unwrap()
+                .as_str(),
             new_key_hex
         );
         let docs = group_store::list_documents(&persona, group_id, &new_key_hex)
@@ -2003,9 +2009,11 @@ mod tests {
         let registry = GroupKeyRegistry::default();
         let group_id = "group-635-phase-a";
         let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x61).await;
-        let old_key_hex = registry.key_hex_for(&persona, group_id).await.unwrap();
+        let old_key_hex = crate::auth::registry::unwiped_copy(
+            &registry.key_hex_for(&persona, group_id).await.unwrap(),
+        );
         let new_key = [0x6fu8; kdf::MASTER_KEY_LEN];
-        let new_key_hex = crate::auth::registry::key_hex(&new_key);
+        let new_key_hex = crate::auth::registry::key_hex_plain(&new_key);
         let rotation_id = i635_queue_rotation(pool, &user, &persona, group_id, &new_key).await;
         group_key_store::save_pending_group_key(
             &user,
@@ -2025,7 +2033,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            registry.key_hex_for(&persona, group_id).await.unwrap(),
+            registry
+                .key_hex_for(&persona, group_id)
+                .await
+                .unwrap()
+                .as_str(),
             old_key_hex,
             "group.db is still under the old key, so the old key is loaded"
         );
@@ -2061,9 +2073,11 @@ mod tests {
         let registry = GroupKeyRegistry::default();
         let group_id = "group-635-phase-b";
         let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x71).await;
-        let old_key_hex = registry.key_hex_for(&persona, group_id).await.unwrap();
+        let old_key_hex = crate::auth::registry::unwiped_copy(
+            &registry.key_hex_for(&persona, group_id).await.unwrap(),
+        );
         let new_key = [0x7fu8; kdf::MASTER_KEY_LEN];
-        let new_key_hex = crate::auth::registry::key_hex(&new_key);
+        let new_key_hex = crate::auth::registry::key_hex_plain(&new_key);
         let rotation_id = i635_queue_rotation(pool, &user, &persona, group_id, &new_key).await;
         group_key_store::save_pending_group_key(
             &user,
@@ -2086,7 +2100,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            registry.key_hex_for(&persona, group_id).await.unwrap(),
+            registry
+                .key_hex_for(&persona, group_id)
+                .await
+                .unwrap()
+                .as_str(),
             new_key_hex
         );
         assert_eq!(
@@ -2116,9 +2134,11 @@ mod tests {
         let registry = GroupKeyRegistry::default();
         let group_id = "group-635-phase-b2";
         let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x81).await;
-        let old_key_hex = registry.key_hex_for(&persona, group_id).await.unwrap();
+        let old_key_hex = crate::auth::registry::unwiped_copy(
+            &registry.key_hex_for(&persona, group_id).await.unwrap(),
+        );
         let new_key = [0x8fu8; kdf::MASTER_KEY_LEN];
-        let new_key_hex = crate::auth::registry::key_hex(&new_key);
+        let new_key_hex = crate::auth::registry::key_hex_plain(&new_key);
         let rotation_id = i635_queue_rotation(pool, &user, &persona, group_id, &new_key).await;
         group_key_store::save_pending_group_key(
             &user,
@@ -2144,7 +2164,11 @@ mod tests {
             vec![new_key_hex.clone()]
         );
         assert_eq!(
-            registry.key_hex_for(&persona, group_id).await.unwrap(),
+            registry
+                .key_hex_for(&persona, group_id)
+                .await
+                .unwrap()
+                .as_str(),
             new_key_hex
         );
     }
@@ -2160,9 +2184,9 @@ mod tests {
         let group_id = "group-635-two";
         let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x91).await;
         let first_key_hex = registry.key_hex_for(&persona, group_id).await.unwrap();
-        let second_key_hex = crate::auth::registry::key_hex(&[0x92u8; kdf::MASTER_KEY_LEN]);
+        let second_key_hex = crate::auth::registry::key_hex_plain(&[0x92u8; kdf::MASTER_KEY_LEN]);
         let third_key = [0x93u8; kdf::MASTER_KEY_LEN];
-        let third_key_hex = crate::auth::registry::key_hex(&third_key);
+        let third_key_hex = crate::auth::registry::key_hex_plain(&third_key);
 
         // An earlier rotation to the second key re-keyed group.db and then
         // stopped before recording it; its row is gone (say the member was
@@ -2228,7 +2252,7 @@ mod tests {
                 "CREATE TRIGGER i635_block BEFORE UPDATE OF pending_group_key_hex ON group_keys
                  WHEN NEW.pending_group_key_hex = '{}'
                  BEGIN SELECT RAISE(ABORT, 'blocked'); END",
-                crate::auth::registry::key_hex(&first_key)
+                crate::auth::registry::key_hex_plain(&first_key)
             ),
         )
         .await;
@@ -2246,9 +2270,13 @@ mod tests {
         apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
             .await
             .unwrap();
-        let newest_hex = crate::auth::registry::key_hex(&newest_key);
+        let newest_hex = crate::auth::registry::key_hex_plain(&newest_key);
         assert_eq!(
-            registry.key_hex_for(&persona, group_id).await.unwrap(),
+            registry
+                .key_hex_for(&persona, group_id)
+                .await
+                .unwrap()
+                .as_str(),
             newest_hex
         );
         assert!(
@@ -2270,8 +2298,10 @@ mod tests {
         let registry = GroupKeyRegistry::default();
         let group_id = "group-635-unrecorded";
         let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0xa1).await;
-        let old_key_hex = registry.key_hex_for(&persona, group_id).await.unwrap();
-        let pending_hex = crate::auth::registry::key_hex(&[0xa2u8; kdf::MASTER_KEY_LEN]);
+        let old_key_hex = crate::auth::registry::unwiped_copy(
+            &registry.key_hex_for(&persona, group_id).await.unwrap(),
+        );
+        let pending_hex = crate::auth::registry::key_hex_plain(&[0xa2u8; kdf::MASTER_KEY_LEN]);
         group_key_store::save_pending_group_key(
             &user,
             &persona,

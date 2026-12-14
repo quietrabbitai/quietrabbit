@@ -27,6 +27,7 @@ import type { TFunction } from 'i18next'
 import { isRetryable } from './deviceLibraryRules'
 import { useDeviceLibrary, type DeviceActionError } from './useDeviceLibrary'
 import './DeviceLibrary.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface DeviceLibraryProps {
   personaId: string
@@ -52,7 +53,7 @@ function errorText(t: TFunction, error: DeviceActionError): string {
     case 'unavailable':
       return t('navShell.chat.devices.error.unavailable')
     case 'other':
-      return t('navShell.chat.devices.error.other', { message: error.message })
+      return t('navShell.chat.devices.error.other', { message: sharedErrorText(t, error.message) })
   }
 }
 
@@ -101,7 +102,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
           )}
           {lib.listStatus === 'error' && (
             <p role="alert" className="device-library__error">
-              {t('navShell.chat.devices.loadError', { message: lib.listError ?? '' })}
+              {t('navShell.chat.devices.loadError', { message: sharedErrorText(t, lib.listError ?? '') })}
             </p>
           )}
           {lib.listStatus === 'ready' && lib.devices.length === 0 && (
@@ -141,7 +142,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
           )}
           {lib.sheetStatus === 'error' && (
             <p role="alert" className="device-library__error">
-              {t('navShell.chat.devices.sheetError', { message: lib.sheetError ?? '' })}
+              {t('navShell.chat.devices.sheetError', { message: sharedErrorText(t, lib.sheetError ?? '') })}
             </p>
           )}
           {sheet && (

@@ -229,6 +229,10 @@ pub async fn login(
     group_key_registry: State<'_, GroupKeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the typed password is wiped when login returns. The copy
+    // the IPC layer deserialized it from is outside this crate's reach.
+    let password = zeroize::Zeroizing::new(password);
+
     // items.id=661: refuse a shared.db built before private metadata moved out
     // of it, before anything else reads it. Names the objects in the log only.
     match crate::persistence::legacy_shape::legacy_plaintext_objects(&pool).await {
@@ -927,7 +931,7 @@ async fn install_session(
     if let Some(personas) = &personas {
         spawn_interrupted_run_recovery(
             user_id,
-            zeroize::Zeroizing::new(personal_key_hex_for_sync.clone()),
+            personal_key_hex_for_sync.clone(),
             key_epoch,
             personas.clone(),
         );
@@ -1270,6 +1274,8 @@ pub async fn record_activity(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     let user_id = key_registry.with_key(|k| k.user_id.clone()).await;
     if let Some(user_id) = user_id {
         let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
@@ -1302,6 +1308,8 @@ pub async fn record_activity(
 pub async fn get_recovery_key_display(
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<RecoveryKeyDisplay, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     if !key_registry.is_occupied().await {
         return Err("not logged in".to_owned());
     }
@@ -2229,7 +2237,7 @@ mod tests {
         // The unwrapped DEK really is the key the account's stores use.
         crate::persistence::integration_keys_store::open_integration_keys_db(
             &second.2,
-            &key_hex(&second.0),
+            &crate::auth::registry::key_hex_plain(&second.0),
         )
         .await
         .expect("integration_keys.db must open under the unwrapped DEK");
@@ -2701,7 +2709,7 @@ mod tests {
             .with_key(|k| (k.data_key, k.user_id.clone()))
             .await
             .unwrap();
-        let hex = key_hex(&dek);
+        let hex = crate::auth::registry::key_hex_plain(&dek);
 
         crate::persistence::integration_keys_store::open_integration_keys_db(&user_id, &hex)
             .await
@@ -2960,7 +2968,7 @@ mod tests {
             .key_hex_for(&persona_id, group_id)
             .await
             .unwrap();
-        assert_eq!(rehydrated_hex, group_key_hex);
+        assert_eq!(rehydrated_hex.as_str(), group_key_hex);
     }
 
     #[tokio::test]
@@ -3278,7 +3286,11 @@ mod tests {
             .with_key(|k| (k.user_id.clone(), k.key_epoch))
             .await
             .unwrap();
-        (user_id, registry.personal_key_hex().await.unwrap(), epoch)
+        (
+            user_id,
+            crate::auth::registry::unwiped_copy(&registry.personal_key_hex().await.unwrap()),
+            epoch,
+        )
     }
 
     /// items.id=779: several personas -- every group key is rehydrated before
@@ -3313,7 +3325,8 @@ mod tests {
                 group_key_registry
                     .key_hex_for(persona_id, group_id)
                     .await
-                    .as_deref(),
+                    .as_ref()
+                    .map(|k| k.as_str()),
                 Some(group_key_hex.as_str()),
                 "every group key is rehydrated inline, before login returns"
             );

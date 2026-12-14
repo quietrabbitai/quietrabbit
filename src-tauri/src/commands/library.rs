@@ -171,7 +171,6 @@ pub(crate) fn visibility_focus_id(record: &output_store::OutputRecord) -> &str {
 #[specta::specta]
 #[allow(clippy::too_many_arguments)]
 pub async fn list_outputs(
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     focus_id: Option<String>,
@@ -180,6 +179,13 @@ pub async fn list_outputs(
     source: Option<String>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<OutputInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -231,11 +237,17 @@ pub async fn list_outputs(
 #[specta::specta]
 pub async fn get_output(
     output_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<OutputInfo, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -265,11 +277,17 @@ pub async fn get_output(
 #[specta::specta]
 pub async fn list_forward_links(
     output_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<OutputInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -301,11 +319,17 @@ pub async fn list_forward_links(
 #[specta::specta]
 pub async fn get_predecessor(
     output_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Option<OutputInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -341,11 +365,18 @@ pub async fn get_predecessor(
 #[specta::specta]
 pub async fn delete_output(
     output_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
     deep_purge: Option<bool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -366,10 +397,17 @@ pub async fn delete_output(
 #[specta::specta]
 pub async fn export_output(
     output_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -392,10 +430,17 @@ pub async fn export_output(
 pub async fn update_active_document(
     output_id: String,
     previous_output_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -530,11 +575,17 @@ async fn prepare_clipboard_copy(
 pub async fn copy_output_to_clipboard(
     app: tauri::AppHandle,
     output_id: String,
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -563,12 +614,12 @@ mod tests {
     use tauri::Manager;
 
     const USER_ID: &str = "user-lib-test";
-    const PERSONA_ID: &str = "persona-lib-test";
+    const PERSONA_ID: &str = "6f1c2b9e-4d3a-4c1e-9b7f-0a5e8d2c1b40";
     const MASTER_KEY: [u8; crate::auth::kdf::MASTER_KEY_LEN] =
         [0xCDu8; crate::auth::kdf::MASTER_KEY_LEN];
 
     fn key_hex_str() -> String {
-        key_hex(&MASTER_KEY)
+        crate::auth::registry::key_hex_plain(&MASTER_KEY)
     }
 
     struct TestEnv {
@@ -707,7 +758,6 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
 
         let results = list_outputs(
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry,
             None,
@@ -741,7 +791,6 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
 
         let results = list_outputs(
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry,
             None,
@@ -768,15 +817,9 @@ mod tests {
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
         let pool = app.state::<sqlx::SqlitePool>();
 
-        let result = get_output(
-            output_id,
-            USER_ID.to_owned(),
-            PERSONA_ID.to_owned(),
-            registry,
-            pool,
-        )
-        .await
-        .expect("get_output must succeed for an open-profile output");
+        let result = get_output(output_id, PERSONA_ID.to_owned(), registry, pool)
+            .await
+            .expect("get_output must succeed for an open-profile output");
 
         assert_eq!(result.content.as_deref(), Some("visible content"));
     }
@@ -797,14 +840,7 @@ mod tests {
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
         let pool = app.state::<sqlx::SqlitePool>();
 
-        let result = get_output(
-            output_id,
-            USER_ID.to_owned(),
-            PERSONA_ID.to_owned(),
-            registry,
-            pool,
-        )
-        .await;
+        let result = get_output(output_id, PERSONA_ID.to_owned(), registry, pool).await;
 
         assert_eq!(
             result.unwrap_err(),
@@ -824,7 +860,6 @@ mod tests {
 
         let result = get_output(
             "does-not-exist".to_owned(),
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry,
             pool,
@@ -846,7 +881,6 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
 
         let results = list_outputs(
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry,
             Some("focus-a".to_owned()),
@@ -1420,14 +1454,7 @@ mod tests {
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
         let pool = app.state::<sqlx::SqlitePool>();
 
-        let result = get_output(
-            output_id,
-            USER_ID.to_owned(),
-            PERSONA_ID.to_owned(),
-            registry,
-            pool,
-        )
-        .await;
+        let result = get_output(output_id, PERSONA_ID.to_owned(), registry, pool).await;
 
         assert_eq!(
             result.unwrap_err(),
@@ -1449,15 +1476,9 @@ mod tests {
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
         let pool = app.state::<sqlx::SqlitePool>();
 
-        let result = get_output(
-            output_id,
-            USER_ID.to_owned(),
-            PERSONA_ID.to_owned(),
-            registry,
-            pool,
-        )
-        .await
-        .expect("an ingested document under an open Focus must be reachable");
+        let result = get_output(output_id, PERSONA_ID.to_owned(), registry, pool)
+            .await
+            .expect("an ingested document under an open Focus must be reachable");
 
         assert_eq!(result.source, "external_ingested");
         assert_eq!(result.focus_slug.as_deref(), Some("focus-open-slug"));
@@ -1475,7 +1496,6 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
 
         let default_view = list_outputs(
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry,
             None,
@@ -1501,7 +1521,6 @@ mod tests {
         let pool2 = app2.state::<sqlx::SqlitePool>();
 
         let imported_view = list_outputs(
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry2,
             None,

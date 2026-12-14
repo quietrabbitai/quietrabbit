@@ -449,7 +449,8 @@ fn code_for_unlock(e: &StagedUnlockError) -> KeyRotationError {
 
 struct Resident {
     user_id: String,
-    data_key: [u8; kdf::MASTER_KEY_LEN],
+    /// items.id=638: a copy of the resident data key, wiped when dropped.
+    data_key: Zeroizing<[u8; kdf::MASTER_KEY_LEN]>,
     key_epoch: u64,
 }
 
@@ -457,7 +458,7 @@ async fn resident(key_registry: &KeyRegistry) -> Result<Resident, KeyRotationErr
     key_registry
         .with_key(|k| Resident {
             user_id: k.user_id.clone(),
-            data_key: k.data_key,
+            data_key: Zeroizing::new(k.data_key),
             key_epoch: k.key_epoch,
         })
         .await
@@ -579,7 +580,7 @@ async fn authorise_session_change(
     let (dek, attempt) =
         verify_password(&gate, pool, &resident.user_id, &user.display_name, password).await?;
     attempt.discard(pool).await;
-    if *dek != resident.data_key {
+    if *dek != *resident.data_key {
         // The password opens a different key than this session holds: the
         // account was rotated elsewhere.
         return Err(KeyRotationError::EpochChanged);
@@ -748,6 +749,10 @@ pub async fn change_password(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::NotLoggedIn)?;
     let (result, lock) = change_password_core(
         old_password,
         new_password,
@@ -871,6 +876,10 @@ pub async fn begin_new_recovery_phrase(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<NewRecoveryPhrase, KeyRotationError> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::NotLoggedIn)?;
     let password = Zeroizing::new(password);
     authorise_session_change(&key_registry, &pool, &password).await?;
 
@@ -898,6 +907,10 @@ pub async fn begin_new_recovery_phrase(
 pub async fn cancel_new_recovery_phrase(
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::NotLoggedIn)?;
     drop(key_registry.take_pending_new_phrase().await);
     Ok(())
 }
@@ -925,6 +938,10 @@ pub async fn confirm_new_recovery_phrase(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry)
+        .await
+        .map_err(|_| KeyRotationError::NotLoggedIn)?;
     let (result, lock) = confirm_new_recovery_phrase_core(
         password,
         answers,
@@ -1111,13 +1128,19 @@ async fn record_wrong_phrase(pool: &sqlx::SqlitePool, display_name: &str) -> Res
 /// Trim, lowercase and collapse whitespace so pasted or hand-typed words
 /// compare equal.
 fn normalise_phrase(phrase: &str) -> Zeroizing<String> {
-    Zeroizing::new(
-        phrase
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    // items.id=638: built in place in one buffer sized up front, so no
+    // intermediate word, list or regrown buffer holds an unwiped copy.
+    // Lowercasing can lengthen a character, so the buffer allows for it.
+    let mut out = Zeroizing::new(String::with_capacity(phrase.len() * 3));
+    for word in phrase.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for c in word.chars().flat_map(char::to_lowercase) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Forgot the password: set a new password with the 24 recovery words. The
@@ -1185,6 +1208,8 @@ async fn restore_inner(
     pool: &sqlx::SqlitePool,
     end: &mut SessionEnd,
 ) -> Result<(), KeyRotationError> {
+    // items.id=638: the typed words are wiped when this returns.
+    let phrase = Zeroizing::new(phrase);
     let new_password = Zeroizing::new(new_password);
     check_new_password(&new_password)?;
     // The words' shape is checked first and says nothing about any account,
@@ -1475,6 +1500,8 @@ pub async fn cancel_interrupted_rotation_with_phrase(
     phrase: String,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=638: the typed words are wiped when this returns.
+    let phrase = Zeroizing::new(phrase);
     // The words' shape is checked first and says nothing about any account.
     let entropy = data_key::entropy_from_mnemonic(&normalise_phrase(&phrase))
         .map_err(|_| KeyRotationError::PhraseInvalid)?;
@@ -1646,7 +1673,7 @@ mod tests {
                 .with_key(|k| {
                     (
                         k.user_id.clone(),
-                        crate::auth::registry::key_hex(&k.data_key),
+                        crate::auth::registry::key_hex_plain(&k.data_key),
                     )
                 })
                 .await
@@ -1706,7 +1733,7 @@ mod tests {
         /// The account's data key in hex, as a store opener wants it.
         async fn key_hex(&self) -> String {
             self.registry()
-                .with_key(|k| crate::auth::registry::key_hex(&k.data_key))
+                .with_key(|k| crate::auth::registry::key_hex_plain(&k.data_key))
                 .await
                 .unwrap()
         }
@@ -2387,7 +2414,12 @@ mod tests {
         h.login(NEW_PASSWORD).await.unwrap();
         let (key, epoch) = h
             .registry()
-            .with_key(|k| (crate::auth::registry::key_hex(&k.data_key), k.key_epoch))
+            .with_key(|k| {
+                (
+                    crate::auth::registry::key_hex_plain(&k.data_key),
+                    k.key_epoch,
+                )
+            })
             .await
             .unwrap();
         assert_eq!(epoch, 2);
@@ -2501,7 +2533,12 @@ mod tests {
         h.login(NEW_PASSWORD).await.unwrap();
         let (key, epoch) = h
             .registry()
-            .with_key(|k| (crate::auth::registry::key_hex(&k.data_key), k.key_epoch))
+            .with_key(|k| {
+                (
+                    crate::auth::registry::key_hex_plain(&k.data_key),
+                    k.key_epoch,
+                )
+            })
             .await
             .unwrap();
         assert_eq!(epoch, 2);
@@ -3167,7 +3204,11 @@ mod tests {
     async fn interrupted_account(h: &Harness, case: Interrupted) -> Crashed {
         let words = h.account().await;
         let user_id = h.user_id().await;
-        let old_dek = h.registry().with_key(|k| k.data_key).await.unwrap();
+        let old_dek = h
+            .registry()
+            .with_key(|k| Zeroizing::new(k.data_key))
+            .await
+            .unwrap();
         match case {
             Interrupted::Pending => h.crash_with(vec![FaultPoint::AfterStage]).await,
             Interrupted::InProgress => h.crash_with(vec![FaultPoint::AfterItemCommitted(0)]).await,
@@ -3208,7 +3249,7 @@ mod tests {
         Crashed {
             words,
             user_id,
-            old_dek,
+            old_dek: *old_dek,
             rotation_id: pending.rotation_id,
         }
     }
@@ -3259,7 +3300,7 @@ mod tests {
             personal_store::open_personal_db(
                 &c.user_id,
                 "persona-1",
-                &crate::auth::registry::key_hex(&dek)
+                &crate::auth::registry::key_hex_plain(&dek)
             )
             .await
             .is_ok(),

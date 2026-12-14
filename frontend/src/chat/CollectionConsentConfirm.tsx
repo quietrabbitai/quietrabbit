@@ -18,6 +18,7 @@ import { useTranslation } from 'react-i18next'
 import type { CollectionConsentDecision, CollectionConsentState } from '../bindings'
 import type { ConsentActionError } from './useCollectionConsent'
 import './CollectionConsentConfirm.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface CollectionConsentConfirmProps {
   state: CollectionConsentState
@@ -62,7 +63,7 @@ export function CollectionConsentConfirm({ state, busy, error, onDecide }: Colle
           {error.kind === 'stale' && t('navShell.chat.collectionConsent.error.stale')}
           {error.kind === 'unavailable' && t('navShell.chat.collectionConsent.error.unavailable')}
           {(error.kind === 'other' || error.kind === 'withdraw-pending') &&
-            t('navShell.chat.collectionConsent.error.other', { message: error.message })}
+            t('navShell.chat.collectionConsent.error.other', { message: sharedErrorText(t, error.message) })}
         </p>
       )}
       <div className="collection-consent-confirm__footer">

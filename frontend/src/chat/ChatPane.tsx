@@ -42,6 +42,7 @@ import {
 } from '../cloudChatAccess/PrivacyGuardianModal'
 import { latestReads, sendGuard as newSendGuard, type ReadToken } from '../lib/reads'
 import './ChatPane.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface ChatPaneProps {
   /** Matches MiddleZone's own contextKey prop verbatim -- the caller-owned
@@ -361,7 +362,7 @@ export function ChatPane({
     const mountRecheckTimeoutIds: number[] = []
 
     setLoadError(null)
-    commands.listMessages(userId, personaId, contextKey).then(
+    commands.listMessages(personaId, contextKey).then(
       (result) => {
         if (read.stale) return
         if (result.status === 'ok') {
@@ -387,7 +388,7 @@ export function ChatPane({
           if (inFlight?.focus_run_id) {
             const runId = inFlight.focus_run_id
             const inFlightId = inFlight.id
-            commands.getRunStatus(runId, userId, personaId).then((statusResult) => {
+            commands.getRunStatus(runId,personaId).then((statusResult) => {
               if (read.stale) return
               const status = statusResult.status === 'ok' ? statusResult.data : null
               const runClass = classifyRunStatus(status)
@@ -418,7 +419,7 @@ export function ChatPane({
               let attempt = 0
               const tryContent = () => {
                 if (read.stale) return
-                commands.listMessages(userId, personaId, contextKey).then((recheck) => {
+                commands.listMessages(personaId, contextKey).then((recheck) => {
                   if (read.stale) return
                   if (recheck.status === 'ok') {
                     const freshRow = recheck.data.find((m) => m.id === inFlightId)
@@ -580,7 +581,7 @@ export function ChatPane({
 
     listen<MessageContentReadyPayload>('message-content-ready', (event) => {
       if (event.payload.focus_run_id !== activeRunId) return
-      commands.listMessages(userId, personaId, contextKey).then(finalize)
+      commands.listMessages(personaId, contextKey).then(finalize)
     }).then((fn) => {
       if (cancelled) {
         fn()
@@ -623,7 +624,7 @@ export function ChatPane({
     // and let the existing poll/listener keep going untouched.
     const DEAD_STREAK_LIMIT = 2
     const checkStatusAndMaybeStop = (onActive?: () => void) => {
-      commands.getRunStatus(activeRunId, userId, personaId).then((statusResult) => {
+      commands.getRunStatus(activeRunId,personaId).then((statusResult) => {
         if (cancelled || settled) return
         const status = statusResult.status === 'ok' ? statusResult.data : null
         const runClass = classifyRunStatus(status)
@@ -634,7 +635,7 @@ export function ChatPane({
         }
         if (runClass === 'inactive') return
         // runClass === 'dead' from here down.
-        commands.listMessages(userId, personaId, contextKey).then((result) => {
+        commands.listMessages(personaId, contextKey).then((result) => {
           if (cancelled || settled) return
           const liveRow =
             result.status === 'ok'
@@ -656,7 +657,7 @@ export function ChatPane({
     // being lost outright (app restart mid-run, IPC hiccup, the backend's
     // own bounded DB-write timeout), not just late.
     pollIntervalId = window.setInterval(() => {
-      commands.listMessages(userId, personaId, contextKey).then((result) => {
+      commands.listMessages(personaId, contextKey).then((result) => {
         if (cancelled || settled) return
         const liveRow =
           result.status === 'ok'
@@ -673,7 +674,7 @@ export function ChatPane({
     }, CONTENT_POLL_INTERVAL_MS)
 
     pollTimeoutId = window.setTimeout(() => {
-      commands.listMessages(userId, personaId, contextKey).then((result) => {
+      commands.listMessages(personaId, contextKey).then((result) => {
         if (cancelled || settled) return
         const liveRow =
           result.status === 'ok'
@@ -749,7 +750,6 @@ export function ChatPane({
     }
 
     const result = await commands.getPendingCrossPersonaConfirmations({
-      user_id: userId,
       persona_id: personaId,
     })
     if (result.status !== 'ok') {
@@ -792,7 +792,7 @@ export function ChatPane({
       }
     }
     return Array.from(confirmedSet)
-  }, [userId, personaId])
+  }, [personaId])
 
   const handleCrossPersonaResolve = useCallback((decisions: CrossPersonaFactDecision[]) => {
     crossPersonaResolverRef.current?.(decisions)
@@ -827,7 +827,6 @@ export function ChatPane({
         setDraft('')
         setProvenanceOmitted(false)
         const result = await commands.sendMessage({
-          user_id: userId,
           persona_id: personaId,
           context_key: contextKey,
           content: text,
@@ -852,7 +851,7 @@ export function ChatPane({
         sendGuard.end()
         setSending(false)
       })
-  }, [draft, userId, personaId, contextKey, focusId, resolveCrossPersonaConfirmation, sendGuard, chatReads])
+  }, [draft, personaId, contextKey, focusId, resolveCrossPersonaConfirmation, sendGuard, chatReads])
 
   // The transcript row that should render liveContent instead of its own
   // (still-empty, not-yet-backfilled) content -- the placeholder assistant
@@ -950,7 +949,6 @@ export function ChatPane({
       copyPayloadRef.current = null
       commands
         .requestChatCopyGate3Review({
-          user_id: userId,
           persona_id: personaId,
           content_text: text,
         })
@@ -1026,7 +1024,7 @@ export function ChatPane({
           finish({ phase: 'failed', source })
         })
     },
-    [userId, personaId, showCopyReviewOutcome],
+    [personaId, showCopyReviewOutcome],
   )
 
   // items.id=501 slice 2 (decisions.id=846 addendum Q2 option A): the user
@@ -1051,7 +1049,6 @@ export function ChatPane({
       commands
         .submitChatCopyConsentDecision({
           run_id: payload.focus_run_id,
-          user_id: userId,
           persona_id: personaId,
           decisions_json: JSON.stringify(decisions),
         })
@@ -1066,7 +1063,7 @@ export function ChatPane({
         })
         .catch(() => showCopyReviewOutcome({ phase: 'failed', source }))
     },
-    [copyReview, userId, personaId, showCopyReviewOutcome],
+    [copyReview, personaId, showCopyReviewOutcome],
   )
 
   // Cancel leaves the clipboard untouched: nothing was written before the
@@ -1327,7 +1324,7 @@ export function ChatPane({
       setTryAgainError({ runId, message })
     }
     commands
-      .resumeRun({ run_id: runId, user_id: userId, persona_id: personaId })
+      .resumeRun({ run_id: runId, persona_id: personaId })
       .then((result) => {
         if (result.status !== 'ok') undo(result.error)
       })
@@ -1384,7 +1381,7 @@ export function ChatPane({
         <div className="chat-pane__transcript" ref={transcriptRef}>
           {loadError && (
             <p role="alert">
-              {t('navShell.chat.loadError', { message: loadError })}
+              {t('navShell.chat.loadError', { message: sharedErrorText(t, loadError) })}
             </p>
           )}
           {messages.length === 0 && !loadError && (
@@ -1491,23 +1488,23 @@ export function ChatPane({
           )}
           {tryAgainError && (
             <p role="alert" className="chat-pane__send-error">
-              {t('navShell.chat.finalFailure.tryAgainError', { message: tryAgainError.message })}
+              {t('navShell.chat.finalFailure.tryAgainError', { message: sharedErrorText(t, tryAgainError.message) })}
             </p>
           )}
           {retryCancelError && retryCancelError.runId === activeRunId && (
             <p role="alert" className="chat-pane__send-error">
-              {t('navShell.chat.retryWait.cancelError', { message: retryCancelError.message })}
+              {t('navShell.chat.retryWait.cancelError', { message: sharedErrorText(t, retryCancelError.message) })}
             </p>
           )}
           {sendError && (
             <p role="alert" className="chat-pane__send-error">
-              {t('navShell.chat.sendError', { message: sendError })}
+              {t('navShell.chat.sendError', { message: sharedErrorText(t, sendError) })}
             </p>
           )}
           {crossPersonaCheckError && (
             <p role="alert" className="chat-pane__send-error">
               {t('navShell.chat.crossPersonaConfirmCheckError', {
-                message: crossPersonaCheckError,
+                message: sharedErrorText(t, crossPersonaCheckError),
               })}
             </p>
           )}

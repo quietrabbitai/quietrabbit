@@ -700,7 +700,7 @@ async fn async_main() {
                                 (sharing_private_key_opt, personal_key_hex_opt)
                             {
                                 let sharing_private_key =
-                                    x25519_dalek::StaticSecret::from(sharing_private_key_bytes);
+                                    x25519_dalek::StaticSecret::from(*sharing_private_key_bytes);
                                 let resident_personas: std::collections::HashSet<String> = registry
                                     .resident_keys()
                                     .await

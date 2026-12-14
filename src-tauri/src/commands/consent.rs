@@ -87,6 +87,9 @@ use crate::providers::utils::now;
 #[derive(Debug, Deserialize, Type)]
 pub struct SubmitConsentDecisionRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     /// "approved" | "declined"
@@ -96,6 +99,9 @@ pub struct SubmitConsentDecisionRequest {
 #[derive(Debug, Deserialize, Type)]
 pub struct SubmitFloorConsentDecisionRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub abstraction_tier: i32,
@@ -108,6 +114,9 @@ pub struct SubmitFloorConsentDecisionRequest {
 #[derive(Debug, Deserialize, Type)]
 pub struct SubmitElementConsentDecisionRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     /// JSON-serialized Vec<ElementDecision> produced by the frontend.
@@ -122,6 +131,9 @@ pub struct SubmitElementConsentDecisionRequest {
 #[derive(Debug, Deserialize, Type)]
 pub struct SubmitExtractConfirmRequest {
     pub run_id: String,
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     /// JSON-serialized Vec<ExtractConfirmDecision>.
@@ -134,6 +146,9 @@ pub struct SubmitExtractConfirmRequest {
 
 #[derive(Debug, Deserialize, Type)]
 pub struct GetPendingCrossPersonaConfirmationsRequest {
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
 }
@@ -151,6 +166,9 @@ pub(crate) const COPY_REVIEW_DESTINATION_RISK: u8 = 3;
 /// cross-message selection has no single message row to read from.
 #[derive(Debug, Deserialize, Type)]
 pub struct RequestChatCopyGate3ReviewRequest {
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub persona_id: String,
     pub content_text: String,
@@ -170,6 +188,8 @@ pub struct RequestChatCopyGate3ReviewRequest {
 pub struct SubmitFrictionGateDecisionRequest {
     /// "proceed" | "cancel"
     pub decision: String,
+    /// items.id=638: the nonce from the FrictionGateDetail this answers.
+    pub nonce: String,
     pub original_request: crate::commands::persona::UpdateFocusSettingsRequest,
 }
 
@@ -199,9 +219,17 @@ pub struct PendingCrossPersonaFact {
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_consent_decision(
-    request: SubmitConsentDecisionRequest,
+    mut request: SubmitConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -222,9 +250,17 @@ pub async fn submit_consent_decision(
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_floor_consent_decision(
-    request: SubmitFloorConsentDecisionRequest,
+    mut request: SubmitFloorConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -264,9 +300,17 @@ pub async fn submit_floor_consent_decision(
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_element_consent_decision(
-    request: SubmitElementConsentDecisionRequest,
+    mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -321,6 +365,19 @@ pub async fn submit_friction_gate_decision(
     }
 
     let orig = &request.original_request;
+
+    // items.id=638: the decision answers one refused change of a Persona the
+    // session's account belongs to, once: the nonce update_focus_settings
+    // issued with it (commands/friction_nonce.rs). Checked before anything
+    // is read or written.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    crate::auth::session::require_persona_of(&pool, &user_id, &orig.persona_id).await?;
+    if !crate::commands::friction_nonce::take(&user_id, orig, &request.nonce) {
+        return Err(crate::commands::friction_nonce::NONCE_REFUSED.to_owned());
+    }
 
     // Re-read current settings for the audit record's existing_* columns and
     // to recompute which dimension(s) actually trip the gate -- do not trust
@@ -437,9 +494,17 @@ pub async fn submit_friction_gate_decision(
 #[specta::specta]
 pub async fn submit_extract_confirm(
     app_handle: tauri::AppHandle,
-    request: SubmitExtractConfirmRequest,
+    mut request: SubmitExtractConfirmRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     use tauri::Emitter;
 
@@ -647,9 +712,17 @@ pub async fn submit_extract_confirm(
 #[tauri::command]
 #[specta::specta]
 pub async fn get_pending_cross_persona_confirmations(
-    request: GetPendingCrossPersonaConfirmationsRequest,
+    mut request: GetPendingCrossPersonaConfirmationsRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<PendingCrossPersonaFact>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -742,10 +815,17 @@ const CLOUD_FRONTIER_DRAFT_FOCUS_ID: &str = "quick-ask";
 #[specta::specta]
 pub async fn request_chat_copy_gate3_review(
     app_handle: tauri::AppHandle,
-    request: RequestChatCopyGate3ReviewRequest,
+    mut request: RequestChatCopyGate3ReviewRequest,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Gate3ReviewResult, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -769,7 +849,7 @@ pub async fn request_chat_copy_gate3_review(
     let gateway = PrivacyGateway::new(SqliteDisclosureLogger::new(
         &request.user_id,
         &request.persona_id,
-        &key_hex_str,
+        crate::auth::registry::unwiped_copy(&key_hex_str),
     ));
 
     // Unique per call (uuid, not just the timestamp): the key anchors one
@@ -827,9 +907,17 @@ pub async fn request_chat_copy_gate3_review(
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_chat_copy_consent_decision(
-    request: SubmitElementConsentDecisionRequest,
+    mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &request.user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -877,12 +965,12 @@ mod tests {
     use tauri::Manager;
 
     const USER_ID: &str = "user-consent-test";
-    const PERSONA_ID: &str = "persona-consent-test";
+    const PERSONA_ID: &str = "2d4f6b8d-0f2b-4d6f-b8d0-2f4b6d8f0b2d";
     const MASTER_KEY: [u8; crate::auth::kdf::MASTER_KEY_LEN] =
         [0x12u8; crate::auth::kdf::MASTER_KEY_LEN];
 
     fn key_hex_str() -> String {
-        key_hex(&MASTER_KEY)
+        crate::auth::registry::key_hex_plain(&MASTER_KEY)
     }
 
     struct TestEnv {
@@ -1049,10 +1137,7 @@ mod tests {
         let app = logged_in_app(pool.clone()).await;
         let pool_state = app.state::<sqlx::SqlitePool>();
         let applied = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "proceed".to_owned(),
-                original_request,
-            },
+            decision_request("proceed".to_owned(), original_request),
             pool_state,
             app.state(),
         )
@@ -1152,10 +1237,7 @@ mod tests {
             };
             let pool_state = app.state::<sqlx::SqlitePool>();
             submit_friction_gate_decision(
-                SubmitFrictionGateDecisionRequest {
-                    decision: "proceed".to_owned(),
-                    original_request,
-                },
+                decision_request("proceed".to_owned(), original_request),
                 pool_state,
                 app.state(),
             )
@@ -1323,8 +1405,25 @@ mod tests {
         pool
     }
 
+    /// A friction-gate decision carrying the nonce update_focus_settings
+    /// would have issued for `original_request` (items.id=638).
+    fn decision_request(
+        decision: impl Into<String>,
+        original_request: crate::commands::persona::UpdateFocusSettingsRequest,
+    ) -> SubmitFrictionGateDecisionRequest {
+        let nonce = crate::commands::friction_nonce::issue(USER_ID, &original_request);
+        SubmitFrictionGateDecisionRequest {
+            decision: decision.into(),
+            nonce,
+            original_request,
+        }
+    }
+
     /// A mock app whose KeyRegistry holds the test user's key (logged in).
     async fn logged_in_app(pool: sqlx::SqlitePool) -> tauri::App<tauri::test::MockRuntime> {
+        // items.id=638: the commands check that the session's account belongs
+        // to the Persona.
+        crate::test_support::grant_persona(&pool, USER_ID, PERSONA_ID).await;
         let app = mock_app_with_registry(pool);
         crate::test_support::populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY)
             .await;
@@ -1439,7 +1538,7 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
+        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state(), app.state())
             .await
             .expect("an approval is recorded");
 
@@ -1459,7 +1558,7 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state())
+        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state(), app.state())
             .await
             .expect("a decline is recorded");
 
@@ -1492,9 +1591,10 @@ mod tests {
         let app = mock_app_with_registry(shared_pool().await);
         seed_run(RUN_ID, "awaiting_user").await;
 
-        let err = submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
-            .await
-            .expect_err("no key, no write");
+        let err =
+            submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state(), app.state())
+                .await
+                .expect_err("no key, no write");
         assert_eq!(err, "not logged in");
         assert_eq!(total_consent_rows().await, 0);
     }
@@ -1508,11 +1608,15 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_consent_decision(gate3_request("no-such-run", "approved"), app.state())
-            .await
-            .expect_err("unknown run");
+        submit_consent_decision(
+            gate3_request("no-such-run", "approved"),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("unknown run");
         for bad in ["proceed", "APPROVED", ""] {
-            submit_consent_decision(gate3_request(RUN_ID, bad), app.state())
+            submit_consent_decision(gate3_request(RUN_ID, bad), app.state(), app.state())
                 .await
                 .expect_err("unknown decision");
         }
@@ -1528,10 +1632,10 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "complete").await;
 
-        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state())
+        submit_consent_decision(gate3_request(RUN_ID, "approved"), app.state(), app.state())
             .await
             .unwrap();
-        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state())
+        submit_consent_decision(gate3_request(RUN_ID, "declined"), app.state(), app.state())
             .await
             .unwrap();
         let decisions: Vec<String> = consent_rows(RUN_ID)
@@ -1610,9 +1714,13 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_floor_consent_decision(floor_request(RUN_ID, 2, "proceed", true), app.state())
-            .await
-            .expect("floor proceed is recorded");
+        submit_floor_consent_decision(
+            floor_request(RUN_ID, 2, "proceed", true),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("floor proceed is recorded");
 
         assert_eq!(
             consent_rows(RUN_ID).await,
@@ -1623,9 +1731,13 @@ mod tests {
         assert_eq!(pref.abstraction_tier, Some(2));
         assert_eq!(pref.consent_version, "1");
 
-        submit_floor_consent_decision(floor_request(RUN_ID, 3, "proceed", true), app.state())
-            .await
-            .unwrap();
+        submit_floor_consent_decision(
+            floor_request(RUN_ID, 3, "proceed", true),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
         assert_eq!(consent_rows(RUN_ID).await.len(), 2);
         assert_eq!(floor_preference().await.unwrap().abstraction_tier, Some(3));
     }
@@ -1638,9 +1750,13 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_floor_consent_decision(floor_request(RUN_ID, 2, "cancel", true), app.state())
-            .await
-            .expect("floor cancel is recorded");
+        submit_floor_consent_decision(
+            floor_request(RUN_ID, 2, "cancel", true),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("floor cancel is recorded");
 
         assert_eq!(
             consent_rows(RUN_ID).await,
@@ -1658,9 +1774,13 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_run(RUN_ID, "awaiting_user").await;
 
-        submit_floor_consent_decision(floor_request(RUN_ID, 1, "proceed", false), app.state())
-            .await
-            .unwrap();
+        submit_floor_consent_decision(
+            floor_request(RUN_ID, 1, "proceed", false),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             consent_rows(RUN_ID).await,
             vec![("floor".into(), "proceed".into(), Some(1), Some(0), None)]
@@ -1683,7 +1803,7 @@ mod tests {
             floor_request(RUN_ID, 2, "approved", true),
             floor_request("no-such-run", 2, "proceed", true),
         ] {
-            submit_floor_consent_decision(req, app.state())
+            submit_floor_consent_decision(req, app.state(), app.state())
                 .await
                 .expect_err("refused");
         }
@@ -1697,10 +1817,13 @@ mod tests {
         let app = mock_app_with_registry(shared_pool().await);
         seed_run(RUN_ID, "awaiting_user").await;
 
-        let err =
-            submit_floor_consent_decision(floor_request(RUN_ID, 2, "proceed", true), app.state())
-                .await
-                .expect_err("no key, no write");
+        let err = submit_floor_consent_decision(
+            floor_request(RUN_ID, 2, "proceed", true),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("no key, no write");
         assert_eq!(err, "not logged in");
         assert_eq!(total_consent_rows().await, 0);
         assert_eq!(floor_preference().await, None);
@@ -1722,7 +1845,7 @@ mod tests {
             element_json("s2", "keep_private", Some("fact-b"), false)
         );
 
-        submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
+        submit_element_consent_decision(element_request(RUN_ID, &json), app.state(), app.state())
             .await
             .expect("decisions are recorded");
 
@@ -1769,7 +1892,7 @@ mod tests {
             element_json("s2", "release_original", None, true)
         );
 
-        submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
+        submit_element_consent_decision(element_request(RUN_ID, &json), app.state(), app.state())
             .await
             .unwrap();
 
@@ -1798,9 +1921,13 @@ mod tests {
 
         for decision in ["release_original", "keep_private"] {
             let json = format!("[{}]", element_json("s1", decision, None, false));
-            submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
-                .await
-                .unwrap();
+            submit_element_consent_decision(
+                element_request(RUN_ID, &json),
+                app.state(),
+                app.state(),
+            )
+            .await
+            .unwrap();
         }
         let read = output_store::list_element_decisions_for_run(
             USER_ID,
@@ -1832,7 +1959,7 @@ mod tests {
             ),
             ("no-such-run", format!("[{ok}]")),
         ] {
-            submit_element_consent_decision(element_request(run, &json), app.state())
+            submit_element_consent_decision(element_request(run, &json), app.state(), app.state())
                 .await
                 .expect_err("refused");
         }
@@ -1846,9 +1973,13 @@ mod tests {
         seed_run(RUN_ID, "awaiting_user").await;
         let json = format!("[{}]", element_json("s1", "release_original", None, false));
 
-        let err = submit_element_consent_decision(element_request(RUN_ID, &json), app.state())
-            .await
-            .expect_err("no key, no write");
+        let err = submit_element_consent_decision(
+            element_request(RUN_ID, &json),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("no key, no write");
         assert_eq!(err, "not logged in");
         assert_eq!(total_consent_rows().await, 0);
     }
@@ -1875,7 +2006,7 @@ mod tests {
         let key = copy_review_key();
         let json = format!("[{}]", element_json("s1", "keep_private", None, false));
 
-        submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
+        submit_chat_copy_consent_decision(element_request(&key, &json), app.state(), app.state())
             .await
             .expect("copy decisions are recorded");
 
@@ -1907,9 +2038,13 @@ mod tests {
         seed_run(RUN_ID, "awaiting_user").await;
         let json = format!("[{}]", element_json("s1", "release_original", None, false));
 
-        let err = submit_chat_copy_consent_decision(element_request(RUN_ID, &json), app.state())
-            .await
-            .expect_err("not a review key");
+        let err = submit_chat_copy_consent_decision(
+            element_request(RUN_ID, &json),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("not a review key");
         assert!(err.contains("run_id must start with"), "{err}");
         assert_eq!(total_consent_rows().await, 0);
     }
@@ -1929,7 +2064,7 @@ mod tests {
         );
         let json = format!("[{}]", element_json("s1", "generalize", None, false));
 
-        submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
+        submit_chat_copy_consent_decision(element_request(&key, &json), app.state(), app.state())
             .await
             .expect("an API Chat review key is accepted");
         assert_eq!(consent_rows(&key).await.len(), 1);
@@ -1942,9 +2077,13 @@ mod tests {
         let key = copy_review_key();
         let json = format!("[{}]", element_json("s1", "release_original", None, false));
 
-        let err = submit_chat_copy_consent_decision(element_request(&key, &json), app.state())
-            .await
-            .expect_err("no key, no write");
+        let err = submit_chat_copy_consent_decision(
+            element_request(&key, &json),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect_err("no key, no write");
         assert_eq!(err, "not logged in");
         assert_eq!(total_consent_rows().await, 0);
     }
@@ -1988,9 +2127,10 @@ mod tests {
         seed_fact("employer", "SECRET-EMPLOYER", true).await;
         seed_fact("home_city", "SECRET-CITY", false).await;
 
-        let listed = get_pending_cross_persona_confirmations(pending_request(), app.state())
-            .await
-            .expect("listed");
+        let listed =
+            get_pending_cross_persona_confirmations(pending_request(), app.state(), app.state())
+                .await
+                .expect("listed");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].field_name, "employer");
         assert_eq!(
@@ -2009,9 +2149,10 @@ mod tests {
         let app = logged_in_app(shared_pool().await).await;
         seed_fact("home_city", "x", false).await;
 
-        let listed = get_pending_cross_persona_confirmations(pending_request(), app.state())
-            .await
-            .unwrap();
+        let listed =
+            get_pending_cross_persona_confirmations(pending_request(), app.state(), app.state())
+                .await
+                .unwrap();
         assert!(listed.is_empty());
     }
 
@@ -2020,9 +2161,10 @@ mod tests {
         let _env = setup().await;
         let app = mock_app_with_registry(shared_pool().await);
 
-        let err = get_pending_cross_persona_confirmations(pending_request(), app.state())
-            .await
-            .expect_err("no key, no read");
+        let err =
+            get_pending_cross_persona_confirmations(pending_request(), app.state(), app.state())
+                .await
+                .expect_err("no key, no read");
         assert_eq!(err, "not logged in");
     }
 
@@ -2068,10 +2210,7 @@ mod tests {
         assert_ne!(before, ExternalAccess::Unrestricted);
 
         let applied = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "cancel".to_owned(),
-                original_request: loosen_ceiling_request(),
-            },
+            decision_request("cancel".to_owned(), loosen_ceiling_request()),
             app.state(),
             app.state(),
         )
@@ -2096,10 +2235,7 @@ mod tests {
         let before = quick_ask_ceiling(&pool).await;
 
         let err = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "approved".to_owned(),
-                original_request: loosen_ceiling_request(),
-            },
+            decision_request("approved".to_owned(), loosen_ceiling_request()),
             app.state(),
             app.state(),
         )
@@ -2110,10 +2246,7 @@ mod tests {
         let mut unknown_focus = loosen_ceiling_request();
         unknown_focus.focus_id = "no-such-focus".to_owned();
         let err = submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "proceed".to_owned(),
-                original_request: unknown_focus,
-            },
+            decision_request("proceed".to_owned(), unknown_focus),
             app.state(),
             app.state(),
         )
@@ -2125,10 +2258,7 @@ mod tests {
         let mut no_change = loosen_ceiling_request();
         no_change.max_permitted_tier = Some(before);
         submit_friction_gate_decision(
-            SubmitFrictionGateDecisionRequest {
-                decision: "proceed".to_owned(),
-                original_request: no_change,
-            },
+            decision_request("proceed".to_owned(), no_change),
             app.state(),
             app.state(),
         )
@@ -2156,10 +2286,7 @@ mod tests {
 
         for decision in ["proceed", "cancel"] {
             let err = submit_friction_gate_decision(
-                SubmitFrictionGateDecisionRequest {
-                    decision: decision.to_owned(),
-                    original_request: loosen_ceiling_request(),
-                },
+                decision_request(decision.to_owned(), loosen_ceiling_request()),
                 app.state(),
                 app.state(),
             )
@@ -2170,6 +2297,86 @@ mod tests {
 
         assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
         assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
+    }
+
+    /// items.id=638: a decision must carry the nonce update_focus_settings
+    /// issued for this account, Persona, Focus and change, and only once. A
+    /// missing, reused, other-Persona, other-account or other-change nonce is
+    /// refused before anything is read or written, for "proceed" and "cancel".
+    #[tokio::test]
+    async fn submit_friction_gate_decision_needs_its_own_unused_nonce() {
+        const OTHER_PERSONA: &str = "7a3c5e7f-9b1d-4f3a-8c5e-7a9b1c3d5e7f";
+        let _env = setup().await;
+        let pool = shared_pool_with_persona().await;
+        let app = logged_in_app(pool.clone()).await;
+        crate::test_support::grant_persona(&pool, USER_ID, OTHER_PERSONA).await;
+        let before = quick_ask_ceiling(&pool).await;
+        let refused = crate::commands::friction_nonce::NONCE_REFUSED;
+
+        let submit = |decision: &str, nonce: String| SubmitFrictionGateDecisionRequest {
+            decision: decision.to_owned(),
+            nonce,
+            original_request: loosen_ceiling_request(),
+        };
+
+        for decision in ["proceed", "cancel"] {
+            // Missing: none was issued, and an empty one is presented.
+            let err = submit_friction_gate_decision(
+                submit(decision, String::new()),
+                app.state(),
+                app.state(),
+            )
+            .await
+            .expect_err("missing nonce");
+            assert_eq!(err, refused, "missing, {decision}");
+
+            // Issued for another Persona of the same account.
+            let mut elsewhere = loosen_ceiling_request();
+            elsewhere.persona_id = OTHER_PERSONA.to_owned();
+            let nonce = crate::commands::friction_nonce::issue(USER_ID, &elsewhere);
+            let err =
+                submit_friction_gate_decision(submit(decision, nonce), app.state(), app.state())
+                    .await
+                    .expect_err("other Persona's nonce");
+            assert_eq!(err, refused, "other Persona, {decision}");
+
+            // Issued to another account for this very change.
+            let nonce =
+                crate::commands::friction_nonce::issue("someone-else", &loosen_ceiling_request());
+            let err =
+                submit_friction_gate_decision(submit(decision, nonce), app.state(), app.state())
+                    .await
+                    .expect_err("other account's nonce");
+            assert_eq!(err, refused, "other account, {decision}");
+
+            // Issued for a different change on the same Focus.
+            let mut other_change = loosen_ceiling_request();
+            other_change.max_permitted_tier = Some(ExternalAccess::AnonymousRequired);
+            let nonce = crate::commands::friction_nonce::issue(USER_ID, &other_change);
+            let err =
+                submit_friction_gate_decision(submit(decision, nonce), app.state(), app.state())
+                    .await
+                    .expect_err("other change's nonce");
+            assert_eq!(err, refused, "other change, {decision}");
+        }
+        assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
+        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+
+        // Reused: the first answer is taken, the same nonce a second time is not.
+        let nonce = crate::commands::friction_nonce::issue(USER_ID, &loosen_ceiling_request());
+        submit_friction_gate_decision(submit("cancel", nonce.clone()), app.state(), app.state())
+            .await
+            .expect("first use is recorded");
+        let err = submit_friction_gate_decision(submit("proceed", nonce), app.state(), app.state())
+            .await
+            .expect_err("reused nonce");
+        assert_eq!(err, refused);
+        assert_eq!(
+            friction_rows(&pool).await,
+            vec![("cancel".to_owned(), Some("unrestricted".to_owned()))],
+            "only the first answer was recorded"
+        );
+        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
     }
 
     // ----- submit_extract_confirm: the layer it calls ------------------------

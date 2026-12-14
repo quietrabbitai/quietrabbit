@@ -49,11 +49,10 @@ export interface StepReviewController {
 }
 
 export interface UseStepReviewOptions {
-  userId: string
   personaId: string
 }
 
-export function useStepReview({ userId, personaId }: UseStepReviewOptions): StepReviewController {
+export function useStepReview({ personaId }: UseStepReviewOptions): StepReviewController {
   const [state, setState] = useState<HostState>(INITIAL_STATE)
   const stateRef = useRef<HostState>(INITIAL_STATE)
   const aliveRef = useRef(true)
@@ -75,12 +74,12 @@ export function useStepReview({ userId, personaId }: UseStepReviewOptions): Step
           )
           return
         case 'resume':
-          void resumeParkedRun(userId, personaId, effect.runId).then((r) => {
+          void resumeParkedRun(personaId, effect.runId).then((r) => {
             if (r.status !== 'ok') dispatch({ type: 'resume_failed', runId: effect.runId })
           })
           return
         case 'send':
-          void sendAnswers(userId, personaId, effect.runId, effect.decisions).then((r) =>
+          void sendAnswers(personaId, effect.runId, effect.decisions).then((r) =>
             dispatch(
               r.status === 'ok'
                 ? { type: 'send_done', runId: effect.runId }
@@ -99,7 +98,7 @@ export function useStepReview({ userId, personaId }: UseStepReviewOptions): Step
           return
       }
     },
-    [userId, personaId],
+    [personaId],
   )
 
   const dispatch = useCallback(

@@ -18,6 +18,7 @@ import { DeviceLibrary } from './DeviceLibrary'
 import { shouldAskForConsent } from './collectionConsent'
 import { useCollectionConsent } from './useCollectionConsent'
 import './CollectionConsentSection.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface CollectionConsentSectionProps {
   personaId: string
@@ -36,7 +37,7 @@ export function CollectionConsentSection({ personaId, focusId }: CollectionConse
   if (consent.status === 'error' || !consent.state) {
     return (
       <p role="alert" className="collection-consent-section__check-error">
-        {t('navShell.chat.collectionConsent.checkError', { message: consent.loadError ?? '' })}
+        {t('navShell.chat.collectionConsent.checkError', { message: sharedErrorText(t, consent.loadError ?? '') })}
       </p>
     )
   }

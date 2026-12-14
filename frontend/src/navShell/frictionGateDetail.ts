@@ -33,6 +33,8 @@ export interface FrictionGateDetail {
   privacy_would_loosen: boolean
   moves_to_protected: boolean
   max_permitted_tier_would_loosen: boolean
+  // items.id=638: single-use nonce submitFrictionGateDecision must send back.
+  nonce: string
 }
 
 // Record<Union, true> rather than a plain array: this makes both lists
@@ -91,7 +93,10 @@ export function parseFrictionGateDetail(errorText: string): FrictionGateDetail |
       !isPrivacyPreference(candidate.existing_privacy_tier) ||
       (candidate.requested_max_permitted_tier !== null &&
         !isExternalAccess(candidate.requested_max_permitted_tier)) ||
-      !isExternalAccess(candidate.existing_max_permitted_tier)
+      !isExternalAccess(candidate.existing_max_permitted_tier) ||
+      // items.id=638: without its nonce the gate cannot be answered.
+      typeof candidate.nonce !== 'string' ||
+      candidate.nonce === ''
     ) {
       return null
     }

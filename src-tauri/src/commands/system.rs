@@ -249,7 +249,7 @@ fn lookup_or_default<T: Default, E: std::fmt::Display>(what: &str, result: Resul
 /// (presence only, the credential column is never read) and the user's plan
 /// at each provider (account-wide preference rows). Empty with no resident
 /// session.
-async fn load_user_context(session: Option<&(String, String)>) -> UserContext {
+async fn load_user_context(session: Option<&(String, zeroize::Zeroizing<String>)>) -> UserContext {
     let Some((user_id, key_hex_str)) = session else {
         return UserContext::default();
     };
@@ -529,7 +529,7 @@ mod tests {
 
         integration_keys_store::upsert_key(
             "user-d",
-            &key_hex(&master_key),
+            &crate::auth::registry::key_hex_plain(&master_key),
             &first,
             QR_HOSTED_KEY_TYPE,
             "fixture_secret_value",
@@ -560,7 +560,7 @@ mod tests {
 
         integration_keys_store::upsert_key(
             "user-e",
-            &key_hex(&master_key),
+            &crate::auth::registry::key_hex_plain(&master_key),
             &last,
             QR_HOSTED_KEY_TYPE,
             "fixture_secret_value",
@@ -594,7 +594,7 @@ mod tests {
 
         integration_keys_store::upsert_key(
             "user-f",
-            &key_hex(&master_key),
+            &crate::auth::registry::key_hex_plain(&master_key),
             &keyed,
             QR_HOSTED_KEY_TYPE,
             "fixture_secret_value",
@@ -613,10 +613,12 @@ mod tests {
         .await
         .expect("fixture user");
         // The preferences live in the user's encrypted integration_keys.db.
-        let mut keys_conn =
-            crate::persistence::provider_spend_store::open("user-f", &key_hex(&master_key))
-                .await
-                .expect("open integration_keys.db");
+        let mut keys_conn = crate::persistence::provider_spend_store::open(
+            "user-f",
+            &crate::auth::registry::key_hex_plain(&master_key),
+        )
+        .await
+        .expect("open integration_keys.db");
         user_provider_preference_store::upsert_preference(
             &mut keys_conn,
             user_provider_preference_store::NewUserProviderPreference {
@@ -653,7 +655,10 @@ mod tests {
         .await
         .expect("persona-scoped preference row");
 
-        let session = ("user-f".to_owned(), key_hex(&master_key));
+        let session = (
+            "user-f".to_owned(),
+            crate::auth::registry::key_hex(&master_key),
+        );
         let ctx = load_user_context(Some(&session)).await;
         assert_eq!(
             ctx.configured_provider_ids.iter().collect::<Vec<_>>(),

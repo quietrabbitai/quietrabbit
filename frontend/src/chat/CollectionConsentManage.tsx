@@ -16,6 +16,7 @@ import type { CollectionConsentState } from '../bindings'
 import type { ConsentActionError } from './useCollectionConsent'
 import { DeleteEverythingControl } from './DeleteEverythingControl'
 import './CollectionConsentManage.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface CollectionConsentManageProps {
   personaId: string
@@ -59,8 +60,8 @@ export function CollectionConsentManage({
       {error && (
         <p role="alert" className="collection-consent-manage__error">
           {error.kind === 'withdraw-pending'
-            ? t('navShell.chat.collectionConsent.manage.withdrawPending', { message: error.message })
-            : t('navShell.chat.collectionConsent.error.other', { message: error.message })}
+            ? t('navShell.chat.collectionConsent.manage.withdrawPending', { message: sharedErrorText(t, error.message) })
+            : t('navShell.chat.collectionConsent.error.other', { message: sharedErrorText(t, error.message) })}
         </p>
       )}
       <DeleteEverythingControl personaId={personaId} focusId={focusId} />

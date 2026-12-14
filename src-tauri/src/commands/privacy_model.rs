@@ -17,7 +17,11 @@ use crate::conductor::privacy::privacy_filter::{self, PrivacyFilterStatus};
 /// not for display) for a build without the filter or with a developer model.
 #[tauri::command]
 #[specta::specta]
-pub async fn retry_privacy_model_setup() -> Result<PrivacyFilterStatus, String> {
+pub async fn retry_privacy_model_setup(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+) -> Result<PrivacyFilterStatus, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     crate::privacy_model::runtime::retry().map_err(|refusal| refusal.to_string())?;
     Ok(privacy_filter::status().await)
 }

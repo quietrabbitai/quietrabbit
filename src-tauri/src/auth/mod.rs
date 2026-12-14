@@ -22,6 +22,7 @@ pub mod lockout;
 pub mod password_policy;
 pub mod persona_sharing;
 pub mod registry;
+pub mod session;
 pub mod sharing_keypair;
 pub mod subkeys;
 pub mod user_store;

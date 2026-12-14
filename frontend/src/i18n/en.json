@@ -955,5 +955,9 @@
     "stop": {
       "sensitive_blocked": "This step's result contains sensitive information that can't be passed to a service outside your device, so the run stopped here. Nothing was sent."
     }
+  },
+  "errors": {
+    "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
+    "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it."
   }
 }

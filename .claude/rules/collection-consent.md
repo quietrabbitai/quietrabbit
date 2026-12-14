@@ -43,7 +43,7 @@ data, stage 3 the frontend confirm.
   version that is not current is consent_text_stale), withdraw_collection_consent,
   list_consent_audit_events. Each takes writer_gate::command first, derives the user and
   key from the session (no user_id argument), checks the Persona id is a UUID the user
-  belongs to (private require_persona, for items.id=638 to lift) and has a *_for_session
+  belongs to (through auth/session.rs, ipc rule file) and has a *_for_session
   body. Write order is fail-safe both ways: a GRANT appends the audit event FIRST and the
   flag second (a crash leaves collection off, the retry reuses the event); a WITHDRAWAL
   clears the flag FIRST and appends the event second, and errors if the event fails so the

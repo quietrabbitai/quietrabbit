@@ -46,7 +46,7 @@ use tauri::State;
 use crate::auth::registry::KeyRegistry;
 use crate::commands::persona::session_user_and_key;
 use crate::conductor::step_review::{self, PendingStepReview};
-use crate::persistence::{output_store, persona_store};
+use crate::persistence::output_store;
 
 /// Every error string this module returns.
 pub const ERROR_CODES: [&str; 3] = [
@@ -73,22 +73,22 @@ fn canonical_uuid(s: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The Persona id must be a canonical UUID AND belong to the signed-in user. The
-/// two failures answer alike. Private on purpose, like the other commands' copies,
-/// so items.id=638 can lift it into one shared check.
+/// The Persona id must be a canonical UUID AND belong to the signed-in user; the
+/// two failures answer alike (persona_not_found). The check is the shared one
+/// (auth::session::check_persona, items.id=638); a failed lookup keeps this
+/// module's own answer.
 async fn require_persona(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     persona_id: &str,
 ) -> Result<(), String> {
-    if !canonical_uuid(persona_id) {
-        return Err("persona_not_found".to_owned());
-    }
-    match persona_store::is_user_in_persona(pool, user_id, persona_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("persona_not_found".to_owned()),
-        Err(e) => Err(unavailable("persona lookup", e)),
-    }
+    use crate::auth::session::{check_persona, PersonaCheck, PERSONA_NOT_FOUND};
+    check_persona(pool, user_id, persona_id)
+        .await
+        .map_err(|err| match err {
+            PersonaCheck::NotFound => PERSONA_NOT_FOUND.to_owned(),
+            PersonaCheck::Lookup(e) => unavailable("persona lookup", e),
+        })
 }
 
 /// A run id is a canonical UUID (every run, API Chat's included, mints one).
@@ -107,6 +107,10 @@ pub async fn get_pending_step_review(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Option<PendingStepReview>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &request.persona_id)
+        .await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     get_pending_step_review_for_session(
@@ -158,6 +162,9 @@ pub async fn list_pending_step_reviews(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<PendingStepReview>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     list_pending_step_reviews_for_session(&pool, &user_id, &key_hex, &persona_id).await
@@ -189,6 +196,10 @@ pub async fn decline_step_review(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<bool, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &request.persona_id)
+        .await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     decline_step_review_for_session(
@@ -234,11 +245,11 @@ pub(crate) async fn decline_step_review_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::conductor::step_review::{
         fake::{asked_span, FakeScanner},
         review_prompt, Park, ReviewDecision, ReviewInput, STATE_NEEDS_RESUME, STATE_READY,
     };
+    use crate::persistence::persona_store;
     use crate::persistence::step_review_store::{self as store, ReviewOutcome};
     use crate::test_support::ENV_MUTEX;
 
@@ -279,7 +290,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = uuid::Uuid::new_v4().to_string();
         crate::auth::user_store::create_user(
             &pool,

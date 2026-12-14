@@ -60,7 +60,7 @@ check('FE-1', () => {
 check('FE-2', () =>
   // The transcript reads of the chat-switch effect. The run-polling effect's
   // own reads further down already check that effect's cancel flag.
-  everyAnswerChecksItsToken('chat/ChatPane.tsx', 'commands.listMessages(userId, personaId, contextKey).then(', [
+  everyAnswerChecksItsToken('chat/ChatPane.tsx', 'commands.listMessages(personaId, contextKey).then(', [
     '// Re-fetch on mount / contextKey change',
     'mountRecheckTimeoutIds.forEach',
   ]),

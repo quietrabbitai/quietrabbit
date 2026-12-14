@@ -9,16 +9,22 @@
 #[tauri::command]
 #[specta::specta]
 pub async fn get_focus_builder_session(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     _focus_id: Option<String>,
 ) -> Result<crate::commands::NotImplementedPlaceholder, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     Err("not_implemented".to_string())
 }
 
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_focus_builder_step(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     _session_id: String,
     _input: crate::commands::NotImplementedPlaceholder,
 ) -> Result<crate::commands::NotImplementedPlaceholder, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
     Err("not_implemented".to_string())
 }

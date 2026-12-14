@@ -42,6 +42,7 @@ import { PersonaPillRow } from './persona/PersonaPillRow'
 import { usePersonaLocalFilter } from './persona/usePersonaLocalFilter'
 import '../chat/ChatHistoryList.css'
 import './HistoryScreen.css'
+import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 /** Hand-declared, not generated: ChatActivityUpdatedPayload
  *  (commands/messages.rs) is emitted via AppHandle::emit(), not
@@ -226,7 +227,6 @@ export function HistoryScreen({
           ) : (
             <ChatHistoryAction
               key={libraryFilter}
-              userId={userId}
               personaId={libraryFilter}
               onResumeChat={(chat) => onOpenPersonaChat(libraryFilter, chat)}
             />
@@ -260,11 +260,9 @@ export function HistoryScreen({
 }
 
 function ChatHistoryAction({
-  userId,
   personaId,
   onResumeChat,
 }: {
-  userId: string
   personaId: string
   onResumeChat: (chat: ChatInfo) => void
 }) {
@@ -277,7 +275,7 @@ function ChatHistoryAction({
   const [chatReads] = useState(latestReads)
   const fetchChats = useCallback(() => {
     const read = chatReads.begin()
-    commands.listChats(userId, personaId).then((result) => {
+    commands.listChats(personaId).then((result) => {
       if (read.stale) return
       if (result.status === 'ok') {
         setChats(result.data)
@@ -285,7 +283,7 @@ function ChatHistoryAction({
         setError(result.error)
       }
     })
-  }, [userId, personaId, chatReads])
+  }, [personaId, chatReads])
 
   useEffect(() => {
     setChats([])
@@ -325,7 +323,7 @@ function ChatHistoryAction({
   return (
     <div className="history-screen__chat-history">
       {error && (
-        <p role="alert">{t('navShell.chatHistoryList.loadError', { message: error })}</p>
+        <p role="alert">{t('navShell.chatHistoryList.loadError', { message: sharedErrorText(t, error) })}</p>
       )}
       {chats.length === 0 && !error && (
         <p className="history-screen__empty">{t('navShell.chatHistoryList.empty')}</p>

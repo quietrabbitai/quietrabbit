@@ -143,6 +143,9 @@ pub struct PersonaInfo {
 
 #[derive(Debug, Deserialize, Type)]
 pub struct CreatePersonaRequest {
+    /// items.id=638: never read from the webview; the command fills it from
+    /// the session before anything else.
+    #[serde(skip)]
     pub user_id: String,
     pub name: String,
     pub color: Option<String>,
@@ -210,6 +213,9 @@ pub struct FrictionGateDetail {
     /// items.id=321: true when max_permitted_tier would numerically
     /// increase -- same loosening direction as privacy_tier.
     pub max_permitted_tier_would_loosen: bool,
+    /// items.id=638: the single-use nonce `submit_friction_gate_decision`
+    /// must present with this same request (commands/friction_nonce.rs).
+    pub nonce: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -222,7 +228,7 @@ pub struct FrictionGateDetail {
 pub(crate) async fn session_for_user(
     key_registry: &KeyRegistry,
     user_id: &str,
-) -> Result<String, String> {
+) -> Result<zeroize::Zeroizing<String>, String> {
     let (session_user, key_hex_str) = key_registry
         .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
         .await
@@ -237,7 +243,7 @@ pub(crate) async fn session_for_user(
 /// session's own user and take no user_id argument.
 pub(crate) async fn session_user_and_key(
     key_registry: &KeyRegistry,
-) -> Result<(String, String), String> {
+) -> Result<(String, zeroize::Zeroizing<String>), String> {
     key_registry
         .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
         .await
@@ -247,10 +253,14 @@ pub(crate) async fn session_user_and_key(
 #[tauri::command]
 #[specta::specta]
 pub async fn list_personas(
-    user_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<PersonaInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = session_for_user(&key_registry, &user_id).await?;
 
@@ -274,10 +284,15 @@ pub async fn list_personas(
 #[tauri::command]
 #[specta::specta]
 pub async fn create_persona(
-    request: CreatePersonaRequest,
+    mut request: CreatePersonaRequest,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<CreatePersonaResponse, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    request.user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     if request.name.trim().is_empty() {
         return Err("persona name cannot be empty".to_string());
@@ -313,11 +328,17 @@ pub async fn create_persona(
 #[tauri::command]
 #[specta::specta]
 pub async fn list_focuses(
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<FocusInfo>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -358,12 +379,18 @@ pub async fn list_focuses(
 #[tauri::command]
 #[specta::specta]
 pub async fn get_focus_settings(
-    user_id: String,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     focus_id: String,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<FocusInfo, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -407,11 +434,17 @@ pub async fn get_focus_settings(
 #[tauri::command]
 #[specta::specta]
 pub async fn update_focus_settings(
-    user_id: String,
     key_registry: State<'_, KeyRegistry>,
     request: UpdateFocusSettingsRequest,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<FocusInfo, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &request.persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let key_hex_str = key_registry
         .with_key(|k| key_hex(&k.data_key))
@@ -476,6 +509,7 @@ pub async fn update_focus_settings(
             privacy_would_loosen,
             moves_to_protected,
             max_permitted_tier_would_loosen,
+            nonce: crate::commands::friction_nonce::issue(&user_id, &request),
         };
         let detail_json =
             serde_json::to_string(&detail).unwrap_or_else(|_| "friction_gate_blocked".to_owned());
@@ -528,7 +562,7 @@ mod tests {
     use tauri::Manager;
 
     const USER_ID: &str = "user-persona-test";
-    const PERSONA_ID: &str = "persona-persona-test";
+    const PERSONA_ID: &str = "3a8e7d61-2f4b-4b9c-8e1d-5c6f7a8b9c0d";
     const MASTER_KEY: [u8; crate::auth::kdf::MASTER_KEY_LEN] =
         [0xABu8; crate::auth::kdf::MASTER_KEY_LEN];
 
@@ -619,7 +653,7 @@ mod tests {
         let registry = app.state::<KeyRegistry>();
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
         let pool = app.state::<sqlx::SqlitePool>();
-        let personas = list_personas(USER_ID.to_owned(), registry, pool)
+        let personas = list_personas(registry, pool)
             .await
             .expect("list_personas must succeed");
 
@@ -650,7 +684,7 @@ mod tests {
         let registry = app.state::<KeyRegistry>();
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
         let pool = app.state::<sqlx::SqlitePool>();
-        let personas = list_personas(USER_ID.to_owned(), registry, pool)
+        let personas = list_personas(registry, pool)
             .await
             .expect("list_personas must succeed");
 
@@ -679,7 +713,7 @@ mod tests {
         let registry = app.state::<KeyRegistry>();
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
         let pool = app.state::<sqlx::SqlitePool>();
-        let before = list_personas(USER_ID.to_owned(), registry.clone(), pool.clone())
+        let before = list_personas(registry.clone(), pool.clone())
             .await
             .expect("list_personas must succeed");
         assert_eq!(
@@ -704,7 +738,7 @@ mod tests {
             .expect("create_focus_settings must succeed");
         }
 
-        let after = list_personas(USER_ID.to_owned(), registry, pool)
+        let after = list_personas(registry, pool)
             .await
             .expect("list_personas must succeed");
         assert_eq!(
@@ -799,7 +833,6 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
 
         let info = get_focus_settings(
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry,
             "quick-ask".to_owned(),
@@ -847,7 +880,6 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
 
         let info = get_focus_settings(
-            USER_ID.to_owned(),
             PERSONA_ID.to_owned(),
             registry,
             "quick-ask".to_owned(),
@@ -894,7 +926,7 @@ mod tests {
         populate_registry(&registry, USER_ID, MASTER_KEY).await;
         let pool = app.state::<sqlx::SqlitePool>();
 
-        let focuses = list_focuses(USER_ID.to_owned(), PERSONA_ID.to_owned(), registry, pool)
+        let focuses = list_focuses(PERSONA_ID.to_owned(), registry, pool)
             .await
             .expect("list_focuses must succeed");
 
@@ -938,7 +970,6 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
 
         let err = update_focus_settings(
-            USER_ID.to_owned(),
             registry,
             UpdateFocusSettingsRequest {
                 persona_id: PERSONA_ID.to_owned(),
@@ -1069,6 +1100,7 @@ mod tests {
             privacy_would_loosen: true,
             moves_to_protected: false,
             max_permitted_tier_would_loosen: false,
+            nonce: "n1".to_owned(),
         };
 
         let json = serde_json::to_string(&detail).expect("FrictionGateDetail must serialize");
@@ -1130,30 +1162,22 @@ mod tests {
         }
     }
 
-    /// items.id=661: the names come from the unlocked user's encrypted
-    /// registry, so a user_id other than the session's is refused, and so is
-    /// a call with nobody logged in.
+    /// items.id=661, items.id=638: the account is the session's. With nobody
+    /// logged in both commands refuse; a user_id the webview puts in the
+    /// request is never read, so the persona lands in the session's account.
     #[tokio::test]
-    async fn list_and_create_personas_refuse_a_user_id_that_is_not_the_session() {
+    async fn list_and_create_personas_take_the_account_from_the_session() {
         let _env = setup().await;
         let app = mock_app_with_registry(_env.pool.clone());
         let registry = app.state::<KeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
         // Nobody logged in.
-        assert!(
-            list_personas(USER_ID.to_owned(), registry.clone(), pool.clone())
-                .await
-                .is_err()
-        );
-
-        populate_registry(&registry, USER_ID, MASTER_KEY).await;
-        let other = list_personas("someone-else".to_owned(), registry.clone(), pool.clone()).await;
-        assert!(other.is_err(), "{other:?}");
-        let created = create_persona(
+        assert!(list_personas(registry.clone(), pool.clone()).await.is_err());
+        let refused = create_persona(
             CreatePersonaRequest {
-                user_id: "someone-else".to_owned(),
-                name: "Not Mine".to_owned(),
+                user_id: USER_ID.to_owned(),
+                name: "Nobody".to_owned(),
                 color: None,
                 persona_type: None,
             },
@@ -1161,7 +1185,31 @@ mod tests {
             pool.clone(),
         )
         .await;
-        assert!(created.is_err(), "{created:?}");
+        assert_eq!(refused.err().as_deref(), Some("not logged in"));
+
+        populate_registry(&registry, USER_ID, MASTER_KEY).await;
+        // A request naming another account still creates in the session's.
+        let request: CreatePersonaRequest = serde_json::from_value(serde_json::json!({
+            "user_id": "someone-else",
+            "name": "Not Mine",
+            "color": null,
+            "persona_type": null,
+        }))
+        .unwrap();
+        assert_eq!(request.user_id, "", "the webview's user_id is never read");
+        let landed = create_persona(request, registry.clone(), pool.clone())
+            .await
+            .expect("create_persona uses the session's account");
+        assert!(
+            persona_store::is_user_in_persona(&_env.pool, USER_ID, &landed.persona_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !persona_store::is_user_in_persona(&_env.pool, "someone-else", &landed.persona_id)
+                .await
+                .unwrap()
+        );
 
         // The session's own user works end to end, name from the registry.
         let made = create_persona(
@@ -1176,13 +1224,12 @@ mod tests {
         )
         .await
         .expect("create_persona for the session user must succeed");
-        let listed = list_personas(USER_ID.to_owned(), registry, pool)
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, made.persona_id);
-        assert_eq!(listed[0].display_name, "Mine");
-        assert_eq!(listed[0].persona_type, "protected");
-        assert_eq!(listed[0].color.as_deref(), Some("teal"));
+        let listed = list_personas(registry, pool).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        let mine = listed.iter().find(|p| p.id == made.persona_id).unwrap();
+        assert_eq!(mine.display_name, "Mine");
+        assert_eq!(mine.persona_type, "protected");
+        assert_eq!(mine.color.as_deref(), Some("teal"));
+        assert!(listed.iter().any(|p| p.id == landed.persona_id));
     }
 }

@@ -62,7 +62,6 @@ use crate::persistence::consent_audit_store::{
     self as audit, ConsentAuditRecord, ConsentEventType, NewConsentEvent,
 };
 use crate::persistence::focus_settings_store::{self as settings, CollectionConsent};
-use crate::persistence::persona_store;
 use crate::persistence::personal_store::open_personal_db;
 
 const SUMMARY_GRANTED: &str = "Collection consent granted for this Focus.";
@@ -109,26 +108,22 @@ pub struct ConsentAuditEvent {
 // Validation helpers
 // ---------------------------------------------------------------------------
 
-/// The Persona id must be a canonical UUID AND belong to the signed-in user. The
-/// two failures answer alike (persona_not_found): nothing is learned about
-/// another account's Personas. Private on purpose, so items.id=638 can lift it
-/// into one shared check without a caller outside this module to move.
+/// The Persona id must be a canonical UUID AND belong to the signed-in user; the
+/// two failures answer alike (persona_not_found). The check is the shared one
+/// (auth::session::check_persona, items.id=638); a failed lookup keeps this
+/// module's own answer.
 pub(crate) async fn require_persona(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     persona_id: &str,
 ) -> Result<(), String> {
-    let canonical = uuid::Uuid::parse_str(persona_id)
-        .map(|u| u.hyphenated().to_string() == persona_id)
-        .unwrap_or(false);
-    if !canonical {
-        return Err("persona_not_found".to_owned());
-    }
-    match persona_store::is_user_in_persona(pool, user_id, persona_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("persona_not_found".to_owned()),
-        Err(e) => Err(e.to_string()),
-    }
+    use crate::auth::session::{check_persona, PersonaCheck, PERSONA_NOT_FOUND};
+    check_persona(pool, user_id, persona_id)
+        .await
+        .map_err(|err| match err {
+            PersonaCheck::NotFound => PERSONA_NOT_FOUND.to_owned(),
+            PersonaCheck::Lookup(e) => e,
+        })
 }
 
 /// A Focus slug: lowercase letters, digits, '-' and '_', 1 to 64 characters.
@@ -445,6 +440,9 @@ pub async fn get_collection_consent_state(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<CollectionConsentState, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, _key_hex) = session_user_and_key(&key_registry).await?;
     get_state_for_session(&pool, &user_id, &persona_id, &focus_id).await
@@ -462,6 +460,9 @@ pub async fn submit_collection_consent_decision(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<CollectionConsentState, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     submit_decision_for_session(
@@ -488,6 +489,9 @@ pub async fn withdraw_collection_consent(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<CollectionConsentState, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     withdraw_for_session(&pool, &user_id, &key_hex, &persona_id, &focus_id, &no_hook).await
@@ -501,6 +505,9 @@ pub async fn list_consent_audit_events(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<ConsentAuditEvent>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     list_events_for_session(&pool, &user_id, &key_hex, &persona_id, &focus_id).await
@@ -517,7 +524,6 @@ pub async fn list_consent_audit_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::conductor::tokens::ExternalAccess;
     use crate::persistence::persona_store;
     use crate::test_support::{mock_app_with_registry, populate_registry, ENV_MUTEX};
@@ -600,7 +606,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = add_user(&pool, "Consent User").await;
         let persona = add_persona(&pool, &user, &key).await;
         Env {

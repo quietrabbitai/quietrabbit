@@ -42,7 +42,11 @@ pub async fn set_persona_share_sync_folder(
     role: String,
     folder_path: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let role = SyncRole::parse(&role).map_err(|e| e.to_string())?;
     let (user_id, key_hex_str) =
@@ -69,7 +73,11 @@ pub async fn get_persona_share_sync_folder(
     persona_id: String,
     share_id: String,
     key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Option<PersonaShareSyncSettingsInfo>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex_str) =
         crate::commands::persona::session_user_and_key(&key_registry).await?;
@@ -99,6 +107,9 @@ pub async fn get_persona_share_sync_folder(
 
 #[cfg(test)]
 mod tests {
+    /// items.id=638: commands check Persona ownership, so the fixture Persona
+    /// is a canonical UUID that "user-1" belongs to.
+    const PERSONA_1: &str = "5e7a9c1b-3d5f-4b7d-8f1a-4c6e8a0b2d3f";
     use super::*;
     use crate::test_support::{mock_app_with_registry, populate_registry, ENV_MUTEX};
     use tauri::Manager;
@@ -135,6 +146,7 @@ mod tests {
             ))
             .await
             .expect("shared.db pool must connect");
+        crate::test_support::grant_persona(&pool, "user-1", PERSONA_1).await;
 
         TestEnv {
             _tempdir: tempdir,
@@ -159,10 +171,14 @@ mod tests {
             [0x11u8; crate::auth::kdf::MASTER_KEY_LEN],
         )
         .await;
-        let result =
-            get_persona_share_sync_folder("persona-1".to_owned(), "share-1".to_owned(), registry)
-                .await
-                .expect("get_persona_share_sync_folder must succeed");
+        let result = get_persona_share_sync_folder(
+            PERSONA_1.to_owned(),
+            "share-1".to_owned(),
+            registry,
+            app.state(),
+        )
+        .await
+        .expect("get_persona_share_sync_folder must succeed");
         assert!(result.is_none());
     }
 
@@ -178,20 +194,25 @@ mod tests {
         )
         .await;
         set_persona_share_sync_folder(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "share-1".to_owned(),
             "owner".to_owned(),
             "/mnt/nas/family".to_owned(),
             registry.clone(),
+            app.state(),
         )
         .await
         .expect("set_persona_share_sync_folder must succeed");
 
-        let info =
-            get_persona_share_sync_folder("persona-1".to_owned(), "share-1".to_owned(), registry)
-                .await
-                .expect("get_persona_share_sync_folder must succeed")
-                .expect("settings must exist after set_persona_share_sync_folder");
+        let info = get_persona_share_sync_folder(
+            PERSONA_1.to_owned(),
+            "share-1".to_owned(),
+            registry,
+            app.state(),
+        )
+        .await
+        .expect("get_persona_share_sync_folder must succeed")
+        .expect("settings must exist after set_persona_share_sync_folder");
         assert_eq!(info.role, "owner");
         assert_eq!(info.folder_path, "/mnt/nas/family");
         assert!(info.last_synced_at.is_none());
@@ -209,11 +230,12 @@ mod tests {
         )
         .await;
         let result = set_persona_share_sync_folder(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "share-1".to_owned(),
             "bystander".to_owned(),
             "/mnt/nas/family".to_owned(),
             registry,
+            app.state(),
         )
         .await;
         assert!(result.is_err());
@@ -231,11 +253,12 @@ mod tests {
         )
         .await;
         let result = set_persona_share_sync_folder(
-            "persona-1".to_owned(),
+            PERSONA_1.to_owned(),
             "share-1".to_owned(),
             "recipient".to_owned(),
             "   ".to_owned(),
             registry,
+            app.state(),
         )
         .await;
         assert!(result.is_err());

@@ -4392,7 +4392,9 @@ mod tests {
     const FIXTURE_KEY_HEX_BYTE: u8 = 0x77;
 
     fn fixture_key_hex() -> String {
-        crate::auth::registry::key_hex(&[FIXTURE_KEY_HEX_BYTE; crate::auth::kdf::MASTER_KEY_LEN])
+        crate::auth::registry::key_hex_plain(
+            &[FIXTURE_KEY_HEX_BYTE; crate::auth::kdf::MASTER_KEY_LEN],
+        )
     }
 
     /// Give a fixture provider row everything a hosted call needs and point
