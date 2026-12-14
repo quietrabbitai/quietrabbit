@@ -74,7 +74,7 @@
         "confirmRemove": "Remove key",
         "keep": "Keep it",
         "removed": "The saved key for {{provider}} was removed.",
-        "alreadyGone": "There was no saved key for {{provider}} any more.",
+        "alreadyGone": "The key for {{provider}} had already been removed.",
         "failed": "The key for {{provider}} couldn't be removed. Please try again."
       },
       "changePassword": {
