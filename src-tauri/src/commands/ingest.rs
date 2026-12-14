@@ -246,7 +246,8 @@ fn is_ocr_extension(path: &Path) -> bool {
 /// (reproducibly emits an immediate stop token / empty output on real
 /// document images -- root-caused, not a mystery). See
 /// providers::ocr_eval.rs for the eval harness that produced this call.
-const OCR_MODEL: &str = "seriouswebby/paddleocr-vl-1.6:latest";
+// items.id=1035: the tag lives beside its digest pin in curated_models.rs.
+const OCR_MODEL: &str = crate::providers::curated_models::OCR_MODEL_TAG;
 
 /// PaddleOCR-VL is not instruction-following -- it selects its output mode
 /// from a literal short task-prefix ("OCR:", "Table Recognition:",

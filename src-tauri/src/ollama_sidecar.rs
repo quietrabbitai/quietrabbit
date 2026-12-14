@@ -1066,6 +1066,16 @@ fn sidecar_env(port: u16, models_dir: &Path) -> Vec<(OsString, OsString)> {
             models_dir.as_os_str().to_owned(),
         ),
         (OsString::from("OLLAMA_NO_CLOUD"), OsString::from("1")),
+        // items.id=1035 (M-6): the origins allowed to call the sidecar from a
+        // web page are QR's to set, never inherited. Ollama always adds its
+        // built-in list (localhost, 127.0.0.1 and 0.0.0.0 on any port, and
+        // app://, file://, tauri://, vscode-webview://, vscode-file://) and
+        // this value can only add to it, so QR adds nothing beyond the
+        // sidecar's own address.
+        (
+            OsString::from("OLLAMA_ORIGINS"),
+            OsString::from(format!("http://127.0.0.1:{port}")),
+        ),
     ];
     if cfg!(windows) {
         envs.extend(windows_home_env(Path::new(&home)));
@@ -1275,6 +1285,10 @@ mod tests {
                     ("OLLAMA_HOST".to_owned(), format!("127.0.0.1:{port}")),
                     ("OLLAMA_MODELS".to_owned(), "/data/ollama_models".to_owned()),
                     ("OLLAMA_NO_CLOUD".to_owned(), "1".to_owned()),
+                    (
+                        "OLLAMA_ORIGINS".to_owned(),
+                        format!("http://127.0.0.1:{port}")
+                    ),
                     // Built with `join`, so the separator is the platform's:
                     // `/data\ollama_home` on Windows, `/data/ollama_home` elsewhere.
                     (

@@ -27,6 +27,58 @@
 /// Tags QR may pull. Exact match only; see the module comment.
 pub const CURATED_LOCAL_MODEL_TAGS: &[&str] = &["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b"];
 
+/// The vision-OCR model ingestion runs (commands/ingest.rs). Not a curated
+/// chat model: it is never routed to and never offered for install, but it is
+/// pinned below like the curated ones (items.id=1035 rider, Efficiency 15).
+pub const OCR_MODEL_TAG: &str = "seriouswebby/paddleocr-vl-1.6:latest";
+
+/// items.id=1035 (M-6): the manifest digest each model QR runs must have.
+/// Ollama reports a model's digest in `/api/tags` as the sha256 of its
+/// manifest, so a tag that now points at different weights, or a model
+/// replaced on disk through the sidecar's unauthenticated API, shows a
+/// different digest. QR checks it after a pull and before every generate or
+/// chat call, and refuses on any difference (fail closed).
+///
+/// Values: sha256 of the manifest body served by registry.ollama.ai on
+/// 2026-12-14 (handoff 7 records). qwen2.5:7b was read from the registry
+/// only. Changing a model means changing its line here, reviewed like a code
+/// change.
+pub const PINNED_MODEL_DIGESTS: &[(&str, &str)] = &[
+    (
+        "llama3.2:3b",
+        "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72",
+    ),
+    (
+        "llama3.1:8b",
+        "46e0c10c039e019119339687c3c1757cc81b9da49709a3b3924863ba87ca666e",
+    ),
+    (
+        "qwen2.5:7b",
+        "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
+    ),
+    (
+        OCR_MODEL_TAG,
+        "1869c3c942efa741250b7dada8dc4760db10fd46a52dc257afdf8f10134c2729",
+    ),
+];
+
+/// The pinned digest for exactly `tag`, or `None` if QR has no pin for it
+/// (and so must not run it).
+pub fn pinned_digest(tag: &str) -> Option<&'static str> {
+    PINNED_MODEL_DIGESTS
+        .iter()
+        .find(|(t, _)| *t == tag)
+        .map(|(_, d)| *d)
+}
+
+/// Whether the digest Ollama reports for an installed model is the pinned
+/// one. Ollama writes it as bare hex; a `sha256:` prefix is accepted too.
+/// Exact comparison otherwise (no case folding).
+pub fn digest_matches_pin(tag: &str, reported: &str) -> bool {
+    let reported = reported.strip_prefix("sha256:").unwrap_or(reported);
+    pinned_digest(tag) == Some(reported)
+}
+
 /// Whether `tag` is exactly one of [`CURATED_LOCAL_MODEL_TAGS`].
 ///
 /// Everything else is refused: any registry host or path prefix
@@ -41,6 +93,39 @@ pub fn is_curated_local_model_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// items.id=1035 (M-6): every curated tag and the OCR model have a pin,
+    /// and every pin is a full lowercase sha256.
+    #[test]
+    fn every_model_qr_runs_has_a_digest_pin() {
+        for tag in CURATED_LOCAL_MODEL_TAGS.iter().chain([&OCR_MODEL_TAG]) {
+            let pin = pinned_digest(tag).unwrap_or_else(|| panic!("{tag} has no pin"));
+            assert_eq!(pin.len(), 64, "{tag}");
+            assert!(
+                pin.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{tag}"
+            );
+        }
+        assert_eq!(
+            PINNED_MODEL_DIGESTS.len(),
+            CURATED_LOCAL_MODEL_TAGS.len() + 1,
+            "a pin for a model QR does not run widens nothing, but is a mistake"
+        );
+    }
+
+    #[test]
+    fn only_the_pinned_digest_matches() {
+        let pin = pinned_digest("llama3.2:3b").unwrap();
+        assert!(digest_matches_pin("llama3.2:3b", pin));
+        assert!(digest_matches_pin("llama3.2:3b", &format!("sha256:{pin}")));
+        assert!(!digest_matches_pin("llama3.2:3b", &pin.to_uppercase()));
+        assert!(!digest_matches_pin("llama3.2:3b", &pin[..12]));
+        assert!(!digest_matches_pin("llama3.2:3b", ""));
+        assert!(!digest_matches_pin("llama3.1:8b", pin));
+        assert!(!digest_matches_pin("llama3.2:1b", pin), "no pin, no match");
+        assert_eq!(pinned_digest("llama3.2:latest"), None);
+    }
 
     #[test]
     fn every_curated_tag_is_accepted() {

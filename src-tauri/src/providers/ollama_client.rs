@@ -212,6 +212,67 @@ pub(crate) fn trusted_base_url() -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// items.id=1035 (M-6): the digest pin
+// ---------------------------------------------------------------------------
+
+/// What `/api/tags` says about one pinned model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinCheck {
+    /// Installed, and its digest is the pinned one.
+    Matches,
+    /// QR has no pin for this tag, so it must not run it.
+    NotPinned,
+    /// Ollama does not list the tag.
+    NotInstalled,
+    /// Installed under a digest other than the pinned one (shown in the log).
+    Mismatch(String),
+    /// `/api/tags` could not be read.
+    Unreadable,
+}
+
+/// Test seam: the check runs in production always. In tests it runs only
+/// while a [`DigestCheckGuard`] is held, because the loopback test servers
+/// answer requests in order and would otherwise all need an `/api/tags`
+/// answer first. Tests that hold the guard hold `test_support::ENV_MUTEX`.
+#[cfg(test)]
+static DIGEST_CHECK_IN_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the digest check on for one test.
+#[cfg(test)]
+pub(crate) struct DigestCheckGuard;
+
+#[cfg(test)]
+impl DigestCheckGuard {
+    pub(crate) fn on() -> Self {
+        DIGEST_CHECK_IN_TESTS.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DigestCheckGuard {
+    fn drop(&mut self) {
+        DIGEST_CHECK_IN_TESTS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn digest_check_on() -> bool {
+    #[cfg(test)]
+    {
+        DIGEST_CHECK_IN_TESTS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// The plain-language refusal when a local model is not the checked one.
+const MODEL_NOT_VERIFIED: &str = "This local model isn't the version Quiet Rabbit checked, so \
+    it won't be used. Remove it and install it again.";
+
+// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
@@ -367,6 +428,7 @@ impl OllamaClient {
                     .to_owned(),
             });
         };
+        self.require_pinned_model(&base, &request.model_id).await?;
 
         let options = request.options.clone().unwrap_or(GenerateOptions {
             temperature: 0.5,
@@ -553,6 +615,7 @@ impl OllamaClient {
                 plain_language: "The local AI isn't responding. Please try again.".to_owned(),
             });
         };
+        self.require_pinned_model(&base, model).await?;
 
         let opts = options.unwrap_or(GenerateOptions {
             temperature: 0.5,
@@ -762,20 +825,100 @@ impl OllamaClient {
     /// the model as a whole via `/api/tags`.
     pub async fn get_model_digest(&self, tag: &str) -> Option<String> {
         let base = trusted_base_url()?;
+        self.installed_digest(&base, tag).await.ok().flatten()
+    }
 
+    /// `Ok(Some(digest))` when `/api/tags` lists exactly `tag`, `Ok(None)`
+    /// when it does not, `Err(())` when the list could not be read.
+    async fn installed_digest(&self, base: &str, tag: &str) -> Result<Option<String>, ()> {
         let url = format!("{base}/api/tags");
-        let resp = self.health_client.get(&url).send().await.ok()?;
+        let resp = self.health_client.get(&url).send().await.map_err(|_| ())?;
         if !resp.status().is_success() {
-            return None;
+            return Err(());
         }
-        let data: Value = resp.json().await.ok()?;
-        data.get("models")?
-            .as_array()?
+        let data: Value = resp.json().await.map_err(|_| ())?;
+        let models = data.get("models").and_then(Value::as_array).ok_or(())?;
+        Ok(models
             .iter()
             .find(|m| m.get("name").and_then(|n| n.as_str()) == Some(tag))
             .and_then(|m| m.get("digest"))
             .and_then(|d| d.as_str())
-            .map(str::to_owned)
+            .map(str::to_owned))
+    }
+
+    /// items.id=1035 (M-6): whether the installed `tag` has its pinned
+    /// manifest digest, read from the sidecar at `base` now.
+    pub async fn check_pinned_digest(&self, base: &str, tag: &str) -> PinCheck {
+        if crate::providers::curated_models::pinned_digest(tag).is_none() {
+            return PinCheck::NotPinned;
+        }
+        match self.installed_digest(base, tag).await {
+            Err(()) => PinCheck::Unreadable,
+            Ok(None) => PinCheck::NotInstalled,
+            Ok(Some(d)) if crate::providers::curated_models::digest_matches_pin(tag, &d) => {
+                PinCheck::Matches
+            }
+            Ok(Some(d)) => PinCheck::Mismatch(d),
+        }
+    }
+
+    /// items.id=1035 (M-6): after a pull, the pulled model must have its
+    /// pinned digest. Returns the digest to record. On anything else the
+    /// pulled copy is deleted (best effort) and the pull fails closed.
+    pub async fn verify_pulled_model(&self, tag: &str) -> Result<Option<String>, OllamaModelError> {
+        if !digest_check_on() {
+            return Ok(self.get_model_digest(tag).await);
+        }
+        let Some(base) = trusted_base_url() else {
+            return Err(OllamaModelError::SidecarUntrusted);
+        };
+        match self.check_pinned_digest(&base, tag).await {
+            PinCheck::Matches => {
+                Ok(crate::providers::curated_models::pinned_digest(tag).map(str::to_owned))
+            }
+            other => {
+                log::warn!(
+                    "ollama_client: pulled '{tag}' failed its digest check ({other:?}); \
+                     removing it (items.id=1035)"
+                );
+                if let Err(e) = self.delete_model(tag).await {
+                    log::warn!("ollama_client: could not remove '{tag}' after the check: {e}");
+                }
+                Err(OllamaModelError::DigestMismatch)
+            }
+        }
+    }
+
+    /// Refuses, before any inference call, a model QR has no pin for or one
+    /// whose installed digest is not the pinned one (fail closed).
+    async fn require_pinned_model(&self, base: &str, tag: &str) -> Result<(), ConductorError> {
+        if !digest_check_on() {
+            return Ok(());
+        }
+        match self.check_pinned_digest(base, tag).await {
+            PinCheck::Matches => Ok(()),
+            PinCheck::NotInstalled => Err(ConductorError::OllamaModelMissing {
+                plain_language: "Quiet Rabbit's local models aren't installed yet.".to_owned(),
+            }),
+            PinCheck::Unreadable => Err(ConductorError::OllamaUnavailable {
+                plain_language: "The local AI isn't responding. Please try again.".to_owned(),
+            }),
+            PinCheck::NotPinned => {
+                log::warn!("ollama_client: refusing '{tag}': no digest pin (items.id=1035)");
+                Err(ConductorError::OllamaInvalidRequest {
+                    plain_language: MODEL_NOT_VERIFIED.to_owned(),
+                })
+            }
+            PinCheck::Mismatch(found) => {
+                log::warn!(
+                    "ollama_client: refusing '{tag}': installed digest {found} is not the pinned \
+                     one (items.id=1035)"
+                );
+                Err(ConductorError::OllamaInvalidRequest {
+                    plain_language: MODEL_NOT_VERIFIED.to_owned(),
+                })
+            }
+        }
     }
 
     /// Delete a locally installed model via `/api/delete`.
@@ -957,6 +1100,11 @@ pub enum OllamaModelError {
     /// (decisions.id=840: only curated models, only from registry.ollama.ai).
     #[error("that model is not in Quiet Rabbit's curated list; refusing to pull it")]
     ModelNotCurated,
+    /// items.id=1035 (M-6): after a pull, the model Ollama lists does not
+    /// have its pinned manifest digest (or is missing, or the list could not
+    /// be read). The pulled copy is removed.
+    #[error("the downloaded model is not the version Quiet Rabbit checked, so it was removed")]
+    DigestMismatch,
 }
 
 /// The plain-language messages of one inference call's errors.
@@ -1338,6 +1486,145 @@ mod tests {
         assert_eq!(reply.content, "Hello");
         assert_eq!(reply.prompt_token_count, 5);
         assert_eq!(reply.output_token_count, 2);
+    }
+
+    // -- items.id=1035 (M-6): the digest pin --------------------------------
+
+    fn tags_listing(tag: &str, digest: &str) -> Canned {
+        Canned::json(
+            200,
+            &serde_json::json!({"models": [{"name": tag, "model": tag, "digest": digest}]})
+                .to_string(),
+        )
+    }
+
+    fn pinned_request(tag: &str) -> GenerateRequest {
+        GenerateRequest {
+            model_id: tag.to_owned(),
+            ..generate_request()
+        }
+    }
+
+    fn a_reply() -> Canned {
+        ndjson(vec![line(serde_json::json!({
+            "model": "llama3.2:3b", "response": "ok", "done": true,
+            "prompt_eval_count": 1, "eval_count": 1
+        }))])
+    }
+
+    /// The model runs only when `/api/tags` shows its pinned digest, and the
+    /// check is made before the inference request.
+    #[tokio::test]
+    async fn generate_and_chat_run_a_model_with_its_pinned_digest() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _check = DigestCheckGuard::on();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let pin = crate::providers::curated_models::pinned_digest("llama3.2:3b").unwrap();
+        let server = LoopbackServer::start(vec![
+            tags_listing("llama3.2:3b", pin),
+            a_reply(),
+            tags_listing("llama3.2:3b", &format!("sha256:{pin}")),
+            ndjson(vec![line(serde_json::json!({
+                "model": "llama3.2:3b", "message": {"role": "assistant", "content": "ok"},
+                "done": true
+            }))]),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let client = OllamaClient::new();
+        let generated = client.generate(&pinned_request("llama3.2:3b")).await;
+        let chatted = client
+            .chat(
+                &[ChatMessage {
+                    role: crate::providers::types::ChatRole::User,
+                    content: "hi".to_owned(),
+                }],
+                "llama3.2:3b",
+                "generic",
+                None,
+            )
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(generated.expect("pinned model runs").content, "ok");
+        assert_eq!(chatted.expect("pinned model runs").content, "ok");
+        let paths: Vec<String> = server.captured().into_iter().map(|c| c.path).collect();
+        assert_eq!(
+            paths,
+            ["/api/tags", "/api/generate", "/api/tags", "/api/chat"]
+        );
+    }
+
+    /// Fail closed: a different digest, a model Ollama does not list, a tag
+    /// with no pin and an unreadable list all refuse, and no inference
+    /// request is made.
+    #[tokio::test]
+    async fn generate_refuses_a_model_without_its_pinned_digest() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _check = DigestCheckGuard::on();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let other = "0".repeat(64);
+        let ocr_pin = crate::providers::curated_models::pinned_digest(
+            crate::providers::curated_models::OCR_MODEL_TAG,
+        )
+        .unwrap();
+        let cases: Vec<(&str, Canned, &str)> = vec![
+            (
+                "llama3.2:3b",
+                tags_listing("llama3.2:3b", &other),
+                "invalid",
+            ),
+            // The OCR model's pin does not open a chat model.
+            (
+                "llama3.1:8b",
+                tags_listing("llama3.1:8b", ocr_pin),
+                "invalid",
+            ),
+            (
+                "llama3.2:3b",
+                tags_listing("llama3.1:8b", &other),
+                "missing",
+            ),
+            ("llama3.2:3b", Canned::json(500, "{}"), "unavailable"),
+            (
+                "llama3.2:3b",
+                Canned::json(200, "{\"nope\": 1}"),
+                "unavailable",
+            ),
+        ];
+        for (tag, tags, want) in cases {
+            let server = LoopbackServer::start(vec![tags, a_reply()]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let got = OllamaClient::new().generate(&pinned_request(tag)).await;
+            let kind = match got {
+                Err(ConductorError::OllamaInvalidRequest { plain_language }) => {
+                    assert_eq!(plain_language, MODEL_NOT_VERIFIED);
+                    "invalid"
+                }
+                Err(ConductorError::OllamaModelMissing { .. }) => "missing",
+                Err(ConductorError::OllamaUnavailable { .. }) => "unavailable",
+                other => panic!("{tag}: expected a refusal, got {other:?}"),
+            };
+            assert_eq!(kind, want, "{tag}");
+            let paths: Vec<String> = server.captured().into_iter().map(|c| c.path).collect();
+            assert_eq!(paths, ["/api/tags"], "{tag}: no inference request");
+        }
+
+        // No pin at all: refused before any request.
+        let server = LoopbackServer::start(vec![a_reply()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let got = OllamaClient::new()
+            .generate(&pinned_request("llama3.2:1b"))
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+        assert!(
+            matches!(got, Err(ConductorError::OllamaInvalidRequest { .. })),
+            "{got:?}"
+        );
+        assert!(
+            server.captured().is_empty(),
+            "nothing is asked of the sidecar"
+        );
     }
 
     /// NET-3: the same for `/api/chat`, whose lines carry `message.content`.
