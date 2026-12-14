@@ -22,11 +22,12 @@ import './RecoveryPhraseDisplay.css'
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { WordAnswer } from '../bindings'
-import { answersComplete, buildAnswers, splitWords } from './recoveryWords'
+import { answersComplete, buildAnswers, wordsToShow } from './recoveryWords'
 
 export interface RecoveryPhraseDisplayProps {
-  /** The phrase, once. The parent should drop its copy on `onWordsHidden`. */
-  mnemonic: string
+  /** The phrase, once. The parent should drop its copy on `onWordsHidden`;
+   *  null after that starts on the confirm step. */
+  mnemonic: string | null
   /** 1-based positions the person must re-enter. */
   confirmPositions: number[]
   /** The words are about to disappear from the screen. */
@@ -62,7 +63,7 @@ export function RecoveryPhraseDisplay({
 }: RecoveryPhraseDisplayProps) {
   const { t } = useTranslation()
   // Local copy; null once the words are hidden.
-  const [words, setWords] = useState<string[] | null>(() => splitWords(mnemonic))
+  const [words, setWords] = useState<string[] | null>(() => wordsToShow(mnemonic))
   const [entered, setEntered] = useState<Record<number, string>>({})
 
   const hideWords = () => {
@@ -100,6 +101,7 @@ export function RecoveryPhraseDisplay({
             {t('auth.recoveryPhrase.writtenDown')}
           </button>
         </div>
+        {error}
       </div>
     )
   }

@@ -12,6 +12,7 @@ import {
   looksLikePhrase,
   normaliseWord,
   splitWords,
+  wordsToShow,
 } from './recoveryWords.ts'
 
 // Twenty-four letters-only stand-ins: worda .. wordx.
@@ -49,5 +50,14 @@ assert.deepEqual(buildAnswers(positions, { 20: ' C ', 3: 'A', 11: 'b' }), [
   { position: 20, word: 'c' },
 ])
 assert.deepEqual(buildAnswers([5], {}), [{ position: 5, word: '' }])
+
+// Handoff 4 task 16 (G5-3): back from the finish-or-stop prompt the phrase is
+// gone (null), and the display starts on the confirm step. The old code
+// passed '' and split it, which showed an empty word list.
+assert.deepEqual(splitWords(''), [], 'what the old code showed')
+assert.equal(wordsToShow(null), null)
+assert.equal(wordsToShow(''), null)
+assert.equal(wordsToShow('  '), null)
+assert.deepEqual(wordsToShow('Alpha beta'), ['alpha', 'beta'])
 
 console.log('recoveryWords.test.ts: all assertions passed')
