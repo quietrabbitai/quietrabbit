@@ -58,6 +58,15 @@
 // PF FAILURE (items.id=613): when PF IS available but the call fails (timeout,
 // classifier error, panic), the content was not scanned. Full blocks
 // (event types output_scan_timeout / output_scan_pf_error); Light never blocks.
+//
+// LONG OUTPUT (task 18, code review COND2-1/COND2-2): the text is classified
+// with privacy_filter::classify_chunked, the same chunked review Gate 3 uses:
+// chunks of CHUNK_TARGET_BYTES, one after another, each under PF_TIMEOUT_SECS,
+// spans mapped back to whole-text offsets. The first chunk that times out or
+// fails ends the scan through the same arm one call took; nothing partial is
+// used. Output over MAX_REVIEW_BYTES is not classified at all: Full blocks
+// (event type output_scan_too_long, pf_error: true so a later scan is re-run
+// rather than cached as a permanent block); Light never blocks.
 
 use std::time::Duration;
 
@@ -66,8 +75,8 @@ use indexmap::IndexMap;
 use super::{
     errors::DisclosureLogWriteError,
     logger::{DisclosureLogEntry, DisclosureLogger},
-    privacy_filter::{self, classify_outcome, PfEntityDecoded, PfOutcome},
-    PF_TIMEOUT_SECS,
+    privacy_filter::{self, classify_outcome, ChunkedOutcome, PfEntityDecoded, PfOutcome},
+    MAX_REVIEW_BYTES, PF_TIMEOUT_SECS,
 };
 
 /// Legacy fallback threshold when PF is not available. Mirrors gate3.rs's
@@ -108,13 +117,14 @@ pub struct OutputScanResult {
     /// Full intensity only: true when the write/export must not proceed.
     /// Always false for Light intensity -- Light never blocks.
     pub blocked: bool,
-    /// PF call exceeded PF_TIMEOUT_SECS. Full intensity treats a timeout
+    /// A chunk's PF call exceeded PF_TIMEOUT_SECS. Full intensity treats a timeout
     /// as fail-closed (blocked=true) -- mirrors gate3.rs's own timeout
     /// handling, which also fails closed (blocked=true) on PF timeout.
     pub timed_out: bool,
     /// PF classifier error or panic (not a timeout). Full intensity treats
     /// it as fail-closed (blocked=true), like a timeout (items.id=613). Also
-    /// true when a release build has no usable filter (items.id=618).
+    /// true when a release build has no usable filter (items.id=618), and
+    /// when the output is over MAX_REVIEW_BYTES and was not classified (task 18).
     /// Persisted (items.id=809, outputs.pg_scan_pf_error) so a failed scan is
     /// re-run rather than cached as a permanent block.
     pub pf_error: bool,
@@ -144,8 +154,14 @@ pub async fn scan_output<L: DisclosureLogger>(
     intensity: ScanIntensity,
 ) -> Result<OutputScanResult, DisclosureLogWriteError> {
     use privacy_filter::UnavailableAction;
+    // COND2-3: the first is_available() call loads the model (about 1.6 GB),
+    // so it runs on the blocking pool. A panicked load counts as unavailable,
+    // which blocks a Full scan in a release build.
+    let available = tokio::task::spawn_blocking(privacy_filter::is_available)
+        .await
+        .unwrap_or(false);
     match privacy_filter::unavailable_action(
-        privacy_filter::is_available(),
+        available,
         privacy_filter::fail_closed_when_unavailable(),
     ) {
         UnavailableAction::UsePf => {
@@ -193,17 +209,50 @@ async fn scan_with_pf<L: DisclosureLogger>(
     execution_tier: u8,
     intensity: ScanIntensity,
 ) -> Result<OutputScanResult, DisclosureLogWriteError> {
-    let text = content_text.to_owned();
-
     // run_classify_blocking spawn_blocking's internally (items.id=479) —
     // FFI call is a synchronous C library and must not block the async executor.
-    let pf_task = privacy_filter::run_classify_blocking(text, 0.0);
+    scan_with_classifier(
+        logger,
+        action_id,
+        focus_run_id,
+        content_text,
+        execution_tier,
+        intensity,
+        Duration::from_secs(PF_TIMEOUT_SECS),
+        |chunk| privacy_filter::run_classify_blocking(chunk, 0.0),
+    )
+    .await
+}
 
-    let pf_outcome = tokio::time::timeout(Duration::from_secs(PF_TIMEOUT_SECS), pf_task).await;
+/// The Privacy Filter path with the classifier passed in, so tests can drive
+/// every outcome of the chunked review. `classify` is run_classify_blocking in
+/// production; `timeout` applies to each chunk.
+#[allow(clippy::too_many_arguments)] // The gate arguments plus the classifier seam.
+async fn scan_with_classifier<L, F, Fut>(
+    logger: &L,
+    action_id: &str,
+    focus_run_id: &str,
+    content_text: &str,
+    execution_tier: u8,
+    intensity: ScanIntensity,
+    timeout: Duration,
+    classify: F,
+) -> Result<OutputScanResult, DisclosureLogWriteError>
+where
+    L: DisclosureLogger,
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<Result<Vec<PfEntityDecoded>, String>, tokio::task::JoinError>,
+    >,
+{
+    let pf_outcome = privacy_filter::classify_chunked(content_text, timeout, classify).await;
 
     let entities: Vec<PfEntityDecoded> = match pf_outcome {
-        Err(_elapsed) => {
-            log::warn!("output_scan: Privacy Filter timed out after {PF_TIMEOUT_SECS}s");
+        ChunkedOutcome::TimedOut => {
+            log::warn!(
+                "output_scan: Privacy Filter timed out after {}s",
+                timeout.as_secs()
+            );
             logger
                 .write(DisclosureLogEntry {
                     action_id: action_id.to_string(),
@@ -239,21 +288,39 @@ async fn scan_with_pf<L: DisclosureLogger>(
             });
         }
         // Classifier error and panic are one case (items.id=613): the content
-        // was not scanned, so a Full scan must not pass it.
-        Ok(joined) => match classify_outcome(joined) {
-            PfOutcome::Entities(entities) => entities,
-            PfOutcome::Failed { reason } => {
-                return pf_error_result(
-                    logger,
-                    action_id,
-                    focus_run_id,
-                    execution_tier,
-                    intensity,
-                    &reason,
-                )
+        // was not scanned, so a Full scan must not pass it. A panicked or
+        // cancelled chunk goes through classify_outcome as one call did, so
+        // the reason is the same fixed text.
+        ChunkedOutcome::Joined(join_err) => {
+            let PfOutcome::Failed { reason } = classify_outcome(Err(join_err)) else {
+                unreachable!("a JoinError always maps to Failed")
+            };
+            return pf_error_result(
+                logger,
+                action_id,
+                focus_run_id,
+                execution_tier,
+                intensity,
+                &reason,
+            )
+            .await;
+        }
+        ChunkedOutcome::Failed { reason } => {
+            return pf_error_result(
+                logger,
+                action_id,
+                focus_run_id,
+                execution_tier,
+                intensity,
+                &reason,
+            )
+            .await;
+        }
+        ChunkedOutcome::TooLong => {
+            return too_long_result(logger, action_id, focus_run_id, execution_tier, intensity)
                 .await;
-            }
-        },
+        }
+        ChunkedOutcome::Entities(entities) => entities,
     };
 
     let findings: Vec<OutputScanFinding> = entities
@@ -336,6 +403,36 @@ async fn pf_error_result<L: DisclosureLogger>(
         "output_scan_pf_error",
     )
     .await
+}
+
+/// Longer than MAX_REVIEW_BYTES: nothing was classified. Full blocks; Light
+/// never blocks. pf_error is set (as for any unscanned content) so a cached
+/// result is scanned again rather than kept as a permanent block.
+async fn too_long_result<L: DisclosureLogger>(
+    logger: &L,
+    action_id: &str,
+    focus_run_id: &str,
+    execution_tier: u8,
+    intensity: ScanIntensity,
+) -> Result<OutputScanResult, DisclosureLogWriteError> {
+    log::warn!("output_scan: output over {MAX_REVIEW_BYTES} bytes, not scanned (fail closed)");
+    let mut result = not_scanned_result(
+        logger,
+        action_id,
+        focus_run_id,
+        execution_tier,
+        intensity,
+        "output_scan_too_long",
+    )
+    .await?;
+    if result.blocked {
+        result.plain_language = Some(
+            "This output is too long for the privacy check, so it can't be \
+             exported as it is. You can shorten it and try again."
+                .to_string(),
+        );
+    }
+    Ok(result)
 }
 
 /// Release build with no usable Privacy Filter (items.id=618): the content
@@ -751,5 +848,425 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    // -- The chunked review with a fake classifier (task 18) ------------------
+
+    type ClassifyResult = Result<Result<Vec<PfEntityDecoded>, String>, tokio::task::JoinError>;
+
+    /// One span per "@example.com" in `chunk`, covering the whole address
+    /// back to the space before it, in chunk offsets.
+    fn email_spans(chunk: &str) -> Vec<PfEntityDecoded> {
+        chunk
+            .match_indices("@example.com")
+            .filter_map(|(at, m)| {
+                let start = chunk[..at].rfind(' ').map(|i| i + 1).unwrap_or(0);
+                let end = at + m.len();
+                // A cut inside the address leaves a part the next chunk sees whole.
+                (start < at).then(|| PfEntityDecoded {
+                    start_byte: start,
+                    end_byte: end,
+                    score: 0.9,
+                    label: "private_email".to_string(),
+                    span_text: chunk[start..end].to_string(),
+                })
+            })
+            .collect()
+    }
+
+    /// ASCII and non-ASCII prose of at least `bytes` bytes, one email per line.
+    fn prose_with_emails(bytes: usize) -> String {
+        let mut out = String::new();
+        let mut i = 0;
+        while out.len() < bytes {
+            out.push_str(&format!(
+                "Line {i}: Zoë wrote from café {i}, reply to person{i}@example.com when you can. \n"
+            ));
+            i += 1;
+        }
+        out
+    }
+
+    async fn scan_fake<F, Fut>(
+        logger: &TestLogger,
+        text: &str,
+        intensity: ScanIntensity,
+        classify: F,
+    ) -> OutputScanResult
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = ClassifyResult>,
+    {
+        scan_with_classifier(
+            logger,
+            "s",
+            "r",
+            text,
+            1,
+            intensity,
+            Duration::from_millis(200),
+            classify,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn long_output_is_classified_in_chunks_with_whole_text_offsets() {
+        use crate::conductor::privacy::privacy_filter::CHUNK_TARGET_BYTES;
+        let text = prose_with_emails(5 * CHUNK_TARGET_BYTES);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let logger = TestLogger::new();
+        let result = scan_fake(&logger, &text, ScanIntensity::Full, move |chunk| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let spans = email_spans(&chunk);
+            async move { Ok(Ok(spans)) }
+        })
+        .await;
+        let n = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(n >= 5, "expected several classify calls, got {n}");
+        assert!(result.blocked && !result.timed_out && !result.pf_error);
+        let emails: Vec<usize> = text.match_indices("@example.com").map(|(i, _)| i).collect();
+        assert_eq!(result.findings.len(), emails.len(), "each email once");
+        for (f, at) in result.findings.iter().zip(&emails) {
+            let span = &text[f.start_byte..f.end_byte];
+            assert!(f.start_byte <= *at && *at < f.end_byte);
+            assert!(
+                span.starts_with("person") && span.ends_with("@example.com"),
+                "{span:?}"
+            );
+        }
+        let entries = logger.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event_type, "output_scan_full");
+        assert_eq!(entries[0].fields_withheld.len(), emails.len());
+    }
+
+    #[tokio::test]
+    async fn short_output_is_one_call_over_the_whole_text() {
+        let text = "Write to ana@example.com today.";
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c = calls.clone();
+        let logger = TestLogger::new();
+        let result = scan_fake(&logger, text, ScanIntensity::Light, move |chunk| {
+            c.lock().unwrap().push(chunk.clone());
+            let spans = email_spans(&chunk);
+            async move { Ok(Ok(spans)) }
+        })
+        .await;
+        assert_eq!(*calls.lock().unwrap(), vec![text.to_string()]);
+        assert!(!result.blocked, "Light never blocks");
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(
+            &text[result.findings[0].start_byte..result.findings[0].end_byte],
+            "ana@example.com"
+        );
+        assert!(result.plain_language.is_some(), "Light warns");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_times_out_blocks_and_stops_the_scan() {
+        use crate::conductor::privacy::privacy_filter::CHUNK_TARGET_BYTES;
+        let text = prose_with_emails(4 * CHUNK_TARGET_BYTES);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let logger = TestLogger::new();
+        let result = scan_fake(&logger, &text, ScanIntensity::Full, move |chunk| {
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let spans = email_spans(&chunk);
+            async move {
+                if n == 1 {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Ok(Ok(spans))
+            }
+        })
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(result.blocked && result.timed_out && !result.pf_error);
+        assert!(result.findings.is_empty(), "nothing partial is used");
+        assert_eq!(logger.entries()[0].event_type, "output_scan_timeout");
+
+        let logger = TestLogger::new();
+        let light = scan_fake(&logger, &text, ScanIntensity::Light, |_| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(Ok(vec![]))
+        })
+        .await;
+        assert!(!light.blocked && light.timed_out && light.plain_language.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_fails_blocks_with_no_partial_findings() {
+        use crate::conductor::privacy::privacy_filter::CHUNK_TARGET_BYTES;
+        let text = prose_with_emails(3 * CHUNK_TARGET_BYTES);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let logger = TestLogger::new();
+        let result = scan_fake(&logger, &text, ScanIntensity::Full, move |chunk| {
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let spans = email_spans(&chunk);
+            async move {
+                if n == 1 {
+                    Ok(Err("pf_classify failed (rc=-1): test".to_string()))
+                } else {
+                    Ok(Ok(spans))
+                }
+            }
+        })
+        .await;
+        assert!(result.blocked && result.pf_error && !result.timed_out);
+        assert!(result.findings.is_empty());
+        assert_eq!(logger.entries()[0].event_type, "output_scan_pf_error");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_whose_task_panics_blocks_as_a_classifier_error() {
+        let logger = TestLogger::new();
+        let result = scan_fake(&logger, "some text", ScanIntensity::Full, |_| async {
+            let join_err = tokio::spawn(async { panic!("classifier panicked") })
+                .await
+                .unwrap_err();
+            Err(join_err)
+        })
+        .await;
+        assert!(result.blocked && result.pf_error && !result.timed_out);
+        assert_eq!(logger.entries()[0].event_type, "output_scan_pf_error");
+    }
+
+    #[tokio::test]
+    async fn a_span_outside_its_chunk_fails_closed() {
+        let logger = TestLogger::new();
+        let result = scan_fake(&logger, "short", ScanIntensity::Full, |_| async {
+            Ok(Ok(vec![PfEntityDecoded {
+                start_byte: 2,
+                end_byte: 99,
+                score: 0.9,
+                label: "private_person".to_string(),
+                span_text: String::new(),
+            }]))
+        })
+        .await;
+        assert!(result.blocked && result.pf_error && result.findings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn over_the_cap_nothing_is_classified_and_at_the_cap_it_is() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let over = "a".repeat(MAX_REVIEW_BYTES + 1);
+        let logger = TestLogger::new();
+        let c = calls.clone();
+        let full = scan_fake(&logger, &over, ScanIntensity::Full, move |_| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(Ok(vec![])) }
+        })
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(full.blocked && full.pf_error && !full.timed_out);
+        assert_eq!(
+            full.plain_language.as_deref(),
+            Some(
+                "This output is too long for the privacy check, so it can't be exported \
+                 as it is. You can shorten it and try again."
+            )
+        );
+        let c = calls.clone();
+        let light = scan_fake(&logger, &over, ScanIntensity::Light, move |_| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(Ok(vec![])) }
+        })
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!light.blocked && light.pf_error && light.plain_language.is_none());
+        let entries = logger.entries();
+        assert!(entries
+            .iter()
+            .all(|e| e.event_type == "output_scan_too_long"));
+        assert!(entries[0].override_declined && !entries[1].override_declined);
+
+        let at_cap = "a ".repeat(MAX_REVIEW_BYTES / 2);
+        assert_eq!(at_cap.len(), MAX_REVIEW_BYTES);
+        let logger = TestLogger::new();
+        let c = calls.clone();
+        let ok = scan_fake(&logger, &at_cap, ScanIntensity::Full, move |_| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(Ok(vec![])) }
+        })
+        .await;
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 1);
+        assert!(!ok.blocked && !ok.pf_error && !ok.timed_out);
+        assert_eq!(logger.entries()[0].event_type, "output_scan_full");
+    }
+
+    // -- Long output (task 18: COND2-1, COND2-2, COND2-3) --------------------
+
+    /// The text of one function in this file, from `fn name` to the next
+    /// top-level item, with comment lines dropped.
+    fn source_of_fn(name: &str) -> String {
+        let src = include_str!("output_scan.rs");
+        let start = src
+            .find(&format!("fn {name}"))
+            .unwrap_or_else(|| panic!("fn {name} not found"));
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+        rest[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // COND2-3: is_available() can load the 1.6 GB model on first call. Called
+    // straight from async code it blocks a tokio worker for the whole load.
+    #[test]
+    fn scan_output_loads_the_model_off_the_async_workers() {
+        let body = source_of_fn("scan_output<");
+        let direct = body
+            .match_indices("is_available()")
+            .filter(|(i, _)| !body[..*i].ends_with("spawn_blocking(privacy_filter::"))
+            .count();
+        assert_eq!(
+            direct, 0,
+            "scan_output calls is_available() on the async executor"
+        );
+        assert!(
+            body.contains("spawn_blocking(privacy_filter::is_available)"),
+            "scan_output must ask for the filter on the blocking pool"
+        );
+    }
+
+    // COND2-1: one classify call for the whole output. Long output reuses
+    // the chunked review that Gate 3 uses.
+    #[test]
+    fn the_privacy_filter_path_reuses_the_chunked_review() {
+        let entry = source_of_fn("scan_with_pf");
+        assert!(
+            entry.contains("scan_with_classifier(") && entry.contains("run_classify_blocking("),
+            "scan_with_pf must hand the real classifier to the chunked scan"
+        );
+        assert!(
+            !entry.contains("tokio::time::timeout("),
+            "one timeout around one call over the whole text is the old shape"
+        );
+        let body = source_of_fn("scan_with_classifier");
+        assert!(
+            body.contains("classify_chunked("),
+            "the scan must classify in chunks"
+        );
+    }
+
+    // Above the length cap nothing is classified and a Full scan blocks.
+    // Without the library compiled in the old path reached the classifier
+    // stub and reported a classifier error instead.
+    #[cfg(not(privacy_filter_available))]
+    #[tokio::test]
+    async fn output_over_the_review_cap_is_blocked_as_too_long() {
+        use crate::conductor::privacy::MAX_REVIEW_BYTES;
+        let text = "a".repeat(MAX_REVIEW_BYTES + 1);
+        let logger = TestLogger::new();
+        let full = scan_with_pf(&logger, "s", "r", &text, 1, ScanIntensity::Full)
+            .await
+            .unwrap();
+        assert!(full.blocked, "a Full scan must not pass unscanned content");
+        assert!(full.pf_error && !full.timed_out && full.findings.is_empty());
+        let light = scan_with_pf(&logger, "s", "r", &text, 1, ScanIntensity::Light)
+            .await
+            .unwrap();
+        assert!(!light.blocked, "Light never blocks");
+        let entries = logger.entries();
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.event_type == "output_scan_too_long"),
+            "got {:?}",
+            entries.iter().map(|e| &e.event_type).collect::<Vec<_>>()
+        );
+        assert!(entries[0].override_declined && !entries[1].override_declined);
+    }
+
+    /// Prose of exactly `bytes` ASCII bytes with a name, an email and a phone
+    /// number in every paragraph (the same shape as privacy_filter's timing
+    /// prose).
+    #[cfg(privacy_filter_available)]
+    fn long_prose(bytes: usize) -> String {
+        let names = ["Alice Moreau", "Ravi Shankar", "Jonas Berg", "Mei Tanaka"];
+        let mut out = String::with_capacity(bytes + 512);
+        let mut i = 0usize;
+        while out.len() < bytes {
+            let n = names[i % names.len()];
+            out.push_str(&format!(
+                "Paragraph {i}. Yesterday {n} wrote to the office about the delayed shipment \
+                 and asked for a reply at case{i}@example.com or by phone on 555-01{:02}. \
+                 The order was placed in March and the invoice still shows the old address, \
+                 so the team agreed to check the records again before the end of the week. \n",
+                i % 100
+            ));
+            i += 1;
+        }
+        out.truncate(bytes);
+        out
+    }
+
+    // The real library and model. Run by hand (ignored, PF-enabled only):
+    //   cd src-tauri && PRIVACY_FILTER_LIB_DIR=<privacy-filter build root> \
+    //     QR_PRIVACY_FILTER_MODEL=<path to privacy-filter-q8.gguf> \
+    //     cargo test --lib output_scan::tests::pf_enabled -- --ignored --nocapture --test-threads=1
+    #[cfg(privacy_filter_available)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn pf_enabled_long_output_is_scanned_whole() {
+        let available = tokio::task::spawn_blocking(privacy_filter::is_available)
+            .await
+            .unwrap();
+        assert!(available, "the Privacy Filter model did not load");
+        // Warm up (the first call pays one-time setup).
+        let _ = privacy_filter::run_classify_blocking(long_prose(2048), 0.0).await;
+        for kib in [8usize, 64, 96] {
+            let text = long_prose(kib * 1024);
+            let logger = TestLogger::new();
+            let t = std::time::Instant::now();
+            let result = scan_with_pf(&logger, "s", "r", &text, 1, ScanIntensity::Full)
+                .await
+                .unwrap();
+            let secs = t.elapsed().as_secs_f64();
+            let emails: Vec<usize> = text.match_indices("@example.com").map(|(i, _)| i).collect();
+            let hit = emails
+                .iter()
+                .filter(|at| {
+                    result
+                        .findings
+                        .iter()
+                        .any(|f| f.start_byte <= **at && **at < f.end_byte)
+                })
+                .count();
+            eprintln!(
+                "output_scan_timing: {kib} KiB Full scan {secs:.2}s timed_out={} pf_error={} \
+                 findings {} emails covered {hit}/{}",
+                result.timed_out,
+                result.pf_error,
+                result.findings.len(),
+                emails.len()
+            );
+            assert!(!result.timed_out, "{kib} KiB: the scan timed out");
+            assert!(!result.pf_error, "{kib} KiB: the scan failed");
+            assert!(result.blocked, "{kib} KiB: findings must block a Full scan");
+            for f in &result.findings {
+                assert!(text.is_char_boundary(f.start_byte) && text.is_char_boundary(f.end_byte));
+                assert!(f.start_byte < f.end_byte && f.end_byte <= text.len());
+            }
+        }
+        // Over the cap: refused at once, nothing classified.
+        let text = long_prose(crate::conductor::privacy::MAX_REVIEW_BYTES + 1);
+        let logger = TestLogger::new();
+        let t = std::time::Instant::now();
+        let result = scan_with_pf(&logger, "s", "r", &text, 1, ScanIntensity::Full)
+            .await
+            .unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        eprintln!("output_scan_timing: over the cap refused in {secs:.3}s");
+        assert!(result.blocked && result.pf_error && !result.timed_out);
+        assert_eq!(logger.entries()[0].event_type, "output_scan_too_long");
     }
 }
