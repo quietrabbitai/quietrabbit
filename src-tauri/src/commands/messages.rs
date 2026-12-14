@@ -682,7 +682,7 @@ pub async fn send_message(
         Arc::clone(&*scheduler),
         pool.inner().clone(),
         plan_memory.inner().clone(),
-        key_hex_str.clone(),
+        crate::auth::registry::unwiped_copy(&key_hex_str),
         user_id.clone(),
         persona_id.clone(),
         focus_id.clone(),
@@ -743,7 +743,7 @@ pub async fn send_message(
         app_handle,
         scheduler,
         pool,
-        key_hex_str.clone(),
+        crate::auth::registry::unwiped_copy(&key_hex_str),
         crisis_detected,
         None,
         Some(context_key.clone()),
@@ -1204,7 +1204,7 @@ mod tests {
         [0xEFu8; crate::auth::kdf::MASTER_KEY_LEN];
 
     fn key_hex_str() -> String {
-        key_hex(&MASTER_KEY)
+        crate::auth::registry::key_hex_plain(&MASTER_KEY)
     }
 
     struct TestEnv {

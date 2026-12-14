@@ -228,7 +228,6 @@ pub async fn draft_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::persistence::handles::{draft_handle, resolve_draft_handle};
     use crate::persistence::ingest_blob;
     use crate::persistence::ingested_document_store::INGESTED_DOCUMENT_OUTPUT_TYPE;
@@ -270,7 +269,7 @@ mod tests {
     }
 
     fn kh() -> String {
-        key_hex(&KEY)
+        crate::auth::registry::key_hex_plain(&KEY)
     }
 
     async fn conn() -> SqliteConnection {

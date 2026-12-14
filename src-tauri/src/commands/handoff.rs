@@ -233,7 +233,6 @@ pub(crate) async fn get_handoff_state_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::conductor::handoff_render::mark_pending;
     use crate::persistence::persona_store;
     use crate::persistence::session_store::SessionWrite;
@@ -296,7 +295,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = add_user(&pool, "Handoff User").await;
         let persona = uuid::Uuid::new_v4().to_string();
         persona_store::create_persona(&pool, &persona, "P", "personal", &user, &key, None)

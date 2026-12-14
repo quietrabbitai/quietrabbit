@@ -2034,8 +2034,6 @@ mod tests {
     }
 
     // -- clear_consent_history: real encrypted files under a scratch QR_DATA_ROOT --
-
-    use crate::auth::registry::key_hex;
     use crate::persistence::consent_audit_store::{
         self as cstore, ConsentEventType, NewConsentEvent,
     };
@@ -2080,7 +2078,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = uuid::Uuid::new_v4().to_string();
         crate::auth::user_store::create_user(
             &pool,

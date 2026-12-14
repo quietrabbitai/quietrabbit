@@ -57,8 +57,34 @@ use crate::auth::kdf;
 /// (commands/qr_hosted.rs, commands/system.rs, commands/cloud_chat_pane.rs) that had
 /// accreted before this was ever unified; those three, plus every command
 /// migrated in that item, call this one instead.
-pub(crate) fn key_hex(key: &[u8; kdf::MASTER_KEY_LEN]) -> String {
-    key.iter().map(|b| format!("{b:02x}")).collect()
+///
+/// items.id=638: the hex text is key material too, so it comes back in a
+/// `Zeroizing<String>` that wipes it when dropped. The buffer is sized up
+/// front and filled in place, so no reallocation leaves an unwiped copy
+/// behind. Residual: SQLCipher's `PRAGMA key` statement text that sqlx
+/// builds from it is an ordinary String this crate cannot wipe.
+pub(crate) fn key_hex(key: &[u8; kdf::MASTER_KEY_LEN]) -> zeroize::Zeroizing<String> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(key.len() * 2));
+    for b in key {
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+/// items.id=638 residual: an owned copy of key hex that is NOT wiped on drop,
+/// for an API that still keeps the key as a plain `String` (a run's state,
+/// the disclosure logger, a group-key row). Every call is a known residual,
+/// listed in the handoff notes, so it can be found and narrowed later.
+pub(crate) fn unwiped_copy(key: &zeroize::Zeroizing<String>) -> String {
+    String::clone(key)
+}
+
+/// Test fixtures that hold key hex in a plain `String` field.
+#[cfg(test)]
+pub(crate) fn key_hex_plain(key: &[u8; kdf::MASTER_KEY_LEN]) -> String {
+    unwiped_copy(&key_hex(key))
 }
 
 /// One account's resident, unlocked data key (DEK, decisions.id=893 --
@@ -407,8 +433,11 @@ impl KeyRegistry {
     /// caller reconstructs StaticSecret::from(bytes) itself, matching how
     /// auth::group_invitations::accept_invitation's own caller already does
     /// this same reconstruction.
-    pub async fn sharing_private_key(&self) -> Option<[u8; 32]> {
-        self.with_key(|k| k.sharing_private_key).await
+    ///
+    /// items.id=638: the copy comes back in `Zeroizing`, wiped when dropped.
+    pub async fn sharing_private_key(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        self.with_key(|k| zeroize::Zeroizing::new(k.sharing_private_key))
+            .await
     }
 
     /// Resolve the resident account's data key as key_hex, or None if no
@@ -419,7 +448,7 @@ impl KeyRegistry {
     /// alongside sharing_private_key every tick, to feed
     /// auth::group_membership::apply_pending_rotations' own personal.db
     /// durable-write step (group_key_store::save_group_key).
-    pub async fn personal_key_hex(&self) -> Option<String> {
+    pub async fn personal_key_hex(&self) -> Option<zeroize::Zeroizing<String>> {
         self.with_key(|k| key_hex(&k.data_key)).await
     }
 
@@ -561,7 +590,11 @@ impl GroupKeyRegistry {
     /// separate crate root from this lib despite sharing one Cargo
     /// package) -- items.id=287's periodic pull loop (main.rs) is the
     /// first such caller.
-    pub async fn key_hex_for(&self, persona_id: &str, group_id: &str) -> Option<String> {
+    pub async fn key_hex_for(
+        &self,
+        persona_id: &str,
+        group_id: &str,
+    ) -> Option<zeroize::Zeroizing<String>> {
         self.with_key(persona_id, group_id, |k| key_hex(&k.group_key))
             .await
     }
@@ -761,8 +794,13 @@ mod tests {
         let registry = KeyRegistry::default();
         registry.replace(make_key("user-a", 0x42)).await;
 
-        let master_key = registry.with_key(|k| k.data_key).await;
-        assert_eq!(master_key, Some([0x42u8; kdf::MASTER_KEY_LEN]));
+        let master_key = registry
+            .with_key(|k| zeroize::Zeroizing::new(k.data_key))
+            .await;
+        assert_eq!(
+            master_key,
+            Some(zeroize::Zeroizing::new([0x42u8; kdf::MASTER_KEY_LEN]))
+        );
     }
 
     #[tokio::test]
@@ -772,7 +810,9 @@ mod tests {
 
         registry.replace(make_key("user-a", 0x42)).await;
 
-        let via_with_key = registry.with_key(|k| k.sharing_private_key).await;
+        let via_with_key = registry
+            .with_key(|k| zeroize::Zeroizing::new(k.sharing_private_key))
+            .await;
         assert_eq!(registry.sharing_private_key().await, via_with_key);
     }
 

@@ -122,7 +122,7 @@ pub async fn run_periodic_sweep(
                 focus_run_id.clone(),
                 pool.clone(),
                 Arc::clone(scheduler),
-                Some(key_hex_str.clone()),
+                Some(crate::auth::registry::unwiped_copy(&key_hex_str)),
                 // No user in the loop at fire time -- same
                 // graceful-degrade precedent a user-initiated resume_run
                 // already establishes for a request with no such field

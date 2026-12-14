@@ -363,7 +363,9 @@ pub struct CostEstimate {
 // Session
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn session(key_registry: &KeyRegistry) -> Result<(String, String), String> {
+pub(crate) async fn session(
+    key_registry: &KeyRegistry,
+) -> Result<(String, zeroize::Zeroizing<String>), String> {
     key_registry
         .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
         .await

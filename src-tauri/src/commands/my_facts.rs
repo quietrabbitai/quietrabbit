@@ -276,7 +276,6 @@ pub async fn use_again_section(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::persistence::entity_store;
     use crate::persistence::persona_store;
     use crate::persistence::personal_store::create_entity_fact_with_provenance_conn;
@@ -351,7 +350,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = add_user(&pool, "Facts User").await;
         let a = add_persona(&pool, &user, &key).await;
         let b = add_persona(&pool, &user, &key).await;
@@ -887,7 +886,7 @@ mod tests {
         let mut c = conn(&e, &e.a).await;
         fact(&mut c, &e.a, None, "location_city", "Leeds", "ipc").await;
         drop(c);
-        let bad = key_hex(&OTHER_KEY);
+        let bad = crate::auth::registry::key_hex_plain(&OTHER_KEY);
         let r = facts_tree_for_session(&e.pool, &e.user, &bad, &e.a).await;
         assert_eq!(r.unwrap_err(), "facts_unreadable");
         let r = search_facts_for_session(&e.pool, &e.user, &bad, &e.a, "leeds").await;
@@ -1965,7 +1964,7 @@ mod tests {
         let mut c = conn(&e, &e.a).await;
         fact(&mut c, &e.a, None, "location_city", "Leeds", "ipc").await;
         drop(c);
-        let bad = key_hex(&OTHER_KEY);
+        let bad = crate::auth::registry::key_hex_plain(&OTHER_KEY);
         let r = stop_using_fact_for_session(&e.pool, &e.user, &bad, &e.a, "x").await;
         assert_eq!(r.unwrap_err(), "facts_unreadable");
         let r = stop_using_section_for_session(&e.pool, &e.user, &bad, &e.a, "x").await;

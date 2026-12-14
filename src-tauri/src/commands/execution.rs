@@ -412,7 +412,7 @@ pub async fn submit_focus_run(
         app_handle,
         scheduler,
         pool,
-        key_hex_str,
+        crate::auth::registry::unwiped_copy(&key_hex_str),
         crisis_detected,
         None,
         None, // submit_focus_run belongs to no chat
@@ -749,7 +749,7 @@ pub async fn resume_run(
                 request.run_id.clone(),
                 pool.inner().clone(),
                 scheduler,
-                Some(key_hex_str.clone()),
+                Some(crate::auth::registry::unwiped_copy(&key_hex_str)),
                 std::collections::HashSet::new(),
                 Some(app_handle.clone()),
             )
@@ -975,7 +975,7 @@ pub async fn reenter_step(
         request.run_id.clone(),
         pool.inner().clone(),
         scheduler,
-        Some(key_hex_str.clone()),
+        Some(crate::auth::registry::unwiped_copy(&key_hex_str)),
         std::collections::HashSet::new(),
         Some(app_handle.clone()),
     )

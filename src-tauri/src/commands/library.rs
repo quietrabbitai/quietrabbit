@@ -619,7 +619,7 @@ mod tests {
         [0xCDu8; crate::auth::kdf::MASTER_KEY_LEN];
 
     fn key_hex_str() -> String {
-        key_hex(&MASTER_KEY)
+        crate::auth::registry::key_hex_plain(&MASTER_KEY)
     }
 
     struct TestEnv {

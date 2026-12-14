@@ -78,7 +78,7 @@ pub async fn require_session(key_registry: &KeyRegistry) -> Result<Session, Stri
     key_registry
         .with_key(|k| Session {
             user_id: k.user_id.clone(),
-            key_hex: Zeroizing::new(key_hex(&k.data_key)),
+            key_hex: key_hex(&k.data_key),
         })
         .await
         .ok_or_else(|| NOT_LOGGED_IN.to_owned())
@@ -180,7 +180,7 @@ mod tests {
         registry.replace(key_for("user-a")).await;
         let s = require_session(&registry).await.unwrap();
         assert_eq!(s.user_id(), "user-a");
-        assert_eq!(s.key_hex(), key_hex(&[0x5a; kdf::MASTER_KEY_LEN]));
+        assert_eq!(s.key_hex(), key_hex(&[0x5a; kdf::MASTER_KEY_LEN]).as_str());
         // The key never shows in a debug print.
         assert!(!format!("{s:?}").contains("5a5a"));
         registry.clear().await;

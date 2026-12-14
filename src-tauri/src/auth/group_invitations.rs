@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(rows[0].group_id, group_id);
         assert_eq!(
             rows[0].group_key_hex,
-            crate::auth::registry::key_hex(&group_key)
+            crate::auth::registry::key_hex_plain(&group_key)
         );
         // items.id=661: the group's name is durable in the Persona's
         // encrypted personal.db once the invitation is accepted.

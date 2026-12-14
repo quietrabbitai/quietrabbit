@@ -751,7 +751,6 @@ pub async fn clear_device_fact(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::persistence::case_store::{NewCase, NewConfigDelta};
     use crate::persistence::persona_store;
     use crate::persistence::session_store::{
@@ -827,7 +826,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = add_user(&pool, "Library User").await;
         let persona = add_persona(&pool, &user, &key).await;
         Env {

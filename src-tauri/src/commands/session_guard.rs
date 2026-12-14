@@ -413,4 +413,106 @@ mod tests {
             );
         }
     }
+
+    // ----- items.id=638: key material is wiped when dropped ------------------
+
+    /// Every production .rs file under src/, with its inline test module cut
+    /// off; whole test files are skipped.
+    fn production_files() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut dirs = vec![src_dir()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "tests" {
+                        dirs.push(path);
+                    }
+                } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let rel = path
+                        .strip_prefix(src_dir())
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((rel, production_text(&text).to_owned()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The registry's helpers that hand key material out return it in
+    /// `Zeroizing`, so every copy they make is wiped when dropped.
+    #[test]
+    fn key_helpers_return_zeroizing() {
+        let text = std::fs::read_to_string(src_dir().join("auth/registry.rs")).unwrap();
+        let text = production_text(&text);
+        for name in [
+            "key_hex",
+            "key_hex_for",
+            "personal_key_hex",
+            "sharing_private_key",
+        ] {
+            let sig = regex::Regex::new(&format!(r"fn {name}\b(?s:[^{{]*?)->([^{{]*)\{{")).unwrap();
+            let caps = sig
+                .captures(text)
+                .unwrap_or_else(|| panic!("{name} not found in auth/registry.rs"));
+            assert!(
+                caps[1].contains("Zeroizing<"),
+                "{name} must return its key in Zeroizing, returns {}",
+                caps[1].trim()
+            );
+        }
+        // The hex text keeps the format SQLCipher and every store expect.
+        assert_eq!(
+            crate::auth::registry::key_hex(&[0xa5; crate::auth::kdf::MASTER_KEY_LEN]).as_str(),
+            "a5".repeat(crate::auth::kdf::MASTER_KEY_LEN)
+        );
+    }
+
+    /// No production code copies a raw key out of a registry: a closure that
+    /// returns `k.data_key`, `k.sharing_private_key` or `k.group_key` bare
+    /// makes an unwiped copy.
+    #[test]
+    fn no_production_code_copies_a_raw_key_out_of_a_registry() {
+        let raw = regex::Regex::new(
+            r"\|\s*\w+\s*\|\s*\w+\.(?:data_key|sharing_private_key|group_key)\s*\)",
+        )
+        .unwrap();
+        let found: Vec<String> = production_files()
+            .into_iter()
+            .filter(|(_, text)| raw.is_match(text))
+            .map(|(path, _)| path)
+            .collect();
+        assert!(found.is_empty(), "raw key copies in: {found:?}");
+    }
+
+    /// The places that still keep key hex in a plain String (run state, the
+    /// disclosure logger) are a known, listed residual. A new one fails here
+    /// until it is reviewed and added.
+    #[test]
+    fn unwiped_key_copies_are_the_known_residual() {
+        let known: &[(&str, usize)] = &[
+            ("commands/api_chat.rs", 2),
+            ("commands/consent.rs", 1),
+            ("commands/execution.rs", 3),
+            ("commands/messages.rs", 2),
+            ("conductor/scheduled_sweep.rs", 1),
+        ];
+        let found: Vec<(String, usize)> = production_files()
+            .into_iter()
+            .filter(|(path, _)| path != "auth/registry.rs")
+            .map(|(path, text)| {
+                let n = text.matches("unwiped_copy(").count();
+                (path, n)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        let known: Vec<(String, usize)> =
+            known.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect();
+        assert_eq!(found, known);
+    }
 }

@@ -284,7 +284,6 @@ pub(crate) async fn set_fact_policy_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::persistence::persona_store;
     use crate::test_support::ENV_MUTEX;
     use sqlx::Row;
@@ -344,7 +343,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = add_user(&pool, "Policy User").await;
         let persona = uuid::Uuid::new_v4().to_string();
         persona_store::create_persona(&pool, &persona, "P", "personal", &user, &key, None)

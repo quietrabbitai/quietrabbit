@@ -964,7 +964,7 @@ pub(crate) const HOST: &str = "fixture-host-a";
 pub(crate) const MODEL: &str = "fixture-model-a";
 
 pub(crate) fn fixture_key_hex() -> String {
-    crate::auth::registry::key_hex(&[0x77; crate::auth::kdf::MASTER_KEY_LEN])
+    crate::auth::registry::key_hex_plain(&[0x77; crate::auth::kdf::MASTER_KEY_LEN])
 }
 
 pub(crate) async fn with_temp_shared_db<F, Fut>(f: F) -> Fut::Output

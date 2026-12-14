@@ -245,7 +245,6 @@ pub(crate) async fn decline_step_review_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::conductor::step_review::{
         fake::{asked_span, FakeScanner},
         review_prompt, Park, ReviewDecision, ReviewInput, STATE_NEEDS_RESUME, STATE_READY,
@@ -291,7 +290,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = uuid::Uuid::new_v4().to_string();
         crate::auth::user_store::create_user(
             &pool,

@@ -524,7 +524,6 @@ pub async fn list_consent_audit_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::registry::key_hex;
     use crate::conductor::tokens::ExternalAccess;
     use crate::persistence::persona_store;
     use crate::test_support::{mock_app_with_registry, populate_registry, ENV_MUTEX};
@@ -607,7 +606,7 @@ mod tests {
             ))
             .await
             .expect("pool");
-        let key = key_hex(&MASTER_KEY);
+        let key = crate::auth::registry::key_hex_plain(&MASTER_KEY);
         let user = add_user(&pool, "Consent User").await;
         let persona = add_persona(&pool, &user, &key).await;
         Env {

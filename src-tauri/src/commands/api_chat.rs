@@ -510,7 +510,7 @@ pub async fn send_api_chat_message(
             let gateway = PrivacyGateway::new(SqliteDisclosureLogger::new(
                 &user_id,
                 &persona_id,
-                &key_hex_str,
+                crate::auth::registry::unwiped_copy(&key_hex_str),
             ));
             let result = review_new_turn(
                 &gateway,
@@ -586,7 +586,7 @@ pub async fn send_api_chat_message(
         app_handle,
         scheduler,
         pool,
-        key_hex_str.clone(),
+        crate::auth::registry::unwiped_copy(&key_hex_str),
         crisis_detected,
         Some(destination.clone()),
         Some(context_key.clone()),

@@ -849,7 +849,7 @@ pub async fn request_chat_copy_gate3_review(
     let gateway = PrivacyGateway::new(SqliteDisclosureLogger::new(
         &request.user_id,
         &request.persona_id,
-        &key_hex_str,
+        crate::auth::registry::unwiped_copy(&key_hex_str),
     ));
 
     // Unique per call (uuid, not just the timestamp): the key anchors one
@@ -970,7 +970,7 @@ mod tests {
         [0x12u8; crate::auth::kdf::MASTER_KEY_LEN];
 
     fn key_hex_str() -> String {
-        key_hex(&MASTER_KEY)
+        crate::auth::registry::key_hex_plain(&MASTER_KEY)
     }
 
     struct TestEnv {

@@ -228,7 +228,7 @@ pub struct FrictionGateDetail {
 pub(crate) async fn session_for_user(
     key_registry: &KeyRegistry,
     user_id: &str,
-) -> Result<String, String> {
+) -> Result<zeroize::Zeroizing<String>, String> {
     let (session_user, key_hex_str) = key_registry
         .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
         .await
@@ -243,7 +243,7 @@ pub(crate) async fn session_for_user(
 /// session's own user and take no user_id argument.
 pub(crate) async fn session_user_and_key(
     key_registry: &KeyRegistry,
-) -> Result<(String, String), String> {
+) -> Result<(String, zeroize::Zeroizing<String>), String> {
     key_registry
         .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
         .await
