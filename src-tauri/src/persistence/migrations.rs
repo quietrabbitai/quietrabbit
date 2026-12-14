@@ -3188,6 +3188,33 @@ mod tests {
         }
     }
 
+    /// Handoff 5 task 21 (b), audit M-5: the compiled list of seeded service
+    /// addresses (providers/hosted_call.rs) is exactly what the migrations
+    /// seed, both ways: every provider with an address is listed with that
+    /// address, and the list names no provider the migrations do not seed.
+    #[tokio::test]
+    async fn every_seeded_provider_is_anchored() {
+        use crate::providers::hosted_call::SEEDED_SERVICE_ADDRESSES;
+
+        let mut conn = make_test_conn().await;
+        run_migrations(&mut conn, "shared", None).await.unwrap();
+        let mut seeded: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, base_url_template FROM providers \
+             WHERE base_url_template IS NOT NULL ORDER BY id",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        seeded.sort();
+        let mut listed: Vec<(String, String)> = SEEDED_SERVICE_ADDRESSES
+            .iter()
+            .map(|(id, a)| ((*id).to_owned(), (*a).to_owned()))
+            .collect();
+        listed.sort();
+        assert!(!seeded.is_empty());
+        assert_eq!(listed, seeded);
+    }
+
     /// items.id=724 / items.id=711: a provider whose documentation_gate
     /// declares required_request_options (a privacy option that must ride on
     /// every request) has the same object in providers.required_request_options
