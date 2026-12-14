@@ -115,6 +115,14 @@ pub(crate) const MEDIA_CACHE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
 ///   switches above do not cover it. Name verified in the strings of the
 ///   libcef 151 binary (the feature and the PreconnectDSE symbol), and on 156 as
 ///   described above.
+/// - BrowsingTopics (handoff 4 task 17): the Privacy Sandbox Topics API, which
+///   lets ad scripts on a page read interest topics Chromium derives from the
+///   sites visited. Off here as well as by its preference (chromium_privacy.rs),
+///   so it stays off even if the preference is not applied. Verified on 156 by
+///   the method above: one `kBrowsingTopics` literal, one relative relocation
+///   to the name. On 158.0.7 the strings still hold `kBrowsingTopics` (twice);
+///   the relocation step was not repeated (handoff 6), so the paragraph below
+///   does not cover this name.
 ///
 /// Re-verified on libcef 158.0.7 (Chromium 158.0.8127.108, items.id=1049) by the
 /// same method: every name reads as it did on 156, SoftNavigationDetection
@@ -130,6 +138,7 @@ const DISABLED_FEATURES: &[&str] = &[
     "AimServerRequestOnStartupEnabled",
     "AimServerRequestOnIdentityChangeEnabled",
     "PreconnectToSearch",
+    "BrowsingTopics",
 ];
 
 /// `existing` (a comma-separated `--disable-features` value, possibly empty)

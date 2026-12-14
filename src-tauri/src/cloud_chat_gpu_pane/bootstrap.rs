@@ -349,11 +349,22 @@ pub fn initialize_cef_with_pump_setting(
     let mut app = AppBuilder::build(CloudChatGpuPaneApp::new_with_pump(pending_work.clone()));
 
     let root_cache_path_str = root_cache_path.to_string_lossy().into_owned();
+    // Handoff 4 task 17 (audit M-14): Chromium's own log stays inside the
+    // tmpfs profile, and release builds write none.
+    let chromium_log = super::chromium_privacy::chromium_log_path(root_cache_path)
+        .to_string_lossy()
+        .into_owned();
+    let log_severity = match super::chromium_privacy::chromium_log_level(!cfg!(debug_assertions)) {
+        super::chromium_privacy::ChromiumLogLevel::Off => cef::LogSeverity::DISABLE,
+        super::chromium_privacy::ChromiumLogLevel::Default => cef::LogSeverity::DEFAULT,
+    };
     let settings = Settings {
         windowless_rendering_enabled: true as _,
         multi_threaded_message_loop: 1,
         no_sandbox: NO_SANDBOX,
         root_cache_path: cef::CefString::from(root_cache_path_str.as_str()),
+        log_file: cef::CefString::from(chromium_log.as_str()),
+        log_severity,
         // Empty means the app binary.
         browser_subprocess_path: helper
             .as_deref()
@@ -457,6 +468,12 @@ wrap_browser_process_handler! {
     }
 
     impl BrowserProcessHandler {
+        // Handoff 4 task 17: CEF's UI thread, once the global request context
+        // (the one every pane and popup uses) exists.
+        fn on_context_initialized(&self) {
+            apply_profile_preferences();
+        }
+
         fn on_schedule_message_pump_work(&self, delay_ms: i64) {
             // Called "on any thread" per CEF's own doc comment -- Mutex, not
             // RefCell/Rc (items.id=200's finding, confirmed the hard way).
@@ -469,6 +486,50 @@ wrap_browser_process_handler! {
 impl BrowserProcessHandlerBuilder {
     pub(crate) fn build(handler: CloudChatGpuPaneBrowserProcessHandler) -> BrowserProcessHandler {
         Self::new(handler)
+    }
+}
+
+/// Sets `chromium_privacy::PROFILE_PREFERENCES` ("privacy_sandbox.m1.topics_enabled"
+/// off, "webrtc.ip_handling_policy") on CEF's global request context. CEF's UI
+/// thread only. Logs each preference's name and whether it took, never a value
+/// a page could have set.
+fn apply_profile_preferences() {
+    use super::chromium_privacy::{PrefValue, PROFILE_PREFERENCES};
+    use cef::{ImplPreferenceManager, ImplValue};
+
+    let Some(context) = cef::request_context_get_global_context() else {
+        log::warn!(
+            "cloud_chat_gpu_pane::bootstrap: no global request context; privacy preferences \
+             not set"
+        );
+        return;
+    };
+    for (name, value) in PROFILE_PREFERENCES {
+        let key = cef::CefString::from(*name);
+        if context.can_set_preference(Some(&key)) == 0 {
+            log::warn!(
+                "cloud_chat_gpu_pane::bootstrap: preference {name} cannot be set on this CEF"
+            );
+            continue;
+        }
+        let Some(mut cef_value) = cef::value_create() else {
+            log::warn!("cloud_chat_gpu_pane::bootstrap: could not build a value for {name}");
+            continue;
+        };
+        match value {
+            PrefValue::Bool(b) => {
+                cef_value.set_bool(*b as _);
+            }
+            PrefValue::Text(t) => {
+                cef_value.set_string(Some(&cef::CefString::from(*t)));
+            }
+        }
+        let mut error = cef::CefString::default();
+        if context.set_preference(Some(&key), Some(&mut cef_value), Some(&mut error)) == 0 {
+            log::warn!("cloud_chat_gpu_pane::bootstrap: preference {name} was refused: {error}");
+        } else {
+            log::info!("cloud_chat_gpu_pane::bootstrap: preference {name} set");
+        }
     }
 }
 

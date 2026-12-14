@@ -1137,6 +1137,7 @@ wrap_client! {
         load_handler: LoadHandler,
         context_menu_handler: ContextMenuHandler,
         request_handler: RequestHandler,
+        display_handler: DisplayHandler,
     }
 
     impl Client {
@@ -1159,6 +1160,11 @@ wrap_client! {
 
         fn context_menu_handler(&self) -> Option<cef::ContextMenuHandler> {
             Some(self.context_menu_handler.clone())
+        }
+
+        // Handoff 4 task 17 (audit M-14): swallows the page's console output.
+        fn display_handler(&self) -> Option<cef::DisplayHandler> {
+            Some(self.display_handler.clone())
         }
     }
 }
@@ -1192,6 +1198,7 @@ impl ClientBuilder {
                 context_menu_tx,
             )),
             RequestHandlerBuilder::build(nav, true),
+            ConsoleSilencer::new(),
         )
     }
 }
@@ -1210,6 +1217,7 @@ wrap_client! {
         load_handler: LoadHandler,
         context_menu_handler: ContextMenuHandler,
         request_handler: RequestHandler,
+        display_handler: DisplayHandler,
     }
 
     impl Client {
@@ -1235,6 +1243,11 @@ wrap_client! {
         fn context_menu_handler(&self) -> Option<cef::ContextMenuHandler> {
             Some(self.context_menu_handler.clone())
         }
+
+        // Handoff 4 task 17 (audit M-14): swallows the page's console output.
+        fn display_handler(&self) -> Option<cef::DisplayHandler> {
+            Some(self.display_handler.clone())
+        }
     }
 }
 
@@ -1259,7 +1272,31 @@ impl PopupClientBuilder {
                 context_menu_tx,
             )),
             RequestHandlerBuilder::build(nav, false),
+            ConsoleSilencer::new(),
         )
+    }
+}
+
+// Handoff 4 task 17 (audit M-14): a provider page's console messages can
+// hold page text (prompts, replies, account details). Without a handler CEF
+// writes them to its log, which reaches stderr and from there the system
+// journal, or a debug.log beside the executable. Returning true stops CEF
+// from writing them anywhere; nothing in Quiet Rabbit reads them. A plain
+// comment for the same reason as `PopupClientBuilder`'s.
+wrap_display_handler! {
+    pub(crate) struct ConsoleSilencer;
+
+    impl DisplayHandler {
+        fn on_console_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            _level: LogSeverity,
+            _message: Option<&CefString>,
+            _source: Option<&CefString>,
+            _line: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            true as _
+        }
     }
 }
 
