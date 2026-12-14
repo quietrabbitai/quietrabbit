@@ -392,6 +392,30 @@ pub async fn supersede_pending_for_run(
 // Reads
 // ---------------------------------------------------------------------------
 
+/// items.id=1035: span id to provider, for every span any review of the run
+/// asked about. A review with no provider adds nothing.
+pub async fn asked_span_providers(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<std::collections::HashMap<String, String>, StepReviewStoreError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT spans_json, provider_id FROM step_reviews
+         WHERE focus_run_id = ? AND provider_id IS NOT NULL",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = std::collections::HashMap::new();
+    for (spans_json, provider) in rows {
+        let spans: StoredSpans = serde_json::from_str(&spans_json)
+            .map_err(|_| StepReviewStoreError::Invalid("spans do not parse"))?;
+        for asked in spans.asked {
+            out.insert(asked.span_id, provider.clone());
+        }
+    }
+    Ok(out)
+}
+
 const COLUMNS: &str = "review_id, focus_run_id, action_id, prompt_sha, prompt_len, spans_json,
     total_spans, auto_resolved, released, generalized, removed, outcome, reason,
     outbound_sha, outbound_len, provider_id, created_at, updated_at";

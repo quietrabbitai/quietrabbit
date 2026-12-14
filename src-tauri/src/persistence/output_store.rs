@@ -2018,6 +2018,55 @@ pub async fn find_consent_decision_for_fact(
     }
 }
 
+/// items.id=1035: every answer the USER gave for `fact_key` in this run, newest
+/// first, each with the provider of the step review that asked its span (None
+/// when no review row names one). An auto-reapplied row is not an answer (it
+/// has no save_preference and carries the span text).
+pub async fn list_user_answers_for_fact(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    fact_key: &str,
+) -> Result<Vec<(Option<String>, PriorFactDecision)>, OutputStoreError> {
+    if key_hex.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let asked_for =
+        crate::persistence::step_review_store::asked_span_providers(&mut conn, focus_run_id)
+            .await
+            .map_err(|e| OutputStoreError::Validation(format!("step reviews unreadable: {e}")))?;
+
+    let rows = sqlx::query(
+        "SELECT decision, suggestion_text, user_modified_text, span_id
+         FROM consent_decisions
+         WHERE focus_run_id = ? AND fact_key = ? AND decision_type = 'element_consent'
+           AND save_preference IS NOT NULL AND original_text IS NULL
+         ORDER BY created_at DESC, rowid DESC",
+    )
+    .bind(focus_run_id)
+    .bind(fact_key)
+    .fetch_all(&mut conn)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let span_id: Option<String> = r.try_get("span_id")?;
+        let provider = span_id.and_then(|s| asked_for.get(&s).cloned());
+        out.push((
+            provider,
+            PriorFactDecision {
+                decision: r.try_get("decision")?,
+                suggestion_text: r.try_get("suggestion_text")?,
+                user_modified_text: r.try_get("user_modified_text")?,
+                user_written: true,
+            },
+        ));
+    }
+    Ok(out)
+}
+
 /// items.id=923 (F1): the decision the USER gave for `fact_key` at the review
 /// this step is answering, for content Gate 3 forces to the High review. Three
 /// conditions, all from data that exists today (no schema change):

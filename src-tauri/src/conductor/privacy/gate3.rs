@@ -978,6 +978,41 @@ fn is_keep_private(decision: &str) -> bool {
     decision == "keep_private"
 }
 
+/// A remembered answer: decision, suggestion, the user's text, and where it
+/// came from.
+type PriorAnswer = (String, Option<String>, Option<String>, Remembered);
+
+/// items.id=1035: what a remembered release may do for a call to `provider`.
+/// `answers` are the user's own answers for the fact in this run, newest first,
+/// with the provider each was given for. The newest one given for `provider`
+/// applies. Without one, only a standing preference from an earlier run (the run
+/// has no answer of its own for the fact) still applies: it stores no provider
+/// (audit L-19, open).
+fn release_for_provider(
+    answers: Vec<(
+        Option<String>,
+        crate::persistence::output_store::PriorFactDecision,
+    )>,
+    provider: &str,
+    from_preference: bool,
+    prior: PriorAnswer,
+) -> Option<PriorAnswer> {
+    if from_preference && answers.is_empty() {
+        return Some(prior);
+    }
+    answers
+        .into_iter()
+        .find(|(given_for, _)| given_for.as_deref() == Some(provider))
+        .map(|(_, a)| {
+            (
+                a.decision,
+                a.suggestion_text,
+                a.user_modified_text,
+                Remembered::ThisRun,
+            )
+        })
+}
+
 /// Today's rule, for the tests that pin it: not forced to High, and the
 /// interactive keep-private rule.
 #[cfg(test)]
@@ -1106,6 +1141,9 @@ async fn partition_with_rule<L: DisclosureLogger>(
             }
         };
 
+        // items.id=1035: set when the answer below is the Persona's standing
+        // preference, not a decision of this run.
+        let mut from_preference = false;
         let prior_decision = match &fact_key {
             None => None,
             // items.id=923 (F1): forced-High content. Only the user's answer to
@@ -1147,7 +1185,10 @@ async fn partition_with_rule<L: DisclosureLogger>(
                 .await
                 {
                     Ok(Some(pref)) => Some((
-                        pref.decision,
+                        {
+                            from_preference = true;
+                            pref.decision
+                        },
                         pref.suggestion_text,
                         pref.user_modified_text,
                         Remembered::Standing,
@@ -1193,6 +1234,29 @@ async fn partition_with_rule<L: DisclosureLogger>(
                     }
                 }
             }
+        };
+
+        // items.id=1035 (decisions.id=866 point 1): a remembered release goes only
+        // to the provider it was given for. Keep private carries to any provider.
+        let prior_decision = match (provider, &fact_key, prior_decision) {
+            (Some(to), Some(fk), Some(p)) if !forced_high && !is_keep_private(&p.0) => {
+                match crate::persistence::output_store::list_user_answers_for_fact(
+                    user_id,
+                    persona_id,
+                    key_hex,
+                    focus_run_id,
+                    fk,
+                )
+                .await
+                {
+                    Ok(answers) => release_for_provider(answers, to, from_preference, p),
+                    Err(e) => {
+                        log::warn!("gate3: run-answer query failed, asking again: {e}");
+                        None
+                    }
+                }
+            }
+            (_, _, p) => p,
         };
 
         // M-8 (handoff 4 task 10): coreference merged this span with a different
@@ -2847,6 +2911,184 @@ mod tests {
         assert_eq!(r.auto_resolved.len(), 1);
         assert_eq!(r.auto_resolved[0].decision, "keep_private");
     }
+
+    // -- items.id=1035: a remembered release goes only to the provider it was
+    // given for (decisions.id=866 point 1) ----------------------------------
+
+    /// The step review's answer for F_EMAIL, as production records it: a review of
+    /// `action` for `provider` that asked span "s-given", then the user's answer.
+    async fn p_answer(action: &str, provider: &str, decision: &str, remember: bool) {
+        use crate::persistence::step_review_store as store;
+        let fact_key = p_fact_key();
+        let mut conn = crate::persistence::output_store::open_outputs_db_retrying(
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+        )
+        .await
+        .expect("outputs.db");
+        let spans = store::StoredSpans {
+            asked: vec![store::AskedSpan {
+                span_id: "s-given".to_owned(),
+                start_byte: 0,
+                end_byte: F_EMAIL.len(),
+                category: "private_email".to_owned(),
+                review_tier: "high".to_owned(),
+                allowed: AllowedAnswers::ALL,
+            }],
+            settled: vec![],
+        };
+        store::insert_review(
+            &mut conn,
+            &store::NewReview {
+                focus_run_id: F_RUN,
+                action_id: action,
+                prompt_sha: &"0".repeat(64),
+                prompt_len: F_EMAIL.len(),
+                spans: &spans,
+                counts: store::Counts::default(),
+                outcome: store::ReviewOutcome::Pending,
+                reason: None,
+                outbound_sha: None,
+                outbound_len: None,
+                provider_id: Some(provider),
+            },
+        )
+        .await
+        .expect("review row");
+        drop(conn);
+        let json = serde_json::json!([{
+            "span_id": "s-given",
+            "decision": decision,
+            "suggestion_text": null,
+            "user_modified_text": null,
+            "category": "private_email",
+            "fact_key": fact_key,
+            "save_for_persona": remember,
+        }])
+        .to_string();
+        crate::persistence::output_store::write_element_consent_decisions(
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            F_RUN,
+            &json,
+        )
+        .await
+        .expect("answer");
+    }
+
+    fn p_fact_key() -> String {
+        let canonical =
+            fact_identity::canonicalize_fact("private_email", F_EMAIL).expect("canonical");
+        fact_identity::fact_hash("private_email", &canonical)
+    }
+
+    /// The step review's partition of F_EMAIL for `action` going to `provider`.
+    async fn p_partition(action: &str, provider: &str) -> PartitionOutcome {
+        partition_with_rule(
+            &TestLogger::new(),
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            action,
+            F_RUN,
+            3,
+            vec![entity_with("private_email", F_EMAIL)],
+            false,
+            KeptPrivate::RemovesSpans,
+            &[],
+            Some(provider),
+        )
+        .await
+        .expect("partition")
+    }
+
+    fn settled_as(o: &PartitionOutcome) -> Option<&str> {
+        o.early_result
+            .as_ref()
+            .and_then(|r| r.auto_resolved.first())
+            .map(|a| a.decision.as_str())
+    }
+
+    macro_rules! provider_case {
+        ($name:ident, $answered:expr, $remember:expr, $action:expr, $provider:expr, $want:expr) => {
+            #[tokio::test]
+            async fn $name() {
+                let _lock = crate::test_support::ENV_MUTEX.lock().await;
+                let _root = fresh_root();
+                f_seed_run().await;
+                p_answer(F_ACTION, "prov-a", $answered, $remember).await;
+                let o = p_partition($action, $provider).await;
+                match $want {
+                    Some(decision) => {
+                        assert_eq!(settled_as(&o), Some(decision), "{:?}", o.auto_resolved)
+                    }
+                    None => assert!(unsettled(&o), "must ask: {:?}", o.auto_resolved),
+                }
+            }
+        };
+    }
+
+    // (a) the provider changes while the review is parked: same step.
+    provider_case!(
+        a_release_parked_for_one_provider_is_asked_again_for_another,
+        "release_original",
+        false,
+        F_ACTION,
+        "prov-b",
+        None::<&str>
+    );
+    provider_case!(
+        a_remembered_release_of_this_run_is_asked_again_for_another_provider,
+        "release_original",
+        true,
+        F_ACTION,
+        "prov-b",
+        None::<&str>
+    );
+    provider_case!(
+        a_replacement_given_for_one_provider_is_asked_again_for_another,
+        "generalize",
+        false,
+        F_ACTION,
+        "prov-b",
+        None::<&str>
+    );
+    // (b) a later step of the same run goes to another provider.
+    provider_case!(
+        a_later_step_to_another_provider_asks_again,
+        "release_original",
+        false,
+        "later",
+        "prov-b",
+        None::<&str>
+    );
+    // Controls: the same provider, and keep private.
+    provider_case!(
+        the_same_provider_reapplies_the_release,
+        "release_original",
+        false,
+        F_ACTION,
+        "prov-a",
+        Some("release_original")
+    );
+    provider_case!(
+        a_later_step_to_the_same_provider_reapplies_the_release,
+        "release_original",
+        false,
+        "later",
+        "prov-a",
+        Some("release_original")
+    );
+    provider_case!(
+        keep_private_carries_to_another_provider,
+        "keep_private",
+        false,
+        "later",
+        "prov-b",
+        Some("keep_private")
+    );
 
     // -- items.id=924: allowed answers on a span raised by source ---------------
 
