@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::auth::registry::key_hex;
+use crate::persistence::persona_store;
 use crate::persistence::session_store::latch_write_suppressed;
 use crate::test_support::ENV_MUTEX;
 

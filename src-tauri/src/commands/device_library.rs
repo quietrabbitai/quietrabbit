@@ -69,7 +69,6 @@ use crate::persistence::entity_purge::{self, PurgeCounts, PurgeError};
 use crate::persistence::handles::{self, HandleError};
 use crate::persistence::output_store::open_outputs_db;
 use crate::persistence::owned_entity_store::{self as owned, OwnedEntityError};
-use crate::persistence::persona_store;
 use crate::persistence::personal_store::open_personal_db;
 
 /// The most cases and configuration changes one device sheet lists.
@@ -167,25 +166,22 @@ fn summary_of(c: &PurgeCounts) -> DevicePurgeSummary {
 // Validation and error helpers
 // ---------------------------------------------------------------------------
 
-/// The Persona id must be a canonical UUID AND belong to the signed-in user. The
-/// two failures answer alike (persona_not_found). Private on purpose, so
-/// items.id=638 can lift it into one shared check with the other copies.
+/// The Persona id must be a canonical UUID AND belong to the signed-in user; the
+/// two failures answer alike (persona_not_found). The check is the shared one
+/// (auth::session::check_persona, items.id=638); a failed lookup keeps this
+/// module's own answer.
 async fn require_persona(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     persona_id: &str,
 ) -> Result<(), String> {
-    let canonical = uuid::Uuid::parse_str(persona_id)
-        .map(|u| u.hyphenated().to_string() == persona_id)
-        .unwrap_or(false);
-    if !canonical {
-        return Err("persona_not_found".to_owned());
-    }
-    match persona_store::is_user_in_persona(pool, user_id, persona_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("persona_not_found".to_owned()),
-        Err(e) => Err(e.to_string()),
-    }
+    use crate::auth::session::{check_persona, PersonaCheck, PERSONA_NOT_FOUND};
+    check_persona(pool, user_id, persona_id)
+        .await
+        .map_err(|err| match err {
+            PersonaCheck::NotFound => PERSONA_NOT_FOUND.to_owned(),
+            PersonaCheck::Lookup(e) => e,
+        })
 }
 
 /// A Focus slug: lowercase letters, digits, '-' and '_', 1 to 64 characters.
@@ -733,6 +729,7 @@ mod tests {
     use super::*;
     use crate::auth::registry::key_hex;
     use crate::persistence::case_store::{NewCase, NewConfigDelta};
+    use crate::persistence::persona_store;
     use crate::persistence::session_store::{
         latch_write_suppressed, put_session_variable, SessionWrite,
     };

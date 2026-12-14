@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::*;
 use crate::auth::registry::key_hex;
 use crate::conductor::run_park::ParkRecord;
+use crate::persistence::persona_store;
 use crate::persistence::session_store::latch_write_suppressed;
 use crate::spend::codes::Code;
 use crate::test_support::ENV_MUTEX;

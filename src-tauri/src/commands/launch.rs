@@ -62,7 +62,7 @@ use crate::conductor::launch_config::{self, LaunchConfig, QuestionKind};
 use crate::conductor::lifecycle::LifecycleError;
 use crate::conductor::model_block::document_type::registry;
 use crate::persistence::launch_answer_store::{self, PutError};
-use crate::persistence::{output_store, persona_store, session_store};
+use crate::persistence::{output_store, session_store};
 
 /// Every error string this module returns.
 pub const ERROR_CODES: [&str; 10] = [
@@ -155,25 +155,22 @@ fn unavailable<E: std::fmt::Display>(what: &str, e: E) -> String {
     "launch_unavailable".to_owned()
 }
 
-/// The Persona id must be a canonical UUID AND belong to the signed-in user. The
-/// two failures answer alike. Private on purpose, like the other commands' copies,
-/// so items.id=638 can lift it into one shared check.
+/// The Persona id must be a canonical UUID AND belong to the signed-in user; the
+/// two failures answer alike (persona_not_found). The check is the shared one
+/// (auth::session::check_persona, items.id=638); a failed lookup keeps this
+/// module's own answer.
 async fn require_persona(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     persona_id: &str,
 ) -> Result<(), String> {
-    let canonical = uuid::Uuid::parse_str(persona_id)
-        .map(|u| u.hyphenated().to_string() == persona_id)
-        .unwrap_or(false);
-    if !canonical {
-        return Err("persona_not_found".to_owned());
-    }
-    match persona_store::is_user_in_persona(pool, user_id, persona_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("persona_not_found".to_owned()),
-        Err(e) => Err(unavailable("persona lookup", e)),
-    }
+    use crate::auth::session::{check_persona, PersonaCheck, PERSONA_NOT_FOUND};
+    check_persona(pool, user_id, persona_id)
+        .await
+        .map_err(|err| match err {
+            PersonaCheck::NotFound => PERSONA_NOT_FOUND.to_owned(),
+            PersonaCheck::Lookup(e) => unavailable("persona lookup", e),
+        })
 }
 
 /// A Focus slug: lowercase letters, digits, '-' and '_', 1 to 64 characters.
@@ -447,6 +444,7 @@ pub(crate) async fn submit_launch_answers_for_session(
 mod tests {
     use super::*;
     use crate::auth::registry::key_hex;
+    use crate::persistence::persona_store;
     use crate::test_support::ENV_MUTEX;
 
     const CHAT: &str = "chat-launch";

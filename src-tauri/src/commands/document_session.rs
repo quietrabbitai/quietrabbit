@@ -43,7 +43,7 @@ use crate::persistence::document_session_store::{
     self, DocumentPrivacyFlag, DocumentSession, DocumentSessionError,
 };
 use crate::persistence::session_store::LatchError;
-use crate::persistence::{launch_answer_store, output_store, persona_store, session_store};
+use crate::persistence::{launch_answer_store, output_store, session_store};
 
 /// Every error string this module returns.
 pub const ERROR_CODES: [&str; 7] = [
@@ -85,17 +85,13 @@ async fn require_persona(
     user_id: &str,
     persona_id: &str,
 ) -> Result<(), String> {
-    let canonical = uuid::Uuid::parse_str(persona_id)
-        .map(|u| u.hyphenated().to_string() == persona_id)
-        .unwrap_or(false);
-    if !canonical {
-        return Err("persona_not_found".to_owned());
-    }
-    match persona_store::is_user_in_persona(pool, user_id, persona_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("persona_not_found".to_owned()),
-        Err(e) => Err(unavailable("persona lookup", e)),
-    }
+    use crate::auth::session::{check_persona, PersonaCheck, PERSONA_NOT_FOUND};
+    check_persona(pool, user_id, persona_id)
+        .await
+        .map_err(|err| match err {
+            PersonaCheck::NotFound => PERSONA_NOT_FOUND.to_owned(),
+            PersonaCheck::Lookup(e) => unavailable("persona lookup", e),
+        })
 }
 
 fn require_focus_id(focus_id: &str) -> Result<(), String> {
