@@ -2013,7 +2013,7 @@ pub async fn find_consent_decision_for_fact(
                 (save_preference IS NOT NULL AND original_text IS NULL) AS user_written
          FROM consent_decisions
          WHERE focus_run_id = ? AND fact_key = ? AND decision_type = 'element_consent'
-         ORDER BY created_at DESC LIMIT 1",
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
     .bind(focus_run_id)
     .bind(fact_key)
@@ -4246,6 +4246,54 @@ mod tests {
                 .unwrap();
         assert!(same_run.is_some());
 
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// items.id=1030 G3-7: two decisions on one fact with the same created_at
+    /// (same second, or a clock step back) resolve to the one written last.
+    #[tokio::test]
+    async fn the_latest_decision_for_a_fact_wins_a_created_at_tie() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let (user_id, persona_id) = ("tie-user", "tie-persona");
+        let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quick-ask")
+            .await
+            .unwrap();
+        for decision in ["keep_private", "release_original"] {
+            write_auto_reapplied_consent_decision(
+                user_id,
+                persona_id,
+                key_hex,
+                "run-a",
+                decision,
+                None,
+                None,
+                "private_person",
+                "hash-person-1",
+                "Jane Doe",
+            )
+            .await
+            .unwrap();
+        }
+        let mut conn = open_outputs_db(user_id, persona_id, key_hex).await.unwrap();
+        sqlx::query("UPDATE consent_decisions SET created_at = '2026-12-13T00:00:00Z'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let found =
+            find_consent_decision_for_fact(user_id, persona_id, key_hex, "run-a", "hash-person-1")
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(found.decision, "release_original");
         if let Some(v) = saved_root {
             std::env::set_var("QR_DATA_ROOT", v);
         } else {
