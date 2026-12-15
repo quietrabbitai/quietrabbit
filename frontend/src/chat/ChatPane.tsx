@@ -1159,6 +1159,7 @@ export function ChatPane({
         document,
         () => messageListRef.current,
         () => void commands.releasePrimarySelection(),
+        window,
       ),
     [],
   )

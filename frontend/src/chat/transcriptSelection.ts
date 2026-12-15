@@ -15,9 +15,18 @@ interface SelectionLike {
   getRangeAt(index: number): { intersectsNode(node: never): boolean }
 }
 
-interface DocumentLike {
-  addEventListener(type: string, listener: () => void): void
-  removeEventListener(type: string, listener: () => void): void
+interface EventLike {
+  type: string
+  code?: string
+  buttons?: number
+}
+
+interface TargetLike {
+  addEventListener(type: string, listener: (event: EventLike) => void): void
+  removeEventListener(type: string, listener: (event: EventLike) => void): void
+}
+
+interface DocumentLike extends TargetLike {
   getSelection(): SelectionLike | null
 }
 
@@ -29,22 +38,62 @@ export function selectionTouches(list: object | null, selection: SelectionLike |
   return selection.getRangeAt(0).intersectsNode(list as never)
 }
 
-// mouseup and keyup repeat the report at the end of a gesture: the webview may
-// take PRIMARY after the last selectionchange.
-const EVENTS = ['selectionchange', 'mouseup', 'keyup'] as const
+// A selection made by dragging or by holding keys is reported when the mouse
+// button or key is let go, not on each selectionchange while it is held:
+// releasing PRIMARY mid-drag reset the drag on Linux (Wayland, WebKitGTK),
+// so a transcript drag-selection kept starting over. A selectionchange with
+// no button or key held (a double-click's word after its mouseup, Select All
+// from a menu) is still reported at once. mouseup and keyup also repeat the
+// report at the end of every gesture: the webview may take PRIMARY after the
+// last selectionchange.
+const EVENTS = ['selectionchange', 'mousedown', 'mouseup', 'keydown', 'keyup'] as const
 
 /** Calls `report` whenever the document's selection includes transcript
- *  content. Returns the function that stops watching. */
+ *  content, once no mouse button or key is held. `win` (the window) clears
+ *  what is held when it loses focus. Returns the function that stops
+ *  watching. */
 export function watchTranscriptSelection(
   doc: DocumentLike,
   getList: () => object | null,
   report: () => void,
+  win?: TargetLike,
 ): () => void {
+  let mouseHeld = false
+  const keysHeld = new Set<string>()
   const check = () => {
     if (selectionTouches(getList(), doc.getSelection())) report()
   }
-  for (const type of EVENTS) doc.addEventListener(type, check)
+  const onEvent = (event: EventLike) => {
+    switch (event.type) {
+      case 'mousedown':
+        mouseHeld = true
+        return
+      case 'keydown':
+        keysHeld.add(event.code ?? '')
+        return
+      case 'mouseup':
+        // Another button may still be held; `buttons` lists those left down.
+        mouseHeld = (event.buttons ?? 0) !== 0
+        break
+      case 'keyup':
+        keysHeld.delete(event.code ?? '')
+        break
+      case 'blur':
+        // A button or key let go while the window is not focused sends no
+        // up event here.
+        mouseHeld = false
+        keysHeld.clear()
+        break
+      case 'selectionchange':
+        if (mouseHeld || keysHeld.size > 0) return
+        break
+    }
+    check()
+  }
+  for (const type of EVENTS) doc.addEventListener(type, onEvent)
+  win?.addEventListener('blur', onEvent)
   return () => {
-    for (const type of EVENTS) doc.removeEventListener(type, check)
+    for (const type of EVENTS) doc.removeEventListener(type, onEvent)
+    win?.removeEventListener('blur', onEvent)
   }
 }

@@ -15,6 +15,10 @@ paths:
   a text box. Text typed in a box stays on PRIMARY.
 - Ownership: gdk selection_owner_get returns a foreign window for another app's selection on X11 and
   none for it on Wayland. The GDK owner-change event carries no owner on Wayland, so do not guard on it.
+- Report only once no mouse button or key is held (handoff 9): releasing PRIMARY on each selectionchange
+  of a drag reset the drag on Wayland/WebKitGTK. Every mouseup and keyup reports; a selectionchange
+  with nothing held (double-click's word, menu Select All) reports at once; window blur clears what
+  is held. Keyed by `code`, not `key`, so Shift+A let go in either order clears.
 - The release comes after the selection is made. Seen on KDE Wayland: Klipper did not record the
   transcript selection. Under XWayland the emptied PRIMARY was filled again with the clipboard's own
   content (not the selection).
