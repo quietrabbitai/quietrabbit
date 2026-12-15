@@ -165,6 +165,102 @@ function watch() {
   assert.equal(state.reports, 4, 'select-all is reported when its key is let go')
 }
 
+// Releasing PRIMARY can collapse the webview's selection: it is put back, the
+// put-back selection is reported (it is on PRIMARY again), and only once per
+// gesture.
+type Ends = [unknown, number, unknown, number]
+function liveSelection(nodes: string[]) {
+  const node = { isConnected: true }
+  const state = { puts: [] as Ends[] }
+  const s = {
+    ...selection('a reply', nodes),
+    isCollapsed: false,
+    anchorNode: node,
+    anchorOffset: 2,
+    focusNode: node,
+    focusOffset: 9,
+    setBaseAndExtent(a: unknown, ao: number, f: unknown, fo: number) {
+      state.puts.push([a, ao, f, fo])
+      s.isCollapsed = false
+    },
+    collapse() {
+      s.isCollapsed = true
+      s.toString = () => ''
+    },
+    fill() {
+      s.toString = () => 'a reply'
+    },
+  }
+  return { s, node, state }
+}
+
+{
+  const { doc, state } = watch()
+  const { s, node, state: sel } = liveSelection(['list'])
+  doc.fire('mousedown', { buttons: 1 })
+  doc.select(s) // made during the press
+  doc.fire('mouseup', { buttons: 0 })
+  assert.equal(state.reports, 1)
+
+  s.collapse()
+  doc.fire('selectionchange')
+  assert.deepEqual(sel.puts, [[node, 2, node, 9]], 'the collapsed selection is put back')
+  assert.equal(state.reports, 1, 'the collapse itself is not reported')
+  s.fill()
+  doc.fire('selectionchange')
+  assert.equal(state.reports, 2, 'the put-back selection is released again')
+
+  s.collapse()
+  doc.fire('selectionchange')
+  assert.equal(sel.puts.length, 1, 'put back once per gesture, so it cannot loop')
+}
+
+// A collapse the user caused (a click or a key press) is left alone, and so is
+// one after the window lost focus or after the text left the document.
+for (const cause of ['mousedown', 'keydown', 'blur', 'removed'] as const) {
+  const { doc, win } = watch()
+  const { s, node, state: sel } = liveSelection(['list'])
+  doc.select(s)
+  doc.fire('mouseup', { buttons: 0 })
+  if (cause === 'blur') win.fire('blur')
+  else if (cause === 'removed') node.isConnected = false
+  else doc.fire(cause, { buttons: 1, code: 'KeyA' })
+  s.collapse()
+  doc.fire('selectionchange')
+  assert.equal(sel.puts.length, 0, cause)
+}
+
+// A click inside the selection dismisses it after its mouseup: the press did
+// not change it, so it stays dismissed.
+{
+  const { doc, state } = watch()
+  const { s, state: sel } = liveSelection(['list'])
+  doc.select(s)
+  doc.fire('mousedown', { buttons: 1 })
+  doc.fire('mouseup', { buttons: 0 })
+  assert.equal(state.reports, 1, 'still released')
+  s.collapse()
+  doc.fire('selectionchange')
+  assert.equal(sel.puts.length, 0, 'a selection the user dismissed is not put back')
+}
+
+// The next gesture can be put back again.
+{
+  const { doc } = watch()
+  const { s, state: sel } = liveSelection(['list'])
+  for (let gesture = 0; gesture < 2; gesture++) {
+    doc.select(null)
+    doc.fire('mousedown', { buttons: 1 })
+    s.fill()
+    s.isCollapsed = false
+    doc.select(s)
+    doc.fire('mouseup', { buttons: 0 })
+    s.collapse()
+    doc.fire('selectionchange')
+  }
+  assert.equal(sel.puts.length, 2)
+}
+
 // A button or key let go while the window was not focused sends no up event;
 // losing focus clears what is held, so the selection is not kept on PRIMARY.
 {

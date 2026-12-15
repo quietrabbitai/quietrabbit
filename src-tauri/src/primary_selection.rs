@@ -9,8 +9,9 @@
 //!
 //! Only the transcript, never the whole app: releasing PRIMARY makes WebKitGTK
 //! drop the selection in a text box, so a box whose text was released on
-//! selection could not be copied from or typed over. A selection in page text
-//! stays, and Ctrl+C on it still reaches the copy review.
+//! selection could not be copied from or typed over. It can collapse a
+//! selection in page text too; the frontend puts that one back, so Ctrl+C on
+//! it still reaches the copy review.
 //!
 //! Only a selection this app owns is released. On Wayland GDK has an owner
 //! window only while the compositor still counts this app's selection as the
