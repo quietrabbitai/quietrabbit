@@ -43,6 +43,12 @@ import {
 import { latestReads, sendGuard as newSendGuard, type ReadToken } from '../lib/reads'
 import './ChatPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
+import { StrategyChooser } from '../runPlan/StrategyChooser'
+import { PlanApprovedChip } from '../runPlan/PlanApprovedChip'
+import { RunStopNotice } from '../runPlan/RunStopNotice'
+import { isParkCode, stopActions, type StopAction } from '../runPlan/planStops'
+import type { CardKind } from '../runPlan/planCards'
+import { simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
 
 export interface ChatPaneProps {
   /** Matches MiddleZone's own contextKey prop verbatim -- the caller-owned
@@ -237,6 +243,23 @@ export function ChatPane({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [sendError, setSendError] = useState<string | null>(null)
+  /** items.id=904 (PLAN_904 D3 A): the run plan chooser, open for a send that answered
+   *  plan_required (the turn is re-sent once approved) or for a parked run's stop notice
+   *  (the run is resumed once approved). */
+  const [planRequest, setPlanRequest] = useState<
+    | { kind: 'send'; text: string }
+    | { kind: 'resume'; runId: string; autoLocal: boolean }
+    | null
+  >(null)
+  /** items.id=904: the approval made in this chat view, shown as a chip. */
+  const [planApproved, setPlanApproved] = useState<{
+    kind: CardKind
+    ceiling: bigint | null
+    oneTimeChat: boolean
+  } | null>(null)
+  /** items.id=904 (design S6): the run of this chat that parked, with its code. */
+  const [runStop, setRunStop] = useState<{ runId: string; code: string } | null>(null)
+  const [runStopBusy, setRunStopBusy] = useState(false)
   /** items.id=416: state machine for the native-copy Gate3 review UX --
    *  see the CopyReviewState/COPY_REVIEW_* constants above this component. */
   const [copyReview, setCopyReview] = useState<CopyReviewState>({ phase: 'idle' })
@@ -351,6 +374,9 @@ export function ChatPane({
   // job, not MiddleZone's.
   useEffect(() => {
     setSendError(null)
+    setPlanRequest(null)
+    setPlanApproved(null)
+    setRunStop(null)
     setCrossPersonaCheckError(null)
     setActiveRunId(null)
     setLiveContent('')
@@ -808,8 +834,11 @@ export function ChatPane({
     crossPersonaResolverRef.current?.(null)
   }, [])
 
-  const handleSend = useCallback(() => {
-    const text = draft.trim()
+  /** Sends one turn: the draft, or (items.id=904) the turn that answered plan_required,
+   *  re-sent after its plan is approved. plan_required is answered before the turn is
+   *  saved, so the re-send is that turn's first save. */
+  const handleSend = useCallback((resend?: string) => {
+    const text = resend ?? draft.trim()
     if (!text) return
     // FE-3: the cross-Persona check below is awaited before the draft is
     // cleared, so without this a second Enter sent the same turn again.
@@ -830,8 +859,17 @@ export function ChatPane({
           // "don't lose what the user typed" convention.
           return
         }
-        setDraft('')
+        // items.id=904: a re-send after an approval clears the draft only if it still
+        // holds this turn, so text typed meanwhile is kept.
+        setDraft((current) => (current.trim() === text ? '' : current))
         setProvenanceOmitted(false)
+        // items.id=904 step 8: the dev simulation answers the first send of a chat with
+        // plan_required, so the chooser can be seen with no model-block Focus.
+        if (import.meta.env.DEV && simulatedSendNeedsPlan(contextKey)) {
+          setPlanRequest({ kind: 'send', text })
+          setDraft((current) => (current === '' ? text : current))
+          return
+        }
         const result = await commands.sendMessage({
           persona_id: personaId,
           context_key: contextKey,
@@ -847,7 +885,14 @@ export function ChatPane({
             .find((m) => m.sender === 'assistant')
           setActiveRunId(lastAssistant?.focus_run_id ?? null)
         } else {
-          setSendError(result.error)
+          // items.id=904 (PLAN_904 D3 A): a model-block Focus with no approval in this
+          // chat. Nothing was saved or started; the chooser opens and, once a card is
+          // approved, the same turn is sent again.
+          if (result.error === 'plan_required') {
+            setPlanRequest({ kind: 'send', text })
+          } else {
+            setSendError(result.error)
+          }
           // IPC-3: the draft was cleared for the send; a refused send puts
           // it back unless the person has started typing something new.
           setDraft((current) => (current === '' ? text : current))
@@ -1309,6 +1354,82 @@ export function ChatPane({
   // fresh retry loop (a full set of retries), and its result is written into
   // this same reply row. The pane goes back to "generating" at once, before the
   // command answers, so the run's message-content-ready cannot be missed.
+  // items.id=904 (design S6): the stop notice. The awaiting_user emit that follows a
+  // park carries the park's registered code (RunStatusPayload.park_code). Only a run of
+  // this chat counts: one of its replies, or the run being shown.
+  const chatRunIdsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    const ids = new Set<string>()
+    for (const m of messages) if (m.focus_run_id) ids.add(m.focus_run_id)
+    if (activeRunId) ids.add(activeRunId)
+    chatRunIdsRef.current = ids
+  }, [messages, activeRunId])
+  useEffect(() => {
+    let cancelled = false
+    let unlisten: UnlistenFn | undefined
+    listen<RunStatusPayload>('run-status-update', (event) => {
+      const { focus_run_id: runId, status, park_code: code } = event.payload
+      if (!chatRunIdsRef.current.has(runId)) return
+      if (status === 'awaiting_user' && typeof code === 'string' && code !== '') {
+        setRunStop({ runId, code })
+      } else if (status !== 'awaiting_user') {
+        // The run moved on (resumed, finished, cancelled): its notice no longer holds.
+        setRunStop((current) => (current?.runId === runId ? null : current))
+      }
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
+    })
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [contextKey, personaId])
+
+  /** resume_run for a parked run (the stop notice's Try again, and after an approval
+   *  made from the notice). The run then reports through the normal events. */
+  const resumeParkedRun = useCallback(
+    (runId: string) => {
+      setRunStopBusy(true)
+      setTryAgainError(null)
+      setActiveRunId(runId)
+      commands
+        .resumeRun({ run_id: runId, persona_id: personaId })
+        .then((result) => {
+          if (result.status === 'ok') {
+            setRunStop((current) => (current?.runId === runId ? null : current))
+          } else {
+            setActiveRunId(null)
+            setTryAgainError({ runId, message: result.error })
+          }
+        })
+        .catch((e: unknown) => {
+          setActiveRunId(null)
+          setTryAgainError({ runId, message: e instanceof Error ? e.message : String(e) })
+        })
+        .finally(() => setRunStopBusy(false))
+    },
+    [personaId],
+  )
+
+  const handleStopAction = (action: StopAction) => {
+    if (!runStop || activeRunId !== null) return
+    if (action === 'retry') resumeParkedRun(runStop.runId)
+    else setPlanRequest({ kind: 'resume', runId: runStop.runId, autoLocal: action === 'local' })
+  }
+
+  const handlePlanApproved = (
+    approval: { one_time_chat: boolean },
+    kind: CardKind,
+    ceiling: bigint | null,
+  ) => {
+    const request = planRequest
+    setPlanRequest(null)
+    setPlanApproved({ kind, ceiling, oneTimeChat: approval.one_time_chat })
+    if (request?.kind === 'send') handleSend(request.text)
+    else if (request?.kind === 'resume') resumeParkedRun(request.runId)
+  }
+
   const handleTryAgain = (m: MessageInfo) => {
     const runId = m.focus_run_id
     if (!runId || activeRunId !== null) return
@@ -1503,6 +1624,23 @@ export function ChatPane({
               {t('navShell.chat.retryWait.cancelError', { message: sharedErrorText(t, retryCancelError.message) })}
             </p>
           )}
+          {planApproved && (
+            <PlanApprovedChip
+              kind={planApproved.kind}
+              ceiling={planApproved.ceiling}
+              oneTimeChat={planApproved.oneTimeChat}
+            />
+          )}
+          {runStop && (
+            <RunStopNotice
+              code={runStop.code}
+              // "Choose again" and "Write it on this computer" open the plan; Try again
+              // resumes. A code this build does not know offers Try again only.
+              actions={isParkCode(runStop.code) ? stopActions(runStop.code) : stopActions('')}
+              busy={runStopBusy || activeRunId !== null || planRequest !== null}
+              onAction={handleStopAction}
+            />
+          )}
           {sendError && (
             <p role="alert" className="chat-pane__send-error">
               {t('navShell.chat.sendError', { message: sharedErrorText(t, sendError) })}
@@ -1547,6 +1685,17 @@ export function ChatPane({
           key={`${personaId}:${focusId}`}
           personaId={personaId}
           focusId={focusId}
+        />
+      )}
+      {planRequest && (
+        <StrategyChooser
+          key={`${personaId}:${contextKey}:${focusId}:${planRequest.kind === 'resume' ? planRequest.runId : 'send'}`}
+          personaId={personaId}
+          contextKey={contextKey}
+          focusId={focusId}
+          autoLocal={planRequest.kind === 'resume' && planRequest.autoLocal}
+          onApproved={handlePlanApproved}
+          onClose={() => setPlanRequest(null)}
         />
       )}
       <form

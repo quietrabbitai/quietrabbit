@@ -904,6 +904,10 @@
     }
   },
   "plan": {
+    "title": "Choose how to write this",
+    "pick": "Pick one. You approve it once for this chat.",
+    "loading": "Getting the options…",
+    "notNow": "Not now",
     "local": {
       "name": "On this computer",
       "mode": "Local",
@@ -923,6 +927,15 @@
       "name": "Copy to a cloud chat",
       "mode": "Cloud · Web",
       "notHere": "You can't start this from here yet."
+    },
+    "chip": {
+      "local": "Local model"
+    },
+    "fact": {
+      "cost": "Cost",
+      "time": "Time",
+      "leaves": "What leaves",
+      "quality": "Quality"
     },
     "cost": {
       "estimate": "About {{amount}}, an estimate",
@@ -948,14 +961,19 @@
       "canUse": "This computer's measured writing models aren't strong enough for this kind of document. You can still try one that hasn't been measured yet, or pick a cloud option.",
       "cannot": "This computer's writing model isn't strong enough for this kind of document yet."
     },
+    "suggested": "Suggested: nothing to pay, and everything stays here.",
     "ceiling": "Spend at most {{amount}} each time it writes. It stops if it would go over.",
     "ceilingInput": {
+      "label": "Most it may spend each time it writes, in US dollars",
       "notANumber": "Enter an amount in dollars, like 2.50.",
       "tooLow": "Enter at least {{amount}}, the estimate.",
       "tooHigh": "Enter at most {{amount}}."
     },
+    "approve": "Approve and start",
     "approved": "Approved for this chat: {{name}}",
     "approvedPaid": "Approved for this chat: {{name}} (up to {{amount}} each time it writes)",
+    "approvedNote": "Local writing needs no further approval. If a step would go past what you approved, it stops and asks.",
+    "oneTime": "This chat isn't saved, so this approval lasts only until you close Quiet Rabbit.",
     "stop": {
       "exceeded": "This step would have gone past what you approved for this chat."
     },

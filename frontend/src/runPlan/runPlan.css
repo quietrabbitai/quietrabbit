@@ -1,0 +1,215 @@
+/* The run plan screen (items.id=904): the chooser, the approved chip and the stop
+ * notice. Existing tokens only (standing rule 17): no new colour. The privacy chip's
+ * fill comes from the shared helpers in cloudChatAccessConfig.ts. */
+
+.run-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.run-plan__title {
+  margin: 0;
+  font-size: var(--text-lg);
+  color: var(--heading);
+}
+
+.run-plan__lead,
+.run-plan__note,
+.run-plan__status {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.run-plan__error {
+  margin: 0;
+  color: var(--danger);
+}
+
+.run-plan__cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.run-plan__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.run-plan__card--selected {
+  border-color: var(--ink);
+  background: var(--surface-sunken);
+}
+
+.run-plan__card--unavailable {
+  cursor: default;
+  color: var(--text-muted);
+}
+
+.run-plan__card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.run-plan__radio:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.run-plan__name {
+  font-weight: 600;
+}
+
+.run-plan__mode,
+.run-plan__provider,
+.run-plan__suggested,
+.run-plan__cost-note,
+.run-plan__why {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.run-plan__chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: var(--text-xs);
+}
+
+.run-plan__facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 0;
+}
+
+.run-plan__facts dt {
+  font-weight: 600;
+}
+
+.run-plan__facts dd {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.run-plan__ceiling {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.run-plan__ceiling-line {
+  margin: 0;
+}
+
+.run-plan__ceiling-label {
+  font-size: var(--text-sm);
+}
+
+.run-plan__ceiling-input {
+  max-width: 10em;
+  min-height: 36px;
+  font: inherit;
+}
+
+.run-plan__actions,
+.run-stop__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* Real buttons, at least 44 px tall (touch target). */
+.run-plan__primary,
+.run-stop__primary {
+  min-height: 44px;
+  padding: 0 18px;
+  border: none;
+  border-radius: 10px;
+  background: var(--action);
+  color: var(--on-action);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.run-plan__secondary,
+.run-stop__secondary {
+  min-height: 44px;
+  padding: 0 18px;
+  border: 1.5px solid var(--ink);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.run-plan__primary:focus-visible,
+.run-plan__secondary:focus-visible,
+.run-stop__primary:focus-visible,
+.run-stop__secondary:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.run-plan__primary:disabled,
+.run-plan__secondary:disabled,
+.run-stop__primary:disabled,
+.run-stop__secondary:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.run-plan-approved {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.run-plan-approved__chip {
+  align-self: flex-start;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+
+.run-plan-approved__note {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.run-stop {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.run-stop__first {
+  margin: 0;
+  font-weight: 600;
+}
+
+.run-stop__reason {
+  margin: 0;
+}
