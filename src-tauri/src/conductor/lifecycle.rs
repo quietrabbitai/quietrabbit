@@ -2371,13 +2371,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             None => Default::default(),
         };
         // Layer 2, the read seam (nothing stores saved adjustments until items.id=905).
-        let selected_type = config
-            .as_ref()
-            .and_then(|c| c.question_for_slot(crate::conductor::launch_config::SLOT_DOCUMENT_TYPE))
-            .map(|q| match (stored.get(q.slot.as_str()), q.asked) {
-                (Some(v), true) if q.option(v).is_some() => v.clone(),
-                _ => q.default_option.clone(),
-            });
+        let selected_type =
+            crate::conductor::run_settings::selected_document_type(config.as_ref(), &stored);
         let saved = match &selected_type {
             Some(t) => saved_settings_patch(
                 &SavedSettingsContext {

@@ -1105,6 +1105,7 @@ export const commands = {
 	getLaunchState: (personaId: string, contextKey: string, focusId: string) => typedError<LaunchState, string>(__TAURI_INVOKE("get_launch_state", { personaId, contextKey, focusId })),
 	submitLaunchAnswers: (personaId: string, contextKey: string, focusId: string, answers: LaunchAnswerInput[], runChange: string | null) => typedError<LaunchState, string>(__TAURI_INVOKE("submit_launch_answers", { personaId, contextKey, focusId, answers, runChange })),
 	getFocusToolPanels: (focusId: string) => typedError<string[], string>(__TAURI_INVOKE("get_focus_tool_panels", { focusId })),
+	getDocumentSettings: (personaId: string, contextKey: string, focusId: string) => typedError<DocumentSettingsView, string>(__TAURI_INVOKE("get_document_settings", { personaId, contextKey, focusId })),
 	getRunPlan: (personaId: string, contextKey: string | null, focusId: string) => typedError<RunPlanView, string>(__TAURI_INVOKE("get_run_plan", { personaId, contextKey, focusId })),
 	approveRunPlan: (request: ApproveRunPlanRequest) => typedError<RunPlanApprovalView, string>(__TAURI_INVOKE("approve_run_plan", { request })),
 	getRunPlanApproval: (personaId: string, contextKey: string, focusId: string) => typedError<RunPlanApprovalView, string>(__TAURI_INVOKE("get_run_plan_approval", { personaId, contextKey, focusId })),
@@ -1649,6 +1650,32 @@ export type DocumentSessionView = {
 	local_only: boolean,
 };
 
+/**  A visible setting of a document type. Ids, never labels. */
+export type DocumentSettingName = "directness" | "formality" | "pacing" | "tone" | "length" | "latitude";
+
+/**  One setting and its named steps, in scale order. */
+export type DocumentSettingScale = {
+	setting: DocumentSettingName,
+	steps: string[],
+};
+
+export type DocumentSettingsView = {
+	focus_id: string,
+	/**  Every visible setting, in DocumentSettingName::ALL order. */
+	scales: DocumentSettingScale[],
+	/**
+	 *  The type a run of this chat would use; None when the Focus asks no
+	 *  document_type question (then usual and chosen are None too).
+	 */
+	document_type: string | null,
+	/**  The shipped default for that type with the saved adjustments over it. */
+	usual: Settings | null,
+	/**  The usual settings with this chat's per-run change over them. */
+	chosen: Settings | null,
+	/**  The settings where chosen differs from usual, in ALL order. */
+	changed: DocumentSettingName[],
+};
+
 export type EarlierValue = {
 	value: string,
 	provenance: FactProvenance | null,
@@ -2098,6 +2125,18 @@ export type LastRotationOutcome =
  *  or the recovery phrase (or a cancel, if it was not yet promoted).
  */
 "failed";
+
+/**
+ *  How much the model may add beyond the supplied points (addendum 3 d). A
+ *  document-type setting that replaces any fixed accuracy floor.
+ */
+export type Latitude = 
+/**  Only supplied facts: an RMA letter, a complaint, a scholarly essay. */
+"strict" | 
+/**  Persuasive framing allowed, no new facts: a cover letter. */
+"framed" | 
+/**  Invention is the point: a creative story. */
+"free";
 
 /**  One answer in a submit: ids only, no free text. */
 export type LaunchAnswerInput = {
@@ -3332,6 +3371,20 @@ export type SetPriceOverrideRequest = {
 	 *  explicit confirmation.
 	 */
 	confirmed_free: boolean,
+};
+
+/**
+ *  A document type's settings: ids of named steps, never numbers (addendum 3 g).
+ *  Labels are Chat-BRAND's (items.id=506); these ids are internal.
+ */
+export type Settings = {
+	directness: string,
+	formality: string,
+	pacing: string,
+	tone: string,
+	/**  A step id of the length scale: short, standard or long. */
+	length: string,
+	latitude: Latitude,
 };
 
 export type SharedLogFocus = {

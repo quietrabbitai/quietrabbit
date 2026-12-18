@@ -30,6 +30,13 @@ personal_note; see "Writing Assistant"); every other mechanism case is a fixture
   focuses row, else the .focus file; plus the one-liner). Writing Assistant's name and description
   are in both its focuses row (shared_048.sql, from focus_specs/writing-assistant.json) and its .focus
   file and are pinned equal by a drift test; neither copy is removed. FocusInfo is unchanged.
+- DOCUMENT SETTINGS READ (items.id=902 step 2, commands/launch.rs get_document_settings): read
+  only. Every visible setting (directness, formality, pacing, tone, length, latitude) with its
+  step ids in scale order, and for the chat the document type the run would use
+  (run_settings::selected_document_type, shared with the run-start step) with `usual` (layer 1
+  and layer 2, empty until items.id=905), `chosen` (plus the stored run_change) and `changed`.
+  Both come from run_settings::resolve, so the screen shows what a run would use. Ids only, no
+  number; labels are the frontend's. A stale stored answer answers invalid_answer.
 - FOCUS TOOLS SLOT (items.id=902 step 11, design D7 A; schema/shared_054.sql): focus_tool_panels
   (focus_id, panel_id, position) is shipped data, GlobalCatalog, no foreign key (Tech Support has
   no Focus definition yet), seeded tech-support -> collection_consent. focus_display::
