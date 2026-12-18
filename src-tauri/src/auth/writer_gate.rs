@@ -394,10 +394,11 @@ pub fn request_stop_for_run(user_id: &str, run_id: &str) -> usize {
 
 /// An explicit sign-out (handoff 4 task 14): trip the paid-call token of every
 /// live visible lease of `user_id`, so no chat reply or Focus run of that user
-/// makes a further paid hosted call and every API Chat stream of theirs ends
-/// (keeping what was shown). The runs' own stop tokens are left alone: a reply
-/// already received still saves and local work carries on. Leases taken after
-/// this call are not affected. Returns how many tokens it tripped.
+/// makes a further paid hosted call. A call already in flight, an API Chat
+/// stream included (handoff 9 task 4, Jason), finishes. The runs' own stop
+/// tokens are left alone: a reply already received still saves and local work
+/// carries on. Leases taken after this call are not affected. Returns how many
+/// tokens it tripped.
 pub fn stop_paid_calls(user_id: &str) -> usize {
     let g = gate();
     let Some(u) = g.users.get(user_id) else {

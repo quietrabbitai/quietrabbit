@@ -3365,7 +3365,11 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         // AFTER that step (rehydrate_focus_run). Its recorded output is reviewed again
         // first, with the user's answers now stored; the step is not run again.
         if let Some(action_id) = self.promotion_review_pending.take() {
-            if let Some(failure) = self.review_recorded_step(&action_id).await? {
+            let review = self.review_recorded_step(&action_id).await?;
+            if review.is_none() {
+                self.accept_recorded_step(&action_id);
+            }
+            if let Some(failure) = review {
                 self.reject_recorded_step(&action_id);
                 if self.failure_ends_run(&failure) {
                     return Ok(Some(self.stopped().await));
@@ -3702,11 +3706,24 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
 
     /// Mark the recorded step whose Gate 3 review did not pass on resume.
     fn reject_recorded_step(&mut self, action_id: &str) {
-        let position = self
-            .task_track
-            .as_ref()
-            .and_then(|t| t.steps().iter().rposition(|s| s.action_id == action_id));
+        let position = self.recorded_position(action_id);
         self.rejected_steps.extend(position);
+    }
+
+    /// The recorded step passed its review on resume: it finished. The attempt
+    /// that parked it was marked, and the snapshot carried the mark here. An
+    /// earlier copy a retry recorded stays marked.
+    fn accept_recorded_step(&mut self, action_id: &str) {
+        if let Some(position) = self.recorded_position(action_id) {
+            self.rejected_steps.remove(&position);
+        }
+    }
+
+    /// Where the step's last recorded copy is on the task track.
+    fn recorded_position(&self, action_id: &str) -> Option<usize> {
+        self.task_track
+            .as_ref()
+            .and_then(|t| t.steps().iter().rposition(|s| s.action_id == action_id))
     }
 
     /// The replies of the steps that used a hosted model and finished, in the
@@ -4668,6 +4685,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
             _ => extra_metadata,
         };
+        // Handoff 9 task 3: the recorded steps that did not finish go with every
+        // snapshot, so a resumed run still never saves their text
+        // (keep_paid_replies_after_sign_out).
+        let extra_metadata = with_rejected_steps(&extra_metadata, &self.rejected_steps);
 
         // items.id=888 (F7): the id is returned so reenter_step can carry it as its
         // new resume basis.
@@ -5631,6 +5652,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             self.task_track.as_ref().unwrap(),
             &plan,
         ));
+        // The preserved steps are the track's prefix. A discarded step's
+        // position goes to the step that runs there next, so its mark goes too.
+        let preserved = self.recorded_steps();
+        self.rejected_steps.retain(|&i| i < preserved);
 
         let focus_run_id = self.focus_run_id.as_deref().unwrap();
         let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
@@ -6043,6 +6068,8 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
                 resume_at_step,
             );
             run.promotion_review_pending = review_pending.then(|| action_id.clone());
+            // Handoff 9 task 3: the steps the run had rejected before it stopped.
+            run.rejected_steps = rejected_steps_marker(extra.as_deref());
             // items.id=1047 (R29-F1): every resume from a parking snapshot,
             // AT the parked step or after a recorded one (a consent park),
             // checkpoints at the next completed step, so that the parking
@@ -6182,6 +6209,49 @@ fn promotion_review_marker(extra: Option<&str>) -> Option<String> {
         .get(PROMOTION_REVIEW_PENDING_KEY)?
         .as_str()
         .map(str::to_owned)
+}
+
+/// Handoff 9 task 3: the extra_metadata key that lists, by position on the task
+/// track, the recorded steps that did not finish (FocusRun::rejected_steps). Their
+/// text is never saved by keep_paid_replies_after_sign_out, and a resumed run reads
+/// the list back. resume_pin::parse ignores keys it does not know.
+const REJECTED_STEPS_KEY: &str = "rejected_steps";
+
+/// `extra` (a checkpoint's extra_metadata object) with the rejected positions added,
+/// in order. An empty set adds nothing.
+fn with_rejected_steps(extra: &str, rejected: &std::collections::HashSet<usize>) -> String {
+    if rejected.is_empty() {
+        return extra.to_owned();
+    }
+    match serde_json::from_str::<serde_json::Value>(extra) {
+        Ok(serde_json::Value::Object(mut obj)) => {
+            let mut positions: Vec<usize> = rejected.iter().copied().collect();
+            positions.sort_unstable();
+            obj.insert(REJECTED_STEPS_KEY.to_owned(), serde_json::json!(positions));
+            serde_json::Value::Object(obj).to_string()
+        }
+        // Not an object: left as it is (resume_pin refuses it anyway).
+        _ => extra.to_owned(),
+    }
+}
+
+/// The rejected positions in a snapshot's extra_metadata; none when the key is
+/// absent. An entry that is not a position is skipped.
+fn rejected_steps_marker(extra: Option<&str>) -> std::collections::HashSet<usize> {
+    let Some(value) = extra.and_then(|e| serde_json::from_str::<serde_json::Value>(e.trim()).ok())
+    else {
+        return Default::default();
+    };
+    value
+        .get(REJECTED_STEPS_KEY)
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_u64)
+                .filter_map(|n| usize::try_from(n).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Where a rehydrated run resumes: the index of the step after the
@@ -9753,6 +9823,129 @@ mod tests {
         }
     }
 
+    /// Handoff 9 task 3: the recorded steps a run rejected go with its snapshot and
+    /// come back on resume, so a sign-out after the resume still never saves their
+    /// text. Seeded like the test above: a paused quick-ask run whose "draft" step was
+    /// recorded twice by a retry, the first copy rejected.
+    #[tokio::test]
+    async fn h9_3_a_resumed_run_keeps_its_rejected_steps() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let user_id = "h9-3-user";
+        let persona_id = "h9-3-persona";
+        let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+        let focus_run_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+                .await
+                .expect("open_outputs_db must succeed");
+            sqlx::query(
+                "INSERT INTO focus_runs
+                 (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
+                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, 'input', ?)",
+            )
+            .bind(&focus_run_id)
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .expect("seed focus_runs insert must succeed");
+        }
+        let paid_step = |content: &str| TaskStep {
+            action_id: "draft".to_owned(),
+            output_var: Some("draft_output".to_owned()),
+            content: content.to_owned(),
+            sensitivity_severity: 1,
+            routing_tier_used: 2,
+            personal_flagged: false,
+            audit_unavailable: false,
+            truncated: false,
+        };
+        {
+            let mut seed_run: FocusRun = FocusRun::new(
+                user_id.to_owned(),
+                persona_id.to_owned(),
+                "quick-ask".to_owned(),
+                pool.clone(),
+                Arc::new(ConductorScheduler::new()),
+                "input".to_owned(),
+                false,
+                Some(RESUME_TEST_KEY_HEX.to_owned()),
+                None,
+                true,
+                std::collections::HashSet::new(),
+                None,
+            );
+            seed_run.focus_run_id = Some(focus_run_id.clone());
+            let mut personal_track = PersonalTrack::new();
+            personal_track.seal();
+            seed_run.personal_track = Some(personal_track);
+            let mut task_track = TaskTrack::new();
+            task_track.add_step(paid_step("Failed attempt."));
+            task_track.add_step(paid_step("The finished reply."));
+            seed_run.task_track = Some(task_track);
+            seed_run.shared_state = Some(SharedStateTrack::new());
+            seed_run.reject_unfinished_steps(0, false);
+            assert_eq!(seed_run.paid_replies(), "The finished reply.");
+            seed_run
+                .write_checkpoint("draft")
+                .await
+                .expect("write_checkpoint must succeed");
+        }
+
+        let run: FocusRun = rehydrate_focus_run(
+            user_id.to_owned(),
+            persona_id.to_owned(),
+            focus_run_id.clone(),
+            pool.clone(),
+            Arc::new(ConductorScheduler::new()),
+            Some(RESUME_TEST_KEY_HEX.to_owned()),
+            std::collections::HashSet::new(),
+            None,
+        )
+        .await
+        .expect("rehydrate_focus_run must succeed");
+
+        assert_eq!(
+            run.rejected_steps,
+            std::collections::HashSet::from([0]),
+            "the rejected step comes back with the snapshot"
+        );
+        assert_eq!(
+            run.paid_replies(),
+            "The finished reply.",
+            "what a sign-out would save after the resume"
+        );
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// Handoff 9 task 3: the marker round-trips, leaves the other keys and an empty
+    /// set alone, and reads nothing from a snapshot without it.
+    #[test]
+    fn h9_3_rejected_steps_marker_round_trips() {
+        let extra = r#"{"versions":{}}"#;
+        assert_eq!(with_rejected_steps(extra, &Default::default()), extra);
+        let marked = with_rejected_steps(extra, &std::collections::HashSet::from([3, 0]));
+        let value: serde_json::Value = serde_json::from_str(&marked).unwrap();
+        assert_eq!(value["rejected_steps"], serde_json::json!([0, 3]));
+        assert_eq!(value["versions"], serde_json::json!({}));
+        assert_eq!(
+            rejected_steps_marker(Some(&marked)),
+            std::collections::HashSet::from([0, 3])
+        );
+        assert!(rejected_steps_marker(Some(extra)).is_empty());
+        assert!(rejected_steps_marker(None).is_empty());
+        assert!(rejected_steps_marker(Some(r#"{"rejected_steps":["x",-1,2]}"#)) == [2].into());
+        assert_eq!(with_rejected_steps("[]", &[1].into()), "[]");
+    }
+
     /// COND1-1: seed a quick-ask run (one step, "draft", at index 0) with `status` and
     /// one checkpoint of `park`'s kind, then rehydrate it. The track holds "draft"'s
     /// output for a periodic checkpoint (written AFTER the step ran) and nothing for a
@@ -10162,6 +10355,8 @@ mod tests {
             });
             parked_run.task_track = Some(task_track);
             parked_run.shared_state = Some(SharedStateTrack::new());
+            // As execute() does for a step whose attempt returned a failure.
+            parked_run.reject_unfinished_steps(0, true);
             let parked = parked_run
                 .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
                 .await
@@ -10189,6 +10384,7 @@ mod tests {
         // items.id=1047 R29-F1: the first step that completes after the review
         // is checkpointed at once, so the parking snapshot stops being the latest.
         assert!(run.checkpoint_resumed_step);
+        assert_eq!(run.rejected_steps, std::collections::HashSet::from([0]));
 
         let result = run
             .resume_execution()
@@ -10198,6 +10394,10 @@ mod tests {
         assert_eq!(
             result.output_content.as_deref(),
             Some("Original draft output")
+        );
+        assert!(
+            run.rejected_steps.is_empty(),
+            "a step that passed its review finished: a later sign-out keeps its reply"
         );
 
         if let Some(v) = saved_root {
@@ -11174,6 +11374,8 @@ mod tests {
                 truncated: false,
             });
             seed_run.task_track = Some(task_track);
+            // One rejected position before the re-entry target, one after it.
+            seed_run.rejected_steps = std::collections::HashSet::from([0, 2]);
             seed_run.shared_state = Some(SharedStateTrack::new());
             seed_run
                 .write_checkpoint("voice_transform")
@@ -11220,6 +11422,11 @@ mod tests {
             .expect("reenter_step must succeed");
 
         assert_eq!(plan.resume_from_index, 1);
+        assert_eq!(
+            run.rejected_steps,
+            std::collections::HashSet::from([0]),
+            "a discarded step's position is free for the step that runs there next"
+        );
         assert_eq!(plan.preserved_action_ids, vec!["voice_analysis".to_owned()]);
         assert_eq!(
             plan.discarded_action_ids,
