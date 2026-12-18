@@ -276,6 +276,8 @@ fn emit_swept(handle: &tauri::AppHandle<tauri::Wry>, run_id: &str, status: &str,
         provenance_omissions: Vec::new(),
         personal_flagged: None,
         audit_unavailable: None,
+        // A sweep is not a park (items.id=904).
+        park_code: None,
     };
     if let Err(e) = handle.emit("run-status-update", &payload) {
         log::warn!("run_retention: emit run-status-update failed: {e}");

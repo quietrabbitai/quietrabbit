@@ -112,6 +112,12 @@ interface RunStatusPayload {
   /** items.id=735: the flagged reply's disclosure-log entry could not be
    *  written. true only alongside personal_flagged. */
   audit_unavailable?: boolean | null
+  /** items.id=904: the registered park code (spend/codes.rs) of the step that
+   *  just parked this run. Set only on the "awaiting_user" emit that follows a
+   *  park; null/absent on every other emit (commands/consent.rs's raw emit
+   *  never sends it). A code, never text: the stop notice maps it to its own
+   *  copy and never shows it. */
+  park_code?: string | null
 }
 
 /** Hand-declared, same convention as RunStatusPayload above -- mirrors

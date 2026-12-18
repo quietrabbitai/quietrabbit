@@ -1747,6 +1747,12 @@ pub struct RunStatusPayload {
     /// items.id=735: the flagged reply's disclosure-log entry could not be
     /// written. Some(true) only alongside personal_flagged, None otherwise.
     pub audit_unavailable: Option<bool>,
+    /// items.id=904: why the run parked, as a registered code (spend::codes::Code::as_str,
+    /// one of the run_park families) and nothing else: no parameter, no text. Some only on
+    /// the "awaiting_user" emit that follows a park in handle_step_failure (the same park
+    /// get_run_park reads back); None on every other emit. The screen maps it to a stop
+    /// notice. commands/consent.rs's raw emit leaves it absent (D6 A).
+    pub park_code: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2153,6 +2159,24 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             step_content,
             crisis_resource_block,
             None,
+            None,
+        );
+    }
+
+    /// items.id=904: the "awaiting_user" emit that follows a park, carrying the park's
+    /// registered code. The ONLY caller that passes a park code (a source scan pins it).
+    fn emit_parked(
+        &self,
+        crisis_resource_block: Option<&str>,
+        park_code: Option<crate::spend::codes::Code>,
+    ) {
+        self.emit_status_payload(
+            "awaiting_user",
+            None,
+            None,
+            crisis_resource_block,
+            None,
+            park_code,
         );
     }
 
@@ -2166,6 +2190,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             step_content,
             None,
             self.last_step_reply_flags(),
+            None,
         );
     }
 
@@ -2188,6 +2213,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         step_content: Option<&str>,
         crisis_resource_block: Option<&str>,
         reply_flags: Option<bool>,
+        park_code: Option<crate::spend::codes::Code>,
     ) {
         #[cfg(test)]
         self.emitted_for_test
@@ -2199,6 +2225,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 step_content,
                 crisis_resource_block,
                 reply_flags,
+                park_code,
             ));
         let Some(handle) = &self.app_handle else {
             return; // no handle in tests — silent no-op
@@ -2209,6 +2236,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             step_content,
             crisis_resource_block,
             reply_flags,
+            park_code,
         );
         use tauri::Emitter;
         if let Err(e) = handle.emit("run-status-update", &payload) {
@@ -2225,6 +2253,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         step_content: Option<&str>,
         crisis_resource_block: Option<&str>,
         reply_flags: Option<bool>,
+        park_code: Option<crate::spend::codes::Code>,
     ) -> RunStatusPayload {
         let total = self.focus_def.as_ref().map(|d| d.steps.len()).unwrap_or(0);
         let provenance_omissions = self
@@ -2243,6 +2272,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             provenance_omissions,
             personal_flagged: reply_flags.map(|_| true),
             audit_unavailable: reply_flags.filter(|unavailable| *unavailable),
+            park_code: park_code.map(|c| c.as_str().to_owned()),
         }
     }
 
@@ -4489,11 +4519,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             if let (false, Some(p)) = (stored, park.as_ref()) {
                 self.hold_park_in_memory(p);
             }
-            self.emit_status_with_content(
-                "awaiting_user",
-                None,
-                None,
+            // items.id=904: the event carries the park's code, so the screen can say why.
+            self.emit_parked(
                 crisis_resource_block.as_deref(),
+                park.as_ref().map(|p| p.code),
             );
         }
 
@@ -9342,7 +9371,7 @@ mod tests {
         });
         let flags = run.last_step_reply_flags();
         assert_eq!(flags, None);
-        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags);
+        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags, None);
         assert_eq!((p.personal_flagged, p.audit_unavailable), (None, None));
 
         // A flagged step with the audit entry written.
@@ -9352,7 +9381,7 @@ mod tests {
             .add_step(flagged_step(3, false));
         let flags = run.last_step_reply_flags();
         assert_eq!(flags, Some(false));
-        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags);
+        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags, None);
         assert_eq!(
             (p.personal_flagged, p.audit_unavailable),
             (Some(true), None)
@@ -9364,7 +9393,7 @@ mod tests {
             .unwrap()
             .add_step(flagged_step(3, true));
         let flags = run.last_step_reply_flags();
-        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags);
+        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags, None);
         assert_eq!(
             (p.personal_flagged, p.audit_unavailable),
             (Some(true), Some(true))
@@ -9382,7 +9411,7 @@ mod tests {
         // emit_status_with_content (the failed / awaiting_user / draft path)
         // passes no flags whatever the last step recorded.
         for status in ["failed", "awaiting_user", "awaiting_feedback"] {
-            let p = run.build_status_payload(status, None, None, None, None);
+            let p = run.build_status_payload(status, None, None, None, None, None);
             assert_eq!((p.personal_flagged, p.audit_unavailable), (None, None));
         }
     }
