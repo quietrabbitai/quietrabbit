@@ -62,27 +62,6 @@ const PRE_EXISTING_ORPHAN_KEYS: string[] = [
   'navShell.chat.notSentNotice', // same
   'navShell.focusSettings.crumbLabel', // defined, no t() call site anywhere
   'privacyGuardianModal.selectedCount', // defined, no t() call site anywhere
-  'resolver.stop.too_weak', // items.id=896: the backend parks a model-block step with this code; the screen that shows it is items.id=902 or 904
-  'resolver.stop.no_candidate', // same
-  'plan.stop.exceeded', // items.id=901: the backend parks a model-block step beyond the approved plan with this code; the screen that shows it is items.id=902 or 904
-  'plan.cost.plan_note', // items.id=926: the note a plan-included cost carries (cost wording ruling 2026-12-18); the screen that shows it is items.id=904
-  'plan.error.persona_not_found', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.invalid_focus_id', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.invalid_context_key', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.invalid_plan_token', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.invalid_run_id', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.no_plan', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.plan_changed', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.invalid_choice', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.invalid_ceiling', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.plan_too_many_paths', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'plan.error.plan_unavailable', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
-  'step_review.stop.required', // items.id=884: the backend parks an external step with this code. The run status event carries no park reason, so no surface shows these four yet (the run plan, items.id=901, or the chooser, items.id=900, would)
-  'step_review.stop.privacy_filter_unavailable', // same
-  'step_review.stop.blocked', // same
-  'step_review.stop.refused', // same
-  'step_review.stop.too_long', // items.id=923: same (the run status event carries no park reason)
-  'promotion.stop.sensitive_blocked', // items.id=923 (F2): same; the Gate 3 stop is a park reason no surface shows yet
   'handoff.error.persona_not_found', // items.id=387: the codes of get_handoff_state; the panel that shows them is items.id=912
   'handoff.error.invalid_focus_id', // same
   'handoff.error.invalid_context_key', // same
