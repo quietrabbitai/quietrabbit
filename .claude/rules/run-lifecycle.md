@@ -243,3 +243,17 @@ deleted before that, and removals that failed or were cut off.
 - LOG. One line per login with counts only (removed, failed, left alone, personas not checked).
 - NOT VERIFIED: the time for thousands of documents, Windows and macOS removal.
 
+## A sign-out and a run's paid replies (items.id=576, 1030, handoff 9)
+- ORDER (auth/idle_timeout.rs lock_session). The key is cleared BEFORE writer_gate::stop_paid_calls: a
+  call that starts after the stop with the key still resident escaped it. A command's session check after
+  the clear finds no key. The sign-out's remembered user is read before the clear and noted after it.
+- API CHAT. The stream is a child of the lease's own stop token, not its paid-call token: a sign-out lets
+  the call in flight finish (Jason) and saves it as a complete reply; the executor refuses the reply's next
+  paid call (a retry). A user's Stop, a Cancel and a rotation's "Stop and save" still end the stream.
+- REJECTED STEPS. FocusRun::rejected_steps (task-track positions of recorded steps that did not finish; their
+  text is never saved by keep_paid_replies_after_sign_out) go into every snapshot's extra_metadata as
+  `rejected_steps` and are read back by rehydrate_focus_run. A step that parked on its Gate 3 review and
+  passes it on resume is cleared (accept_recorded_step); reenter_step drops the marks at or past the
+  preserved prefix. resume_pin ignores the key.
+- Limit: a command that passed its session check before the clear but takes its lease after stop_paid_calls
+  still escapes the stop (as before).
