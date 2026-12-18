@@ -1753,6 +1753,12 @@ pub struct RunStatusPayload {
     /// get_run_park reads back); None on every other emit. The screen maps it to a stop
     /// notice. commands/consent.rs's raw emit leaves it absent (D6 A).
     pub park_code: Option<String>,
+    /// items.id=902 rider (decisions.id=965, design D4 C plus A): how many guarded rows
+    /// this pass has passed over so far (their guard was false). DIAGNOSTICS ONLY: the
+    /// screen never shows a step total, and total_steps still counts every row of the
+    /// definition. A skipped row emits nothing, so the count shows on the next emit.
+    /// It counts this process's pass: a resume starts again at 0.
+    pub skipped_steps: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -1895,6 +1901,10 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// Explicit step index (D6-347). Not an implicit counter.
     /// Updated at the start of each step iteration for correct resume behavior.
     pub current_step: usize,
+
+    /// items.id=902 rider: guarded rows passed over in this pass (diagnostics only,
+    /// carried as RunStatusPayload.skipped_steps).
+    skipped_steps: usize,
 
     /// True when a F8 (SnapshotWrite) failure has suspended checkpointing.
     _checkpointing_suspended: bool,
@@ -2072,6 +2082,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             _focus_external_access: ExternalAccess::LocalOnly,
             _output_id: None,
             current_step: 0,
+            skipped_steps: 0,
             _checkpointing_suspended: false,
             _persona_context_rendered: String::new(),
             crisis_floor_triggered: false,
@@ -2273,6 +2284,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             personal_flagged: reply_flags.map(|_| true),
             audit_unavailable: reply_flags.filter(|unavailable| *unavailable),
             park_code: park_code.map(|c| c.as_str().to_owned()),
+            skipped_steps: self.skipped_steps,
         }
     }
 
@@ -3455,6 +3467,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                         step.action_id,
                         g.var
                     );
+                    self.skipped_steps += 1;
                     continue;
                 }
             }
@@ -13382,6 +13395,55 @@ mod tests {
             .unwrap();
             let ledger: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
             assert_eq!(ledger, ["check_a", "check_b", "check_c"]);
+        })
+        .await;
+    }
+
+    /// items.id=902 rider (design D4 A, diagnostics only): the status payload
+    /// counts the guarded rows this pass passed over. The skipped rows emit
+    /// nothing themselves, so the count shows on the next emit; total_steps keeps
+    /// meaning every row of the definition (the screen never shows "Step N of M").
+    #[tokio::test]
+    async fn status_payload_counts_skipped_guarded_steps() {
+        with_temp_data_root(async {
+            let mut run = tier3_ready_run(false);
+            run.focus_def = Some(guarded_hand_built_def());
+            let rows = run.focus_def.as_ref().unwrap().steps.len();
+            run.task_track
+                .as_mut()
+                .unwrap()
+                .add_step(draft_step("the assessed draft"));
+            crate::persistence::output_store::test_seed_focus_run(
+                &run.user_id,
+                &run.persona_id,
+                CRISIS_TEST_KEY_HEX,
+                run.focus_run_id.as_deref().unwrap(),
+                "f",
+            )
+            .await
+            .unwrap();
+
+            // Before the pass nothing was skipped.
+            let before = run.build_status_payload("running", None, None, None, None, None);
+            assert_eq!(before.skipped_steps, 0);
+
+            let r = run.execute().await.expect("execute must not error");
+            assert!(r.is_none(), "every row done or skipped: {r:?}");
+            let ran = ran_ids(&run).len() - 1; // the seeded draft did not run here
+            let skipped = run
+                .focus_def
+                .as_ref()
+                .unwrap()
+                .steps
+                .iter()
+                .filter(|s| s.action_id.starts_with("skip_"))
+                .count();
+            assert!(skipped >= 2, "the fixture skips at least two rows");
+
+            let after = run.build_status_payload("complete", None, None, None, None, None);
+            assert_eq!(after.skipped_steps, skipped);
+            assert_eq!(after.total_steps, rows, "total_steps is unchanged");
+            assert!(ran + skipped <= rows);
         })
         .await;
     }

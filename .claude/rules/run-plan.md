@@ -164,7 +164,9 @@ generic Focus screen (items.id=902), a revoke control, a view of an existing app
 - THE CHOOSER SCREEN (items.id=904, frontend/src/runPlan/). A send answered `plan_required`
   (nothing saved) opens StrategyChooser above the chat input; approving a card re-sends the same
   text. A parked run's awaiting_user event carries `park_code` (RunStatusPayload, set ONLY on the
-  emit right after a park; consent.rs's raw emit leaves it absent), and ChatPane shows
+  emit right after a park; consent.rs's raw emit leaves it absent; the same payload's
+  skipped_steps, items.id=902, counts guarded rows passed over this pass, diagnostics only, and
+  no screen shows a step total), and ChatPane shows
   RunStopNotice for a park code with the actions planStops.ts gives it (Choose again opens the
   chooser on that run, then resume_run). The cards are a pure function of the RunPlanView
   (planCards.ts): local, one step in the cloud (first selectable paid_api offer per step, D8 A),

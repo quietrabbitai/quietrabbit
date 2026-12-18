@@ -124,6 +124,9 @@ interface RunStatusPayload {
    *  never sends it). A code, never text: the stop notice maps it to its own
    *  copy and never shows it. */
   park_code?: string | null
+  /** items.id=902: guarded rows this pass passed over. Diagnostics only: no screen
+   *  shows a step total. Absent on commands/consent.rs's raw emit. */
+  skipped_steps?: number
 }
 
 /** Hand-declared, same convention as RunStatusPayload above -- mirrors
