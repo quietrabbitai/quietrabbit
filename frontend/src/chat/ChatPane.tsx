@@ -13,7 +13,7 @@ import {
   type MessageInfo,
   type PendingCrossPersonaFact,
 } from '../bindings'
-import { CollectionConsentSection } from './CollectionConsentSection'
+import { FocusToolsSlot } from '../focusTools/FocusToolsSlot'
 import { CrossPersonaConfirmModal, type CrossPersonaFactDecision } from './CrossPersonaConfirmModal'
 import {
   classifyRunStatus,
@@ -1689,10 +1689,12 @@ export function ChatPane({
         onResolve={handleCrossPersonaResolve}
         onCancel={handleCrossPersonaCancel}
       />
-      {/* items.id=920: the one-time collection consent of a focus_level Focus
-          (Tech Support). Renders nothing for any other Focus. */}
+      {/* items.id=902: the Focus tools slot. Which panels a Focus hosts is
+          shipped data (focus_tool_panels); today only Tech Support has one,
+          the one-time collection consent (items.id=920). Renders nothing for
+          a Focus with none. */}
       {!collapsed && (
-        <CollectionConsentSection
+        <FocusToolsSlot
           key={`${personaId}:${focusId}`}
           personaId={personaId}
           focusId={focusId}

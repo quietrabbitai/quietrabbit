@@ -7,6 +7,8 @@ paths:
   - "src-tauri/src/persistence/launch_answer_store.rs"
   - "src-tauri/schema/shared_047.sql"
   - "src-tauri/src/conductor/bound_spec.rs"
+  - "src-tauri/schema/shared_054.sql"
+  - "frontend/src/focusTools/**"
 ---
 
 ## Launch questions and run-start settings (items.id=897, decisions.id=942 point 8 and addendum 3 (g), decisions.id=948)
@@ -28,6 +30,16 @@ personal_note; see "Writing Assistant"); every other mechanism case is a fixture
   focuses row, else the .focus file; plus the one-liner). Writing Assistant's name and description
   are in both its focuses row (shared_048.sql, from focus_specs/writing-assistant.json) and its .focus
   file and are pinned equal by a drift test; neither copy is removed. FocusInfo is unchanged.
+- FOCUS TOOLS SLOT (items.id=902 step 11, design D7 A; schema/shared_054.sql): focus_tool_panels
+  (focus_id, panel_id, position) is shipped data, GlobalCatalog, no foreign key (Tech Support has
+  no Focus definition yet), seeded tech-support -> collection_consent. focus_display::
+  read_tool_panels is its only reader: position order, and an id not in KNOWN_TOOL_PANELS is
+  dropped with a log warning. The command get_focus_tool_panels needs no Focus definition. The
+  frontend registry (focusTools/toolPanels.ts) keeps the same id list (a parity test reads the Rust
+  const), drops unknown ids again and gives each a layout (inline, or full_height for
+  items.id=955); FocusToolsSlot.tsx maps each id to its component and ChatPane mounts only the
+  slot. A new panel = a row, the id in both lists and a case in the slot. The focus_dev tool does
+  not write this table.
 - THE ONLY READER (conductor/launch_config.rs): validate() is the one rule set (at most 5
   questions, one question per slot, only the mode question on launch_mode, every question has at
   least one option and a default that is one of them, an asked question has two options, a

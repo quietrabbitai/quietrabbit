@@ -73,9 +73,11 @@ data, stage 3 the frontend confirm.
 - write_focus_run_record's keep_input is also consent-aware: the blended chat window is
   not persisted in focus_runs.user_input for a focus_level Focus without the current
   consent (an unreadable state counts as not granted).
-- Frontend (frontend/src/chat/CollectionConsent*.tsx, useCollectionConsent.ts): ChatPane
-  renders CollectionConsentSection for the Focus ids in collectionConsent.ts (tech-support
-  only). It asks ONLY when get_collection_consent_state says needs_decision (the frontend
+- Frontend (frontend/src/chat/CollectionConsent*.tsx, useCollectionConsent.ts): the Focus
+  tools slot (frontend/src/focusTools/FocusToolsSlot.tsx, items.id=902) mounts
+  CollectionConsentSection for a Focus whose shipped panel list (shared.db
+  focus_tool_panels, read by get_focus_tool_panels) has collection_consent; the seed gives it
+  to tech-support only. No frontend list of Focus ids decides it. It asks ONLY when get_collection_consent_state says needs_decision (the frontend
   never recomputes who is asked; a test scans for it), with fixed local i18n text (placeholder
   copy, Chat-BRAND) and one confirm ('Allow Tech Support to remember' / 'Use without saving')
   that sends the DISPLAYED version. The memory screen (stop, or allow again) says plainly that

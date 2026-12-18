@@ -9,11 +9,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { CollectionConsentState } from '../bindings.ts'
 import {
-  COLLECTION_CONSENT_FOCUS_IDS,
   consentErrorKind,
   displayedTextVersion,
   shouldAskForConsent,
-  usesCollectionConsent,
 } from './collectionConsent.ts'
 
 const state = (over: Partial<CollectionConsentState>): CollectionConsentState => ({
@@ -52,11 +50,11 @@ assert.equal(shouldAskForConsent(state({ consent: 'granted', stored_version: 5, 
 // A decision carries the version DISPLAYED (the one in force when read).
 assert.equal(displayedTextVersion(state({ current_text_version: 3, stored_version: 1 })), 3)
 
-// Which Focus asks.
-assert.deepEqual([...COLLECTION_CONSENT_FOCUS_IDS], ['tech-support'])
-assert.equal(usesCollectionConsent('tech-support'), true)
-for (const other of ['quick-ask', 'writing-assistant', 'research-and-buy', 'api-chat', '']) {
-  assert.equal(usesCollectionConsent(other), false, other)
+// Which Focus asks is shipped data (focus_tool_panels), not a frontend list:
+// no chat file names a Focus id to decide it (items.id=902).
+for (const file of ['collectionConsent.ts', 'useCollectionConsent.ts', 'CollectionConsentSection.tsx']) {
+  const raw = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), file), 'utf8')
+  assert.ok(!raw.includes("'tech-support'"), `${file} names a Focus id`)
 }
 
 // Error codes group by what the user is told.

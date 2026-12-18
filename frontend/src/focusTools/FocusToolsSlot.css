@@ -1,0 +1,29 @@
+/* The Focus tools slot (FocusToolsSlot.tsx). An inline slot keeps its content's
+   size under the chat; a full-height slot (items.id=955) fills the column. */
+.focus-tools-slot {
+  display: flex;
+  flex-direction: column;
+}
+
+.focus-tools-slot--inline {
+  flex: 0 0 auto;
+}
+
+.focus-tools-slot--full-height {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.focus-tools-slot__panel {
+  min-width: 0;
+}
+
+.focus-tools-slot__panel--inline {
+  flex: 0 0 auto;
+}
+
+.focus-tools-slot__panel--full-height {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
