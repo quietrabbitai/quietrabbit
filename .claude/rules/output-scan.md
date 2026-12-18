@@ -127,8 +127,8 @@ stops if all content kept private").
 - F2, A FORCED-HIGH REVIEW WITH NO SPAN (executor.rs step13_verdict, the one reader of a Gate3Result
   in Step 13). pending_consent with empty review_spans is Unanswerable: the step stops with
   promotion.sensitive_blocked (AwaitUser, F4, Stop, recoverable; spend::codes promotion.* prefix, the
-  FIFTH run_park family; en.json promotion.stop.sensitive_blocked placeholder copy, orphan-allowlisted,
-  Chat-BRAND's wording). gate3 still writes gate3_pf_no_spans_forced_review and returns
+  FIFTH run_park family; en.json promotion.stop.sensitive_blocked placeholder copy, shown by the
+  chat's stop notice since items.id=904, Chat-BRAND's wording). gate3 still writes gate3_pf_no_spans_forced_review and returns
   pending_consent, but EMITS NO consent_request for it (emits_consent_request: only a payload with a
   span is surfaced). Only Step 13 reaches this case (see F1's last sentence).
   THIS DEPARTS FROM decisions.id=405 Q1 (the gate fires when the filter finds nothing and the user
