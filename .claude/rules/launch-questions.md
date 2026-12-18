@@ -133,7 +133,10 @@ personal_note; see "Writing Assistant"); every other mechanism case is a fixture
   mode profile), get_launch_state(persona_id, context_key, focus_id) (read only, works in a latched
   chat: per question the stored answer, the effective value, from_default and stale, plus run_change,
   one_time_chat and defaults_apply) and submit_launch_answers(persona_id, context_key, focus_id,
-  answers [{question_id, value}], run_change string or null) (returns the new state). Error codes,
+  answers [{question_id, value}], run_change string or null) (returns the new state; run_change
+  replaces the stored change WHOLE, and null removes it, items.id=902 G3-4 design D3 A, in the
+  same transaction; a submit that changes nothing is still a no-op that reads no latch), plus
+  get_focus_tool_panels and get_document_settings (above). Error codes,
   each with a placeholder key launch.error.<code> in en.json that a test requires: persona_not_found,
   invalid_focus_id, invalid_context_key, no_launch_config, unknown_question, question_not_asked,
   invalid_answer, invalid_run_change, one_time_chat, launch_unavailable. The keys are in the orphan

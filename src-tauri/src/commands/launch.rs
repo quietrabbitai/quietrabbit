@@ -21,6 +21,8 @@
 //       validates every answer against the shipped data (ids only, no free text, no
 //       unasked question, run_change parsed as a settings patch whose steps exist)
 //       and writes them in one transaction through the typed launch-answer store.
+//       run_change replaces the stored change WHOLE: null removes it (items.id=902
+//       G3-4, design D3 A; the screen always sends the full current change).
 //       Returns the new state.
 //   get_focus_tool_panels(focus_id)
 //       items.id=902 rider 2 (PLAN_902 D7 A): SHIPPED DATA ONLY, read only: the panel
@@ -1102,6 +1104,19 @@ mod tests {
         // A read returns the same, and another chat is untouched.
         assert_eq!(state(&e, CHAT).await.unwrap(), s);
         assert!(state(&e, "other-chat").await.unwrap().questions[0].from_default);
+    }
+
+    #[tokio::test]
+    async fn a_submit_with_no_run_change_clears_the_stored_one() {
+        let e = env().await;
+        let s = submit(&e, CHAT, &[a("how", "careful")], Some(r#"{"tone":"firm"}"#))
+            .await
+            .unwrap();
+        assert_eq!(s.run_change.as_deref(), Some(r#"{"tone":"firm"}"#));
+        let s = submit(&e, CHAT, &[], None).await.unwrap();
+        assert!(s.run_change.is_none());
+        assert_eq!(s.questions[0].effective, "careful", "the answer stays");
+        assert_eq!(state(&e, CHAT).await.unwrap(), s);
     }
 
     #[tokio::test]

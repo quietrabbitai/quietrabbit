@@ -475,12 +475,20 @@ async fn read_unvalidated(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedAnswers {
     writes: Vec<(&'static str, String)>,
+    clears_run_change: bool,
 }
 
 impl ValidatedAnswers {
     /// (bound name, value), in the order submitted.
     pub fn writes(&self) -> &[(&'static str, String)] {
         &self.writes
+    }
+
+    /// items.id=902 G3-4 (design D3 A): the submit carried no per-run change, so the
+    /// stored one is removed. The screen owns the whole per-run change and always
+    /// sends it, so an absent change means none.
+    pub fn clears_run_change(&self) -> bool {
+        self.clears_run_change
     }
 }
 
@@ -566,7 +574,10 @@ pub fn validate_submission(
             .map_err(SubmitError::InvalidRunChange)?;
         writes.push((bound_spec::RUN_CHANGE, raw.to_owned()));
     }
-    Ok(ValidatedAnswers { writes })
+    Ok(ValidatedAnswers {
+        writes,
+        clears_run_change: run_change.is_none(),
+    })
 }
 
 /// The ids of every Focus that declares at least one launch question (shipped

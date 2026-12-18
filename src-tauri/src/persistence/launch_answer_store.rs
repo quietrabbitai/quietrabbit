@@ -12,6 +12,12 @@
 // submit are written in ONE `BEGIN IMMEDIATE` transaction (session_store's helpers),
 // so a submit is all or nothing, even when the one-time latch is set while it runs.
 //
+// THE PER-RUN CHANGE IS REPLACED WHOLE (items.id=902 G3-4, design D3 A). A submit
+// with no run_change removes the stored one in the same transaction: the Focus
+// screen always sends the whole current change, so absent means none. A submit
+// that changes nothing (no answer, no change, nothing stored) is still a no-op and
+// reads no latch.
+//
 // THE LATCH (decisions.id=939 section 4, decisions.id=948 point 3). The one-time
 // latch is obeyed with no exemption: a latched chat refuses the whole submit with
 // PutError::OneTimeChat (its own code, one_time_chat), and a latch that cannot be
@@ -78,7 +84,17 @@ pub async fn put_answers(
 ) -> Result<(), PutError> {
     check_keys(context_key, focus_id).map_err(PutError::Store)?;
     if answers.writes().is_empty() {
-        return Ok(());
+        let stored_change = get_session_variable(
+            conn,
+            context_key,
+            focus_id,
+            crate::conductor::bound_spec::RUN_CHANGE,
+        )
+        .await
+        .map_err(|e| PutError::Store(e.to_string()))?;
+        if !answers.clears_run_change() || stored_change.is_none() {
+            return Ok(());
+        }
     }
     begin_write(conn)
         .await
@@ -119,6 +135,17 @@ async fn put_inner(
         .bind(WRITTEN_BY)
         .bind(&now)
         .bind(&now)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| PutError::Store(e.to_string()))?;
+    }
+    if answers.clears_run_change() {
+        sqlx::query(
+            "DELETE FROM session_variables WHERE context_key = ? AND focus_id = ? AND name = ?",
+        )
+        .bind(context_key)
+        .bind(focus_id)
+        .bind(crate::conductor::bound_spec::RUN_CHANGE)
         .execute(&mut *conn)
         .await
         .map_err(|e| PutError::Store(e.to_string()))?;
@@ -268,6 +295,8 @@ mod tests {
         .unwrap();
         let got = read_answers(&mut conn, CHAT, FOCUS).await.unwrap();
         assert_eq!(got["launch_mode"], "careful");
+        // items.id=902 D3 A: the submit sent no per-run change, so none is stored.
+        assert!(!got.contains_key("run_change"));
         let versions: Vec<(String, i64)> = sqlx::query_as(
             "SELECT name, version FROM session_variables
               WHERE context_key = ? AND focus_id = ? ORDER BY name",
@@ -281,8 +310,7 @@ mod tests {
             versions,
             [
                 ("document_type".to_owned(), 1),
-                ("launch_mode".to_owned(), 2),
-                ("run_change".to_owned(), 1)
+                ("launch_mode".to_owned(), 2)
             ]
         );
         // Another chat and another Focus see nothing.
@@ -294,6 +322,114 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn submit_with_null_run_change_clears_the_stored_change() {
+        let mut conn = mem_outputs_conn().await;
+        let change = Some(r#"{"tone":"warm"}"#);
+        put_answers(
+            &mut conn,
+            CHAT,
+            FOCUS,
+            &answers(&[("how", "quick")], change),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_answers(&mut conn, CHAT, FOCUS).await.unwrap()["run_change"],
+            r#"{"tone":"warm"}"#
+        );
+        // The same answer with no change: the answer stays, the change goes.
+        put_answers(&mut conn, CHAT, FOCUS, &answers(&[("how", "quick")], None))
+            .await
+            .unwrap();
+        let got = read_answers(&mut conn, CHAT, FOCUS).await.unwrap();
+        assert_eq!(got["launch_mode"], "quick");
+        assert!(!got.contains_key("run_change"), "{got:?}");
+        // A new change replaces the old one whole.
+        put_answers(
+            &mut conn,
+            CHAT,
+            FOCUS,
+            &answers(&[], Some(r#"{"pacing":"brisk"}"#)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_answers(&mut conn, CHAT, FOCUS).await.unwrap()["run_change"],
+            r#"{"pacing":"brisk"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_run_change_needs_no_other_answer() {
+        let mut conn = mem_outputs_conn().await;
+        put_answers(
+            &mut conn,
+            CHAT,
+            FOCUS,
+            &answers(&[], Some(r#"{"tone":"firm"}"#)),
+        )
+        .await
+        .unwrap();
+        // Another chat's change is not touched by this chat's clear.
+        put_answers(
+            &mut conn,
+            "other",
+            FOCUS,
+            &answers(&[], Some(r#"{"tone":"firm"}"#)),
+        )
+        .await
+        .unwrap();
+        put_answers(&mut conn, CHAT, FOCUS, &answers(&[], None))
+            .await
+            .unwrap();
+        assert!(read_answers(&mut conn, CHAT, FOCUS)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            read_answers(&mut conn, "other", FOCUS).await.unwrap()["run_change"],
+            r#"{"tone":"firm"}"#
+        );
+        // Nothing stored and nothing sent: still a no-op.
+        put_answers(&mut conn, CHAT, FOCUS, &answers(&[], None))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_latched_chat_keeps_its_pre_latch_change_and_refuses_the_clear() {
+        let mut conn = mem_outputs_conn().await;
+        put_answers(
+            &mut conn,
+            CHAT,
+            FOCUS,
+            &answers(&[], Some(r#"{"tone":"firm"}"#)),
+        )
+        .await
+        .unwrap();
+        crate::persistence::session_store::latch_write_suppressed(&mut conn, CHAT, FOCUS, "run-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            put_answers(&mut conn, CHAT, FOCUS, &answers(&[], None)).await,
+            Err(PutError::OneTimeChat)
+        );
+        assert_eq!(
+            read_answers(&mut conn, CHAT, FOCUS).await.unwrap()["run_change"],
+            r#"{"tone":"firm"}"#
+        );
+        // A latched chat with nothing stored: an empty submit is still a no-op.
+        crate::persistence::session_store::latch_write_suppressed(
+            &mut conn, "fresh", FOCUS, "run-2",
+        )
+        .await
+        .unwrap();
+        put_answers(&mut conn, "fresh", FOCUS, &answers(&[], None))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
