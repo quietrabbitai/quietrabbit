@@ -300,17 +300,6 @@ fn free_tier_available(provider: &Provider) -> bool {
         == Some(true)
 }
 
-fn plan_included(provider: &Provider, plan_key: Option<&str>) -> bool {
-    let Some(key) = plan_key else {
-        return false;
-    };
-    provider
-        .plan_inclusion
-        .as_ref()
-        .and_then(Value::as_array)
-        .is_some_and(|plans| plans.iter().any(|p| p.as_str() == Some(key)))
-}
-
 /// Ranking cost class and, for Metered, the list-price figure that orders it.
 fn rank_cost_class(
     provider: &Provider,
@@ -321,7 +310,9 @@ fn rank_cost_class(
     if free_tier_available(provider) && !model.requires_paid {
         return (RankCostClass::Free, 0);
     }
-    if plan_included(provider, plan_key) {
+    // items.id=926: the one shared rule (providers::plan_inclusion), also used by the
+    // model resolver's gatherer for the run plan's cost tier.
+    if crate::providers::plan_inclusion::plan_includes(provider, plan_key) {
         return (RankCostClass::PlanIncluded, 0);
     }
     match quote {
