@@ -2004,3 +2004,42 @@ fn the_plan_cap_sits_after_the_checks_before_the_reserve_and_can_only_refuse() {
 // Handoff 5, task 20 (items.id=1034 riders S-1, S-2, S-3): spend accounting.
 #[path = "settle_findings_tests.rs"]
 mod settle_findings_tests;
+
+/// items.id=926: the plan-included tier changes the label and the resolver's order only.
+/// Nothing that decides what may be spent (the gate, the estimate, the ledger and caps in
+/// the spend store, the plan approval's ceiling check) reads a cost tier, a plan key or a
+/// provider's plan list, so a later change cannot make them plan-aware by accident.
+#[test]
+fn the_spend_gate_reads_no_tier_or_plan() {
+    const SOURCES: [(&str, &str); 9] = [
+        ("calibration.rs", include_str!("calibration.rs")),
+        ("codes.rs", include_str!("codes.rs")),
+        ("disclosure.rs", include_str!("disclosure.rs")),
+        ("estimate.rs", include_str!("estimate.rs")),
+        ("gate.rs", include_str!("gate.rs")),
+        ("money.rs", include_str!("money.rs")),
+        ("price.rs", include_str!("price.rs")),
+        (
+            "persistence/provider_spend_store.rs",
+            include_str!("../persistence/provider_spend_store.rs"),
+        ),
+        (
+            "conductor/plan_approval.rs",
+            include_str!("../conductor/plan_approval.rs"),
+        ),
+    ];
+    for (file, src) in SOURCES {
+        let code = production_code(src);
+        for word in [
+            "CostTier",
+            "PlanIncluded",
+            "plan_included",
+            "plan_key",
+            "plan_inclusion",
+            "plan_includes",
+            "RankCostClass",
+        ] {
+            assert!(!code.contains(word), "{file} reads {word}");
+        }
+    }
+}

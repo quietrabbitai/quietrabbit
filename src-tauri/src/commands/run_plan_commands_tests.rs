@@ -1139,3 +1139,40 @@ fn the_commands_are_registered_in_the_ipc_surface() {
         );
     }
 }
+
+/// items.id=926: a plan-included offer reaches the screen as the closed word plan_included,
+/// with the same list-price estimate string a metered offer of the same figure carries. The
+/// word is a tier name, never user-facing text (the chooser words it, under the cost
+/// wording ruling of 2026-12-18).
+#[test]
+fn the_offer_view_says_plan_included_and_keeps_the_list_price() {
+    use crate::conductor::model_capability::CapabilitySubject;
+    let offer = |tier: CostTier| Offer {
+        strategy: OfferStrategy::PaidApi,
+        subject: CapabilitySubject::Hosted,
+        provider_id: "fixture-host-a".to_owned(),
+        model_id: "fixture-model-a".to_owned(),
+        cost_tier: tier,
+        est_cost_micros: Some(4321),
+        standing: OfferStanding::NotMeasured,
+        above_worth_bar: false,
+        selectable: true,
+        not_selectable_reason: None,
+        needs_approval: true,
+    };
+    let planned = offer_view(&offer(CostTier::PlanIncluded));
+    let metered = offer_view(&offer(CostTier::Metered));
+    assert_eq!(planned.cost_tier, "plan_included");
+    assert_eq!(metered.cost_tier, "metered");
+    assert_eq!(planned.est_cost_micros.as_deref(), Some("4321"));
+    assert_eq!(planned.est_cost_micros, metered.est_cost_micros);
+    assert!(planned.needs_approval);
+    for (t, w) in [
+        (CostTier::Local, "local"),
+        (CostTier::Free, "free"),
+        (CostTier::PlanIncluded, "plan_included"),
+        (CostTier::Metered, "metered"),
+    ] {
+        assert_eq!(cost_tier_str(t), w);
+    }
+}

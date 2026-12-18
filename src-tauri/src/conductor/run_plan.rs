@@ -44,8 +44,10 @@
 // model by itself, and neither does the plan: a hosted model or an uncalibrated local
 // model is OFFERED, and only a user's explicit pin ever selects it. quality_floor.max is
 // a hint only (an offer already above it is flagged and sorted last, never filtered).
-// PlanIncluded is never produced: a hosted model is Free or Metered, never "already
-// paid for".
+// A hosted model's tier comes from the gatherer: Free for a known zero price, PlanIncluded
+// when the user's account-wide plan_key is in the provider's plan_inclusion
+// (providers::plan_inclusion, items.id=926), else Metered. PlanIncluded is a label and an
+// order only, never "already paid for": its estimate is the same list price as Metered.
 //
 // COST. Cost does not depend on quality, so a model with no measured score still gets an
 // estimate: the gate's own worst case (spend::estimate::worst_case) over the user's price
