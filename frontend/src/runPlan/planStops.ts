@@ -60,6 +60,15 @@ export function stopActions(code: string): StopAction[] {
   }
 }
 
+/** Whether a park ends the pane's "writing" state for the run it is tracking. Every
+ *  park does but step_review.required: that review opens by itself and its answer
+ *  resumes the same run (resume_run from StepReviewHost), whose reply the pane must
+ *  still pick up. A park that carries crisis resources keeps them on screen: the caller
+ *  checks that, not this. */
+export function parkEndsWriting(code: string): boolean {
+  return code !== 'step_review.required'
+}
+
 export interface StopNoticeText {
   /** The two lines, in the order shown. */
   lines: [string, string]

@@ -46,7 +46,7 @@ import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { StrategyChooser } from '../runPlan/StrategyChooser'
 import { PlanApprovedChip } from '../runPlan/PlanApprovedChip'
 import { RunStopNotice } from '../runPlan/RunStopNotice'
-import { isParkCode, stopActions, type StopAction } from '../runPlan/planStops'
+import { isParkCode, parkEndsWriting, stopActions, type StopAction } from '../runPlan/planStops'
 import type { CardKind } from '../runPlan/planCards'
 import { simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
 
@@ -1358,20 +1358,31 @@ export function ChatPane({
   // park carries the park's registered code (RunStatusPayload.park_code). Only a run of
   // this chat counts: one of its replies, or the run being shown.
   const chatRunIdsRef = useRef<Set<string>>(new Set())
+  const shownRunIdRef = useRef<string | null>(null)
   useEffect(() => {
     const ids = new Set<string>()
     for (const m of messages) if (m.focus_run_id) ids.add(m.focus_run_id)
     if (activeRunId) ids.add(activeRunId)
     chatRunIdsRef.current = ids
+    shownRunIdRef.current = activeRunId
   }, [messages, activeRunId])
   useEffect(() => {
     let cancelled = false
     let unlisten: UnlistenFn | undefined
     listen<RunStatusPayload>('run-status-update', (event) => {
-      const { focus_run_id: runId, status, park_code: code } = event.payload
+      const { focus_run_id: runId, status, park_code: code, crisis_resource_block: crisis } = event.payload
       if (!chatRunIdsRef.current.has(runId)) return
       if (status === 'awaiting_user' && typeof code === 'string' && code !== '') {
         setRunStop({ runId, code })
+        // The parked run writes nothing more until it is resumed, so the pane stops
+        // showing it as writing; otherwise the notice's buttons stay disabled behind
+        // the active run. Resuming sets it again (resumeParkedRun).
+        if (shownRunIdRef.current === runId && parkEndsWriting(code) && !crisis) {
+          setActiveRunId(null)
+          setLiveContent('')
+          setLiveStepDisplayName(null)
+          setContentTimedOut(false)
+        }
       } else if (status !== 'awaiting_user') {
         // The run moved on (resumed, finished, cancelled): its notice no longer holds.
         setRunStop((current) => (current?.runId === runId ? null : current))

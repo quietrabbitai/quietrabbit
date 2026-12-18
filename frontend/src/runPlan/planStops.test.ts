@@ -10,7 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { TFunction } from 'i18next'
 import { PLAN_ERROR_CODES, planErrorText } from './planErrors.ts'
-import { PARK_CODES, isParkCode, stopActionLabel, stopActions, stopNoticeText } from './planStops.ts'
+import { PARK_CODES, isParkCode, parkEndsWriting, stopActionLabel, stopActions, stopNoticeText } from './planStops.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const rust = (rel: string) => fs.readFileSync(path.join(here, '../../../src-tauri/src', rel), 'utf8')
@@ -109,6 +109,13 @@ const keyT = ((key: string) => key) as unknown as TFunction
   }
   // Anything else goes to the shared error text (a session or lease error).
   assert.equal(planErrorText('persona_lookup_unavailable', keyT), 'errors.personaLookupUnavailable')
+}
+
+// A park ends the pane's writing state, so the notice's buttons can be used, except a
+// step review, which resumes the same run itself.
+{
+  for (const code of PARK_CODES) assert.equal(parkEndsWriting(code), code !== 'step_review.required', code)
+  assert.equal(parkEndsWriting('something.new'), true)
 }
 
 console.log('planStops.test.ts: ok')
