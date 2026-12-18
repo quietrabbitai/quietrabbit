@@ -275,6 +275,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::run_plan::get_run_plan_approval,
         commands::run_plan::revoke_run_plan_approval,
         commands::run_plan::get_run_park,
+        // items.id=904: the display name, privacy level and is_local of the providers a
+        // plan names, for the strategy chooser's cards (read only)
+        commands::plan_provider_facts::get_plan_provider_facts,
         // Group 37 in this list -- The user's disclosure policy for the catalogued
         // personal facts that may reach an external step: the four fields with their
         // choices and effective policy, and one choice per field and tier

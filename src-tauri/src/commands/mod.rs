@@ -79,6 +79,7 @@ pub mod persona;
 pub mod persona_sync;
 pub mod persona_view_sync;
 pub mod personal;
+pub mod plan_provider_facts;
 pub mod privacy_model;
 pub mod provider_catalog;
 pub mod provider_credentials;
