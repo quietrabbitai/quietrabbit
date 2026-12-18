@@ -106,9 +106,11 @@ is select_model_for_block in executor.rs.
      Assistant's, with its rebuild), and no shipped Focus uses a model block, so nothing runs
      model blocks through the app today. A Focus that does must declare a document_type question,
      and its run resolves the value once at LOAD ("Launch questions and run-start settings").
-  3. PlanIncluded is never produced (nothing records which plan a user holds): a hosted
-     model is Free or Metered. A hosted model is never chosen until it has a measured cell
-     (items.id=788, 726), and EXTERNAL_MODEL_BLOCKS_ALLOWED is still false (items.id=913).
+  3. PlanIncluded is produced from the user's account-wide plan_key at the provider
+     (providers::plan_inclusion, shared with the recommender, items.id=926); it orders and
+     labels only, and its estimate is list price. No shipped provider lists a plan yet. A
+     hosted model is never chosen until it has a measured cell (items.id=788, 726), and
+     EXTERNAL_MODEL_BLOCKS_ALLOWED is still false (items.id=913).
      The hosted call through execute_once is not tested end to end (the real client is
      HTTPS only); hosted selection and the call site are tested separately.
   4. Local context windows still come from get_context_window's hardcoded tag map in

@@ -27,7 +27,7 @@ built: any screen (items.id=902 or 904).
   by the resolver; only an explicit pin selects it). Strategies local, paid_api and manual_handoff
   each carry a reason id (manual hand-off is listed only when every reachable path is a cb-15
   starter with no model call). Cost is the spend gate's own worst case (spend::estimate::
-  worst_case), the dearest reachable path; PlanIncluded is never produced. More than MAX_PATHS is
+  worst_case), the dearest reachable path, at list price for every paid tier (PlanIncluded too). More than MAX_PATHS is
   plan_too_many_paths and no plan is offered. The module names no model or provider id and holds
   ids, closed words and numbers only (scans pin both).
 - THE DIGEST (tag rp1, SHA-256) is STRUCTURE ONLY: the Focus, the document profile, per reachable
@@ -145,8 +145,14 @@ built: any screen (items.id=902 or 904).
      survives it.
   7. Persisted approvals are deleted by the archive hook and after STORE_RETENTION_DAYS unwritten
      (items.id=888's store sweep).
-  8. PlanIncluded is never produced: a hosted model is Free or Metered. (The open design question
-     of recording which plan a user holds is not built.)
+  8. PlanIncluded (items.id=926): the user's account-wide plan_key at a provider is in its
+     plan_inclusion (providers::plan_inclusion, the recommender's rule; Persona and Focus rows do
+     not count). It changes the resolver's order and the label only: the estimate, the approval's
+     ceiling check, the spend gate, caps and the ledger count list price (items.id=710), and the
+     digest (rp1) does not depend on it (a source scan in spend/gate_tests.rs pins that spend code
+     and plan_approval.rs read no tier or plan). No shipped provider lists a plan yet and no command
+     sets a plan_key, so it is reachable only in tests. Copy never says free, included or covered
+     (frontend planCostWording.test.ts); nothing reads a plan's real usage.
   9. EXTERNAL_MODEL_BLOCKS_ALLOWED is false, so no loadable Focus has a hosted range and the hosted
      enforcement runs ONLY in fixtures: the executor pin tests (hosted_pick_ctx with an approved
      pin), the spend gate's call_capped tests and the plan gate tests against the loopback mock

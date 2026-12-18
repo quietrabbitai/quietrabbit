@@ -1,6 +1,8 @@
 // src-tauri/src/persistence/user_provider_preference_store.rs
 //
-// user_provider_preference CRUD for shared.db (unencrypted) -- items.id=428
+// user_provider_preference CRUD -- items.id=428. The table lives in the user's
+// encrypted integration_keys.db (keys migrations, items.id=661), opened through
+// provider_spend_store::open; it was in shared.db before that move
 // (PROVIDER_REGISTRY_AND_TIER_MODEL_SPEC.md Part 2b). Per-user configuration
 // scoped User x Persona x Focus, cascading most-specific-match-wins
 // (Focus > Persona > account-wide). See shared_013.sql's own
@@ -26,9 +28,9 @@
 // matching provider_store.rs's own precedent of full CRUD with no IPC
 // surface until a real caller needs one.
 //
-// QUERY STYLE / CONNECTION MODEL: matches provider_store.rs exactly --
-// runtime sqlx::query() only, one connection per call, shared.db
-// (unencrypted, no PRAGMA key required).
+// QUERY STYLE / CONNECTION MODEL: runtime sqlx::query() only, on a connection the
+// caller passes in: the user's encrypted integration_keys.db (items.id=661), keyed by
+// the session, never shared.db.
 
 use sqlx::{Row, SqliteConnection};
 use thiserror::Error;
@@ -156,7 +158,7 @@ pub struct NewUserProviderPreference<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// DB opener (shared.db — unencrypted)
+// Columns (the caller opens the encrypted store; items.id=926 corrected this heading)
 // ---------------------------------------------------------------------------
 
 const SELECT_COLUMNS: &str = "id, user_id, persona_id, focus_id, provider_id,
