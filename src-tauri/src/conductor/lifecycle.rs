@@ -3365,7 +3365,11 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         // AFTER that step (rehydrate_focus_run). Its recorded output is reviewed again
         // first, with the user's answers now stored; the step is not run again.
         if let Some(action_id) = self.promotion_review_pending.take() {
-            if let Some(failure) = self.review_recorded_step(&action_id).await? {
+            let review = self.review_recorded_step(&action_id).await?;
+            if review.is_none() {
+                self.accept_recorded_step(&action_id);
+            }
+            if let Some(failure) = review {
                 self.reject_recorded_step(&action_id);
                 if self.failure_ends_run(&failure) {
                     return Ok(Some(self.stopped().await));
@@ -3702,11 +3706,24 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
 
     /// Mark the recorded step whose Gate 3 review did not pass on resume.
     fn reject_recorded_step(&mut self, action_id: &str) {
-        let position = self
-            .task_track
-            .as_ref()
-            .and_then(|t| t.steps().iter().rposition(|s| s.action_id == action_id));
+        let position = self.recorded_position(action_id);
         self.rejected_steps.extend(position);
+    }
+
+    /// The recorded step passed its review on resume: it finished. The attempt
+    /// that parked it was marked, and the snapshot carried the mark here. An
+    /// earlier copy a retry recorded stays marked.
+    fn accept_recorded_step(&mut self, action_id: &str) {
+        if let Some(position) = self.recorded_position(action_id) {
+            self.rejected_steps.remove(&position);
+        }
+    }
+
+    /// Where the step's last recorded copy is on the task track.
+    fn recorded_position(&self, action_id: &str) -> Option<usize> {
+        self.task_track
+            .as_ref()
+            .and_then(|t| t.steps().iter().rposition(|s| s.action_id == action_id))
     }
 
     /// The replies of the steps that used a hosted model and finished, in the
@@ -5635,6 +5652,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             self.task_track.as_ref().unwrap(),
             &plan,
         ));
+        // The preserved steps are the track's prefix. A discarded step's
+        // position goes to the step that runs there next, so its mark goes too.
+        let preserved = self.recorded_steps();
+        self.rejected_steps.retain(|&i| i < preserved);
 
         let focus_run_id = self.focus_run_id.as_deref().unwrap();
         let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
@@ -10334,6 +10355,8 @@ mod tests {
             });
             parked_run.task_track = Some(task_track);
             parked_run.shared_state = Some(SharedStateTrack::new());
+            // As execute() does for a step whose attempt returned a failure.
+            parked_run.reject_unfinished_steps(0, true);
             let parked = parked_run
                 .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
                 .await
@@ -10361,6 +10384,7 @@ mod tests {
         // items.id=1047 R29-F1: the first step that completes after the review
         // is checkpointed at once, so the parking snapshot stops being the latest.
         assert!(run.checkpoint_resumed_step);
+        assert_eq!(run.rejected_steps, std::collections::HashSet::from([0]));
 
         let result = run
             .resume_execution()
@@ -10370,6 +10394,10 @@ mod tests {
         assert_eq!(
             result.output_content.as_deref(),
             Some("Original draft output")
+        );
+        assert!(
+            run.rejected_steps.is_empty(),
+            "a step that passed its review finished: a later sign-out keeps its reply"
         );
 
         if let Some(v) = saved_root {
@@ -11346,6 +11374,8 @@ mod tests {
                 truncated: false,
             });
             seed_run.task_track = Some(task_track);
+            // One rejected position before the re-entry target, one after it.
+            seed_run.rejected_steps = std::collections::HashSet::from([0, 2]);
             seed_run.shared_state = Some(SharedStateTrack::new());
             seed_run
                 .write_checkpoint("voice_transform")
@@ -11392,6 +11422,11 @@ mod tests {
             .expect("reenter_step must succeed");
 
         assert_eq!(plan.resume_from_index, 1);
+        assert_eq!(
+            run.rejected_steps,
+            std::collections::HashSet::from([0]),
+            "a discarded step's position is free for the step that runs there next"
+        );
         assert_eq!(plan.preserved_action_ids, vec!["voice_analysis".to_owned()]);
         assert_eq!(
             plan.discarded_action_ids,
