@@ -1,7 +1,7 @@
 // src-tauri/src/commands/launch.rs
 //
 // items.id=897 stage 4 (decisions.id=942 point 8, decisions.id=948 point 4): the
-// LAUNCH COMMANDS, for the generic Focus screen (items.id=902). Three commands, no
+// LAUNCH COMMANDS, for the generic Focus screen (items.id=902). Four commands, no
 // screen:
 //
 //   get_focus_launch_config(focus_id)
@@ -22,6 +22,12 @@
 //       unasked question, run_change parsed as a settings patch whose steps exist)
 //       and writes them in one transaction through the typed launch-answer store.
 //       Returns the new state.
+//   get_focus_tool_panels(focus_id)
+//       items.id=902 rider 2 (PLAN_902 D7 A): SHIPPED DATA ONLY, read only: the panel
+//       ids the Focus tools slot hosts for the Focus, in order
+//       (focus_display::read_tool_panels, known ids only). Needs no Focus definition,
+//       so it answers for a Focus that has panels but no shipped definition yet
+//       (Tech Support). A Focus with none returns an empty list.
 //
 // WHAT THIS NEVER DOES: approve a hosted or metered step (decisions.id=942 Q3: that
 // always takes one explicit plan approval), widen a ceiling, or switch a gate off.
@@ -200,6 +206,32 @@ async fn read_config(
     launch_config::read_validated(pool, focus_id, reg)
         .await
         .map_err(|e| unavailable("launch config", e))
+}
+
+// ---------------------------------------------------------------------------
+// get_focus_tool_panels
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_focus_tool_panels(
+    focus_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<Vec<String>, String> {
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    session_user_and_key(&key_registry).await?;
+    get_focus_tool_panels_for_session(&pool, &focus_id).await
+}
+
+pub(crate) async fn get_focus_tool_panels_for_session(
+    pool: &sqlx::SqlitePool,
+    focus_id: &str,
+) -> Result<Vec<String>, String> {
+    require_focus_id(focus_id)?;
+    focus_display::read_tool_panels(pool, focus_id)
+        .await
+        .map_err(|e| unavailable("focus tool panels", e))
 }
 
 // ---------------------------------------------------------------------------
@@ -610,6 +642,34 @@ mod tests {
         session_store::latch_write_suppressed(&mut conn, chat, FOCUS, "run-1")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_tool_panels_are_shipped_data_and_need_no_focus_definition() {
+        let e = env().await;
+        // Tech Support has a panel row and no shipped definition yet.
+        assert_eq!(
+            get_focus_tool_panels_for_session(&e.pool, "tech-support")
+                .await
+                .unwrap(),
+            vec!["collection_consent".to_owned()]
+        );
+        assert!(get_focus_tool_panels_for_session(&e.pool, FOCUS)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            get_focus_tool_panels_for_session(&e.pool, "Not A Focus").await,
+            Err("invalid_focus_id".to_owned())
+        );
+        sqlx::query("DROP TABLE focus_tool_panels")
+            .execute(&e.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_focus_tool_panels_for_session(&e.pool, "tech-support").await,
+            Err("launch_unavailable".to_owned())
+        );
     }
 
     #[tokio::test]

@@ -1104,6 +1104,7 @@ export const commands = {
 	getFocusLaunchConfig: (focusId: string) => typedError<FocusLaunchConfig, string>(__TAURI_INVOKE("get_focus_launch_config", { focusId })),
 	getLaunchState: (personaId: string, contextKey: string, focusId: string) => typedError<LaunchState, string>(__TAURI_INVOKE("get_launch_state", { personaId, contextKey, focusId })),
 	submitLaunchAnswers: (personaId: string, contextKey: string, focusId: string, answers: LaunchAnswerInput[], runChange: string | null) => typedError<LaunchState, string>(__TAURI_INVOKE("submit_launch_answers", { personaId, contextKey, focusId, answers, runChange })),
+	getFocusToolPanels: (focusId: string) => typedError<string[], string>(__TAURI_INVOKE("get_focus_tool_panels", { focusId })),
 	getRunPlan: (personaId: string, contextKey: string | null, focusId: string) => typedError<RunPlanView, string>(__TAURI_INVOKE("get_run_plan", { personaId, contextKey, focusId })),
 	approveRunPlan: (request: ApproveRunPlanRequest) => typedError<RunPlanApprovalView, string>(__TAURI_INVOKE("approve_run_plan", { request })),
 	getRunPlanApproval: (personaId: string, contextKey: string, focusId: string) => typedError<RunPlanApprovalView, string>(__TAURI_INVOKE("get_run_plan_approval", { personaId, contextKey, focusId })),

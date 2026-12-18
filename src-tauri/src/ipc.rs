@@ -266,6 +266,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::launch::get_focus_launch_config,
         commands::launch::get_launch_state,
         commands::launch::submit_launch_answers,
+        // items.id=902 rider 2: the panels the Focus tools slot hosts for a Focus
+        commands::launch::get_focus_tool_panels,
         // Group 36 in this list (Group 39 of HANDOFF_IPC_SURFACE.md) -- The run plan
         // before a run starts: the plan a run would act under, its approval (a chat's
         // two homes, or a run with no chat by token), the revocation and the park
