@@ -824,3 +824,316 @@ pub async fn record_preference_applied(
     .await?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Tests (items.id=214): every call below opens the real encrypted outputs.db
+// file through open_outputs_db (connect_options_encrypted on a per-database
+// subkey), on its own connection, so each read proves the write reached disk.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER: &str = "topic-214-user";
+    const PERSONA: &str = "topic-214-persona";
+    const KEY: &str = "2142142142142142142142142142142142142142142142142142142142142142";
+    const OTHER_KEY: &str = "9999999999999999999999999999999999999999999999999999999999999999";
+
+    /// Points QR_DATA_ROOT at a fresh directory for one test and restores it.
+    struct DataRoot {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+        saved: Option<String>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl DataRoot {
+        async fn new() -> Self {
+            let lock = crate::test_support::ENV_MUTEX.lock().await;
+            let saved = std::env::var("QR_DATA_ROOT").ok();
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("QR_DATA_ROOT", dir.path());
+            Self {
+                _lock: lock,
+                saved,
+                _dir: dir,
+            }
+        }
+    }
+
+    impl Drop for DataRoot {
+        fn drop(&mut self) {
+            match self.saved.take() {
+                Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+                None => std::env::remove_var("QR_DATA_ROOT"),
+            }
+        }
+    }
+
+    fn outputs_db_path() -> PathBuf {
+        crate::persistence::path_segment::persona_dir(USER, PERSONA)
+            .unwrap()
+            .join("outputs.db")
+    }
+
+    #[tokio::test]
+    async fn a_topic_round_trips_through_the_encrypted_file() {
+        let _root = DataRoot::new().await;
+        let created = create_topic(USER, PERSONA, KEY, "writing-assistant", None, None)
+            .await
+            .unwrap();
+        assert!(
+            outputs_db_path().exists(),
+            "the first call creates outputs.db"
+        );
+        assert_eq!(created.lifecycle_state, "active");
+        assert_eq!(created.name, None);
+
+        let read = get_topic(USER, PERSONA, KEY, &created.id)
+            .await
+            .unwrap()
+            .expect("the topic is on disk");
+        assert_eq!(read.id, created.id);
+        assert_eq!(read.focus_id, "writing-assistant");
+        assert_eq!(read.placeholder_name, created.placeholder_name);
+        assert_eq!(read.display_name(), created.placeholder_name);
+
+        assert!(name_topic(USER, PERSONA, KEY, &created.id, "Garden plans")
+            .await
+            .unwrap());
+        let named = get_topic(USER, PERSONA, KEY, &created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(named.display_name(), "Garden plans");
+        assert!(!name_topic(USER, PERSONA, KEY, "no-such-topic", "x")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_list_filters_by_focus_and_state() {
+        let _root = DataRoot::new().await;
+        let a = create_topic(USER, PERSONA, KEY, "focus-a", Some("A"), None)
+            .await
+            .unwrap();
+        let b = create_topic(USER, PERSONA, KEY, "focus-b", Some("B"), None)
+            .await
+            .unwrap();
+        assert!(update_topic_state(
+            USER,
+            PERSONA,
+            KEY,
+            &b.id,
+            "paused",
+            Some("2026-12-01T00:00:00Z")
+        )
+        .await
+        .unwrap());
+        let all = list_topics(USER, PERSONA, KEY, None, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        let only_a = list_topics(USER, PERSONA, KEY, Some("focus-a"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            only_a.iter().map(|t| &t.id).collect::<Vec<_>>(),
+            vec![&a.id]
+        );
+        let dormant = list_topics(USER, PERSONA, KEY, None, Some("paused"))
+            .await
+            .unwrap();
+        assert_eq!(dormant.len(), 1);
+        assert_eq!(dormant[0].id, b.id);
+        assert_eq!(
+            dormant[0].dormant_since.as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_topic_registers_its_plan_state_location_and_it_can_be_marked() {
+        let _root = DataRoot::new().await;
+        let t = create_topic(USER, PERSONA, KEY, "focus-p", None, None)
+            .await
+            .unwrap();
+        let registered = get_plan_state_db_path(USER, PERSONA, KEY, &t.id)
+            .await
+            .unwrap()
+            .expect("create_topic registers the plan_state.db path");
+        assert_eq!(
+            PathBuf::from(&registered),
+            get_plan_state_path(USER, PERSONA, "focus-p", &t.id).unwrap()
+        );
+        mark_storage_location_orphaned(USER, PERSONA, KEY, &t.id)
+            .await
+            .unwrap();
+        mark_storage_location_verified(USER, PERSONA, KEY, &t.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_plan_state_db_path(USER, PERSONA, KEY, "no-such-topic")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn run_history_and_its_promote_window() {
+        let _root = DataRoot::new().await;
+        // run_history.focus_run_id references focus_runs(id), so the runs exist first.
+        for id in ["run-1", "run-2"] {
+            crate::persistence::output_store::test_seed_focus_run(
+                USER, PERSONA, KEY, id, "focus-r",
+            )
+            .await
+            .unwrap();
+        }
+        // A Focus run outside a topic gets a promote window; a Quick Ask never does.
+        create_run_history_entry(
+            USER,
+            PERSONA,
+            KEY,
+            "run-1",
+            "focus-r",
+            false,
+            None,
+            Some("out-1"),
+            Some("draft"),
+        )
+        .await
+        .unwrap();
+        create_run_history_entry(
+            USER,
+            PERSONA,
+            KEY,
+            "run-2",
+            "focus-r",
+            true,
+            None,
+            Some("out-2"),
+            Some("draft"),
+        )
+        .await
+        .unwrap();
+        let promotable = list_promotable_runs(USER, PERSONA, KEY, Some("focus-r"))
+            .await
+            .unwrap();
+        assert_eq!(promotable.len(), 1);
+        assert_eq!(promotable[0].focus_run_id, "run-1");
+        assert_eq!(promotable[0].output_id.as_deref(), Some("out-1"));
+
+        nullify_run_history_output(USER, PERSONA, KEY, "out-1")
+            .await
+            .unwrap();
+        let after = list_promotable_runs(USER, PERSONA, KEY, None)
+            .await
+            .unwrap();
+        assert_eq!(after[0].output_id, None, "a deleted output is unlinked");
+    }
+
+    #[tokio::test]
+    async fn a_classification_preference_is_upserted_and_stamped() {
+        let _root = DataRoot::new().await;
+        assert!(
+            get_classification_preference(USER, PERSONA, KEY, "focus-c", "notes")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let first = upsert_classification_preference(
+            USER,
+            PERSONA,
+            KEY,
+            "focus-c",
+            "notes",
+            "tier_1_only",
+            "no_transform",
+            None,
+            false,
+            0.5,
+        )
+        .await
+        .unwrap();
+        let second = upsert_classification_preference(
+            USER,
+            PERSONA,
+            KEY,
+            "focus-c",
+            "notes",
+            "tier2_permitted",
+            "anonymize_ok",
+            Some("sensitive"),
+            true,
+            0.9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, second, "one row per Focus, Persona and content type");
+        record_preference_applied(USER, PERSONA, KEY, "focus-c", "notes")
+            .await
+            .unwrap();
+        let p = get_classification_preference(USER, PERSONA, KEY, "focus-c", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.visibility_scope, "tier2_permitted");
+        assert_eq!(p.transformation, "anonymize_ok");
+        assert_eq!(p.sensitivity_preset.as_deref(), Some("sensitive"));
+        assert!(p.user_calibrated);
+        assert!(p.last_applied_at.is_some());
+    }
+
+    /// The file is encrypted: another key opens nothing, and the plaintext of a
+    /// topic name is not in the bytes on disk.
+    #[tokio::test]
+    async fn another_key_cannot_read_the_file_and_the_name_is_not_on_disk_in_clear() {
+        let _root = DataRoot::new().await;
+        let t = create_topic(
+            USER,
+            PERSONA,
+            KEY,
+            "focus-k",
+            Some("QR-PLAINTEXT-TOPIC-MARKER"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(get_topic(USER, PERSONA, OTHER_KEY, &t.id).await.is_err());
+        let dir = outputs_db_path().parent().unwrap().to_path_buf();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes
+                        .windows(b"QR-PLAINTEXT-TOPIC-MARKER".len())
+                        .any(|w| w == b"QR-PLAINTEXT-TOPIC-MARKER"),
+                    "{path:?} holds the topic name in clear"
+                );
+            }
+        }
+    }
+
+    /// A corrupt outputs.db is an error, never a panic, and it is left as it was:
+    /// the opener does not migrate over it (it migrates only a missing file).
+    #[tokio::test]
+    async fn a_corrupt_outputs_db_is_an_error_and_is_left_untouched() {
+        let root = DataRoot::new().await;
+        let path = outputs_db_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let garbage = b"this is not an SQLite or SQLCipher database, just bytes".repeat(100);
+        std::fs::write(&path, &garbage).unwrap();
+        assert!(get_topic(USER, PERSONA, KEY, "any").await.is_err());
+        assert!(list_topics(USER, PERSONA, KEY, None, None).await.is_err());
+        assert!(create_topic(USER, PERSONA, KEY, "focus-x", None, None)
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            garbage,
+            "the file is not rewritten"
+        );
+        drop(root);
+    }
+}

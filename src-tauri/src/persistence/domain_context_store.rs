@@ -770,3 +770,274 @@ pub async fn regenerate_standing_summary(
         invalidated_at: None,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Tests (items.id=214): every call opens the real encrypted domain_context.db
+// file (open_domain_context_db: sqlcipher_guard::keyed on a per-Persona,
+// per-Focus subkey) on its own connection. The write functions have no
+// production caller today (items.id=535 asks whether these blocks stay); the
+// tests pin what the store does, not whether it is used.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER: &str = "dc-214-user";
+    const PERSONA: &str = "dc-214-persona";
+    const FOCUS: &str = "writing-assistant";
+    const KEY: &str = "2140214021402140214021402140214021402140214021402140214021402140";
+    const OTHER_KEY: &str = "7777777777777777777777777777777777777777777777777777777777777777";
+
+    struct DataRoot {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+        saved: Option<String>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl DataRoot {
+        async fn new() -> Self {
+            let lock = crate::test_support::ENV_MUTEX.lock().await;
+            let saved = std::env::var("QR_DATA_ROOT").ok();
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("QR_DATA_ROOT", dir.path());
+            Self {
+                _lock: lock,
+                saved,
+                _dir: dir,
+            }
+        }
+    }
+
+    impl Drop for DataRoot {
+        fn drop(&mut self) {
+            match self.saved.take() {
+                Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+                None => std::env::remove_var("QR_DATA_ROOT"),
+            }
+        }
+    }
+
+    async fn approve(content: &str, scope: &str, tokens: i32) -> String {
+        ensure_domain_context_db(USER, PERSONA, FOCUS, KEY)
+            .await
+            .unwrap();
+        let pending = write_pending_extraction(
+            USER, PERSONA, FOCUS, KEY, "topic-1", "run-1", content, "standard",
+        )
+        .await
+        .unwrap();
+        write_approved_extraction(
+            USER,
+            PERSONA,
+            FOCUS,
+            KEY,
+            &pending,
+            content,
+            scope,
+            "generalize_ok",
+            "standard",
+            "topic-1",
+            "run-1",
+            false,
+            Some(vec!["garden".to_owned()]),
+            tokens,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// No file yet: the readers answer empty and create nothing.
+    #[tokio::test]
+    async fn the_readers_create_no_file_and_answer_empty() {
+        let _root = DataRoot::new().await;
+        assert!(get_eligible_blocks(USER, PERSONA, FOCUS, KEY, 1, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(
+            !revoke_block(USER, PERSONA, FOCUS, KEY, "b", "user_deleted")
+                .await
+                .unwrap()
+        );
+        assert!(!get_domain_context_path(USER, PERSONA, FOCUS)
+            .unwrap()
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn a_pending_extraction_is_listed_until_it_is_reviewed() {
+        let _root = DataRoot::new().await;
+        ensure_domain_context_db(USER, PERSONA, FOCUS, KEY)
+            .await
+            .unwrap();
+        let keep = write_pending_extraction(
+            USER,
+            PERSONA,
+            FOCUS,
+            KEY,
+            "topic-1",
+            "run-1",
+            "likes tomatoes",
+            "sensitive",
+        )
+        .await
+        .unwrap();
+        let drop_me = write_pending_extraction(
+            USER,
+            PERSONA,
+            FOCUS,
+            KEY,
+            "topic-1",
+            "run-1",
+            "wrong guess",
+            "standard",
+        )
+        .await
+        .unwrap();
+        let listed = list_pending_extractions(USER, PERSONA, FOCUS, KEY)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        discard_pending_extraction(
+            USER,
+            PERSONA,
+            FOCUS,
+            KEY,
+            &drop_me,
+            "topic-1",
+            "run-1",
+            "wrong guess",
+        )
+        .await
+        .unwrap();
+        let listed = list_pending_extractions(USER, PERSONA, FOCUS, KEY)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, keep);
+        assert_eq!(listed[0].proposed_preset, "sensitive");
+        assert_eq!(listed[0].status, "pending_review");
+    }
+
+    /// An approved block is returned only at the tiers its scope allows, within
+    /// the token budget, and is gone once revoked (which also invalidates the
+    /// standing summary).
+    #[tokio::test]
+    async fn eligibility_follows_scope_budget_and_revocation() {
+        let _root = DataRoot::new().await;
+        let local = approve("local only", "tier_1_only", 5).await;
+        let open = approve("may go to tier 2", "tier2_permitted", 10).await;
+        let at = |tier| get_eligible_blocks(USER, PERSONA, FOCUS, KEY, tier, None);
+        let ids = |v: Vec<DomainContextBlock>| v.into_iter().map(|b| b.id).collect::<Vec<_>>();
+        assert_eq!(ids(at(1).await.unwrap()), vec![local.clone(), open.clone()]);
+        assert_eq!(ids(at(2).await.unwrap()), vec![open.clone()]);
+        assert!(at(3).await.unwrap().is_empty());
+        assert!(
+            at(9).await.unwrap().is_empty(),
+            "an unknown tier gets nothing"
+        );
+        let budget = get_eligible_blocks(USER, PERSONA, FOCUS, KEY, 1, Some(7))
+            .await
+            .unwrap();
+        assert_eq!(ids(budget), vec![local.clone()]);
+
+        let summary = regenerate_standing_summary(USER, PERSONA, FOCUS, KEY, 100)
+            .await
+            .unwrap();
+        assert_eq!(summary.token_count, 15);
+        assert!(
+            revoke_block(USER, PERSONA, FOCUS, KEY, &open, "user_deleted")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !revoke_block(USER, PERSONA, FOCUS, KEY, &open, "user_deleted")
+                .await
+                .unwrap(),
+            "a second revoke changes nothing"
+        );
+        assert_eq!(ids(at(1).await.unwrap()), vec![local]);
+        let stale = get_standing_summary(USER, PERSONA, FOCUS, KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stale.invalidated_at.is_some(),
+            "a revoke invalidates the summary"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_standing_summary_fits_its_budget() {
+        let _root = DataRoot::new().await;
+        approve("small", "tier2_permitted", 3).await;
+        approve("medium", "tier2_permitted", 6).await;
+        approve("large", "tier2_permitted", 50).await;
+        let s = regenerate_standing_summary(USER, PERSONA, FOCUS, KEY, 10)
+            .await
+            .unwrap();
+        assert_eq!(s.content, "small\n\nmedium");
+        assert_eq!(s.token_count, 9);
+        assert_eq!(s.source_block_ids.len(), 2);
+        let stored = get_standing_summary(USER, PERSONA, FOCUS, KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.content, s.content);
+        assert_eq!(stored.invalidated_at, None);
+    }
+
+    /// The file is encrypted: another key reads nothing, and the block text is
+    /// not in the bytes on disk.
+    #[tokio::test]
+    async fn another_key_cannot_read_and_the_content_is_not_on_disk_in_clear() {
+        let _root = DataRoot::new().await;
+        approve("QR-PLAINTEXT-DOMAIN-MARKER", "tier2_permitted", 4).await;
+        assert!(
+            get_eligible_blocks(USER, PERSONA, FOCUS, OTHER_KEY, 1, None)
+                .await
+                .is_err()
+        );
+        let dir = get_domain_context_path(USER, PERSONA, FOCUS)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes
+                        .windows(b"QR-PLAINTEXT-DOMAIN-MARKER".len())
+                        .any(|w| w == b"QR-PLAINTEXT-DOMAIN-MARKER"),
+                    "{path:?} holds the block text in clear"
+                );
+            }
+        }
+    }
+
+    /// A corrupt domain_context.db is an error, never a panic, and it is left as
+    /// it was (the opener migrates only a missing file).
+    #[tokio::test]
+    async fn a_corrupt_domain_context_db_is_an_error_and_is_left_untouched() {
+        let _root = DataRoot::new().await;
+        let path = get_domain_context_path(USER, PERSONA, FOCUS).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let garbage = b"definitely not a database".repeat(200);
+        std::fs::write(&path, &garbage).unwrap();
+        assert!(get_eligible_blocks(USER, PERSONA, FOCUS, KEY, 1, None)
+            .await
+            .is_err());
+        assert!(list_pending_extractions(USER, PERSONA, FOCUS, KEY)
+            .await
+            .is_err());
+        assert!(
+            write_pending_extraction(USER, PERSONA, FOCUS, KEY, "t", "r", "c", "standard")
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), garbage);
+    }
+}
