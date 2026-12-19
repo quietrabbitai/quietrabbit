@@ -110,11 +110,11 @@ OPENSSL_CONFIGURE=(no-shared no-module no-tests no-autoload-config no-engine
 # -- macOS only (items.id=700) -----------------------------------------------
 # The oldest macOS the objects may need. Every object of this prefix and the app
 # are built for it: build.env hands it to cargo as MACOSX_DEPLOYMENT_TARGET, so
-# the linker finds no object built for a newer system. 11.0 is the first macOS
-# that runs on Apple silicon and Rust's own floor there. THIS IS A RELEASE
-# CHOICE that items.id=700's verdict has not made: Ollama needs macOS 14
-# (items.id=701), and a higher number here is a one-line change.
-MACOS_MIN_VERSION=11.0
+# the linker finds no object built for a newer system. 14.0 is Jason's decision
+# (2026-12-19, to be recorded as decisions.id=1004): Ollama's GPU use on macOS
+# needs 14 (items.id=701). Nothing read so far needs more: Tauri's own default is
+# 10.13 and the CEF wrapper targets 12.0. Raising it reopens that decision.
+MACOS_MIN_VERSION=14.0
 # OpenSSL's own name for the build machine's architecture. Nothing is
 # cross-compiled; an architecture that is neither is refused.
 macos_openssl_target() {
