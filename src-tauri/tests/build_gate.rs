@@ -21,10 +21,12 @@ use build_gate::{
 };
 use build_gate::{cpu_variants_block_build, no_cpu_variants_message};
 use build_gate::{
-    exclude_libs_link_arg, sqlcipher_blocked_message, sqlcipher_gate, sqlcipher_opt_out_warning,
-    sqlcipher_static_value_message, static_sqlcipher_message, static_sqlcipher_problems,
-    windows_crypto_link_lines, windows_sqlcipher_blocked_message,
-    windows_static_sqlcipher_problems, SqlcipherGate, StaticSqlcipherEnv, SYSTEM_SQLCIPHER_OPT_OUT,
+    exclude_libs_link_arg, macos_crypto_link_lines, macos_sqlcipher_blocked_message,
+    macos_static_sqlcipher_problems, sqlcipher_blocked_message, sqlcipher_gate,
+    sqlcipher_opt_out_warning, sqlcipher_static_value_message, static_sqlcipher_message,
+    static_sqlcipher_problems, unsupported_target_message, windows_crypto_link_lines,
+    windows_sqlcipher_blocked_message, windows_static_sqlcipher_problems, SqlcipherGate,
+    StaticSqlcipherEnv, SYSTEM_SQLCIPHER_OPT_OUT,
 };
 use build_gate::{no_pane_host_message, require_pane_host};
 use build_gate::{old_ollama_copy_is_fatal, old_ollama_copy_warning, remove_old_ollama_copies};
@@ -717,17 +719,54 @@ fn any_other_static_value_fails_the_build() {
     }
 }
 
+/// items.id=700, decisions.id=995: macOS never links a system SQLCipher, and no
+/// other OS but Linux may fall back to one.
 #[test]
-fn macos_is_built_as_before() {
-    for profile in [Some("release"), Some("debug"), None] {
-        for static_env in [None, Some("1"), Some("anything")] {
-            assert_eq!(
-                sqlcipher_gate("macos", profile, static_env, None),
-                SqlcipherGate::System,
-                "{profile:?} {static_env:?}"
-            );
+fn macos_links_only_a_static_sqlcipher_in_every_profile_with_no_opt_out() {
+    for profile in PROFILES {
+        for opt_out in [None, Some("1")] {
+            for (static_env, wanted) in [
+                (None, SqlcipherGate::MacosNeedsStatic),
+                (Some("1"), SqlcipherGate::Static),
+                (Some("0"), SqlcipherGate::BadStaticValue),
+                (Some(""), SqlcipherGate::BadStaticValue),
+                (Some("anything"), SqlcipherGate::BadStaticValue),
+            ] {
+                assert_eq!(
+                    sqlcipher_gate("macos", profile, static_env, opt_out),
+                    wanted,
+                    "{profile:?} {static_env:?} {opt_out:?}"
+                );
+            }
         }
     }
+    let blocked = macos_sqlcipher_blocked_message();
+    for name in [
+        "SQLCIPHER_STATIC=1",
+        "SQLCIPHER_NO_PKG_CONFIG=1",
+        "OPENSSL_STATIC=1",
+        "build_sqlcipher.sh --static",
+        "no opt-out",
+        "Homebrew",
+    ] {
+        assert!(blocked.contains(name), "{name}");
+    }
+}
+
+#[test]
+fn no_target_but_linux_falls_back_to_the_system_sqlcipher() {
+    for target_os in ["freebsd", "android", "ios", "", "Linux", "MacOS"] {
+        for profile in PROFILES {
+            for static_env in [None, Some("1"), Some("0")] {
+                assert_eq!(
+                    sqlcipher_gate(target_os, profile, static_env, Some("1")),
+                    SqlcipherGate::UnsupportedTarget,
+                    "{target_os:?} {profile:?} {static_env:?}"
+                );
+            }
+        }
+    }
+    assert!(unsupported_target_message("freebsd").contains("freebsd"));
 }
 
 /// items.id=798, decisions.id=995: Windows never links a system SQLCipher.
@@ -1067,6 +1106,10 @@ fn build_rs_gates_sqlcipher_through_these_functions() {
         "SqlcipherGate::ReleaseBlocked => panic!(",
         "SqlcipherGate::BadStaticValue => panic!(",
         "SqlcipherGate::WindowsNeedsStatic => {",
+        "SqlcipherGate::MacosNeedsStatic => {",
+        "build_gate::macos_sqlcipher_blocked_message()",
+        "SqlcipherGate::UnsupportedTarget => {",
+        "build_gate::macos_static_sqlcipher_problems(env)",
         "build_gate::windows_sqlcipher_blocked_message()",
         "build_gate::windows_static_sqlcipher_problems(env)",
         "build_gate::windows_crypto_link_lines(&openssl_dir)",
@@ -1091,6 +1134,142 @@ fn build_rs_gates_sqlcipher_through_these_functions() {
     let hide = body.find("build_gate::exclude_libs_link_arg()").unwrap();
     let probe = body.find(".probe(\"sqlcipher\")").unwrap();
     assert!(static_arm < hide && hide < system_arm && system_arm < probe);
+}
+
+// -- items.id=700: the macOS prefix -----------------------------------------
+
+/// SQLCIPHER_LIB_DIR and OPENSSL_DIR/lib as build_sqlcipher.sh --static leaves them.
+fn macos_prefix(lib_files: &[&str], openssl_files: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+    std::fs::create_dir_all(dir.path().join("openssl/lib")).unwrap();
+    for file in lib_files {
+        std::fs::write(dir.path().join("lib").join(file), b"x").unwrap();
+    }
+    for file in openssl_files {
+        std::fs::write(dir.path().join("openssl/lib").join(file), b"x").unwrap();
+    }
+    dir
+}
+
+fn macos_problems(dir: &tempfile::TempDir, no_pkg_config: Option<&str>) -> Vec<String> {
+    let root = dir.path().to_str().unwrap();
+    let lib = format!("{root}/lib");
+    let openssl = format!("{root}/openssl");
+    macos_static_sqlcipher_problems(StaticSqlcipherEnv {
+        lib_dir: Some(&lib),
+        include_dir: Some(root),
+        openssl_dir: Some(&openssl),
+        openssl_static: Some("1"),
+        no_pkg_config,
+    })
+}
+
+#[test]
+fn a_macos_prefix_with_static_archives_only_is_accepted() {
+    let dir = macos_prefix(&["libsqlcipher.a"], &["libcrypto.a", "libssl.a"]);
+    assert_eq!(macos_problems(&dir, Some("1")), Vec::<String>::new());
+}
+
+#[test]
+fn a_macos_build_must_switch_pkg_config_off() {
+    // A Homebrew sqlcipher.pc could otherwise replace the checked folder.
+    let dir = macos_prefix(&["libsqlcipher.a"], &["libcrypto.a", "libssl.a"]);
+    for value in [None, Some(""), Some("0"), Some("true")] {
+        assert_eq!(
+            macos_problems(&dir, value),
+            ["SQLCIPHER_NO_PKG_CONFIG is not 1"],
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn a_macos_prefix_with_a_dylib_or_a_missing_archive_is_refused() {
+    let cases: [(&[&str], &[&str], &str); 6] = [
+        (&[], &["libcrypto.a", "libssl.a"], "holds no libsqlcipher.a"),
+        (
+            &["libsqlcipher.a", "libsqlcipher.dylib"],
+            &["libcrypto.a", "libssl.a"],
+            "libsqlcipher.dylib",
+        ),
+        (
+            &["libsqlcipher.a", "libsqlite3.0.dylib"],
+            &["libcrypto.a", "libssl.a"],
+            "libsqlite3.0.dylib",
+        ),
+        (&["libsqlcipher.a"], &["libssl.a"], "holds no libcrypto.a"),
+        (&["libsqlcipher.a"], &["libcrypto.a"], "holds no libssl.a"),
+        (
+            &["libsqlcipher.a"],
+            &["libcrypto.a", "libssl.a", "libcrypto.3.dylib"],
+            "libcrypto.3.dylib",
+        ),
+    ];
+    for (lib, openssl, wanted) in cases {
+        let dir = macos_prefix(lib, openssl);
+        let problems = macos_problems(&dir, Some("1"));
+        assert_eq!(problems.len(), 1, "{wanted}: {problems:?}");
+        assert!(problems[0].contains(wanted), "{wanted}: {problems:?}");
+    }
+}
+
+/// No crate links OpenSSL for a macOS target, so build.rs names the archive.
+#[test]
+fn macos_links_libcrypto_from_the_prefix_and_nothing_else() {
+    assert_eq!(
+        macos_crypto_link_lines("/p/openssl"),
+        [
+            "cargo:rustc-link-search=native=/p/openssl/lib",
+            "cargo:rustc-link-lib=static=crypto"
+        ]
+    );
+    let build_rs =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")).unwrap();
+    let call = build_rs
+        .find("build_gate::macos_crypto_link_lines(")
+        .unwrap();
+    let guard = build_rs[..call]
+        .rfind("if target_os == \"macos\" {")
+        .unwrap();
+    assert!(call - guard < 80, "only a macOS build emits them");
+}
+
+#[test]
+fn an_unset_macos_environment_names_every_variable() {
+    let all = macos_static_sqlcipher_problems(StaticSqlcipherEnv::default()).join("|");
+    for name in [
+        "SQLCIPHER_LIB_DIR",
+        "SQLCIPHER_INCLUDE_DIR",
+        "OPENSSL_DIR",
+        "OPENSSL_STATIC",
+        "SQLCIPHER_NO_PKG_CONFIG",
+    ] {
+        assert!(all.contains(name), "{name}");
+    }
+}
+
+/// Apple's linker has no --exclude-libs: build.rs emits it for Linux only, and
+/// emits nothing in its place for macOS until a measurement says what is needed.
+#[test]
+fn build_rs_hides_symbols_with_gnu_ld_on_linux_only() {
+    let build_rs =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")).unwrap();
+    let hide = build_rs
+        .find("println!(\"{}\", build_gate::exclude_libs_link_arg());")
+        .unwrap();
+    let guard = build_rs[..hide]
+        .rfind("if target_os == \"linux\" {")
+        .unwrap();
+    assert!(
+        hide - guard < 80,
+        "the argument must sit directly in the Linux guard"
+    );
+    assert!(
+        !build_rs.contains("load_hidden"),
+        "a guess, not a measurement"
+    );
+    assert_eq!(build_rs.matches("exclude_libs_link_arg()").count(), 1);
 }
 
 // -- items.id=706: no release without a Cloud Chat pane host ----------------
