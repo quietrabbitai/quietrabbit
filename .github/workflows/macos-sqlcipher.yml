@@ -1,0 +1,139 @@
+# The SQLCipher and OpenSSL recipe on macOS (items.id=700, decisions.id=995):
+# build the prefix with scripts/release/build_sqlcipher.sh --static on each
+# architecture, then MEASURE what a binary linked from it links and exports.
+# NOT a required check. It runs when the recipe, the checker or this file
+# changes. It builds and links the recipe's probe and throwaway libraries and
+# executables made from the probe's source, not the app (the macOS app build is the job
+# items.id=700 adds after this run has been read).
+#
+# THE MEASUREMENT IS NOT A GATE. check_macos_linkage.py --report prints every
+# forbidden symbol and its exit status is recorded, not enforced: the point of
+# this run is to learn what Apple's linker does with libsqlcipher.a and
+# libcrypto.a before any hiding option is chosen. The recipe step itself is a
+# gate (it fails on a bad hash or signature, a wrong architecture, a missing
+# FTS5 or encryption, a provider that is not the pinned OpenSSL, or a shared
+# SQLite or OpenSSL in the probe).
+name: macOS SQLCipher recipe
+
+on:
+  push:
+    # Branches only: a paths filter does not apply to a tag push.
+    branches: ['**']
+    paths:
+      - scripts/release/build_sqlcipher.sh
+      - scripts/release/openssl-release-key.asc
+      - scripts/release/check_macos_linkage.py
+      - .github/workflows/macos-sqlcipher.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-sqlcipher:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-26: arm64 (macos-latest); macos-26-intel: x64. Both labels read
+        # from actions/runner-images' README on 2026-12-19.
+        runner: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # What the recipe's portability rests on, as this runner has it.
+      - name: This runner
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          echo "--- bash on PATH: $(command -v bash)"
+          bash --version | head -1
+          make --version | head -1
+          cc --version | head -1
+          for tool in gpg shasum lipo otool nm perl curl; do
+            printf '%s: ' "$tool"
+            command -v "$tool" || echo "NOT FOUND"
+          done
+
+      # gpg is a tool the signature check runs, not a linked dependency. It is
+      # on the macos-26 images already (2.5.24 arm64, 2.5.21 Intel, per Duet's
+      # task 85), so nothing is installed here: a missing gpg fails the job, and
+      # the recipe refuses to continue without it as well.
+      - name: gpg is present
+        run: |
+          command -v gpg || { echo "::error::gpg is not on this runner"; exit 1; }
+          gpg --version | head -2
+
+      - name: Build SQLCipher and OpenSSL (static)
+        env:
+          QR_KEEP_PROBE_DIR: ${{ runner.temp }}/kept
+        run: scripts/release/build_sqlcipher.sh --static "$RUNNER_TEMP/sqlcipher"
+
+      - name: Self-test of the linkage check
+        run: python3 -I scripts/release/check_macos_linkage.py --self-test
+
+      # Everything below measures; nothing fails the job on a symbol. Each
+      # command's exit status is printed. The kept probe is the very binary the
+      # recipe checked. The others are built from the same source with the same
+      # flags: dylibs, to show what a library (as the app's cdylib is) would
+      # export, and executables. The two linker options are CANDIDATES being
+      # measured, adopted nowhere. -load_hidden and -hidden-l are not tried: both
+      # need an archive path, and SQLCipher reaches the app inside the
+      # libsqlite3-sys rlib (build_gate.rs says the same of GNU ld's flag).
+      # -no_exported_symbols may be rejected by the linker for an executable or
+      # for a dylib: that is recorded, not hidden.
+      - name: Measure what a binary linked from the prefix exports
+        run: |
+          prefix="$RUNNER_TEMP/sqlcipher"
+          kept="$RUNNER_TEMP/kept"
+          m="$RUNNER_TEMP/measure"
+          mkdir -p "$m"
+          ls -l "$kept" "$prefix/lib" "$prefix/openssl/lib"
+          cat "$prefix/build.env"
+          echo "=== the archives define these (so a count of 0 below means something)"
+          for archive in "$prefix/lib/libsqlcipher.a" "$prefix/openssl/lib/libcrypto.a"; do
+            echo "$archive: $(nm -gU "$archive" 2>/dev/null | grep -cE ' T _(sqlite3_|sqlcipher_|EVP_|OPENSSL_)') forbidden-named text symbols"
+          done
+          echo "=== minimum system version and architecture of the kept probe"
+          lipo -archs "$kept/probe"
+          otool -l "$kept/probe" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' || true
+
+          : >"$m/empty.list"
+          flags=(-mmacosx-version-min=14.0 -DSQLITE_HAS_CODEC -DQR_PINNED_OPENSSL "-I$prefix/include" "-I$prefix/openssl/include")
+          archives=("$prefix/lib/libsqlcipher.a" "$prefix/openssl/lib/libcrypto.a" -lpthread -lm)
+          built=()
+          # build <name> <extra cc options...>: a failure to link is recorded.
+          build() {
+            local name="$1"; shift
+            echo "--- cc $name: $*"
+            set +e
+            cc "${flags[@]}" "$@" -o "$m/$name" "$kept/probe.c" "${archives[@]}"
+            local status=$?
+            set -e
+            echo "cc $name exit status: $status"
+            if [ "$status" -eq 0 ]; then built+=("$m/$name"); fi
+          }
+          build libqr_default.dylib -dynamiclib
+          build libqr_empty_list.dylib -dynamiclib "-Wl,-exported_symbols_list,$m/empty.list"
+          build libqr_no_exported.dylib -dynamiclib -Wl,-no_exported_symbols
+          build qr_default_exe
+          build qr_empty_list_exe "-Wl,-exported_symbols_list,$m/empty.list"
+          build qr_no_exported_exe -Wl,-no_exported_symbols
+
+          for f in "$kept/probe" "${built[@]}"; do
+            echo "=================== $f"
+            set +e
+            python3 -I scripts/release/check_macos_linkage.py --report "$f"
+            echo "check_macos_linkage.py exit status: $?"
+            set -e
+            echo "--- nm -gU ($(nm -gU "$f" | wc -l) defined external symbols):"
+            nm -gU "$f"
+            # Does a binary that exports nothing still run?
+            case "$f" in
+              */qr_*_exe) set +e; (cd "$m" && "$f" 4.21.0 "OpenSSL 3.5.10 "); echo "run exit status: $?"; set -e ;;
+            esac
+          done
