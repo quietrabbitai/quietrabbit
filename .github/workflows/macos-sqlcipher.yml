@@ -1,0 +1,117 @@
+# The SQLCipher and OpenSSL recipe on macOS (items.id=700, decisions.id=995):
+# build the prefix with scripts/release/build_sqlcipher.sh --static on each
+# architecture, then MEASURE what a binary linked from it links and exports.
+# NOT a required check. It runs when the recipe, the checker or this file
+# changes. It builds and links the recipe's probe and two throwaway libraries
+# made from the probe's source, not the app (the macOS app build is the job
+# items.id=700 adds after this run has been read).
+#
+# THE MEASUREMENT IS NOT A GATE. check_macos_linkage.py --report prints every
+# forbidden symbol and its exit status is recorded, not enforced: the point of
+# this run is to learn what Apple's linker does with libsqlcipher.a and
+# libcrypto.a before any hiding option is chosen. The recipe step itself is a
+# gate (it fails on a bad hash or signature, a wrong architecture, a missing
+# FTS5 or encryption, a provider that is not the pinned OpenSSL, or a shared
+# SQLite or OpenSSL in the probe).
+name: macOS SQLCipher recipe
+
+on:
+  push:
+    # Branches only: a paths filter does not apply to a tag push.
+    branches: ['**']
+    paths:
+      - scripts/release/build_sqlcipher.sh
+      - scripts/release/openssl-release-key.asc
+      - scripts/release/check_macos_linkage.py
+      - .github/workflows/macos-sqlcipher.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-sqlcipher:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-26: arm64 (macos-latest); macos-26-intel: x64. Both labels read
+        # from actions/runner-images' README on 2026-12-19.
+        runner: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # What the recipe's portability rests on, as this runner has it.
+      - name: This runner
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          echo "--- bash on PATH: $(command -v bash)"
+          bash --version | head -1
+          make --version | head -1
+          cc --version | head -1
+          for tool in gpg shasum lipo otool nm perl curl; do
+            printf '%s: ' "$tool"
+            command -v "$tool" || echo "NOT FOUND"
+          done
+
+      # gpg is a tool the signature check runs, not a linked dependency. The
+      # recipe refuses to continue without it, so this cannot be skipped.
+      - name: Install gpg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          command -v gpg >/dev/null || brew install gnupg
+          gpg --version | head -2
+
+      - name: Build SQLCipher and OpenSSL (static)
+        env:
+          QR_KEEP_PROBE_DIR: ${{ runner.temp }}/kept
+        run: scripts/release/build_sqlcipher.sh --static "$RUNNER_TEMP/sqlcipher"
+
+      - name: Self-test of the linkage check
+        run: python3 -I scripts/release/check_macos_linkage.py --self-test
+
+      # Everything below measures; nothing fails the job on a symbol. Each
+      # command's exit status is printed. The kept probe is the very binary the
+      # recipe checked. The two dylibs are built from the same source with the
+      # same flags, to show what a library (as the app's cdylib is) would export.
+      - name: Measure what a binary linked from the prefix exports
+        run: |
+          prefix="$RUNNER_TEMP/sqlcipher"
+          kept="$RUNNER_TEMP/kept"
+          m="$RUNNER_TEMP/measure"
+          mkdir -p "$m"
+          ls -l "$kept" "$prefix/lib" "$prefix/openssl/lib"
+          cat "$prefix/build.env"
+          echo "=== the archives define these (so a count of 0 below means something)"
+          for archive in "$prefix/lib/libsqlcipher.a" "$prefix/openssl/lib/libcrypto.a"; do
+            echo "$archive: $(nm -gU "$archive" 2>/dev/null | grep -cE ' T _(sqlite3_|sqlcipher_|EVP_|OPENSSL_)') forbidden-named text symbols"
+          done
+          echo "=== minimum system version and architecture of the kept probe"
+          lipo -archs "$kept/probe"
+          otool -l "$kept/probe" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' || true
+
+          flags=(-DSQLITE_HAS_CODEC -DQR_PINNED_OPENSSL "-I$prefix/include" "-I$prefix/openssl/include")
+          archives=("$prefix/lib/libsqlcipher.a" "$prefix/openssl/lib/libcrypto.a" -lpthread -lm)
+          # A: a dylib, no option.
+          cc -dynamiclib -mmacosx-version-min=14.0 "${flags[@]}" -o "$m/libqr_default.dylib" "$kept/probe.c" "${archives[@]}"
+          # B: the same with the archives' symbols hidden. A CANDIDATE, measured
+          # here and not adopted anywhere.
+          cc -dynamiclib -mmacosx-version-min=14.0 "${flags[@]}" -o "$m/libqr_load_hidden.dylib" "$kept/probe.c" \
+            "-Wl,-load_hidden,$prefix/lib/libsqlcipher.a" "-Wl,-load_hidden,$prefix/openssl/lib/libcrypto.a" -lpthread -lm
+
+          for f in "$kept/probe" "$m/libqr_default.dylib" "$m/libqr_load_hidden.dylib"; do
+            echo "=================== $f"
+            set +e
+            python3 -I scripts/release/check_macos_linkage.py --report "$f"
+            echo "check_macos_linkage.py exit status: $?"
+            set -e
+            echo "--- nm -gU: $(nm -gU "$f" | wc -l) defined external symbols, first 40:"
+            nm -gU "$f" | head -40
+          done
