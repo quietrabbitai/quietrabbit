@@ -27,13 +27,8 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
 - Local-first: runs on the user's hardware by default; hosted and cloud tiers are opt-in
   (decisions.id=993)
 - No telemetry: QR never sends usage data anywhere
-- SQLCipher required: system libsqlcipher.so at /usr/lib/ on Garuda.
-  Linked via libsqlite3-sys feature flag. A plain SQLite takes PRAGMA key with
-  no error and writes plaintext, so persistence/sqlcipher_guard.rs FAILS CLOSED
-  (decisions.id=983): main.rs refuses to start unless PRAGMA cipher_version
-  answers, and that module alone builds key and rekey pragmas (keyed,
-  key_statements, rekey_statement), checking first; a scan test enforces it.
-  Order: check, key, cipher_compatibility, journal_mode.
+- SQLCipher required, and the app fails closed without it (decisions.id=983; detail in
+  .claude/rules/database.md).
   Never use sqlx::query!() macros — no static DATABASE_URL in many-small-encrypted-DB topology.
   CI and release builds use the pinned SQLCipher 4.21.0 (decisions.id=995). A development
   machine may be older (Garuda: 4.18.0), so SQL must run on both. CI is authoritative for
@@ -45,16 +40,8 @@ Still unclear after source and database: say so in the handoff ("Ending a Sessio
   shared.db (decisions.id=893, AUTH_MULTIUSER_ARCHITECTURE.md Section 4.0); if the
   optional OS-keychain convenience entry is ever enabled, Section 2.2 governs it
   and it is replaced at every rotation.
-- Tier vocabulary (decisions.id=811, 818): code and decisions say qr_local,
-  qr_hosted (the old Tier 1.5), cloud_anonymous (old Tier 2) and cloud_frontier
-  (old Tier 3); users see "Cloud Chat". qr_hosted = user opt-in to a hosted
-  provider running the same class of model as qr_local, for speed;
-  non-anonymous. Hosted providers are curated rows in the providers table with
-  disclosed attributes (training, retention, anonymity, jurisdiction, cost);
-  warn and allow, never block; no provider or model is named in code and none
-  is a default or silently routed to (decisions.id=872, 875). cloud_anonymous:
-  Duck.ai is the only entry (items.id=194; Brave Leo has no standalone launch
-  URL, so it is not currently possible -- src-tauri/schema/shared_001.sql).
+- Tier vocabulary: qr_local, qr_hosted, cloud_anonymous, cloud_frontier; users see "Cloud Chat"
+  (decisions.id=811, 818, 872, 875; full text in .claude/rules/naming.md).
 - Silent operator: personal context informs output, never narrated.
   Never "Since you mentioned..." or "Based on your preference..."
 - Human in the loop: all auto-improvements require explicit approval.
@@ -84,7 +71,7 @@ Key commands:
   git branch --show-current                            — verify branch (must show item-<id>)
   git log --oneline -10                                — commit verification
 
-The cargo commands above run from src-tauri/. CI (.github/workflows/tauri-ci.yml) splits the gate over parallel jobs: `lint` (fmt, deny, the Linux package table), `clippy`, `check` (the tests), `frontend` (items.id=787) and `package-scripts` (the .deb's scripts and AppArmor profile; linux-packaging rule file). A change is not verified until build, fmt, clippy, deny and plain test all pass locally. Build plus test alone has let both a compile break and a fmt failure reach unpushed main undetected (items.id=532).
+The cargo commands above run from src-tauri/. A change is not verified until build, fmt, clippy, deny and plain test all pass locally. Build plus test alone has let both a compile break and a fmt failure reach unpushed main undetected (items.id=532).
 
 Frontend gate (items.id=588): CI also runs a separate `frontend` job in
 tauri-ci.yml, in parallel with `check` (Node 24: npm ci, npx tsc -b, npm test,
@@ -134,8 +121,7 @@ other Focus is available from the gallery, default off (decisions.id=600, a
 Phase-1 output that Phase 5 re-applies, items.id=130). FOCUS_ROADMAP.md is
 superseded (tracked_files.id=43, tracker items.id=130): do not read its
 13-Focus R1 list as current.
-Built (app/core_artifacts/focuses/): writing-assistant, quick-ask,
-research-and-buy, role-assessment, qr-admin, api-chat. Tech Support is not built.
+Tech Support is not built.
 Wellness is post-R1 (wearable API required).
 Finance is deferred (bank API required).
 Do not build any Focus until Chat-PM directs the build session.
