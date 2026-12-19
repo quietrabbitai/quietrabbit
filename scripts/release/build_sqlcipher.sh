@@ -12,12 +12,19 @@
 #       lib/libsqlcipher.a compiled against it. No shared library of either.
 #       On Windows (Git Bash inside an MSVC x64 environment) the same pins give
 #       lib/sqlcipher.lib and openssl/lib/libcrypto.lib (items.id=1046).
+#       On macOS (items.id=700) the same pins give lib/libsqlcipher.a and
+#       openssl/lib/libcrypto.a for the architecture this runs on, with OpenSSL
+#       as the crypto provider (decisions.id=995 point 3), not CommonCrypto. One
+#       build per architecture: run it on an arm64 Mac and on an Intel Mac.
 #   build_sqlcipher.sh --print-openssl-version
 #       For scripts/release/check_openssl_current.py.
 #   build_sqlcipher.sh --verify-openssl <tarball> <signature>
 #       Only the two checks --static makes on the tarball: hash and signature.
 #   build_sqlcipher.sh --self-test-openssl-signature
 #       The signature check against keys made for the test. Needs gpg.
+#
+# QR_KEEP_PROBE_DIR=<directory> keeps the probe binary and probe.c there (not
+# Windows), for the CI job that measures what a macOS binary exports.
 #
 # Either build writes <prefix>/build.env: the KEY=VALUE lines a cargo build
 # needs to use it (append them to $GITHUB_ENV).
@@ -31,11 +38,16 @@
 # --static also perl, curl, gpg and readelf.
 # --static on Windows needs git, cl, lib, nmake and dumpbin, a Windows Perl,
 # curl and gpg, and fetches the pinned NASM. No --shared there.
+# --static on macOS needs the Xcode command line tools (cc, make, lipo), perl,
+# curl and gpg (not part of macOS: install it; the OpenSSL signature check stops
+# the build without it, and is never skipped). No --shared there. bash 4 or newer.
 set -euo pipefail
 
+WINDOWS=
+MACOS=
 case "$(uname -s)" in
 MINGW* | MSYS*) WINDOWS=1 ;;
-*) WINDOWS= ;;
+Darwin) MACOS=1 ;;
 esac
 
 # THE PIN for CI and release builds (decisions.id=995; 4.21.0 is SQLite 3.54.1).
@@ -98,6 +110,32 @@ OPENSSL_DIR_COMPILED=$OPENSSL_PREFIX/ssl
 OPENSSL_CONFIGURE=(no-shared no-module no-tests no-autoload-config no-engine
   "--prefix=$OPENSSL_PREFIX" "--openssldir=$OPENSSL_DIR_COMPILED" --libdir=lib)
 
+# -- macOS only (items.id=700) -----------------------------------------------
+# The oldest macOS the objects may need. Every object of this prefix and the app
+# are built for it: build.env hands it to cargo as MACOSX_DEPLOYMENT_TARGET, so
+# the linker finds no object built for a newer system. 14.0 is Jason's decision
+# (2026-12-19, to be recorded as decisions.id=1004): Ollama's GPU use on macOS
+# needs 14 (items.id=701). Nothing read so far needs more: Tauri's own default is
+# 10.13 and the CEF wrapper targets 12.0. Raising it reopens that decision.
+MACOS_MIN_VERSION=14.0
+# OpenSSL's own name for the build machine's architecture. Nothing is
+# cross-compiled; an architecture that is neither is refused.
+macos_openssl_target() {
+  case "$(uname -m)" in
+  arm64) echo darwin64-arm64-cc ;;
+  x86_64) echo darwin64-x86_64-cc ;;
+  *) die "unsupported macOS architecture '$(uname -m)'" ;;
+  esac
+}
+# Every archive named holds exactly this machine's architecture.
+macos_check_arch() {
+  local archive arch
+  for archive in "$@"; do
+    arch=$(lipo -archs "$archive") || die "lipo cannot read $archive"
+    [ "$arch" = "$(uname -m)" ] || die "$archive holds '$arch', not $(uname -m): one build per architecture"
+  done
+}
+
 # The flags mirror Debian's own sqlcipher packaging (debian/rules), so the
 # library exposes the symbols sqlx-sqlite links against (column metadata,
 # unlock notify), translated to this version's ./configure options.
@@ -150,6 +188,18 @@ die() {
   echo "error: $*" >&2
   exit 1
 }
+# One build per architecture, on that architecture (items.id=700).
+ncpus() {
+  if [ -n "$MACOS" ]; then sysctl -n hw.ncpu; else nproc; fi
+}
+# sha256_of <file>: macOS has shasum, not sha256sum.
+sha256_of() {
+  if command -v sha256sum >/dev/null; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
 usage() {
   die "usage: $0 --shared|--static <new or empty prefix directory> | --print-openssl-version |
        --verify-openssl <tarball> <signature> | --self-test-openssl-signature"
@@ -158,8 +208,8 @@ usage() {
 # --- Is this the pinned tarball, signed by the pinned key? -------------------
 
 verify_openssl_hash() {
-  echo "$OPENSSL_SHA256  $1" | sha256sum --check --status ||
-    die "the OpenSSL tarball's SHA-256 is $(sha256sum "$1" | cut -d' ' -f1), expected $OPENSSL_SHA256"
+  [ "$(sha256_of "$1")" = "$OPENSSL_SHA256" ] ||
+    die "the OpenSSL tarball's SHA-256 is $(sha256_of "$1"), expected $OPENSSL_SHA256"
 }
 
 # verify_signature <file> <signature> <public key file> <primary fingerprint>
@@ -295,7 +345,10 @@ case "${1:-}" in
   verify_signature "$2" "$3" "$OPENSSL_KEY_FILE" "$OPENSSL_KEY_FINGERPRINT" "$work"
   exit 0
   ;;
---shared) mode=shared ;;
+--shared)
+  [ -z "$MACOS" ] || die "only --static is built on macOS (decisions.id=995)"
+  mode=shared
+  ;;
 --static) mode=static ;;
 *) usage ;;
 esac
@@ -335,10 +388,14 @@ build_openssl() {
     build_openssl_windows
     return
   fi
+  local configure=("${OPENSSL_CONFIGURE[@]}")
+  # The target is named, not guessed: a shell under Rosetta would guess wrong.
+  [ -z "$MACOS" ] || configure=("$(macos_openssl_target)" "${configure[@]}"
+    "-mmacosx-version-min=$MACOS_MIN_VERSION")
   (
     cd "$work/openssl"
-    ./Configure "${OPENSSL_CONFIGURE[@]}"
-    make -j"$(nproc)" build_libs
+    ./Configure "${configure[@]}"
+    make -j"$(ncpus)" build_libs
     make install_dev DESTDIR="$stage"
   ) >"$work/openssl.log" 2>&1 || {
     tail -n 60 "$work/openssl.log" >&2
@@ -348,9 +405,11 @@ build_openssl() {
   cp -a "$stage$OPENSSL_PREFIX/include" "$stage$OPENSSL_PREFIX/lib" "$prefix/openssl/"
   [ -f "$prefix/openssl/lib/libcrypto.a" ] && [ -f "$prefix/openssl/lib/libssl.a" ] ||
     die "OpenSSL did not install libcrypto.a and libssl.a"
-  [ -z "$(find "$prefix/openssl" -name '*.so*')" ] || die "OpenSSL installed a shared library"
+  [ -z "$(find "$prefix/openssl" -name '*.so*' -o -name '*.dylib')" ] ||
+    die "OpenSSL installed a shared library"
   # Their prefix is the one that does not exist: nothing may use them.
   rm -rf "$prefix/openssl/lib/pkgconfig" "$prefix/openssl/lib/cmake"
+  [ -z "$MACOS" ] || macos_check_arch "$prefix/openssl/lib/libcrypto.a" "$prefix/openssl/lib/libssl.a"
   echo "OpenSSL $OPENSSL_VERSION ($OPENSSL_SHA256) built static"
 }
 
@@ -485,7 +544,7 @@ if [ -n "$WINDOWS" ]; then
 elif [ "$mode" = shared ]; then
   ./configure --prefix="$prefix" "${SQLCIPHER_CONFIGURE[@]}" \
     CFLAGS="$SQLCIPHER_CFLAGS" LDFLAGS="-lcrypto"
-  make -j"$(nproc)" install-dll install-headers install-pc
+  make -j"$(ncpus)" install-dll install-headers install-pc
   # build.rs asks pkg-config for "sqlcipher"; upstream installs only sqlite3.pc.
   sed -e 's/^Name: SQLite$/Name: SQLCipher/' \
     -e 's/^Description: SQL database engine$/Description: SQLCipher - SQL database engine with encryption/' \
@@ -496,16 +555,27 @@ LD_LIBRARY_PATH=$prefix/lib
 EOF
 else
   static_cflags="-I$prefix/openssl/include $SQLCIPHER_CFLAGS"
+  # SQLCipher takes OpenSSL unless SQLCIPHER_CRYPTO_CC names CommonCrypto
+  # (src/sqlcipher.c at v4.21.0); nothing here defines it, and the probe checks
+  # that cipher_provider_version names the pinned OpenSSL.
+  # Linux's order is unchanged: libdl is part of libSystem on macOS.
+  if [ -n "$MACOS" ]; then
+    static_cflags="$static_cflags -mmacosx-version-min=$MACOS_MIN_VERSION"
+    static_ldflags="-L$prefix/openssl/lib -lcrypto -lpthread"
+  else
+    static_ldflags="-L$prefix/openssl/lib -lcrypto -ldl -lpthread"
+  fi
   ./configure --prefix="$prefix" "${SQLCIPHER_CONFIGURE[@]}" --disable-shared \
-    CFLAGS="$static_cflags" LDFLAGS="-L$prefix/openssl/lib -lcrypto -ldl -lpthread"
+    CFLAGS="$static_cflags" LDFLAGS="$static_ldflags"
   # install-lib installs libsqlite3.a (main.mk); there is no pkg-config step,
   # because upstream's file would say -lsqlite3.
-  make -j"$(nproc)" install-lib install-headers
+  make -j"$(ncpus)" install-lib install-headers
   # SQLCipher's own name, so that it cannot be taken for a plain SQLite and a
   # plain SQLite cannot be taken for it.
   mv "$prefix/lib/libsqlite3.a" "$prefix/lib/libsqlcipher.a"
-  [ -z "$(find "$prefix" -name 'libsqlite3.*' -o -name 'libsqlcipher.so*')" ] ||
+  [ -z "$(find "$prefix" -name 'libsqlite3.*' -o -name 'libsqlcipher.so*' -o -name 'libsqlcipher*.dylib')" ] ||
     die "the static prefix holds a library that must not be there"
+  [ -z "$MACOS" ] || macos_check_arch "$prefix/lib/libsqlcipher.a"
 
   # SQLCipher was compiled against the pinned OpenSSL's headers, not the
   # system's. The same flags, preprocessing only, name every header read.
@@ -518,9 +588,24 @@ else
     die "SQLCipher read OpenSSL headers outside the pinned build: $(grep -v "^$prefix/" <<<"$headers" | head -3)"
   fi
 
-  # libcrypto is not listed: openssl-sys links it (OPENSSL_DIR below).
-  mkdir -p "$prefix/lib/pkgconfig"
-  cat >"$prefix/lib/pkgconfig/sqlcipher.pc" <<EOF
+  if [ -n "$MACOS" ]; then
+    # No sqlcipher.pc, and pkg-config is turned off, as on Windows: libsqlite3-sys
+    # asks it even when SQLCIPHER_LIB_DIR is set, and a Homebrew sqlcipher.pc
+    # would replace that folder. build.rs links libcrypto.a itself, because no
+    # crate in a macOS build does (build_gate::macos_crypto_link_lines).
+    cat >"$prefix/build.env" <<EOF
+SQLCIPHER_STATIC=1
+SQLCIPHER_LIB_DIR=$prefix/lib
+SQLCIPHER_INCLUDE_DIR=$prefix/include
+SQLCIPHER_NO_PKG_CONFIG=1
+OPENSSL_DIR=$prefix/openssl
+OPENSSL_STATIC=1
+MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN_VERSION
+EOF
+  else
+    # libcrypto is not listed: openssl-sys links it (OPENSSL_DIR below).
+    mkdir -p "$prefix/lib/pkgconfig"
+    cat >"$prefix/lib/pkgconfig/sqlcipher.pc" <<EOF
 prefix=$prefix
 libdir=\${prefix}/lib
 includedir=\${prefix}/include
@@ -531,7 +616,7 @@ Version: $(sed -n 's/^Version: //p' sqlite3.pc)
 Libs: -L\${libdir} -lsqlcipher
 Cflags: -I\${includedir}
 EOF
-  cat >"$prefix/build.env" <<EOF
+    cat >"$prefix/build.env" <<EOF
 SQLCIPHER_STATIC=1
 SQLCIPHER_LIB_DIR=$prefix/lib
 SQLCIPHER_INCLUDE_DIR=$prefix/include
@@ -539,6 +624,7 @@ PKG_CONFIG_PATH=$prefix/lib/pkgconfig
 OPENSSL_DIR=$prefix/openssl
 OPENSSL_STATIC=1
 EOF
+  fi
 fi
 
 # --- What was built encrypts, has FTS5 and is the pinned version -------------
@@ -563,7 +649,7 @@ static int first_value(void *seen, int n, char **values, char **names) {
   if (n == 1 && values[0]) snprintf(seen, 128, "%s", values[0]);
   return 0;
 }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 /* The bytes on disk are not a plain SQLite file, and a wrong key reads nothing. */
 static int encrypts_a_file(void) {
   sqlite3 *db;
@@ -585,7 +671,8 @@ static int encrypts_a_file(void) {
   sqlite3_close(db);
   return 1;
 }
-
+#endif
+#ifdef _WIN32
 /* The directory string holds `wanted`, whichever way its slashes lean. */
 static int under(int what, const char *wanted) {
   char seen[1024], *c;
@@ -685,6 +772,12 @@ int main(int argc, char **argv) {
     return 1;
   }
 #endif
+#ifdef __APPLE__
+  if (!encrypts_a_file()) {
+    fprintf(stderr, "probe: the file on disk is not encrypted as expected\n");
+    return 1;
+  }
+#endif
   sqlite3_close(db);
   printf("probe: SQLCipher %s with FTS5, crypto %s\n", version, provider);
   return 0;
@@ -735,17 +828,36 @@ elif [ "$mode" = shared ]; then
   cc -DSQLITE_HAS_CODEC -o "$work/probe" "$work/probe.c" $flags
   LD_LIBRARY_PATH="$prefix/lib" "$work/probe" "$SQLCIPHER_VERSION"
 else
+  probe_libs=(-lpthread -lm)
+  [ -n "$MACOS" ] || probe_libs=(-ldl "${probe_libs[@]}")
   cc -DSQLITE_HAS_CODEC -DQR_PINNED_OPENSSL -I"$prefix/include" -I"$prefix/openssl/include" \
     -o "$work/probe" "$work/probe.c" \
-    "$prefix/lib/libsqlcipher.a" "$prefix/openssl/lib/libcrypto.a" -ldl -lpthread -lm
+    "$prefix/lib/libsqlcipher.a" "$prefix/openssl/lib/libcrypto.a" "${probe_libs[@]}"
   # A config that makes SHA-256 unavailable if OpenSSL reads it (items.id=1048).
   printf 'openssl_conf = qr\n[qr]\nalg_section = a\n[a]\ndefault_properties = p\n[p]\ndefault_properties = fips=yes\n' \
     >"$work/fips.cnf"
   env -u LD_LIBRARY_PATH OPENSSL_CONF="$work/fips.cnf" "$work/probe" "$SQLCIPHER_VERSION" \
     "OpenSSL $OPENSSL_VERSION "
-  needed=$(LC_ALL=C readelf -d "$work/probe" | grep '(NEEDED)')
-  if grep -qE '\[lib(sqlite3|sqlcipher|ssl|crypto)[.]' <<<"$needed"; then
-    die "the static probe still needs a shared SQLite or OpenSSL: $needed"
+  if [ -n "$MACOS" ]; then
+    # otool -L: the file's own line, then one line per dylib it loads.
+    needed=$(otool -L "$work/probe" | tail -n +2)
+    echo "$needed"
+    grep -q 'libSystem' <<<"$needed" || die "otool listed no dependencies"
+    if grep -qE '/lib(sqlite3|sqlcipher|ssl|crypto)[^/ ]*[.]dylib' <<<"$needed"; then
+      die "the static probe still needs a shared SQLite or OpenSSL: $needed"
+    fi
+  else
+    needed=$(LC_ALL=C readelf -d "$work/probe" | grep '(NEEDED)')
+    if grep -qE '\[lib(sqlite3|sqlcipher|ssl|crypto)[.]' <<<"$needed"; then
+      die "the static probe still needs a shared SQLite or OpenSSL: $needed"
+    fi
   fi
+fi
+# QR_KEEP_PROBE_DIR=<directory>: keep what the probe was built from and as, so
+# that a CI job can measure the very binary this script just checked (the work
+# folder is deleted on exit). Not Windows. Nothing reads it in a release build.
+if [ -n "${QR_KEEP_PROBE_DIR:-}" ] && [ -z "$WINDOWS" ]; then
+  mkdir -p "$QR_KEEP_PROBE_DIR"
+  cp "$work/probe" "$work/probe.c" "$QR_KEEP_PROBE_DIR/"
 fi
 echo "SQLCipher $SQLCIPHER_VERSION ($SQLCIPHER_COMMIT) installed in $prefix ($mode)"
