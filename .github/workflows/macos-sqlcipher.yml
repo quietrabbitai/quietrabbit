@@ -2,8 +2,8 @@
 # build the prefix with scripts/release/build_sqlcipher.sh --static on each
 # architecture, then MEASURE what a binary linked from it links and exports.
 # NOT a required check. It runs when the recipe, the checker or this file
-# changes. It builds and links the recipe's probe and two throwaway libraries
-# made from the probe's source, not the app (the macOS app build is the job
+# changes. It builds and links the recipe's probe and throwaway libraries and
+# executables made from the probe's source, not the app (the macOS app build is the job
 # items.id=700 adds after this run has been read).
 #
 # THE MEASUREMENT IS NOT A GATE. check_macos_linkage.py --report prints every
@@ -59,14 +59,13 @@ jobs:
             command -v "$tool" || echo "NOT FOUND"
           done
 
-      # gpg is a tool the signature check runs, not a linked dependency. The
-      # recipe refuses to continue without it, so this cannot be skipped.
-      - name: Install gpg
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      # gpg is a tool the signature check runs, not a linked dependency. It is
+      # on the macos-26 images already (2.5.24 arm64, 2.5.21 Intel, per Duet's
+      # task 85), so nothing is installed here: a missing gpg fails the job, and
+      # the recipe refuses to continue without it as well.
+      - name: gpg is present
         run: |
-          command -v gpg >/dev/null || brew install gnupg
+          command -v gpg || { echo "::error::gpg is not on this runner"; exit 1; }
           gpg --version | head -2
 
       - name: Build SQLCipher and OpenSSL (static)
@@ -79,8 +78,14 @@ jobs:
 
       # Everything below measures; nothing fails the job on a symbol. Each
       # command's exit status is printed. The kept probe is the very binary the
-      # recipe checked. The two dylibs are built from the same source with the
-      # same flags, to show what a library (as the app's cdylib is) would export.
+      # recipe checked. The others are built from the same source with the same
+      # flags: dylibs, to show what a library (as the app's cdylib is) would
+      # export, and executables. The two linker options are CANDIDATES being
+      # measured, adopted nowhere. -load_hidden and -hidden-l are not tried: both
+      # need an archive path, and SQLCipher reaches the app inside the
+      # libsqlite3-sys rlib (build_gate.rs says the same of GNU ld's flag).
+      # -no_exported_symbols may be rejected by the linker for an executable or
+      # for a dylib: that is recorded, not hidden.
       - name: Measure what a binary linked from the prefix exports
         run: |
           prefix="$RUNNER_TEMP/sqlcipher"
@@ -97,21 +102,38 @@ jobs:
           lipo -archs "$kept/probe"
           otool -l "$kept/probe" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' || true
 
-          flags=(-DSQLITE_HAS_CODEC -DQR_PINNED_OPENSSL "-I$prefix/include" "-I$prefix/openssl/include")
+          : >"$m/empty.list"
+          flags=(-mmacosx-version-min=14.0 -DSQLITE_HAS_CODEC -DQR_PINNED_OPENSSL "-I$prefix/include" "-I$prefix/openssl/include")
           archives=("$prefix/lib/libsqlcipher.a" "$prefix/openssl/lib/libcrypto.a" -lpthread -lm)
-          # A: a dylib, no option.
-          cc -dynamiclib -mmacosx-version-min=14.0 "${flags[@]}" -o "$m/libqr_default.dylib" "$kept/probe.c" "${archives[@]}"
-          # B: the same with the archives' symbols hidden. A CANDIDATE, measured
-          # here and not adopted anywhere.
-          cc -dynamiclib -mmacosx-version-min=14.0 "${flags[@]}" -o "$m/libqr_load_hidden.dylib" "$kept/probe.c" \
-            "-Wl,-load_hidden,$prefix/lib/libsqlcipher.a" "-Wl,-load_hidden,$prefix/openssl/lib/libcrypto.a" -lpthread -lm
+          built=()
+          # build <name> <extra cc options...>: a failure to link is recorded.
+          build() {
+            local name="$1"; shift
+            echo "--- cc $name: $*"
+            set +e
+            cc "${flags[@]}" "$@" -o "$m/$name" "$kept/probe.c" "${archives[@]}"
+            local status=$?
+            set -e
+            echo "cc $name exit status: $status"
+            if [ "$status" -eq 0 ]; then built+=("$m/$name"); fi
+          }
+          build libqr_default.dylib -dynamiclib
+          build libqr_empty_list.dylib -dynamiclib "-Wl,-exported_symbols_list,$m/empty.list"
+          build libqr_no_exported.dylib -dynamiclib -Wl,-no_exported_symbols
+          build qr_default_exe
+          build qr_empty_list_exe "-Wl,-exported_symbols_list,$m/empty.list"
+          build qr_no_exported_exe -Wl,-no_exported_symbols
 
-          for f in "$kept/probe" "$m/libqr_default.dylib" "$m/libqr_load_hidden.dylib"; do
+          for f in "$kept/probe" "${built[@]}"; do
             echo "=================== $f"
             set +e
             python3 -I scripts/release/check_macos_linkage.py --report "$f"
             echo "check_macos_linkage.py exit status: $?"
             set -e
-            echo "--- nm -gU: $(nm -gU "$f" | wc -l) defined external symbols, first 40:"
-            nm -gU "$f" | head -40
+            echo "--- nm -gU ($(nm -gU "$f" | wc -l) defined external symbols):"
+            nm -gU "$f"
+            # Does a binary that exports nothing still run?
+            case "$f" in
+              */qr_*_exe) set +e; (cd "$m" && "$f" 4.21.0 "OpenSSL 3.5.10 "); echo "run exit status: $?"; set -e ;;
+            esac
           done
