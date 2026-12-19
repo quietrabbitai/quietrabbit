@@ -769,7 +769,7 @@ pub async fn list_active_providers(
 /// ceiling's anonymity rule (items.id=692) applies only to QR's own hosted API
 /// calls (conductor::provider_selection) -- so non-anonymous providers
 /// (claude, chatgpt, ...) stay visible here at every ceiling.
-fn is_rail_visible(p: &provider_store::Provider) -> bool {
+pub(crate) fn is_rail_visible(p: &provider_store::Provider) -> bool {
     matches!(
         p.provider_type.as_str(),
         "split_screen_web" | "external_service"
