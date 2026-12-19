@@ -137,3 +137,34 @@
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* items.id=952: the privacy level. Text marks only, no new colour. */
+.device-library__level-mark {
+  font-size: 12px;
+  font-style: italic;
+}
+
+.device-library__kept-out {
+  font-size: 12px;
+  font-style: italic;
+}
+
+.device-library__levels {
+  border: none;
+  margin: 0;
+  padding: 0;
+}
+
+.device-library__level {
+  display: block;
+  margin: 4px 0;
+}
+
+.device-library__level-label {
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.device-library__level-effect {
+  font-size: 13px;
+}

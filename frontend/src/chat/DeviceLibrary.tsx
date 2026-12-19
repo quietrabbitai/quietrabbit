@@ -14,7 +14,17 @@
 //                 confirms, and only then is it deleted
 //
 // Devices are named by their E- handle everywhere; no internal id is shown or
-// sent. NOT here: archiving, adding a device by hand, any visibility control.
+// sent. NOT here: archiving, adding a device by hand.
+//
+// SHARING THIS DEVICE'S DETAILS (items.id=952, decisions.id=964): a three-way choice
+// on the sheet (Normal, Sensitive, Private), each with its one-line effect, saying it
+// applies to future requests and that a paused request will need to be started
+// again. The list row says Sensitive or Private in text (no new colour). The sheet
+// marks a fact "Kept out" only from the backend's kept_out flag, which follows the
+// catalogue's sensitivity tag: this screen holds no list of fields. The level
+// changes only what goes to an outside service: the device stays listed and
+// editable here. Wording from the item record, PLACEHOLDER for Chat-BRAND where
+// marked in en.json review.
 //
 // THE DELETE CONFIRMATION SAYS PLAINLY what it deletes: what QuietRabbit recorded
 // about the device (its facts, tickets and configuration changes). It does NOT say
@@ -24,6 +34,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
+import type { DevicePrivacyLevel } from '../bindings'
 import { isRetryable } from './deviceLibraryRules'
 import { useDeviceLibrary, type DeviceActionError } from './useDeviceLibrary'
 import './DeviceLibrary.css'
@@ -49,12 +60,45 @@ function errorText(t: TFunction, error: DeviceActionError): string {
     case 'invalid_value':
       return t('navShell.chat.devices.error.invalidValue')
     case 'runs_running':
-      return t('navShell.chat.devices.error.runsRunning')
+      return error.action === 'level'
+        ? t('navShell.chat.devices.error.runsRunningLevel')
+        : t('navShell.chat.devices.error.runsRunning')
     case 'unavailable':
       return t('navShell.chat.devices.error.unavailable')
     case 'other':
       return t('navShell.chat.devices.error.other', { message: sharedErrorText(t, error.message) })
   }
+}
+
+/** items.id=952: the three levels, least strict first. */
+const LEVELS: DevicePrivacyLevel[] = ['normal', 'sensitive', 'private']
+
+/** A level's name and its one-line effect. */
+function levelCopy(t: TFunction, level: DevicePrivacyLevel): { label: string; effect: string } {
+  switch (level) {
+    case 'normal':
+      return {
+        label: t('navShell.chat.devices.level.normal'),
+        effect: t('navShell.chat.devices.level.normalEffect'),
+      }
+    case 'sensitive':
+      return {
+        label: t('navShell.chat.devices.level.sensitive'),
+        effect: t('navShell.chat.devices.level.sensitiveEffect'),
+      }
+    case 'private':
+      return {
+        label: t('navShell.chat.devices.level.private'),
+        effect: t('navShell.chat.devices.level.privateEffect'),
+      }
+  }
+}
+
+/** The list row's text mark for a level other than Normal. */
+function levelMark(t: TFunction, level: DevicePrivacyLevel): string | null {
+  if (level === 'sensitive') return t('navShell.chat.devices.level.markSensitive')
+  if (level === 'private') return t('navShell.chat.devices.level.markPrivate')
+  return null
 }
 
 export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProps) {
@@ -120,6 +164,9 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                     <span className="device-library__name">{d.display_name}</span>
                     {d.subject_class && (
                       <span className="device-library__kind">{d.subject_class}</span>
+                    )}
+                    {levelMark(t, d.privacy_level) && (
+                      <span className="device-library__level-mark">{levelMark(t, d.privacy_level)}</span>
                     )}
                     <span className="device-library__counts">
                       {t('navShell.chat.devices.counts', {
@@ -225,6 +272,11 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                     ) : (
                       <>
                         <span className="device-library__fact-value">{f.value}</span>
+                        {f.kept_out && (
+                          <span className="device-library__kept-out">
+                            {t('navShell.chat.devices.keptOut')}
+                          </span>
+                        )}
                         <button
                           type="button"
                           disabled={lib.busy}
@@ -291,6 +343,26 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                   </button>
                 </form>
               )}
+
+              <h5 className="device-library__section">{t('navShell.chat.devices.level.heading')}</h5>
+              <fieldset className="device-library__levels" disabled={lib.busy}>
+                <legend className="device-library__label">{t('navShell.chat.devices.level.legend')}</legend>
+                {LEVELS.map((level) => (
+                  <label key={level} className="device-library__level">
+                    <input
+                      type="radio"
+                      name="device-library-level"
+                      value={level}
+                      checked={sheet.device.privacy_level === level}
+                      onChange={() => void lib.setLevel(level)}
+                    />
+                    <span className="device-library__level-label">{levelCopy(t, level).label}</span>
+                    <span className="device-library__level-effect">{levelCopy(t, level).effect}</span>
+                  </label>
+                ))}
+                <p className="device-library__note">{t('navShell.chat.devices.level.future')}</p>
+                <p className="device-library__note">{t('navShell.chat.devices.level.paused')}</p>
+              </fieldset>
 
               <h5 className="device-library__section">{t('navShell.chat.devices.casesHeading')}</h5>
               {sheet.cases.length === 0 && (

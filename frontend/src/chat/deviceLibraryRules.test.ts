@@ -62,17 +62,15 @@ for (const file of screenFiles) {
   assert.ok(!/entity_?id|entityId|entity-id/i.test(src), `${file} names an internal id`)
 }
 
-// Not in R1: archiving, adding a device by hand, any visibility control.
+// Not in R1: archiving, adding a device by hand. The privacy level (items.id=952)
+// is set only as a level through the one command: the screen never names a flag.
 for (const file of screenFiles) {
   const src = code(file)
-  for (const forbidden of [
-    /archive/i,
-    /createDevice|create_device|newDevice/i,
-    /redact/i,
-    /hide_from_shared|hideFromShared|visibility/i,
-  ]) {
+  for (const forbidden of [/archive/i, /createDevice|create_device|newDevice/i, /redact/i, /hide_from_shared|hideFromShared/i]) {
     assert.ok(!forbidden.test(src), `${file} has ${forbidden}`)
   }
+  const visibility = (src.match(/visibility/gi) ?? []).length
+  assert.equal(visibility, file === 'deviceLibraryApi.ts' ? 1 : 0, `${file}: visibility only in the one command call`)
 }
 
 // Every simulated call is behind the literal import.meta.env.DEV (so the fake can
@@ -81,11 +79,11 @@ for (const file of screenFiles) {
   const api = code('deviceLibraryApi.ts')
   const calls = api.match(/devSimulatedDeviceLibrary\(\)/g) ?? []
   const guards = api.match(/if \(import\.meta\.env\.DEV\) \{/g) ?? []
-  assert.equal(calls.length, 8)
+  assert.equal(calls.length, 9)
   assert.equal(guards.length, calls.length, 'each simulated call sits in an import.meta.env.DEV block')
   const bindings = fs.readFileSync(path.join(srcDir, 'bindings.ts'), 'utf8')
   const used = [...api.matchAll(/commands\.(\w+)\(/g)].map((m) => m[1])
-  assert.equal(new Set(used).size, 8)
+  assert.equal(new Set(used).size, 9)
   for (const name of used) assert.ok(bindings.includes(`${name}: (`), `commands.${name} is not in the bindings`)
 }
 // The fake is imported by the API module and its own test only (this test names it
@@ -190,6 +188,34 @@ for (const key of [`${chat}.devices.error.runsRunning`, `${chat}.collectionConse
 // Every error kind has copy.
 for (const k of ['notFound', 'nameInUse', 'invalidName', 'unknownField', 'invalidValue', 'runsRunning', 'unavailable', 'other']) {
   assert.ok(at(`${chat}.devices.error.${k}`).length > 0, k)
+}
+
+
+// -- items.id=952: the privacy level on the device screen ------------------------------
+{
+  const screen = code('DeviceLibrary.tsx')
+  // F9: "Kept out" is marked from the payload's kept_out flag only, never from a list
+  // of fields the screen keeps (no catalogue field name appears in the screen).
+  assert.ok(screen.includes('f.kept_out &&'), 'the mark follows kept_out')
+  for (const field of ['serial_number', 'purchase_date', 'retailer', 'access_location', 'isp_context', 'warranty']) {
+    assert.ok(!screen.includes(field), `the screen names the field ${field}`)
+  }
+  // F10: the level section says it applies to future requests and that a paused
+  // request restarts, and offers exactly the three levels.
+  assert.equal(at('navShell.chat.devices.level.future'), 'Applies to future requests.')
+  assert.match(at('navShell.chat.devices.level.paused'), /paused request will need to be started again/)
+  assert.ok(screen.includes("'navShell.chat.devices.level.future'"))
+  assert.ok(screen.includes("'navShell.chat.devices.level.paused'"))
+  assert.ok(screen.includes("const LEVELS: DevicePrivacyLevel[] = ['normal', 'sensitive', 'private']"))
+  assert.equal(at('navShell.chat.devices.level.privateEffect'), 'Keeps this device out of every outside request.')
+  assert.equal(at('navShell.chat.devices.level.sensitiveEffect'), 'Keeps the name and personal details out.')
+  // A refused level change says the setting was not changed, not that nothing was deleted.
+  assert.match(at('navShell.chat.devices.error.runsRunningLevel'), /not changed/)
+  // F11: the list-row mark and the kept-out mark add no colour.
+  const css = read('DeviceLibrary.css')
+  const block = css.slice(css.indexOf('/* items.id=952'))
+  assert.ok(block.length > 0)
+  assert.ok(!/color|#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i.test(block), 'no new colour in the level styles')
 }
 
 console.log('deviceLibraryRules.test.ts: all assertions passed')

@@ -4,7 +4,7 @@
 // deviceLibraryApi (the real commands or the dev fake) and every device is named
 // by its handle.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { DevicePurgeSummary, DeviceSheet, DeviceSummary } from '../bindings'
+import type { DevicePrivacyLevel, DevicePurgeSummary, DeviceSheet, DeviceSummary } from '../bindings'
 import {
   listDevices,
   previewPurge,
@@ -13,12 +13,16 @@ import {
   removeDeviceFact,
   renameOneDevice,
   saveDeviceFact,
+  setDeviceLevel,
 } from './deviceLibraryApi'
 import { deviceErrorKind, type DeviceErrorKind } from './deviceLibraryRules'
 
 export interface DeviceActionError {
   kind: DeviceErrorKind
   message: string
+  /** items.id=952: which action failed, when the copy depends on it (a refused level
+   *  change changed nothing, a refused purge deleted nothing). */
+  action?: 'level'
 }
 
 export type PurgeStage =
@@ -46,6 +50,8 @@ export interface DeviceLibraryController {
   rename: (newName: string) => Promise<boolean>
   saveFact: (field: string, value: string) => Promise<boolean>
   clearFact: (field: string) => Promise<void>
+  /** items.id=952: set the open device's privacy level. */
+  setLevel: (level: DevicePrivacyLevel) => Promise<boolean>
   beginPurge: () => Promise<void>
   cancelPurge: () => void
   confirmPurge: () => Promise<void>
@@ -186,6 +192,25 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
     [selected, personaId, focusId, loadSheet, fail],
   )
 
+  // items.id=952: a stricter level may be refused because a chat is still going;
+  // nothing changed then, and the sheet keeps the old level.
+  const setLevel = useCallback(
+    async (level: DevicePrivacyLevel) => {
+      if (!selected) return false
+      setBusy(true)
+      setActionError(null)
+      const r = await setDeviceLevel(personaId, focusId, selected, level)
+      setBusy(false)
+      if (r.status === 'error') {
+        setActionError({ kind: deviceErrorKind(r.error), message: r.error, action: 'level' })
+        return false
+      }
+      await loadSheet(selected)
+      return true
+    },
+    [selected, personaId, focusId, loadSheet],
+  )
+
   // Step one of a purge: ask the backend what it would remove, then show it.
   const beginPurge = useCallback(async () => {
     if (!selected) return
@@ -243,6 +268,7 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
     rename,
     saveFact,
     clearFact,
+    setLevel,
     beginPurge,
     cancelPurge,
     confirmPurge,

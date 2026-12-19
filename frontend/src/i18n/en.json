@@ -515,6 +515,21 @@
         "tryAgain": "Try again",
         "deleting": "Deleting…",
         "purged": "Deleted: {{facts}} facts, {{cases}} tickets and {{changes}} configuration changes.",
+        "keptOut": "Kept out",
+        "level": {
+          "heading": "Sharing this device's details",
+          "legend": "When a request goes to a service outside your device",
+          "normal": "Normal",
+          "normalEffect": "The review asks you before personal details go out.",
+          "sensitive": "Sensitive",
+          "sensitiveEffect": "Keeps the name and personal details out.",
+          "private": "Private",
+          "privateEffect": "Keeps this device out of every outside request.",
+          "future": "Applies to future requests.",
+          "paused": "A paused request will need to be started again after a change.",
+          "markSensitive": "Sensitive",
+          "markPrivate": "Private"
+        },
         "error": {
           "notFound": "That device is no longer there.",
           "nameInUse": "Another device already has that name.",
@@ -522,6 +537,7 @@
           "unknownField": "That kind of information can't be saved.",
           "invalidValue": "That value can't be saved. Check its length and that it is on one line.",
           "runsRunning": "A Tech Support chat is still going, so nothing was deleted. Wait a moment and try again.",
+          "runsRunningLevel": "A Tech Support chat is still going, so the setting was not changed. Wait a moment and try again.",
           "unavailable": "Devices can't be shown right now.",
           "other": "Something went wrong ({{message}}). Try again."
         }
@@ -811,7 +827,7 @@
     "rememberForPersona": "Remember this decision",
     "releaseNotAvailable": "Not available for this detail",
     "rememberReleaseNotAvailable": "A release of this detail is asked for each time",
-    "editContainsOriginal": "This still contains the original, so it will be removed",
+    "editContainsOriginal": "This still includes the original detail, so it will be kept private instead.",
     "appearsTimes": "Appears {{count}} times",
     "oneAnswerCoversAll": "One answer covers all of them."
   },
@@ -1024,12 +1040,12 @@
       "privacy_filter_unavailable": "The privacy check isn't available right now, so this can't leave your computer.",
       "blocked": "The privacy check couldn't finish.",
       "refused": "You chose not to send this, so it was stopped.",
-      "too_long": "This request is too long for the privacy check, so it was not sent. Shorten it and try again."
+      "too_long": "This request is longer than the privacy check can review, so nothing was sent. Try again with less text."
     }
   },
   "promotion": {
     "stop": {
-      "sensitive_blocked": "This step's result contains sensitive information that can't be passed to a service outside your device, so the run stopped here. Nothing was sent."
+      "sensitive_blocked": "This result is too sensitive to send outside your device, so the run stopped here. Nothing was sent."
     }
   },
   "runStop": {

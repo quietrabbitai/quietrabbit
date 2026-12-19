@@ -5,6 +5,7 @@
 import {
   commands,
   type DeviceFact,
+  type DevicePrivacyLevel,
   type DevicePurgeSummary,
   type DeviceSheet,
   type DeviceSummary,
@@ -103,4 +104,18 @@ export function removeDeviceFact(
     if (sim) return Promise.resolve(sim.clearFact(device, field))
   }
   return commands.clearDeviceFact(personaId, focusId, device, field)
+}
+
+/** items.id=952: the device's privacy level for future outside requests. */
+export function setDeviceLevel(
+  personaId: string,
+  focusId: string,
+  device: string,
+  level: DevicePrivacyLevel,
+): Promise<DeviceResult<DeviceSummary>> {
+  if (import.meta.env.DEV) {
+    const sim = devSimulatedDeviceLibrary()
+    if (sim) return Promise.resolve(sim.setLevel(device, level))
+  }
+  return commands.setDeviceVisibility(personaId, focusId, device, level)
 }
