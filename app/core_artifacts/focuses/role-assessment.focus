@@ -37,16 +37,22 @@ brief:
     context, research market salary for the role without relying on the user's
     stated range, and produce a clear disposition: apply, reach out first, or
     skip — with specific reasoning for each.
+  # items.id=674: each constraint is in the words of the step prompt that carries
+  # it, or listed under inert_ok with the reason no prompt carries it
+  # (tests/focus_files.rs checks this). The brief stays inert at runtime.
   constraints:
     - Do not fabricate job details not present in the job description
-    - Salary research must use market data only — no user salary range is
-      available and none should be assumed or invented
-    - Resume exists as a Library asset and is noted as context but its
-      contents are not available in this session — do not reference specific
-      resume content
-    - Disposition must always include specific reasoning, not a generic
-      recommendation
+    - No salary preference from the user is available — produce general
+      market-rate data only
+    - The user has a resume on file in their Library. Its contents are not
+      available in this session
+    - Produce a clear disposition with specific reasoning
     - Cover letter and resume tailoring are out of scope for this Focus
+  inert_ok:
+    - constraint: Cover letter and resume tailoring are out of scope for this Focus
+      reason: >
+        A scope note for whoever edits this Focus: no step writes a cover letter
+        or tailors a resume, so there is nothing for a prompt to refuse.
 
 steps:
   jd_intake:

@@ -28,9 +28,11 @@ suggest_in_focuses:
 brief:
   intent: >
     Produce a useful first draft from a short user request.
+  # items.id=674: each constraint is in the words of the step prompt that carries
+  # it (tests/focus_files.rs checks this). The brief stays inert at runtime.
   constraints:
     - Keep the response focused on the request
-    - Avoid unnecessary preamble
+    - Do not add unnecessary preamble
 
 steps:
   draft:

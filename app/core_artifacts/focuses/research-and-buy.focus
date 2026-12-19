@@ -24,9 +24,11 @@ brief:
   intent: >
     Help the user define what they need, research available options,
     and arrive at a clear recommendation with reasoning.
+  # items.id=674: each constraint is in the words of the step prompt that carries
+  # it (tests/focus_files.rs checks this). The brief stays inert at runtime.
   constraints:
-    - Never recommend a specific retailer unless the user explicitly asks
-    - Always surface trade-offs, not just a single top pick
+    - Do not recommend a specific retailer
+    - Then explain the situations where each alternative would be a better choice
     - Do not fabricate product specifications or prices
 
 steps:
