@@ -1449,6 +1449,10 @@ mod tests {
     const MAIN_TASKS: &[(&str, &str)] = &[
         ("ollama_detection", "no database"),
         (
+            "local_model_reconcile",
+            "shared.db only (the local models' installed flags, items.id=598); no account store, so no lease",
+        ),
+        (
             "group_persona_sync_sweep",
             "takes a Sweep lease for the tick; the persona-share sweeps take their own",
         ),

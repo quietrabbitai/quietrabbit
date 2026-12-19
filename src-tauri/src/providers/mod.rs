@@ -6,6 +6,7 @@ pub mod evaluation;
 pub mod hosted_call;
 pub mod hosted_client;
 pub mod hosted_stream;
+pub mod local_model_reconcile;
 #[cfg(test)]
 pub(crate) mod loopback_test_server;
 #[cfg(test)]
