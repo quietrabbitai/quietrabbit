@@ -29,10 +29,16 @@
 // marks Ready can still be stopped there, and the run then parks with the spend
 // gate's own code, as for any hosted step.
 //
-// COST TIER. A known price of exactly zero is Free, any other known price is
-// Metered. PlanIncluded is never produced here: nothing records which plan a user
-// holds (providers.plan_inclusion lists plans that include API use, not whether the
-// user has one), so a hosted model is never treated as already paid for.
+// COST TIER. A known price of exactly zero is Free. Otherwise a provider is
+// PlanIncluded when the user's ACCOUNT-WIDE plan_key there is in its plan_inclusion
+// (providers::plan_inclusion, the one rule the recommender uses too, items.id=926), and
+// Metered when it is not. PlanIncluded changes the resolver's ordering and the label
+// only: its estimate is the same list-price worst case as Metered, because a plan is a
+// dollar allowance whose remainder nothing reads, and the plan ceiling, the spend gate,
+// caps and the ledger all count list price (items.id=710). It is never "already paid
+// for". The plan keys are read from the same encrypted spend store as the consents; a
+// failed read gives no plan keys, so a provider fails to Metered, never to
+// PlanIncluded. No shipped provider lists a plan yet and no command sets a plan_key.
 //
 // DOCUMENT PROFILE. The run's selected document type is read from the pass's seeds
 // under DOCUMENT_TYPE_NAME and mapped to its shipped profile
@@ -59,7 +65,9 @@ use crate::persistence::integration_keys_store::{self, QR_HOSTED_KEY_TYPE};
 use crate::persistence::model_capability_store::list_capabilities;
 use crate::persistence::provider_spend_store as spend_store;
 use crate::persistence::provider_store::{self, ModelStatus, ProviderModel};
+use crate::persistence::user_provider_preference_store::list_preferences_for_user;
 use crate::providers::curated_models::is_curated_local_model_tag;
+use crate::providers::plan_inclusion::{account_plan_keys, plan_includes};
 use crate::spend::disclosure::attributes_hash;
 use crate::spend::estimate::worst_case;
 use crate::spend::price::{resolve_price, PriceQuote};
@@ -226,7 +234,22 @@ async fn gather_hosted(input: &GatherInput<'_>, out: &mut Gathered) {
         }
     };
 
+    // The user's plan at each provider (account-wide rows only), read once on the same
+    // connection. Any failure: no plan keys, so nothing is PlanIncluded.
+    let plan_keys = match spend.as_mut() {
+        Some(conn) => match list_preferences_for_user(conn, input.user_id).await {
+            Ok(rows) => account_plan_keys(rows),
+            Err(e) => {
+                log::warn!("model resolver: plan keys unreadable: {e}");
+                Default::default()
+            }
+        },
+        None => Default::default(),
+    };
+
     for provider in permitted {
+        let plan_included =
+            plan_includes(&provider, plan_keys.get(&provider.id).map(String::as_str));
         let models = match provider_store::list_models_for_provider(input.pool, &provider.id).await
         {
             Ok(m) => m,
@@ -299,20 +322,27 @@ async fn gather_hosted(input: &GatherInput<'_>, out: &mut Gathered) {
             let out_tokens = input
                 .est_output_tokens
                 .or_else(|| row_output_limit(&model).and_then(|v| u32::try_from(v).ok()));
+            // A plan never lowers the estimate (see COST TIER above): only the tier word
+            // differs between a plan-included and a metered model.
+            let paid_tier = if plan_included {
+                CostTier::PlanIncluded
+            } else {
+                CostTier::Metered
+            };
             let (cost_tier, est_cost_micros) = match (&quote, out_tokens) {
                 (PriceQuote::Known(price), _) if price.is_free() => (CostTier::Free, 0),
                 (PriceQuote::Known(price), Some(out)) => {
                     let e = worst_case(price, u64::from(input.est_input_tokens), u64::from(out));
                     (
-                        CostTier::Metered,
+                        paid_tier,
                         u64::try_from(e.worst_case_micros).unwrap_or(u64::MAX),
                     )
                 }
                 // A priced model with no output limit anywhere has no estimate: the
                 // call would fail closed, so it is not offered a figure it cannot honour.
-                (PriceQuote::Known(_), None) => (CostTier::Metered, u64::MAX),
+                (PriceQuote::Known(_), None) => (paid_tier, u64::MAX),
                 // Not Ready anyway: the tier only orders the options list.
-                (PriceQuote::Unknown, _) => (CostTier::Metered, u64::MAX),
+                (PriceQuote::Unknown, _) => (paid_tier, u64::MAX),
             };
             out.candidates.push(Candidate {
                 subject: CapabilitySubject::Hosted,

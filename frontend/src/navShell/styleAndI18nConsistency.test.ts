@@ -65,6 +65,7 @@ const PRE_EXISTING_ORPHAN_KEYS: string[] = [
   'resolver.stop.too_weak', // items.id=896: the backend parks a model-block step with this code; the screen that shows it is items.id=902 or 904
   'resolver.stop.no_candidate', // same
   'plan.stop.exceeded', // items.id=901: the backend parks a model-block step beyond the approved plan with this code; the screen that shows it is items.id=902 or 904
+  'plan.cost.plan_note', // items.id=926: the note a plan-included cost carries (cost wording ruling 2026-12-18); the screen that shows it is items.id=904
   'plan.error.persona_not_found', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
   'plan.error.invalid_focus_id', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904
   'plan.error.invalid_context_key', // items.id=901 stage 8: the codes of the run plan commands; the screen that shows them is items.id=902 or 904

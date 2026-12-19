@@ -907,6 +907,9 @@
     "stop": {
       "exceeded": "This step would go beyond what you approved for this run, so nothing was sent."
     },
+    "cost": {
+      "plan_note": "This is an estimate at the provider's list price. Your plan with this provider may cover some or all of it. Check your plan's usage with the provider."
+    },
     "error": {
       "persona_not_found": "That persona could not be found.",
       "invalid_focus_id": "That Focus could not be found.",

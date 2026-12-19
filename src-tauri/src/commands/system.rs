@@ -270,11 +270,9 @@ async fn load_user_context(session: Option<&(String, zeroize::Zeroizing<String>)
             Vec::new()
         }
     };
-    let plan_keys = prefs
-        .into_iter()
-        .filter(|p| p.persona_id.is_none() && p.focus_id.is_none())
-        .filter_map(|p| p.plan_key.map(|k| (p.provider_id, k)))
-        .collect();
+    // Account-wide rows only: the same filter the run plan's gatherer uses
+    // (providers::plan_inclusion, items.id=926).
+    let plan_keys = crate::providers::plan_inclusion::account_plan_keys(prefs);
     UserContext {
         configured_provider_ids: configured.into_iter().collect(),
         plan_keys,

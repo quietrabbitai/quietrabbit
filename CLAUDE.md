@@ -104,7 +104,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [pass-artifacts](.claude/rules/pass-artifacts.md) — Per-pass artifact store (pass_artifacts, reserved bound names, writers, seeding)
 - [manual-handoff](.claude/rules/manual-handoff.md) — Manual hand-off: cb-15 starter, handoff_ingest return, taint, panel state
 - [launch-questions](.claude/rules/launch-questions.md) — Launch questions, mode profiles, run-start settings, answer store, launch IPC
-- [run-plan](.claude/rules/run-plan.md) — Run plan, digest, plan approvals and memory home, plan gate, park reasons, run-plan IPC
+- [run-plan](.claude/rules/run-plan.md) — Run plan, digest, plan approvals and memory home, plan gate, park reasons, run-plan IPC; copy never says free, included, covered, covers or a plan percentage (items.id=926)
 - [external-steps](.claude/rules/external-steps.md) — External steps and chat history: user-turns-only external_input, API Chat rule C
 - [run-lifecycle](.claude/rules/run-lifecycle.md) — Parked-run retention, resume staleness, fail_run, guarded claim, post-output sweep, resume pin, archive hook, store sweep
 - [collection-consent](.claude/rules/collection-consent.md) — Collection consent for focus_level Focuses: state, gate, commands, audit, frontend confirm

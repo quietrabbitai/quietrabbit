@@ -1352,3 +1352,351 @@ fn only_build_is_async() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// items.id=926: the user's plan makes a hosted model PlanIncluded, and nothing else moves
+// ---------------------------------------------------------------------------
+
+use crate::conductor::model_resolver::{CostTier, Readiness};
+use crate::conductor::model_resolver_input::{gather, GatherInput};
+use crate::persistence::user_provider_preference_store::{
+    upsert_preference, NewUserProviderPreference, UserPreference,
+};
+
+const PLAN: &str = "fixture-plan";
+
+/// A recorded preference row for the plan tests: (persona_id, plan_key).
+type PlanRow<'a> = (Option<&'a str>, &'a str);
+
+async fn list_plans(pool: &sqlx::SqlitePool, inclusion: Option<&str>) {
+    sqlx::query("UPDATE providers SET plan_inclusion = ? WHERE id = ?")
+        .bind(inclusion)
+        .bind(HOST)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn record_plan(key_hex: &str, persona: Option<&str>, focus: Option<&str>, plan: &str) {
+    let mut conn = spend_store::open(SPEND_USER, key_hex).await.unwrap();
+    upsert_preference(
+        &mut conn,
+        NewUserProviderPreference {
+            user_id: SPEND_USER,
+            persona_id: persona,
+            focus_id: focus,
+            provider_id: HOST,
+            login_available: true,
+            user_preference: UserPreference::Allowed,
+            local_model_version: None,
+            subscription_status: None,
+            plan_key: Some(plan),
+            model_id: None,
+        },
+    )
+    .await
+    .expect("preference row");
+}
+
+/// The fixture model's candidate from the real gatherer.
+async fn hosted_candidate_of(
+    pool: &sqlx::SqlitePool,
+    key_hex: &str,
+) -> crate::conductor::model_resolver::Candidate {
+    let gathered = gather(&GatherInput {
+        pool,
+        user_id: SPEND_USER,
+        key_hex,
+        ceiling: ExternalAccess::AnonymousPreferred,
+        local_allowed: false,
+        hosted_allowed: true,
+        est_input_tokens: 1000,
+        est_output_tokens: None,
+    })
+    .await;
+    gathered
+        .candidates
+        .into_iter()
+        .find(|c| c.provider_id == HOST && c.model_id == MODEL)
+        .expect("the fixture model is a candidate")
+}
+
+#[tokio::test]
+async fn gather_marks_plan_included_when_the_account_plan_is_listed() {
+    with_temp_shared_db(|pool| async move {
+        let key_hex = hosted_rig(&pool, Some(PRICE_TEXT)).await;
+        let metered = hosted_candidate_of(&pool, &key_hex).await;
+        assert_eq!(metered.cost_tier, CostTier::Metered, "no plan recorded");
+
+        list_plans(&pool, Some(r#"["fixture-plan"]"#)).await;
+        assert_eq!(
+            hosted_candidate_of(&pool, &key_hex).await.cost_tier,
+            CostTier::Metered,
+            "listed, but the user has no plan"
+        );
+        record_plan(&key_hex, None, None, PLAN).await;
+        let c = hosted_candidate_of(&pool, &key_hex).await;
+        assert_eq!(c.cost_tier, CostTier::PlanIncluded);
+        assert_eq!(c.readiness, Readiness::Ready);
+
+        // Another plan is not this one.
+        record_plan(&key_hex, None, None, "fixture-other-plan").await;
+        assert_eq!(
+            hosted_candidate_of(&pool, &key_hex).await.cost_tier,
+            CostTier::Metered
+        );
+        // No session key: nothing is read, nothing is PlanIncluded.
+        record_plan(&key_hex, None, None, PLAN).await;
+        assert_eq!(
+            hosted_candidate_of(&pool, "").await.cost_tier,
+            CostTier::Metered
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_persona_or_focus_plan_row_does_not_count() {
+    with_temp_shared_db(|pool| async move {
+        let key_hex = hosted_rig(&pool, Some(PRICE_TEXT)).await;
+        list_plans(&pool, Some(r#"["fixture-plan"]"#)).await;
+        record_plan(&key_hex, Some("persona-1"), None, PLAN).await;
+        record_plan(&key_hex, Some("persona-1"), Some("focus-1"), PLAN).await;
+        assert_eq!(
+            hosted_candidate_of(&pool, &key_hex).await.cost_tier,
+            CostTier::Metered
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_free_price_stays_free_even_with_a_plan() {
+    with_temp_shared_db(|pool| async move {
+        let free =
+            r#"{"input_per_mtok":0,"output_per_mtok":0,"as_of":"2026-10-11","source":"curated"}"#;
+        let key_hex = hosted_rig(&pool, Some(free)).await;
+        list_plans(&pool, Some(r#"["fixture-plan"]"#)).await;
+        record_plan(&key_hex, None, None, PLAN).await;
+        let c = hosted_candidate_of(&pool, &key_hex).await;
+        assert_eq!(c.cost_tier, CostTier::Free);
+        assert_eq!(c.est_cost_micros, 0);
+    })
+    .await;
+}
+
+/// R1 of PLAN_926: a 0 estimate would let a 0 ceiling be approved, and the spend gate
+/// (list price) would then refuse every call. The estimate is the Metered figure.
+#[tokio::test]
+async fn plan_included_keeps_the_list_price_estimate() {
+    with_temp_shared_db(|pool| async move {
+        let key_hex = hosted_rig(&pool, Some(PRICE_TEXT)).await;
+        let metered = hosted_candidate_of(&pool, &key_hex).await;
+        list_plans(&pool, Some(r#"["fixture-plan"]"#)).await;
+        record_plan(&key_hex, None, None, PLAN).await;
+        let planned = hosted_candidate_of(&pool, &key_hex).await;
+        assert_eq!(planned.cost_tier, CostTier::PlanIncluded);
+        assert_eq!(planned.est_cost_micros, metered.est_cost_micros);
+        let PriceQuote::Known(price) = resolve_price(None, Some(PRICE_TEXT)) else {
+            panic!("fixture price must parse")
+        };
+        let list = worst_case(&price, 1000, 128).worst_case_micros;
+        assert!(list > 0);
+        assert_eq!(planned.est_cost_micros, u64::try_from(list).unwrap());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unknown_price_with_a_plan_is_not_ready() {
+    with_temp_shared_db(|pool| async move {
+        let key_hex = hosted_rig(&pool, None).await;
+        list_plans(&pool, Some(r#"["fixture-plan"]"#)).await;
+        record_plan(&key_hex, None, None, PLAN).await;
+        let c = hosted_candidate_of(&pool, &key_hex).await;
+        assert_eq!(c.readiness, Readiness::PriceUnknown);
+        assert_eq!(c.est_cost_micros, u64::MAX, "no figure it cannot honour");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unreadable_preference_store_yields_metered() {
+    with_temp_shared_db(|pool| async move {
+        let key_hex = hosted_rig(&pool, Some(PRICE_TEXT)).await;
+        list_plans(&pool, Some(r#"["fixture-plan"]"#)).await;
+        record_plan(&key_hex, None, None, PLAN).await;
+        let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
+        sqlx::query("DROP TABLE user_provider_preference")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let c = hosted_candidate_of(&pool, &key_hex).await;
+        assert_eq!(c.cost_tier, CostTier::Metered);
+        // The consent and the price still read: only the plan is lost.
+        assert_eq!(c.readiness, Readiness::Ready);
+    })
+    .await;
+}
+
+/// The plan's offer, the approval's ceiling check and the digest do not move with the
+/// user's plan: PlanIncluded is the label and the order, never what may be spent.
+#[tokio::test]
+async fn a_plan_included_offer_is_priced_approved_and_digested_like_a_metered_one() {
+    with_temp_shared_db(|pool| async move {
+        let key_hex = hosted_rig(&pool, Some(PRICE_TEXT)).await;
+        let step = planned("draft", hosted_req());
+        let def = def_of(vec![step]);
+        let (_paths, launch) = ready_to_plan(&def);
+        let build_it = || {
+            let pool = pool.clone();
+            let key_hex = key_hex.clone();
+            let launch = launch.clone();
+            let def = def.clone();
+            async move {
+                build(&BuildInput {
+                    pool: &pool,
+                    user_id: SPEND_USER,
+                    key_hex: &key_hex,
+                    def: &def,
+                    launch: &launch,
+                    focus_ceiling: ExternalAccess::AnonymousPreferred,
+                })
+                .await
+                .unwrap()
+                .expect("a plan")
+            }
+        };
+        let hosted_offer = |plan: &RunPlan| {
+            plan.steps[0]
+                .offers
+                .iter()
+                .find(|o| o.subject == CapabilitySubject::Hosted)
+                .cloned()
+                .expect("a hosted offer")
+        };
+        let before = build_it().await;
+        list_plans(&pool, Some(r#"["fixture-plan"]"#)).await;
+        record_plan(&key_hex, None, None, PLAN).await;
+        let after = build_it().await;
+
+        let (m, p) = (hosted_offer(&before), hosted_offer(&after));
+        assert_eq!(m.cost_tier, CostTier::Metered);
+        assert_eq!(p.cost_tier, CostTier::PlanIncluded);
+        assert_eq!(p.strategy, OfferStrategy::PaidApi);
+        assert!(
+            p.selectable && p.needs_approval,
+            "a plan never skips approval"
+        );
+        assert_eq!(p.est_cost_micros, m.est_cost_micros);
+        assert!(p.est_cost_micros.unwrap() > 0);
+
+        let pin = Pin {
+            action_id: "draft".to_owned(),
+            strategy: OfferStrategy::PaidApi,
+            provider_id: HOST.to_owned(),
+            model_id: MODEL.to_owned(),
+        };
+        assert_eq!(
+            after.estimate_micros(std::slice::from_ref(&pin)),
+            before.estimate_micros(std::slice::from_ref(&pin))
+        );
+        // D1 A: the digest is structure only and does not depend on the user's plan.
+        assert_eq!(after.digest, before.digest);
+        assert_eq!(
+            after.digest_with(std::slice::from_ref(&pin)),
+            before.digest_with(std::slice::from_ref(&pin))
+        );
+
+        // A ceiling below the list price is refused for a plan-included pin.
+        let list = after.estimate_micros(std::slice::from_ref(&pin));
+        assert!(matches!(
+            crate::conductor::plan_approval::approve(&after, &after.digest, 0, vec![pin.clone()]),
+            Err(crate::conductor::plan_approval::ApprovalError::CeilingBelowEstimate)
+        ));
+        assert!(matches!(
+            crate::conductor::plan_approval::approve(
+                &after,
+                &after.digest,
+                list - 1,
+                vec![pin.clone()]
+            ),
+            Err(crate::conductor::plan_approval::ApprovalError::CeilingBelowEstimate)
+        ));
+        let ok = crate::conductor::plan_approval::approve(&after, &after.digest, list, vec![pin])
+            .expect("the list price is enough");
+        assert_eq!(ok.ceiling_micros, list);
+    })
+    .await;
+}
+
+/// One rule: the recommender and the run plan's gatherer agree on every case.
+#[tokio::test]
+async fn the_recommender_and_the_gatherer_agree_on_plan_inclusion() {
+    with_temp_shared_db(|pool| async move {
+        let key_hex = hosted_rig(&pool, Some(PRICE_TEXT)).await;
+        // (the provider's plan_inclusion, the recorded row as (persona, plan_key))
+        let cases: [(Option<&str>, Option<PlanRow>); 6] = [
+            (None, Some((None, PLAN))),
+            (Some(r#"["fixture-plan"]"#), None),
+            (Some(r#"["fixture-plan"]"#), Some((None, PLAN))),
+            (Some(r#"["fixture-plan"]"#), Some((None, "Fixture-Plan"))),
+            (Some(r#"["fixture-plan"]"#), Some((Some("persona-1"), PLAN))),
+            (Some(r#""fixture-plan""#), Some((None, PLAN))),
+        ];
+        for (i, (inclusion, row)) in cases.into_iter().enumerate() {
+            let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
+            sqlx::query("DELETE FROM user_provider_preference")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            drop(conn);
+            list_plans(&pool, inclusion).await;
+            if let Some((persona, plan)) = row {
+                record_plan(&key_hex, persona, None, plan).await;
+            }
+            let gathered = hosted_candidate_of(&pool, &key_hex).await.cost_tier;
+
+            let provider = crate::persistence::provider_store::get_provider(&pool, HOST)
+                .await
+                .unwrap()
+                .unwrap();
+            let model = crate::persistence::provider_store::get_default_model(&pool, HOST)
+                .await
+                .unwrap();
+            let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
+            let rows =
+                crate::persistence::user_provider_preference_store::list_preferences_for_user(
+                    &mut conn, SPEND_USER,
+                )
+                .await
+                .unwrap();
+            let ctx = crate::recommendation::UserContext {
+                plan_keys: crate::providers::plan_inclusion::account_plan_keys(rows),
+                ..Default::default()
+            };
+            let ranked = crate::recommendation::hosted_candidate(
+                &provider,
+                model.as_ref(),
+                Some(PRICE_TEXT),
+                &ctx,
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+            )
+            .and_then(|c| c.hosted)
+            .map(|h| h.cost_class);
+            assert!(
+                ranked.is_some(),
+                "case {i}: the fixture is a recommender candidate"
+            );
+            let recommender_says =
+                ranked == Some(crate::recommendation::RankCostClass::PlanIncluded);
+            assert_eq!(
+                gathered == CostTier::PlanIncluded,
+                recommender_says,
+                "case {i}: gatherer {gathered:?}, recommender {ranked:?}"
+            );
+        }
+    })
+    .await;
+}
