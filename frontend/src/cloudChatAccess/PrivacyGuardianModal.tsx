@@ -68,16 +68,27 @@
 // (PRIVACY_GUARDIAN_GATE_SPEC.md). role="button" on PgCell is required
 // because the editing state nests real interactive children (input, cancel
 // button) -- see PgCell's own comment for why it can't be a <button>.
+//
+// ONE ROW PER FACT (items.id=952): spans that share a fact_key are one row with one
+// answer ("Appears N times", the occurrences listed read-only). The row allows only
+// what every occurrence allows and sits in the most cautious section; the answer goes
+// back as one decision per occurrence (reviewGroups.ts), so the server's per-span
+// rule and the per-occurrence audit rows are unchanged. Both mounts get it.
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { isAllKeptPrivate, type ElementDecision, type ElementDecisionKind } from './consentDecisions'
 import { groupSpansByTier, REVIEW_TIER_ORDER, type ReviewTier } from './reviewSections'
 import {
-  editCarriesOriginal,
+  editCarriesOriginalAny,
+  expandGroupDecision,
+  groupByFactKey,
+  highProgress,
+  type ReviewGroup,
+} from './reviewGroups'
+import {
   releaseAvailable,
   rememberReleaseAvailable,
-  saveForPersonaFor,
   type SpanAllowedAnswers,
 } from './spanAnswers'
 import './PrivacyGuardianModal.css'
@@ -184,13 +195,19 @@ function effectiveSuggestionText(span: ConsentSpanItem, row: RowState): string {
   return span.suggestion ?? ''
 }
 
-function isRowValid(span: ConsentSpanItem, row: RowState): boolean {
+/** items.id=952: one row per fact_key; `group.span` is the row's span (the first
+ *  occurrence, with the group's allowed answers and tier). */
+type Group = ReviewGroup<ConsentSpanItem>
+
+function isRowValid(group: Group, row: RowState): boolean {
+  const span = group.span
   if (row.decision === null) return false
   // items.id=924: an answer the span does not allow is not a decision.
   if (row.decision === 'release_original') return releaseAvailable(span)
   if (row.decision === 'generalize') {
     const text = effectiveSuggestionText(span, row)
-    return text.trim().length > 0 && !editCarriesOriginal(span, text)
+    // items.id=952: checked against every occurrence's original.
+    return text.trim().length > 0 && !editCarriesOriginalAny(group, text)
   }
   return true
 }
@@ -224,9 +241,10 @@ export function PrivacyGuardianModal({
     }
     if (!payload) return
     const initial: Record<string, RowState> = {}
-    for (const span of payload.spans) {
-      initial[span.span_id] = {
-        decision: defaultDecisionForTier(span.review_tier),
+    // items.id=952: one row per group, starting from the group's (most cautious) tier.
+    for (const group of groupByFactKey(payload.spans)) {
+      initial[group.id] = {
+        decision: defaultDecisionForTier(group.tier),
         editing: false,
         editedText: null,
         saveForPersona: false,
@@ -315,21 +333,14 @@ export function PrivacyGuardianModal({
     setRows((prev) => ({ ...prev, [spanId]: { ...prev[spanId], editing: false, editedText: text } }))
   }
 
+  // items.id=952: each group's one answer goes back as one decision per occurrence,
+  // each with its own span_id (the server applies its rule per span). Remember is
+  // never sent for a release the group may not remember (items.id=924).
   const buildDecisions = (rowsSnapshot: Record<string, RowState>): ElementDecision[] => {
     if (!payload) return []
-    return payload.spans.map((span) => {
-      const row = rowsSnapshot[span.span_id]
-      return {
-        span_id: span.span_id,
-        decision: row.decision ?? 'keep_private',
-        suggestion_text: span.suggestion,
-        user_modified_text: row.editedText,
-        category: span.category,
-        fact_key: span.fact_key,
-        // items.id=924: never for a release the span may not remember.
-        save_for_persona: saveForPersonaFor(span, row.decision ?? 'keep_private', row.saveForPersona),
-      }
-    })
+    return groupByFactKey(payload.spans).flatMap((group) =>
+      expandGroupDecision(group, rowsSnapshot[group.id] ?? EMPTY_ROW),
+    )
   }
 
   const countsByDecision = (decisions: ElementDecision[]) => {
@@ -397,12 +408,14 @@ export function PrivacyGuardianModal({
     )
   }
 
-  const grouped = groupSpansByTier(payload.spans)
+  // items.id=952: rows are groups, and the progress counts groups.
+  const groups = groupByFactKey(payload.spans)
+  const groupById = new Map(groups.map((g) => [g.id, g]))
+  const grouped = groupSpansByTier(groups.map((g) => g.span))
   const highSpans = grouped.high
-  const highReviewedCount = highSpans.filter((s) =>
-    isRowValid(s, rows[s.span_id] ?? EMPTY_ROW),
-  ).length
-  const highAllReviewed = highReviewedCount === highSpans.length
+  const progress = highProgress(groups, (g) => isRowValid(g, rows[g.id] ?? EMPTY_ROW))
+  const highReviewedCount = progress.count
+  const highAllReviewed = highReviewedCount === progress.total
   // items.id=406: Send is gated by the High section's own existing rule
   // (every row must be individually selected) when a High section is
   // present. With no High section, Send stays active immediately -- Low/
@@ -427,6 +440,7 @@ export function PrivacyGuardianModal({
                 key={tier}
                 tier={tier}
                 spans={spans}
+                groupById={groupById}
                 rows={rows}
                 twoStepArm={twoStepArm}
                 onArmTwoStep={armTwoStep}
@@ -483,6 +497,7 @@ function PgHeader() {
 interface PgSectionProps {
   tier: ReviewTier
   spans: ConsentSpanItem[]
+  groupById: Map<string, Group>
   rows: Record<string, RowState>
   twoStepArm: string | null
   onArmTwoStep: (which: string, onConfirm: () => void) => void
@@ -499,6 +514,7 @@ interface PgSectionProps {
 function PgSection({
   tier,
   spans,
+  groupById,
   rows,
   twoStepArm,
   onArmTwoStep,
@@ -540,6 +556,7 @@ function PgSection({
             <PgRow
               key={span.span_id}
               span={span}
+              group={groupById.get(span.span_id)}
               row={row}
               tier={tier}
               defaultKind={defaultKind}
@@ -572,6 +589,8 @@ function PgSection({
 
 interface PgRowProps {
   span: ConsentSpanItem
+  /** items.id=952: the row's group (its occurrences). */
+  group: Group | undefined
   row: RowState
   tier: ReviewTier
   defaultKind: ElementDecisionKind
@@ -587,6 +606,7 @@ interface PgRowProps {
 
 function PgRow({
   span,
+  group,
   row,
   tier,
   defaultKind,
@@ -605,11 +625,28 @@ function PgRow({
         <span className="pg-modal__row-category">{span.user_label}</span>
         <span className="pg-modal__row-original">"{span.original_text}"</span>
       </div>
+      {/* items.id=952: a fact that appears more than once is one row, one answer. */}
+      {group !== undefined && group.occurrences.length > 1 && (
+        <div className="pg-modal__row-occurrences">
+          <span className="pg-modal__row-occurrences-count">
+            {t('privacyGuardianModal.appearsTimes', { count: group.occurrences.length })}
+          </span>
+          <ul className="pg-modal__row-occurrence-list">
+            {group.occurrences.map((o) => (
+              <li key={o.span_id}>"{o.original_text}"</li>
+            ))}
+          </ul>
+          <span className="pg-modal__row-occurrences-note">
+            {t('privacyGuardianModal.oneAnswerCoversAll')}
+          </span>
+        </div>
+      )}
       <div className="pg-modal__row-decision">
         <PgCell
           kind={defaultKind}
           isDefault
           span={span}
+          group={group}
           row={row}
           onSelect={onSelect}
           onStartEditing={onStartEditing}
@@ -622,6 +659,7 @@ function PgRow({
             kind={overrideTop}
             isDefault={false}
             span={span}
+            group={group}
             row={row}
             onSelect={onSelect}
             onStartEditing={onStartEditing}
@@ -633,6 +671,7 @@ function PgRow({
             kind={overrideBottom}
             isDefault={false}
             span={span}
+            group={group}
             row={row}
             onSelect={onSelect}
             onStartEditing={onStartEditing}
@@ -670,6 +709,7 @@ interface PgCellProps {
   kind: ElementDecisionKind
   isDefault: boolean
   span: ConsentSpanItem
+  group: Group | undefined
   row: RowState
   onSelect: (kind: ElementDecisionKind) => void
   onStartEditing: () => void
@@ -682,6 +722,7 @@ function PgCell({
   kind,
   isDefault,
   span,
+  group,
   row,
   onSelect,
   onStartEditing,
@@ -715,7 +756,10 @@ function PgCell({
     if (!selected && !disabled) onSelect(kind)
   }
   const carriesOriginal =
-    kind === 'generalize' && selected && editCarriesOriginal(span, suggestionText)
+    kind === 'generalize' &&
+    selected &&
+    group !== undefined &&
+    editCarriesOriginalAny(group, suggestionText)
 
   return (
     <div
@@ -754,7 +798,11 @@ function PgCell({
               onBlur={(e) => onCommitEditing(e.currentTarget.value)}
               onKeyDown={(e) => {
                 e.stopPropagation()
-                if (e.key === 'Enter') onCommitEditing(e.currentTarget.value)
+                // Rider FE-8: Enter that ends an input method's composition (Japanese,
+                // Chinese, Korean) is not a commit.
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  onCommitEditing(e.currentTarget.value)
+                }
               }}
             />
             <button

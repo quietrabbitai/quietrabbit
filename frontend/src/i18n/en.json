@@ -811,7 +811,9 @@
     "rememberForPersona": "Remember this decision",
     "releaseNotAvailable": "Not available for this detail",
     "rememberReleaseNotAvailable": "A release of this detail is asked for each time",
-    "editContainsOriginal": "This still contains the original, so it will be removed"
+    "editContainsOriginal": "This still contains the original, so it will be removed",
+    "appearsTimes": "Appears {{count}} times",
+    "oneAnswerCoversAll": "One answer covers all of them."
   },
   "cloudChatSelector": {
     "railLabel": "Cloud Chat providers",
