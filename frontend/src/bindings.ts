@@ -100,7 +100,7 @@ export const commands = {
 	reenterStep: (request: ReenterStepRequest) => typedError<ReenterStepResponse, string>(__TAURI_INVOKE("reenter_step", { request })),
 	submitConsentDecision: (request: SubmitConsentDecisionRequest) => typedError<null, string>(__TAURI_INVOKE("submit_consent_decision", { request })),
 	submitFloorConsentDecision: (request: SubmitFloorConsentDecisionRequest) => typedError<null, string>(__TAURI_INVOKE("submit_floor_consent_decision", { request })),
-	submitElementConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<null, string>(__TAURI_INVOKE("submit_element_consent_decision", { request })),
+	submitElementConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<ConsentRecorded, string>(__TAURI_INVOKE("submit_element_consent_decision", { request })),
 	/**
 	 *  items.id=92 -- process the user's proceed/cancel answer to a friction-gate
 	 *  block returned by commands::persona::update_focus_settings.
@@ -241,7 +241,7 @@ export const commands = {
 	 *  output_store::write_chat_copy_consent_decisions, which also rejects any
 	 *  run_id that is not a copy-review key. No messages row is involved.
 	 */
-	submitChatCopyConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<null, string>(__TAURI_INVOKE("submit_chat_copy_consent_decision", { request })),
+	submitChatCopyConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<ConsentRecorded, string>(__TAURI_INVOKE("submit_chat_copy_consent_decision", { request })),
 	getOnboardingFocusSuggestions: (personas: string[]) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_onboarding_focus_suggestions", { personas })),
 	submitOnboardingPersonaSelection: (personas: string[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_persona_selection", { personas })),
 	submitOnboardingFocusSelection: (focusSelections: NotImplementedPlaceholder[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_focus_selection", { focusSelections })),
@@ -1507,6 +1507,15 @@ export type ConsentAuditEvent = {
 	content_summary: string,
 	document_type: string | null,
 	created_at: string,
+};
+
+/**  items.id=952 (rider G3-6): what recording the review's answers reports back. */
+export type ConsentRecorded = {
+	/**
+	 *  How many "remember this" answers could not be saved for next time. The
+	 *  answers were used for this request; 0 when everything was remembered.
+	 */
+	remember_failed: number,
 };
 
 export type ConsentResult = {

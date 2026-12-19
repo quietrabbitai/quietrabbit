@@ -1025,6 +1025,7 @@
       "stuckBody": "Quiet Rabbit could not bring the review back up. Nothing was sent.",
       "tryAgain": "Try again",
       "checkAgain": "Check again",
+      "rememberFailed": "Your answer was used, but Quiet Rabbit couldn't remember it for next time.",
       "dontSend": "Don't send",
       "close": "Close"
     }

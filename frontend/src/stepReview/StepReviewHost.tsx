@@ -10,6 +10,8 @@
 //     to the text it renders and sends. "Don't send" refuses: the run is cancelled.
 //   * a small notice when the answers could not be recorded (Try again / Don't send),
 //     or when the review could not be brought back up (Check again).
+//   * items.id=952 (rider G3-6): after the review, one sentence when an answer was
+//     used but its "remember this" could not be saved (it was only logged before).
 // On mount the host reads every open review of its Persona once
 // (list_pending_step_reviews), so a review it never saw an event for (the app
 // restarted) is found. A review the backend reports as needing a resume (the app restarted) is resumed
@@ -38,14 +40,28 @@ export function StepReviewHost({ personaId }: StepReviewHostProps) {
   const { t } = useTranslation()
   const review = useStepReview({ personaId })
   const current = review.shown
-  const visible = current !== null
+  const visible = current !== null || review.rememberFailed
 
   useEffect(() => {
     if (!visible) return
     return acquireBlockingOverlay()
   }, [visible])
 
-  if (!current) return null
+  if (!current) {
+    if (!review.rememberFailed) return null
+    return (
+      <div className="step-review-notice-overlay">
+        <output className="step-review-notice">
+          <p className="step-review-notice__body">{t('stepReview.notice.rememberFailed')}</p>
+          <div className="step-review-notice__actions">
+            <button type="button" onClick={review.dismissRememberFailed}>
+              {t('stepReview.notice.close')}
+            </button>
+          </div>
+        </output>
+      </div>
+    )
+  }
 
   if (current.kind === 'modal') {
     const { runId } = current

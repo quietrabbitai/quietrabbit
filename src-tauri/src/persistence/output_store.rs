@@ -1842,13 +1842,17 @@ pub async fn write_floor_consent_decision(
 /// All rows in one call share a single created_at timestamp (one user
 /// submission -> N rows, same instant) and are written inside a SAVEPOINT --
 /// a mid-batch failure leaves no partial rows.
+///
+/// Returns how many "remember this" writes failed (items.id=952, rider G3-6): the
+/// decisions themselves are recorded and used, and the caller tells the user that
+/// those answers were not remembered for next time instead of only logging it.
 pub async fn write_element_consent_decisions(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
     run_id: &str,
     decisions_json: &str,
-) -> Result<(), OutputStoreError> {
+) -> Result<u32, OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
     let decisions = write_element_consent_decisions_conn(&mut conn, run_id, decisions_json).await?;
 
@@ -1859,6 +1863,7 @@ pub async fn write_element_consent_decisions(
     // secondary write. Silently skipped (not an error) when fact_key is
     // None -- there is nothing stable to key a standing preference on for a
     // fact none of the three deterministic layers resolved.
+    let mut remember_failed: u32 = 0;
     for d in &decisions {
         if !d.save_for_persona {
             continue;
@@ -1884,10 +1889,11 @@ pub async fn write_element_consent_decisions(
         .await
         {
             log::warn!("failed to write standing preference for fact_key={fact_key}: {e}");
+            remember_failed = remember_failed.saturating_add(1);
         }
     }
 
-    Ok(())
+    Ok(remember_failed)
 }
 
 /// focus_id and run-id prefix of the stub `focus_runs` rows that anchor a
@@ -2003,7 +2009,7 @@ pub async fn write_chat_copy_consent_decisions(
     key_hex: &str,
     run_id: &str,
     decisions_json: &str,
-) -> Result<(), OutputStoreError> {
+) -> Result<u32, OutputStoreError> {
     {
         let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
         ensure_copy_review_run_conn(&mut conn, run_id).await?;
