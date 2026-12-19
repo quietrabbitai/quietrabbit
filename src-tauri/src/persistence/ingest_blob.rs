@@ -823,8 +823,8 @@ mod tests {
 
     #[test]
     fn ingest_blob_path_includes_user_persona_output_and_version_segments() {
-        // get_data_root() reads the QR_DATA_ROOT env var (process-global
-        // state) and panics if unset -- ENV_MUTEX + a real tempdir, same
+        // get_data_root() panics if unset; the test fallback reads the QR_DATA_ROOT
+        // env var (process-global state) and panics if unset -- ENV_MUTEX + a real tempdir, same
         // pattern every other QR_DATA_ROOT-touching test in this codebase
         // uses, so this doesn't race a concurrently-running test that also
         // mutates the env var.

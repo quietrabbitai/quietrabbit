@@ -22,7 +22,7 @@ preset. Never part of the app: a lib module with a thin example, debug and test 
   examples/focus_dev.rs only parses arguments and prints (a stub in release). Nothing outside
   focus_dev, its tests and the example names it (scan test); tauri.conf.json is pinned unchanged.
 - THE SPEC is the source of truth, a checked-in JSON file (src-tauri/focus_specs/<focus_id>.json,
-  none exists yet: the first arrives with items.id=903 or 915). It states the focuses row, ordered
+  only writing-assistant.json exists so far, from items.id=903). It states the focuses row, ordered
   rows (an ordinary step, or a block id plus its configuration), typed guards (decisions.id=938: the
   columns, no expression), store-writer columns, a schedule trigger, launch questions and a
   one-liner. The DB is derived from it. ONE WRITER: write_focus is used by the admission tests, by

@@ -5,7 +5,7 @@
 // sub-items). items.id=283 built the self-healing opener with no caller;
 // this item is its first real one, below open_group_db's own definition.
 //
-// Path: {QR_DATA_ROOT}/groups/{persona_id}/{group_id}/group.db -- see
+// Path: {data root}/groups/{persona_id}/{group_id}/group.db -- see
 // migrations.rs::migrate_group_db's own doc comment for why this is NOT
 // nested under users/{user_id}/... the way personal.db/outputs.db are.
 // One group.db PER (persona_id, group_id) PAIR -- each member has their

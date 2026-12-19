@@ -355,7 +355,7 @@ pub struct RotationStatus {
     /// How the last rotation this process ran ended. `none` while one runs.
     /// Process-wide, not scoped to a session or an account, and never cleared
     /// outside tests (see `key_rotation::clear_last_progress`). A reader must
-    /// show it only for a rotation it watched run, as `rotationProgress.ts`
+    /// show it only for a rotation it watched run, as `rotationOverlayState.ts`
     /// does, never on a cold mount, where it describes an earlier rotation.
     pub last_outcome: LastRotationOutcome,
 }

@@ -1990,8 +1990,7 @@ async fn run_pending(
 
 /// Returns the QR data root path. Delegates to
 /// `providers::utils::get_data_root`, the one resolver (items.id=663): panics
-/// if the root was never set, matching the Python behavior (raises
-/// RuntimeError if missing).
+/// if the root was never set.
 pub fn get_data_root() -> PathBuf {
     crate::providers::utils::get_data_root()
 }

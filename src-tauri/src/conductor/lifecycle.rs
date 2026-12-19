@@ -227,10 +227,10 @@ pub enum LifecycleError {
     #[error("Launch answers: {0}")]
     LaunchAnswers(String),
     /// items.id=897 (decisions.id=948 point 5): a RESUMED run of a Focus that asks a
-    /// launch question. rehydrate_focus_run has no context_key, so it cannot read the
-    /// chat's answers, and the Focus defaults could be looser than what the user chose
-    /// (a mode only narrows). It fails closed until items.id=888 carries context_key
-    /// on rehydrate.
+    /// launch question whose row has no chat. The run has no context_key (a row from before outputs_019, or a run
+    /// with no chat), so it cannot read the chat's answers, and the Focus defaults
+    /// could be looser than what the user chose (a mode only narrows). A rehydrated
+    /// run of a chat carries context_key (items.id=888 stage 4) and reads them.
     #[error("Launch answers are not available when resuming Focus '{0}': start the run again")]
     LaunchAnswersUnavailableOnResume(String),
     /// items.id=901: the run plan of a Focus with a model block could not be worked
@@ -1933,10 +1933,10 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// items.id=886 (decisions.id=939 section 2): the chat this run belongs to,
     /// the key of its session variables and one-time write latch. Set by the
     /// SERVER, as a parameter of load_and_authorize_run, never from the frontend
-    /// request DTO. None for a run that belongs to no chat (submit_focus_run, a
-    /// rehydrated or swept run): a session name then reads as absent, and
+    /// request DTO. None for a run that belongs to no chat (submit_focus_run, a swept
+    /// run, or a rehydrated row from before outputs_019): a session name then reads as absent, and
     /// write_mode, which cannot be read without a chat, fails the pass closed.
-    /// items.id=888 (resume pin) must carry it across a resume.
+    /// rehydrate_focus_run restores it from the run row (items.id=888 stage 4).
     pub context_key: Option<String>,
     /// items.id=387: the raw text of the turn this pass is answering, for the
     /// hand-off return writer (handoff_ingest) ALONE. Set by the sender of a chat
@@ -1965,7 +1965,7 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     pub(crate) document_flag:
         Option<crate::persistence::document_session_store::DocumentPrivacyFlag>,
     /// items.id=897: set by rehydrate_focus_run before load(), because a resumed run
-    /// has no context_key and so cannot read the chat's launch answers.
+    /// with no context_key (a row with no chat) cannot read the chat's launch answers.
     pub(crate) rehydrated: bool,
     /// items.id=888 (F7): the status and latest snapshot id rehydrate_focus_run read,
     /// which the guarded claim (claim_resume, reenter_step) compares. None for a run
@@ -2272,9 +2272,9 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     ///
     /// FAILS CLOSED: a stale or unreadable stored answer, a config that does not
     /// validate or an expansion that cannot be applied ends the load; a RESUMED run
-    /// of a Focus with an asked question ends it too (rehydrate_focus_run has no
-    /// context_key, so it cannot read the answers, and the defaults could be looser
-    /// than what the user chose). A run with no chat (submit_focus_run) uses the
+    /// of a Focus with an asked question ends it too (a rehydrated run with no
+    /// context_key, a row from before outputs_019 or with no chat, cannot read the
+    /// answers, and the defaults could be looser than what the user chose). A run with no chat (submit_focus_run) uses the
     /// defaults, like any session name read with no chat. A one-time chat keeps its
     /// pre-latch answers (reads are not latch-gated) and otherwise uses the defaults.
     async fn apply_launch_settings(&mut self) -> Result<(), LifecycleError> {
@@ -20694,7 +20694,7 @@ steps:
     /// requires_user_handoff BEFORE execute_step() with no bypass, so a resumed run
     /// parks again every time. items.id=387 (B5) does NOT change this: the manual
     /// hand-off runs on chat passes and parks nothing, so it never reaches this path
-    /// (and rehydrate_focus_run restores no context_key or turn). This test stays
+    /// (and a rehydrated run of a chat restores context_key but no turn). This test stays
     /// as it is.
     #[tokio::test]
     async fn characterization_resuming_a_requires_user_handoff_step_parks_it_again() {

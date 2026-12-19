@@ -772,7 +772,7 @@
     "scanningLine": "Privacy Guardian is reviewing what's about to leave.",
     "scanningSlowLine": "This is taking longer than expected.",
     "cancelButton": "Cancel",
-    "suggestionPlaceholder": "Describe what to use instead",
+    "suggestionPlaceholder": "Describe what to use instead, or leave empty to remove it",
     "editLabel": "Edit",
     "cancelEdit": "Cancel edit",
     "cellGeneralize": "Generalize",
