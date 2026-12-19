@@ -268,3 +268,89 @@ steps:
         "{problems:#?}"
     );
 }
+
+/// The scopes the loader accepts (conductor::tokens::FieldRequirement::from_str).
+const FIELD_SCOPES: [&str; 3] = ["recommended", "optional", "not_needed"];
+
+/// Every problem with one Focus file's field_requirements, empty when it passes.
+/// items.id=674 rider G2-5: the loader drops an entry whose scope does not parse
+/// (conductor/lifecycle.rs, the field_requirements filter_map on both load paths),
+/// so a misspelt scope would silently change what a step asks for. This guards the
+/// shipped files only; the loader itself is unchanged here.
+fn scope_problems(name: &str, text: &str) -> Vec<String> {
+    let doc: serde_json::Value = match serde_saphyr::from_str(text) {
+        Ok(v) => v,
+        Err(e) => return vec![format!("{name}: not YAML: {e}")],
+    };
+    let steps: Vec<(String, &serde_json::Value)> = match doc.get("steps") {
+        Some(serde_json::Value::Object(steps)) => {
+            steps.iter().map(|(k, v)| (k.clone(), v)).collect()
+        }
+        Some(serde_json::Value::Array(steps)) => steps
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("#{i}"), v))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut problems = Vec::new();
+    for (step, value) in steps {
+        let Some(list) = value.get("field_requirements") else {
+            continue;
+        };
+        let Some(items) = list.as_array() else {
+            problems.push(format!(
+                "{name} step {step}: field_requirements is not a list"
+            ));
+            continue;
+        };
+        for item in items {
+            let field = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let scope = item.get("scope").and_then(|s| s.as_str()).unwrap_or("");
+            if field.is_empty() {
+                problems.push(format!(
+                    "{name} step {step}: a field requirement with no name"
+                ));
+            }
+            if !FIELD_SCOPES.contains(&scope) {
+                problems.push(format!(
+                    "{name} step {step}: field '{field}' has scope '{scope}', which the loader \
+                     drops without a word (must be recommended, optional or not_needed)"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn every_shipped_field_requirement_scope_is_one_the_loader_keeps() {
+    let problems: Vec<String> = shipped()
+        .iter()
+        .flat_map(|(n, t)| scope_problems(n, t))
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn a_misspelt_or_missing_scope_fails() {
+    let text = "\
+id: x
+steps:
+  a:
+    prompt_template: Hi.
+    field_requirements:
+      - name: location_city
+        scope: recomended
+      - name: job_title
+  b:
+    prompt_template: Hi.
+    field_requirements:
+      - name: employer
+        scope: not_needed
+";
+    let problems = scope_problems("fixture", text);
+    assert_eq!(problems.len(), 2, "{problems:#?}");
+    assert!(problems.iter().any(|p| p.contains("'recomended'")));
+    assert!(problems.iter().any(|p| p.contains("'job_title'")));
+}
