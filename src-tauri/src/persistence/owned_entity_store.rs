@@ -19,6 +19,8 @@
 //   put_owned_fact             one catalogued fact, idempotent, superseding
 //   list_owned_active          the Focus's active entities, newest first
 //   list_active_facts          an owned entity's active facts, catalogue order
+//   set_owned_visibility       the device's privacy level (items.id=952): the two
+//                              decisions.id=513 flags on its row, nothing else
 // There is NO delete here. Only entity_purge (stage 4) removes an owned entity,
 // its facts or anything else, and a source scan there pins it. A user clearing one
 // fact is a purge-module function as well.
@@ -232,6 +234,75 @@ pub(crate) async fn rename_owned(
             entity_id,
             &crate::persistence::entity_store::EntityUpdate {
                 display_name: Some(name),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    get_owned_active(conn, focus, entity_id).await
+}
+
+/// items.id=952 (decisions.id=964): a device's privacy level, stored as the two
+/// decisions.id=513 flags on its entity row and enforced where its values reach a
+/// hosted step (conductor::device_seeding). Ordered from the least to the most
+/// strict, so `a < b` reads "b keeps more out".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrivacyLevel {
+    /// Both flags clear: the catalogue's own disclosure applies.
+    Normal,
+    /// redact_identification only: the name and every covered fact stay out.
+    Sensitive,
+    /// Both flags: the device is left out of every outside request.
+    Private,
+}
+
+impl PrivacyLevel {
+    /// (redact_identification, hide_from_shared_surfaces).
+    pub fn flags(self) -> (bool, bool) {
+        match self {
+            PrivacyLevel::Normal => (false, false),
+            PrivacyLevel::Sensitive => (true, false),
+            PrivacyLevel::Private => (true, true),
+        }
+    }
+
+    /// The level an entity's flags read as. A row with hide set and redact clear
+    /// (no writer makes one) reads as Private: the strictest reading, and what the
+    /// Boundary already does with it, since hide wins there (conductor::visibility).
+    /// Built on recommendation (items.id=952 D3 A).
+    pub fn of(entity: &Entity) -> PrivacyLevel {
+        match (
+            entity.redact_identification,
+            entity.hide_from_shared_surfaces,
+        ) {
+            (_, true) => PrivacyLevel::Private,
+            (true, false) => PrivacyLevel::Sensitive,
+            (false, false) => PrivacyLevel::Normal,
+        }
+    }
+}
+
+/// Set one of the Focus's owned entities to `level` (items.id=952): writes exactly
+/// the two flags through update_entity_conn, and only when they change, so setting
+/// the level it already has writes nothing. Another Focus's, an unowned, an
+/// archived or a purge-marked entity is NotFound, like every function here.
+// Its caller, set_device_visibility, comes in step 3; this allow goes with it.
+#[allow(dead_code)]
+pub(crate) async fn set_owned_visibility(
+    conn: &mut SqliteConnection,
+    focus: &str,
+    entity_id: &str,
+    level: PrivacyLevel,
+) -> Result<Entity, OwnedEntityError> {
+    let entity = get_owned_active(conn, focus, entity_id).await?;
+    let (redact, hide) = level.flags();
+    if entity.redact_identification != redact || entity.hide_from_shared_surfaces != hide {
+        crate::persistence::entity_store::update_entity_conn(
+            conn,
+            entity_id,
+            &crate::persistence::entity_store::EntityUpdate {
+                redact_identification: Some(redact),
+                hide_from_shared_surfaces: Some(hide),
                 ..Default::default()
             },
         )
@@ -702,6 +773,134 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none());
+        }
+    }
+
+    /// The two flags and the other columns of an entity row, read back raw.
+    async fn flag_row(conn: &mut SqliteConnection, id: &str) -> (i64, i64, String, String) {
+        let r = sqlx::query(
+            "SELECT redact_identification, hide_from_shared_surfaces, display_name, status
+             FROM entities WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        (
+            r.get("redact_identification"),
+            r.get("hide_from_shared_surfaces"),
+            r.get("display_name"),
+            r.get("status"),
+        )
+    }
+
+    /// items.id=952 T1.
+    #[tokio::test]
+    async fn the_setter_writes_exactly_the_two_flags_per_level() {
+        use PrivacyLevel::*;
+        let mut conn = db().await;
+        let id = make(&mut conn, FOCUS, "Router", "r:1").await;
+        let expected = |l: PrivacyLevel| match l {
+            Normal => (0, 0),
+            Sensitive => (1, 0),
+            Private => (1, 1),
+        };
+        // All six transitions, each read back from the row and through the reader.
+        for (from, to) in [
+            (Normal, Sensitive),
+            (Sensitive, Private),
+            (Private, Normal),
+            (Normal, Private),
+            (Private, Sensitive),
+            (Sensitive, Normal),
+        ] {
+            set_owned_visibility(&mut conn, FOCUS, &id, from)
+                .await
+                .unwrap();
+            let entity = set_owned_visibility(&mut conn, FOCUS, &id, to)
+                .await
+                .unwrap();
+            assert_eq!(PrivacyLevel::of(&entity), to, "{from:?} -> {to:?}");
+            let (redact, hide, name, status) = flag_row(&mut conn, &id).await;
+            assert_eq!((redact, hide), expected(to), "{from:?} -> {to:?}");
+            assert_eq!((name.as_str(), status.as_str()), ("Router", "active"));
+        }
+        // Setting the level it already has writes nothing.
+        let changes = "SELECT total_changes()";
+        let before: i64 = sqlx::query_scalar(changes)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        set_owned_visibility(&mut conn, FOCUS, &id, Normal)
+            .await
+            .unwrap();
+        let after: i64 = sqlx::query_scalar(changes)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        // A row no writer makes (hide without redact) reads as the strictest level.
+        sqlx::query(
+            "UPDATE entities SET redact_identification = 0, hide_from_shared_surfaces = 1 WHERE id = ?",
+        )
+        .bind(&id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let entity = get_owned_active(&mut conn, FOCUS, &id).await.unwrap();
+        assert_eq!(PrivacyLevel::of(&entity), Private);
+        assert!(Normal < Sensitive && Sensitive < Private);
+    }
+
+    /// items.id=952 T2.
+    #[tokio::test]
+    async fn the_setter_refuses_another_focus_an_unowned_or_a_purge_marked_device() {
+        let mut conn = db().await;
+        let id = make(&mut conn, FOCUS, "Router", "r:1").await;
+        let unowned = crate::persistence::entity_store::create_entity_conn(
+            &mut conn,
+            "focus_subject",
+            "Someone else's",
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        for (focus, entity) in [
+            (OTHER, id.as_str()),
+            (FOCUS, unowned.as_str()),
+            (FOCUS, "missing"),
+        ] {
+            assert!(
+                matches!(
+                    set_owned_visibility(&mut conn, focus, entity, PrivacyLevel::Private).await,
+                    Err(OwnedEntityError::NotFound)
+                ),
+                "{focus} / {entity}"
+            );
+        }
+        assert_eq!(
+            flag_row(&mut conn, &unowned).await.0,
+            0,
+            "the unowned row is untouched"
+        );
+        for status in ["user_deleted", "archived"] {
+            sqlx::query("UPDATE entities SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(&id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            assert!(matches!(
+                set_owned_visibility(&mut conn, FOCUS, &id, PrivacyLevel::Sensitive).await,
+                Err(OwnedEntityError::NotFound)
+            ));
+            assert_eq!(
+                flag_row(&mut conn, &id).await.0,
+                0,
+                "{status}: nothing written"
+            );
         }
     }
 
