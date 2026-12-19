@@ -401,8 +401,7 @@ async fn async_main() {
                         // (user_store::has_any_users(), which opens
                         // shared.db with create_if_missing(false)) failed
                         // hard on any real, fresh install. Must run here,
-                        // synchronously, after QR_DATA_ROOT above (which
-                        // get_data_root() depends on) and before any command
+                        // synchronously, after set_data_root above and before any command
                         // handler could touch the DB layer -- same reasoning
                         // as the QR_DATA_ROOT fix itself.
                         //

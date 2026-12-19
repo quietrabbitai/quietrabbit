@@ -231,7 +231,7 @@ pub fn last_progress() -> Option<ProgressEvent> {
 /// it. Clearing at lock or sign-out would break that.
 ///
 /// Reader rule: show `last_outcome` only for a rotation the reader watched run
-/// (see `rotationProgress.ts`), never on a cold mount, where it describes some
+/// (see `rotationOverlayState.ts`), never on a cold mount, where it describes some
 /// earlier rotation.
 pub fn clear_last_progress() {
     *GLOBAL_PROGRESS
