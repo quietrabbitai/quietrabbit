@@ -84,17 +84,25 @@ def parse_dylibs(output: str) -> list[str]:
 
 
 def parse_symbols(output: str) -> list[str]:
-    """`nm -gU` or `nm -gu`: "<address> <type> <name>" for a defined symbol and
-    "<type> <name>" style for an undefined one; the name is the last field. A
-    C name carries a leading underscore, which is removed."""
+    """`nm -gU` or `nm -gu` as Apple's nm prints them (read on macos-26, run
+    50531676651): a defined symbol is "<address> <type> <name>", an undefined one
+    is the BARE name, one field and nothing else. A C name carries a leading
+    underscore, which is removed. A line ending in ":" names a file or archive
+    member, which a single Mach-O never has: that is not a symbol table this
+    parser has read, so it fails."""
     names = []
     for line in output.splitlines():
         if not line.strip():
             continue
         parts = line.split()
-        if len(parts) < 2:
+        if line.rstrip().endswith(":"):
             raise Unreadable(f"unreadable nm line: {line!r}")
-        name = parts[-1]
+        if len(parts) == 1:
+            name = parts[0]
+        elif len(parts) >= 3 and len(parts[1]) == 1:
+            name = parts[2]  # "<address> <type> <name>", also "... (indirect for ...)"
+        else:
+            name = parts[-1]  # "<type> <name>", as GNU nm prints an undefined one
         names.append(name[1:] if name.startswith("_") else name)
     return names
 
@@ -132,10 +140,60 @@ OTOOL_OK = """/tmp/quietrabbit:
 """
 OTOOL_SQLITE = OTOOL_OK + "\t/usr/lib/libsqlite3.dylib (compatibility version 9.0.0, current version 357.0.0)\n"
 OTOOL_CRYPTO = OTOOL_OK + "\t@rpath/libcrypto.3.dylib (compatibility version 3.0.0, current version 3.0.0)\n"
-NM_DEFINED_OK = "0000000100001000 T _main\n0000000100002000 T _qr_entry\n"
+# The shapes Apple's nm prints: defined with address and type, undefined bare.
+NM_DEFINED_OK = "0000000100001000 T _main\n0000000100002000 T _qr_entry\n0000000100000000 T __mh_execute_header\n"
 NM_DEFINED_BAD = NM_DEFINED_OK + "0000000100003000 T _sqlite3_open\n0000000100004000 T _EVP_EncryptInit\n"
-NM_UNDEF_OK = "                 U _malloc\n                 U _dlopen\n"
-NM_UNDEF_BAD = NM_UNDEF_OK + "                 U _OPENSSL_init_ssl\n"
+NM_UNDEF_OK = "_CCRandomGenerateBytes\n_malloc\n_dlopen\ndyld_stub_binder\n"
+NM_UNDEF_BAD = NM_UNDEF_OK + "_OPENSSL_init_ssl\n"
+
+
+def end_to_end(expect) -> None:
+    """The whole program, with stand-ins for otool and nm that print the real
+    shapes. --report must run to the end: on macOS it once stopped at the first
+    undefined symbol, whose line has one field."""
+    import stat
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        stubs = Path(tmp) / "bin"
+        stubs.mkdir()
+
+        def stub(name: str, body: str) -> None:
+            path = stubs / name
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+        def install(otool: str, defined: str, undefined: str) -> None:
+            stub("otool", f"cat <<'END'\n{otool}END\n")
+            stub(
+                "nm",
+                f'case "$1" in -gU) cat <<\'END\'\n{defined}END\n;; -gu) cat <<\'END\'\n{undefined}END\n;; *) exit 2;; esac\n',
+            )
+
+        binary = Path(tmp) / "binary"
+        binary.write_text("not a real Mach-O: the stand-ins never read it")
+        env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+        def run(*options: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-I", str(Path(__file__).resolve()), *options, str(binary)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+        install(OTOOL_OK, NM_DEFINED_OK, NM_UNDEF_OK)
+        clean = run("--report")
+        expect("end to end, clean: status", clean.returncode, 0)
+        expect("end to end, clean: report reached", "forbidden undefined: []" in clean.stdout, True)
+        expect("end to end, clean: counts", "defined external symbols: 3; undefined: 4" in clean.stdout, True)
+        install(OTOOL_OK, NM_DEFINED_BAD, NM_UNDEF_BAD)
+        bad = run("--report")
+        expect("end to end, bad: status", bad.returncode, 1)
+        expect("end to end, bad: both lists printed", "OPENSSL_init_ssl" in bad.stdout and "sqlite3_open" in bad.stdout, True)
+        install(OTOOL_OK, "", "")
+        empty = run()
+        expect("end to end, empty table: status", empty.returncode, 1)
 
 
 def self_test() -> int:
@@ -148,7 +206,13 @@ def self_test() -> int:
     ok_libs = parse_dylibs(OTOOL_OK)
     expect("dylib parse", ok_libs[0], "/usr/lib/libSystem.B.dylib")
     expect("clean", judge(ok_libs, parse_symbols(NM_DEFINED_OK), parse_symbols(NM_UNDEF_OK)), [])
-    expect("leading underscore removed", parse_symbols(NM_DEFINED_BAD)[2], "sqlite3_open")
+    expect("leading underscore removed", parse_symbols(NM_DEFINED_BAD)[3], "sqlite3_open")
+    expect("defined line: address and type", parse_symbols(NM_DEFINED_OK)[0], "main")
+    expect("undefined line: bare name", parse_symbols(NM_UNDEF_OK)[0], "CCRandomGenerateBytes")
+    expect("all undefined names read", len(parse_symbols(NM_UNDEF_OK)), 4)
+    expect("a name without underscore is kept", parse_symbols(NM_UNDEF_OK)[3], "dyld_stub_binder")
+    expect("indirect line", parse_symbols("0000000100005000 I _foo (indirect for _bar)\n"), ["foo"])
+    expect("GNU style undefined line", parse_symbols("                 U _malloc\n"), ["malloc"])
     # One case per rule, each reporting exactly one problem.
     one = lambda p: len(p) == 1
     cases = {
@@ -167,13 +231,14 @@ def self_test() -> int:
         ("no header", "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n", parse_dylibs),
         ("empty otool", "", parse_dylibs),
         ("bad dylib line", "/tmp/x:\n\tgarbage\n", parse_dylibs),
-        ("bad nm line", "oops\n", parse_symbols),
+        ("nm file header", "libx.a(x.o):\n0000000000000000 T _x\n", parse_symbols),
     ):
         try:
             parser(text)
             failures.append(f"{label}: accepted")
         except Unreadable:
             pass
+    end_to_end(expect)
     if failures:
         print("\n".join(f"SELF-TEST FAILED: {f}" for f in failures), file=sys.stderr)
         return 1
