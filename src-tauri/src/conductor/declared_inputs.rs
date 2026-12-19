@@ -121,6 +121,14 @@ pub enum DeclaredInputsError {
     /// A declared name is not an earlier row's output variable, a system
     /// token, a field of the step, or a registered bound name.
     UnknownDeclared { action_id: String, name: String },
+    /// A template names the output variable of its own row or of a later row only
+    /// (items.id=574 piece b): it renders empty on a first pass and, after a re-entry,
+    /// as an earlier attempt's output. `producer` is the first row that records it.
+    ForwardReference {
+        action_id: String,
+        name: String,
+        producer: String,
+    },
     /// A row's output variable is not token-shaped, [a-z_][a-z0-9_]* (items.id=922).
     /// The renderer resolves any brace-free span, but find_tokens (read by the
     /// declared-inputs rule and both taint closures) sees only that shape.
@@ -198,6 +206,16 @@ impl std::fmt::Display for DeclaredInputsError {
                 "step '{action_id}': declared_inputs names '{name}', which is not an earlier \
                  step's output variable, a system token, a field in this step's \
                  field_requirements, or a registered bound variable"
+            ),
+            Self::ForwardReference {
+                action_id,
+                name,
+                producer,
+            } => write!(
+                f,
+                "step '{action_id}': its prompt names '{{{name}}}', which only step \
+                 '{producer}' produces, and that step does not run before this one; a step \
+                 can name only the output of an earlier step"
             ),
             Self::OutputVarNotTokenShaped { action_id, name } => write!(
                 f,
@@ -293,6 +311,15 @@ pub(crate) fn lint_with(
     let mut bound_like: HashSet<&str> = bound.iter().copied().collect();
     bound_like.extend(taint.vars.iter().map(String::as_str));
 
+    // items.id=574 piece (b): the first row that records each variable, for the
+    // forward-reference rule below.
+    let mut producer_of: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (step, var) in steps.iter().zip(row_vars.iter()) {
+        if let Some(v) = var.as_deref().filter(|v| !v.is_empty()) {
+            producer_of.entry(v).or_insert(step.action_id.as_str());
+        }
+    }
+
     let mut earlier: HashSet<&str> = HashSet::new();
     for (step, var) in steps.iter().zip(row_vars.iter()) {
         let var = var.as_deref().filter(|v| !v.is_empty());
@@ -327,6 +354,7 @@ pub(crate) fn lint_with(
             lint_persona_carry(step, &persona_taint).map_err(|e| e.to_string())?;
             lint_step(step, &earlier, bound, &bound_like).map_err(|e| e.to_string())?;
             lint_field_requirements(step, row_vars, bound).map_err(|e| e.to_string())?;
+            lint_forward_reference(step, &earlier, &producer_of).map_err(|e| e.to_string())?;
             if !store_names_external_allowed {
                 lint_store_names(step, &taint, bound, &bound_like).map_err(|e| e.to_string())?;
             }
@@ -338,6 +366,37 @@ pub(crate) fn lint_with(
         }
         if let Some(v) = var {
             earlier.insert(v);
+        }
+    }
+    Ok(())
+}
+
+/// items.id=574 piece (b), non-adjacent output wiring: any step, local or external,
+/// may name in its template the output variable of ANY earlier row, adjacent or not,
+/// and may not name one that only its own row or a later row records. Checked after
+/// the declaration rules, so an external step keeps its own messages; this is the
+/// rule a LOCAL step had none of (a name nothing earlier produces was a silent strip
+/// at render time on a first pass, and a stale value after a re-entry). A name no
+/// row records at all is not this rule's (it may be a system token, a field, a bound
+/// name or a seed).
+fn lint_forward_reference(
+    step: &ActionDefinition,
+    earlier: &HashSet<&str>,
+    producer_of: &std::collections::HashMap<&str, &str>,
+) -> Result<(), DeclaredInputsError> {
+    for name in find_tokens(&step.prompt_template) {
+        // A system token is the system's value whatever a row records, so it is
+        // left to the existing rules (no rule refuses a system token as an
+        // output_var today; that is named in the RETURN, not changed here).
+        if earlier.contains(name.as_str()) || is_system_token(&name) {
+            continue;
+        }
+        if let Some(producer) = producer_of.get(name.as_str()) {
+            return Err(DeclaredInputsError::ForwardReference {
+                action_id: step.action_id.clone(),
+                name,
+                producer: (*producer).to_owned(),
+            });
         }
     }
     Ok(())
@@ -658,6 +717,156 @@ mod tests {
         let defs: Vec<ActionDefinition> = steps.iter().map(|(s, _)| s.clone()).collect();
         let vars: Vec<Option<String>> = steps.iter().map(|(_, v)| v.map(str::to_owned)).collect();
         lint_with(&defs, &vars, bound, true)
+    }
+
+    // -- items.id=574 piece (b): non-adjacent output wiring ---------------------------
+
+    /// A local step may name the output of any EARLIER row, the adjacent one or one
+    /// several rows back; the rows in between change nothing.
+    #[test]
+    fn a_local_step_may_name_an_earlier_non_adjacent_output() {
+        let steps = [
+            (
+                step("gather", LOCAL, "{user_input}", &[], &[]),
+                Some("notes"),
+            ),
+            (step("outline", LOCAL, "{notes}", &[], &[]), Some("outline")),
+            (step("tone", LOCAL, "plain", &[], &[]), Some("tone")),
+            (
+                step("draft", LOCAL, "{notes} {outline} {tone}", &[], &[]),
+                Some("draft"),
+            ),
+        ];
+        assert_eq!(run(&steps, &[]), Ok(()));
+    }
+
+    /// A local step that names a later row's output, or its own, fails LOAD with
+    /// the producing step named. Before items.id=574 (b) both loaded.
+    #[test]
+    fn a_local_step_naming_a_later_or_its_own_output_fails() {
+        let later = [
+            (step("outline", LOCAL, "{draft}", &[], &[]), Some("outline")),
+            (step("draft", LOCAL, "{outline}", &[], &[]), Some("draft")),
+        ];
+        assert_eq!(
+            run(&later, &[]),
+            Err(DeclaredInputsError::ForwardReference {
+                action_id: "outline".into(),
+                name: "draft".into(),
+                producer: "draft".into(),
+            }
+            .to_string())
+        );
+        let own = [(
+            step("draft", LOCAL, "revise {draft}", &[], &[]),
+            Some("draft"),
+        )];
+        assert_eq!(
+            run(&own, &[]),
+            Err(DeclaredInputsError::ForwardReference {
+                action_id: "draft".into(),
+                name: "draft".into(),
+                producer: "draft".into(),
+            }
+            .to_string())
+        );
+    }
+
+    /// The same name produced earlier AND later is fine: the earlier row is the one
+    /// the template reads.
+    #[test]
+    fn a_name_an_earlier_row_also_records_is_not_a_forward_reference() {
+        let steps = [
+            (step("first", LOCAL, "x", &[], &[]), Some("draft")),
+            (step("read", LOCAL, "{draft}", &[], &[]), Some("other")),
+            (step("again", LOCAL, "y", &[], &[]), Some("draft")),
+        ];
+        assert_eq!(run(&steps, &[]), Ok(()));
+    }
+
+    /// When two later rows record the name, the message names the first of them,
+    /// the one a reader would look for.
+    #[test]
+    fn the_message_names_the_first_later_producer() {
+        let steps = [
+            (step("intro", LOCAL, "{draft}", &[], &[]), Some("intro")),
+            (step("first_draft", LOCAL, "x", &[], &[]), Some("draft")),
+            (step("second_draft", LOCAL, "y", &[], &[]), Some("draft")),
+        ];
+        let err = run(&steps, &[]).unwrap_err();
+        assert!(err.contains("only step 'first_draft' produces"), "{err}");
+    }
+
+    /// A name no row records is not this rule's: a system token, a field of the
+    /// step or an unknown name in a local step loads as before.
+    #[test]
+    fn names_no_row_records_are_left_to_the_other_rules() {
+        let steps = [(
+            step(
+                "only",
+                LOCAL,
+                "{user_input} {city} {nothing_makes_this}",
+                &[],
+                &["city"],
+            ),
+            Some("out"),
+        )];
+        assert_eq!(run(&steps, &[]), Ok(()));
+    }
+
+    /// A system token that a later row also happens to record is not a forward
+    /// reference: the template reads the system's value.
+    #[test]
+    fn a_system_token_a_later_row_records_is_left_alone() {
+        let steps = [
+            (step("ask", LOCAL, "{user_input}", &[], &[]), Some("ask")),
+            (step("later", LOCAL, "x", &[], &[]), Some("user_input")),
+        ];
+        assert_eq!(run(&steps, &[]), Ok(()));
+    }
+
+    /// A block row's variable counts as the row's output for the rule too, and a
+    /// pure block row (no template) is never checked by it.
+    #[test]
+    fn a_later_block_rows_variable_is_a_forward_reference() {
+        let mut block = step("check", LOCAL, "", &[], &[]);
+        block.block_stable_id = Some("cb-06".to_owned());
+        let steps = [
+            (step("draft", LOCAL, "{verdict}", &[], &[]), Some("draft")),
+            (block, Some("verdict")),
+        ];
+        let err = run(&steps, &[]).unwrap_err();
+        assert!(err.contains("only step 'check' produces"), "{err}");
+    }
+
+    /// An external step keeps its own messages: undeclared is still Undeclared, and
+    /// a declared later name is still UnknownDeclared.
+    #[test]
+    fn an_external_forward_reference_keeps_the_declaration_messages() {
+        let undeclared = [
+            (step("ask", EXT, "{draft}", &[], &[]), Some("ask")),
+            (step("draft", LOCAL, "x", &[], &[]), Some("draft")),
+        ];
+        assert_eq!(
+            run(&undeclared, &[]),
+            Err(DeclaredInputsError::Undeclared {
+                action_id: "ask".into(),
+                name: "draft".into(),
+            }
+            .to_string())
+        );
+        let declared = [
+            (step("ask", EXT, "{draft}", &["draft"], &[]), Some("ask")),
+            (step("draft", LOCAL, "x", &[], &[]), Some("draft")),
+        ];
+        assert_eq!(
+            run(&declared, &[]),
+            Err(DeclaredInputsError::UnknownDeclared {
+                action_id: "ask".into(),
+                name: "draft".into(),
+            }
+            .to_string())
+        );
     }
 
     #[test]
