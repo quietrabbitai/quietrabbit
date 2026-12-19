@@ -1113,6 +1113,13 @@ export const commands = {
 	renameDevice: (personaId: string, focusId: string, device: string, newName: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("rename_device", { personaId, focusId, device, newName })),
 	setDeviceFact: (personaId: string, focusId: string, device: string, field: string, value: string) => typedError<DeviceFact, string>(__TAURI_INVOKE("set_device_fact", { personaId, focusId, device, field, value })),
 	clearDeviceFact: (personaId: string, focusId: string, device: string, field: string) => typedError<null, string>(__TAURI_INVOKE("clear_device_fact", { personaId, focusId, device, field })),
+	/**
+	 *  items.id=952: sets the device's privacy level ("normal", "sensitive" or
+	 *  "private") for future outside requests. A stricter level stops the Focus's live
+	 *  runs first (up to a minute); Err("runs_still_running") means one ignored the stop
+	 *  and NOTHING was changed: try again.
+	 */
+	setDeviceVisibility: (personaId: string, focusId: string, device: string, level: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("set_device_visibility", { personaId, focusId, device, level })),
 	getHandoffState: (personaId: string, contextKey: string, focusId: string) => typedError<HandoffState, string>(__TAURI_INVOKE("get_handoff_state", { personaId, contextKey, focusId })),
 	getPendingStepReview: (request: StepReviewRunRequest) => typedError<{
 	review_id: string,
@@ -1661,6 +1668,13 @@ export type DeviceFact = {
 	category: string,
 	value: string,
 	recorded_at: string,
+	/**
+	 *  items.id=952: true when the device's level keeps this fact out of outside
+	 *  requests (the level is not Normal and the catalogue's sensitivity tag of the
+	 *  field is covered, device_seeding::covers). The screen marks it from this flag
+	 *  only, never from a list of its own.
+	 */
+	kept_out: boolean,
 };
 
 /**
@@ -1673,6 +1687,9 @@ export type DeviceFieldChoice = {
 	label: string,
 	category: string,
 };
+
+/**  items.id=952: a device's privacy level as the screen shows and sets it. */
+export type DevicePrivacyLevel = "normal" | "sensitive" | "private";
 
 /**  What a purge removed, or (from the preview) will remove. */
 export type DevicePurgeSummary = {
@@ -1695,6 +1712,11 @@ export type DeviceSheet = {
 export type DeviceSummary = {
 	handle: string,
 	display_name: string,
+	/**
+	 *  items.id=952: Normal, Sensitive or Private. Private means the device is left
+	 *  out of every outside request.
+	 */
+	privacy_level: DevicePrivacyLevel,
 	/**  The subject class fact (device:endpoint:laptop), when set. */
 	subject_class: string | null,
 	/**  Active catalogued facts. */

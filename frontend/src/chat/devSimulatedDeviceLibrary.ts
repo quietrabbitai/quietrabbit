@@ -108,6 +108,7 @@ export class SimulatedDeviceLibrary {
     return {
       handle: d.handle,
       display_name: d.name,
+      privacy_level: 'normal',
       subject_class: d.facts.get('subject_class') ?? null,
       fact_count: d.facts.size,
       open_case_count: d.cases,
@@ -128,6 +129,7 @@ export class SimulatedDeviceLibrary {
       category: f.category,
       value: d.facts.get(f.field_name) ?? '',
       recorded_at: '2026-01-02T00:00:00Z',
+      kept_out: false,
     }))
     return ok({
       device: this.summary(d),
@@ -208,6 +210,7 @@ export class SimulatedDeviceLibrary {
       category: def.category,
       value: v,
       recorded_at: '2026-04-01T00:00:00Z',
+      kept_out: false,
     })
   }
 

@@ -286,8 +286,6 @@ impl PrivacyLevel {
 /// the two flags through update_entity_conn, and only when they change, so setting
 /// the level it already has writes nothing. Another Focus's, an unowned, an
 /// archived or a purge-marked entity is NotFound, like every function here.
-// Its caller, set_device_visibility, comes in step 3; this allow goes with it.
-#[allow(dead_code)]
 pub(crate) async fn set_owned_visibility(
     conn: &mut SqliteConnection,
     focus: &str,
