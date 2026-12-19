@@ -842,22 +842,39 @@ pub(crate) async fn start_reply(
     // file/bump the owning chat in History (items.id=587). Mirrors
     // execute_full()'s own "failures logged, not panicking" convention
     // (execution.rs) -- errors here are lost sends, not crashes.
+    //
+    // items.id=651: supervised, so a panic in the run finishes it as failed
+    // and gives the placeholder the generic failure text, instead of leaving
+    // the run 'running' and the bubble empty until the next login.
     let bg_user_id = user_id.to_owned();
     let bg_persona_id = persona_id.to_owned();
     let bg_key_hex = key_hex_str.to_owned();
     let bg_run_id = run_id.clone();
-    tokio::spawn(async move {
-        let result = run.execute_full().await;
-        finalize_chat_reply(
-            &bg_user_id,
-            &bg_persona_id,
-            &bg_key_hex,
-            &bg_run_id,
-            &result,
-            run.app_handle.as_ref(),
-        )
-        .await;
-    });
+    let on_panic = crate::commands::execution::PanickedRun {
+        user_id: user_id.to_owned(),
+        persona_id: persona_id.to_owned(),
+        key_hex: zeroize::Zeroizing::new(key_hex_str.to_owned()),
+        run_id: run_id.clone(),
+        chat: true,
+        app_handle: run.app_handle.clone(),
+    };
+    crate::task_supervision::spawn_supervised_run(
+        "chat_reply",
+        async move {
+            let result = run.execute_full().await;
+            finalize_chat_reply(
+                &bg_user_id,
+                &bg_persona_id,
+                &bg_key_hex,
+                &bg_run_id,
+                &result,
+                run.app_handle.as_ref(),
+            )
+            .await;
+            result.map(|_| ())
+        },
+        move || on_panic.finish(),
+    );
 
     // 6. Return the transcript as it stands now (includes the just-reserved,
     // still-empty assistant placeholder — the caller renders staged/final
@@ -1558,6 +1575,93 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(row.content, "");
+    }
+
+    /// items.id=651: a chat reply whose run task panics. The run row ends
+    /// 'failed' and the empty placeholder gets the generic failure text, marked
+    /// as an error, instead of staying an empty bubble until the next login.
+    #[tokio::test]
+    async fn a_chat_reply_whose_task_panics_gets_the_failure_text_and_a_failed_run() {
+        let _env = setup().await;
+        let key = key_hex_str();
+        message_store::save_message(
+            USER_ID,
+            PERSONA_ID,
+            &key,
+            "chat-panic",
+            "assistant",
+            "",
+            Some("run-panic"),
+        )
+        .await
+        .unwrap();
+        {
+            let mut conn =
+                crate::persistence::output_store::open_outputs_db(USER_ID, PERSONA_ID, &key)
+                    .await
+                    .unwrap();
+            sqlx::query(
+                "INSERT INTO focus_runs (id, focus_id, status, started_at)
+                 VALUES ('run-panic', 'writing-assistant', 'running', '2026-12-19T00:00:00Z')",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        fn panicking_run() -> Result<(), String> {
+            panic!("test: the reply's task panicked")
+        }
+        let on_panic = crate::commands::execution::PanickedRun {
+            user_id: USER_ID.to_owned(),
+            persona_id: PERSONA_ID.to_owned(),
+            key_hex: zeroize::Zeroizing::new(key.clone()),
+            run_id: "run-panic".to_owned(),
+            chat: true,
+            app_handle: None,
+        };
+        // The cleanup's outcome is carried out, not asserted inside it: the
+        // supervisor logs a panic in the cleanup and goes on.
+        let cleanup = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen = cleanup.clone();
+        let outcome = crate::task_supervision::supervise_run(
+            "test_reply",
+            async { panicking_run() },
+            || async move {
+                let done = on_panic.finish_with_outcome().await;
+                *seen.lock().unwrap() = Some(done);
+            },
+        )
+        .await;
+        assert!(
+            matches!(outcome, crate::task_supervision::RunEnd::Panicked(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            *cleanup.lock().unwrap(),
+            Some(crate::commands::execution::PanicCleanup::MarkedFailed(
+                Some(ReplyOutcome::ErrorShown)
+            ))
+        );
+        let row = message_store::find_assistant_message_by_focus_run_id(
+            USER_ID,
+            PERSONA_ID,
+            &key,
+            "run-panic",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.content, GENERIC_FAILURE_MESSAGE);
+        assert!(row.is_error);
+        let mut conn = crate::persistence::output_store::open_outputs_db(USER_ID, PERSONA_ID, &key)
+            .await
+            .unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM focus_runs WHERE id = 'run-panic'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(status, "failed");
     }
 
     #[tokio::test]

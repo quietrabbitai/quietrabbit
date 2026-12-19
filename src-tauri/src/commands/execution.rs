@@ -434,12 +434,150 @@ pub async fn submit_focus_run(
         .ok_or_else(|| "run_id not set after authorize".to_string())?;
 
     // Spawn execute_full() in the background. Failures are logged and surfaced
-    // as push events inside execute_full() -- they do not panic.
-    tokio::spawn(async move {
-        let _result = run.execute_full().await;
-    });
+    // as push events inside execute_full(); an error it returns is logged by the
+    // supervisor (it used to be discarded), and a panic finishes the run as
+    // failed instead of leaving it 'running' (items.id=651).
+    let on_panic = PanickedRun {
+        user_id: run.user_id.clone(),
+        persona_id: run.persona_id.clone(),
+        key_hex: key_hex_str.clone(),
+        run_id: run_id.clone(),
+        chat: false,
+        app_handle: run.app_handle.clone(),
+    };
+    crate::task_supervision::spawn_supervised_run(
+        "focus_run",
+        async move { run.execute_full().await.map(|_| ()) },
+        move || on_panic.finish(),
+    );
 
     Ok(SubmitFocusRunResponse { run_id })
+}
+
+/// items.id=651: what a detached run's supervisor needs to finish the run when
+/// its task panics. The task owned the FocusRun (and its writer lease, released
+/// as the panic unwound), so these are copied out before the spawn.
+pub(crate) struct PanickedRun {
+    pub(crate) user_id: String,
+    pub(crate) persona_id: String,
+    pub(crate) key_hex: zeroize::Zeroizing<String>,
+    pub(crate) run_id: String,
+    /// A chat reply: its placeholder is finalized with the generic failure.
+    pub(crate) chat: bool,
+    pub(crate) app_handle: Option<tauri::AppHandle>,
+}
+
+/// What [`PanickedRun::finish`] did, for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PanicCleanup {
+    /// The row was live and is now 'failed'; for a chat reply, what
+    /// finalize_chat_reply did with its placeholder.
+    MarkedFailed(Option<crate::commands::messages::ReplyOutcome>),
+    /// The row was no longer live (the run had ended, parked or been
+    /// cancelled before the panic): nothing was changed.
+    NotLive,
+    /// No writer lease (a key rotation is under way or the account is
+    /// signing out): nothing was written; the next login demotes the run.
+    NoLease,
+    /// The status write failed (reported as a lost run status).
+    WriteFailed,
+}
+
+impl PanickedRun {
+    pub(crate) async fn finish(self) {
+        let outcome = self.finish_with_outcome().await;
+        log::info!(
+            "execution: run {} finished after its task panicked: {outcome:?}",
+            self.run_id
+        );
+    }
+
+    /// The panic cleanup: under a Sweep lease of its own (the run's lease went
+    /// with the task), the row goes from live to 'failed' (a cancel or an end is
+    /// never overwritten), the usual run-status-update says 'failed', and a chat
+    /// reply's placeholder gets the generic failure text through
+    /// finalize_chat_reply. A placeholder is finalized only when the row was
+    /// live, so a panic inside finalize_chat_reply itself does not run it again.
+    pub(crate) async fn finish_with_outcome(&self) -> PanicCleanup {
+        let _lease = match crate::auth::writer_gate::acquire(
+            &self.user_id,
+            crate::auth::writer_gate::Kind::Sweep,
+        ) {
+            Ok(lease) => lease,
+            Err(e) => {
+                log::warn!(
+                    "execution: run {} panicked and could not be finished now ({e:?}); \
+                     the next login demotes it",
+                    self.run_id
+                );
+                return PanicCleanup::NoLease;
+            }
+        };
+        match output_store::fail_run_left_live(
+            &self.user_id,
+            &self.persona_id,
+            &self.key_hex,
+            &self.run_id,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return PanicCleanup::NotLive,
+            Err(e) => {
+                crate::write_failure::report(
+                    self.app_handle.as_ref(),
+                    crate::write_failure::Lost::Run,
+                    &format!(
+                        "execution: the failed status of panicked run {} was not saved: {e}",
+                        self.run_id
+                    ),
+                );
+                return PanicCleanup::WriteFailed;
+            }
+        }
+        if let Some(handle) = &self.app_handle {
+            use tauri::Emitter;
+            if let Err(e) = handle.emit("run-status-update", &panicked_run_status(&self.run_id)) {
+                log::warn!("execution: emit run-status-update failed: {e}");
+            }
+        }
+        let reply = if self.chat {
+            let result: Result<crate::conductor::lifecycle::RunResult, LifecycleError> = Err(
+                LifecycleError::Io(std::io::Error::other("the run's task panicked")),
+            );
+            Some(
+                crate::commands::messages::finalize_chat_reply(
+                    &self.user_id,
+                    &self.persona_id,
+                    &self.key_hex,
+                    &self.run_id,
+                    &result,
+                    self.app_handle.as_ref(),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        PanicCleanup::MarkedFailed(reply)
+    }
+}
+
+/// The run-status-update a panicked run ends with: 'failed', and nothing else
+/// (the FocusRun that would fill the step fields went with the task).
+fn panicked_run_status(run_id: &str) -> crate::conductor::lifecycle::RunStatusPayload {
+    crate::conductor::lifecycle::RunStatusPayload {
+        focus_run_id: run_id.to_owned(),
+        status: "failed".to_owned(),
+        current_step: 0,
+        total_steps: 0,
+        step_display_name: None,
+        step_content: None,
+        crisis_resource_block: None,
+        provenance_omissions: Vec::new(),
+        personal_flagged: None,
+        audit_unavailable: None,
+    }
 }
 
 #[tauri::command]
@@ -788,22 +926,37 @@ pub async fn resume_run(
             // is a safe no-op for any run_id with no owning messages.db row
             // (e.g. a Board-originated resume), so it's always correct to
             // call it here too.
+            // items.id=651: supervised, so a panic finishes the run as failed and
+            // finalizes a chat placeholder instead of leaving both waiting.
             let bg_user_id = request.user_id.clone();
             let bg_persona_id = request.persona_id.clone();
             let bg_key_hex = key_hex_str.clone();
             let bg_run_id = request.run_id.clone();
-            tokio::spawn(async move {
-                let result = run.resume_claimed_run().await;
-                crate::commands::messages::finalize_chat_reply(
-                    &bg_user_id,
-                    &bg_persona_id,
-                    &bg_key_hex,
-                    &bg_run_id,
-                    &result,
-                    run.app_handle.as_ref(),
-                )
-                .await;
-            });
+            let on_panic = PanickedRun {
+                user_id: request.user_id.clone(),
+                persona_id: request.persona_id.clone(),
+                key_hex: key_hex_str.clone(),
+                run_id: request.run_id.clone(),
+                chat: true,
+                app_handle: Some(app_handle.clone()),
+            };
+            crate::task_supervision::spawn_supervised_run(
+                "resumed_run",
+                async move {
+                    let result = run.resume_claimed_run().await;
+                    crate::commands::messages::finalize_chat_reply(
+                        &bg_user_id,
+                        &bg_persona_id,
+                        &bg_key_hex,
+                        &bg_run_id,
+                        &result,
+                        run.app_handle.as_ref(),
+                    )
+                    .await;
+                    result.map(|_| ())
+                },
+                move || on_panic.finish(),
+            );
 
             return Ok(request.run_id);
         }
@@ -1144,6 +1297,120 @@ mod tests {
             .await
             .unwrap()
             .get("n")
+    }
+
+    // -- items.id=651: a run whose task panics ---------------------------------
+
+    fn panicked(user: &str, run_id: &str, chat: bool) -> PanickedRun {
+        PanickedRun {
+            user_id: user.to_owned(),
+            persona_id: PERSONA.to_owned(),
+            key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+            run_id: run_id.to_owned(),
+            chat,
+            app_handle: None,
+        }
+    }
+
+    fn panicking_run() -> Result<(), String> {
+        panic!("test: the run's task panicked")
+    }
+
+    /// The panic happens in a real supervised task and the cleanup it runs is
+    /// the production one: the row ends 'failed' (not 'running'), its
+    /// snapshots and input are gone, as for a run that fails normally.
+    #[tokio::test]
+    async fn a_run_whose_task_panics_ends_failed_not_running() {
+        let _root = DataRoot::new().await;
+        let user = "panic-running";
+        seed_run(user, "run-1", "running", 2).await;
+        {
+            let mut conn = open_outputs_db(user, PERSONA, KEY).await.unwrap();
+            sqlx::query("UPDATE focus_runs SET user_input = 'typed text' WHERE id = 'run-1'")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let on_panic = panicked(user, "run-1", false);
+        let end = crate::task_supervision::supervise_run(
+            "test_run",
+            async { panicking_run() },
+            move || on_panic.finish(),
+        )
+        .await;
+        assert!(
+            matches!(end, crate::task_supervision::RunEnd::Panicked(_)),
+            "{end:?}"
+        );
+        assert_eq!(status_of(user, "run-1").await, "failed");
+        assert_eq!(snapshots_of(user, "run-1").await, 0);
+        let mut conn = open_outputs_db(user, PERSONA, KEY).await.unwrap();
+        let input: Option<String> =
+            sqlx::query_scalar("SELECT user_input FROM focus_runs WHERE id = 'run-1'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(input, None, "a failed run keeps no copy of its input");
+    }
+
+    /// An initializing run is live too.
+    #[tokio::test]
+    async fn an_initializing_run_whose_task_panics_ends_failed() {
+        let _root = DataRoot::new().await;
+        let user = "panic-initializing";
+        seed_run(user, "run-1", "initializing", 0).await;
+        assert_eq!(
+            panicked(user, "run-1", false).finish_with_outcome().await,
+            PanicCleanup::MarkedFailed(None)
+        );
+        assert_eq!(status_of(user, "run-1").await, "failed");
+    }
+
+    /// A run that had already ended, parked or been cancelled when the panic
+    /// came keeps its status: the cleanup never overwrites a cancel.
+    #[tokio::test]
+    async fn a_panic_after_the_run_left_running_changes_nothing() {
+        let _root = DataRoot::new().await;
+        let user = "panic-not-live";
+        for status in ["cancelled", "complete", "failed", "awaiting_user", "paused"] {
+            seed_run(user, status, status, 1).await;
+            assert_eq!(
+                panicked(user, status, false).finish_with_outcome().await,
+                PanicCleanup::NotLive,
+                "{status}"
+            );
+            assert_eq!(status_of(user, status).await, status);
+            assert_eq!(snapshots_of(user, status).await, 1, "{status}");
+        }
+    }
+
+    /// During a key rotation no lease is given: nothing is written, and the
+    /// row stays for the next login's demotion.
+    #[tokio::test]
+    async fn a_panic_during_a_key_rotation_writes_nothing() {
+        let _root = DataRoot::new().await;
+        let user = "panic-rotating";
+        seed_run(user, "run-1", "running", 1).await;
+        let flag = crate::auth::epoch_guard::begin_rotation(user).unwrap();
+        assert_eq!(
+            panicked(user, "run-1", false).finish_with_outcome().await,
+            PanicCleanup::NoLease
+        );
+        drop(flag);
+        assert_eq!(status_of(user, "run-1").await, "running");
+    }
+
+    /// A lost run id is not an error: nothing to finish.
+    #[tokio::test]
+    async fn a_panic_for_an_unknown_run_is_not_live() {
+        let _root = DataRoot::new().await;
+        let user = "panic-unknown";
+        seed_run(user, "other", "running", 0).await;
+        assert_eq!(
+            panicked(user, "missing", false).finish_with_outcome().await,
+            PanicCleanup::NotLive
+        );
+        assert_eq!(status_of(user, "other").await, "running");
     }
 
     #[tokio::test]

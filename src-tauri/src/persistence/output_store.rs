@@ -1593,6 +1593,48 @@ async fn settle_post_output_in_tx(
     Ok(true)
 }
 
+/// items.id=651: finish as failed a run whose task died (a panic in a detached
+/// run task) while its row still says it is live. Only a row at 'running' or
+/// 'initializing' changes, so a run that had already ended, parked or been
+/// cancelled keeps its status (a cancel is never overwritten). Like a run that
+/// fails normally (lifecycle.rs fail_run): the input columns are cleared
+/// (USER_INPUT_CLEARED_STATUSES), the snapshots are purged and the park is
+/// cleared, in one write transaction. Returns whether the row changed.
+pub async fn fail_run_left_live(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    run_id: &str,
+) -> Result<bool, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    crate::persistence::session_store::begin_write(&mut conn).await?;
+    let result = fail_run_left_live_in_tx(&mut conn, run_id).await;
+    crate::persistence::session_store::finish_write(&mut conn, result).await
+}
+
+async fn fail_run_left_live_in_tx(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<bool, OutputStoreError> {
+    let changed = sqlx::query(
+        "UPDATE focus_runs SET status = 'failed', user_input = NULL, external_input = NULL
+         WHERE id = ? AND status IN ('running', 'initializing')",
+    )
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM focus_run_snapshots WHERE focus_run_id = ?")
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await?;
+    clear_park_best_effort(conn, run_id).await;
+    Ok(true)
+}
+
 /// Update focus_runs.status to an arbitrary value.
 /// Used by submit_extract_confirm to set status='complete' after all
 /// candidate decisions are written and verified.

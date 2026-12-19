@@ -1684,7 +1684,7 @@ mod tests {
     #[test]
     fn every_spawn_site_takes_a_lease_or_is_listed() {
         let spawn_re = regex::Regex::new(
-            r"\b(tokio::spawn|spawn_supervised|tauri::async_runtime::spawn|std::thread::spawn|thread::spawn|spawn_blocking)\s*\(",
+            r"\b(tokio::spawn|spawn_supervised|spawn_supervised_run|tauri::async_runtime::spawn|std::thread::spawn|thread::spawn|spawn_blocking)\s*\(",
         )
         .unwrap();
         let mut files = Vec::new();

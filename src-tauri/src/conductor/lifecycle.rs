@@ -18360,7 +18360,8 @@ steps:
         let claim = resume
             .find("run.claim_resume().await")
             .expect("claim in resume_run");
-        let spawn = resume.find("tokio::spawn(").expect("spawn");
+        // items.id=651: the continuation is spawned supervised.
+        let spawn = resume.find("spawn_supervised_run(").expect("spawn");
         assert!(claim < spawn, "the claim is before the spawn");
         assert!(resume[spawn..].contains("run.resume_claimed_run().await"));
         assert!(!resume.contains("run.resume_execution()"));

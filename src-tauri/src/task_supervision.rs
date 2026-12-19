@@ -31,6 +31,73 @@ where
     tauri::async_runtime::spawn(supervise(name, restart, make_fut));
 }
 
+/// items.id=651: how a supervised run task ended. Each arm is also what was
+/// logged, so a test can check the logging without a log capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunEnd {
+    /// The run returned Ok: nothing is logged.
+    Finished,
+    /// The run returned an error, logged at warn (it used to be discarded).
+    Failed(String),
+    /// The run panicked: logged at error, and `on_panic` ran.
+    Panicked(String),
+    /// The task was cancelled (the runtime shutting down): logged at error.
+    Cancelled,
+}
+
+/// items.id=651: a detached Focus run or chat reply. `run` goes in its own
+/// task, which this supervisor awaits: an error the run returns is logged,
+/// and a panic is logged and then `on_panic` runs (in a task of its own, so
+/// a panic there is logged too and stops nothing else). The run is never
+/// restarted: a run that panicked is finished as failed by `on_panic`.
+pub fn spawn_supervised_run<Fut, E, P, PFut>(name: &'static str, run: Fut, on_panic: P)
+where
+    Fut: Future<Output = Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+    P: FnOnce() -> PFut + Send + 'static,
+    PFut: Future<Output = ()> + Send + 'static,
+{
+    tauri::async_runtime::spawn(supervise_run(name, run, on_panic));
+}
+
+/// The body of [`spawn_supervised_run`], separate so tests can await it.
+pub(crate) async fn supervise_run<Fut, E, P, PFut>(
+    name: &'static str,
+    run: Fut,
+    on_panic: P,
+) -> RunEnd
+where
+    Fut: Future<Output = Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+    P: FnOnce() -> PFut + Send + 'static,
+    PFut: Future<Output = ()> + Send + 'static,
+{
+    match tokio::spawn(run).await {
+        Ok(Ok(())) => RunEnd::Finished,
+        Ok(Err(e)) => {
+            log::warn!("task_supervision: run task '{name}' ended with an error: {e}");
+            RunEnd::Failed(e.to_string())
+        }
+        Err(join_err) if join_err.is_panic() => {
+            let what = join_err.to_string();
+            log::error!(
+                "task_supervision: run task '{name}' panicked: {what}; finishing it as failed"
+            );
+            if let Err(cleanup_err) = tokio::spawn(on_panic()).await {
+                log::error!(
+                    "task_supervision: the panic cleanup of run task '{name}' did not finish: \
+                     {cleanup_err}"
+                );
+            }
+            RunEnd::Panicked(what)
+        }
+        Err(join_err) => {
+            log::error!("task_supervision: run task '{name}' was cancelled: {join_err}");
+            RunEnd::Cancelled
+        }
+    }
+}
+
 /// Wait before the first restart of a panicked task (PROC-8).
 const FIRST_RESTART_WAIT: Duration = Duration::from_secs(1);
 /// The wait doubles after each panic in a row, up to this.
@@ -118,6 +185,71 @@ mod tests {
         })
         .await;
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    // -- items.id=651: supervise_run -------------------------------------------
+
+    fn panicking_run() -> Result<(), String> {
+        panic!("test: the run panicked")
+    }
+
+    #[tokio::test]
+    async fn a_run_that_panics_is_logged_and_its_cleanup_runs_once() {
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let counted = cleanups.clone();
+        let end = supervise_run("panics", async { panicking_run() }, move || async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+        match end {
+            RunEnd::Panicked(what) => assert!(what.contains("the run panicked"), "{what}"),
+            other => panic!("expected Panicked, got {other:?}"),
+        }
+        assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_returns_is_silent_and_runs_no_cleanup() {
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let counted = cleanups.clone();
+        let end = supervise_run(
+            "returns",
+            async { Ok::<(), String>(()) },
+            move || async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(end, RunEnd::Finished);
+        assert_eq!(cleanups.load(Ordering::SeqCst), 0);
+    }
+
+    /// The error a run returns used to be discarded (`let _result = ...`).
+    #[tokio::test]
+    async fn a_run_error_is_logged_not_discarded_and_runs_no_cleanup() {
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let counted = cleanups.clone();
+        let end = supervise_run(
+            "errors",
+            async { Err::<(), String>("the run's error".to_owned()) },
+            move || async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(end, RunEnd::Failed("the run's error".to_owned()));
+        assert_eq!(cleanups.load(Ordering::SeqCst), 0);
+    }
+
+    /// A cleanup that panics too is logged and does not take the supervisor
+    /// down with it.
+    #[tokio::test]
+    async fn a_cleanup_that_panics_does_not_stop_the_supervisor() {
+        let end = supervise_run("both_panic", async { panicking_run() }, || async {
+            panic!("test: the cleanup panicked")
+        })
+        .await;
+        assert!(matches!(end, RunEnd::Panicked(_)), "{end:?}");
     }
 
     /// PROC-8: when the shared.db pool cannot be created, startup stops
