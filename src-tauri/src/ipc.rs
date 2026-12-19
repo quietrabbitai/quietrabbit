@@ -91,6 +91,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::library::delete_output,
         commands::library::copy_output_to_clipboard,
         commands::library::export_output,
+        commands::library::archive_output,
+        commands::library::restore_output,
         commands::library::update_active_document,
         // items.id=572 -- DocumentRow lineage forward/backward lookup
         commands::library::list_forward_links,

@@ -326,6 +326,19 @@ export const commands = {
 	 */
 	exportOutput: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("export_output", { outputId, personaId })),
 	/**
+	 *  items.id=560: archive an output (decisions.id=421: any -> archived, left out
+	 *  of the default Library view, reversible only by restore_output). The status it
+	 *  had is recorded so restore can put it back. Returns whether it changed (false:
+	 *  already archived, or deleted). Same guard shape as delete_output.
+	 */
+	archiveOutput: (outputId: string, personaId: string) => typedError<boolean, string>(__TAURI_INVOKE("archive_output", { outputId, personaId })),
+	/**
+	 *  items.id=560: restore an archived output to the status it had when it was
+	 *  archived (items.id=557's Undo and the future Archive tab). Returns the status
+	 *  it now has, or None when it was not archived (nothing changed).
+	 */
+	restoreOutput: (outputId: string, personaId: string) => typedError<string | null, string>(__TAURI_INVOKE("restore_output", { outputId, personaId })),
+	/**
 	 *  Wires the Library "Update active document" action (decisions.id=826,
 	 *  items.id=557): `output_id` becomes canonical (document_relationship set
 	 *  to 'update'), `previous_output_id` is marked superseded_by `output_id`.
