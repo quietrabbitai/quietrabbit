@@ -28,12 +28,17 @@
 //   Intentionally non-scalable: bounded by design assumption of low contention
 //   (MAX_CONCURRENT_RUNS ≤ ~3–8). Revisit if that ceiling grows significantly.
 //
-// Non-RAII resource management (permit.forget + add_permits):
+// Resource management (permit.forget + add_permits):
 //   Preserved from Python oracle's explicit acquire/release method contract.
-//   Python lifecycle calls semaphore.release() in finally blocks — Rust lifecycle
-//   calls release_*() at cleanup. This is oracle-faithful, not an oversight.
-//   Every acquire path has exactly one corresponding release path.
-//   NOT replaced with SlotGuard RAII: that would redesign the lifecycle contract.
+//   Python lifecycle calls semaphore.release() in finally blocks. Rust has no
+//   finally: a step that panics or whose future is dropped between acquire and
+//   release never reaches its release call, and the one inference permit was
+//   forgotten, so every later step waited out its timeout ("busy") until the app
+//   restarted. items.id=624: the inference slot is therefore taken through
+//   inference_slot(), whose InferenceSlotGuard releases it on Drop (also while a
+//   panic unwinds). acquire_inference_slot/release_inference_slot stay as the
+//   guard's building blocks. The run slot keeps the bare pair: nothing in the
+//   app takes a run slot (only tests call acquire_run_slot).
 //
 // interactive_wait_count:
 //   Informational only (Layer 4 signal). Intentionally non-deterministic —
@@ -269,14 +274,40 @@ impl ConductorScheduler {
         acquired
     }
 
+    /// items.id=624: take the inference slot as a guard that releases it when
+    /// dropped. None on timeout (resource contention), as acquire_inference_slot
+    /// returns false. The guard is the one way production code holds the slot:
+    /// a panic, an early return or a dropped future gives it back.
+    pub async fn inference_slot(
+        &self,
+        run_id: &str,
+        priority: PathPriority,
+    ) -> Option<InferenceSlotGuard<'_>> {
+        if self.acquire_inference_slot(run_id, priority).await {
+            Some(InferenceSlotGuard {
+                scheduler: self,
+                run_id: run_id.to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+
     /// Release the inference slot after an Ollama call completes.
-    /// Must be called in a finally/drop guard to guarantee release.
+    /// Production code does not call this directly: InferenceSlotGuard's Drop
+    /// does (items.id=624).
     /// Non-holders are silently ignored — semaphore is not released.
     /// Clears stale preemption target if this holder was being targeted,
     /// preventing spurious yield signals on future background acquisitions.
     pub fn release_inference_slot(&self, run_id: &str) {
         let should_release = {
-            let mut state = self.state.lock().unwrap();
+            // A guard may drop while a panic unwinds: never panic again on a
+            // poisoned lock (no critical section here can poison it, but a
+            // second panic during unwinding would abort the process).
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.inference_holder.as_deref() == Some(run_id) {
                 state.inference_holder = None;
                 if state.preempt_requested_for.as_deref() == Some(run_id) {
@@ -326,9 +357,123 @@ impl ConductorScheduler {
     }
 }
 
+/// items.id=624: the inference slot, held by one run. Dropping it releases the
+/// slot (release_inference_slot), so a step that panics, returns early or whose
+/// future is dropped while it holds the slot cannot keep the only permit.
+#[must_use = "the inference slot is released as soon as this guard is dropped"]
+pub struct InferenceSlotGuard<'a> {
+    scheduler: &'a ConductorScheduler,
+    run_id: String,
+}
+
+impl Drop for InferenceSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.scheduler.release_inference_slot(&self.run_id);
+    }
+}
+
 impl Default for ConductorScheduler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod slot_guard_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Whether another run can take the slot within a short wait.
+    async fn slot_is_free(s: &ConductorScheduler) -> bool {
+        match tokio::time::timeout(
+            Duration::from_millis(200),
+            s.inference_slot("probe", PathPriority::Interactive),
+        )
+        .await
+        {
+            Ok(Some(guard)) => {
+                drop(guard);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_guard_frees_the_slot() {
+        let s = ConductorScheduler::new();
+        let guard = s
+            .inference_slot("run-1", PathPriority::Interactive)
+            .await
+            .expect("the slot is free");
+        assert_eq!(s.inference_slot_holder().as_deref(), Some("run-1"));
+        assert!(!slot_is_free(&s).await, "held while the guard lives");
+        drop(guard);
+        assert_eq!(s.inference_slot_holder(), None);
+        assert!(slot_is_free(&s).await);
+    }
+
+    /// The plan's test: abort a task that holds the slot, then the slot is free.
+    #[tokio::test]
+    async fn aborting_a_task_that_holds_the_slot_frees_it() {
+        let s = Arc::new(ConductorScheduler::new());
+        let held = Arc::new(tokio::sync::Notify::new());
+        let (task_s, task_held) = (s.clone(), held.clone());
+        let task = tokio::spawn(async move {
+            let _guard = task_s
+                .inference_slot("run-1", PathPriority::Interactive)
+                .await
+                .expect("the slot is free");
+            task_held.notify_one();
+            std::future::pending::<()>().await;
+        });
+        held.notified().await;
+        assert!(!slot_is_free(&s).await);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            slot_is_free(&s).await,
+            "an aborted holder gives the slot back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_that_panics_while_holding_the_slot_frees_it() {
+        let s = Arc::new(ConductorScheduler::new());
+        let task_s = s.clone();
+        let joined = tokio::spawn(async move {
+            let _guard = task_s
+                .inference_slot("run-1", PathPriority::Interactive)
+                .await
+                .expect("the slot is free");
+            panic!("test: the step panicked while holding the slot");
+        })
+        .await;
+        assert!(joined.unwrap_err().is_panic());
+        assert!(
+            slot_is_free(&s).await,
+            "a panicking holder gives the slot back"
+        );
+    }
+
+    /// One guard releases once: the permit count never grows past one, so two
+    /// runs can never hold the slot at the same time afterwards.
+    #[tokio::test]
+    async fn a_released_slot_has_exactly_one_permit() {
+        let s = ConductorScheduler::new();
+        for _ in 0..3 {
+            let g = s.inference_slot("run-1", PathPriority::Interactive).await;
+            drop(g);
+        }
+        assert_eq!(
+            s.inference_slot.available_permits(),
+            MAX_CONCURRENT_INFERENCE
+        );
+        let _first = s
+            .inference_slot("run-1", PathPriority::Interactive)
+            .await
+            .unwrap();
+        assert!(!slot_is_free(&s).await);
     }
 }
 

@@ -995,12 +995,14 @@ impl StepExecutor {
             options: Some(options),
         };
 
-        // -- Step 10 — acquire slot; generate; release slot (always, matching finally) --
-        let inference_acquired = scheduler
-            .acquire_inference_slot(&ctx.focus_run_id, PathPriority::Interactive)
+        // -- Step 10 — take the slot; generate; give it back --
+        // items.id=624: the slot is a guard, released on Drop, so a panic or a
+        // dropped future between here and the drops below cannot keep it.
+        let inference_slot = scheduler
+            .inference_slot(&ctx.focus_run_id, PathPriority::Interactive)
             .await;
 
-        if !inference_acquired {
+        let Some(inference_slot) = inference_slot else {
             return Ok(Some(
                 failure_handler.handle(
                     &ConductorError::OllamaUnavailable {
@@ -1013,7 +1015,7 @@ impl StepExecutor {
                     retry_count,
                 ),
             ));
-        }
+        };
 
         // items.id=715: a hosted step streams only when the run's owner asked
         // for it (API Chat). A local step never does.
@@ -1118,13 +1120,14 @@ impl StepExecutor {
             // Release the inference slot, then end the step. The run's owner
             // (lifecycle) sees the stop and cancels the run; this failure is
             // never shown or retried.
-            scheduler.release_inference_slot(&ctx.focus_run_id);
+            drop(inference_slot);
             return Ok(Some(stopped_failure(ctx)));
         };
         let generate_result: Result<_, ConductorError> = generate_result;
 
-        // Python oracle: finally block — always release regardless of generate result.
-        scheduler.release_inference_slot(&ctx.focus_run_id);
+        // Python oracle: finally block — release before the result is handled,
+        // whatever it is, so the next step can take the slot.
+        drop(inference_slot);
 
         let response = match generate_result {
             Ok(r) => r,
@@ -7757,9 +7760,13 @@ mod tests {
         let attempt = body.find("attempt.once(").expect("the attempt call");
         let wait = body.find("wait_before_retry(").expect("the wait call");
         assert!(attempt < wait, "the wait follows the attempt");
-        assert_eq!(prod.matches("acquire_inference_slot(").count(), 1);
-        assert_eq!(prod.matches("release_inference_slot(").count(), 2);
-        let acquire = prod.find("acquire_inference_slot(").unwrap();
+        // items.id=624: the slot is held only as a guard, taken once and
+        // dropped on the stop path and the normal path.
+        assert_eq!(prod.matches(".inference_slot(").count(), 1);
+        assert_eq!(prod.matches("acquire_inference_slot(").count(), 0);
+        assert_eq!(prod.matches("release_inference_slot(").count(), 0);
+        assert_eq!(prod.matches("drop(inference_slot);").count(), 2);
+        let acquire = prod.find(".inference_slot(").unwrap();
         assert!(acquire > prod.find("async fn execute_once").unwrap());
     }
 
