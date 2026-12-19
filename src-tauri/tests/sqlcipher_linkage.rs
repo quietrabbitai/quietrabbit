@@ -329,3 +329,72 @@ async fn a_database_written_by_4_14_0_opens_unchanged() {
 async fn a_database_written_by_4_18_0_opens_unchanged() {
     an_older_database_opens_unchanged("written_by_4_18_0.bin").await;
 }
+
+// -- items.id=700: macOS runs the pinned SQLCipher, not the system's SQLite ----
+
+/// The version string of the SQLite that macOS itself ships, from
+/// /usr/lib/libsqlite3.dylib (which dyld serves from its shared cache; the file
+/// need not be on disk). Opened RTLD_LOCAL and asked for one function by name,
+/// so it is the system's own copy and never the one in this process.
+#[cfg(target_os = "macos")]
+fn system_sqlite_version() -> String {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    // SAFETY: dlopen and dlsym are called with NUL-terminated literals. The
+    // function found is sqlite3_libversion, which takes no argument and returns
+    // a pointer to a static, NUL-terminated string. The handle is closed after
+    // the string is copied.
+    unsafe {
+        let handle: *mut c_void = libc::dlopen(
+            c"/usr/lib/libsqlite3.dylib".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        assert!(
+            !handle.is_null(),
+            "the system's libsqlite3.dylib cannot be opened"
+        );
+        let symbol = libc::dlsym(handle, c"sqlite3_libversion".as_ptr());
+        assert!(
+            !symbol.is_null(),
+            "the system's libsqlite3 has no sqlite3_libversion"
+        );
+        let libversion: unsafe extern "C" fn() -> *const c_char = std::mem::transmute(symbol);
+        let version = CStr::from_ptr(libversion()).to_string_lossy().into_owned();
+        let _: c_int = libc::dlclose(handle);
+        version
+    }
+}
+
+/// decisions.id=995: every macOS build links the pinned SQLCipher statically.
+/// WebKit loads the system's plain SQLite into the same process, so the two must
+/// be told apart: SQLCipher answers `PRAGMA cipher_version` with the pin, and
+/// the system's copy, opened by path, reports a different SQLite.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_runs_the_pinned_sqlcipher_and_not_the_systems_sqlite() {
+    let file = NamedTempFile::new().unwrap();
+    let mut conn = open_connection(file.path(), Some(KEY_HEX), false)
+        .await
+        .unwrap();
+    let cipher: String = sqlx::query_scalar("PRAGMA cipher_version")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let ours: String = sqlx::query_scalar("SELECT sqlite_version()")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.expect("connection must close");
+
+    assert!(
+        cipher.starts_with("4.21.0"),
+        "cipher_version is '{cipher}', not the pinned 4.21.0"
+    );
+    let system = system_sqlite_version();
+    // If Apple ever ships the very SQLite 4.21.0 is built on, this stops telling
+    // the two apart and says so here.
+    assert_ne!(
+        system, ours,
+        "the system's SQLite and the linked one report the same version {ours}"
+    );
+}

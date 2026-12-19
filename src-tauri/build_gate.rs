@@ -136,8 +136,9 @@ pub fn no_pane_host_message(target_os: &str) -> String {
 // Linux (decisions.id=980 is the baseline): dev, test and CI builds link the
 // system's SQLCipher, and a release links the static prefix that
 // scripts/release/build_sqlcipher.sh --static builds (decisions.id=983).
-// Windows (items.id=798, decisions.id=995): every profile links a static
-// prefix, with no opt-out. macOS is built as before (items.id=700).
+// Windows (items.id=798) and macOS (items.id=700), decisions.id=995: every
+// profile links a static prefix, with no opt-out. Any other OS is refused: the
+// system's SQLCipher is a Linux development convenience and nothing else.
 
 /// Lets a local release build link the system's SQLCipher. Only the exact
 /// string "1" opts out. Never for a shipped artifact: the release job's guards
@@ -149,8 +150,9 @@ pub const SYSTEM_SQLCIPHER_OPT_OUT: &str = "QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPH
 pub enum SqlcipherGate {
     /// The system's SQLCipher, found with pkg-config.
     System,
-    /// A static build (Linux, or any Windows build): check the prefix, then
-    /// hide the archives' symbols (Linux) or link libcrypto (Windows).
+    /// A static build (Linux, or any Windows or macOS build): check the prefix,
+    /// then hide the archives' symbols (Linux), link libcrypto (Windows) or
+    /// leave the exported symbols to scripts/release/check_macos_linkage.py.
     Static,
     /// A Linux release with the system's SQLCipher and the explicit opt-out.
     SystemReleaseOptOut,
@@ -160,6 +162,11 @@ pub enum SqlcipherGate {
     BadStaticValue,
     /// A Windows build without static mode, in any profile: the build must fail.
     WindowsNeedsStatic,
+    /// A macOS build without static mode, in any profile: the build must fail
+    /// (decisions.id=995). The system's and Homebrew's SQLCipher are never linked.
+    MacosNeedsStatic,
+    /// Any target other than Linux, Windows and macOS: the build must fail.
+    UnsupportedTarget,
 }
 
 /// `target_os` is CARGO_CFG_TARGET_OS (the target, not the build script's
@@ -175,15 +182,22 @@ pub fn sqlcipher_gate(
     static_env: Option<&str>,
     opt_out: Option<&str>,
 ) -> SqlcipherGate {
-    if target_os == "windows" {
-        return match static_env {
-            Some("1") => SqlcipherGate::Static,
-            Some(_) => SqlcipherGate::BadStaticValue,
-            None => SqlcipherGate::WindowsNeedsStatic,
-        };
+    // Windows and macOS: static in every profile, no opt-out (decisions.id=995).
+    for (os, missing) in [
+        ("windows", SqlcipherGate::WindowsNeedsStatic),
+        ("macos", SqlcipherGate::MacosNeedsStatic),
+    ] {
+        if target_os == os {
+            return match static_env {
+                Some("1") => SqlcipherGate::Static,
+                Some(_) => SqlcipherGate::BadStaticValue,
+                None => missing,
+            };
+        }
     }
+    // No other OS falls back to the system's SQLCipher.
     if target_os != "linux" {
-        return SqlcipherGate::System;
+        return SqlcipherGate::UnsupportedTarget;
     }
     match static_env {
         Some("1") => SqlcipherGate::Static,
@@ -202,7 +216,7 @@ pub struct StaticSqlcipherEnv<'a> {
     pub include_dir: Option<&'a str>,
     pub openssl_dir: Option<&'a str>,
     pub openssl_static: Option<&'a str>,
-    /// SQLCIPHER_NO_PKG_CONFIG; only a Windows build reads it.
+    /// SQLCIPHER_NO_PKG_CONFIG; a Windows or macOS build requires it.
     pub no_pkg_config: Option<&'a str>,
 }
 
@@ -224,7 +238,11 @@ pub fn static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String> {
                 }
                 for name in names {
                     let name = name.to_string_lossy();
-                    if name.starts_with("libsqlcipher.so") || name.starts_with("libsqlite3.so") {
+                    let shared_so =
+                        name.starts_with("libsqlcipher.so") || name.starts_with("libsqlite3.so");
+                    let shared_dylib = name.ends_with(".dylib")
+                        && (name.starts_with("libsqlcipher.") || name.starts_with("libsqlite3."));
+                    if shared_so || shared_dylib {
                         problems.push(format!("{dir} holds a shared library: {name}"));
                     }
                 }
@@ -272,6 +290,42 @@ pub fn windows_static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String>
     }
     if env.no_pkg_config != Some("1") {
         problems.push("SQLCIPHER_NO_PKG_CONFIG is not 1".to_owned());
+    }
+    problems
+}
+
+/// Everything wrong with a macOS static build's prefix (items.id=700,
+/// decisions.id=995). The Linux checks hold (libsqlcipher.a, no shared SQLCipher
+/// or SQLite beside it, OPENSSL_STATIC=1), and so do two more:
+/// - SQLCIPHER_NO_PKG_CONFIG must be 1. libsqlite3-sys asks pkg-config even when
+///   SQLCIPHER_LIB_DIR is set, and a Mac with Homebrew's sqlcipher.pc would let
+///   that one replace the link lines for the folder checked here (the same hole
+///   items.id=1046 closed on Windows).
+/// - OPENSSL_DIR/lib must hold libcrypto.a and libssl.a and no .dylib, so that
+///   openssl-sys cannot link a shared OpenSSL (decisions.id=995 point 3, 6).
+pub fn macos_static_sqlcipher_problems(env: StaticSqlcipherEnv) -> Vec<String> {
+    let mut problems = static_sqlcipher_problems(env);
+    if env.no_pkg_config != Some("1") {
+        problems.push("SQLCIPHER_NO_PKG_CONFIG is not 1".to_owned());
+    }
+    if let Some(dir) = env.openssl_dir.filter(|d| !d.is_empty()) {
+        let lib = Path::new(dir).join("lib");
+        match file_names(&lib) {
+            Err(e) => problems.push(format!("{} cannot be read: {e}", lib.display())),
+            Ok(names) => {
+                for archive in ["libcrypto.a", "libssl.a"] {
+                    if !lib.join(archive).is_file() {
+                        problems.push(format!("{} holds no {archive}", lib.display()));
+                    }
+                }
+                for name in names {
+                    let name = name.to_string_lossy();
+                    if name.ends_with(".dylib") {
+                        problems.push(format!("{} holds a shared library: {name}", lib.display()));
+                    }
+                }
+            }
+        }
     }
     problems
 }
@@ -327,6 +381,23 @@ pub fn windows_crypto_link_lines(openssl_dir: &str) -> Vec<String> {
     lines
 }
 
+/// The link lines of a macOS static build. libsqlite3-sys links libsqlcipher.a
+/// and nothing it needs. On Linux openssl-sys links libcrypto (native-tls needs
+/// it there); on macOS native-tls uses Apple's Security framework, so no crate
+/// in the target's graph links OpenSSL (cargo tree -e normal,build,no-proc-macro
+/// for aarch64- and x86_64-apple-darwin finds no openssl-sys, items.id=700). The
+/// archive SQLCipher was compiled against is named here. SQLCipher uses only
+/// libcrypto, not libssl.
+pub fn macos_crypto_link_lines(openssl_dir: &str) -> Vec<String> {
+    vec![
+        format!(
+            "cargo:rustc-link-search=native={}",
+            Path::new(openssl_dir).join("lib").display()
+        ),
+        "cargo:rustc-link-lib=static=crypto".to_owned(),
+    ]
+}
+
 fn file_names(dir: &Path) -> io::Result<BTreeSet<OsString>> {
     std::fs::read_dir(dir)?
         .map(|entry| entry.map(|e| e.file_name()))
@@ -369,6 +440,28 @@ pub fn windows_sqlcipher_blocked_message() -> String {
      scripts/release/build_sqlcipher.sh --static <new directory>, run in Git Bash inside an\n\
      MSVC x64 environment, builds that prefix and writes the variables to its build.env."
         .to_owned()
+}
+
+/// The panic text for SqlcipherGate::MacosNeedsStatic.
+pub fn macos_sqlcipher_blocked_message() -> String {
+    "refusing to build for macOS without a static SQLCipher (items.id=700, \
+     decisions.id=995).\n\
+     \n\
+     Every macOS build links SQLCipher and OpenSSL statically. There is no opt-out, and\n\
+     neither the system's nor Homebrew's SQLCipher or OpenSSL is ever linked.\n\
+     Run scripts/release/build_sqlcipher.sh --static <new directory> on this architecture\n\
+     and set every variable in <new directory>/build.env (SQLCIPHER_STATIC=1,\n\
+     SQLCIPHER_LIB_DIR, SQLCIPHER_INCLUDE_DIR, OPENSSL_DIR, OPENSSL_STATIC=1 and\n\
+     SQLCIPHER_NO_PKG_CONFIG=1)."
+        .to_owned()
+}
+
+/// The panic text for SqlcipherGate::UnsupportedTarget.
+pub fn unsupported_target_message(target_os: &str) -> String {
+    format!(
+        "refusing to build for target_os '{target_os}' (decisions.id=995): Quiet Rabbit \
+         builds for Linux, Windows and macOS, and only Linux ever links the system's SQLCipher."
+    )
 }
 
 /// The panic text for SqlcipherGate::BadStaticValue.

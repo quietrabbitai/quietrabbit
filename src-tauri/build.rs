@@ -325,6 +325,12 @@ fn link_sqlcipher() {
         SqlcipherGate::WindowsNeedsStatic => {
             panic!("{}", build_gate::windows_sqlcipher_blocked_message())
         }
+        SqlcipherGate::MacosNeedsStatic => {
+            panic!("{}", build_gate::macos_sqlcipher_blocked_message())
+        }
+        SqlcipherGate::UnsupportedTarget => {
+            panic!("{}", build_gate::unsupported_target_message(&target_os))
+        }
         SqlcipherGate::BadStaticValue => panic!(
             "{}",
             build_gate::sqlcipher_static_value_message(&static_env.unwrap_or_default())
@@ -345,6 +351,8 @@ fn link_sqlcipher() {
             let windows = target_os == "windows";
             let problems = if windows {
                 build_gate::windows_static_sqlcipher_problems(env)
+            } else if target_os == "macos" {
+                build_gate::macos_static_sqlcipher_problems(env)
             } else {
                 build_gate::static_sqlcipher_problems(env)
             };
@@ -367,7 +375,20 @@ fn link_sqlcipher() {
                     println!("cargo:rerun-if-changed={dir}");
                     println!("cargo:rerun-if-changed={dir}/libsqlcipher.a");
                 }
-                println!("{}", build_gate::exclude_libs_link_arg());
+                if target_os == "macos" {
+                    for line in build_gate::macos_crypto_link_lines(
+                        openssl_dir.as_deref().unwrap_or_default(),
+                    ) {
+                        println!("{line}");
+                    }
+                }
+                // --exclude-libs is GNU ld's. Apple's linker has no such option,
+                // and nothing is guessed in its place: whether a macOS binary
+                // exports a sqlite3_* or OpenSSL symbol is measured with
+                // scripts/release/check_macos_linkage.py (items.id=700).
+                if target_os == "linux" {
+                    println!("{}", build_gate::exclude_libs_link_arg());
+                }
             }
         }
         gate @ (SqlcipherGate::System | SqlcipherGate::SystemReleaseOptOut) => {
