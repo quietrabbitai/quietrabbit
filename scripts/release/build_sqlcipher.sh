@@ -71,21 +71,31 @@ OPENSSL_URL=https://github.com/openssl/openssl/releases/download/openssl-$OPENSS
 OPENSSL_KEY_FINGERPRINT=B146647E45A7B33947AB226B2A2C87D161692D40
 OPENSSL_KEY_FILE=$(cd "$(dirname "$0")" && pwd)/openssl-release-key.asc
 
-# Compiled into libcrypto: where it looks for openssl.cnf (openssldir) and for
-# modules (under prefix). Only root can create /nonexistent and it normally does
-# not exist, so no distribution's configuration changes how the shipped app
-# behaves (OPENSSL_CONF in the environment still does). The files are staged
+# no-autoload-config (items.id=1048): OpenSSL loads no openssl.cnf on its own,
+# neither the one in the compiled openssldir nor the one OPENSSL_CONF names, so
+# no file on the machine changes how the shipped app behaves. no-engine: no
+# engine, so no engine section in a config could load code either. The probe
+# fails the build if the headers lack either option, and runs with a config that
+# would make SHA-256 unavailable if it were read. no-dso (no dynamic loading at
+# all) is not used: it was not ruled.
+#
+# The directories below are the second layer. Compiled into libcrypto: where it
+# looks for openssl.cnf (openssldir) and for modules (under prefix). Only root
+# can create /nonexistent and it normally does not exist. The files are staged
 # with DESTDIR, so no build machine path is compiled in as a place to look.
 # HTTPS certificates do not come from here: native-tls finds the system's.
 #
 # Windows (items.id=1046) has no such directory at the top of a drive: any user
-# can normally create C:\nonexistent and put an openssl.cnf there. Only an
-# administrator can create a folder in Program Files. Registry lookups need
-# -DOSSL_WINCTX, which is not passed; the probe checks that and each path.
+# can normally create C:\nonexistent and put an openssl.cnf there, and where
+# Windows is not on C: any user can create C:\Program Files too (items.id=1048).
+# Otherwise only an administrator can create a folder in Program Files.
+# Registry lookups need -DOSSL_WINCTX, which is not passed; the probe checks
+# that and each path. The Windows probe also plants an openssl.cnf in the
+# compiled folder and must not be affected by it.
 OPENSSL_PREFIX=/nonexistent/quietrabbit-openssl
 [ -z "$WINDOWS" ] || OPENSSL_PREFIX='C:/Program Files/QuietRabbit-nonexistent/openssl'
 OPENSSL_DIR_COMPILED=$OPENSSL_PREFIX/ssl
-OPENSSL_CONFIGURE=(no-shared no-module no-tests
+OPENSSL_CONFIGURE=(no-shared no-module no-tests no-autoload-config no-engine
   "--prefix=$OPENSSL_PREFIX" "--openssldir=$OPENSSL_DIR_COMPILED" --libdir=lib)
 
 # The flags mirror Debian's own sqlcipher packaging (debian/rules), so the
@@ -297,7 +307,9 @@ prefix=$(cd "$2" && pwd)
 [[ $prefix != *[[:space:]]* ]] || die "the prefix path must not contain spaces"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# $planted: the folder the Windows probe plants a config in (items.id=1048).
+planted=
+trap 'rm -rf "$work"; [ -z "$planted" ] || rm -rf "$planted"' EXIT
 
 # --- OpenSSL (static only) ---------------------------------------------------
 
@@ -535,8 +547,16 @@ cat >"$work/probe.c" <<'EOF'
 #include <sqlite3.h>
 #include <stdio.h>
 #include <string.h>
-#ifdef _WIN32
+#ifdef QR_PINNED_OPENSSL
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
+/* The pinned OpenSSL is built to read no config (items.id=1048). */
+#ifndef OPENSSL_NO_AUTOLOAD_CONFIG
+#error OpenSSL was not built with no-autoload-config
+#endif
+#ifndef OPENSSL_NO_ENGINE
+#error OpenSSL was not built with no-engine
+#endif
 #endif
 static int first_value(void *seen, int n, char **values, char **names) {
   (void)names;
@@ -629,6 +649,19 @@ static int windows_checks(sqlite3 *db, int argc, char **argv) {
 int main(int argc, char **argv) {
   sqlite3 *db;
   char *message = 0, version[128] = "", provider[128] = "";
+#ifdef QR_PINNED_OPENSSL
+  /* First, before anything starts OpenSSL: the script has put a config where
+     OpenSSL would look (OPENSSL_CONF, and on Windows the compiled folder) that
+     makes SHA-256 unavailable if it is read. */
+  {
+    EVP_MD *sha256 = EVP_MD_fetch(NULL, "SHA256", NULL);
+    if (!sha256) {
+      fprintf(stderr, "probe: OpenSSL read a config file\n");
+      return 1;
+    }
+    EVP_MD_free(sha256);
+  }
+#endif
   if (argc < 2 || sqlite3_open(":memory:", &db) != SQLITE_OK) return 1;
   if (sqlite3_exec(db, "PRAGMA key = 'probe'; CREATE VIRTUAL TABLE t USING fts5(a);",
                    0, 0, &message) != SQLITE_OK ||
@@ -661,13 +694,33 @@ EOF
 if [ -n "$WINDOWS" ]; then
   libraries=("$(cygpath -m "$prefix/lib/sqlcipher.lib")"
     "$(cygpath -m "$prefix/openssl/lib/libcrypto.lib")" "${WINDOWS_CRYPTO_LIBS[@]/%/.lib}")
-  native cl -nologo -MD -DSQLITE_HAS_CODEC -I"$(cygpath -m "$prefix/include")" \
+  native cl -nologo -MD -DSQLITE_HAS_CODEC -DQR_PINNED_OPENSSL -I"$(cygpath -m "$prefix/include")" \
     -I"$(cygpath -m "$prefix/openssl/include")" "-Fe$(cygpath -m "$work/probe.exe")" \
     "-Fo$(cygpath -m "$work/probe.obj")" "$(cygpath -m "$work/probe.c")" "${libraries[@]}" ||
     die "the probe did not link"
-  (cd "$work" && native ./probe.exe "$SQLCIPHER_VERSION" "OpenSSL $OPENSSL_VERSION " \
-    "$OPENSSL_PREFIX" "${SQLCIPHER_DEFINES[@]}" "${SQLCIPHER_CONFIGURED_DEFINES[@]}") ||
-    die "the probe failed"
+  # A config that makes SHA-256 unavailable if OpenSSL reads it (items.id=1048).
+  # Primary check: the file planted in the compiled folder, which does not
+  # depend on the environment. This machine's administrator can create it; the
+  # trap removes it however the probe ends. Second: OPENSSL_CONF naming it.
+  # Both the probe and libcrypto link the dynamic C runtime (the probe is cl
+  # -MD; libcrypto.lib is built /MT /Zl, which names no runtime of its own), so
+  # they read the one environment.
+  printf 'openssl_conf = qr\n[qr]\nalg_section = a\n[a]\ndefault_properties = p\n[p]\ndefault_properties = fips=yes\n' \
+    >"$work/fips.cnf"
+  [ ! -e "${OPENSSL_PREFIX%/*}" ] || die "${OPENSSL_PREFIX%/*} exists on this machine"
+  planted=${OPENSSL_PREFIX%/*}
+  mkdir -p "$OPENSSL_DIR_COMPILED"
+  cp "$work/fips.cnf" "$OPENSSL_DIR_COMPILED/openssl.cnf"
+  (cd "$work" && unset OPENSSL_CONF && native ./probe.exe "$SQLCIPHER_VERSION" \
+    "OpenSSL $OPENSSL_VERSION " "$OPENSSL_PREFIX" "${SQLCIPHER_DEFINES[@]}" \
+    "${SQLCIPHER_CONFIGURED_DEFINES[@]}") ||
+    die "the probe failed with an openssl.cnf in OpenSSL's compiled folder"
+  rm -rf "$planted"
+  planted=
+  (cd "$work" && OPENSSL_CONF=$(cygpath -m "$work/fips.cnf") native ./probe.exe \
+    "$SQLCIPHER_VERSION" "OpenSSL $OPENSSL_VERSION " "$OPENSSL_PREFIX" \
+    "${SQLCIPHER_DEFINES[@]}" "${SQLCIPHER_CONFIGURED_DEFINES[@]}") ||
+    die "the probe failed with OPENSSL_CONF naming a config"
   needed=$(native dumpbin -nologo -dependents "$(cygpath -m "$work/probe.exe")" | tr -d '\r')
   echo "$needed"
   # KERNEL32 shows that the list was read at all.
@@ -682,9 +735,14 @@ elif [ "$mode" = shared ]; then
   cc -DSQLITE_HAS_CODEC -o "$work/probe" "$work/probe.c" $flags
   LD_LIBRARY_PATH="$prefix/lib" "$work/probe" "$SQLCIPHER_VERSION"
 else
-  cc -DSQLITE_HAS_CODEC -I"$prefix/include" -o "$work/probe" "$work/probe.c" \
+  cc -DSQLITE_HAS_CODEC -DQR_PINNED_OPENSSL -I"$prefix/include" -I"$prefix/openssl/include" \
+    -o "$work/probe" "$work/probe.c" \
     "$prefix/lib/libsqlcipher.a" "$prefix/openssl/lib/libcrypto.a" -ldl -lpthread -lm
-  env -u LD_LIBRARY_PATH "$work/probe" "$SQLCIPHER_VERSION" "OpenSSL $OPENSSL_VERSION "
+  # A config that makes SHA-256 unavailable if OpenSSL reads it (items.id=1048).
+  printf 'openssl_conf = qr\n[qr]\nalg_section = a\n[a]\ndefault_properties = p\n[p]\ndefault_properties = fips=yes\n' \
+    >"$work/fips.cnf"
+  env -u LD_LIBRARY_PATH OPENSSL_CONF="$work/fips.cnf" "$work/probe" "$SQLCIPHER_VERSION" \
+    "OpenSSL $OPENSSL_VERSION "
   needed=$(LC_ALL=C readelf -d "$work/probe" | grep '(NEEDED)')
   if grep -qE '\[lib(sqlite3|sqlcipher|ssl|crypto)[.]' <<<"$needed"; then
     die "the static probe still needs a shared SQLite or OpenSSL: $needed"
