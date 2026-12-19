@@ -719,15 +719,60 @@ function checkI18nConsistency(): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// items.id=644: no hard-coded sign-in. The DIAG_329 "Dev login" button in
+// LoginForm.tsx called login() with a literal name and password (removed).
+// A dev build still signs in through the ordinary form: on an empty profile
+// login() creates the account from whatever name and password are typed
+// (commands/auth.rs, the bootstrap branch). Kept in this file, which already
+// scans every source file and is wired into `npm test`, so no new entry is
+// needed in package.json.
+// ---------------------------------------------------------------------------
+
+const HARD_CODED_LOGIN_RULES: { re: RegExp; rule: string; raw?: boolean }[] = [
+  { re: /DIAG_329/, rule: 'the DIAG_329 dev-login scaffolding marker', raw: true },
+  { re: /\bhandleDevLogin\b/, rule: 'a dev-login handler' },
+  { re: /\bDev login\b/i, rule: 'a "Dev login" control' },
+  {
+    re: /\b(?:performLogin|login)\s*\(\s*['"`]/,
+    rule: 'a sign-in call whose name argument is a literal',
+  },
+  {
+    re: /\b(?:performLogin|login)\s*\([^()]*,\s*['"`]/,
+    rule: 'a sign-in call whose password argument is a literal',
+  },
+  { re: /['"`]jason['"`]/i, rule: 'the old dev account name as a literal' },
+]
+
+function checkNoHardCodedLogin(): string[] {
+  const failures: string[] = []
+  const files = walk(SRC_ROOT, ['.tsx', '.ts']).filter(
+    (f) => !f.endsWith('.test.ts') && !f.endsWith('bindings.ts'),
+  )
+  for (const file of files) {
+    const raw = fs.readFileSync(file, 'utf8')
+    const code = stripJsComments(raw)
+    for (const { re, rule, raw: onRaw } of HARD_CODED_LOGIN_RULES) {
+      const text = onRaw ? raw : code
+      const m = re.exec(text)
+      if (m) {
+        failures.push(`${relPath(file)}:${lineAt(text, m.index)}: ${rule} (items.id=644)`)
+      }
+    }
+  }
+  return failures
+}
+
+// ---------------------------------------------------------------------------
 
 const cssFailures = checkCssConsistency()
 const i18nFailures = checkI18nConsistency()
-const allFailures = [...cssFailures, ...i18nFailures]
+const loginFailures = checkNoHardCodedLogin()
+const allFailures = [...cssFailures, ...i18nFailures, ...loginFailures]
 
 assert.equal(
   allFailures.length,
   0,
-  `\n${allFailures.length} CSS/i18n consistency failure(s):\n` + allFailures.map((f) => `  - ${f}`).join('\n'),
+  `\n${allFailures.length} CSS/i18n/sign-in consistency failure(s):\n` + allFailures.map((f) => `  - ${f}`).join('\n'),
 )
 
 console.log('styleAndI18nConsistency.test.ts: all assertions passed')

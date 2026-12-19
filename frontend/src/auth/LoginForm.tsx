@@ -107,19 +107,6 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
     await performLogin(displayName, submitted)
   }
 
-  // DIAG_329 (items.id=329): dev-only test scaffolding -- logs straight into
-  // the local dev/test account ("jason"/"jason", auto-created by login()'s
-  // own bootstrap-on-first-call branch same as any other display name) with
-  // no typing, so Cloud Chat pane-testing iterations don't each pay for a manual
-  // login. import.meta.env.DEV is Vite's build-time flag (false, and this
-  // whole branch dead-code-eliminated, in a production build -- see
-  // MiddleZone.tsx:59 for the only other use of this convention in the
-  // codebase). Remove once items.id=329's Cloud Chat pane work no longer needs
-  // fast iteration.
-  const handleDevLogin = () => {
-    void performLogin('jason', 'jason')
-  }
-
   if (mode === 'restore') {
     return (
       <RestoreAccessForm
@@ -181,13 +168,6 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
       <button type="button" onClick={() => setMode('restore')} disabled={submitting}>
         {t('auth.forgotPassword')}
       </button>
-
-      {/* DIAG_329 (items.id=329): dev-only, see handleDevLogin's own comment. */}
-      {import.meta.env.DEV && (
-        <button type="button" onClick={handleDevLogin} disabled={submitting}>
-          Dev login
-        </button>
-      )}
 
       {failureView &&
         (failureView.suffix !== null ? (
