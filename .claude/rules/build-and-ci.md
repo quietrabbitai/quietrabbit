@@ -297,14 +297,20 @@ block and linux-release.yml call it, and the CI cache keys hash the file.
 - tests/sqlcipher_linkage.rs opens databases written by 4.14.0 and 4.18.0
   (tests/fixtures/sqlcipher). Moving the pin: add a pair for the old one.
 - `--static <prefix>`: the pinned OpenSSL 3.5 LTS (no-shared no-module
-  no-tests, hash-checked before it is unpacked), then lib/libsqlcipher.a
+  no-tests no-autoload-config no-engine, hash-checked before it is unpacked), then lib/libsqlcipher.a
   compiled against its headers (the script fails on any other OpenSSL header),
   with its own sqlcipher.pc. Its probe needs FTS5, cipher_version, OpenSSL's
   version as cipher_provider_version and no shared SQLite or OpenSSL. The
   release job's build.
 - Either writes <prefix>/build.env, the variables a cargo build needs.
-- OpenSSL's prefix and openssldir are under /nonexistent (staged with DESTDIR):
-  no system openssl.cnf or module is loaded by default (OPENSSL_CONF still is).
+- no-autoload-config (items.id=1048): OpenSSL reads no openssl.cnf on its own,
+  neither the compiled openssldir's nor OPENSSL_CONF's; no-engine removes
+  engines. The probe does not compile unless the headers define
+  OPENSSL_NO_AUTOLOAD_CONFIG and OPENSSL_NO_ENGINE, and starts by fetching
+  SHA-256 with OPENSSL_CONF naming a config that makes it unavailable if read.
+  no-dso was not ruled and is not used (it would stop OpenSSL loading any module).
+- Second layer: OpenSSL's prefix and openssldir are under /nonexistent (staged
+  with DESTDIR), so no system openssl.cnf or module is found there.
   HTTPS roots come from openssl-probe through native-tls.
 - OpenSSL publishes the hash only as the release's .sha256 file; the
   announcement states none.
@@ -335,11 +341,19 @@ block and linux-release.yml call it, and the CI cache keys hash the file.
   - Defines: SQLCIPHER_DEFINES is shared with Linux;
     SQLCIPHER_CONFIGURED_DEFINES names what ./configure adds there. Change it
     with SQLCIPHER_CONFIGURE.
-  - OpenSSL's prefix is C:/Program Files/QuietRabbit-nonexistent/openssl: a
-    normal user can create C:\nonexistent and put an openssl.cnf there.
+  - OpenSSL's prefix is C:/Program Files/QuietRabbit-nonexistent/openssl, a
+    second layer: a normal user can create C:\nonexistent and put an openssl.cnf
+    there, and where C: is a data drive anyone may create the Program Files
+    folder too (items.id=1048); no-autoload-config is what stops either file
+    being read.
     OSSL_WINCTX is not defined, so no registry key moves the directories.
   - NASM is downloaded, pinned by version and SHA-256 in the script (nasm.us
     publishes no checksum: trusted on first use).
+  - The probe plants an openssl.cnf in the compiled folder (the EXIT trap
+    removes it), runs without OPENSSL_CONF, removes it, then runs with
+    OPENSSL_CONF naming it; both must pass. Probe (cl -MD) and libcrypto
+    (/MT /Zl, no runtime named) share the dynamic C runtime. Not yet run on
+    Windows (items.id=1048); the check has been shown to fail on Linux only.
   - The probe also checks: an encrypted file on disk, DELETE ... LIMIT, the
     defines SQLite can report, the compiled-in directories and the registry
     context, and `dumpbin -dependents` shows no SQLite or OpenSSL DLL.
