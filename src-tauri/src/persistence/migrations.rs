@@ -7520,4 +7520,410 @@ mod tests {
         release.await.unwrap();
         assert!(result.is_ok(), "{result:?}");
     }
+
+    // -- items.id=261: migration failure and rollback paths (tests only) ------
+    //
+    // Each test drives run_migrations_with_steps on a keyed scratch file with
+    // invented steps, closes the connection (which is what would discard an
+    // open transaction), and checks the file from a NEW connection.
+
+    async fn count_rows(conn: &mut SqliteConnection, sql: &str) -> i64 {
+        sqlx::query_scalar(sql)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    fn failed_diagnostic(result: &Result<u32, MigrationError>) -> (String, String) {
+        match result {
+            Err(MigrationError::Failed {
+                plain_language,
+                diagnostic,
+                ..
+            }) => (
+                plain_language.clone(),
+                diagnostic.clone().unwrap_or_default(),
+            ),
+            other => panic!("expected MigrationError::Failed, got {other:?}"),
+        }
+    }
+
+    /// A failure in version 3 keeps version 2, which committed in its own
+    /// SAVEPOINT, and leaves nothing of version 3. A later run with version 3
+    /// fixed applies version 3 only: version 2 is not run again (its SQL here
+    /// would fail on a re-run, so a re-run would show).
+    #[tokio::test]
+    async fn i261_a_later_version_failing_keeps_the_earlier_ones_and_a_retry_applies_only_the_rest()
+    {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let v1 = Step {
+            version: 1,
+            sql: FAKE_V1,
+            fk_off: false,
+        };
+        let v2 = Step {
+            version: 2,
+            sql: "CREATE TABLE a (id INTEGER);",
+            fk_off: false,
+        };
+        let bad_v3 = Step {
+            version: 3,
+            sql: "CREATE TABLE b (id INTEGER);\n\
+                  INSERT INTO b (id) VALUES (1);\n\
+                  INSERT INTO no_such_table (id) VALUES (1);",
+            fk_off: false,
+        };
+        let mut conn = open_keyed_scratch(&db).await;
+        let first = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &[v1, v2, bad_v3],
+        )
+        .await;
+        let (_, diagnostic) = failed_diagnostic(&first);
+        assert!(diagnostic.contains("no_such_table"), "{diagnostic}");
+        conn.close().await.unwrap();
+
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 2);
+        assert!(table_exists(&mut verify, "a").await, "version 2 stays");
+        assert!(
+            !table_exists(&mut verify, "b").await,
+            "nothing of version 3 stays"
+        );
+        assert_eq!(
+            count_rows(
+                &mut verify,
+                "SELECT COUNT(*) FROM schema_version WHERE version = 3"
+            )
+            .await,
+            0
+        );
+        assert_eq!(migration_lock_row(&mut verify).await, (None, None));
+        verify.close().await.unwrap();
+
+        let good_v3 = Step {
+            version: 3,
+            sql: "CREATE TABLE b (id INTEGER);",
+            fk_off: false,
+        };
+        let mut again = open_keyed_scratch(&db).await;
+        let second = run_migrations_with_steps(
+            &mut again,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &[
+                Step {
+                    version: 1,
+                    sql: FAKE_V1,
+                    fk_off: false,
+                },
+                Step {
+                    version: 2,
+                    sql: "CREATE TABLE a (id INTEGER);",
+                    fk_off: false,
+                },
+                good_v3,
+            ],
+        )
+        .await;
+        assert_eq!(
+            second.expect("the fixed version applies"),
+            1,
+            "only version 3 ran"
+        );
+        assert_eq!(get_applied_version(&mut again).await, 3);
+        assert!(table_exists(&mut again, "b").await);
+        assert_eq!(count_rows(&mut again, "SELECT COUNT(*) FROM b").await, 0);
+    }
+
+    /// A step that changes rows and then fails takes the row changes back with
+    /// it, not only its new tables: the UPDATE, DELETE and INSERT before the
+    /// failing statement are all undone.
+    #[tokio::test]
+    async fn i261_a_failing_step_undoes_its_row_changes_as_well_as_its_tables() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let base = [
+            Step {
+                version: 1,
+                sql: FAKE_V1,
+                fk_off: false,
+            },
+            Step {
+                version: 2,
+                sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);\n\
+                      INSERT INTO t (id, v) VALUES (1, 'one');\n\
+                      INSERT INTO t (id, v) VALUES (2, 'two');",
+                fk_off: false,
+            },
+        ];
+        let mut conn = open_keyed_scratch(&db).await;
+        run_migrations_with_steps(&mut conn, "fake", Some(TEST_KEY_HEX), None, &base)
+            .await
+            .expect("the base applies");
+        conn.close().await.unwrap();
+
+        let failing = [
+            Step {
+                version: 1,
+                sql: FAKE_V1,
+                fk_off: false,
+            },
+            Step {
+                version: 2,
+                sql: base[1].sql,
+                fk_off: false,
+            },
+            Step {
+                version: 3,
+                sql: "UPDATE t SET v = 'changed';\n\
+                      DELETE FROM t WHERE id = 2;\n\
+                      INSERT INTO t (id, v) VALUES (3, 'three');\n\
+                      ALTER TABLE t ADD COLUMN w TEXT;\n\
+                      INSERT INTO t (id, v) VALUES (1, 'duplicate key');",
+                fk_off: false,
+            },
+        ];
+        let mut conn = open_keyed_scratch(&db).await;
+        let result =
+            run_migrations_with_steps(&mut conn, "fake", Some(TEST_KEY_HEX), None, &failing).await;
+        failed_diagnostic(&result);
+        conn.close().await.unwrap();
+
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 2);
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, v FROM t ORDER BY id")
+            .fetch_all(&mut verify)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![(1, "one".to_owned()), (2, "two".to_owned())],
+            "every row change of the failed version is undone"
+        );
+        let columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
+            sqlx::query_as("PRAGMA table_info(t)")
+                .fetch_all(&mut verify)
+                .await
+                .unwrap();
+        assert!(
+            !columns.iter().any(|c| c.1 == "w"),
+            "the ALTER TABLE of the failed version is undone"
+        );
+    }
+
+    /// The version 1 file re-runs on every open. When that re-run fails on a
+    /// file already at version 2, the file keeps version 2 and its data, nothing
+    /// the failed re-run created stays, and the lock is free.
+    #[tokio::test]
+    async fn i261_a_failing_v1_rerun_on_a_migrated_file_changes_nothing() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let v2 = Step {
+            version: 2,
+            sql: "CREATE TABLE kept (id INTEGER);\nINSERT INTO kept (id) VALUES (7);",
+            fk_off: false,
+        };
+        let mut conn = open_keyed_scratch(&db).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &[
+                Step {
+                    version: 1,
+                    sql: FAKE_V1,
+                    fk_off: false,
+                },
+                v2,
+            ],
+        )
+        .await
+        .expect("the base applies");
+        conn.close().await.unwrap();
+
+        let bad_v1 = Box::leak(
+            format!(
+                "{FAKE_V1}\nCREATE TABLE IF NOT EXISTS extra (id INTEGER);\n\
+                 INSERT INTO no_such_table (id) VALUES (1);"
+            )
+            .into_boxed_str(),
+        );
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &[
+                Step {
+                    version: 1,
+                    sql: bad_v1,
+                    fk_off: false,
+                },
+                Step {
+                    version: 2,
+                    sql: "CREATE TABLE kept (id INTEGER);",
+                    fk_off: false,
+                },
+            ],
+        )
+        .await;
+        failed_diagnostic(&result);
+        conn.close().await.unwrap();
+
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 2);
+        assert!(!table_exists(&mut verify, "extra").await);
+        assert_eq!(count_rows(&mut verify, "SELECT id FROM kept").await, 7);
+        assert_eq!(migration_lock_row(&mut verify).await, (None, None));
+    }
+
+    /// An FK-off step that fails with an SQL error (not a foreign-key violation)
+    /// undoes its work and turns enforcement back on for the same connection.
+    #[tokio::test]
+    async fn i261_an_fk_off_step_that_fails_restores_foreign_keys_and_undoes_its_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let mut conn = open_keyed_scratch(&db).await;
+        assert_eq!(foreign_keys_pragma(&mut conn).await, 1);
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &[
+                Step {
+                    version: 1,
+                    sql: FAKE_V1,
+                    fk_off: false,
+                },
+                Step {
+                    version: 2,
+                    sql: "CREATE TABLE p (id INTEGER PRIMARY KEY);\n\
+                          INSERT INTO p (id) VALUES (1);\n\
+                          INSERT INTO no_such_table (id) VALUES (1);",
+                    fk_off: true,
+                },
+            ],
+        )
+        .await;
+        failed_diagnostic(&result);
+        assert_eq!(
+            foreign_keys_pragma(&mut conn).await,
+            1,
+            "foreign-key enforcement is back on after the failed FK-off step"
+        );
+        assert!(!table_exists(&mut conn, "p").await);
+        assert_eq!(get_applied_version(&mut conn).await, 1);
+    }
+
+    /// The error a failed step returns names the table and column of a broken
+    /// constraint, never the row value that broke it, in the diagnostic or in
+    /// the words shown to the user.
+    #[tokio::test]
+    async fn i261_a_failure_carries_no_row_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fake.db");
+        let secret = "jane.private@example.com";
+        let sql = Box::leak(
+            format!(
+                "CREATE TABLE people (email TEXT UNIQUE, age INTEGER CHECK (age > 0));\n\
+                 INSERT INTO people (email, age) VALUES ('{secret}', 40);\n\
+                 INSERT INTO people (email, age) VALUES ('{secret}', 41);"
+            )
+            .into_boxed_str(),
+        );
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &[
+                Step {
+                    version: 1,
+                    sql: FAKE_V1,
+                    fk_off: false,
+                },
+                Step {
+                    version: 2,
+                    sql,
+                    fk_off: false,
+                },
+            ],
+        )
+        .await;
+        let (plain, diagnostic) = failed_diagnostic(&result);
+        assert!(diagnostic.contains("UNIQUE"), "{diagnostic}");
+        assert!(!diagnostic.contains("jane"), "{diagnostic}");
+        assert!(!plain.contains("jane"), "{plain}");
+        let shown = format!("{}", result.unwrap_err());
+        assert!(!shown.contains("jane"), "{shown}");
+    }
+
+    /// The trailing integrity check runs after the versions have committed, so a
+    /// damaged file that also had a version to apply reports the damage AND keeps
+    /// the new version. This pins today's order (items.id=484 Option D); whether a
+    /// damaged file should be migrated at all is a question for the item, not a
+    /// change here.
+    #[tokio::test]
+    async fn i261_a_damaged_file_reports_the_damage_after_the_new_version_committed() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("damaged.db");
+        let mut conn = open_keyed_scratch(&db).await;
+        exec_all(
+            &mut conn,
+            &[
+                "CREATE TABLE t (x INTEGER CHECK (x > 0))",
+                "PRAGMA ignore_check_constraints = ON",
+                "INSERT INTO t (x) VALUES (-1)",
+            ],
+        )
+        .await;
+        conn.close().await.unwrap();
+
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &[
+                Step {
+                    version: 1,
+                    sql: FAKE_V1,
+                    fk_off: false,
+                },
+                Step {
+                    version: 2,
+                    sql: "CREATE TABLE added (id INTEGER);",
+                    fk_off: false,
+                },
+            ],
+        )
+        .await;
+        let (plain, _) = failed_diagnostic(&result);
+        assert!(plain.contains("found a problem"), "{plain}");
+        conn.close().await.unwrap();
+
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(
+            get_applied_version(&mut verify).await,
+            2,
+            "the version applied before the check stays applied"
+        );
+        assert!(table_exists(&mut verify, "added").await);
+        assert_eq!(migration_lock_row(&mut verify).await, (None, None));
+    }
 }
