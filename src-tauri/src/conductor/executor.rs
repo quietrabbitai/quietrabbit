@@ -78,7 +78,7 @@ use crate::conductor::step_treatment::{
     self, floor_invariant_violation, Basis, CeilingValues, Chosen, StepTreatment,
 };
 use crate::conductor::tokens::{ActionDefinition, ExternalAccess};
-use crate::conductor::types::{PersonalTrack, SharedStateTrack, TaskStep, TaskTrack};
+use crate::conductor::types::{PersonalTrack, SharedStateTrack, StepProducer, TaskStep, TaskTrack};
 use crate::final_failure;
 use crate::persistence::fact_policy_store::UserPolicies;
 use crate::persistence::integration_keys_store::{self, QR_HOSTED_KEY_TYPE};
@@ -1246,6 +1246,12 @@ impl StepExecutor {
         // later in the pass does not replace the draft with it
         // (lifecycle::cut_reply_keeps_the_draft).
         step.truncated = response.completion_status == CompletionStatus::Truncated;
+        // items.id=592: the model and task type that produced this reply travel with
+        // it, so the run's saved output can name them (outputs.extra_metadata).
+        step.producer = Some(StepProducer {
+            model_id: selected_model.model_id.clone(),
+            task_type: ctx.step.task_type.clone(),
+        });
         let step_sensitivity = step.sensitivity_severity;
         task_track.add_step(step);
 
@@ -3217,6 +3223,7 @@ fn completed_step(
         personal_flagged: g2.flagged,
         audit_unavailable: g2.audit_unavailable,
         truncated: false,
+        producer: None,
     }
 }
 
@@ -4786,6 +4793,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             },
             TaskStep {
                 action_id: "s2".to_owned(),
@@ -4796,6 +4804,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             },
         ];
         let vars = collect_output_vars(&steps);
@@ -4816,6 +4825,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             },
             TaskStep {
                 action_id: "s2".to_owned(),
@@ -4826,6 +4836,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             },
         ];
         let vars = collect_output_vars(&steps);
@@ -5127,6 +5138,31 @@ mod tests {
             floor_record(&steps, 0, &hosted_treatment(), computed).sensitivity_severity,
             1
         );
+    }
+
+    /// items.id=592: execute_once has no unit harness, so where the producer is set is
+    /// pinned by a source scan: on the recorded model step, from the model that was
+    /// actually called and the step's task type, before the step goes on the track.
+    #[test]
+    fn execute_once_records_the_producing_model_and_task_type() {
+        let src = include_str!("executor.rs");
+        let production = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let once = production
+            .split("async fn execute_once<")
+            .nth(1)
+            .and_then(|r| r.split("\nfn ").next())
+            .expect("execute_once");
+        let set = once
+            .find(
+                "step.producer = Some(StepProducer {\n            \
+                 model_id: selected_model.model_id.clone(),\n            \
+                 task_type: ctx.step.task_type.clone(),",
+            )
+            .expect("the producer is set from the selected model and the step");
+        let recorded = once.find("recorded_step(ctx").expect("recorded_step");
+        let added = once.find("task_track.add_step(step);").expect("add_step");
+        assert!(recorded < set && set < added);
+        assert_eq!(production.matches("producer = Some(").count(), 1);
     }
 
     /// The floor is applied in one place, and execute_once records through it.
@@ -13252,6 +13288,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         track
     }

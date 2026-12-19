@@ -157,6 +157,7 @@ fn run_echo_pass(
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
     }
     track

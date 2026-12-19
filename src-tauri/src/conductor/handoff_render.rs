@@ -665,6 +665,7 @@ mod tests {
             personal_flagged: flagged,
             audit_unavailable: audit,
             truncated: false,
+            producer: None,
         }
     }
 

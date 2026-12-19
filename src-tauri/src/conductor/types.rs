@@ -544,6 +544,23 @@ pub struct TaskStep {
     /// `default` keeps older checkpoints loadable.
     #[serde(default)]
     pub truncated: bool,
+    /// items.id=592: the model and task type that produced this step's reply, set by
+    /// the executor for a model step; None for a step that called no model (a block,
+    /// a hand-off render) and for a step recorded before this field existed. The
+    /// run's saved output carries the producer of the step whose content it is
+    /// (lifecycle output()). Serialized into checkpoints, so a resumed run keeps it;
+    /// `default` keeps older checkpoints loadable.
+    #[serde(default)]
+    pub producer: Option<StepProducer>,
+}
+
+/// items.id=592: who produced a step's reply. Internal: never crosses IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepProducer {
+    /// The model the executor called (SelectedModel::model_id).
+    pub model_id: String,
+    /// The step's declared task type (ActionDefinition::task_type).
+    pub task_type: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -737,6 +754,34 @@ impl Default for SharedStateTrack {
 
 #[cfg(test)]
 mod tests {
+
+    /// items.id=592: the producer travels with a step through a checkpoint, and a
+    /// checkpoint written before the field existed still loads (no producer).
+    #[test]
+    fn a_step_producer_survives_a_checkpoint_and_old_checkpoints_still_load() {
+        let step = TaskStep {
+            action_id: "s1".to_owned(),
+            output_var: Some("draft".to_owned()),
+            content: "text".to_owned(),
+            sensitivity_severity: 1,
+            routing_tier_used: 1,
+            personal_flagged: false,
+            audit_unavailable: false,
+            truncated: false,
+            producer: Some(StepProducer {
+                model_id: "model-one".to_owned(),
+                task_type: "generate".to_owned(),
+            }),
+        };
+        let json = serde_json::to_string(&step).unwrap();
+        let back: TaskStep = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.producer, step.producer);
+        let old = r#"{"action_id":"s1","output_var":null,"content":"t",
+            "sensitivity_severity":1,"routing_tier_used":1}"#;
+        let old: TaskStep = serde_json::from_str(old).unwrap();
+        assert_eq!(old.producer, None);
+    }
+
     use super::*;
 
     fn make_field(name: &str, value: &str, severity: i32) -> PersonalField {
@@ -1261,6 +1306,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         assert_eq!(tt.sensitivity_ceiling(), 3);
     }
@@ -1277,6 +1323,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         tt.add_step(TaskStep {
             action_id: "s2".to_owned(),
@@ -1287,6 +1334,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         assert_eq!(tt.sensitivity_ceiling(), 3);
     }
@@ -1303,6 +1351,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         assert_eq!(tt.get_output("draft"), Some("hello world"));
         assert_eq!(tt.last_output(), Some("hello world"));
@@ -1321,6 +1370,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         assert_eq!(tt.steps().len(), 1);
         assert_eq!(tt.get_output("anything"), None);
@@ -1339,6 +1389,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         assert_eq!(tt.steps().len(), 1);
         assert_eq!(tt.get_output(""), None);

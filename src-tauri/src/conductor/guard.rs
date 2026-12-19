@@ -1059,6 +1059,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         };
         let mut t = TaskTrack::new();
         t.add_step(step("a", Some("x"), "one"));

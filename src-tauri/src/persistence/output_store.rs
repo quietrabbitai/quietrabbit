@@ -407,6 +407,67 @@ pub async fn save_output(
     output_id: Option<&str>,
     scan_result: Option<&OutputScanResult>,
 ) -> Result<String, OutputStoreError> {
+    save_output_with_metadata(
+        user_id,
+        persona_id,
+        key_hex,
+        focus_run_id,
+        output_type,
+        content,
+        sensitivity,
+        output_id,
+        scan_result,
+        &OutputCreationMetadata::default(),
+    )
+    .await
+}
+
+/// items.id=592: facts about how an output was made, written once into
+/// outputs.extra_metadata when the row is created (outputs are immutable after
+/// creation, so nothing updates them). An empty value writes `{}`, the column's
+/// default. Read by the nightly quality pass (items.id=593); an output saved
+/// without them has no keys and is skipped there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputCreationMetadata {
+    /// The model that produced the content (key `producing_model_id`).
+    pub producing_model_id: Option<String>,
+    /// That step's task type (key `producing_task_type`).
+    pub producing_task_type: Option<String>,
+}
+
+/// The JSON key names, one place (items.id=592).
+pub const PRODUCING_MODEL_ID_KEY: &str = "producing_model_id";
+pub const PRODUCING_TASK_TYPE_KEY: &str = "producing_task_type";
+
+impl OutputCreationMetadata {
+    /// The extra_metadata text: a JSON object with only the keys that are set.
+    pub fn to_json(&self) -> String {
+        let mut map = serde_json::Map::new();
+        if let Some(m) = &self.producing_model_id {
+            map.insert(PRODUCING_MODEL_ID_KEY.to_owned(), m.clone().into());
+        }
+        if let Some(t) = &self.producing_task_type {
+            map.insert(PRODUCING_TASK_TYPE_KEY.to_owned(), t.clone().into());
+        }
+        serde_json::Value::Object(map).to_string()
+    }
+}
+
+/// save_output, plus the creation facts written to outputs.extra_metadata
+/// (items.id=592).
+#[allow(clippy::too_many_arguments)] // save_output's own list plus the metadata.
+pub async fn save_output_with_metadata(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    output_type: &str,
+    content: &str,
+    sensitivity: &str,
+    output_id: Option<&str>,
+    scan_result: Option<&OutputScanResult>,
+    metadata: &OutputCreationMetadata,
+) -> Result<String, OutputStoreError> {
     if !VALID_SENSITIVITY.contains(&sensitivity) {
         return Err(OutputStoreError::Validation(format!(
             "Invalid sensitivity '{}'. Must be one of: {}",
@@ -460,8 +521,9 @@ pub async fn save_output(
          (id, focus_run_id, output_type, content, sensitivity,
           status, created_at, updated_at,
           pg_scan_blocked, pg_scan_timed_out, pg_scan_pf_error,
-          pg_scan_plain_language, pg_scan_findings_json, pg_scan_completed_at)
-         VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)",
+          pg_scan_plain_language, pg_scan_findings_json, pg_scan_completed_at,
+          extra_metadata)
+         VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&oid)
     .bind(focus_run_id)
@@ -476,6 +538,7 @@ pub async fn save_output(
     .bind(pg_scan_plain_language)
     .bind(pg_scan_findings_json)
     .bind(pg_scan_completed_at)
+    .bind(metadata.to_json())
     .execute(&mut conn)
     .await?;
 
@@ -3711,6 +3774,96 @@ mod tests {
         };
         verify.await;
 
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    /// items.id=592: the creation facts are written once, into extra_metadata, with
+    /// only the keys that are set; plain save_output keeps the column's `{}`.
+    #[tokio::test]
+    async fn the_creation_metadata_is_written_once_at_creation() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let (user_id, persona_id) = ("meta-user", "meta-persona");
+        let verify = async {
+            test_seed_focus_run(user_id, persona_id, INGEST_KEY_HEX, "run-m", "f")
+                .await
+                .unwrap();
+            let full = OutputCreationMetadata {
+                producing_model_id: Some("model-one".to_owned()),
+                producing_task_type: Some("generate".to_owned()),
+            };
+            let model_only = OutputCreationMetadata {
+                producing_model_id: Some("model-two".to_owned()),
+                producing_task_type: None,
+            };
+            for (id, meta) in [
+                ("o-full", Some(&full)),
+                ("o-model", Some(&model_only)),
+                ("o-plain", None),
+            ] {
+                match meta {
+                    Some(m) => {
+                        save_output_with_metadata(
+                            user_id,
+                            persona_id,
+                            INGEST_KEY_HEX,
+                            "run-m",
+                            "draft",
+                            "text",
+                            "general",
+                            Some(id),
+                            None,
+                            m,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    None => {
+                        save_output(
+                            user_id,
+                            persona_id,
+                            INGEST_KEY_HEX,
+                            "run-m",
+                            "draft",
+                            "text",
+                            "general",
+                            Some(id),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+            let mut conn = open_outputs_db(user_id, persona_id, INGEST_KEY_HEX)
+                .await
+                .unwrap();
+            async fn meta_of(conn: &mut SqliteConnection, id: &str) -> serde_json::Value {
+                let raw: String =
+                    sqlx::query_scalar("SELECT extra_metadata FROM outputs WHERE id = ?")
+                        .bind(id)
+                        .fetch_one(conn)
+                        .await
+                        .unwrap();
+                serde_json::from_str(&raw).unwrap()
+            }
+            assert_eq!(
+                meta_of(&mut conn, "o-full").await,
+                serde_json::json!({"producing_model_id": "model-one", "producing_task_type": "generate"})
+            );
+            assert_eq!(
+                meta_of(&mut conn, "o-model").await,
+                serde_json::json!({"producing_model_id": "model-two"})
+            );
+            assert_eq!(meta_of(&mut conn, "o-plain").await, serde_json::json!({}));
+        };
+        verify.await;
         if let Some(v) = saved_root {
             std::env::set_var("QR_DATA_ROOT", v);
         } else {
