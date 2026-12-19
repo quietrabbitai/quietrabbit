@@ -23,6 +23,9 @@
 #   build_sqlcipher.sh --self-test-openssl-signature
 #       The signature check against keys made for the test. Needs gpg.
 #
+# QR_KEEP_PROBE_DIR=<directory> keeps the probe binary and probe.c there (not
+# Windows), for the CI job that measures what a macOS binary exports.
+#
 # Either build writes <prefix>/build.env: the KEY=VALUE lines a cargo build
 # needs to use it (append them to $GITHUB_ENV).
 #
@@ -849,5 +852,12 @@ else
       die "the static probe still needs a shared SQLite or OpenSSL: $needed"
     fi
   fi
+fi
+# QR_KEEP_PROBE_DIR=<directory>: keep what the probe was built from and as, so
+# that a CI job can measure the very binary this script just checked (the work
+# folder is deleted on exit). Not Windows. Nothing reads it in a release build.
+if [ -n "${QR_KEEP_PROBE_DIR:-}" ] && [ -z "$WINDOWS" ]; then
+  mkdir -p "$QR_KEEP_PROBE_DIR"
+  cp "$work/probe" "$work/probe.c" "$QR_KEEP_PROBE_DIR/"
 fi
 echo "SQLCipher $SQLCIPHER_VERSION ($SQLCIPHER_COMMIT) installed in $prefix ($mode)"
