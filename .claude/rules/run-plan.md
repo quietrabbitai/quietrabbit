@@ -27,8 +27,8 @@ built: any screen (items.id=902 or 904).
   by the resolver; only an explicit pin selects it). Strategies local, paid_api and manual_handoff
   each carry a reason id (manual hand-off is listed only when every reachable path is a cb-15
   starter with no model call). Cost is the spend gate's own worst case (spend::estimate::
-  worst_case), the dearest reachable path, at list price for every paid tier (PlanIncluded too). More than MAX_PATHS is
-  plan_too_many_paths and no plan is offered. The module names no model or provider id and holds
+  worst_case), the dearest reachable path, at list price for every paid tier (PlanIncluded too).
+  More than MAX_PATHS is plan_too_many_paths and no plan is offered. The module names no model or provider id and holds
   ids, closed words and numbers only (scans pin both).
 - THE DIGEST (tag rp1, SHA-256) is STRUCTURE ONLY: the Focus, the document profile, per reachable
   planned step its destinations, highest tier, quality range and hosted_possible, whether manual
