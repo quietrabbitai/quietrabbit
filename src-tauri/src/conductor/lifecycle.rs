@@ -5664,10 +5664,11 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
 
         for action_id in &plan.discarded_action_ids {
             // No-op (0 rows) is expected and fine when this step never got a
-            // focus_run_steps row in the first place -- nothing writes rows
-            // for ordinary forward execution yet (items.id=574 follow-up,
-            // not this dispatch); this UPDATE only ever affects rows a prior
-            // reenter_step() call itself inserted.
+            // focus_run_steps row: forward execution writes one per step
+            // through ensure_focus_run_step_row (items.id=496), but that
+            // write is non-fatal, so a step can lack a row. Nothing trims
+            // the 'discarded' rows this UPDATE leaves (outputs_009.sql
+            // RETENTION: the per-step cap is not built, items.id=655).
             sqlx::query(
                 "UPDATE focus_run_steps SET status = 'discarded', updated_at = ?
                  WHERE focus_run_id = ? AND action_id = ? AND status != 'discarded'",
@@ -5821,7 +5822,7 @@ pub async fn demote_interrupted_runs(
 /// comment) is unchanged by this function.
 ///
 /// Shared foundation for items.id=245 (resume_run's not_implemented arms)
-/// and this item's own follow-up dispatch (reenter_step(), not built yet).
+/// and this item's own follow-up dispatch (reenter_step(), built since).
 /// This function only rebuilds the FocusRun object in memory — it never
 /// writes to focus_runs (the row already exists; its status is the
 /// caller's to change, not this function's) and never calls execute().
