@@ -655,6 +655,70 @@ mod tests {
         );
     }
 
+    /// items.id=214: the encrypted open path on a corrupt file (random bytes where
+    /// an encrypted database should be) and on a file keyed with another key: the
+    /// first statement fails with an error (SQLITE_NOTADB), nothing panics, and the
+    /// file on disk is left exactly as it was, so a damaged database is never
+    /// overwritten by an open.
+    #[tokio::test]
+    async fn connect_options_encrypted_refuses_a_corrupt_or_wrongly_keyed_file() {
+        use sqlx::{ConnectOptions, Connection};
+        let tempdir = tempfile::tempdir().unwrap();
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let corrupt = tempdir.path().join("corrupt.db");
+        let garbage: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 7) as u8)
+            .collect();
+        std::fs::write(&corrupt, &garbage).unwrap();
+        let opened = connect_options_encrypted(&corrupt, key)
+            .unwrap()
+            .create_if_missing(false)
+            .connect()
+            .await;
+        let read = match opened {
+            Err(e) => Err(e),
+            Ok(mut conn) => sqlx::query("SELECT count(*) FROM sqlite_master")
+                .fetch_one(&mut conn)
+                .await
+                .map(|_| ()),
+        };
+        assert!(read.is_err(), "a corrupt file must not open as a database");
+        assert_eq!(std::fs::read(&corrupt).unwrap(), garbage, "left untouched");
+
+        let keyed = tempdir.path().join("keyed.db");
+        {
+            let mut conn = connect_options_encrypted(&keyed, key)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE t (v TEXT)")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            // Close it here: a dropped connection closes later on its own thread,
+            // and that close checkpoints the WAL into the file after `before` is read.
+            conn.close().await.unwrap();
+        }
+        let before = std::fs::read(&keyed).unwrap();
+        let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let opened = connect_options_encrypted(&keyed, other)
+            .unwrap()
+            .create_if_missing(false)
+            .connect()
+            .await;
+        let read = match opened {
+            Err(e) => Err(e),
+            Ok(mut conn) => sqlx::query("SELECT count(*) FROM t")
+                .fetch_one(&mut conn)
+                .await
+                .map(|_| ()),
+        };
+        assert!(read.is_err(), "another key must not read the file");
+        assert_eq!(std::fs::read(&keyed).unwrap(), before, "left untouched");
+    }
+
     /// items.id=1028 (B): when SQLite ends a transaction itself (a full disk;
     /// here RAISE(ROLLBACK)), sqlx's ROLLBACK then fails and it keeps counting
     /// the transaction as open. The next failed one leaves a real transaction

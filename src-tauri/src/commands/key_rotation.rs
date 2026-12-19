@@ -1588,6 +1588,48 @@ mod tests {
     const PASSWORD: &str = "password123";
     const NEW_PASSWORD: &str = "a different password";
 
+    /// Whether the Persona's personal.db opens under `key`. The connection is
+    /// closed before this returns. A dropped connection closes later, on its own
+    /// thread, and that close (the WAL checkpoint, the -wal and -shm removed)
+    /// could land after a later step of the same test has damaged or re-keyed
+    /// the file (items.id=876).
+    async fn personal_db_opens(user_id: &str, persona_id: &str, key: &str) -> bool {
+        use sqlx::Connection;
+        match personal_store::open_personal_db(user_id, persona_id, key).await {
+            Ok(conn) => {
+                conn.close().await.unwrap();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Overwrite `path` with bytes that are not a database, once nothing is
+    /// still using it (items.id=876): no writer lease of the account is live
+    /// (the sign-in's own background work has let go), and no connection is
+    /// open on the file (no -wal, -shm or -journal beside it). The damage then
+    /// stays exactly as written for the step under test. Waits up to 30 s and
+    /// then fails naming what was still open, rather than damaging a file
+    /// something may still write to. Not a retry: the step under test runs once.
+    async fn damage_at_rest(user_id: &str, path: &std::path::Path) {
+        let sidecars = ["-wal", "-shm", "-journal"]
+            .map(|s| std::path::PathBuf::from(format!("{}{s}", path.display())));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let leases = writer_gate::live_leases(user_id);
+            let open: Vec<_> = sidecars.iter().filter(|p| p.exists()).collect();
+            if leases == 0 && open.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "still in use after 30 s: {leases} writer lease(s), sidecars {open:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        std::fs::write(path, b"damaged on disk").unwrap();
+    }
+
     struct Harness {
         _lock: tokio::sync::MutexGuard<'static, ()>,
         _tempdir: tempfile::TempDir,
@@ -1678,9 +1720,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            personal_store::open_personal_db(&user_id, "persona-1", &key)
-                .await
-                .unwrap();
+            assert!(personal_db_opens(&user_id, "persona-1", &key).await);
             words
         }
 
@@ -1769,9 +1809,7 @@ mod tests {
             assert_eq!(epoch_guard::resident_epoch(user_id), None, "resident epoch");
             assert!(writer_gate::is_idle(user_id), "gate idle, zero leases");
             assert!(
-                personal_store::open_personal_db(user_id, "persona-1", old_key)
-                    .await
-                    .is_err(),
+                !personal_db_opens(user_id, "persona-1", old_key).await,
                 "the old key opens no store"
             );
         }
@@ -1909,11 +1947,7 @@ mod tests {
         assert_eq!(h.registry().with_key(|k| k.key_epoch).await, Some(2));
         let new_key = h.key_hex().await;
         assert_ne!(new_key, old_key);
-        assert!(
-            personal_store::open_personal_db(&user_id, "persona-1", &new_key)
-                .await
-                .is_ok()
-        );
+        assert!(personal_db_opens(&user_id, "persona-1", &new_key).await);
     }
 
     /// Audit M-1: an account from before the recovery key MAC gets its own
@@ -2423,11 +2457,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(epoch, 2);
-        assert!(
-            personal_store::open_personal_db(&user_id, "persona-1", &key)
-                .await
-                .is_ok()
-        );
+        assert!(personal_db_opens(&user_id, "persona-1", &key).await);
         assert!(user_store::get_pending_rotation(&h.pool(), &user_id)
             .await
             .unwrap()
@@ -2542,11 +2572,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(epoch, 2);
-        assert!(
-            personal_store::open_personal_db(&user_id, "persona-1", &key)
-                .await
-                .is_ok()
-        );
+        assert!(personal_db_opens(&user_id, "persona-1", &key).await);
 
         h.registry().clear().await;
         epoch_guard::clear_resident_for(&user_id);
@@ -2726,7 +2752,7 @@ mod tests {
         let words = h.account().await;
         let user_id = persona_then_sign_out(&h, "Home").await;
         let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1").unwrap();
-        std::fs::write(&damaged, b"damaged on disk").unwrap();
+        damage_at_rest(&user_id, &damaged).await;
 
         h.restore(&words, NEW_PASSWORD).await.unwrap();
 
@@ -2823,7 +2849,7 @@ mod tests {
         h.account().await;
         let user_id = persona_then_sign_out(&h, "Home").await;
         let damaged = crate::providers::utils::db_path_personal(&user_id, "persona-1").unwrap();
-        std::fs::write(&damaged, b"damaged on disk").unwrap();
+        damage_at_rest(&user_id, &damaged).await;
         h.login(PASSWORD).await.unwrap();
 
         let Err(KeyRotationError::DataDamaged { token, items }) =
@@ -2869,7 +2895,7 @@ mod tests {
             .nth(3)
             .unwrap()
             .join("integration_keys.db");
-        std::fs::write(&keys, b"damaged on disk").unwrap();
+        damage_at_rest(&user_id, &keys).await;
 
         h.restore(&words, NEW_PASSWORD).await.unwrap();
         h.login(NEW_PASSWORD).await.unwrap();
@@ -3297,13 +3323,12 @@ mod tests {
         assert_eq!(dek, c.old_dek);
         assert_eq!(epoch, 1);
         assert!(
-            personal_store::open_personal_db(
+            personal_db_opens(
                 &c.user_id,
                 "persona-1",
                 &crate::auth::registry::key_hex_plain(&dek)
             )
-            .await
-            .is_ok(),
+            .await,
             "the old data opens under the old key"
         );
         // And a fresh change can start: nothing is left pending.
