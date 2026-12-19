@@ -70,6 +70,7 @@ steps:
 
       Note: The user has a resume on file in their Library. Its contents are
       not available in this session and will not factor into this summary.
+      Do not fabricate job details not present in the job description.
 
       User's current professional context:
       Employer: {employer}

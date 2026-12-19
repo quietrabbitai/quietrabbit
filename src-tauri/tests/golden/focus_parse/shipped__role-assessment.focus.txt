@@ -25,7 +25,7 @@ ActionDefinition {
     output_var: Some(
         "jd_summary",
     ),
-    prompt_template: "{voice_profile} The user wants to evaluate a job opportunity. Extract and summarise the following from the job description they provide: - Role title and level - Company name (if present) - Location or remote status - Core responsibilities (3–5 bullet points) - Required qualifications (must-have) - Preferred qualifications (nice-to-have) - Any notable culture or team signals - Compensation range if stated (or note if absent)\nNote: The user has a resume on file in their Library. Its contents are not available in this session and will not factor into this summary.\nUser's current professional context: Employer: {employer} Industry: {industry} Job title: {job_title}\nJob description: {user_input}\n",
+    prompt_template: "{voice_profile} The user wants to evaluate a job opportunity. Extract and summarise the following from the job description they provide: - Role title and level - Company name (if present) - Location or remote status - Core responsibilities (3–5 bullet points) - Required qualifications (must-have) - Preferred qualifications (nice-to-have) - Any notable culture or team signals - Compensation range if stated (or note if absent)\nNote: The user has a resume on file in their Library. Its contents are not available in this session and will not factor into this summary. Do not fabricate job details not present in the job description.\nUser's current professional context: Employer: {employer} Industry: {industry} Job title: {job_title}\nJob description: {user_input}\n",
     field_requirements: {},
     options_override: {},
     external_access_override: Some(

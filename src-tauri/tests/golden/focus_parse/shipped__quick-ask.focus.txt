@@ -29,7 +29,7 @@ ActionDefinition {
     output_var: Some(
         "draft_output",
     ),
-    prompt_template: "Write a clear, well-structured draft based on the following request. Be direct and useful. Do not add unnecessary preamble.\nRequest: {user_input}\n",
+    prompt_template: "Write a clear, well-structured draft based on the following request. Be direct and useful. Keep the response focused on the request. Do not add unnecessary preamble.\nRequest: {user_input}\n",
     field_requirements: {},
     options_override: {},
     external_access_override: Some(

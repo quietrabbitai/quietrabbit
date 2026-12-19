@@ -63,6 +63,7 @@ steps:
       Based on the following requirements, research the available options.
       For each viable option surface: key strengths, weaknesses, and
       who it is best suited for. Do not recommend a specific retailer.
+      Do not fabricate product specifications or prices.
 
       Requirements: {requirements}
       Region (use for availability and pricing if present, ignore if empty): {location_city}
@@ -87,7 +88,8 @@ steps:
       Based on the research below, produce a recommendation that explains
       the strongest option and the specific reasons it fits the requirements.
       Then explain the situations where each alternative would be a better
-      choice. Be direct. Do not hedge unnecessarily.
+      choice. Be direct. Do not hedge unnecessarily. Do not fabricate
+      product specifications or prices.
 
       Requirements: {requirements}
       Research: {research_results}
