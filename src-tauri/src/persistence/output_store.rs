@@ -2473,6 +2473,46 @@ pub async fn save_ingested_output(
     original_filename: &str,
     content: Option<&str>,
 ) -> Result<String, OutputStoreError> {
+    save_ingested_output_with_metadata(
+        user_id,
+        persona_id,
+        key_hex,
+        output_id,
+        focus_run_id,
+        output_type,
+        sensitivity,
+        focus_slug,
+        project_entity_id,
+        storage_path,
+        original_filename,
+        content,
+        "{}",
+    )
+    .await
+}
+
+/// items.id=596: the key under which an imported document's plaintext SHA-256
+/// (lowercase hex) is kept in outputs.extra_metadata, written once at import.
+pub const CONTENT_SHA256_KEY: &str = "content_sha256";
+
+/// save_ingested_output, with the row's extra_metadata JSON (items.id=596: the
+/// import's content hash). `extra_metadata` must be a JSON object.
+#[allow(clippy::too_many_arguments)] // save_ingested_output's own list plus the metadata.
+pub async fn save_ingested_output_with_metadata(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    output_id: &str,
+    focus_run_id: &str,
+    output_type: &str,
+    sensitivity: &str,
+    focus_slug: &str,
+    project_entity_id: Option<&str>,
+    storage_path: &str,
+    original_filename: &str,
+    content: Option<&str>,
+    extra_metadata: &str,
+) -> Result<String, OutputStoreError> {
     if !VALID_SENSITIVITY.contains(&sensitivity) {
         return Err(OutputStoreError::Validation(format!(
             "Invalid sensitivity '{}'. Must be one of: {}",
@@ -2495,8 +2535,8 @@ pub async fn save_ingested_output(
          (id, focus_run_id, output_type, content, sensitivity,
           status, created_at, updated_at, source, focus_slug,
           project_entity_id, storage_path, storage_version, original_filename,
-          document_relationship)
-         VALUES (?, ?, ?, ?, ?, 'finalized', ?, ?, 'external_ingested', ?, ?, ?, 1, ?, 'reference')",
+          document_relationship, extra_metadata)
+         VALUES (?, ?, ?, ?, ?, 'finalized', ?, ?, 'external_ingested', ?, ?, ?, 1, ?, 'reference', ?)",
     )
     .bind(output_id)
     .bind(focus_run_id)
@@ -2509,10 +2549,52 @@ pub async fn save_ingested_output(
     .bind(project_entity_id)
     .bind(storage_path)
     .bind(original_filename)
+    .bind(extra_metadata)
     .execute(&mut conn)
     .await?;
 
     Ok(output_id.to_string())
+}
+
+/// items.id=596: an earlier import with the same content, found by
+/// [`find_ingested_duplicate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestedDuplicate {
+    pub output_id: String,
+    pub original_filename: Option<String>,
+}
+
+/// items.id=596: the newest imported document of this Persona whose stored
+/// content hash equals `content_sha256_hex`, or None. outputs.db is per Persona,
+/// so only the same Persona's imports are ever compared (contextual
+/// separation). Only documents the Library shows count: a deleted or archived
+/// one, or an import made before hashes were stored (no key), is never a match.
+/// Read only: nothing is merged or removed.
+pub async fn find_ingested_duplicate(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    content_sha256_hex: &str,
+) -> Result<Option<IngestedDuplicate>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let row = sqlx::query(
+        "SELECT id, original_filename FROM outputs
+         WHERE source = 'external_ingested'
+           AND output_type = ?
+           AND deleted_at IS NULL
+           AND status != 'archived'
+           AND json_extract(extra_metadata, '$.content_sha256') = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1",
+    )
+    .bind(crate::persistence::ingested_document_store::INGESTED_DOCUMENT_OUTPUT_TYPE)
+    .bind(content_sha256_hex)
+    .fetch_optional(&mut conn)
+    .await?;
+    Ok(row.map(|r| IngestedDuplicate {
+        output_id: r.get("id"),
+        original_filename: r.get("original_filename"),
+    }))
 }
 
 /// Backfills an ingested document's content with OCR'd text once the
@@ -2574,10 +2656,14 @@ pub async fn bump_ingested_document_version(
     let timestamp = crate::providers::utils::now();
 
     let row = sqlx::query(
+        // items.id=596: the stored content hash describes version 1 only, so a new
+        // version drops it (a later import is never matched against content the
+        // document no longer has).
         "UPDATE outputs
          SET storage_version = storage_version + 1,
              storage_path = ?,
-             updated_at = ?
+             updated_at = ?,
+             extra_metadata = json_remove(extra_metadata, '$.content_sha256')
          WHERE id = ? AND source = 'external_ingested'
          RETURNING storage_version",
     )

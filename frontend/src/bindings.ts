@@ -943,7 +943,7 @@ export const commands = {
 	 *  extraction pass, out of scope here), so silently defaulting to "general"
 	 *  for a potentially sensitive upload would be the wrong failure direction.
 	 */
-	storeIngestedDocument: (personaId: string, focusSlug: string, projectEntityId: string | null, sensitivity: string, content: string | null, filePath: string | null) => typedError<StoreIngestedDocumentResponse, string>(__TAURI_INVOKE("store_ingested_document", { personaId, focusSlug, projectEntityId, sensitivity, content, filePath })),
+	storeIngestedDocument: (personaId: string, focusSlug: string, projectEntityId: string | null, sensitivity: string, content: string | null, filePath: string | null, importDuplicate: boolean | null) => typedError<StoreIngestedDocumentResponse, string>(__TAURI_INVOKE("store_ingested_document", { personaId, focusSlug, projectEntityId, sensitivity, content, filePath, importDuplicate })),
 	/**
 	 *  Retrieve an ingested document's current-version bytes, decrypted.
 	 *  Applies the same Focus-profile visibility check as
@@ -1772,6 +1772,15 @@ export type DocumentSettingsView = {
 	chosen: Settings | null,
 	/**  The settings where chosen differs from usual, in ALL order. */
 	changed: DocumentSettingName[],
+};
+
+/**
+ *  items.id=596: the earlier import with the same content, for the Library's
+ *  notice (open it, or import anyway).
+ */
+export type DuplicateDocument = {
+	output_id: string,
+	original_filename: string | null,
 };
 
 export type EarlierValue = {
@@ -3606,8 +3615,15 @@ export type StepReviewRunRequest = {
 	run_id: string,
 };
 
+/**
+ *  items.id=596: what store_ingested_document did. Exactly one field is set:
+ *  `output_id` when the document was stored, `duplicate_of` when an earlier
+ *  import of this Persona has the same content and the caller did not ask to
+ *  import it anyway (nothing was stored).
+ */
 export type StoreIngestedDocumentResponse = {
-	output_id: string,
+	output_id: string | null,
+	duplicate_of: DuplicateDocument | null,
 };
 
 export type StrategyView = {
