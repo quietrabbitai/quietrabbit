@@ -57,6 +57,10 @@ build can be bound to one at load time.
   debug build, with a throwaway XDG_DATA_HOME.
 - It does not show that encryption works; tests/sqlcipher_linkage.rs does.
 
+## SQLCipher requirement (moved from CLAUDE.md Core Tenets)
+System libsqlcipher.so at /usr/lib/ on Garuda.
+Order: check, key, cipher_compatibility, journal_mode.
+
 ## Opening a store while something else holds it (items.id=1028)
 - A leaked migration_lock is reclaimed at once when its holder is known to be gone (this process
   while it holds the file's path_lock, an earlier process with this pid, a dead pid on this host);

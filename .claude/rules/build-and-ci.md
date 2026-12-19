@@ -96,6 +96,8 @@ U3). Its `concurrency` group cancels a superseded run for pull_request events on
 every other event gets a group of its own (the run id), because a shared group would
 drop an older pending push run even without cancel-in-progress (items.id=1014).
 
+CI (.github/workflows/tauri-ci.yml) splits the gate over parallel jobs: `lint` (fmt, deny, the Linux package table), `clippy`, `check` (the tests), `frontend` (items.id=787) and `package-scripts` (the .deb's scripts and AppArmor profile; linux-packaging rule file).
+
 The bundled Ollama is staged by `python3 scripts/ollama/stage_ollama.py` (see the ollama rule file; items.id=984). The test jobs never run it (debug builds and tests work without it and only warn); the Linux release job does.
 
 Release builds (`cargo build --release`, `cargo tauri build`, any profile inheriting release) fail in build.rs unless PRIVACY_FILTER_LIB_DIR is set; QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 is the explicit local opt-out and is never for a shipped artifact (items.id=618). They also fail unless the pinned Ollama is staged, with no opt-out (items.id=984), so the local `cargo test --release` runs below need it staged too. `cargo test --release` is not a supported gate: tests rely on debug-only fallbacks (the source-tree Focus path and the legacy privacy path). Release-only behaviour is covered by tests named release_*, run by name with `cargo test --release --lib -- release_` (a substring filter, so it also runs other tests that have release_ in their name; they pass in release).

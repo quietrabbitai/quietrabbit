@@ -45,3 +45,15 @@ Check the Notes column for any remaining exception.
 |                      |                     | schema. Retired: step_id, StepDefinition.    |
 |                      |                     | Table focus_run_steps and reenter_step()     |
 |                      |                     | keep their "step" names (not renamed).       |
+
+## Tier vocabulary (moved from CLAUDE.md Core Tenets)
+- Tier vocabulary (decisions.id=811, 818): code and decisions say qr_local,
+  qr_hosted (the old Tier 1.5), cloud_anonymous (old Tier 2) and cloud_frontier
+  (old Tier 3); users see "Cloud Chat". qr_hosted = user opt-in to a hosted
+  provider running the same class of model as qr_local, for speed;
+  non-anonymous. Hosted providers are curated rows in the providers table with
+  disclosed attributes (training, retention, anonymity, jurisdiction, cost);
+  warn and allow, never block; no provider or model is named in code and none
+  is a default or silently routed to (decisions.id=872, 875). cloud_anonymous:
+  Duck.ai is the only entry (items.id=194; Brave Leo has no standalone launch
+  URL, so it is not currently possible -- src-tauri/schema/shared_001.sql).
