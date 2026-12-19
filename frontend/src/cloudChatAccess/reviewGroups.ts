@@ -1,0 +1,133 @@
+// items.id=952 (decisions.id=964): one review answer per fact. The Privacy Guardian
+// modal shows one ROW per fact_key: every span with the same fact_key is an
+// OCCURRENCE of one group, answered once, and the answer is sent back as one
+// ElementDecision per occurrence with that occurrence's own span_id (so the server's
+// per-span rules and the one-row-per-occurrence audit log stay as they are). A span
+// with no fact_key is a group of its own. Grouping is the frontend's alone (D4 A,
+// built on recommendation): the server still applies its rule to each span, so a
+// stale or forged client cannot widen an answer.
+//
+// A group allows only what EVERY occurrence allows, and sits in the most cautious
+// section any of its occurrences is in. A plain .ts module so its test runs on
+// Node's type stripping, as spanAnswers.ts does.
+
+import type { ElementDecision, ElementDecisionKind } from './consentDecisions.ts'
+import { allowedOf, saveForPersonaFor, type SpanAllowedAnswers } from './spanAnswers.ts'
+import type { ReviewTier } from './reviewSections.ts'
+
+export interface GroupableSpan {
+  span_id: string
+  category: string
+  original_text: string
+  suggestion: string | null
+  review_tier: ReviewTier
+  fact_key: string | null
+  allowed?: SpanAllowedAnswers
+}
+
+export interface ReviewGroup<T extends GroupableSpan> {
+  /** The first occurrence's span_id: the row's key. */
+  id: string
+  fact_key: string | null
+  /** In payload order; at least one. */
+  occurrences: T[]
+  /** What every occurrence allows (AND of release and standing_release). */
+  allowed: SpanAllowedAnswers
+  /** The most cautious tier among the occurrences (high, then medium, then low). */
+  tier: ReviewTier
+  /** The span the row shows: the first occurrence, carrying the group's id, allowed
+   *  answers and tier, so the modal's row and cell code reads it like any span. */
+  span: T
+}
+
+const CAUTION: Record<ReviewTier, number> = { low: 0, medium: 1, high: 2 }
+
+/** Groups in the order of each group's first occurrence. */
+export function groupByFactKey<T extends GroupableSpan>(spans: T[]): ReviewGroup<T>[] {
+  const groups: ReviewGroup<T>[] = []
+  const byKey = new Map<string, ReviewGroup<T>>()
+  for (const span of spans) {
+    const existing = span.fact_key === null ? undefined : byKey.get(span.fact_key)
+    if (existing) {
+      existing.occurrences.push(span)
+      const a = allowedOf(span)
+      existing.allowed = {
+        release: existing.allowed.release && a.release,
+        standing_release: existing.allowed.standing_release && a.standing_release,
+      }
+      if (CAUTION[span.review_tier] > CAUTION[existing.tier]) existing.tier = span.review_tier
+      existing.span = { ...existing.span, allowed: existing.allowed, review_tier: existing.tier }
+      continue
+    }
+    const allowed = { ...allowedOf(span) }
+    const group: ReviewGroup<T> = {
+      id: span.span_id,
+      fact_key: span.fact_key,
+      occurrences: [span],
+      allowed,
+      tier: span.review_tier,
+      span: { ...span, allowed, review_tier: span.review_tier },
+    }
+    groups.push(group)
+    if (span.fact_key !== null) byKey.set(span.fact_key, group)
+  }
+  return groups
+}
+
+/** A generalization that carries the original text of ANY occurrence (each
+ *  compared case-insensitively) where the group allows no release: the server
+ *  would remove that occurrence instead (the rule of spanAnswers.editCarriesOriginal,
+ *  applied per occurrence). */
+export function editCarriesOriginalAny<T extends GroupableSpan>(
+  group: ReviewGroup<T>,
+  text: string,
+): boolean {
+  if (group.allowed.release) return false
+  const lower = text.toLowerCase()
+  return group.occurrences.some((o) => {
+    const original = o.original_text.trim().toLowerCase()
+    return original.length > 0 && lower.includes(original)
+  })
+}
+
+export interface GroupAnswer {
+  decision: ElementDecisionKind | null
+  editedText: string | null
+  saveForPersona: boolean
+}
+
+/** One answer for a group, as one ElementDecision per occurrence with its own
+ *  span_id, category, fact_key and suggestion. An edited generalization is the same
+ *  text for every occurrence. "Remember" is sent per occurrence under the span rule
+ *  (saveForPersonaFor), so only with a fact key. An unanswered row is keep_private. */
+export function expandGroupDecision<T extends GroupableSpan>(
+  group: ReviewGroup<T>,
+  answer: GroupAnswer,
+): ElementDecision[] {
+  const decision = answer.decision ?? 'keep_private'
+  return group.occurrences.map((o) => ({
+    span_id: o.span_id,
+    decision,
+    suggestion_text: o.suggestion,
+    user_modified_text: answer.editedText,
+    category: o.category,
+    fact_key: o.fact_key,
+    // The group's allowed answers, not the occurrence's own: a remembered release is
+    // offered only when every occurrence may remember one.
+    save_for_persona: saveForPersonaFor(
+      { ...o, allowed: group.allowed },
+      decision,
+      answer.saveForPersona,
+    ),
+  }))
+}
+
+/** The review's progress line: how many of the High section's ROWS (groups, not
+ *  occurrences) have a valid answer, out of how many. */
+export function highProgress<T extends GroupableSpan>(
+  groups: ReviewGroup<T>[],
+  answered: (group: ReviewGroup<T>) => boolean,
+): { count: number; total: number } {
+  const high = groups.filter((g) => g.tier === 'high')
+  return { count: high.filter(answered).length, total: high.length }
+}

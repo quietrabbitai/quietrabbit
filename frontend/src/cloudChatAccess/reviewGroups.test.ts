@@ -1,0 +1,134 @@
+// items.id=952: one review answer per fact_key.
+//   node --experimental-strip-types src/cloudChatAccess/reviewGroups.test.ts
+import assert from 'node:assert/strict'
+import {
+  editCarriesOriginalAny,
+  expandGroupDecision,
+  groupByFactKey,
+  highProgress,
+  type GroupableSpan,
+} from './reviewGroups.ts'
+
+const span = (
+  id: string,
+  fact_key: string | null,
+  original: string,
+  tier: GroupableSpan['review_tier'] = 'medium',
+  allowed?: { release: boolean; standing_release: boolean },
+): GroupableSpan => ({
+  span_id: id,
+  category: 'qr_device_field',
+  original_text: original,
+  suggestion: `[${id}]`,
+  review_tier: tier,
+  fact_key,
+  allowed,
+})
+
+// F1: spans with one fact_key form one group, in first-occurrence order; null keys
+// never group, even with the same text.
+{
+  const groups = groupByFactKey([
+    span('a', 'k1', 'Dana'),
+    span('b', null, 'Leeds'),
+    span('c', 'k1', 'dana smith'),
+    span('d', null, 'Leeds'),
+    span('e', 'k2', 'PF2ABC3D'),
+  ])
+  assert.deepEqual(
+    groups.map((g) => [g.id, g.occurrences.map((o) => o.span_id)]),
+    [
+      ['a', ['a', 'c']],
+      ['b', ['b']],
+      ['d', ['d']],
+      ['e', ['e']],
+    ],
+  )
+  assert.equal(groups[0].span.span_id, 'a', 'the row is keyed by the first occurrence')
+}
+
+// F2: a group allows only what every occurrence allows (a missing `allowed` is all).
+{
+  const [g] = groupByFactKey([
+    span('a', 'k1', 'x', 'medium'),
+    span('b', 'k1', 'x', 'medium', { release: true, standing_release: false }),
+  ])
+  assert.deepEqual(g.allowed, { release: true, standing_release: false })
+  assert.deepEqual(g.span.allowed, g.allowed)
+  const [h] = groupByFactKey([
+    span('a', 'k1', 'x', 'medium', { release: false, standing_release: false }),
+    span('b', 'k1', 'x'),
+  ])
+  assert.deepEqual(h.allowed, { release: false, standing_release: false })
+}
+
+// F3: a group sits in its most cautious section.
+{
+  const [g] = groupByFactKey([span('a', 'k', 'x', 'low'), span('b', 'k', 'x', 'high'), span('c', 'k', 'x', 'medium')])
+  assert.equal(g.tier, 'high')
+  assert.equal(g.span.review_tier, 'high')
+}
+
+// F4: one answer expands to one decision per occurrence with its own span_id,
+// category, fact_key and suggestion.
+{
+  const [g] = groupByFactKey([span('a', 'k1', 'Dana'), span('c', 'k1', 'dana smith')])
+  const out = expandGroupDecision(g, { decision: 'generalize', editedText: null, saveForPersona: false })
+  assert.deepEqual(
+    out.map((d) => [d.span_id, d.decision, d.suggestion_text, d.fact_key]),
+    [
+      ['a', 'generalize', '[a]', 'k1'],
+      ['c', 'generalize', '[c]', 'k1'],
+    ],
+  )
+  // An unanswered row is sent as keep_private for every occurrence.
+  const none = expandGroupDecision(g, { decision: null, editedText: null, saveForPersona: false })
+  assert.deepEqual(none.map((d) => d.decision), ['keep_private', 'keep_private'])
+}
+
+// F5: one edit is sent for every occurrence and checked against each original.
+{
+  const [g] = groupByFactKey([
+    span('a', 'k1', 'Dana', 'medium', { release: false, standing_release: false }),
+    span('c', 'k1', 'dana smith', 'medium', { release: false, standing_release: false }),
+  ])
+  const out = expandGroupDecision(g, { decision: 'generalize', editedText: 'a colleague', saveForPersona: false })
+  assert.deepEqual(out.map((d) => d.user_modified_text), ['a colleague', 'a colleague'])
+  assert.equal(editCarriesOriginalAny(g, 'a colleague'), false)
+  assert.equal(editCarriesOriginalAny(g, 'my friend DANA'), true, 'the first occurrence')
+  assert.equal(editCarriesOriginalAny(g, 'Dana Smith from work'), true, 'any occurrence')
+  // Where every occurrence allows a release, the edit is not checked (as per span).
+  const [r] = groupByFactKey([span('a', 'k1', 'Dana'), span('c', 'k1', 'dana smith')])
+  assert.equal(editCarriesOriginalAny(r, 'Dana'), false)
+}
+
+// F6: remember is sent once per occurrence, only when the group has a fact key, and
+// never for a release the group may not remember.
+{
+  const [g] = groupByFactKey([span('a', 'k1', 'x'), span('b', 'k1', 'x')])
+  const ticked = expandGroupDecision(g, { decision: 'generalize', editedText: null, saveForPersona: true })
+  assert.deepEqual(ticked.map((d) => d.save_for_persona), [true, true])
+  const [lone] = groupByFactKey([span('n', null, 'x')])
+  const noKey = expandGroupDecision(lone, { decision: 'generalize', editedText: null, saveForPersona: true })
+  assert.deepEqual(noKey.map((d) => d.save_for_persona), [false])
+  const [live] = groupByFactKey([
+    span('a', 'k1', 'x'),
+    span('b', 'k1', 'x', 'medium', { release: true, standing_release: false }),
+  ])
+  const release = expandGroupDecision(live, { decision: 'release_original', editedText: null, saveForPersona: true })
+  assert.deepEqual(release.map((d) => d.save_for_persona), [false, false])
+}
+
+// F7: progress counts groups, not spans.
+{
+  const groups = groupByFactKey([
+    span('a', 'k1', 'x', 'high'),
+    span('b', 'k1', 'x', 'high'),
+    span('c', 'k1', 'x', 'high'),
+    span('d', 'k2', 'y', 'high'),
+    span('e', null, 'z', 'low'),
+  ])
+  assert.deepEqual(highProgress(groups, (g) => g.id === 'a'), { count: 1, total: 2 })
+}
+
+console.log('reviewGroups: all assertions passed')
