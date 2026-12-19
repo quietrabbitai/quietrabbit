@@ -1,5 +1,5 @@
 {
-  "catalogue_version": 3,
+  "catalogue_version": 4,
   "device_name_disclosure": "ask",
   "device_name_suggestion": "[device]",
   "categories": [
@@ -35,7 +35,7 @@
     { "name": "warranty_contact", "category": "purchase_warranty", "label": "Warranty contact", "sensitivity": "personal", "disclosure": "ask", "suggestion": "[warranty contact]", "max_bytes": 160 },
 
     { "name": "access_method", "category": "access", "label": "Reached by", "sensitivity": "personal", "disclosure": "ask", "suggestion": "[access method]", "max_bytes": 80 },
-    { "name": "access_location", "category": "access", "label": "Address", "sensitivity": "personal", "disclosure": "ask", "suggestion": "[address]", "max_bytes": 160 },
+    { "name": "access_location", "category": "access", "label": "Device address", "sensitivity": "personal", "disclosure": "ask", "suggestion": "[device address]", "max_bytes": 160 },
 
     { "name": "known_issues", "category": "known_issues", "label": "Known issues", "sensitivity": "general", "disclosure": "pass", "max_bytes": 400 }
   ]
