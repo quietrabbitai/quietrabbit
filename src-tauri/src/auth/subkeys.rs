@@ -145,6 +145,36 @@ pub fn derive_db_key(
     Ok(okm)
 }
 
+/// The label of the group signing seed's HKDF info string (items.id=659,
+/// decisions.id=918). It is NOT a `DbPurpose`: `DbPurpose::ALL` is the list of
+/// databases and blobs the key rotation engine walks, and a signing label
+/// there would put a key that opens nothing into that inventory.
+const GROUP_SIGNING_LABEL: &str = "group-signing";
+
+/// The 32-byte seed of one Persona's Ed25519 signing key in one group for one
+/// key epoch, in the same form as `derive_db_key`:
+/// `QuietRabbit-v1|group-signing|<group_id>/<persona_id>|<user_id>|epoch:<n>`.
+/// Pure. Each component is validated (no `|`, no `/`, not empty), so
+/// (group "a/b", persona "c") cannot collide with (group "a", persona "b/c").
+/// The seed is never stored: it is derived again where a signature is made or
+/// the public key is shown, and wiped when dropped.
+pub fn derive_signing_seed(
+    dek: &[u8; kdf::MASTER_KEY_LEN],
+    group_id: &str,
+    persona_id: &str,
+    user_id: &str,
+    epoch: u64,
+) -> Result<Zeroizing<[u8; kdf::MASTER_KEY_LEN]>, SubkeyError> {
+    let scope = scope(&[group_id, persona_id])?;
+    check_component(user_id, true)?;
+    let hk = Hkdf::<Sha256>::new(None, dek);
+    let info = format!("QuietRabbit-v1|{GROUP_SIGNING_LABEL}|{scope}|{user_id}|epoch:{epoch}");
+    let mut okm = Zeroizing::new([0u8; kdf::MASTER_KEY_LEN]);
+    hk.expand(info.as_bytes(), okm.as_mut())
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    Ok(okm)
+}
+
 pub(crate) fn decode_dek_hex(s: &str) -> Result<Zeroizing<[u8; kdf::MASTER_KEY_LEN]>, SubkeyError> {
     if s.len() != kdf::MASTER_KEY_LEN * 2 || !s.is_ascii() {
         return Err(SubkeyError::InvalidKeyHex);
@@ -259,6 +289,63 @@ mod tests {
         assert_ne!(base, k(DbPurpose::Personal, "p1", "u1", 2), "epoch");
         let other_dek = derive_db_key(&[0x43u8; 32], DbPurpose::Personal, "p1", "u1", 1).unwrap();
         assert_ne!(base, *other_dek, "dek");
+    }
+
+    fn seed(group: &str, persona: &str, user: &str, epoch: u64) -> [u8; 32] {
+        *derive_signing_seed(&DEK, group, persona, user, epoch).unwrap()
+    }
+
+    #[test]
+    fn the_signing_seed_is_deterministic_and_never_the_dek() {
+        assert_eq!(seed("g", "p", "u", 1), seed("g", "p", "u", 1));
+        assert_ne!(seed("g", "p", "u", 1), DEK);
+    }
+
+    #[test]
+    fn the_signing_seed_differs_per_epoch_group_persona_and_user() {
+        let base = seed("g", "p", "u", 1);
+        assert_ne!(base, seed("g", "p", "u", 2), "epoch");
+        assert_ne!(base, seed("g2", "p", "u", 1), "group");
+        assert_ne!(base, seed("g", "p2", "u", 1), "persona");
+        assert_ne!(base, seed("g", "p", "u2", 1), "user");
+        // group and persona are not interchangeable.
+        assert_ne!(seed("a", "b", "u", 1), seed("b", "a", "u", 1));
+        let other = derive_signing_seed(&[0x43u8; 32], "g", "p", "u", 1).unwrap();
+        assert_ne!(base, *other, "dek");
+    }
+
+    #[test]
+    fn the_signing_seed_is_not_any_database_key() {
+        // Same DEK, same scope string and user as a database key: still apart.
+        let want = seed("same", "same", "u1", 1);
+        for purpose in DbPurpose::ALL {
+            assert_ne!(k(purpose, "same/same", "u1", 1), want, "{purpose:?}");
+        }
+    }
+
+    #[test]
+    fn the_signing_seed_matches_the_documented_info_string() {
+        let hk = Hkdf::<Sha256>::new(None, &DEK);
+        let mut want = [0u8; 32];
+        hk.expand(
+            b"QuietRabbit-v1|group-signing|group-a/persona-a|user-a|epoch:3",
+            &mut want,
+        )
+        .unwrap();
+        assert_eq!(seed("group-a", "persona-a", "user-a", 3), want);
+    }
+
+    #[test]
+    fn the_signing_seed_rejects_delimiters_and_empty_components() {
+        let d = |g: &str, p: &str, u: &str| derive_signing_seed(&DEK, g, p, u, 1);
+        assert!(d("", "p", "u").is_err());
+        assert!(d("g", "", "u").is_err());
+        assert!(d("g", "p", "").is_err());
+        assert!(d("g|x", "p", "u").is_err());
+        assert!(d("g", "p|x", "u").is_err());
+        assert!(d("g/x", "p", "u").is_err());
+        assert!(d("g", "p/x", "u").is_err());
+        assert!(d("g", "p", "u/x").is_err());
     }
 
     #[test]
