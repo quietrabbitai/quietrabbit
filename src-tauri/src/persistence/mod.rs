@@ -52,6 +52,7 @@ pub mod provider_catalog_store;
 pub mod provider_models_store;
 pub mod provider_spend_store;
 pub mod provider_store;
+pub mod quality_score_store;
 #[cfg(test)]
 mod real_file_store_tests;
 pub mod run_park_store;
