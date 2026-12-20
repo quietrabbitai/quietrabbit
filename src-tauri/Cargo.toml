@@ -17,6 +17,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "qr-cef-helper"
 path = "src/cef_helper.rs"
 
+# items.id=1025: real CEF in its own process (CEF starts once per process).
+[[test]]
+name = "cef_profile_preferences"
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 pkg-config = "0.3"

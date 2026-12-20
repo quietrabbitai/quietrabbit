@@ -25,6 +25,9 @@ paths:
   Third-party cookies are left on: some sign-ins need them. A debug build blocks them with
   QR_CEF_BLOCK_THIRD_PARTY_COOKIES=1, for the sign-in test that must pass on ChatGPT, Claude and
   Gemini before any release change.
-- OPEN (seen 2026-12-14, debug build, CEF 158): both profile preferences (topics_enabled and the
-  WebRTC IP handling policy) are refused at startup with an empty error, so neither is in force. The
-  BrowsingTopics feature switch is separate. Check the log before relying on either.
+- Fixed 2026-12-14 (items.id=1025, CEF 158): both profile preferences were refused at startup with an
+  empty error because the error out-parameter was `CefString::default()`, which the cef crate passes
+  as NULL, and CEF's C API refuses a NULL required string before setting anything. Pass
+  `bootstrap::out_string()` to every CEF out-parameter. Each preference is read back, and anything
+  short of the value asked for is logged as an error. tests/cef_profile_preferences.rs checks both
+  on real CEF. The BrowsingTopics feature switch is separate.

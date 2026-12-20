@@ -489,31 +489,82 @@ impl BrowserProcessHandlerBuilder {
     }
 }
 
-/// Sets `chromium_privacy::PROFILE_PREFERENCES` ("privacy_sandbox.m1.topics_enabled"
-/// off, "webrtc.ip_handling_policy") on CEF's global request context. CEF's UI
-/// thread only. Logs each preference's name and whether it took, never a value
-/// a page could have set.
-fn apply_profile_preferences() {
-    use super::chromium_privacy::{PrefValue, PROFILE_PREFERENCES};
-    use cef::{ImplPreferenceManager, ImplValue};
+/// What became of one profile preference at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefOutcome {
+    /// Set, and reading it back gives the value asked for.
+    InForce,
+    /// CEF says the preference cannot be set (unknown, or managed).
+    CannotBeSet,
+    /// `set_preference` answered false, with CEF's error text.
+    Refused(String),
+    /// Set without complaint, but reading it back gives another value.
+    NotInForce,
+}
 
+/// An empty CEF string with storage behind it, for CEF to write an
+/// out-parameter into.
+///
+/// items.id=1025 (handoff 8 task 44): `CefString::default()` holds no storage,
+/// so the cef crate hands CEF a NULL `cef_string_t*` for it. CEF's C API checks
+/// every required by-reference string (`error` of `set_preference` is one) and
+/// returns false for NULL before the C++ method runs. That refused both
+/// privacy preferences, with an empty error, on every start since 57b381a.
+pub(crate) fn out_string() -> cef::CefString {
+    cef::CefString::from("")
+}
+
+/// Sets `chromium_privacy::PROFILE_PREFERENCES` ("privacy_sandbox.m1.topics_enabled"
+/// off, "webrtc.ip_handling_policy") on CEF's global request context, from
+/// `BrowserProcessHandler::on_context_initialized`. CEF's UI thread only.
+fn apply_profile_preferences() {
     let Some(context) = cef::request_context_get_global_context() else {
-        log::warn!(
+        log::error!(
             "cloud_chat_gpu_pane::bootstrap: no global request context; privacy preferences \
              not set"
         );
         return;
     };
+    for (name, outcome) in apply_profile_preferences_to(&context) {
+        match outcome {
+            PrefOutcome::InForce => {
+                log::info!("cloud_chat_gpu_pane::bootstrap: preference {name} set");
+            }
+            PrefOutcome::CannotBeSet => log::error!(
+                "cloud_chat_gpu_pane::bootstrap: preference {name} cannot be set on this CEF; \
+                 it is not in force"
+            ),
+            PrefOutcome::Refused(error) => log::error!(
+                "cloud_chat_gpu_pane::bootstrap: preference {name} was refused: {error}"
+            ),
+            PrefOutcome::NotInForce => log::error!(
+                "cloud_chat_gpu_pane::bootstrap: preference {name} was accepted but reads back \
+                 another value; it is not in force"
+            ),
+        }
+    }
+}
+
+/// Sets each of `PROFILE_PREFERENCES` on `context` and reads it back, so a
+/// preference counts as in force only when CEF holds the value asked for.
+/// CEF's UI thread only. Public for the real-CEF test
+/// (tests/cef_profile_preferences.rs). Logs nothing itself; never handles a
+/// value a page could have set.
+pub fn apply_profile_preferences_to(
+    context: &cef::RequestContext,
+) -> Vec<(&'static str, PrefOutcome)> {
+    use super::chromium_privacy::{PrefValue, PROFILE_PREFERENCES};
+    use cef::{ImplPreferenceManager, ImplValue};
+
+    let mut outcomes = Vec::with_capacity(PROFILE_PREFERENCES.len());
     for (name, value) in PROFILE_PREFERENCES {
         let key = cef::CefString::from(*name);
         if context.can_set_preference(Some(&key)) == 0 {
-            log::warn!(
-                "cloud_chat_gpu_pane::bootstrap: preference {name} cannot be set on this CEF"
-            );
+            outcomes.push((*name, PrefOutcome::CannotBeSet));
             continue;
         }
         let Some(mut cef_value) = cef::value_create() else {
-            log::warn!("cloud_chat_gpu_pane::bootstrap: could not build a value for {name}");
+            outcomes.push((*name, PrefOutcome::Refused("no CEF value".to_owned())));
             continue;
         };
         match value {
@@ -524,11 +575,35 @@ fn apply_profile_preferences() {
                 cef_value.set_string(Some(&cef::CefString::from(*t)));
             }
         }
-        let mut error = cef::CefString::default();
+        let mut error = out_string();
         if context.set_preference(Some(&key), Some(&mut cef_value), Some(&mut error)) == 0 {
-            log::warn!("cloud_chat_gpu_pane::bootstrap: preference {name} was refused: {error}");
-        } else {
-            log::info!("cloud_chat_gpu_pane::bootstrap: preference {name} set");
+            outcomes.push((*name, PrefOutcome::Refused(error.to_string())));
+            continue;
+        }
+        let in_force = context
+            .preference(Some(&key))
+            .is_some_and(|now| holds(&now, *value));
+        outcomes.push((
+            *name,
+            if in_force {
+                PrefOutcome::InForce
+            } else {
+                PrefOutcome::NotInForce
+            },
+        ));
+    }
+    outcomes
+}
+
+/// Whether a preference value CEF read back is `want`.
+fn holds(now: &cef::Value, want: super::chromium_privacy::PrefValue) -> bool {
+    use super::chromium_privacy::PrefValue;
+    use cef::ImplValue;
+    match want {
+        PrefValue::Bool(b) => now.get_type() == cef::ValueType::BOOL && (now.bool() != 0) == b,
+        PrefValue::Text(t) => {
+            now.get_type() == cef::ValueType::STRING
+                && cef::CefString::from(&now.string()).to_string() == t
         }
     }
 }
@@ -536,6 +611,58 @@ fn apply_profile_preferences() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// items.id=1025 (handoff 8 task 44): CEF's C API refuses a required
+    /// by-reference string given as NULL, before the C++ method runs. The
+    /// cef crate passes `CefString::default()` as NULL (that refused both
+    /// privacy preferences with an empty error); `out_string()` has storage.
+    #[test]
+    fn the_error_out_parameter_reaches_cef_as_a_real_string() {
+        let mut default = cef::CefString::default();
+        let raw: *mut cef::sys::_cef_string_utf16_t = (&mut default).into();
+        assert!(
+            raw.is_null(),
+            "the cef crate now passes CefString::default() as a real string; out_string() may \
+             no longer be needed"
+        );
+        let mut out = out_string();
+        let raw: *mut cef::sys::_cef_string_utf16_t = (&mut out).into();
+        assert!(!raw.is_null(), "out_string() reaches CEF as NULL");
+        assert_eq!(out.to_string(), "");
+    }
+
+    /// No out-parameter in the pane host is built from `CefString::default()`:
+    /// CEF would get NULL and refuse the call (see out_string).
+    #[test]
+    fn no_cef_out_parameter_is_a_default_string() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cloud_chat_gpu_pane");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let production = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+            for (n, line) in production.lines().enumerate() {
+                let line = line.trim_start();
+                if line.starts_with("let mut")
+                    && (line.contains("CefString::default()")
+                        || line.contains("CefStringUtf16::default()"))
+                {
+                    found.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "CEF out-parameters built from default(): {found:?}"
+        );
+        let text = std::fs::read_to_string(dir.join("bootstrap.rs")).unwrap();
+        let apply = &text[text.find("pub fn apply_profile_preferences_to(").unwrap()..];
+        let apply = &apply[..apply.find("\n}\n").unwrap()];
+        assert!(apply.contains("let mut error = out_string();"));
+    }
 
     #[test]
     fn a_platform_without_a_pane_host_says_so_whatever_cef_reports() {
