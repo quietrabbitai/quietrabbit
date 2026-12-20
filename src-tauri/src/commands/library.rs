@@ -388,6 +388,68 @@ pub async fn delete_output(
         .map_err(|e| e.to_string())
 }
 
+/// items.id=560: archive an output (decisions.id=421: any -> archived, left out
+/// of the default Library view, reversible only by restore_output). The status it
+/// had is recorded so restore can put it back. Returns whether it changed (false:
+/// already archived, or deleted). Same guard shape as delete_output.
+#[tauri::command]
+#[specta::specta]
+pub async fn archive_output(
+    output_id: String,
+    persona_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+) -> Result<bool, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let key_hex_str = key_registry
+        .with_key(|k| key_hex(&k.data_key))
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    output_store::archive_output(&user_id, &persona_id, &key_hex_str, &output_id)
+        .await
+        .map(|c| matches!(c, output_store::ArchiveChange::Changed { .. }))
+        .map_err(|e| e.to_string())
+}
+
+/// items.id=560: restore an archived output to the status it had when it was
+/// archived (items.id=557's Undo and the future Archive tab). Returns the status
+/// it now has, or None when it was not archived (nothing changed).
+#[tauri::command]
+#[specta::specta]
+pub async fn restore_output(
+    output_id: String,
+    persona_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+) -> Result<Option<String>, String> {
+    // items.id=638: the account comes from the session, never from the webview.
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let key_hex_str = key_registry
+        .with_key(|k| key_hex(&k.data_key))
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    match output_store::restore_output(&user_id, &persona_id, &key_hex_str, &output_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        output_store::ArchiveChange::Changed { status } => Ok(Some(status)),
+        output_store::ArchiveChange::Unchanged => Ok(None),
+    }
+}
+
 /// Fires the Library Export action (decisions.id=421/826, items.id=557):
 /// finalized -> potentially-stale, stamps exported_at. Same shape as
 /// delete_output above -- no is_protected check, matching that command's

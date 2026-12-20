@@ -326,6 +326,19 @@ export const commands = {
 	 */
 	exportOutput: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("export_output", { outputId, personaId })),
 	/**
+	 *  items.id=560: archive an output (decisions.id=421: any -> archived, left out
+	 *  of the default Library view, reversible only by restore_output). The status it
+	 *  had is recorded so restore can put it back. Returns whether it changed (false:
+	 *  already archived, or deleted). Same guard shape as delete_output.
+	 */
+	archiveOutput: (outputId: string, personaId: string) => typedError<boolean, string>(__TAURI_INVOKE("archive_output", { outputId, personaId })),
+	/**
+	 *  items.id=560: restore an archived output to the status it had when it was
+	 *  archived (items.id=557's Undo and the future Archive tab). Returns the status
+	 *  it now has, or None when it was not archived (nothing changed).
+	 */
+	restoreOutput: (outputId: string, personaId: string) => typedError<string | null, string>(__TAURI_INVOKE("restore_output", { outputId, personaId })),
+	/**
 	 *  Wires the Library "Update active document" action (decisions.id=826,
 	 *  items.id=557): `output_id` becomes canonical (document_relationship set
 	 *  to 'update'), `previous_output_id` is marked superseded_by `output_id`.
@@ -1045,6 +1058,7 @@ export const commands = {
 	cancelChatStream: (runId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_chat_stream", { runId })),
 	createApiChat: (request: CreateApiChatRequest) => typedError<CreateApiChatResponse, string>(__TAURI_INVOKE("create_api_chat", { request })),
 	sendApiChatMessage: (request: SendApiChatRequest) => typedError<SendApiChatOutcome, string>(__TAURI_INVOKE("send_api_chat_message", { request })),
+	listChatDestinations: (personaId: string) => typedError<ChatDestination[], string>(__TAURI_INVOKE("list_chat_destinations", { personaId })),
 	getCollectionConsentState: (personaId: string, focusId: string) => typedError<CollectionConsentState, string>(__TAURI_INVOKE("get_collection_consent_state", { personaId, focusId })),
 	/**
 	 *  `text_version` is the version of the text the user was SHOWN. A version that
@@ -1211,6 +1225,10 @@ export type AutoResolvedSpan = {
 	allowed: AllowedAnswers,
 };
 
+export type Availability = "available" | 
+/**  Not set up: the rail does not list it. */
+"hidden" | "blocked";
+
 export type CalibrationDto = {
 	/**  1000 = 1.0. The factor in force (neutral until enough samples). */
 	input_permille: number,
@@ -1309,6 +1327,23 @@ export type CatalogStatusDto = {
 	trusted_key_configured: boolean,
 	/**  The only host a check contacts (for the screen's disclosure line). */
 	update_source_host: string,
+};
+
+export type ChatDestination = {
+	kind: DestinationKind,
+	provider_id: string,
+	/**
+	 *  The model for an API destination (the one a new conversation would
+	 *  bind), when one was found. None for Web and Local (the provider row is
+	 *  the model).
+	 */
+	model_id: string | null,
+	display_name: string,
+	availability: Availability,
+	/**  None exactly when `availability` is `available`. */
+	reason: DestinationReason | null,
+	/**  None when available, and for a reason with no fix. */
+	fix: DestinationFix | null,
 };
 
 export type ChatInfo = {
@@ -1535,6 +1570,46 @@ export type DamagedData = {
 export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins" | 
 /**  A saved result's file (a document no key opens). R29-3, items.id=1047. */
 "saved_result_files";
+
+/**  What the user can do about a reason. */
+export type DestinationFix = "install_model" | "enable_model" | "add_key" | "choose_model" | "raise_ceiling" | "raise_limit";
+
+export type DestinationKind = 
+/**  A Cloud Chat provider's own web page in a native pane. */
+"web" | 
+/**  A hosted API provider and model, answered in a QR-rendered transcript. */
+"api" | 
+/**  A model on QR's own sidecar. */
+"local";
+
+/**  Why a destination is hidden or blocked. One per destination. */
+export type DestinationReason = 
+/**  Hidden: a local model that is not installed. */
+"not_installed" | 
+/**  Hidden: an installed local model the user switched off. */
+"disabled_by_user" | 
+/**  Hidden: a hosted provider with no saved key. */
+"no_key" | 
+/**
+ *  Blocked: the model is marked retired (or, for a local model, its
+ *  catalog row is no longer active).
+ */
+"retired_model" | 
+/**
+ *  Blocked: no model the provider can run (none selected and no default,
+ *  an unknown model, an uncurated model with no output limit, or the
+ *  selection could not be read).
+ */
+"model_unavailable" | 
+/**  Blocked: the Persona's ceiling for API Chat does not permit this provider. */
+"persona_ceiling" | 
+/**
+ *  Blocked: the Privacy Filter is not available. No fix code: the wording
+ *  and the remedy are undecided.
+ */
+"privacy_filter_missing" | 
+/**  Blocked: a spend limit that governs this provider is used up. */
+"limit_reached";
 
 /**  A case kept for the device, as a summary. No id: R1 has no per-case action. */
 export type DeviceCase = {

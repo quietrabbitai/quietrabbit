@@ -52,6 +52,7 @@ pub struct NotImplementedPlaceholder {}
 pub mod active_board;
 pub mod api_chat;
 pub mod auth;
+pub mod chat_destinations;
 pub mod chat_stream;
 pub mod chats;
 pub mod cloud_chat_pane;

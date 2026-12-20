@@ -91,6 +91,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::library::delete_output,
         commands::library::copy_output_to_clipboard,
         commands::library::export_output,
+        commands::library::archive_output,
+        commands::library::restore_output,
         commands::library::update_active_document,
         // items.id=572 -- DocumentRow lineage forward/backward lookup
         commands::library::list_forward_links,
@@ -234,6 +236,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // (items.id=716, decisions.id=874, 875)
         commands::api_chat::create_api_chat,
         commands::api_chat::send_api_chat_message,
+        // items.id=742: the Other chats destinations, one list for the rail and
+        // the Send to menu
+        commands::chat_destinations::list_chat_destinations,
         // Group 31 -- Collection consent for a focus_level Focus (items.id=920,
         // decisions.id=944)
         commands::collection_consent::get_collection_consent_state,

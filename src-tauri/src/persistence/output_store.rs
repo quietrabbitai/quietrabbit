@@ -2782,6 +2782,138 @@ pub async fn return_output_from_export(
 }
 
 // ---------------------------------------------------------------------------
+// Archive and restore (items.id=560)
+// ---------------------------------------------------------------------------
+
+/// items.id=560: the extra_metadata key that holds the status an output had when
+/// it was archived, so restore can put it back. No schema change: the four-state
+/// status column (outputs_007.sql) cannot hold it, extra_metadata (a JSON object
+/// on every row) can. Removed again on restore.
+pub const ARCHIVED_FROM_KEY: &str = "archived_from";
+
+/// The statuses archive may record and restore may put back: every status but
+/// 'archived' itself (outputs_007.sql CHECK).
+pub const RESTORABLE_STATUSES: &[&str] = &["draft", "finalized", "potentially-stale"];
+
+/// What archive_output / restore_output did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveChange {
+    /// The status changed; restore names the status it put back.
+    Changed { status: String },
+    /// Nothing to do: already archived (archive) or not archived (restore).
+    Unchanged,
+}
+
+/// items.id=560: user-initiated any -> archived (decisions.id=421: excluded from
+/// the default Library view, reversible only by an explicit restore). Records
+/// the current status under ARCHIVED_FROM_KEY in the same statement (SQLite
+/// evaluates every SET expression against the row as it was). A deleted row is
+/// not archived. Err(Validation) for an id with no row; Unchanged when already
+/// archived, so a repeated press records nothing over the first status.
+pub(crate) async fn archive_output_conn(
+    conn: &mut SqliteConnection,
+    output_id: &str,
+) -> Result<ArchiveChange, OutputStoreError> {
+    let timestamp = crate::providers::utils::now();
+    let changed = sqlx::query(
+        "UPDATE outputs
+         SET status = 'archived',
+             extra_metadata = json_set(extra_metadata, '$.archived_from', status),
+             updated_at = ?
+         WHERE id = ? AND status != 'archived' AND deleted_at IS NULL",
+    )
+    .bind(&timestamp)
+    .bind(output_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if changed > 0 {
+        return Ok(ArchiveChange::Changed {
+            status: "archived".to_owned(),
+        });
+    }
+    archive_noop_or_missing(conn, output_id).await
+}
+
+/// items.id=560: archived -> the status it had when archived (ARCHIVED_FROM_KEY,
+/// then removed). A row archived without a recorded status (the outputs_007
+/// backfill of old deleted rows, which are also deleted and so never restored
+/// here, or any other writer) goes back to the status its source starts in:
+/// 'finalized' for an import (save_ingested_output), 'draft' for a generated
+/// output (save_output). A recorded value outside RESTORABLE_STATUSES is
+/// treated the same way. A deleted row is not restored. Err(Validation) for an
+/// id with no row; Unchanged when it is not archived.
+pub(crate) async fn restore_output_conn(
+    conn: &mut SqliteConnection,
+    output_id: &str,
+) -> Result<ArchiveChange, OutputStoreError> {
+    let timestamp = crate::providers::utils::now();
+    let restored: Option<String> = sqlx::query_scalar(
+        "UPDATE outputs
+         SET status = CASE
+                 WHEN json_extract(extra_metadata, '$.archived_from')
+                      IN ('draft', 'finalized', 'potentially-stale')
+                     THEN json_extract(extra_metadata, '$.archived_from')
+                 WHEN source = 'external_ingested' THEN 'finalized'
+                 ELSE 'draft'
+             END,
+             extra_metadata = json_remove(extra_metadata, '$.archived_from'),
+             updated_at = ?
+         WHERE id = ? AND status = 'archived' AND deleted_at IS NULL
+         RETURNING status",
+    )
+    .bind(&timestamp)
+    .bind(output_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match restored {
+        Some(status) => Ok(ArchiveChange::Changed { status }),
+        None => archive_noop_or_missing(conn, output_id).await,
+    }
+}
+
+/// Unchanged for a row that exists, Err(Validation) for one that does not.
+async fn archive_noop_or_missing(
+    conn: &mut SqliteConnection,
+    output_id: &str,
+) -> Result<ArchiveChange, OutputStoreError> {
+    let exists = sqlx::query("SELECT 1 FROM outputs WHERE id = ?")
+        .bind(output_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some();
+    if exists {
+        Ok(ArchiveChange::Unchanged)
+    } else {
+        Err(OutputStoreError::Validation(format!(
+            "no such output: '{output_id}'"
+        )))
+    }
+}
+
+/// items.id=560: archive_output_conn on this Persona's outputs.db.
+pub async fn archive_output(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    output_id: &str,
+) -> Result<ArchiveChange, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    archive_output_conn(&mut conn, output_id).await
+}
+
+/// items.id=560: restore_output_conn on this Persona's outputs.db.
+pub async fn restore_output(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    output_id: &str,
+) -> Result<ArchiveChange, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    restore_output_conn(&mut conn, output_id).await
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -2881,6 +3013,221 @@ mod tests {
         .await
         .expect("focus_runs insert failed");
         run_id
+    }
+
+    // -- items.id=560: archive and restore ------------------------------------
+
+    async fn status_and_meta(conn: &mut SqliteConnection, id: &str) -> (String, serde_json::Value) {
+        let row = sqlx::query("SELECT status, extra_metadata FROM outputs WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let meta: String = row.get("extra_metadata");
+        (row.get("status"), serde_json::from_str(&meta).unwrap())
+    }
+
+    async fn set_status(conn: &mut SqliteConnection, id: &str, status: &str) {
+        sqlx::query("UPDATE outputs SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+
+    /// Each of the three statuses comes back after archive then restore, and the
+    /// recorded status is removed again.
+    #[tokio::test]
+    async fn restore_puts_back_the_status_the_output_had_when_archived() {
+        let mut conn = test_db().await;
+        for status in RESTORABLE_STATUSES {
+            let id = seed_output(&mut conn, "text").await;
+            set_status(&mut conn, &id, status).await;
+            assert_eq!(
+                archive_output_conn(&mut conn, &id).await.unwrap(),
+                ArchiveChange::Changed {
+                    status: "archived".to_owned()
+                }
+            );
+            let (now, meta) = status_and_meta(&mut conn, &id).await;
+            assert_eq!(now, "archived");
+            assert_eq!(meta["archived_from"], *status);
+            assert_eq!(
+                restore_output_conn(&mut conn, &id).await.unwrap(),
+                ArchiveChange::Changed {
+                    status: (*status).to_owned()
+                }
+            );
+            let (back, meta) = status_and_meta(&mut conn, &id).await;
+            assert_eq!(back, *status);
+            assert!(meta.get("archived_from").is_none(), "{meta}");
+        }
+    }
+
+    /// Other extra_metadata keys survive both changes.
+    #[tokio::test]
+    async fn archive_and_restore_keep_the_other_metadata() {
+        let mut conn = test_db().await;
+        let id = seed_output(&mut conn, "text").await;
+        sqlx::query(
+            "UPDATE outputs SET extra_metadata = '{\"producing_model_id\":\"m\"}' WHERE id = ?",
+        )
+        .bind(&id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        archive_output_conn(&mut conn, &id).await.unwrap();
+        restore_output_conn(&mut conn, &id).await.unwrap();
+        let (_, meta) = status_and_meta(&mut conn, &id).await;
+        assert_eq!(meta, serde_json::json!({"producing_model_id": "m"}));
+    }
+
+    /// A second archive records nothing over the first status; restoring a row
+    /// that is not archived changes nothing.
+    #[tokio::test]
+    async fn repeats_change_nothing() {
+        let mut conn = test_db().await;
+        let id = seed_output(&mut conn, "text").await;
+        set_status(&mut conn, &id, "finalized").await;
+        archive_output_conn(&mut conn, &id).await.unwrap();
+        assert_eq!(
+            archive_output_conn(&mut conn, &id).await.unwrap(),
+            ArchiveChange::Unchanged
+        );
+        assert_eq!(
+            status_and_meta(&mut conn, &id).await.1["archived_from"],
+            "finalized"
+        );
+        restore_output_conn(&mut conn, &id).await.unwrap();
+        assert_eq!(
+            restore_output_conn(&mut conn, &id).await.unwrap(),
+            ArchiveChange::Unchanged
+        );
+        assert_eq!(status_and_meta(&mut conn, &id).await.0, "finalized");
+    }
+
+    /// With no recorded status (or a bad one), a row goes back to its source's
+    /// first status: 'draft' for a generated output, 'finalized' for an import.
+    #[tokio::test]
+    async fn an_archive_with_no_recorded_status_restores_to_the_sources_first_status() {
+        let mut conn = test_db().await;
+        let generated = seed_output(&mut conn, "text").await;
+        let imported = seed_output(&mut conn, "text").await;
+        let bad = seed_output(&mut conn, "text").await;
+        sqlx::query("UPDATE outputs SET source = 'external_ingested' WHERE id = ?")
+            .bind(&imported)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        for id in [&generated, &imported] {
+            set_status(&mut conn, id, "archived").await;
+        }
+        set_status(&mut conn, &bad, "archived").await;
+        sqlx::query(
+            "UPDATE outputs SET extra_metadata = '{\"archived_from\":\"deleted\"}' WHERE id = ?",
+        )
+        .bind(&bad)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for (id, want) in [
+            (&generated, "draft"),
+            (&imported, "finalized"),
+            (&bad, "draft"),
+        ] {
+            assert_eq!(
+                restore_output_conn(&mut conn, id).await.unwrap(),
+                ArchiveChange::Changed {
+                    status: want.to_owned()
+                }
+            );
+        }
+    }
+
+    /// A deleted row is neither archived nor restored; an unknown id is an error.
+    #[tokio::test]
+    async fn a_deleted_or_unknown_output_is_not_archived_or_restored() {
+        let mut conn = test_db().await;
+        let id = seed_output(&mut conn, "text").await;
+        delete_output_conn(&mut conn, &id).await.unwrap();
+        assert_eq!(
+            archive_output_conn(&mut conn, &id).await.unwrap(),
+            ArchiveChange::Unchanged
+        );
+        assert_ne!(status_and_meta(&mut conn, &id).await.0, "archived");
+        set_status(&mut conn, &id, "archived").await;
+        assert_eq!(
+            restore_output_conn(&mut conn, &id).await.unwrap(),
+            ArchiveChange::Unchanged
+        );
+        assert!(matches!(
+            archive_output_conn(&mut conn, "no-such-id").await,
+            Err(OutputStoreError::Validation(_))
+        ));
+        assert!(matches!(
+            restore_output_conn(&mut conn, "no-such-id").await,
+            Err(OutputStoreError::Validation(_))
+        ));
+    }
+
+    /// The Library's default list leaves an archived output out and shows it
+    /// again once restored (decisions.id=421).
+    #[tokio::test]
+    async fn the_default_library_list_follows_archive_and_restore() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let (user, persona) = ("archive-user", "archive-persona");
+        let verify = async {
+            test_seed_focus_run(user, persona, INGEST_KEY_HEX, "run-a", "f")
+                .await
+                .unwrap();
+            save_output(
+                user,
+                persona,
+                INGEST_KEY_HEX,
+                "run-a",
+                "note",
+                "text",
+                "general",
+                Some("o-a"),
+                None,
+            )
+            .await
+            .unwrap();
+            let listed = |rows: Vec<OutputRecord>| rows.iter().any(|r| r.id == "o-a");
+            let rows = list_outputs(user, persona, INGEST_KEY_HEX, None, None, None, None)
+                .await
+                .unwrap();
+            assert!(listed(rows));
+            archive_output(user, persona, INGEST_KEY_HEX, "o-a")
+                .await
+                .unwrap();
+            let rows = list_outputs(user, persona, INGEST_KEY_HEX, None, None, None, None)
+                .await
+                .unwrap();
+            assert!(!listed(rows), "archived is left out of the default list");
+            assert_eq!(
+                restore_output(user, persona, INGEST_KEY_HEX, "o-a")
+                    .await
+                    .unwrap(),
+                ArchiveChange::Changed {
+                    status: "draft".to_owned()
+                }
+            );
+            let rows = list_outputs(user, persona, INGEST_KEY_HEX, None, None, None, None)
+                .await
+                .unwrap();
+            assert!(listed(rows));
+        };
+        verify.await;
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
     }
 
     #[tokio::test]

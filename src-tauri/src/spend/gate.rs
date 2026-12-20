@@ -343,7 +343,7 @@ fn model_pricing_text<'a>(call: &'a SpendCall<'_>) -> Option<&'a str> {
 }
 
 /// The scope filter for one limit: which ledger rows count against it.
-fn filter_for<'a>(
+pub(crate) fn filter_for<'a>(
     row: &'a LimitRow,
     run_id: Option<&'a str>,
     since: Option<&'a str>,
