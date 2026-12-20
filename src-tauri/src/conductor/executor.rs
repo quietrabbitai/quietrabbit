@@ -1251,6 +1251,7 @@ impl StepExecutor {
         step.producer = Some(StepProducer {
             model_id: selected_model.model_id.clone(),
             task_type: ctx.step.task_type.clone(),
+            provider_id: selected_model.provider_id.clone(),
         });
         let step_sensitivity = step.sensitivity_severity;
         task_track.add_step(step);
@@ -5156,7 +5157,8 @@ mod tests {
             .find(
                 "step.producer = Some(StepProducer {\n            \
                  model_id: selected_model.model_id.clone(),\n            \
-                 task_type: ctx.step.task_type.clone(),",
+                 task_type: ctx.step.task_type.clone(),\n            \
+                 provider_id: selected_model.provider_id.clone(),",
             )
             .expect("the producer is set from the selected model and the step");
         let recorded = once.find("recorded_step(ctx").expect("recorded_step");

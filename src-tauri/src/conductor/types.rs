@@ -561,6 +561,12 @@ pub struct StepProducer {
     pub model_id: String,
     /// The step's declared task type (ActionDefinition::task_type).
     pub task_type: String,
+    /// items.id=593 (task125 F4): the hosted provider the model was called at
+    /// (SelectedModel::provider_id). None for a local model. A hosted model id
+    /// can be the same at two providers, so a score is grouped by both. A step
+    /// recorded before this field loads with None.
+    #[serde(default)]
+    pub provider_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -771,6 +777,7 @@ mod tests {
             producer: Some(StepProducer {
                 model_id: "model-one".to_owned(),
                 task_type: "generate".to_owned(),
+                provider_id: Some("provider-a".to_owned()),
             }),
         };
         let json = serde_json::to_string(&step).unwrap();
@@ -780,6 +787,14 @@ mod tests {
             "sensitivity_severity":1,"routing_tier_used":1}"#;
         let old: TaskStep = serde_json::from_str(old).unwrap();
         assert_eq!(old.producer, None);
+        // items.id=593: a producer recorded before provider_id existed loads with none.
+        let before = r#"{"action_id":"s1","output_var":null,"content":"t",
+            "sensitivity_severity":1,"routing_tier_used":1,
+            "producer":{"model_id":"m","task_type":"generate"}}"#;
+        let before: TaskStep = serde_json::from_str(before).unwrap();
+        let producer = before.producer.expect("the producer loads");
+        assert_eq!(producer.model_id, "m");
+        assert_eq!(producer.provider_id, None);
     }
 
     use super::*;

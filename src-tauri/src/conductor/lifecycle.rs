@@ -4950,6 +4950,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .and_then(|s| s.producer.clone());
         let metadata = OutputCreationMetadata {
             producing_model_id: producer.as_ref().map(|p| p.model_id.clone()),
+            producing_provider_id: producer.as_ref().and_then(|p| p.provider_id.clone()),
             producing_task_type: producer.map(|p| p.task_type),
         };
         save_output_with_metadata(
@@ -8126,7 +8127,16 @@ mod tests {
             s.producer = Some(crate::conductor::types::StepProducer {
                 model_id: model.to_owned(),
                 task_type: task.to_owned(),
+                provider_id: None,
             });
+            s
+        }
+        // items.id=593: a hosted producer also names its provider.
+        fn hosted(id: &str, model: &str, task: &str, provider: &str) -> TaskStep {
+            let mut s = produced(id, model, task);
+            if let Some(p) = s.producer.as_mut() {
+                p.provider_id = Some(provider.to_owned());
+            }
             s
         }
         with_temp_data_root(async {
@@ -8144,6 +8154,14 @@ mod tests {
                 (
                     vec![produced("a", "model-one", "generate"), tiered("block", 1)],
                     serde_json::json!({}),
+                ),
+                (
+                    vec![hosted("a", "model-one", "generate", "provider-a")],
+                    serde_json::json!({
+                        "producing_model_id": "model-one",
+                        "producing_provider_id": "provider-a",
+                        "producing_task_type": "generate",
+                    }),
                 ),
             ] {
                 let mut run = tier3_ready_run(false);
