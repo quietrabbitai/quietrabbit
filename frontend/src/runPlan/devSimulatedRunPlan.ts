@@ -30,8 +30,10 @@ export const DEV_SIMULATE_RUN_PLAN_KEY = 'qr.devSimulateRunPlan'
 
 /** local      the resolver picks a local model; a cloud option beside it
  *  cloud      the same, the cloud option on a plan (plan_included)
- *  too_weak   local is measured below the bar; only the cloud option can be chosen */
-export const SIMULATED_MODES = ['local', 'cloud', 'too_weak'] as const
+ *  too_weak   local is measured below the bar; only the cloud option can be chosen
+ *  one_time   as local, in a one-time chat: the approval says one_time_chat, so the
+ *             chip shows its "until Quiet Rabbit is closed" line (task125 review F5) */
+export const SIMULATED_MODES = ['local', 'cloud', 'too_weak', 'one_time'] as const
 export type SimulatedMode = (typeof SIMULATED_MODES)[number]
 
 type Result<T> = { status: 'ok'; data: T } | { status: 'error'; error: string }
@@ -145,7 +147,7 @@ export class SimulatedRunPlan {
         digest: request.digest,
         ceiling_micros: request.ceiling_micros,
         choices: request.choices,
-        one_time_chat: false,
+        one_time_chat: this.mode === 'one_time',
         plan_token: request.plan_token,
       },
     }

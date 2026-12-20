@@ -16,6 +16,7 @@ import { approvalRequest, cardChip, ceilingCheck, planCards, qualityOf, type Pla
 import { formatUsdDown, formatUsdUp, inputUsd, parseUsd } from './planMoney.ts'
 import {
   approvedLine,
+  approvedNotes,
   ceilingLine,
   costLine,
   costNote,
@@ -390,6 +391,10 @@ const t = ((key: string, params?: Record<string, string>) =>
   assert.equal(approvedLine('local', null, t), 'plan.approved{"name":"plan.local.name"}')
   assert.equal(approvedLine('local', 0n, t), 'plan.approved{"name":"plan.local.name"}')
   assert.equal(approvedLine('api', 1240000n, t), 'plan.approvedPaid{"name":"plan.api.name","amount":"$1.24"}')
+  // A one-time chat adds the line that the approval lasts until Quiet Rabbit is closed
+  // (task125 review F5); any other chat shows the note alone.
+  assert.deepEqual(approvedNotes(false, t), ['plan.approvedNote'])
+  assert.deepEqual(approvedNotes(true, t), ['plan.approvedNote', 'plan.oneTime'])
 }
 
 console.log('planCards.test.ts: ok')

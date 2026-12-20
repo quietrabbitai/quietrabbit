@@ -26,7 +26,7 @@ await import('./runPlanFlow.test.ts')
 assert.equal(devSimulatedRunPlan(), null)
 delete (globalThis as { localStorage?: unknown }).localStorage
 
-assert.deepEqual([...SIMULATED_MODES], ['local', 'cloud', 'too_weak'])
+assert.deepEqual([...SIMULATED_MODES], ['local', 'cloud', 'too_weak', 'one_time'])
 
 const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string }): T => {
   assert.equal(r.status, 'ok', JSON.stringify(r))
@@ -62,6 +62,20 @@ const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string
   assert.equal(approval.approved, true)
   assert.equal(sim.sendNeedsPlan('chat-a'), false)
   assert.equal(sim.sendNeedsPlan('chat-b'), true)
+}
+
+// Only the one_time mode approves a one-time chat (task125 review F5).
+{
+  for (const mode of SIMULATED_MODES) {
+    const sim = new SimulatedRunPlan(mode)
+    const plan = must(sim.getRunPlan('f'))
+    const card = planCards(plan).cards.find((c) => c.choosable)
+    assert.ok(card, mode)
+    const approval = must(sim.approve(approvalRequest(plan, card, 2_000_000n, { personaId: 'p', contextKey: 'chat-a' })))
+    assert.equal(approval.one_time_chat, mode === 'one_time', mode)
+  }
+  const oneTime = planCards(simulatedPlan('one_time', 'f'))
+  assert.equal(oneTime.preselected, 'local', 'one_time shows the local plan')
 }
 
 // A stale digest answers the backend's code and approves nothing.
