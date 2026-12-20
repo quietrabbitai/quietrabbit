@@ -359,7 +359,18 @@ async fn create_document_conn(
     title: &str,
     content: &str,
 ) -> Result<String, GroupStoreError> {
-    let id = uuid::Uuid::new_v4().to_string();
+    // A member of a signed group names its documents by its own member id, so
+    // the id says who created it (items.id=659 step 5). A group.db with no
+    // member identity (made before items.id=659) keeps a plain random id and
+    // never syncs.
+    let creator: Option<String> =
+        sqlx::query_scalar("SELECT member_id FROM group_self WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await?;
+    let id = match creator {
+        Some(member_id) => crate::group_sync::signed_files::new_document_id(&member_id),
+        None => uuid::Uuid::new_v4().to_string(),
+    };
     let now = crate::providers::utils::now();
 
     sqlx::query(

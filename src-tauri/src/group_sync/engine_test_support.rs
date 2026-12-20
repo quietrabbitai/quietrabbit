@@ -95,3 +95,68 @@ pub(crate) async fn mark_removed(
         .unwrap();
     conn.close().await.unwrap();
 }
+
+/// A group built through the real store, so there is a signed roster and the
+/// joins can be exercised (items.id=659 step 5): `admin` creates the group,
+/// and each of `joiners` has been invited by the admin (an 'invited' row there,
+/// invitation id `inv-<persona>`) and has accepted (the snapshot pinned, its own
+/// row active) but has NOT yet been listed by the admin's roster.
+pub(crate) async fn seed_invited_group(
+    ctx: &GroupSyncCtx<'_>,
+    group_id: &str,
+    key_hex: &str,
+    admin: &str,
+    joiners: &[&str],
+) {
+    use crate::persistence::group_member_store as store;
+    let now = "2026-12-20T00:00:00+00:00";
+    let mut a = group_store::open_group_db(admin, group_id, key_hex)
+        .await
+        .unwrap();
+    let admin_key = signing_key_for(ctx, group_id, admin, 1);
+    store::seed_creator(
+        &mut a,
+        group_id,
+        admin,
+        &member_id_for(admin),
+        1,
+        &admin_key,
+        now,
+    )
+    .await
+    .unwrap();
+    let roster = store::current_roster(&mut a, group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let signature = store::roster_state(&mut a)
+        .await
+        .unwrap()
+        .unwrap()
+        .signature;
+    for j in joiners {
+        store::mark_invited(&mut a, j, &member_id_for(admin), &format!("inv-{j}"), now)
+            .await
+            .unwrap();
+        let mut c = group_store::open_group_db(j, group_id, key_hex)
+            .await
+            .unwrap();
+        let key = signing_key_for(ctx, group_id, j, 1);
+        store::pin_snapshot(
+            &mut c,
+            group_id,
+            &roster,
+            &signature,
+            j,
+            &member_id_for(j),
+            1,
+            &key.verifying_key().to_bytes(),
+            &format!("inv-{j}"),
+            now,
+        )
+        .await
+        .unwrap();
+        c.close().await.unwrap();
+    }
+    a.close().await.unwrap();
+}

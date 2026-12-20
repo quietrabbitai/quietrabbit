@@ -65,6 +65,8 @@ pub enum MemberStoreError {
     NoAdmin,
     #[error("A stored value is out of range: {0}")]
     OutOfRange(&'static str),
+    #[error("Not applied: {0}")]
+    Refused(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,6 +617,278 @@ pub async fn pin_snapshot(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Joining and roster changes (items.id=659 step 5)
+// ---------------------------------------------------------------------------
+
+/// What `apply_join` did with a statement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum JoinOutcome {
+    /// The invited row became an active member and the roster was re-signed.
+    Joined { roster: Roster, signature: [u8; 64] },
+    /// This member is already pinned with that key: nothing to do.
+    AlreadyJoined,
+    /// No invited row has this invitation id (never invited here, or taken).
+    NoSuchInvitation,
+}
+
+/// Re-sign the roster this install holds at the next generation, inside `tx`.
+/// Admin only: the key must be the pinned admin key (sign_roster refuses any
+/// other).
+async fn resign_roster(
+    tx: &mut SqliteConnection,
+    group_id: &str,
+    admin_key: &SigningKey,
+) -> Result<(Roster, [u8; 64]), MemberStoreError> {
+    let mut roster = current_roster(tx, group_id)
+        .await?
+        .ok_or(MemberStoreError::NoAdmin)?;
+    roster.generation += 1;
+    let signature = group_signing::sign_roster(&roster, admin_key)?;
+    sqlx::query("UPDATE group_roster_state SET generation = ?, signature = ? WHERE id = 1")
+        .bind(to_i64(roster.generation, "generation")?)
+        .bind(signature.to_vec())
+        .execute(&mut *tx)
+        .await?;
+    Ok((roster, signature))
+}
+
+/// The admin applies a member's join statement: the invited row for its
+/// invitation id becomes the member's own row (its member id, key and epoch,
+/// active) and the roster is re-signed at the next generation. Refused unless
+/// this install is the group's admin, the statement is for this group, names a
+/// member id by shape, carries a key it proves it holds, and the member id is
+/// not already used. Idempotent: a statement already applied is AlreadyJoined.
+pub async fn apply_join(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    stmt: &group_signing::JoinStatement,
+    signature: &[u8; 64],
+    admin_key: &SigningKey,
+) -> Result<JoinOutcome, MemberStoreError> {
+    if !is_admin_self(conn).await? {
+        return Err(MemberStoreError::Refused(
+            "only the group admin applies a join",
+        ));
+    }
+    if stmt.group_id != group_id {
+        return Err(MemberStoreError::WrongGroup);
+    }
+    if !is_member_id(&stmt.member_id) {
+        return Err(MemberStoreError::NotAMemberId);
+    }
+    if stmt.key_epoch < 1 {
+        return Err(MemberStoreError::Refused(
+            "a join names a key epoch of 1 or more",
+        ));
+    }
+    group_signing::verify_join(stmt, signature)?;
+
+    let existing = pinned_key(conn, &stmt.member_id, stmt.key_epoch).await?;
+    if let Some(key) = existing {
+        return if key == stmt.public_key {
+            Ok(JoinOutcome::AlreadyJoined)
+        } else {
+            Err(MemberStoreError::MemberIdTaken)
+        };
+    }
+    let taken: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_members WHERE member_id = ?")
+        .bind(&stmt.member_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if taken > 0 {
+        return Err(MemberStoreError::MemberIdTaken);
+    }
+
+    let mut tx = conn.begin().await?;
+    let changed = sqlx::query(
+        "UPDATE group_members
+         SET member_id = ?, key_epoch = ?, signing_public_key = ?, status = 'active'
+         WHERE status = 'invited' AND invitation_id = ?",
+    )
+    .bind(&stmt.member_id)
+    .bind(to_i64(stmt.key_epoch, "key_epoch")?)
+    .bind(stmt.public_key.to_vec())
+    .bind(&stmt.invitation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Ok(JoinOutcome::NoSuchInvitation);
+    }
+    let (roster, signature) = resign_roster(&mut tx, group_id, admin_key).await?;
+    tx.commit().await?;
+    Ok(JoinOutcome::Joined { roster, signature })
+}
+
+/// Mark a member departed (left or removed): status removed, `removed_at` set
+/// to `now` the first time (the moment this install learned of it, which is
+/// what decides which of their files still count, decisions.id=920). The admin
+/// row is never marked. When `admin_key` is given (this install is the admin)
+/// the roster is re-signed at the next generation too, and returned so it can
+/// be published. Returns None when the member is not an active member here.
+pub async fn mark_departed(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    member_id: &str,
+    now: &str,
+    admin_key: Option<&SigningKey>,
+) -> Result<Option<(Roster, [u8; 64])>, MemberStoreError> {
+    let state = roster_state(conn).await?.ok_or(MemberStoreError::NoAdmin)?;
+    if member_id == state.admin_member_id {
+        return Err(MemberStoreError::Refused("the admin is not removed"));
+    }
+    let mut tx = conn.begin().await?;
+    let at_generation = state.generation + u64::from(admin_key.is_some());
+    let changed = sqlx::query(
+        "UPDATE group_members
+         SET status = 'removed', removed_at = COALESCE(removed_at, ?),
+             removed_at_generation = COALESCE(removed_at_generation, ?)
+         WHERE member_id = ? AND status = 'active'",
+    )
+    .bind(now)
+    .bind(to_i64(at_generation, "generation")?)
+    .bind(member_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Ok(None);
+    }
+    let signed = match admin_key {
+        Some(key) => Some(resign_roster(&mut tx, group_id, key).await?),
+        None => None,
+    };
+    tx.commit().await?;
+    Ok(signed)
+}
+
+/// What `apply_roster` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RosterOutcome {
+    Applied,
+    /// The generation is not higher than the pinned one (a replay or a rollback).
+    NotNewer,
+}
+
+/// Apply a roster the admin published. It must be for this group, name the
+/// PINNED admin, verify against the PINNED admin key (never a key it carries),
+/// have a strictly higher generation, and agree with every key already pinned:
+/// a roster never changes a key (a key change is a successor statement, a
+/// later step), never makes a removed member active again, and never names a
+/// second admin. New entries are added active, removed ones are marked removed
+/// (removed_at is `now` the first time).
+pub async fn apply_roster(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    roster: &Roster,
+    signature: &[u8; 64],
+    now: &str,
+) -> Result<RosterOutcome, MemberStoreError> {
+    let state = roster_state(conn).await?.ok_or(MemberStoreError::NoAdmin)?;
+    if roster.group_id != group_id {
+        return Err(MemberStoreError::WrongGroup);
+    }
+    if roster.generation <= state.generation {
+        return Ok(RosterOutcome::NotNewer);
+    }
+    if roster.admin_member_id != state.admin_member_id {
+        return Err(MemberStoreError::Refused(
+            "it names another admin than the pinned one",
+        ));
+    }
+    let admin_key = pinned_key(conn, &state.admin_member_id, roster.admin_epoch)
+        .await?
+        .ok_or(MemberStoreError::Refused(
+            "it names an admin key epoch this install does not pin",
+        ))?;
+    group_signing::verify_roster(roster, signature, &admin_key)?;
+    if !roster.entries.iter().all(|e| is_member_id(&e.member_id)) {
+        return Err(MemberStoreError::NotAMemberId);
+    }
+    if roster
+        .entries
+        .iter()
+        .any(|e| e.is_admin && e.member_id != state.admin_member_id)
+    {
+        return Err(MemberStoreError::Refused("it names a second admin"));
+    }
+
+    let mut tx = conn.begin().await?;
+    for e in &roster.entries {
+        let known = sqlx::query(
+            "SELECT signing_public_key, status FROM group_members
+             WHERE member_id = ? AND key_epoch = ?",
+        )
+        .bind(&e.member_id)
+        .bind(to_i64(e.key_epoch, "key_epoch")?)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match known {
+            Some(row) => {
+                let key: Option<Vec<u8>> = row.try_get("signing_public_key")?;
+                if key.as_deref() != Some(e.public_key.as_slice()) {
+                    return Err(MemberStoreError::Refused("it changes a key already pinned"));
+                }
+                let status: String = row.try_get("status")?;
+                match (status.as_str(), e.status) {
+                    ("active", RosterStatus::Removed) => {
+                        sqlx::query(
+                            "UPDATE group_members
+                             SET status = 'removed', removed_at = COALESCE(removed_at, ?),
+                                 removed_at_generation = ?
+                             WHERE member_id = ? AND key_epoch = ?",
+                        )
+                        .bind(now)
+                        .bind(to_i64(roster.generation, "generation")?)
+                        .bind(&e.member_id)
+                        .bind(to_i64(e.key_epoch, "key_epoch")?)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    ("removed", RosterStatus::Active) => {
+                        return Err(MemberStoreError::Refused(
+                            "it makes a removed member active again",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            None => {
+                let removed = e.status == RosterStatus::Removed;
+                sqlx::query(
+                    "INSERT INTO group_members
+                     (member_id, key_epoch, signing_public_key, status, added_by_member_id,
+                      is_admin, first_seen_at, removed_at_generation, removed_at, verified)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                )
+                .bind(&e.member_id)
+                .bind(to_i64(e.key_epoch, "key_epoch")?)
+                .bind(e.public_key.to_vec())
+                .bind(if removed { "removed" } else { "active" })
+                .bind(&roster.admin_member_id)
+                .bind(i64::from(e.is_admin))
+                .bind(now)
+                .bind(
+                    removed
+                        .then(|| to_i64(roster.generation, "generation"))
+                        .transpose()?,
+                )
+                .bind(removed.then_some(now))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+    sqlx::query("UPDATE group_roster_state SET generation = ?, signature = ? WHERE id = 1")
+        .bind(to_i64(roster.generation, "generation")?)
+        .bind(signature.to_vec())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(RosterOutcome::Applied)
 }
 
 #[cfg(test)]

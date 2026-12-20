@@ -169,7 +169,7 @@ fn staging_path(path: &std::path::Path) -> std::path::PathBuf {
 /// items.id=657 (NET-1, NET-6, S-3): opens a FRESH sync database at
 /// `<path>.tmp` in rollback-journal mode. A stale `.tmp`, or a link left in
 /// its place, is removed first (removing a link never touches its target).
-async fn open_staging_file(
+pub(super) async fn open_staging_file(
     path: &std::path::Path,
     key_hex: &str,
 ) -> Result<(std::path::PathBuf, sqlx::SqliteConnection), GroupSyncError> {
@@ -195,7 +195,7 @@ async fn open_staging_file(
 /// step, then syncs the folder. The rename replaces a link at `path` rather
 /// than writing through it (S-3). On a failed `fill`, the staging file is
 /// removed and `path` keeps its previous contents.
-async fn finish_staging_file(
+pub(super) async fn finish_staging_file(
     tmp: &std::path::Path,
     path: &std::path::Path,
     conn: sqlx::SqliteConnection,
@@ -224,7 +224,7 @@ async fn finish_staging_file(
 /// regular file (not a link) of at most MAX_SYNC_FILE_BYTES is opened,
 /// read-only and with trusted_schema off, so nothing in the shared folder is
 /// written and the file's schema can't run functions with side effects.
-async fn open_pulled_file(
+pub(super) async fn open_pulled_file(
     path: &std::path::Path,
     key_hex: &str,
 ) -> Result<sqlx::SqliteConnection, GroupSyncError> {
@@ -253,7 +253,7 @@ async fn open_pulled_file(
 }
 
 /// RFC 3339 to an instant, for comparing times written with any offset.
-fn parse_instant(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(super) fn parse_instant(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|t| t.with_timezone(&chrono::Utc))
@@ -493,10 +493,10 @@ async fn read_permissions_sync_file(
 /// id and epoch pinned for this Persona, and the key derived from the data
 /// key. It refuses when the group has no member identity (a group made before
 /// signed rosters) or the derived key is not the pinned one.
-struct Signer {
-    member_id: String,
-    epoch: u64,
-    key: ed25519_dalek::SigningKey,
+pub(super) struct Signer {
+    pub(super) member_id: String,
+    pub(super) epoch: u64,
+    pub(super) key: ed25519_dalek::SigningKey,
 }
 
 fn hex_to_key(hex: &str) -> Option<[u8; 32]> {
@@ -510,7 +510,7 @@ fn hex_to_key(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-async fn load_signer(
+pub(super) async fn load_signer(
     ctx: &GroupSyncCtx<'_>,
     persona_id: &str,
     group_id: &str,
@@ -1062,6 +1062,23 @@ pub async fn pull_if_newer(
         return Ok(PullSummary::default());
     };
 
+    // Members first (items.id=659 step 5): a roster applied here pins the keys
+    // of members who joined since the last sweep, so their files below are not
+    // held as unknown signers. A group with no member identity has nothing to
+    // sync: its documents are refused below as before.
+    match super::roster_sync::sync_members(ctx, persona_id, group_id, key_hex).await {
+        Ok(_) | Err(GroupSyncError::NoIdentity) => {}
+        Err(e) => {
+            warn_once(
+                format!("members/{persona_id}/{group_id}/{e}"),
+                &format!(
+                    "group_sync: members sweep failed for persona={persona_id} \
+                     group={group_id}: {e}"
+                ),
+            );
+        }
+    }
+
     let docs_dir = sync_documents_dir(&settings.folder_path, group_id);
     let mut summary = PullSummary::default();
 
@@ -1262,6 +1279,22 @@ async fn apply_one_synced_file(
             .await?
             .map_or(0, |(v, _)| v);
     if remote.version <= pinned_version {
+        // Equal is the normal echo of a file this install already holds. A
+        // strictly lower version is a rollback or a replay: nothing is applied
+        // and it is said once per file (items.id=659 step 5).
+        if remote.version < pinned_version {
+            warn_once(
+                format!("lower-version/{}", path.display()),
+                &format!(
+                    "group_sync: {} holds version {} of document {} but this install has {}: \
+                     not applied (a rollback or a replay)",
+                    path.display(),
+                    remote.version,
+                    remote.id,
+                    pinned_version
+                ),
+            );
+        }
         return Ok(false);
     }
 
@@ -1277,6 +1310,13 @@ async fn apply_one_synced_file(
             if sig.signer_member_id != remote.owner_member_id {
                 return Err(GroupSyncError::Refused(
                     "a new document must be signed by its owner",
+                ));
+            }
+            // The id carries its creator, so no other member can claim an id
+            // the creator has not yet pushed (items.id=659 step 5).
+            if !signed_files::id_is_bound_to(&remote.id, &remote.owner_member_id) {
+                return Err(GroupSyncError::Refused(
+                    "a new document's id must start with its owner's member id",
                 ));
             }
         }

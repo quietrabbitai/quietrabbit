@@ -20,5 +20,6 @@
 pub mod engine;
 #[cfg(test)]
 pub(crate) mod engine_test_support;
+pub mod roster_sync;
 pub mod settings_store;
 pub mod signed_files;

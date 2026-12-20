@@ -705,14 +705,15 @@ async fn an_unknown_signer_is_held_and_other_files_are_unaffected() {
     let env = env().await;
     let good = alice_shares_a_document(&env).await;
     let (m, key) = mallory();
+    let doc_m = format!("{m}-m");
     let mut d = doc(
-        "doc-m",
+        &doc_m,
         "alice",
         "2026-12-01T10:00:00+00:00",
         "from a stranger",
     );
     d.owner_member_id = m.clone();
-    let path = sync_file_path(env.shared(), "group-1", "doc-m");
+    let path = sync_file_path(env.shared(), "group-1", &doc_m);
     write_sync_file(&path, KEY_HEX, &d, &sign_as(&m, &key, &d))
         .await
         .unwrap();
@@ -726,7 +727,7 @@ async fn an_unknown_signer_is_held_and_other_files_are_unaffected() {
     assert_eq!(s.applied, 1, "the good document is applied: {s:?}");
     // Skipped: the stranger's file (held) and the document Bob already has.
     assert_eq!(s.skipped, 2, "{s:?}");
-    assert_eq!(content_of("bob", "doc-m").await, None);
+    assert_eq!(content_of("bob", &doc_m).await, None);
     assert_eq!(content_of("bob", &two).await.as_deref(), Some("two"));
     assert!(content_of("bob", &good).await.is_some());
     assert_eq!(
@@ -753,7 +754,7 @@ async fn an_unknown_signer_is_held_and_other_files_are_unaffected() {
     drop(conn);
     assert_eq!(pulled("bob").await.applied, 1);
     assert_eq!(
-        content_of("bob", "doc-m").await.as_deref(),
+        content_of("bob", &doc_m).await.as_deref(),
         Some("from a stranger")
     );
 }
@@ -1214,4 +1215,85 @@ async fn only_the_admin_may_take_a_removed_members_document() {
         pulled_after_writing(&env, "bob", &id, "alice", "alice", "alice's now").await;
     assert_eq!(s.applied, 1);
     assert_eq!(content.as_deref(), Some("alice's now"));
+}
+
+#[tokio::test]
+async fn a_new_documents_id_must_start_with_its_owners_member_id() {
+    let env = env().await;
+    // Alice signs a new document under an id that does not carry her member id:
+    // it is her file, but the id is one anybody could have written first.
+    let path = sync_file_path(env.shared(), "group-1", "doc-plain");
+    write_signed(
+        &path,
+        KEY_HEX,
+        &doc("doc-plain", "alice", "2026-12-01T10:00:00+00:00", "x"),
+        "alice",
+    )
+    .await;
+    assert_eq!(pulled("bob").await.applied, 0);
+    assert_eq!(content_of("bob", "doc-plain").await, None);
+    // Carol cannot pre-empt Alice's real id: it names Alice, and Carol is not Alice.
+    let alices = format!("{}-fixed", member_id_for("alice"));
+    let path = sync_file_path(env.shared(), "group-1", &alices);
+    let mut stolen = doc(&alices, "carol", "2026-12-01T10:00:00+00:00", "carol's");
+    stolen.owner_member_id = member_id_for("carol");
+    write_signed(&path, KEY_HEX, &stolen, "carol").await;
+    assert_eq!(pulled("bob").await.applied, 0);
+    assert_eq!(content_of("bob", &alices).await, None);
+    // Alice's own file under that id applies.
+    let real = doc(&alices, "alice", "2026-12-01T10:00:00+00:00", "alice's");
+    write_signed(&path, KEY_HEX, &real, "alice").await;
+    assert_eq!(pulled("bob").await.applied, 1);
+    assert_eq!(content_of("bob", &alices).await.as_deref(), Some("alice's"));
+}
+
+#[tokio::test]
+async fn a_document_made_in_a_signed_group_has_its_creators_member_id_in_its_id() {
+    let _env = env().await;
+    let id = create_and_push_document(&CTX, "alice", "group-1", KEY_HEX, "alice", "A", "x")
+        .await
+        .unwrap();
+    assert!(
+        signed_files::id_is_bound_to(&id, &member_id_for("alice")),
+        "{id}"
+    );
+    assert!(!signed_files::id_is_bound_to(&id, &member_id_for("bob")));
+    assert!(!signed_files::id_is_bound_to("abc", "abc"));
+    assert!(!signed_files::id_is_bound_to("abc-", "abc"));
+}
+
+#[tokio::test]
+async fn a_lower_version_is_said_once_not_applied() {
+    let env = env().await;
+    let id = alice_shares_a_document(&env).await;
+    pulled("bob").await;
+    update_and_push_document(&CTX, "alice", "group-1", KEY_HEX, &id, "v2")
+        .await
+        .unwrap();
+    pulled("bob").await;
+    // Put the version-1 file back: a rollback.
+    let path = sync_file_path(env.shared(), "group-1", &id);
+    let mut old = doc(&id, "alice", "2026-12-01T10:00:00+00:00", "v1");
+    old.owner_member_id = member_id_for("alice");
+    write_signed(&path, KEY_HEX, &old, "alice").await;
+    assert_eq!(pulled("bob").await.applied, 0);
+    assert_eq!(content_of("bob", &id).await.as_deref(), Some("v2"));
+    // The warning was recorded for this file, so the same key is not new.
+    assert!(!warn_once(
+        format!("lower-version/{}", path.display()),
+        "again"
+    ));
+}
+
+#[tokio::test]
+async fn an_equal_version_is_the_normal_echo_and_is_not_warned_about() {
+    let env = env().await;
+    let id = alice_shares_a_document(&env).await;
+    pulled("bob").await;
+    pulled("bob").await;
+    let path = sync_file_path(env.shared(), "group-1", &id);
+    assert!(
+        warn_once(format!("lower-version/{}", path.display()), "first"),
+        "nothing was said about an equal version"
+    );
 }
