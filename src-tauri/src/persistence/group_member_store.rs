@@ -183,6 +183,18 @@ pub async fn list_members(conn: &mut SqliteConnection) -> Result<Vec<Member>, Me
     rows.iter().map(member_from_row).collect()
 }
 
+/// Every row, conflicted ones included, ordered by member id then epoch. ONLY
+/// for showing a person the state of a member (items.id=659 step 8): nothing
+/// that decides trust reads it, because a conflicted key must not be trusted.
+pub async fn list_all_rows(conn: &mut SqliteConnection) -> Result<Vec<Member>, MemberStoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {MEMBER_COLUMNS} FROM group_members ORDER BY member_id, key_epoch"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.iter().map(member_from_row).collect()
+}
+
 /// The admin's newest row, or None while the group has none.
 pub async fn admin_member(conn: &mut SqliteConnection) -> Result<Option<Member>, MemberStoreError> {
     let row = sqlx::query(&format!(
