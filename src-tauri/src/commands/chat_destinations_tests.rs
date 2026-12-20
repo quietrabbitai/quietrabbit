@@ -269,7 +269,7 @@ impl Rig {
             &integration_keys_store::NewCredential {
                 provider: &self.provider,
                 key_type: QR_HOSTED_KEY_TYPE,
-                credential: "sk-fixture-not-a-real-key",
+                credential: "fixture-not-a-real-key",
                 persona_id: None,
                 auth_type: Some("api_key"),
                 expires_at: None,
