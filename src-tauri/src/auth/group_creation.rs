@@ -54,7 +54,9 @@
 
 use thiserror::Error;
 
-use crate::auth::envelope_payload::{encode_invitation, EnvelopePayloadError, InvitationPayload};
+use crate::auth::envelope_payload::{
+    encode_invitation, EnvelopePayloadError, InvitationPayload, RosterSnapshot,
+};
 use crate::auth::group_invitations::{self, GroupInvitationError};
 use crate::auth::group_signing;
 use crate::auth::kdf;
@@ -169,6 +171,17 @@ pub async fn create_group(
         &crate::providers::utils::now(),
     )
     .await?;
+    let seeded_roster = group_member_store::current_roster(&mut group_conn, &group_id)
+        .await?
+        .ok_or(GroupCreationError::Members(
+            crate::persistence::group_member_store::MemberStoreError::NoAdmin,
+        ))?;
+    let seeded_signature = group_member_store::roster_state(&mut group_conn)
+        .await?
+        .ok_or(GroupCreationError::Members(
+            crate::persistence::group_member_store::MemberStoreError::NoAdmin,
+        ))?
+        .signature;
     drop(group_conn);
 
     // 5. Make the key resident, then durable -- same ordering
@@ -212,6 +225,7 @@ pub async fn create_group(
         group_key,
         group_display_name: group_display_name.to_owned(),
         sender_label: creator_label.to_owned(),
+        roster: RosterSnapshot::from_roster(&seeded_roster, seeded_signature),
     })?;
     let envelope = sharing_keypair::encrypt_to_public_key(&creator_public_key, &payload)?;
 
@@ -652,7 +666,7 @@ mod tests {
         let (grace_sharing_private_key, _) =
             sharing_keypair::derive_sharing_keypair(&grace_master_key, &_grace_user_id, 1);
 
-        let invitation_id = group_invitations::send_invitation(
+        let invitation_id = group_invitations::send_invitation_for_test(
             pool,
             &grace_persona_id,
             &group_id,

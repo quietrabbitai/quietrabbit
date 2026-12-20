@@ -973,7 +973,7 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
 
         for persona in [&b_persona, &c_persona] {
-            let invitation_id = group_invitations::send_invitation(
+            let invitation_id = group_invitations::send_invitation_for_test(
                 pool,
                 persona,
                 group_id,
@@ -1072,7 +1072,7 @@ mod tests {
         let group_key = [0x99u8; kdf::MASTER_KEY_LEN];
         let registry = GroupKeyRegistry::default();
 
-        let b_invitation = group_invitations::send_invitation(
+        let b_invitation = group_invitations::send_invitation_for_test(
             pool,
             &b_persona,
             group_id,
@@ -1093,7 +1093,7 @@ mod tests {
         .await
         .unwrap();
 
-        let c_invitation = group_invitations::send_invitation(
+        let c_invitation = group_invitations::send_invitation_for_test(
             pool,
             &c_persona,
             group_id,
@@ -1188,7 +1188,7 @@ mod tests {
         let group_id = "group-bare-rotation-1";
         let group_key = [0xc3u8; kdf::MASTER_KEY_LEN];
         let registry = GroupKeyRegistry::default();
-        let invitation = group_invitations::send_invitation(
+        let invitation = group_invitations::send_invitation_for_test(
             pool,
             &b_persona,
             group_id,
@@ -1272,7 +1272,7 @@ mod tests {
         let group_key = [0xa4u8; kdf::MASTER_KEY_LEN];
         let registry = GroupKeyRegistry::default();
         for (persona, private_key) in [(&b_persona, &b_private_key), (&c_persona, &c_private_key)] {
-            let invitation = group_invitations::send_invitation(
+            let invitation = group_invitations::send_invitation_for_test(
                 pool,
                 persona,
                 group_id,
@@ -1362,7 +1362,7 @@ mod tests {
         let group_key = [0xE2u8; kdf::MASTER_KEY_LEN];
         let registry = GroupKeyRegistry::default();
 
-        let invitation = group_invitations::send_invitation(
+        let invitation = group_invitations::send_invitation_for_test(
             pool,
             &departing_persona,
             group_id,
@@ -1452,7 +1452,7 @@ mod tests {
         let group_key = [0xE5u8; kdf::MASTER_KEY_LEN];
         let registry = GroupKeyRegistry::default();
 
-        let invitation = group_invitations::send_invitation(
+        let invitation = group_invitations::send_invitation_for_test(
             pool,
             &departing_persona,
             group_id,
@@ -1530,7 +1530,7 @@ mod tests {
         let old_group_key = [0x11u8; kdf::MASTER_KEY_LEN];
         let registry = GroupKeyRegistry::default();
 
-        let recipient_invitation = group_invitations::send_invitation(
+        let recipient_invitation = group_invitations::send_invitation_for_test(
             pool,
             &recipient_persona,
             group_id,
@@ -1565,7 +1565,7 @@ mod tests {
         .await
         .unwrap();
 
-        let departing_invitation = group_invitations::send_invitation(
+        let departing_invitation = group_invitations::send_invitation_for_test(
             pool,
             &departing_persona,
             group_id,
@@ -1653,7 +1653,7 @@ mod tests {
         let old_group_key = [0x22u8; kdf::MASTER_KEY_LEN];
         let registry = GroupKeyRegistry::default();
 
-        let recipient_invitation = group_invitations::send_invitation(
+        let recipient_invitation = group_invitations::send_invitation_for_test(
             pool,
             &recipient_persona,
             group_id,
@@ -1674,7 +1674,7 @@ mod tests {
         .await
         .unwrap();
 
-        let departing_invitation = group_invitations::send_invitation(
+        let departing_invitation = group_invitations::send_invitation_for_test(
             pool,
             &departing_persona,
             group_id,
@@ -1789,7 +1789,7 @@ mod tests {
         fill: u8,
     ) {
         let old_key = [fill; kdf::MASTER_KEY_LEN];
-        let invitation = group_invitations::send_invitation(
+        let invitation = group_invitations::send_invitation_for_test(
             pool,
             persona,
             group_id,

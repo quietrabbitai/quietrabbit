@@ -23,7 +23,7 @@
 // statements, the conflict stop, and the join statement a new member writes.
 
 use ed25519_dalek::SigningKey;
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Connection, Row, SqliteConnection};
 use thiserror::Error;
 
 use crate::auth::group_signing::{self, Roster, RosterEntry, RosterStatus, SigningError};
@@ -277,6 +277,7 @@ pub async fn seed_creator(
     };
     let signature = group_signing::sign_roster(&roster, creator_key)?;
     let epoch_i = to_i64(epoch, "key_epoch")?;
+    let mut tx = conn.begin().await?;
     sqlx::query(
         "INSERT INTO group_members
          (persona_id, key_epoch, signing_public_key, status, added_by_persona_id,
@@ -288,7 +289,7 @@ pub async fn seed_creator(
     .bind(public_key.to_vec())
     .bind(creator_persona_id)
     .bind(now)
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO group_roster_state (id, generation, admin_persona_id, admin_epoch, signature)
@@ -297,8 +298,9 @@ pub async fn seed_creator(
     .bind(creator_persona_id)
     .bind(epoch_i)
     .bind(signature.to_vec())
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -336,6 +338,50 @@ pub async fn mark_invited(
     Ok(())
 }
 
+/// Check a snapshot without storing anything: it is for `group_id`, it names an
+/// admin entry, and its signature verifies against the admin key the snapshot
+/// itself carries (trust on first use: there is no earlier key to hold it to).
+pub fn verify_snapshot(
+    group_id: &str,
+    roster: &Roster,
+    signature: &[u8; 64],
+) -> Result<(), MemberStoreError> {
+    if roster.group_id != group_id {
+        return Err(MemberStoreError::WrongGroup);
+    }
+    let admin_key = roster
+        .entries
+        .iter()
+        .find(|e| {
+            e.persona_id == roster.admin_persona_id
+                && e.key_epoch == roster.admin_epoch
+                && e.is_admin
+                && e.status == RosterStatus::Active
+        })
+        .map(|e| e.public_key)
+        .ok_or(MemberStoreError::NoAdminInSnapshot)?;
+    group_signing::verify_roster(roster, signature, &admin_key)?;
+    Ok(())
+}
+
+/// Take back an 'invited' row, when the invitation it stands for could not be
+/// written. Only an invited row with this invitation id is touched.
+pub async fn forget_invited(
+    conn: &mut SqliteConnection,
+    persona_id: &str,
+    invitation_id: &str,
+) -> Result<(), MemberStoreError> {
+    sqlx::query(
+        "DELETE FROM group_members
+         WHERE persona_id = ? AND status = 'invited' AND invitation_id = ?",
+    )
+    .bind(persona_id)
+    .bind(invitation_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Pin an admin-signed roster snapshot into a group.db that has no roster yet
 /// (trust on first use, decisions.id=919) and add the invitee's own row as
 /// active. The snapshot's signature is checked against the admin key the
@@ -356,22 +402,9 @@ pub async fn pin_snapshot(
     if roster_state(conn).await?.is_some() {
         return Err(MemberStoreError::RosterAlreadyPinned);
     }
-    if roster.group_id != group_id {
-        return Err(MemberStoreError::WrongGroup);
-    }
-    let admin_key = roster
-        .entries
-        .iter()
-        .find(|e| {
-            e.persona_id == roster.admin_persona_id
-                && e.key_epoch == roster.admin_epoch
-                && e.is_admin
-                && e.status == RosterStatus::Active
-        })
-        .map(|e| e.public_key)
-        .ok_or(MemberStoreError::NoAdminInSnapshot)?;
-    group_signing::verify_roster(roster, signature, &admin_key)?;
+    verify_snapshot(group_id, roster, signature)?;
 
+    let mut tx = conn.begin().await?;
     for e in &roster.entries {
         let removed_at = (e.status == RosterStatus::Removed).then_some(roster.generation);
         sqlx::query(
@@ -391,7 +424,7 @@ pub async fn pin_snapshot(
         .bind(i64::from(e.is_admin))
         .bind(now)
         .bind(removed_at.map(|g| to_i64(g, "generation")).transpose()?)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
     }
     sqlx::query(
@@ -406,7 +439,7 @@ pub async fn pin_snapshot(
     .bind(&roster.admin_persona_id)
     .bind(now)
     .bind(invitation_id)
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO group_roster_state (id, generation, admin_persona_id, admin_epoch, signature)
@@ -416,8 +449,9 @@ pub async fn pin_snapshot(
     .bind(&roster.admin_persona_id)
     .bind(to_i64(roster.admin_epoch, "admin_epoch")?)
     .bind(signature.to_vec())
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
