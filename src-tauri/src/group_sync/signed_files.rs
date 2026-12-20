@@ -95,6 +95,18 @@ pub fn manifest_bytes(group_id: &str, m: &WireManifest) -> Vec<u8> {
     out
 }
 
+/// A document id made by `new_document_id`: the creator's member id, a dash and
+/// a random part. Only the creator can make the first file for such an id.
+pub fn id_is_bound_to(document_id: &str, owner_member_id: &str) -> bool {
+    document_id
+        .strip_prefix(owner_member_id)
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('-'))
+}
+
+pub fn new_document_id(creator_member_id: &str) -> String {
+    format!("{creator_member_id}-{}", uuid::Uuid::new_v4())
+}
+
 pub fn sign(key: &SigningKey, bytes: &[u8]) -> Vec<u8> {
     key.sign(bytes).to_bytes().to_vec()
 }

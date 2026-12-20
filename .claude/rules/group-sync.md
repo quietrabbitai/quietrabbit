@@ -1,11 +1,12 @@
 ---
 paths:
   - "src-tauri/src/group_sync/**"
+  - "src-tauri/src/persistence/group_member_store.rs"
   - "src-tauri/schema/group_004.sql"
   - "src-tauri/src/persistence/group_store.rs"
 ---
 
-## Group sync: signed documents and permission manifests (items.id=660 U2, U3, U4, U6)
+## Group sync: signed documents and permission manifests (items.id=660 U2, U3, U4, U6; items.id=659 step 5)
 
 Decisions: decisions.id=920 (signed documents, versions, owner by signature, removed members), 1000 (manifest
 bound by document id, per-group member ids; audit L-25, L-27), 919 and 921 (roster, admin). Audit R42-3.
@@ -65,13 +66,58 @@ signed time decides, which the removed member chose, so they can back-date. The 
 moment it applies the rotation. It is not closed by anything in this item. It shortens only as fast as step 5's
 roster sync and the rotation poll deliver the removal.
 
+### Join statements and roster sync (items.id=659 step 5)
+
+`group_sync/roster_sync.rs`, run at the start of every `pull_if_newer` (so every periodic sweep and the post-accept
+pull). Two file kinds in `groups/<group>/members/`: `roster.qrsync` (the admin's latest signed roster) and
+`join-<member id>.qrsync` (one new member's statement).
+
+- **Join statement.** A member that accepted an invitation signs, with its own new key,
+  `(group id, invitation id, member id, key epoch, public key)` (`group_signing::JoinStatement`, its own domain tag).
+  It proves the sender holds that key and makes nobody a member. It is written once, until the admin's roster lists the
+  member. The invitation id is how the admin matches it to the `invited:<invitation id>` row it made, so no Persona id
+  travels. A statement under another member's file name, for an invitation this install never made, with a member id
+  already used (by a different key), with epoch 0 or for another group is not applied (logged once per file).
+- **Admin applies it** (`group_member_store::apply_join`, admin only): the invited row becomes the member's row
+  (member id, key, epoch, active, local Persona kept) and the roster is re-signed at generation + 1. One generation per
+  join. The roster file is rewritten when it is behind what the admin holds.
+- **Members apply the roster** (`apply_roster`): it must name the pinned admin, verify against the PINNED admin key
+  (never one the file carries), have a strictly higher generation, name no second admin, and agree with every key
+  already pinned. A roster never changes a key (key changes are successor statements, a later step), never makes a
+  removed member active again, and a replayed older one is skipped. New entries are added active, removed ones marked
+  removed with `removed_at` = now, once. This is how a non-admin's key reaches the others, so their documents stop being
+  held as unknown signers.
+- **A rotation that names a departing member** (`apply_one_rotation`, after the re-key, before the row is marked
+  applied): that member is marked removed with `removed_at`. On the admin's install the roster is re-signed too and the
+  next sweep publishes it. A failure leaves the row pending (retried). A name this install does not know marks nothing.
+  The admin row is never marked: an admin who leaves still changes the key and is said once. There is no successor admin.
+- **New document ids** are `<creator member id>-<uuid>` (`signed_files::new_document_id`). A first-seen file is applied
+  only if its id starts with its owner's member id, so no other member can claim an id the creator has not pushed yet.
+  An owner change keeps the id. Documents made before this step (plain uuid ids) are not accepted as new by other
+  installs: a limit for development databases only, no release has shipped them.
+- **A lower-version file** is not applied and is warned once per file per process (`lower-version/<path>`). An equal
+  version is the normal echo and stays silent.
+- **`accept_invitation`** opens the invitee's group.db and runs the "different roster already pinned" check BEFORE the
+  group key reaches the registry or personal.db, so a refused invitation leaves neither behind.
+
+### A group made before signed rosters (no admin row)
+
+Such a group.db has documents and no `group_self`, no roster and no admin row. It is NOT migrated and never gets one.
+It keeps working as a local store (documents read, made and edited as before, plain uuid ids). Nobody in it can invite
+(`NotGroupAdmin`), a member cannot leave or be removed through the signed path (`NotAuthorized`), nothing is pushed or
+pulled (`NoIdentity`), and `sync_members` does nothing. The way out is to make a new group and copy documents by hand.
+Only development installs have such groups: no release has carried groups.
+
 ### Limits (state them, do not call them fixed)
 
 - Invitations and rotations are checked as `.claude/rules/auth.md` says. Two rotations at one generation do not merge.
-- Until step 5, only the admin's key reaches other members, so a document or manifest signed by a non-admin member
-  is HELD on every other install, and a "left" rotation by a non-admin is held too. Steps 5 and 6 must land before
-  items.id=407 or any release build.
-- A removal names the departing member only when the admin's roster can (`departing_member_id` is None for a
-  member who has not sent a join statement, which is step 5).
+- A non-admin's key reaches another install only after the admin's install has run a sweep and published the roster,
+  and the other install has pulled it. Until then their files are HELD (retried every sweep, never lost). Step 6 (key
+  successors) must land before items.id=407 or any release build.
+- A removal names the departing member only when the admin's roster can: `departing_member_id` is None for an invited
+  member who has not joined. Their later join statement is then applied as usual, and a removed Persona that never
+  joined is simply not in the roster.
+- There is one roster file. A stale writer can put an older one back (members skip it as not newer), and two rosters of
+  one generation do not merge.
 - Stale vault documents not edited here: HANDOFF_IPC_SURFACE.md, GROUP_DB_DESIGN_20260802.md (Section 2.4 "owner" and
   "newer" comparison), AUTH_MULTIUSER_ARCHITECTURE.md (envelopes, members).

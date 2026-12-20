@@ -45,6 +45,9 @@ use crate::auth::subkeys::{self, SubkeyError};
 /// statement, a document) uses another tag, so a signature never carries over.
 const ROSTER_DOMAIN: &[u8] = b"QuietRabbit-v1|group-roster|";
 
+/// The first bytes of every signed join statement (items.id=659 step 5).
+const JOIN_DOMAIN: &[u8] = b"QuietRabbit-v1|group-join|";
+
 /// The fingerprint domain of a group member's signing key.
 pub const MEMBER_FINGERPRINT_DOMAIN: &str = "group-member-fingerprint";
 
@@ -219,6 +222,14 @@ pub fn sign_roster(roster: &Roster, admin_key: &SigningKey) -> Result<[u8; 64], 
     Ok(admin_key.sign(&bytes).to_bytes())
 }
 
+/// TEST ONLY: a signature over any roster by any key, to build a roster that
+/// the real signer would refuse to make.
+#[cfg(test)]
+pub fn sign_roster_unchecked_for_test(roster: &Roster, key: &SigningKey) -> [u8; 64] {
+    key.sign(&roster.canonical_bytes().expect("canonical bytes"))
+        .to_bytes()
+}
+
 /// Check `roster`'s signature against `pinned_admin_public_key`, the key the
 /// reader already holds for the admin. Also requires the roster's own admin
 /// entry to carry that same key, so a roster cannot name one admin and be
@@ -236,6 +247,48 @@ pub fn verify_roster(
         .map_err(|_| SigningError::BadPublicKey)?;
     let bytes = roster.canonical_bytes()?;
     key.verify_strict(&bytes, &Signature::from_bytes(signature))
+        .map_err(|_| SigningError::BadSignature)
+}
+
+/// What a new member tells the group about itself once it has accepted an
+/// invitation (items.id=659 step 5): the member id it chose, its key and epoch,
+/// and the invitation it answers. It is signed by that very key, so it proves
+/// the sender holds the key it names. It does NOT make anyone a member: only
+/// the admin's next signed roster does. The invitation id lets the admin match
+/// the statement to the invited row it made, so no Persona id travels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinStatement {
+    pub group_id: String,
+    pub invitation_id: String,
+    pub member_id: String,
+    pub key_epoch: u64,
+    pub public_key: [u8; 32],
+}
+
+impl JoinStatement {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, SigningError> {
+        let mut out = JOIN_DOMAIN.to_vec();
+        push_str(&mut out, &self.group_id)?;
+        push_str(&mut out, &self.invitation_id)?;
+        push_str(&mut out, &self.member_id)?;
+        out.extend_from_slice(&self.key_epoch.to_be_bytes());
+        out.extend_from_slice(&self.public_key);
+        Ok(out)
+    }
+}
+
+pub fn sign_join(stmt: &JoinStatement, key: &SigningKey) -> Result<[u8; 64], SigningError> {
+    if stmt.public_key != key.verifying_key().to_bytes() {
+        return Err(SigningError::BadPublicKey);
+    }
+    Ok(key.sign(&stmt.canonical_bytes()?).to_bytes())
+}
+
+/// Checked against the key the statement itself carries (it can only show the
+/// sender holds that key). Strict verification.
+pub fn verify_join(stmt: &JoinStatement, signature: &[u8; 64]) -> Result<(), SigningError> {
+    let key = VerifyingKey::from_bytes(&stmt.public_key).map_err(|_| SigningError::BadPublicKey)?;
+    key.verify_strict(&stmt.canonical_bytes()?, &Signature::from_bytes(signature))
         .map_err(|_| SigningError::BadSignature)
 }
 
@@ -593,5 +646,36 @@ mod tests {
         ] {
             assert!(!is_member_id(not), "{not:?}");
         }
+    }
+
+    #[test]
+    fn a_join_statement_verifies_only_as_signed() {
+        let key = signing_key(&[7u8; 32], "g", "p", "u", 1).unwrap();
+        let stmt = JoinStatement {
+            group_id: "g".into(),
+            invitation_id: "inv".into(),
+            member_id: new_member_id().unwrap(),
+            key_epoch: 1,
+            public_key: key.verifying_key().to_bytes(),
+        };
+        let sig = sign_join(&stmt, &key).unwrap();
+        assert!(verify_join(&stmt, &sig).is_ok());
+        let mut other = stmt.clone();
+        other.group_id = "h".into();
+        assert!(verify_join(&other, &sig).is_err());
+        let mut other = stmt.clone();
+        other.invitation_id = "inv2".into();
+        assert!(verify_join(&other, &sig).is_err());
+        let mut other = stmt.clone();
+        other.member_id = new_member_id().unwrap();
+        assert!(verify_join(&other, &sig).is_err());
+        let mut other = stmt.clone();
+        other.key_epoch = 2;
+        assert!(verify_join(&other, &sig).is_err());
+        // Signed by a key other than the one it names: not made.
+        let wrong = signing_key(&[8u8; 32], "g", "p", "u", 1).unwrap();
+        assert!(sign_join(&stmt, &wrong).is_err());
+        // A roster signature is not a join signature.
+        assert!(!stmt.canonical_bytes().unwrap().starts_with(ROSTER_DOMAIN));
     }
 }

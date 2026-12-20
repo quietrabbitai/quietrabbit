@@ -678,6 +678,43 @@ pub async fn accept_invitation(
     let group_key: [u8; kdf::MASTER_KEY_LEN] = payload.group_key;
     let group_display_name = payload.group_display_name.clone();
 
+    // The group.db check comes FIRST (items.id=659 step 5): a roster that is
+    // not the one already pinned here refuses the invitation before the group
+    // key is made resident or saved to personal.db, so a refused invitation
+    // leaves neither behind. Opening a group.db that does not exist yet only
+    // makes an empty one.
+    let owner_user_id = resolve_persona_owner(recipient_persona_id, &mut conn).await?;
+    let dek = subkeys::decode_dek_hex(personal_key_hex)?;
+    let own_epoch = subkeys::resident_or_initial_epoch(&owner_user_id)?;
+    let own_public_key = group_signing::public_key(
+        &dek,
+        &invitation.group_id,
+        recipient_persona_id,
+        &owner_user_id,
+        own_epoch,
+    )?;
+    let mut group_conn = group_store::open_group_db(
+        recipient_persona_id,
+        &invitation.group_id,
+        &crate::auth::registry::key_hex(&group_key),
+    )
+    .await?;
+    let already_pinned = match group_member_store::roster_state(&mut group_conn).await? {
+        None => false,
+        Some(state)
+            if state.signature == payload.roster.signature
+                && state.generation == payload.roster.generation =>
+        {
+            true
+        }
+        Some(_) => {
+            return Err(GroupInvitationError::RosterRejected(
+                invitation_id.to_owned(),
+                "this group already has a different roster pinned".to_owned(),
+            ))
+        }
+    };
+
     let unlocked_at = crate::providers::utils::now();
     group_key_registry
         .replace(
@@ -697,7 +734,6 @@ pub async fn accept_invitation(
     // reading 'accepted' and no way to re-derive it. Hard requirement (see
     // this fn's own doc comment on ORDERING) -- a failure here must abort
     // before the row is marked accepted, not complete silently without it.
-    let owner_user_id = resolve_persona_owner(recipient_persona_id, &mut conn).await?;
     group_key_store::save_group_key_at_generation(
         &owner_user_id,
         recipient_persona_id,
@@ -710,53 +746,26 @@ pub async fn accept_invitation(
     )
     .await?;
 
-    // Pin the snapshot and the invitee's own key into this Persona's group.db
-    // (it is made here if it does not exist yet). A retry after a stop between
-    // this and the status UPDATE below finds the same snapshot already pinned
-    // and goes on; a different roster already there is an error.
-    let dek = subkeys::decode_dek_hex(personal_key_hex)?;
-    let own_epoch = subkeys::resident_or_initial_epoch(&owner_user_id)?;
-    let own_public_key = group_signing::public_key(
-        &dek,
-        &invitation.group_id,
-        recipient_persona_id,
-        &owner_user_id,
-        own_epoch,
-    )?;
-    let mut group_conn = group_store::open_group_db(
-        recipient_persona_id,
-        &invitation.group_id,
-        &crate::auth::registry::key_hex(&group_key),
-    )
-    .await?;
-    match group_member_store::roster_state(&mut group_conn).await? {
-        None => {
-            // The invitee names itself inside the group: a random id of its
-            // own, chosen here and never one it was handed (items.id=660 U1).
-            let own_member_id = group_signing::new_member_id()?;
-            group_member_store::pin_snapshot(
-                &mut group_conn,
-                &invitation.group_id,
-                &snapshot_roster,
-                &payload.roster.signature,
-                recipient_persona_id,
-                &own_member_id,
-                own_epoch,
-                &own_public_key,
-                invitation_id,
-                &crate::providers::utils::now(),
-            )
-            .await?;
-        }
-        Some(state)
-            if state.signature == payload.roster.signature
-                && state.generation == payload.roster.generation => {}
-        Some(_) => {
-            return Err(GroupInvitationError::RosterRejected(
-                invitation_id.to_owned(),
-                "this group already has a different roster pinned".to_owned(),
-            ))
-        }
+    // Pin the snapshot and the invitee's own key into this Persona's group.db.
+    // A retry after a stop between this and the status UPDATE below finds the
+    // same snapshot already pinned and goes on.
+    if !already_pinned {
+        // The invitee names itself inside the group: a random id of its own,
+        // chosen here and never one it was handed (items.id=660 U1).
+        let own_member_id = group_signing::new_member_id()?;
+        group_member_store::pin_snapshot(
+            &mut group_conn,
+            &invitation.group_id,
+            &snapshot_roster,
+            &payload.roster.signature,
+            recipient_persona_id,
+            &own_member_id,
+            own_epoch,
+            &own_public_key,
+            invitation_id,
+            &crate::providers::utils::now(),
+        )
+        .await?;
     }
     drop(group_conn);
 
@@ -1622,6 +1631,120 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "accepted");
+    }
+
+    /// items.id=659 step 5: a group.db that already pins another roster
+    /// refuses the invitation BEFORE the group key reaches the registry or
+    /// personal.db, so a refused invitation leaves neither behind.
+    #[tokio::test]
+    async fn a_different_roster_already_pinned_refuses_before_any_key_is_kept() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let a = alice_creates_a_group(pool).await;
+        let (bob_user, bob, bob_private) = make_user_with_persona(pool, "Bob", 0xB2).await;
+        let inv = send_invitation(pool, &alice(&a), &bob, &a.group_id, "F", "A", &a.group_key)
+            .await
+            .unwrap();
+        // Bob's group.db for this group already holds a roster signed by someone else.
+        let mut conn = group_store::open_group_db(
+            &bob,
+            &a.group_id,
+            &crate::auth::registry::key_hex(&a.group_key),
+        )
+        .await
+        .unwrap();
+        let other = group_signing::new_member_id().unwrap();
+        let other_key =
+            group_signing::signing_key(&BOB_DEK, &a.group_id, "x", &bob_user, 1).unwrap();
+        group_member_store::seed_creator(&mut conn, &a.group_id, "x", &other, 1, &other_key, "t")
+            .await
+            .unwrap();
+        drop(conn);
+
+        let registry = GroupKeyRegistry::default();
+        let err = accept_invitation(
+            pool,
+            &inv,
+            &bob,
+            &bob_private,
+            &registry,
+            &crate::auth::registry::key_hex_plain(&BOB_DEK),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, GroupInvitationError::RosterRejected(_, _)),
+            "{err:?}"
+        );
+        assert!(
+            !registry.is_occupied(&bob, &a.group_id).await,
+            "no key in the registry"
+        );
+        assert!(
+            group_key_store::get_group_key(
+                &bob_user,
+                &bob,
+                &crate::auth::registry::key_hex_plain(&BOB_DEK),
+                &a.group_id
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "no key saved to personal.db"
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM pending_group_invitations WHERE id = ?")
+                .bind(&inv)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "pending");
+    }
+
+    /// items.id=659 step 5: what a group made before signed rosters (a group.db
+    /// with documents and no admin row) can still do. It keeps working as a
+    /// local store, and it is never given an admin, so it cannot invite, and
+    /// nothing in it syncs. There is no migration: such a group is recreated.
+    #[tokio::test]
+    async fn a_group_with_no_admin_row_keeps_its_documents_but_cannot_invite() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (_u, dave, _) = make_user_with_persona(pool, "Dave", 0xD4).await;
+        let (_c_user, carol, _) = make_user_with_persona(pool, "Carol", 0xC3).await;
+        let group_id = "group-before-signed-rosters";
+        let key = [0x66u8; 32];
+        let key_hex = crate::auth::registry::key_hex(&key);
+        let doc = group_store::create_document(&dave, group_id, &key_hex, &dave, "Old", "text")
+            .await
+            .unwrap();
+        // A plain id: there is no member id to bind it to.
+        assert!(!group_signing::is_member_id(doc.split('-').next().unwrap()));
+        let mut conn = group_store::open_group_db(&dave, group_id, &key_hex)
+            .await
+            .unwrap();
+        assert!(group_member_store::admin_member(&mut conn)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(group_member_store::roster_state(&mut conn)
+            .await
+            .unwrap()
+            .is_none());
+        drop(conn);
+        let as_dave = Inviter {
+            persona_id: &dave,
+            dek: &[0xD4u8; 32],
+            key_epoch: 1,
+        };
+        let refused = send_invitation(pool, &as_dave, &carol, group_id, "F", "Dave", &key).await;
+        assert!(
+            matches!(refused, Err(GroupInvitationError::NotGroupAdmin(_))),
+            "{refused:?}"
+        );
+        // The local document is still there and still editable.
+        group_store::update_document(&dave, group_id, &key_hex, &doc, "edited")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

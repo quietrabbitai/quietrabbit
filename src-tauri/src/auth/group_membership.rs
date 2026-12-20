@@ -884,6 +884,8 @@ impl GroupMembershipError {
 /// A rotation envelope that passed every check: its generation and the new key.
 struct VerifiedRotation {
     generation: u64,
+    /// The member the signed header names as leaving or removed, if it names one.
+    departing_member_id: Option<String>,
     group_key: [u8; kdf::MASTER_KEY_LEN],
 }
 
@@ -961,6 +963,7 @@ async fn verify_rotation(
         .map_err(|e| GroupMembershipError::CorruptPayload(rotation_id.to_owned(), e))?;
     Ok(VerifiedRotation {
         generation: header.generation,
+        departing_member_id: header.departing_member_id.clone(),
         group_key: payload.group_key,
     })
 }
@@ -1117,6 +1120,14 @@ async fn apply_one_rotation(
         .await?;
     }
 
+    // The rotation names who left or was removed (items.id=659 step 5): mark
+    // that member removed here, with the time this install learned of it, so
+    // their later files are judged by decisions.id=920's rule. Idempotent, and
+    // a failure leaves the row pending so it is tried again.
+    if let Some(departing) = &verified.departing_member_id {
+        record_departure(ctx, group_id, &new_key_hex, departing).await?;
+    }
+
     // (e)
     replace_registry_key(ctx.registry, persona_id, group_id, &new_key_hex).await;
 
@@ -1149,6 +1160,88 @@ async fn apply_one_rotation(
         );
     }
 
+    Ok(())
+}
+
+/// Mark `departing_member_id` removed in this Persona's group.db (under
+/// `group_key_hex`, the key it is under now). When this install is the group's
+/// admin the roster is re-signed too, and published by the next members sweep.
+/// A group.db that does not exist, or has no signed roster, has nothing to mark.
+async fn record_departure(
+    ctx: &RotationCtx<'_>,
+    group_id: &str,
+    group_key_hex: &str,
+    departing_member_id: &str,
+) -> Result<(), GroupMembershipError> {
+    let path =
+        group_store::get_group_db_path(ctx.persona_id, group_id).map_err(GroupStoreError::from)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut conn = group_store::open_group_db(ctx.persona_id, group_id, group_key_hex).await?;
+    if group_member_store::roster_state(&mut conn).await?.is_none() {
+        return Ok(());
+    }
+    // The admin row is never marked (a group has one admin and no successor
+    // yet): an admin who leaves still changes the key for everyone else, and
+    // the group is left with an admin who has no key in it. Said once.
+    if group_member_store::admin_member(&mut conn)
+        .await?
+        .is_some_and(|a| a.member_id == departing_member_id)
+    {
+        crate::group_sync::engine::warn_once(
+            format!("admin-departure/{group_id}/{}", ctx.persona_id),
+            &format!(
+                "apply_pending_rotations: the admin of group={group_id} left or was named in a \
+                 rotation: the admin row stays and the group has no admin who holds its key"
+            ),
+        );
+        return Ok(());
+    }
+    let admin_key = if group_member_store::is_admin_self(&mut conn).await? {
+        let dek = crate::auth::subkeys::decode_dek_hex(ctx.personal_key_hex)
+            .map_err(group_signing::SigningError::from)?;
+        let own = group_member_store::self_member(&mut conn)
+            .await?
+            .map(|(member_id, _)| member_id);
+        let epoch = match own {
+            Some(member_id) => group_member_store::list_members(&mut conn)
+                .await?
+                .into_iter()
+                .filter(|m| m.member_id == member_id && m.signing_public_key.is_some())
+                .map(|m| m.key_epoch)
+                .max(),
+            None => None,
+        };
+        match epoch {
+            Some(epoch) => {
+                let key = group_signing::signing_key(
+                    &dek,
+                    group_id,
+                    ctx.persona_id,
+                    ctx.owner_user_id,
+                    epoch,
+                )?;
+                // Only the pinned admin key may sign: a changed key leaves the
+                // member marked locally and the roster for a person to sort out.
+                let pinned = group_member_store::admin_member(&mut conn)
+                    .await?
+                    .and_then(|a| a.signing_public_key);
+                (pinned == Some(key.verifying_key().to_bytes())).then_some(key)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    group_member_store::mark_departed(
+        &mut conn,
+        group_id,
+        departing_member_id,
+        &crate::providers::utils::now(),
+        admin_key.as_ref(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3337,6 +3430,223 @@ mod tests {
         let row = at(user, persona).await;
         assert_eq!(row.key_generation, 2);
         assert_eq!(row.pending_key_generation, None);
+    }
+
+    /// Pin an extra active member in `persona`'s group.db for a test, with a key
+    /// derived from `seed`. Returns its member id and key.
+    async fn step5_pin_member(
+        persona: &str,
+        group_id: &str,
+        key_hex: &str,
+        seed: u8,
+    ) -> (String, ed25519_dalek::SigningKey) {
+        let id = group_signing::new_member_id().unwrap();
+        let key = group_signing::signing_key(&[seed; 32], group_id, "x", "y", 1).unwrap();
+        let mut conn = group_store::open_group_db(persona, group_id, key_hex)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO group_members
+             (member_id, key_epoch, signing_public_key, status, added_by_member_id,
+              is_admin, first_seen_at)
+             VALUES (?, 1, ?, 'active', 'x', 0, 't')",
+        )
+        .bind(&id)
+        .bind(key.verifying_key().to_bytes().to_vec())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        (id, key)
+    }
+
+    async fn step5_status(
+        persona: &str,
+        group_id: &str,
+        key_hex: &str,
+        member: &str,
+    ) -> (String, Option<String>) {
+        let mut conn = group_store::open_group_db(persona, group_id, key_hex)
+            .await
+            .unwrap();
+        sqlx::query_as("SELECT status, removed_at FROM group_members WHERE member_id = ?")
+            .bind(member)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    /// items.id=659 step 5: applying a rotation that names a departing member
+    /// marks that member removed and sets removed_at.
+    #[tokio::test]
+    async fn applying_a_removal_marks_the_named_member_removed_with_a_time() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-step5-removal";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let old = u5_current_key(&registry, &persona, group_id).await;
+        let (carol, _) = step5_pin_member(&persona, group_id, &old, 0x31).await;
+        let (dave, _) = step5_pin_member(&persona, group_id, &old, 0x32).await;
+        let (admin, admin_key) = group_invitations::test_admin(group_id);
+        let named = carol.clone();
+        u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x70u8; kdf::MASTER_KEY_LEN],
+            &admin,
+            &admin_key,
+            2,
+            envelope_signing::Reason::Removed,
+            move |h| h.departing_member_id = Some(named.clone()),
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let new = u5_current_key(&registry, &persona, group_id).await;
+        assert_ne!(new, old);
+        let (status, at) = step5_status(&persona, group_id, &new, &carol).await;
+        assert_eq!(status, "removed");
+        assert!(at.is_some(), "removed_at is set");
+        assert_eq!(
+            step5_status(&persona, group_id, &new, &dave).await.0,
+            "active"
+        );
+        assert_eq!(
+            step5_status(&persona, group_id, &new, &admin).await.0,
+            "active"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaver_is_marked_removed_by_the_rotation_they_signed() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-step5-left";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let old = u5_current_key(&registry, &persona, group_id).await;
+        let (erin, erin_key) = step5_pin_member(&persona, group_id, &old, 0x33).await;
+        u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x71u8; kdf::MASTER_KEY_LEN],
+            &erin,
+            &erin_key,
+            2,
+            envelope_signing::Reason::Left,
+            |_| {},
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let new = u5_current_key(&registry, &persona, group_id).await;
+        let (status, at) = step5_status(&persona, group_id, &new, &erin).await;
+        assert_eq!(status, "removed");
+        assert!(at.is_some());
+    }
+
+    /// A removal that names nobody, or somebody this install does not know, or
+    /// the admin, marks nothing and does not stop the key from changing.
+    #[tokio::test]
+    async fn a_removal_that_names_nobody_known_marks_nothing() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-step5-nobody";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let old = u5_current_key(&registry, &persona, group_id).await;
+        let (carol, _) = step5_pin_member(&persona, group_id, &old, 0x31).await;
+        let (admin, admin_key) = group_invitations::test_admin(group_id);
+        u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x72u8; kdf::MASTER_KEY_LEN],
+            &admin,
+            &admin_key,
+            2,
+            envelope_signing::Reason::Removed,
+            |h| h.departing_member_id = Some("f".repeat(32)),
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let new = u5_current_key(&registry, &persona, group_id).await;
+        assert_ne!(new, old);
+        assert_eq!(
+            step5_status(&persona, group_id, &new, &carol).await.0,
+            "active"
+        );
+    }
+
+    /// The admin's install re-signs the roster when a rotation names a departing
+    /// member, and the new roster verifies against the admin's pinned key.
+    #[tokio::test]
+    async fn the_admin_re_signs_the_roster_when_a_rotation_names_a_departure() {
+        let _env = setup().await;
+        let group_id = "group-step5-admin";
+        let user = "admin-user";
+        let persona = "admin-persona";
+        let dek = crate::auth::subkeys::decode_dek_hex(PERSONAL_KEY_HEX).unwrap();
+        let key_hex = crate::auth::registry::key_hex(&[0x77u8; 32]);
+        let admin_key = group_signing::signing_key(&dek, group_id, persona, user, 1).unwrap();
+        let admin_member = group_signing::new_member_id().unwrap();
+        let mut conn = group_store::open_group_db(persona, group_id, &key_hex)
+            .await
+            .unwrap();
+        group_member_store::seed_creator(
+            &mut conn,
+            group_id,
+            persona,
+            &admin_member,
+            1,
+            &admin_key,
+            "t",
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let (carol, _) = step5_pin_member(persona, group_id, &key_hex, 0x31).await;
+        let registry = GroupKeyRegistry::default();
+        let ctx = RotationCtx {
+            persona_id: persona,
+            owner_user_id: user,
+            personal_key_hex: PERSONAL_KEY_HEX,
+            registry: &registry,
+        };
+        record_departure(&ctx, group_id, &key_hex, &carol)
+            .await
+            .unwrap();
+        let mut conn = group_store::open_group_db(persona, group_id, &key_hex)
+            .await
+            .unwrap();
+        let state = group_member_store::roster_state(&mut conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.generation, 2, "the roster moved one generation");
+        let roster = group_member_store::current_roster(&mut conn, group_id)
+            .await
+            .unwrap()
+            .unwrap();
+        group_signing::verify_roster(
+            &roster,
+            &state.signature,
+            &admin_key.verifying_key().to_bytes(),
+        )
+        .expect("the new roster verifies against the admin key");
+        assert!(roster
+            .entries
+            .iter()
+            .any(|e| e.member_id == carol && e.status == group_signing::RosterStatus::Removed));
     }
 
     /// A member who has been removed no longer counts as a signer: a rotation
