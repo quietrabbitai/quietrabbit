@@ -141,7 +141,15 @@ base64 = "0.22"
 # codebase), not an active surface -- the meaningful dependency-minimization
 # win (no PHC-string handling, no external password-hash interop) already
 # holds regardless of which of these two argon2 APIs is used.
-argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+#
+# "zeroize" (items.id=980, decisions.id=975): argon2 0.5.3 then wipes the
+# initial hash H0 (fill_blocks) and the final block hash (finalize) before
+# returning. It does NOT wipe the memory blocks (about 64 MiB at the default
+# cost): hash_password_into allocates them in a Vec<Block> that is dropped
+# unwiped, and the crate has no Drop for it. The feature also makes
+# argon2::Block implement Zeroize, which a caller-owned, caller-wiped buffer
+# (hash_password_into_with_memory) would need. The output bytes are the same.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 # Explicit direct dependency rather than relying on it being transitively
 # available via uuid's v4 feature (fragile if that feature set ever
 # changes) -- version pinned to match the already-resolved transitive
