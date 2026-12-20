@@ -57,6 +57,7 @@ use thiserror::Error;
 use crate::auth::envelope_payload::{
     encode_invitation, EnvelopePayloadError, InvitationPayload, RosterSnapshot,
 };
+use crate::auth::envelope_signing::{self, EnvelopeError};
 use crate::auth::group_invitations::{self, GroupInvitationError};
 use crate::auth::group_signing;
 use crate::auth::kdf;
@@ -85,6 +86,8 @@ pub enum GroupCreationError {
     RandomSource(String),
     #[error("Group signing error: {0}")]
     Signing(#[from] crate::auth::group_signing::SigningError),
+    #[error("Signed envelope error: {0}")]
+    Envelope(#[from] EnvelopeError),
     #[error("Group members error: {0}")]
     Members(#[from] crate::persistence::group_member_store::MemberStoreError),
     #[error("No account is currently logged in")]
@@ -204,7 +207,8 @@ pub async fn create_group(
         )
         .await;
 
-    group_key_store::save_group_key(
+    // Generation 1: the key the group was made with (items.id=660 U5).
+    group_key_store::save_group_key_at_generation(
         &current_user_id,
         creator_persona_id,
         &personal_key_hex,
@@ -212,6 +216,7 @@ pub async fn create_group(
         &group_key_hex,
         &unlocked_at,
         Some(group_display_name),
+        1,
     )
     .await?;
 
@@ -231,7 +236,20 @@ pub async fn create_group(
         sender_label: creator_label.to_owned(),
         roster: RosterSnapshot::from_roster(&seeded_roster, seeded_signature),
     })?;
-    let envelope = sharing_keypair::encrypt_to_public_key(&creator_public_key, &payload)?;
+    // Signed like any invitation, by the creator as the admin.
+    let header = envelope_signing::Header {
+        kind: envelope_signing::Kind::Invitation,
+        reason: envelope_signing::Reason::None,
+        group_id: group_id.clone(),
+        sender_member_id: creator_member_id.clone(),
+        sender_epoch: key_epoch,
+        generation: 1,
+        recipient_tag: envelope_signing::recipient_tag(&group_id, creator_persona_id),
+        roster_hash: envelope_signing::roster_hash(&seeded_roster)?,
+        departing_member_id: None,
+    };
+    let envelope =
+        envelope_signing::seal(&header, &creator_public_key, &payload, &creator_signing_key)?;
 
     let invitation_id = uuid::Uuid::new_v4().to_string();
     let now = crate::providers::utils::now();
@@ -466,7 +484,10 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&stored[i..i + 2], 16).unwrap())
             .collect();
-        let plaintext = sharing_keypair::decrypt_own_envelope(&private_key, &envelope).unwrap();
+        let plaintext = envelope_signing::parse(&envelope)
+            .unwrap()
+            .open(&private_key)
+            .unwrap();
         let payload = crate::auth::envelope_payload::decode_invitation(&plaintext).unwrap();
         assert_eq!(payload.group_display_name, "SENTINEL-GROUP-NAME");
         assert_eq!(payload.sender_label, "SENTINEL-CREATOR-LABEL");
@@ -747,7 +768,7 @@ mod tests {
 
         // Grace departs -- remove_member should now queue a rotation
         // envelope for the creator too, not just any other invited member.
-        crate::auth::group_membership::remove_member(
+        crate::auth::group_membership::remove_member_signed(
             pool,
             &group_id,
             &grace_persona_id,
@@ -755,6 +776,11 @@ mod tests {
             "Frank",
             &group_key_registry,
             &KeyRegistry::default(),
+            &crate::auth::group_membership::RotationSigner::for_test(
+                &group_id,
+                2,
+                crate::auth::group_membership::DepartureReason::Left,
+            ),
         )
         .await
         .expect("remove_member must succeed");
@@ -773,5 +799,163 @@ mod tests {
             "the creator must be queued a rotation envelope when a fellow member departs -- \
              previously impossible, since remaining_members couldn't see the creator at all"
         );
+    }
+
+    /// items.id=660 U5, end to end with the REAL signer: the admin creates a
+    /// group, really invites Grace, really removes her, and the rotation it
+    /// queues for the admin's own install verifies and applies. A non-admin
+    /// cannot sign a removal at all.
+    #[tokio::test]
+    async fn the_admin_removes_a_member_with_a_real_signed_rotation() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let frank_keys = KeyRegistry::default();
+        let frank_groups = GroupKeyRegistry::default();
+        let (frank_user, frank) =
+            make_logged_in_user_with_persona(pool, "Frank", 0x66, &frank_keys).await;
+        let group_id = create_group(
+            pool,
+            &frank,
+            "The Household",
+            "Frank",
+            &frank_groups,
+            &frank_keys,
+        )
+        .await
+        .unwrap();
+        let group_key: [u8; kdf::MASTER_KEY_LEN] = frank_groups
+            .with_key(&frank, &group_id, |k| k.group_key)
+            .await
+            .unwrap();
+
+        let grace_keys = KeyRegistry::default();
+        let grace_groups = GroupKeyRegistry::default();
+        let (grace_user, grace) =
+            make_logged_in_user_with_persona(pool, "Grace", 0x77, &grace_keys).await;
+        let (grace_private, _) =
+            sharing_keypair::derive_sharing_keypair(&[0x77u8; kdf::MASTER_KEY_LEN], &grace_user, 1);
+        let invitation = group_invitations::send_invitation(
+            pool,
+            &group_invitations::Inviter {
+                persona_id: &frank,
+                dek: &[0x66u8; kdf::MASTER_KEY_LEN],
+                key_epoch: 1,
+            },
+            &grace,
+            &group_id,
+            "The Household",
+            "Frank",
+            &group_key,
+        )
+        .await
+        .expect("the admin invites");
+        group_invitations::accept_invitation(
+            pool,
+            &invitation,
+            &grace,
+            &grace_private,
+            &grace_groups,
+            &grace_keys.personal_key_hex().await.unwrap(),
+        )
+        .await
+        .expect("Grace accepts a real signed invitation");
+
+        // Grace is not the admin: she cannot sign a removal of Frank.
+        let refused = crate::auth::group_membership::remove_member(
+            pool,
+            &group_id,
+            &grace,
+            &frank,
+            crate::auth::group_membership::DepartureReason::Removed,
+            "Grace",
+            &grace_groups,
+            &grace_keys,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::auth::group_membership::GroupMembershipError::NotAuthorized(_, _))
+            ),
+            "{refused:?}"
+        );
+
+        // Nobody may record another member's departure as theirs: a "left"
+        // rotation is signed by the one who left.
+        let refused = crate::auth::group_membership::remove_member(
+            pool,
+            &group_id,
+            &frank,
+            &grace,
+            crate::auth::group_membership::DepartureReason::Left,
+            "Frank",
+            &frank_groups,
+            &frank_keys,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::auth::group_membership::GroupMembershipError::NotAuthorized(_, _))
+            ),
+            "{refused:?}"
+        );
+
+        // The admin removes Grace.
+        crate::auth::group_membership::remove_member(
+            pool,
+            &group_id,
+            &frank,
+            &grace,
+            crate::auth::group_membership::DepartureReason::Removed,
+            "Frank",
+            &frank_groups,
+            &frank_keys,
+        )
+        .await
+        .expect("the admin may remove");
+
+        let (frank_private, _) =
+            sharing_keypair::derive_sharing_keypair(&[0x66u8; kdf::MASTER_KEY_LEN], &frank_user, 1);
+        let old = frank_groups.key_hex_for(&frank, &group_id).await.unwrap();
+        crate::auth::group_membership::apply_pending_rotations(
+            pool,
+            &frank,
+            &frank_groups,
+            &frank_private,
+            &frank_keys.personal_key_hex().await.unwrap(),
+        )
+        .await
+        .expect("the real signed rotation verifies and applies");
+        let new = frank_groups.key_hex_for(&frank, &group_id).await.unwrap();
+        assert_ne!(*old, *new, "the group key changed");
+        let row = crate::persistence::group_key_store::get_group_key(
+            &frank_user,
+            &frank,
+            &frank_keys.personal_key_hex().await.unwrap(),
+            &group_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.key_generation, 2, "creation was 1, the rotation 2");
+
+        // The rotation names no departing member: until step 5's join statement
+        // the admin's roster has only a pseudo id for an invited member, so it
+        // cannot yet name Grace. A "left" one names its own signer.
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT encrypted_group_key FROM pending_group_key_rotations WHERE group_id = ?",
+        )
+        .bind(&group_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let raw: Vec<u8> = (0..rows[0].0.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&rows[0].0[i..i + 2], 16).unwrap())
+            .collect();
+        let parsed = envelope_signing::parse(&raw).unwrap();
+        assert_eq!(parsed.header.reason, envelope_signing::Reason::Removed);
+        assert_eq!(parsed.header.departing_member_id, None);
     }
 }

@@ -105,6 +105,8 @@ pub struct Member {
     pub is_admin: bool,
     pub first_seen_at: String,
     pub removed_at_generation: Option<u64>,
+    /// When this install first learned of the removal (group_004).
+    pub removed_at: Option<String>,
     pub verified: bool,
     pub invitation_id: Option<String>,
 }
@@ -149,13 +151,15 @@ fn member_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Member, MemberStoreE
             .try_get::<Option<i64>, _>("removed_at_generation")?
             .map(|g| to_u64(g, "removed_at_generation"))
             .transpose()?,
+        removed_at: row.try_get("removed_at")?,
         verified: row.try_get::<i64, _>("verified")? == 1,
         invitation_id: row.try_get("invitation_id")?,
     })
 }
 
 const MEMBER_COLUMNS: &str = "member_id, local_persona_id, key_epoch, signing_public_key, \
-     status, added_by_member_id, is_admin, first_seen_at, removed_at_generation, verified, invitation_id";
+     status, added_by_member_id, is_admin, first_seen_at, removed_at_generation, removed_at, verified, \
+     invitation_id";
 
 /// Every row, ordered by member id then epoch.
 pub async fn list_members(conn: &mut SqliteConnection) -> Result<Vec<Member>, MemberStoreError> {
@@ -213,6 +217,104 @@ pub async fn pinned_key(
     .fetch_optional(&mut *conn)
     .await?;
     key32(blob.flatten())
+}
+
+/// The id a group.db's own identity travels under on the wire: a member id.
+/// `local_id` is whatever this install's group tables hold for a person: this
+/// install's own Persona id, or a member id. A Persona id is never sent.
+/// Returns None for an id that is neither (the caller refuses to sign it).
+pub async fn wire_id(
+    conn: &mut SqliteConnection,
+    local_id: &str,
+) -> Result<Option<String>, MemberStoreError> {
+    if is_member_id(local_id) {
+        return Ok(Some(local_id.to_owned()));
+    }
+    if let Some((member, persona)) = self_member(conn).await? {
+        if persona == local_id {
+            return Ok(Some(member));
+        }
+    }
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT member_id FROM group_members WHERE local_persona_id = ? AND member_id NOT LIKE 'invited:%' LIMIT 1",
+    )
+    .bind(local_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row)
+}
+
+/// The id a pulled file's member id is stored under here: this install's own
+/// Persona id when the member id is our own (so the existing local checks
+/// still see "this Persona"), otherwise the member id itself.
+pub async fn local_id(
+    conn: &mut SqliteConnection,
+    wire_id: &str,
+) -> Result<String, MemberStoreError> {
+    if let Some((member, persona)) = self_member(conn).await? {
+        if member == wire_id {
+            return Ok(persona);
+        }
+    }
+    Ok(wire_id.to_owned())
+}
+
+/// A signer as this install has it pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedSigner {
+    pub key: [u8; 32],
+    pub status: MemberStatus,
+    pub is_admin: bool,
+    pub removed_at: Option<String>,
+}
+
+/// The pinned key, status and admin flag of one member at one epoch, or None
+/// for a member or epoch this install has no key for.
+pub async fn pinned_signer(
+    conn: &mut SqliteConnection,
+    member_id: &str,
+    key_epoch: u64,
+) -> Result<Option<PinnedSigner>, MemberStoreError> {
+    let members = list_members(conn).await?;
+    Ok(members
+        .into_iter()
+        .find(|m| m.member_id == member_id && m.key_epoch == key_epoch)
+        .and_then(|m| {
+            m.signing_public_key.map(|key| PinnedSigner {
+                key,
+                status: m.status,
+                is_admin: m.is_admin,
+                removed_at: m.removed_at,
+            })
+        }))
+}
+
+/// True when this install has a Removed row for the member (any epoch).
+pub async fn is_removed(
+    conn: &mut SqliteConnection,
+    member_id: &str,
+) -> Result<bool, MemberStoreError> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members WHERE member_id = ? AND status = 'removed'",
+    )
+    .bind(member_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n > 0)
+}
+
+/// True when the member has an Active row (any epoch).
+pub async fn is_active(
+    conn: &mut SqliteConnection,
+    member_id: &str,
+) -> Result<bool, MemberStoreError> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members WHERE member_id = ? AND status = 'active'",
+    )
+    .bind(member_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n > 0)
 }
 
 /// The roster state, if a roster has been seeded or pinned.
@@ -468,8 +570,8 @@ pub async fn pin_snapshot(
         sqlx::query(
             "INSERT INTO group_members
              (member_id, key_epoch, signing_public_key, status, added_by_member_id,
-              is_admin, first_seen_at, removed_at_generation, verified)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+              is_admin, first_seen_at, removed_at_generation, removed_at, verified)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(&e.member_id)
         .bind(to_i64(e.key_epoch, "key_epoch")?)
@@ -482,6 +584,7 @@ pub async fn pin_snapshot(
         .bind(i64::from(e.is_admin))
         .bind(now)
         .bind(removed_at.map(|g| to_i64(g, "generation")).transpose()?)
+        .bind((e.status == RosterStatus::Removed).then_some(now))
         .execute(&mut *tx)
         .await?;
     }

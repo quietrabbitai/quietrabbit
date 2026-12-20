@@ -207,6 +207,9 @@ pub(crate) struct SyncedDocumentFields<'a> {
     pub created_at: &'a str,
     pub updated_at: &'a str,
     pub extra_metadata: &'a str,
+    /// The signed version of this content (items.id=660): it becomes the
+    /// document's pin, and only a strictly higher one is applied after it.
+    pub version: u64,
 }
 
 fn row_to_document_record(r: &sqlx::sqlite::SqliteRow) -> Result<DocumentRecord, sqlx::Error> {
@@ -360,8 +363,9 @@ async fn create_document_conn(
     let now = crate::providers::utils::now();
 
     sqlx::query(
-        "INSERT INTO documents (id, title, content_ref, owner_persona_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO documents
+            (id, title, content_ref, owner_persona_id, created_at, updated_at, version)
+         VALUES (?, ?, ?, ?, ?, ?, 1)",
     )
     .bind(&id)
     .bind(title)
@@ -524,12 +528,14 @@ async fn update_document_conn(
     require_write_access_conn(conn, document_id, persona_id).await?;
 
     let now = crate::providers::utils::now();
-    sqlx::query("UPDATE documents SET content_ref = ?, updated_at = ? WHERE id = ?")
-        .bind(content)
-        .bind(&now)
-        .bind(document_id)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE documents SET content_ref = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+    )
+    .bind(content)
+    .bind(&now)
+    .bind(document_id)
+    .execute(&mut *conn)
+    .await?;
 
     Ok(())
 }
@@ -572,16 +578,20 @@ async fn apply_synced_document_conn(
 ) -> Result<(), GroupStoreError> {
     sqlx::query(
         "INSERT INTO documents
-            (id, title, content_ref, owner_persona_id, created_at, updated_at, extra_metadata)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+            (id, title, content_ref, owner_persona_id, created_at, updated_at,
+             extra_metadata, version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             content_ref = excluded.content_ref,
+            owner_persona_id = excluded.owner_persona_id,
             updated_at = excluded.updated_at,
-            extra_metadata = excluded.extra_metadata",
-        // items.id=657: owner_persona_id is set on first insert only. A
-        // synced update never changes who owns an existing document
-        // (group_sync::engine also refuses such a file before this point).
+            extra_metadata = excluded.extra_metadata,
+            version = excluded.version",
+        // items.id=660: the owner is written too. Whether a file may change
+        // it (a transfer by the current owner, or the admin's claim of a
+        // removed owner's document) is decided by group_sync::engine before
+        // this point, from the file's signature.
     )
     .bind(doc.document_id)
     .bind(doc.title)
@@ -590,6 +600,7 @@ async fn apply_synced_document_conn(
     .bind(doc.created_at)
     .bind(doc.updated_at)
     .bind(doc.extra_metadata)
+    .bind(to_i64(doc.version)?)
     .execute(&mut *conn)
     .await?;
 
@@ -685,10 +696,103 @@ pub(crate) async fn list_permissions_for_document(
     list_permissions_for_document_conn(&mut conn, document_id).await
 }
 
+fn to_i64(v: u64) -> Result<i64, GroupStoreError> {
+    i64::try_from(v).map_err(|_| GroupStoreError::Validation("a version is out of range".into()))
+}
+
+async fn bump_permissions_version(
+    conn: &mut SqliteConnection,
+    document_id: &str,
+) -> Result<(), GroupStoreError> {
+    sqlx::query("UPDATE documents SET permissions_version = permissions_version + 1 WHERE id = ?")
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A document's content version and its permission manifest version, or None
+/// when this install has no such document. No access check: the pin is read by
+/// group_sync::engine to decide whether a pulled file is newer.
+pub(crate) async fn get_document_versions(
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+    document_id: &str,
+) -> Result<Option<(u64, u64)>, GroupStoreError> {
+    let mut conn = open_group_db(persona_id, group_id, key_hex).await?;
+    let row: Option<(i64, i64)> =
+        sqlx::query_as("SELECT version, permissions_version FROM documents WHERE id = ?")
+            .bind(document_id)
+            .fetch_optional(&mut conn)
+            .await?;
+    Ok(row.map(|(v, p)| (u64::try_from(v).unwrap_or(0), u64::try_from(p).unwrap_or(0))))
+}
+
+/// Hand a document this Persona owns to `new_owner_id` (a member id): owner
+/// only. The document becomes version + 1 and the new owner's own grant row,
+/// if it had one, is dropped (an owner holds no permission row). The caller
+/// (group_sync::engine) has already checked the new owner is an Active member.
+pub(crate) async fn transfer_document_owner(
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+    document_id: &str,
+    new_owner_id: &str,
+) -> Result<(), GroupStoreError> {
+    let mut conn = open_group_db(persona_id, group_id, key_hex).await?;
+    require_owner_conn(&mut conn, document_id, persona_id).await?;
+    let now = crate::providers::utils::now();
+    sqlx::query("DELETE FROM document_permissions WHERE document_id = ? AND persona_id = ?")
+        .bind(document_id)
+        .bind(new_owner_id)
+        .execute(&mut conn)
+        .await?;
+    sqlx::query(
+        "UPDATE documents SET owner_persona_id = ?, updated_at = ?, version = version + 1
+         WHERE id = ?",
+    )
+    .bind(new_owner_id)
+    .bind(&now)
+    .bind(document_id)
+    .execute(&mut conn)
+    .await?;
+    Ok(())
+}
+
+/// The admin takes a document whose owner was removed (items.id=660 U4). The
+/// caller has checked the admin and the removal. No owner check, by design:
+/// the owner is gone.
+pub(crate) async fn claim_document_owner(
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+    document_id: &str,
+) -> Result<(), GroupStoreError> {
+    let mut conn = open_group_db(persona_id, group_id, key_hex).await?;
+    let now = crate::providers::utils::now();
+    sqlx::query("DELETE FROM document_permissions WHERE document_id = ? AND persona_id = ?")
+        .bind(document_id)
+        .bind(persona_id)
+        .execute(&mut conn)
+        .await?;
+    sqlx::query(
+        "UPDATE documents SET owner_persona_id = ?, updated_at = ?, version = version + 1
+         WHERE id = ?",
+    )
+    .bind(persona_id)
+    .bind(&now)
+    .bind(document_id)
+    .execute(&mut conn)
+    .await?;
+    Ok(())
+}
+
 async fn apply_synced_permissions_conn(
     conn: &mut SqliteConnection,
     document_id: &str,
     grants: &[PermissionGrant],
+    manifest_version: u64,
 ) -> Result<(), GroupStoreError> {
     // SAVEPOINT: the delete-then-insert full replace below is a logical
     // unit -- a delete that succeeds followed by an insert that fails would
@@ -747,6 +851,16 @@ async fn apply_synced_permissions_conn(
         }
     }
 
+    let pin = sqlx::query("UPDATE documents SET permissions_version = ? WHERE id = ?")
+        .bind(to_i64(manifest_version)?)
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await;
+    if let Err(e) = pin {
+        rollback_to_and_release(&mut *conn, "apply_synced_permissions_sp").await;
+        return Err(GroupStoreError::Database(e));
+    }
+
     sqlx::query("RELEASE apply_synced_permissions_sp")
         .execute(&mut *conn)
         .await?;
@@ -784,9 +898,10 @@ pub(crate) async fn apply_synced_permissions(
     key_hex: &str,
     document_id: &str,
     grants: &[PermissionGrant],
+    manifest_version: u64,
 ) -> Result<(), GroupStoreError> {
     let mut conn = open_group_db(persona_id, group_id, key_hex).await?;
-    apply_synced_permissions_conn(&mut conn, document_id, grants).await
+    apply_synced_permissions_conn(&mut conn, document_id, grants, manifest_version).await
 }
 
 // ---------------------------------------------------------------------------
@@ -830,6 +945,7 @@ async fn grant_permission_conn(
     .bind(&now)
     .execute(&mut *conn)
     .await?;
+    bump_permissions_version(conn, document_id).await?;
 
     Ok(())
 }
@@ -874,6 +990,7 @@ async fn revoke_permission_conn(
         .bind(grantee_persona_id)
         .execute(&mut *conn)
         .await?;
+    bump_permissions_version(conn, document_id).await?;
 
     Ok(())
 }
@@ -1007,6 +1124,8 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
 
     const GROUP_SCHEMA: &str = include_str!("../../schema/group_001.sql");
+    const GROUP_SCHEMA_003: &str = include_str!("../../schema/group_003.sql");
+    const GROUP_SCHEMA_004: &str = include_str!("../../schema/group_004.sql");
 
     /// In-memory group.db schema, for fast tests of the *_conn functions
     /// that don't need a real SQLCipher-encrypted file. Same pattern
@@ -1017,11 +1136,13 @@ mod tests {
             .connect()
             .await
             .expect("in-memory connection failed");
-        for stmt in parse_statements(GROUP_SCHEMA) {
-            sqlx::query(&stmt)
-                .execute(&mut conn)
-                .await
-                .unwrap_or_else(|e| panic!("schema statement failed: {e}\n{stmt}"));
+        for schema in [GROUP_SCHEMA, GROUP_SCHEMA_003, GROUP_SCHEMA_004] {
+            for stmt in parse_statements(schema) {
+                sqlx::query(&stmt)
+                    .execute(&mut conn)
+                    .await
+                    .unwrap_or_else(|e| panic!("schema statement failed: {e}\n{stmt}"));
+            }
         }
         conn
     }
@@ -1421,8 +1542,10 @@ mod tests {
 
         let doc_id = {
             let mut conn = reopen(&db_path).await;
-            for stmt in parse_statements(GROUP_SCHEMA) {
-                sqlx::query(&stmt).execute(&mut conn).await.unwrap();
+            for schema in [GROUP_SCHEMA, GROUP_SCHEMA_003, GROUP_SCHEMA_004] {
+                for stmt in parse_statements(schema) {
+                    sqlx::query(&stmt).execute(&mut conn).await.unwrap();
+                }
             }
             let doc_id = create_document_conn(&mut conn, "owner-1", "Doc", "v1")
                 .await
@@ -1571,6 +1694,7 @@ mod tests {
                 created_at: "2026-08-01T00:00:00Z",
                 updated_at: "2026-08-01T00:00:00Z",
                 extra_metadata: "{}",
+                version: 1,
             },
         )
         .await
@@ -1605,6 +1729,7 @@ mod tests {
                 created_at: "2026-08-01T00:00:00Z",
                 updated_at: "2026-08-02T00:00:00Z",
                 extra_metadata: "{}",
+                version: 1,
             },
         )
         .await
@@ -1637,6 +1762,7 @@ mod tests {
                 created_at: "2026-08-01T00:00:00Z",
                 updated_at: "2026-08-02T00:00:00Z",
                 extra_metadata: "{}",
+                version: 1,
             },
         )
         .await
@@ -1676,7 +1802,7 @@ mod tests {
             tier: "read_only".to_owned(),
             granted_at: "2026-08-01T00:00:00Z".to_owned(),
         }];
-        apply_synced_permissions_conn(&mut conn, &doc_id, &manifest)
+        apply_synced_permissions_conn(&mut conn, &doc_id, &manifest, 1)
             .await
             .expect("apply_synced_permissions_conn must succeed");
 
@@ -1702,7 +1828,7 @@ mod tests {
             .await
             .unwrap();
 
-        apply_synced_permissions_conn(&mut conn, &doc_id, &[])
+        apply_synced_permissions_conn(&mut conn, &doc_id, &[], 1)
             .await
             .expect("an empty manifest (everyone revoked) must still apply");
 

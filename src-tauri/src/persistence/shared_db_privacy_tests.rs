@@ -270,7 +270,7 @@ async fn a_fresh_installs_shared_db_contains_no_names_types_paths_or_labels() {
         .await
         .expect("accept_invitation");
     }
-    group_membership::remove_member(
+    group_membership::remove_member_signed(
         &pool,
         group_id,
         &bob.persona_id,
@@ -278,6 +278,11 @@ async fn a_fresh_installs_shared_db_contains_no_names_types_paths_or_labels() {
         "SENTINEL-ROTATION-LABEL",
         &registry,
         &KeyRegistry::default(),
+        &group_membership::RotationSigner::for_test(
+            group_id,
+            2,
+            group_membership::DepartureReason::Removed,
+        ),
     )
     .await
     .expect("remove_member");

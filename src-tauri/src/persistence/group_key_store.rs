@@ -53,6 +53,11 @@ pub struct GroupKeyRow {
     /// The new key of a rotation that has not finished (items.id=635), or
     /// None. See this module's header (TWO-PHASE ROTATION).
     pub pending_group_key_hex: Option<String>,
+    /// How many times the group's key has been replaced (items.id=660 U5,
+    /// personal_014.sql). 0 for a row written before the counter existed.
+    pub key_generation: u64,
+    /// The generation of `pending_group_key_hex`, when one was recorded.
+    pub pending_key_generation: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -78,26 +83,91 @@ pub async fn save_group_key(
     created_at: &str,
     group_display_name: Option<&str>,
 ) -> Result<(), PersonalStoreError> {
+    upsert_group_key(
+        user_id,
+        persona_id,
+        key_hex,
+        group_id,
+        group_key_hex,
+        created_at,
+        group_display_name,
+        None,
+    )
+    .await
+}
+
+/// `save_group_key` that also sets the key's generation (items.id=660 U5): 1
+/// for a group just created, the generation of the invitation for one just
+/// joined.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_group_key_at_generation(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    group_id: &str,
+    group_key_hex: &str,
+    created_at: &str,
+    group_display_name: Option<&str>,
+    generation: u64,
+) -> Result<(), PersonalStoreError> {
+    upsert_group_key(
+        user_id,
+        persona_id,
+        key_hex,
+        group_id,
+        group_key_hex,
+        created_at,
+        group_display_name,
+        Some(generation),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_group_key(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    group_id: &str,
+    group_key_hex: &str,
+    created_at: &str,
+    group_display_name: Option<&str>,
+    generation: Option<u64>,
+) -> Result<(), PersonalStoreError> {
     let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    let generation = generation.map(to_i64).transpose()?;
 
     sqlx::query(
-        "INSERT INTO group_keys (group_id, group_key_hex, created_at, group_display_name)
-         VALUES (?, ?, ?, COALESCE(?, ''))
+        "INSERT INTO group_keys
+             (group_id, group_key_hex, created_at, group_display_name, key_generation)
+         VALUES (?, ?, ?, COALESCE(?, ''), COALESCE(?, 0))
          ON CONFLICT(group_id) DO UPDATE SET
              group_key_hex = excluded.group_key_hex,
              created_at = excluded.created_at,
              group_display_name = COALESCE(?, group_display_name),
-             pending_group_key_hex = NULL",
+             key_generation = COALESCE(?, key_generation),
+             pending_group_key_hex = NULL,
+             pending_key_generation = NULL",
     )
     .bind(group_id)
     .bind(group_key_hex)
     .bind(created_at)
     .bind(group_display_name)
+    .bind(generation)
     .bind(group_display_name)
+    .bind(generation)
     .execute(&mut conn)
     .await?;
 
     Ok(())
+}
+
+fn to_i64(v: u64) -> Result<i64, PersonalStoreError> {
+    i64::try_from(v).map_err(|_| {
+        PersonalStoreError::from(sqlx::Error::Protocol(
+            "a key generation is out of range".to_owned(),
+        ))
+    })
 }
 
 /// Phase one of a rotation (items.id=635): record `new_key_hex` as the
@@ -114,18 +184,50 @@ pub async fn save_pending_group_key(
     new_key_hex: &str,
     created_at: &str,
 ) -> Result<(), PersonalStoreError> {
+    save_pending_group_key_at_generation(
+        user_id,
+        persona_id,
+        key_hex,
+        group_id,
+        current_key_hex,
+        new_key_hex,
+        created_at,
+        None,
+    )
+    .await
+}
+
+/// `save_pending_group_key` that also records the generation the new key
+/// creates (items.id=660 U5). `promote_pending_group_key` moves it into
+/// `key_generation` in the same statement that moves the key. None records no
+/// generation, and a later promote then leaves `key_generation` as it was.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_pending_group_key_at_generation(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    group_id: &str,
+    current_key_hex: &str,
+    new_key_hex: &str,
+    created_at: &str,
+    pending_generation: Option<u64>,
+) -> Result<(), PersonalStoreError> {
     let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    let generation = pending_generation.map(to_i64).transpose()?;
 
     sqlx::query(
-        "INSERT INTO group_keys (group_id, group_key_hex, created_at, pending_group_key_hex)
-         VALUES (?, ?, ?, ?)
+        "INSERT INTO group_keys
+             (group_id, group_key_hex, created_at, pending_group_key_hex, pending_key_generation)
+         VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(group_id) DO UPDATE SET
-             pending_group_key_hex = excluded.pending_group_key_hex",
+             pending_group_key_hex = excluded.pending_group_key_hex,
+             pending_key_generation = excluded.pending_key_generation",
     )
     .bind(group_id)
     .bind(current_key_hex)
     .bind(created_at)
     .bind(new_key_hex)
+    .bind(generation)
     .execute(&mut conn)
     .await?;
 
@@ -143,16 +245,28 @@ pub async fn promote_pending_group_key(
     new_key_hex: &str,
     created_at: &str,
 ) -> Result<(), PersonalStoreError> {
-    save_group_key(
-        user_id,
-        persona_id,
-        key_hex,
-        group_id,
-        new_key_hex,
-        created_at,
-        None,
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+
+    // ONE statement moves the key and its generation together (items.id=660
+    // U5), so after a stop at any point the counter is the generation of the
+    // key beside it. A pending generation of NULL leaves the counter as it was.
+    sqlx::query(
+        "INSERT INTO group_keys (group_id, group_key_hex, created_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(group_id) DO UPDATE SET
+             group_key_hex = excluded.group_key_hex,
+             created_at = excluded.created_at,
+             key_generation = COALESCE(pending_key_generation, key_generation),
+             pending_group_key_hex = NULL,
+             pending_key_generation = NULL",
     )
-    .await
+    .bind(group_id)
+    .bind(new_key_hex)
+    .bind(created_at)
+    .execute(&mut conn)
+    .await?;
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +309,7 @@ pub async fn list_group_keys(
 
     let rows = sqlx::query(
         "SELECT group_id, group_key_hex, created_at, group_display_name, \
-         pending_group_key_hex FROM group_keys",
+         pending_group_key_hex, key_generation, pending_key_generation FROM group_keys",
     )
     .fetch_all(&mut conn)
     .await?;
@@ -218,7 +332,8 @@ pub async fn get_group_key(
 
     let row = sqlx::query(
         "SELECT group_id, group_key_hex, created_at, group_display_name, \
-         pending_group_key_hex FROM group_keys WHERE group_id = ?",
+         pending_group_key_hex, key_generation, pending_key_generation \
+         FROM group_keys WHERE group_id = ?",
     )
     .bind(group_id)
     .fetch_optional(&mut conn)
@@ -237,6 +352,10 @@ fn row_from(r: &sqlx::sqlite::SqliteRow) -> Result<GroupKeyRow, sqlx::Error> {
         created_at: r.try_get("created_at")?,
         group_display_name: r.try_get("group_display_name")?,
         pending_group_key_hex: r.try_get("pending_group_key_hex")?,
+        key_generation: u64::try_from(r.try_get::<i64, _>("key_generation")?).unwrap_or(0),
+        pending_key_generation: r
+            .try_get::<Option<i64>, _>("pending_key_generation")?
+            .and_then(|g| u64::try_from(g).ok()),
     })
 }
 

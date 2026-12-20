@@ -18,4 +18,7 @@
 // of inside group_store.rs itself.
 
 pub mod engine;
+#[cfg(test)]
+pub(crate) mod engine_test_support;
 pub mod settings_store;
+pub mod signed_files;

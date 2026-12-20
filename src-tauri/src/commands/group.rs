@@ -167,6 +167,7 @@ pub async fn remove_group_member(
     group_membership::remove_member(
         &pool,
         &group_id,
+        &acting_persona_id,
         &departing_persona_id,
         reason,
         &sender_label,

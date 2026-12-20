@@ -56,7 +56,10 @@
 
 use thiserror::Error;
 
+use crate::auth::group_signing::{self, SigningError};
 use crate::group_sync::settings_store::{self, GroupSyncCtx, GroupSyncSettingsError};
+use crate::group_sync::signed_files::{self, FileSignature, WireDocument, WireGrant, WireManifest};
+use crate::persistence::group_member_store::{self, MemberStatus, MemberStoreError};
 use crate::persistence::group_store::{self, DocumentRecord, GroupStoreError, PermissionGrant};
 
 // ---------------------------------------------------------------------------
@@ -78,6 +81,22 @@ pub enum GroupSyncError {
     /// items.id=657: a pulled sync file failed a check and was not applied.
     #[error("sync file refused: {0}")]
     Refused(&'static str),
+    /// items.id=660: the file's signer is not a member this install has a key
+    /// for. The file is HELD: untouched, never applied, retried on the next
+    /// sweep, and no other file is affected.
+    #[error("sync file held: its signer is not a member this install knows")]
+    UnknownSigner,
+    /// items.id=660: this group has no member identity here (a group made
+    /// before signed rosters), so nothing is signed and nothing syncs.
+    #[error("this group has no signed roster on this install, so it is not synced")]
+    NoIdentity,
+    /// The member key this install would sign with is not the pinned one.
+    #[error("the signing key for this group does not match the pinned key")]
+    SignerKeyChanged,
+    #[error("group members error: {0}")]
+    Members(#[from] MemberStoreError),
+    #[error("signing error: {0}")]
+    Signing(#[from] SigningError),
 }
 
 // ---------------------------------------------------------------------------
@@ -243,27 +262,33 @@ fn parse_instant(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 async fn write_sync_file(
     path: &std::path::Path,
     key_hex: &str,
-    doc: &DocumentRecord,
+    doc: &WireDocument,
+    sig: &FileSignature,
 ) -> Result<(), GroupSyncError> {
     // items.id=657: a fresh file every time, renamed into place.
     let (tmp, mut conn) = open_staging_file(path, key_hex).await?;
-    let filled = fill_sync_file(&mut conn, doc).await;
+    let filled = fill_sync_file(&mut conn, doc, sig).await;
     finish_staging_file(&tmp, path, conn, filled).await
 }
 
 async fn fill_sync_file(
     conn: &mut sqlx::SqliteConnection,
-    doc: &DocumentRecord,
+    doc: &WireDocument,
+    sig: &FileSignature,
 ) -> Result<(), GroupSyncError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS synced_document (
             id                  TEXT PRIMARY KEY,
+            version             INTEGER NOT NULL,
             title               TEXT NOT NULL,
             content             TEXT NOT NULL,
-            owner_persona_id    TEXT NOT NULL,
+            owner_member_id     TEXT NOT NULL,
             created_at          TEXT NOT NULL,
             updated_at          TEXT NOT NULL,
-            extra_metadata      TEXT NOT NULL
+            extra_metadata      TEXT NOT NULL,
+            signer_member_id    TEXT NOT NULL,
+            signer_epoch        INTEGER NOT NULL,
+            signature           BLOB NOT NULL
         )",
     )
     .execute(&mut *conn)
@@ -271,62 +296,63 @@ async fn fill_sync_file(
 
     sqlx::query(
         "INSERT INTO synced_document
-            (id, title, content, owner_persona_id, created_at, updated_at, extra_metadata)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-            title = excluded.title,
-            content = excluded.content,
-            owner_persona_id = excluded.owner_persona_id,
-            updated_at = excluded.updated_at,
-            extra_metadata = excluded.extra_metadata",
+            (id, version, title, content, owner_member_id, created_at, updated_at,
+             extra_metadata, signer_member_id, signer_epoch, signature)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&doc.id)
+    .bind(i64::try_from(doc.version).unwrap_or(i64::MAX))
     .bind(&doc.title)
     .bind(&doc.content)
-    .bind(&doc.owner_persona_id)
+    .bind(&doc.owner_member_id)
     .bind(&doc.created_at)
     .bind(&doc.updated_at)
     .bind(&doc.extra_metadata)
+    .bind(&sig.signer_member_id)
+    .bind(i64::try_from(sig.signer_epoch).unwrap_or(i64::MAX))
+    .bind(&sig.signature)
     .execute(&mut *conn)
     .await?;
 
     Ok(())
 }
 
-struct SyncedDocument {
-    id: String,
-    title: String,
-    content: String,
-    owner_persona_id: String,
-    created_at: String,
-    updated_at: String,
-    extra_metadata: String,
-}
-
 async fn read_sync_file(
     path: &std::path::Path,
     key_hex: &str,
-) -> Result<SyncedDocument, GroupSyncError> {
+) -> Result<(WireDocument, FileSignature), GroupSyncError> {
     use sqlx::Row;
 
     let mut conn = open_pulled_file(path, key_hex).await?;
 
     let row = sqlx::query(
-        "SELECT id, title, content, owner_persona_id, created_at, updated_at, extra_metadata
+        "SELECT id, version, title, content, owner_member_id, created_at, updated_at,
+                extra_metadata, signer_member_id, signer_epoch, signature
          FROM synced_document LIMIT 1",
     )
     .fetch_one(&mut conn)
     .await?;
 
-    Ok(SyncedDocument {
-        id: row.try_get("id")?,
-        title: row.try_get("title")?,
-        content: row.try_get("content")?,
-        owner_persona_id: row.try_get("owner_persona_id")?,
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
-        extra_metadata: row.try_get("extra_metadata")?,
-    })
+    let version: i64 = row.try_get("version")?;
+    let epoch: i64 = row.try_get("signer_epoch")?;
+    Ok((
+        WireDocument {
+            id: row.try_get("id")?,
+            version: u64::try_from(version).map_err(|_| GroupSyncError::Refused("bad version"))?,
+            title: row.try_get("title")?,
+            content: row.try_get("content")?,
+            owner_member_id: row.try_get("owner_member_id")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+            extra_metadata: row.try_get("extra_metadata")?,
+        },
+        FileSignature {
+            signer_member_id: row.try_get("signer_member_id")?,
+            signer_epoch: u64::try_from(epoch)
+                .map_err(|_| GroupSyncError::Refused("bad signer epoch"))?,
+            signature: row.try_get("signature")?,
+        },
+    ))
 }
 
 /// Write the complete current grant manifest for one document. Whole-table
@@ -337,19 +363,20 @@ async fn read_sync_file(
 async fn write_permissions_sync_file(
     path: &std::path::Path,
     key_hex: &str,
-    grants: &[PermissionGrant],
+    manifest: &WireManifest,
+    sig: &FileSignature,
 ) -> Result<(), GroupSyncError> {
     // items.id=657: a fresh file renamed into place, its rows written in
     // one transaction, so a failure leaves the previous manifest whole.
     let (tmp, mut conn) = open_staging_file(path, key_hex).await?;
-    let filled = fill_permissions_sync_file(&mut conn, path, grants).await;
+    let filled = fill_permissions_sync_file(&mut conn, manifest, sig).await;
     finish_staging_file(&tmp, path, conn, filled).await
 }
 
 async fn fill_permissions_sync_file(
     conn: &mut sqlx::SqliteConnection,
-    path: &std::path::Path,
-    grants: &[PermissionGrant],
+    manifest: &WireManifest,
+    sig: &FileSignature,
 ) -> Result<(), GroupSyncError> {
     use sqlx::Connection;
     let mut tx = conn.begin().await?;
@@ -357,10 +384,25 @@ async fn fill_permissions_sync_file(
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS synced_permissions (
             document_id     TEXT NOT NULL,
-            persona_id      TEXT NOT NULL,
+            member_id       TEXT NOT NULL,
             tier            TEXT NOT NULL,
             granted_at      TEXT NOT NULL,
-            PRIMARY KEY (document_id, persona_id)
+            PRIMARY KEY (document_id, member_id)
+        )",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    // One row of its own carries the manifest's version and signature, so an
+    // all-revoked manifest (no grant rows) still says whose and which it is.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS synced_permissions_meta (
+            document_id         TEXT PRIMARY KEY,
+            version             INTEGER NOT NULL,
+            owner_member_id     TEXT NOT NULL,
+            signer_member_id    TEXT NOT NULL,
+            signer_epoch        INTEGER NOT NULL,
+            signature           BLOB NOT NULL
         )",
     )
     .execute(&mut *tx)
@@ -369,31 +411,35 @@ async fn fill_permissions_sync_file(
     sqlx::query("DELETE FROM synced_permissions")
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM synced_permissions_meta")
+        .execute(&mut *tx)
+        .await?;
 
-    // document_id isn't passed in explicitly -- callers only ever write one
-    // document's manifest per file, keyed by this file's own path/filename
-    // (permission_sync_file_path), mirrored back out on read via
-    // path.file_stem() rather than trusted from row content (see
-    // apply_one_synced_permissions_file's own comment on why: an
-    // all-revoked/empty manifest has no rows to read a document_id from at
-    // all, so the filename must stay the authoritative source).
-    let document_id = path
-        .file_stem()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or_default();
-
-    for g in grants {
+    for g in &manifest.grants {
         sqlx::query(
-            "INSERT INTO synced_permissions (document_id, persona_id, tier, granted_at)
+            "INSERT INTO synced_permissions (document_id, member_id, tier, granted_at)
              VALUES (?, ?, ?, ?)",
         )
-        .bind(document_id)
-        .bind(&g.persona_id)
+        .bind(&manifest.document_id)
+        .bind(&g.member_id)
         .bind(&g.tier)
         .bind(&g.granted_at)
         .execute(&mut *tx)
         .await?;
     }
+    sqlx::query(
+        "INSERT INTO synced_permissions_meta
+            (document_id, version, owner_member_id, signer_member_id, signer_epoch, signature)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&manifest.document_id)
+    .bind(i64::try_from(manifest.version).unwrap_or(i64::MAX))
+    .bind(&manifest.owner_member_id)
+    .bind(&sig.signer_member_id)
+    .bind(i64::try_from(sig.signer_epoch).unwrap_or(i64::MAX))
+    .bind(&sig.signature)
+    .execute(&mut *tx)
+    .await?;
 
     tx.commit().await?;
     Ok(())
@@ -402,24 +448,104 @@ async fn fill_permissions_sync_file(
 async fn read_permissions_sync_file(
     path: &std::path::Path,
     key_hex: &str,
-) -> Result<Vec<PermissionGrant>, GroupSyncError> {
+) -> Result<(WireManifest, FileSignature), GroupSyncError> {
     use sqlx::Row;
 
     let mut conn = open_pulled_file(path, key_hex).await?;
 
-    let rows = sqlx::query("SELECT persona_id, tier, granted_at FROM synced_permissions")
+    let meta = sqlx::query(
+        "SELECT document_id, version, owner_member_id, signer_member_id, signer_epoch, signature
+         FROM synced_permissions_meta LIMIT 1",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    let rows = sqlx::query("SELECT member_id, tier, granted_at FROM synced_permissions")
         .fetch_all(&mut conn)
         .await?;
 
-    let mut out = Vec::with_capacity(rows.len());
+    let mut grants = Vec::with_capacity(rows.len());
     for r in &rows {
-        out.push(PermissionGrant {
-            persona_id: r.try_get("persona_id")?,
+        grants.push(WireGrant {
+            member_id: r.try_get("member_id")?,
             tier: r.try_get("tier")?,
             granted_at: r.try_get("granted_at")?,
         });
     }
-    Ok(out)
+    let version: i64 = meta.try_get("version")?;
+    let epoch: i64 = meta.try_get("signer_epoch")?;
+    Ok((
+        WireManifest {
+            document_id: meta.try_get("document_id")?,
+            version: u64::try_from(version).map_err(|_| GroupSyncError::Refused("bad version"))?,
+            owner_member_id: meta.try_get("owner_member_id")?,
+            grants,
+        },
+        FileSignature {
+            signer_member_id: meta.try_get("signer_member_id")?,
+            signer_epoch: u64::try_from(epoch)
+                .map_err(|_| GroupSyncError::Refused("bad signer epoch"))?,
+            signature: meta.try_get("signature")?,
+        },
+    ))
+}
+
+/// This install's signing identity for one group (items.id=660): the member
+/// id and epoch pinned for this Persona, and the key derived from the data
+/// key. It refuses when the group has no member identity (a group made before
+/// signed rosters) or the derived key is not the pinned one.
+struct Signer {
+    member_id: String,
+    epoch: u64,
+    key: ed25519_dalek::SigningKey,
+}
+
+fn hex_to_key(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+async fn load_signer(
+    ctx: &GroupSyncCtx<'_>,
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+) -> Result<Signer, GroupSyncError> {
+    let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+    let Some((member_id, own_persona)) = group_member_store::self_member(&mut conn).await? else {
+        return Err(GroupSyncError::NoIdentity);
+    };
+    if own_persona != persona_id {
+        return Err(GroupSyncError::NoIdentity);
+    }
+    let own = group_member_store::list_members(&mut conn)
+        .await?
+        .into_iter()
+        .filter(|m| {
+            m.member_id == member_id
+                && m.status == MemberStatus::Active
+                && m.signing_public_key.is_some()
+        })
+        .max_by_key(|m| m.key_epoch)
+        .ok_or(GroupSyncError::NoIdentity)?;
+    let dek = zeroize::Zeroizing::new(
+        hex_to_key(ctx.data_key_hex)
+            .ok_or(GroupSyncError::Refused("the data key is unreadable"))?,
+    );
+    let key = group_signing::signing_key(&dek, group_id, persona_id, ctx.user_id, own.key_epoch)?;
+    if own.signing_public_key != Some(key.verifying_key().to_bytes()) {
+        return Err(GroupSyncError::SignerKeyChanged);
+    }
+    Ok(Signer {
+        member_id,
+        epoch: own.key_epoch,
+        key,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -572,12 +698,155 @@ async fn push_document_inner(
         return Ok(());
     };
 
+    // items.id=660: the file is signed by this Persona's member key, names its
+    // owner by member id (never a Persona id), and carries the document's
+    // version.
+    let signer = load_signer(ctx, persona_id, group_id, key_hex).await?;
+    let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+    let owner_member_id = group_member_store::wire_id(&mut conn, &doc.owner_persona_id)
+        .await?
+        .ok_or(GroupSyncError::Refused("the owner has no member id"))?;
+    drop(conn);
+    let (version, _) = group_store::get_document_versions(persona_id, group_id, key_hex, &doc.id)
+        .await?
+        .ok_or(GroupSyncError::Refused("the document is not here"))?;
+    if version == 0 {
+        return Err(GroupSyncError::Refused("the document has no version"));
+    }
+    let wire = WireDocument {
+        id: doc.id.clone(),
+        version,
+        title: doc.title.clone(),
+        content: doc.content.clone(),
+        owner_member_id,
+        created_at: doc.created_at.clone(),
+        updated_at: doc.updated_at.clone(),
+        extra_metadata: doc.extra_metadata.clone(),
+    };
+    let sig = FileSignature {
+        signer_member_id: signer.member_id.clone(),
+        signer_epoch: signer.epoch,
+        signature: signed_files::sign(&signer.key, &signed_files::document_bytes(group_id, &wire)),
+    };
+
     let path = sync_file_path(&settings.folder_path, group_id, &doc.id);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    write_sync_file(&path, key_hex, doc).await
+    write_sync_file(&path, key_hex, &wire, &sig).await
+}
+
+/// Hand a document this Persona owns to another member (items.id=660 U4).
+/// `new_owner_member_id` must be an Active member of the group as this install
+/// has the roster. The document becomes the next version, owned by the new
+/// member, and the file is pushed signed by THIS Persona, the owner handing it
+/// over: that signature is what lets every other install accept the change.
+/// Refused up front when this group has no signing identity.
+pub async fn transfer_and_push_owner(
+    ctx: &GroupSyncCtx<'_>,
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+    document_id: &str,
+    new_owner_member_id: &str,
+) -> Result<(), GroupSyncError> {
+    let signer = load_signer(ctx, persona_id, group_id, key_hex).await?;
+    {
+        let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+        if new_owner_member_id == signer.member_id
+            || !group_member_store::is_active(&mut conn, new_owner_member_id).await?
+        {
+            return Err(GroupSyncError::Refused(
+                "the new owner must be another active member",
+            ));
+        }
+    }
+    group_store::transfer_document_owner(
+        persona_id,
+        group_id,
+        key_hex,
+        document_id,
+        new_owner_member_id,
+    )
+    .await?;
+    push_changed_owner(ctx, persona_id, group_id, key_hex, document_id).await;
+    Ok(())
+}
+
+/// The group's admin takes a document whose owner has been removed
+/// (items.id=660 U4). Only while the previous owner's row is Removed here, and
+/// only the pinned admin. The file is pushed signed by the admin, and other
+/// installs accept it on the same two conditions.
+pub async fn claim_document_as_admin(
+    ctx: &GroupSyncCtx<'_>,
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+    document_id: &str,
+) -> Result<(), GroupSyncError> {
+    let _signer = load_signer(ctx, persona_id, group_id, key_hex).await?;
+    {
+        let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+        if !group_member_store::is_admin_self(&mut conn).await? {
+            return Err(GroupSyncError::Refused("only the group's admin may claim"));
+        }
+        let doc = group_store::get_document_unchecked(persona_id, group_id, key_hex, document_id)
+            .await?
+            .ok_or(GroupSyncError::Refused("the document is not here"))?;
+        let owner = group_member_store::wire_id(&mut conn, &doc.owner_persona_id)
+            .await?
+            .ok_or(GroupSyncError::Refused("the owner has no member id"))?;
+        if !group_member_store::is_removed(&mut conn, &owner).await? {
+            return Err(GroupSyncError::Refused(
+                "the document's owner has not been removed",
+            ));
+        }
+    }
+    group_store::claim_document_owner(persona_id, group_id, key_hex, document_id).await?;
+    push_changed_owner(ctx, persona_id, group_id, key_hex, document_id).await;
+    Ok(())
+}
+
+/// Push a document whose owner just changed. Not push_if_owner: after a
+/// transfer this Persona is no longer the owner, and the file must still go
+/// out, signed by the one who changed it.
+async fn push_changed_owner(
+    ctx: &GroupSyncCtx<'_>,
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+    document_id: &str,
+) {
+    let doc = match group_store::get_document_unchecked(persona_id, group_id, key_hex, document_id)
+        .await
+    {
+        Ok(Some(d)) => d,
+        other => {
+            log::warn!("group_sync: could not re-fetch document {document_id} after an owner change: {other:?}");
+            return;
+        }
+    };
+    let result = push_document_inner(ctx, persona_id, group_id, key_hex, &doc).await;
+    let record = result
+        .as_ref()
+        .map(|_| ())
+        .map_err(std::string::ToString::to_string);
+    if let Err(e) = &record {
+        log::warn!(
+            "group_sync: owner-change push failed for group={group_id} document={document_id}: {e}"
+        );
+    }
+    if let Err(e) = settings_store::record_sync_result(
+        ctx,
+        persona_id,
+        group_id,
+        record.as_ref().map(|_| ()).map_err(|s| s.as_str()),
+    )
+    .await
+    {
+        log::warn!("group_sync: could not record owner-change push result: {e}");
+    }
 }
 
 /// Grant (or promote/demote) `grantee_persona_id`'s tier via
@@ -706,12 +975,62 @@ async fn push_permissions_inner(
         return Ok(());
     };
 
+    let versions =
+        group_store::get_document_versions(persona_id, group_id, key_hex, document_id).await?;
+    let Some((_, manifest_version)) = versions else {
+        return Err(GroupSyncError::Refused("the document is not here"));
+    };
+    if manifest_version == 0 {
+        // No grant or revoke was ever made, so there is no manifest to publish.
+        return Ok(());
+    }
+
+    let signer = load_signer(ctx, persona_id, group_id, key_hex).await?;
+    let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+    let doc = group_store::get_document_unchecked(persona_id, group_id, key_hex, document_id)
+        .await?
+        .ok_or(GroupSyncError::Refused("the document is not here"))?;
+    let owner_member_id = group_member_store::wire_id(&mut conn, &doc.owner_persona_id)
+        .await?
+        .ok_or(GroupSyncError::Refused("the owner has no member id"))?;
+    if owner_member_id != signer.member_id {
+        return Err(GroupSyncError::Refused(
+            "only the document's owner signs its permissions",
+        ));
+    }
+    let mut wire_grants = Vec::with_capacity(grants.len());
+    for g in grants {
+        let member_id = group_member_store::wire_id(&mut conn, &g.persona_id)
+            .await?
+            .ok_or(GroupSyncError::Refused("a grantee has no member id"))?;
+        wire_grants.push(WireGrant {
+            member_id,
+            tier: g.tier.clone(),
+            granted_at: g.granted_at.clone(),
+        });
+    }
+    drop(conn);
+    let manifest = WireManifest {
+        document_id: document_id.to_owned(),
+        version: manifest_version,
+        owner_member_id,
+        grants: wire_grants,
+    };
+    let sig = FileSignature {
+        signer_member_id: signer.member_id.clone(),
+        signer_epoch: signer.epoch,
+        signature: signed_files::sign(
+            &signer.key,
+            &signed_files::manifest_bytes(group_id, &manifest),
+        ),
+    };
+
     let path = permission_sync_file_path(&settings.folder_path, group_id, document_id);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    write_permissions_sync_file(&path, key_hex, grants).await
+    write_permissions_sync_file(&path, key_hex, &manifest, &sig).await
 }
 
 // ---------------------------------------------------------------------------
@@ -802,9 +1121,12 @@ pub async fn pull_if_newer(
                 // ({document_id}.qrsync) is logged, never the full path: the
                 // folder is a user-chosen location (items.id=661).
                 let file_name = path.file_name().unwrap_or_default();
-                log::warn!(
-                    "group_sync: skipping unreadable sync file {file_name:?} for \
-                     persona={persona_id} group={group_id}: {e}"
+                warn_once(
+                    format!("{persona_id}/{group_id}/doc/{file_name:?}/{e}"),
+                    &format!(
+                        "group_sync: skipping sync file {file_name:?} for \
+                         persona={persona_id} group={group_id}: {e}"
+                    ),
                 );
                 summary.skipped += 1;
             }
@@ -818,15 +1140,66 @@ pub async fn pull_if_newer(
     Ok(summary)
 }
 
+/// Log a refused or held file once per file name per process, not on every
+/// sweep (items.id=660 follow-up): the sweep runs on a timer and a planted file
+/// stays in the folder.
+pub(crate) fn warn_once(key: String, message: &str) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let first = seen.lock().map(|mut set| set.insert(key)).unwrap_or(true);
+    if first {
+        log::warn!("{message}");
+    }
+    first
+}
+
+/// The signer a file names, as this install pins it. An unknown signer is HELD
+/// (GroupSyncError::UnknownSigner). A removed signer counts only for a file
+/// signed before this install learned of the removal (`signed_at`, when the
+/// file has a time to compare) and never for a manifest (`signed_at` None).
+async fn pinned_signer_for(
+    conn: &mut sqlx::SqliteConnection,
+    sig: &FileSignature,
+    signed_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<group_member_store::PinnedSigner, GroupSyncError> {
+    let Some(signer) =
+        group_member_store::pinned_signer(conn, &sig.signer_member_id, sig.signer_epoch).await?
+    else {
+        return Err(GroupSyncError::UnknownSigner);
+    };
+    if signer.status == MemberStatus::Removed {
+        let before_removal = match (&signer.removed_at, signed_at) {
+            (Some(removed_at), Some(at)) => parse_instant(removed_at).is_some_and(|r| at < r),
+            _ => false,
+        };
+        if !before_removal {
+            return Err(GroupSyncError::Refused("its signer was removed"));
+        }
+    }
+    if signer.status == MemberStatus::Invited {
+        return Err(GroupSyncError::UnknownSigner);
+    }
+    Ok(signer)
+}
+
 /// Returns Ok(true) if the remote document was applied, Ok(false) if it was
-/// read successfully but skipped (own document, or not actually newer).
+/// read successfully but skipped (own document, or not a higher version).
+///
+/// items.id=660 (decisions.id=920, audit R42-3): a file is applied only when
+/// (1) it is a strictly higher version than the one pinned here, (2) its
+/// signer is a member this install has a key for (else HELD), (3) the
+/// signature verifies over the document id, version, owner and content, and
+/// (4) the signer may write it: the current owner, or for an owner change the
+/// current owner handing it over, or the admin taking the document of a
+/// removed owner.
 async fn apply_one_synced_file(
     persona_id: &str,
     group_id: &str,
     key_hex: &str,
     path: &std::path::Path,
 ) -> Result<bool, GroupSyncError> {
-    let remote = read_sync_file(path, key_hex).await?;
+    let (remote, sig) = read_sync_file(path, key_hex).await?;
 
     // items.id=657: the document inside must be the one the file is named
     // for, so one file can't overwrite another document.
@@ -847,12 +1220,16 @@ async fn apply_one_synced_file(
             "its last-changed time is in the future",
         ));
     }
-
-    // Never pull our own document back over ourselves -- we're the
-    // authoritative source for anything we own.
-    if remote.owner_persona_id == persona_id {
-        return Ok(false);
+    if remote.version == 0 {
+        return Err(GroupSyncError::Refused("it has no version"));
     }
+
+    let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+    let own = group_member_store::self_member(&mut conn).await?;
+    if own.is_none() {
+        return Err(GroupSyncError::NoIdentity);
+    }
+    let own_member = own.map(|(m, _)| m);
 
     // get_document_unchecked, not get_document: a document received via a
     // previous pull has no document_permissions row for this persona (see
@@ -861,29 +1238,71 @@ async fn apply_one_synced_file(
     // re-pull an update to, a document they don't own.
     let local =
         group_store::get_document_unchecked(persona_id, group_id, key_hex, &remote.id).await?;
-
-    // items.id=657: a sync file can't change who owns a document this
-    // install already has. Checked here rather than left to the store.
-    if let Some(existing) = &local {
-        if existing.owner_persona_id != remote.owner_persona_id {
-            return Err(GroupSyncError::Refused("it changes the document's owner"));
-        }
-    }
-
-    let should_apply = match &local {
-        None => true,
-        Some(existing) => match parse_instant(&existing.updated_at) {
-            Some(local_at) => remote_at > local_at,
-            // A local time this version can't read (written by hand or by
-            // a much older build): fall back to the old string order.
-            None => remote.updated_at.as_str() > existing.updated_at.as_str(),
-        },
+    let local_owner = match &local {
+        Some(doc) => Some(
+            group_member_store::wire_id(&mut conn, &doc.owner_persona_id)
+                .await?
+                .ok_or(GroupSyncError::Refused("the local owner has no member id"))?,
+        ),
+        None => None,
     };
 
-    if !should_apply {
+    // Never pull our own document back over ourselves -- we're the
+    // authoritative source for anything we own.
+    if own_member.as_deref() == Some(remote.owner_member_id.as_str())
+        && (local_owner.is_none() || local_owner == own_member)
+    {
         return Ok(false);
     }
 
+    // The version pin: only a strictly higher version is ever applied, so a
+    // replayed or rolled-back file changes nothing.
+    let pinned_version =
+        group_store::get_document_versions(persona_id, group_id, key_hex, &remote.id)
+            .await?
+            .map_or(0, |(v, _)| v);
+    if remote.version <= pinned_version {
+        return Ok(false);
+    }
+
+    let signer = pinned_signer_for(&mut conn, &sig, Some(remote_at)).await?;
+    let bytes = signed_files::document_bytes(group_id, &remote);
+    if !signed_files::verify(&signer.key, &bytes, &sig.signature) {
+        return Err(GroupSyncError::Refused("its signature does not verify"));
+    }
+
+    match &local_owner {
+        // A document this install has not seen is its owner's own.
+        None => {
+            if sig.signer_member_id != remote.owner_member_id {
+                return Err(GroupSyncError::Refused(
+                    "a new document must be signed by its owner",
+                ));
+            }
+        }
+        Some(current) if *current == remote.owner_member_id => {
+            if sig.signer_member_id != *current {
+                return Err(GroupSyncError::Refused(
+                    "it is not signed by the document's owner",
+                ));
+            }
+        }
+        // The owner changes. Either the current owner hands the document to a
+        // member, or the admin takes the document of an owner who was removed.
+        Some(current) => {
+            let handed_over = sig.signer_member_id == *current
+                && group_member_store::is_active(&mut conn, &remote.owner_member_id).await?;
+            let claimed = signer.is_admin
+                && sig.signer_member_id == remote.owner_member_id
+                && group_member_store::is_removed(&mut conn, current).await?;
+            if !(handed_over || claimed) {
+                return Err(GroupSyncError::Refused("it changes the document's owner"));
+            }
+        }
+    }
+
+    let owner_local = group_member_store::local_id(&mut conn, &remote.owner_member_id).await?;
+    drop(conn);
     group_store::apply_synced_document(
         persona_id,
         group_id,
@@ -892,10 +1311,11 @@ async fn apply_one_synced_file(
             document_id: &remote.id,
             title: &remote.title,
             content: &remote.content,
-            owner_persona_id: &remote.owner_persona_id,
+            owner_persona_id: &owner_local,
             created_at: &remote.created_at,
             updated_at: &remote.updated_at,
             extra_metadata: &remote.extra_metadata,
+            version: remote.version,
         },
     )
     .await?;
@@ -972,9 +1392,12 @@ pub async fn pull_permissions_if_newer(
             Err(e) => {
                 // File name only, never the full path (items.id=661).
                 let file_name = path.file_name().unwrap_or_default();
-                log::warn!(
-                    "group_sync: skipping unreadable permissions sync file {file_name:?} for \
-                     persona={persona_id} group={group_id}: {e}"
+                warn_once(
+                    format!("{persona_id}/{group_id}/perm/{file_name:?}/{e}"),
+                    &format!(
+                        "group_sync: skipping permissions sync file {file_name:?} for \
+                         persona={persona_id} group={group_id}: {e}"
+                    ),
                 );
                 summary.skipped += 1;
             }
@@ -989,18 +1412,21 @@ pub async fn pull_permissions_if_newer(
 }
 
 /// Returns Ok(true) if the pulled manifest was applied, Ok(false) if it was
-/// read successfully but skipped (own document, document not synced
-/// locally yet, or manifest unchanged from what's already here).
+/// read successfully but skipped (own document, document not synced locally
+/// yet, or not a higher manifest version).
+///
+/// items.id=660 (decisions.id=920 and 1000, audit R42-3, L-25, L-27): the
+/// manifest is signed over its own document id, version, owner and grants,
+/// and is valid only if it is signed by the document's CURRENT owner as this
+/// install has it. Grants name members, never Personas.
 async fn apply_one_synced_permissions_file(
     persona_id: &str,
     group_id: &str,
     key_hex: &str,
     path: &std::path::Path,
 ) -> Result<bool, GroupSyncError> {
-    // document_id comes from the filename, not from manifest row content --
-    // an all-revoked manifest has zero rows, so row content alone can't
-    // always recover which document it belongs to (see write_permissions_
-    // sync_file's own comment).
+    // document_id comes from the filename, and the manifest must name the same
+    // one inside its signed bytes (see write_permissions_sync_file).
     let Some(document_id) = path.file_stem().and_then(std::ffi::OsStr::to_str) else {
         return Ok(false);
     };
@@ -1017,53 +1443,73 @@ async fn apply_one_synced_permissions_file(
         return Ok(false);
     };
 
+    let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+    let Some((own_member, _)) = group_member_store::self_member(&mut conn).await? else {
+        return Err(GroupSyncError::NoIdentity);
+    };
+    let local_owner = group_member_store::wire_id(&mut conn, &local_doc.owner_persona_id)
+        .await?
+        .ok_or(GroupSyncError::Refused("the local owner has no member id"))?;
+
     // Never apply our own document's permissions manifest back over
     // ourselves -- mirrors apply_one_synced_file's identical guard for
     // content.
-    if local_doc.owner_persona_id == persona_id {
+    if local_owner == own_member {
         return Ok(false);
     }
 
-    let remote_grants = read_permissions_sync_file(path, key_hex).await?;
-    let local_grants =
-        group_store::list_permissions_for_document(persona_id, group_id, key_hex, document_id)
-            .await?;
-
-    if same_grant_set(&remote_grants, &local_grants) {
+    let (manifest, sig) = read_permissions_sync_file(path, key_hex).await?;
+    if manifest.document_id != document_id {
+        return Err(GroupSyncError::Refused(
+            "the manifest inside is for another document",
+        ));
+    }
+    if manifest.version == 0 {
+        return Err(GroupSyncError::Refused("it has no version"));
+    }
+    let pinned_version =
+        group_store::get_document_versions(persona_id, group_id, key_hex, document_id)
+            .await?
+            .map_or(0, |(_, p)| p);
+    if manifest.version <= pinned_version {
         return Ok(false);
     }
+
+    let signer = pinned_signer_for(&mut conn, &sig, None).await?;
+    if !signed_files::verify(
+        &signer.key,
+        &signed_files::manifest_bytes(group_id, &manifest),
+        &sig.signature,
+    ) {
+        return Err(GroupSyncError::Refused("its signature does not verify"));
+    }
+    if sig.signer_member_id != local_owner || manifest.owner_member_id != local_owner {
+        return Err(GroupSyncError::Refused(
+            "a manifest must be signed by the document's current owner",
+        ));
+    }
+
+    let mut grants = Vec::with_capacity(manifest.grants.len());
+    for g in &manifest.grants {
+        grants.push(PermissionGrant {
+            persona_id: group_member_store::local_id(&mut conn, &g.member_id).await?,
+            tier: g.tier.clone(),
+            granted_at: g.granted_at.clone(),
+        });
+    }
+    drop(conn);
 
     group_store::apply_synced_permissions(
         persona_id,
         group_id,
         key_hex,
         document_id,
-        &remote_grants,
+        &grants,
+        manifest.version,
     )
     .await?;
 
     Ok(true)
-}
-
-/// (persona_id, tier) set equality, order-independent -- document_id isn't
-/// compared since both sides are already scoped to the same document_id by
-/// the caller, and granted_at isn't compared since it's not access-control-
-/// relevant (require_read_access_conn/require_write_access_conn only ever
-/// check tier, never granted_at) -- an owner re-granting the same tier
-/// bumps granted_at without changing what access anyone actually has, and
-/// treating that as "changed" would cause a needless reapply every sweep
-/// until the next real tier change.
-fn same_grant_set(a: &[PermissionGrant], b: &[PermissionGrant]) -> bool {
-    use std::collections::BTreeSet;
-
-    let to_set = |grants: &[PermissionGrant]| -> BTreeSet<(String, String)> {
-        grants
-            .iter()
-            .map(|g| (g.persona_id.clone(), g.tier.clone()))
-            .collect()
-    };
-
-    to_set(a) == to_set(b)
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,6 +1555,15 @@ mod tests {
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        // items.id=660: signed files need each Persona's member identity and
+        // the others' keys pinned (alice is the admin).
+        crate::group_sync::engine_test_support::seed_group(
+            &CTX,
+            "group-1",
+            KEY_HEX,
+            &["alice", "bob", "carol"],
+        )
+        .await;
 
         TestEnv {
             _tempdir: tempdir,
@@ -1184,7 +1639,10 @@ mod tests {
             .unwrap()
             .expect("bob must now have a local copy of alice's pushed document");
         assert_eq!(after.content, "original content");
-        assert_eq!(after.owner_persona_id, "alice");
+        assert_eq!(
+            after.owner_persona_id,
+            crate::group_sync::engine_test_support::member_id_for("alice")
+        );
     }
 
     #[tokio::test]
@@ -1662,41 +2120,5 @@ mod tests {
                 .len(),
             1
         );
-    }
-
-    #[test]
-    fn same_grant_set_ignores_order_and_granted_at() {
-        let a = vec![
-            PermissionGrant {
-                persona_id: "bob".to_owned(),
-                tier: "write".to_owned(),
-                granted_at: "2026-01-01T00:00:00Z".to_owned(),
-            },
-            PermissionGrant {
-                persona_id: "carol".to_owned(),
-                tier: "read_only".to_owned(),
-                granted_at: "2026-01-02T00:00:00Z".to_owned(),
-            },
-        ];
-        let b = vec![
-            PermissionGrant {
-                persona_id: "carol".to_owned(),
-                tier: "read_only".to_owned(),
-                granted_at: "2099-12-31T00:00:00Z".to_owned(),
-            },
-            PermissionGrant {
-                persona_id: "bob".to_owned(),
-                tier: "write".to_owned(),
-                granted_at: "2026-01-01T00:00:00Z".to_owned(),
-            },
-        ];
-        assert!(same_grant_set(&a, &b));
-
-        let c = vec![PermissionGrant {
-            persona_id: "bob".to_owned(),
-            tier: "read_only".to_owned(),
-            granted_at: "2026-01-01T00:00:00Z".to_owned(),
-        }];
-        assert!(!same_grant_set(&a, &c));
     }
 }
