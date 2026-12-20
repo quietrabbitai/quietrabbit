@@ -567,3 +567,408 @@ async fn a_listed_member_does_not_write_a_join_statement_again() {
     assert!(!s.join_published, "{s:?}");
     assert!(!path.exists());
 }
+
+// --- key successors (items.id=659 step 6) -----------------------------------
+
+/// `persona` changes its key: epoch 1 to `new_epoch`, the statement signed by
+/// the old key, applied to its own group.db.
+async fn change_key(persona: &str, new_epoch: u64) -> group_member_store::SuccessorOutcome {
+    let mut c = group_store::open_group_db(persona, G, KEY_HEX)
+        .await
+        .unwrap();
+    group_member_store::record_own_successor(
+        &mut c,
+        G,
+        &member_id_for(persona),
+        1,
+        &signing_key_for(&CTX, G, persona, 1),
+        new_epoch,
+        &signing_key_for(&CTX, G, persona, new_epoch),
+        "2026-12-22T00:00:00+00:00",
+    )
+    .await
+    .unwrap()
+}
+
+fn key_at(ms: &[group_member_store::Member], persona: &str, epoch: u64) -> Option<[u8; 32]> {
+    ms.iter()
+        .find(|m| m.member_id == member_id_for(persona) && m.key_epoch == epoch)
+        .and_then(|m| m.signing_public_key)
+}
+
+#[tokio::test]
+async fn a_members_new_key_reaches_the_admin_and_the_others() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    sweep("bob").await;
+    sweep("carol").await;
+    let g = generation("alice").await;
+    assert_eq!(
+        change_key("bob", 2).await,
+        group_member_store::SuccessorOutcome::Pinned
+    );
+    // Bob's own sweep writes the statement.
+    assert_eq!(sweep("bob").await.successors_published, 1);
+    assert_eq!(sweep("bob").await.successors_published, 0, "once");
+    // The admin pins it and signs a roster that carries the new key.
+    let s = sweep("alice").await;
+    assert_eq!(s.successors_applied, 1, "{s:?}");
+    assert!(s.roster_published);
+    let new_key = signing_key_for(&CTX, G, "bob", 2)
+        .verifying_key()
+        .to_bytes();
+    assert_eq!(key_at(&members("alice").await, "bob", 2), Some(new_key));
+    assert_eq!(generation("alice").await, g + 1);
+    // Carol learns it from the statement, and the roster agrees with it.
+    let s = sweep("carol").await;
+    assert_eq!(s.successors_applied, 1, "{s:?}");
+    assert!(s.roster_applied, "{s:?}");
+    assert_eq!(key_at(&members("carol").await, "bob", 2), Some(new_key));
+    // The old key stays pinned for the files it already signed.
+    assert!(key_at(&members("carol").await, "bob", 1).is_some());
+    // A second sweep changes nothing.
+    assert_eq!(sweep("carol").await.successors_applied, 0);
+}
+
+#[tokio::test]
+async fn a_statement_not_signed_by_the_pinned_old_key_is_not_applied() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let mut a = group_store::open_group_db("alice", G, KEY_HEX)
+        .await
+        .unwrap();
+    let new = signing_key_for(&CTX, G, "bob", 2);
+    let stmt = SuccessorStatement {
+        group_id: G.into(),
+        member_id: member_id_for("bob"),
+        old_epoch: 1,
+        new_epoch: 2,
+        new_public_key: new.verifying_key().to_bytes(),
+    };
+    let now = "2026-12-22T00:00:00+00:00";
+    // Signed by Carol's key, by the new key itself, and for an epoch nobody pins.
+    for signer in [
+        signing_key_for(&CTX, G, "carol", 1),
+        signing_key_for(&CTX, G, "bob", 2),
+    ] {
+        let sig = group_signing::sign_successor(&stmt, &signer).unwrap();
+        let r = group_member_store::apply_successor(&mut a, G, &stmt, &sig, now).await;
+        assert!(r.is_err(), "{r:?}");
+    }
+    let mut far = stmt.clone();
+    far.old_epoch = 5;
+    far.new_epoch = 6;
+    let sig = group_signing::sign_successor(&far, &signing_key_for(&CTX, G, "bob", 1)).unwrap();
+    assert!(
+        group_member_store::apply_successor(&mut a, G, &far, &sig, now)
+            .await
+            .is_err()
+    );
+    // Another group's statement.
+    let mut other = stmt.clone();
+    other.group_id = "other".into();
+    let sig = group_signing::sign_successor(&other, &signing_key_for(&CTX, G, "bob", 1)).unwrap();
+    assert!(matches!(
+        group_member_store::apply_successor(&mut a, G, &other, &sig, now).await,
+        Err(MemberStoreError::WrongGroup)
+    ));
+    drop(a);
+    assert_eq!(key_at(&members("alice").await, "bob", 2), None);
+}
+
+#[tokio::test]
+async fn a_removed_member_has_no_successor() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let mut a = group_store::open_group_db("alice", G, KEY_HEX)
+        .await
+        .unwrap();
+    group_member_store::mark_departed(&mut a, G, &member_id_for("bob"), "t", None)
+        .await
+        .unwrap();
+    let new = signing_key_for(&CTX, G, "bob", 2);
+    let stmt = SuccessorStatement {
+        group_id: G.into(),
+        member_id: member_id_for("bob"),
+        old_epoch: 1,
+        new_epoch: 2,
+        new_public_key: new.verifying_key().to_bytes(),
+    };
+    let sig = group_signing::sign_successor(&stmt, &signing_key_for(&CTX, G, "bob", 1)).unwrap();
+    let r = group_member_store::apply_successor(&mut a, G, &stmt, &sig, "t").await;
+    assert!(matches!(r, Err(MemberStoreError::Refused(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn two_statements_for_one_old_key_leave_neither_new_key_trusted() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let mut a = group_store::open_group_db("alice", G, KEY_HEX)
+        .await
+        .unwrap();
+    let old = signing_key_for(&CTX, G, "bob", 1);
+    let make = |epoch: u64, who: &str| {
+        let new = signing_key_for(&CTX, G, who, epoch);
+        let stmt = SuccessorStatement {
+            group_id: G.into(),
+            member_id: member_id_for("bob"),
+            old_epoch: 1,
+            new_epoch: 2,
+            new_public_key: new.verifying_key().to_bytes(),
+        };
+        let sig = group_signing::sign_successor(&stmt, &old).unwrap();
+        (stmt, sig)
+    };
+    let (honest, honest_sig) = make(2, "bob");
+    let (rival, rival_sig) = make(2, "mallory");
+    let now = "2026-12-22T00:00:00+00:00";
+    assert_eq!(
+        group_member_store::apply_successor(&mut a, G, &honest, &honest_sig, now)
+            .await
+            .unwrap(),
+        group_member_store::SuccessorOutcome::Pinned
+    );
+    assert_eq!(
+        group_member_store::apply_successor(&mut a, G, &rival, &rival_sig, now)
+            .await
+            .unwrap(),
+        group_member_store::SuccessorOutcome::Conflict
+    );
+    // Repeating either does not clear it.
+    assert_eq!(
+        group_member_store::apply_successor(&mut a, G, &honest, &honest_sig, now)
+            .await
+            .unwrap(),
+        group_member_store::SuccessorOutcome::Conflict
+    );
+    let stored = group_member_store::list_successors(&mut a, G)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|s| s.conflict));
+    let bob = member_id_for("bob");
+    assert!(
+        group_member_store::pinned_signer(&mut a, &bob, 2)
+            .await
+            .unwrap()
+            .is_none(),
+        "no new key is trusted"
+    );
+    assert_eq!(
+        group_member_store::pinned_key(&mut a, &member_id_for("bob"), 2)
+            .await
+            .unwrap(),
+        None
+    );
+    // The old key still stands for what it already signed, and the roster this
+    // install signs does not carry either new key.
+    assert!(
+        group_member_store::pinned_key(&mut a, &member_id_for("bob"), 1)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let roster = group_member_store::current_roster(&mut a, G)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!roster
+        .entries
+        .iter()
+        .any(|e| e.member_id == member_id_for("bob") && e.key_epoch == 2));
+}
+
+#[tokio::test]
+async fn a_conflict_is_reached_from_the_folder_in_either_order_and_said_once() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    sweep("carol").await;
+    let old = signing_key_for(&CTX, G, "bob", 1);
+    for who in ["bob", "mallory"] {
+        let new = signing_key_for(&CTX, G, who, 2);
+        let stmt = SuccessorStatement {
+            group_id: G.into(),
+            member_id: member_id_for("bob"),
+            old_epoch: 1,
+            new_epoch: 2,
+            new_public_key: new.verifying_key().to_bytes(),
+        };
+        let sig = group_signing::sign_successor(&stmt, &old).unwrap();
+        write_successor_file(
+            &successor_path(env.folder(), G, &stmt),
+            KEY_HEX,
+            &stmt,
+            &sig,
+        )
+        .await
+        .unwrap();
+    }
+    let s = sweep("carol").await;
+    assert!(s.conflicts >= 1, "{s:?}");
+    assert_eq!(key_at(&members("carol").await, "bob", 2), None);
+    // The admin lands in the same place whatever it read first.
+    sweep("alice").await;
+    assert_eq!(key_at(&members("alice").await, "bob", 2), None);
+    // And a file signed by either new key is now an unknown signer.
+    let pinned = group_member_store::pinned_signer(
+        &mut group_store::open_group_db("carol", G, KEY_HEX)
+            .await
+            .unwrap(),
+        &member_id_for("bob"),
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(pinned.is_none());
+}
+
+#[tokio::test]
+async fn the_admins_new_key_re_signs_the_roster_and_members_follow() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    assert!(sweep("bob").await.roster_applied);
+    let g = generation("alice").await;
+    assert_eq!(
+        change_key("alice", 2).await,
+        group_member_store::SuccessorOutcome::Pinned
+    );
+    // The roster is at the next generation and names the new admin epoch.
+    assert_eq!(generation("alice").await, g + 1);
+    let mut a = group_store::open_group_db("alice", G, KEY_HEX)
+        .await
+        .unwrap();
+    let state = group_member_store::roster_state(&mut a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.admin_epoch, 2);
+    let roster = group_member_store::current_roster(&mut a, G)
+        .await
+        .unwrap()
+        .unwrap();
+    group_signing::verify_roster(
+        &roster,
+        &state.signature,
+        &signing_key_for(&CTX, G, "alice", 2)
+            .verifying_key()
+            .to_bytes(),
+    )
+    .expect("signed by the new admin key");
+    drop(a);
+    // Alice's sweep publishes both the statement and the roster.
+    let s = sweep("alice").await;
+    assert_eq!(s.successors_published, 1, "{s:?}");
+    assert!(s.roster_published, "{s:?}");
+    // Bob takes the statement first, then the roster that only it makes verifiable.
+    let s = sweep("bob").await;
+    assert_eq!(s.successors_applied, 1, "{s:?}");
+    assert!(s.roster_applied, "{s:?}");
+    assert_eq!(generation("bob").await, g + 1);
+    let mut b = group_store::open_group_db("bob", G, KEY_HEX).await.unwrap();
+    assert_eq!(
+        group_member_store::roster_state(&mut b)
+            .await
+            .unwrap()
+            .unwrap()
+            .admin_epoch,
+        2
+    );
+    // The admin keeps working at the new epoch: a join is applied and signed by it.
+    let signer = load_signer_for("alice").await;
+    assert_eq!(signer, 2);
+}
+
+async fn load_signer_for(persona: &str) -> u64 {
+    crate::group_sync::engine::load_signer(&CTX, persona, G, KEY_HEX)
+        .await
+        .map(|s| s.epoch)
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn a_roster_at_a_new_admin_epoch_waits_for_the_statement() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    change_key("alice", 2).await;
+    sweep("alice").await;
+    // Carol has the roster file but not the statement.
+    let stmt_file = std::fs::read_dir(
+        env.shared
+            .path()
+            .join("quietrabbit/groups")
+            .join(G)
+            .join("members"),
+    )
+    .unwrap()
+    .filter_map(Result::ok)
+    .find(|e| e.file_name().to_string_lossy().starts_with("successor-"))
+    .unwrap()
+    .path();
+    let kept = std::fs::read(&stmt_file).unwrap();
+    std::fs::remove_file(&stmt_file).unwrap();
+    let s = sweep("carol").await;
+    assert!(!s.roster_applied, "{s:?}");
+    assert_eq!(generation("carol").await, 1);
+    // Once the statement is there, the same roster applies.
+    std::fs::write(&stmt_file, kept).unwrap();
+    let s = sweep("carol").await;
+    assert!(s.roster_applied, "{s:?}");
+    assert_eq!(generation("carol").await, generation("alice").await);
+}
+
+#[tokio::test]
+async fn a_statement_whose_new_epoch_is_already_pinned_to_another_key_is_a_conflict() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let mut a = group_store::open_group_db("alice", G, KEY_HEX)
+        .await
+        .unwrap();
+    // Something already pinned a different key for Bob at epoch 2.
+    sqlx::query(
+        "INSERT INTO group_members
+         (member_id, key_epoch, signing_public_key, status, added_by_member_id,
+          is_admin, first_seen_at)
+         VALUES (?, 2, ?, 'active', 'x', 0, 't')",
+    )
+    .bind(member_id_for("bob"))
+    .bind(vec![7u8; 32])
+    .execute(&mut a)
+    .await
+    .unwrap();
+    let new = signing_key_for(&CTX, G, "bob", 2);
+    let stmt = SuccessorStatement {
+        group_id: G.into(),
+        member_id: member_id_for("bob"),
+        old_epoch: 1,
+        new_epoch: 2,
+        new_public_key: new.verifying_key().to_bytes(),
+    };
+    let sig = group_signing::sign_successor(&stmt, &signing_key_for(&CTX, G, "bob", 1)).unwrap();
+    assert_eq!(
+        group_member_store::apply_successor(&mut a, G, &stmt, &sig, "t")
+            .await
+            .unwrap(),
+        group_member_store::SuccessorOutcome::Conflict
+    );
+}
+
+#[tokio::test]
+async fn a_statement_filed_under_another_name_is_not_applied() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let new = signing_key_for(&CTX, G, "bob", 2);
+    let stmt = SuccessorStatement {
+        group_id: G.into(),
+        member_id: member_id_for("bob"),
+        old_epoch: 1,
+        new_epoch: 2,
+        new_public_key: new.verifying_key().to_bytes(),
+    };
+    let sig = group_signing::sign_successor(&stmt, &signing_key_for(&CTX, G, "bob", 1)).unwrap();
+    let wrong = members_dir(env.folder(), G).join("successor-not-its-name.qrsync");
+    write_successor_file(&wrong, KEY_HEX, &stmt, &sig)
+        .await
+        .unwrap();
+    assert_eq!(sweep("alice").await.successors_applied, 0);
+    assert_eq!(key_at(&members("alice").await, "bob", 2), None);
+}

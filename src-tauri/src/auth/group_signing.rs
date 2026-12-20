@@ -48,6 +48,9 @@ const ROSTER_DOMAIN: &[u8] = b"QuietRabbit-v1|group-roster|";
 /// The first bytes of every signed join statement (items.id=659 step 5).
 const JOIN_DOMAIN: &[u8] = b"QuietRabbit-v1|group-join|";
 
+/// The first bytes of every signed key successor statement (items.id=659 step 6).
+const SUCCESSOR_DOMAIN: &[u8] = b"QuietRabbit-v1|group-successor|";
+
 /// The fingerprint domain of a group member's signing key.
 pub const MEMBER_FINGERPRINT_DOMAIN: &str = "group-member-fingerprint";
 
@@ -288,6 +291,55 @@ pub fn sign_join(stmt: &JoinStatement, key: &SigningKey) -> Result<[u8; 64], Sig
 /// sender holds that key). Strict verification.
 pub fn verify_join(stmt: &JoinStatement, signature: &[u8; 64]) -> Result<(), SigningError> {
     let key = VerifyingKey::from_bytes(&stmt.public_key).map_err(|_| SigningError::BadPublicKey)?;
+    key.verify_strict(&stmt.canonical_bytes()?, &Signature::from_bytes(signature))
+        .map_err(|_| SigningError::BadSignature)
+}
+
+/// A member's statement that its signing key for `old_epoch` is succeeded by
+/// `new_public_key` at `new_epoch` (a password change or recovery rotates the
+/// data key, so the key derived from it changes, items.id=659 step 6). It is
+/// signed by the OLD key, and a reader checks it against the key it already
+/// pins for (member, old_epoch), never a key the statement carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuccessorStatement {
+    pub group_id: String,
+    pub member_id: String,
+    pub old_epoch: u64,
+    pub new_epoch: u64,
+    pub new_public_key: [u8; 32],
+}
+
+impl SuccessorStatement {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, SigningError> {
+        if self.new_epoch <= self.old_epoch {
+            return Err(SigningError::BadRoster);
+        }
+        let mut out = SUCCESSOR_DOMAIN.to_vec();
+        push_str(&mut out, &self.group_id)?;
+        push_str(&mut out, &self.member_id)?;
+        out.extend_from_slice(&self.old_epoch.to_be_bytes());
+        out.extend_from_slice(&self.new_epoch.to_be_bytes());
+        out.extend_from_slice(&self.new_public_key);
+        Ok(out)
+    }
+}
+
+pub fn sign_successor(
+    stmt: &SuccessorStatement,
+    old_key: &SigningKey,
+) -> Result<[u8; 64], SigningError> {
+    Ok(old_key.sign(&stmt.canonical_bytes()?).to_bytes())
+}
+
+/// Checked against `pinned_old_public_key`, the key the reader already holds.
+pub fn verify_successor(
+    stmt: &SuccessorStatement,
+    signature: &[u8; 64],
+    pinned_old_public_key: &[u8; 32],
+) -> Result<(), SigningError> {
+    let key =
+        VerifyingKey::from_bytes(pinned_old_public_key).map_err(|_| SigningError::BadPublicKey)?;
+    VerifyingKey::from_bytes(&stmt.new_public_key).map_err(|_| SigningError::BadPublicKey)?;
     key.verify_strict(&stmt.canonical_bytes()?, &Signature::from_bytes(signature))
         .map_err(|_| SigningError::BadSignature)
 }
@@ -677,5 +729,42 @@ mod tests {
         assert!(sign_join(&stmt, &wrong).is_err());
         // A roster signature is not a join signature.
         assert!(!stmt.canonical_bytes().unwrap().starts_with(ROSTER_DOMAIN));
+    }
+
+    #[test]
+    fn a_successor_statement_verifies_only_against_the_old_key_as_signed() {
+        let old = signing_key(&[1u8; 32], "g", "p", "u", 1).unwrap();
+        let new = signing_key(&[2u8; 32], "g", "p", "u", 2).unwrap();
+        let stmt = SuccessorStatement {
+            group_id: "g".into(),
+            member_id: new_member_id().unwrap(),
+            old_epoch: 1,
+            new_epoch: 2,
+            new_public_key: new.verifying_key().to_bytes(),
+        };
+        let sig = sign_successor(&stmt, &old).unwrap();
+        let old_pub = old.verifying_key().to_bytes();
+        assert!(verify_successor(&stmt, &sig, &old_pub).is_ok());
+        // Signed by the NEW key: not a successor (it proves nothing about the old one).
+        let by_new = sign_successor(&stmt, &new).unwrap();
+        assert!(verify_successor(&stmt, &by_new, &old_pub).is_err());
+        for edit in [
+            |s: &mut SuccessorStatement| s.group_id = "h".into(),
+            |s: &mut SuccessorStatement| s.member_id = "a".repeat(32),
+            |s: &mut SuccessorStatement| s.old_epoch = 0,
+            |s: &mut SuccessorStatement| s.new_epoch = 3,
+            |s: &mut SuccessorStatement| s.new_public_key = [5u8; 32],
+        ] {
+            let mut other = stmt.clone();
+            edit(&mut other);
+            assert!(verify_successor(&other, &sig, &old_pub).is_err());
+        }
+        // The epoch must go up.
+        let mut back = stmt.clone();
+        back.new_epoch = 1;
+        assert!(sign_successor(&back, &old).is_err());
+        // Not a roster or join signature.
+        assert!(!stmt.canonical_bytes().unwrap().starts_with(ROSTER_DOMAIN));
+        assert!(!stmt.canonical_bytes().unwrap().starts_with(JOIN_DOMAIN));
     }
 }

@@ -373,6 +373,38 @@ pub fn db_key_for(
     Ok(subkeys::encode_hex(key.as_ref()))
 }
 
+/// The (group id, group key hex) pairs in the personal.db at `path`, read under
+/// `key_hex`. For the group key successor step at the end of a rotation, which
+/// runs while the store openers refuse the account (items.id=659 step 6): it
+/// reads, never creates a file (a database set aside or missing stays so). A database with no group_keys table has none.
+pub async fn read_group_keys(
+    path: &Path,
+    key_hex: &str,
+) -> Result<Vec<(String, String)>, RekeyError> {
+    let failed = |detail: String| RekeyError::Unreadable(detail);
+    let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)
+        .map_err(|e| failed(e.to_string()))?
+        .create_if_missing(false)
+        .connect()
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE name = 'group_keys'")
+            .fetch_optional(&mut conn)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+    let rows = if exists.is_some() {
+        sqlx::query_as("SELECT group_id, group_key_hex FROM group_keys ORDER BY group_id")
+            .fetch_all(&mut conn)
+            .await
+            .map_err(|e| failed(e.to_string()))?
+    } else {
+        Vec::new()
+    };
+    let _ = conn.close().await;
+    Ok(rows)
+}
+
 /// Delete the OWNER rows of persona_share_sync_settings for `personas` in the
 /// integration_keys.db at `path`, and clear the RECIPIENT rows'
 /// last_synced_at, so the next pull takes the sharer's copy again and refills

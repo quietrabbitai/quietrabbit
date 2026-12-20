@@ -100,6 +100,41 @@ pull). Two file kinds in `groups/<group>/members/`: `roster.qrsync` (the admin's
 - **`accept_invitation`** opens the invitee's group.db and runs the "different roster already pinned" check BEFORE the
   group key reaches the registry or personal.db, so a refused invitation leaves neither behind.
 
+### Key successors (items.id=659 step 6)
+
+A password change, a restore or a new recovery phrase rotates the data key, and every per-group signing key is
+derived from it with the key epoch, so every group key of the account changes. `group_signing::SuccessorStatement`
+`(group id, member id, old epoch, new epoch, new key)` is signed by the OLD key (own domain tag) and checked against the
+key the reader already pins for (member, old epoch), never one it carries. The new epoch must be higher. Only an
+active member has a successor.
+
+- **Making one.** The old key can be derived only while the old data key is in memory, so
+  `auth/group_key_successor.rs::after_epoch_change` runs from `key_rotation::complete` (a fresh rotation and a resumed
+  one), for every Persona of the account and every group in its personal.db. The store openers refuse the account while
+  it rotates, so personal.db is read directly (`key_rotation_io::read_group_keys`, read only). A group whose own pinned
+  key is not the one the old data key derives, or with no member identity (pre-659), is skipped and logged: a group never
+  fails the rotation. The statement is applied locally at once (`record_own_successor`).
+- **Applying one** (`group_member_store::apply_successor`): the new key is pinned active at the new epoch, copying the
+  old row's standing (admin flag, local Persona, who added them). The old key stays pinned for what it signed.
+- **Conflict.** A different statement for the same old key, or a new epoch already pinned to another key, marks every
+  statement for that old key `conflict` (group_key_successors.conflict). No side is picked, because a stolen old key can
+  always sign a rival. `NOT_CONFLICTED` leaves a conflicted key out of `list_members` and `pinned_key`, so its files are
+  HELD like an unknown signer's, the roster this install signs does not carry it, and it is never chosen as this
+  install's own signing key. Said once per member per process. Nothing resolves it: a person removes the member and
+  invites them again under a new member id (step 8 shows the fingerprints).
+- **The admin's own change** (`record_own_successor` when the member is the admin at the roster's admin epoch): the
+  roster's `admin_epoch` moves to the new epoch and the roster is re-signed with the NEW key at generation + 1.
+  `send_invitation` then passes its pinned-admin-epoch check at the new epoch (and not at the old one), and an invitation
+  carries a roster the invitee verifies against the new admin entry. `apply_roster` now carries `admin_epoch` too.
+- **Carriage** (`roster_sync.rs`): statements are `members/successor-<member>-<old>-<new>-<key tag>.qrsync` files. A
+  sweep applies every statement BEFORE the roster and the joins, so a roster signed at a new admin epoch verifies once its
+  statement is pinned, and waits (not applied, retried) until then. A member publishes its own statements once. When the
+  admin pins another member's new key it re-signs the roster at the next generation, so the roster carries it too.
+
+Limits: a member whose group was skipped at rotation (see above), or whose install was down for the whole rotation, has
+no statement and is held until removed and invited again. A key change on an install that never ran the sweep is seen by
+others only after it does. Two statements that conflict are never merged.
+
 ### A group made before signed rosters (no admin row)
 
 Such a group.db has documents and no `group_self`, no roster and no admin row. It is NOT migrated and never gets one.
@@ -112,8 +147,7 @@ Only development installs have such groups: no release has carried groups.
 
 - Invitations and rotations are checked as `.claude/rules/auth.md` says. Two rotations at one generation do not merge.
 - A non-admin's key reaches another install only after the admin's install has run a sweep and published the roster,
-  and the other install has pulled it. Until then their files are HELD (retried every sweep, never lost). Step 6 (key
-  successors) must land before items.id=407 or any release build.
+  and the other install has pulled it. Until then their files are HELD (retried every sweep, never lost). The remaining items.id=659 steps (step 8, the fingerprint check) must land before items.id=407 or any release build.
 - A removal names the departing member only when the admin's roster can: `departing_member_id` is None for an invited
   member who has not joined. Their later join statement is then applied as usual, and a removed Persona that never
   joined is simply not in the roster.

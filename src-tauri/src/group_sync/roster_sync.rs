@@ -30,13 +30,15 @@
 
 use sqlx::Row;
 
-use crate::auth::group_signing::{self, JoinStatement, Roster, RosterEntry, RosterStatus};
+use crate::auth::group_signing::{
+    self, JoinStatement, Roster, RosterEntry, RosterStatus, SuccessorStatement,
+};
 use crate::group_sync::engine::{
     finish_staging_file, load_signer, open_pulled_file, open_staging_file, warn_once,
     GroupSyncError,
 };
 use crate::group_sync::settings_store::{self, GroupSyncCtx};
-use crate::persistence::group_member_store::{self, JoinOutcome, RosterOutcome};
+use crate::persistence::group_member_store::{self, JoinOutcome, RosterOutcome, SuccessorOutcome};
 use crate::persistence::group_store;
 
 fn members_dir(folder_path: &str, group_id: &str) -> std::path::PathBuf {
@@ -65,6 +67,12 @@ pub struct MembersSummary {
     pub roster_published: bool,
     /// This member wrote its own join statement this sweep.
     pub join_published: bool,
+    /// Successor statements applied this sweep (a member's new key pinned).
+    pub successors_applied: usize,
+    /// Successor statements this install wrote this sweep (its own).
+    pub successors_published: usize,
+    /// Statements that conflict with another for the same old key.
+    pub conflicts: usize,
 }
 
 // --- files -------------------------------------------------------------------
@@ -254,6 +262,173 @@ async fn read_join_file(
     ))
 }
 
+fn successor_path(folder_path: &str, group_id: &str, s: &SuccessorStatement) -> std::path::PathBuf {
+    let tag: String = s.new_public_key[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    members_dir(folder_path, group_id).join(format!(
+        "successor-{}-{}-{}-{tag}.qrsync",
+        s.member_id, s.old_epoch, s.new_epoch
+    ))
+}
+
+async fn write_successor_file(
+    path: &std::path::Path,
+    key_hex: &str,
+    stmt: &SuccessorStatement,
+    signature: &[u8; 64],
+) -> Result<(), GroupSyncError> {
+    let (tmp, mut conn) = open_staging_file(path, key_hex).await?;
+    let filled = async {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS synced_successor (
+                group_id        TEXT NOT NULL,
+                member_id       TEXT NOT NULL,
+                old_epoch       INTEGER NOT NULL,
+                new_epoch       INTEGER NOT NULL,
+                new_public_key  BLOB NOT NULL,
+                signature       BLOB NOT NULL
+            )",
+        )
+        .execute(&mut conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO synced_successor
+             (group_id, member_id, old_epoch, new_epoch, new_public_key, signature)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&stmt.group_id)
+        .bind(&stmt.member_id)
+        .bind(i64::try_from(stmt.old_epoch).unwrap_or(i64::MAX))
+        .bind(i64::try_from(stmt.new_epoch).unwrap_or(i64::MAX))
+        .bind(stmt.new_public_key.to_vec())
+        .bind(signature.to_vec())
+        .execute(&mut conn)
+        .await?;
+        Ok::<(), GroupSyncError>(())
+    }
+    .await;
+    finish_staging_file(&tmp, path, conn, filled).await
+}
+
+async fn read_successor_file(
+    path: &std::path::Path,
+    key_hex: &str,
+) -> Result<(SuccessorStatement, [u8; 64]), GroupSyncError> {
+    let mut conn = open_pulled_file(path, key_hex).await?;
+    let r = sqlx::query(
+        "SELECT group_id, member_id, old_epoch, new_epoch, new_public_key, signature
+         FROM synced_successor LIMIT 1",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    Ok((
+        SuccessorStatement {
+            group_id: r.try_get("group_id")?,
+            member_id: r.try_get("member_id")?,
+            old_epoch: to_u64(r.try_get("old_epoch")?, "bad old epoch")?,
+            new_epoch: to_u64(r.try_get("new_epoch")?, "bad new epoch")?,
+            new_public_key: array(r.try_get("new_public_key")?, "bad successor key")?,
+        },
+        array(r.try_get("signature")?, "bad successor signature")?,
+    ))
+}
+
+/// Apply every successor statement in the folder, and write this member's own
+/// that are not there yet. Returns whether a key of someone else's was pinned.
+async fn sync_successors(
+    conn: &mut sqlx::SqliteConnection,
+    folder: &str,
+    group_id: &str,
+    key_hex: &str,
+    own_member: &str,
+    summary: &mut MembersSummary,
+) -> Result<bool, GroupSyncError> {
+    let mut pinned_other = false;
+    let mut dir = match tokio::fs::read_dir(members_dir(folder, group_id)).await {
+        Ok(d) => Some(d),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    while let Some(d) = dir.as_mut() {
+        let Some(entry) = d.next_entry().await? else {
+            break;
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("successor-") && name.ends_with(".qrsync")) {
+            continue;
+        }
+        let once = |what: &str| format!("successor/{what}/{}", path.display());
+        let (stmt, sig) = match read_successor_file(&path, key_hex).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn_once(
+                    once("read"),
+                    &format!("group_sync: {} not read: {e}", path.display()),
+                );
+                continue;
+            }
+        };
+        if path != successor_path(folder, group_id, &stmt) {
+            warn_once(
+                once("name"),
+                &format!(
+                    "group_sync: {} is not named for what it holds",
+                    path.display()
+                ),
+            );
+            continue;
+        }
+        match group_member_store::apply_successor(
+            conn,
+            group_id,
+            &stmt,
+            &sig,
+            &crate::providers::utils::now(),
+        )
+        .await
+        {
+            Ok(SuccessorOutcome::Pinned) => {
+                summary.successors_applied += 1;
+                pinned_other |= stmt.member_id != own_member;
+            }
+            Ok(SuccessorOutcome::AlreadyKnown) => {}
+            Ok(SuccessorOutcome::Conflict) => {
+                summary.conflicts += 1;
+                warn_once(
+                    once("conflict"),
+                    &format!(
+                        "group_sync: member {} has two different successor statements for key \
+                         epoch {}: neither new key is trusted until a person removes and \
+                         invites them again",
+                        stmt.member_id, stmt.old_epoch
+                    ),
+                );
+            }
+            Err(e) => {
+                warn_once(
+                    once("refused"),
+                    &format!("group_sync: {} refused: {e}", path.display()),
+                );
+            }
+        }
+    }
+    // This member's own statements (made when its key changed) go out too.
+    for stored in group_member_store::list_successors(conn, group_id).await? {
+        if stored.statement.member_id != own_member || stored.conflict {
+            continue;
+        }
+        let path = successor_path(folder, group_id, &stored.statement);
+        if tokio::fs::symlink_metadata(&path).await.is_err() {
+            write_successor_file(&path, key_hex, &stored.statement, &stored.signature).await?;
+            summary.successors_published += 1;
+        }
+    }
+    Ok(pinned_other)
+}
+
 // --- the sweep -----------------------------------------------------------------
 
 /// One members sweep for one Persona and group: apply the admin's roster (a
@@ -284,14 +459,30 @@ pub async fn sync_members(
     let roster_file = roster_path(&folder, group_id);
     let is_admin = group_member_store::is_admin_self(&mut conn).await?;
 
+    // Key successors first, for everyone: a roster signed at a new admin epoch
+    // only verifies once that epoch's key is pinned from its statement.
+    let pinned_other = sync_successors(
+        &mut conn,
+        &folder,
+        group_id,
+        key_hex,
+        &own_member,
+        &mut summary,
+    )
+    .await?;
+
     if is_admin {
         let signer = load_signer(ctx, persona_id, group_id, key_hex).await?;
+        if pinned_other {
+            // A member's new key is in this install's roster now: sign it.
+            group_member_store::re_sign_roster(&mut conn, group_id, &signer.key).await?;
+        }
         let mut dir = match tokio::fs::read_dir(members_dir(&folder, group_id)).await {
             Ok(d) => Some(d),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let mut changed = false;
+        let mut changed = pinned_other;
         while let Some(d) = dir.as_mut() {
             let Some(entry) = d.next_entry().await? else {
                 break;

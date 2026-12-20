@@ -163,10 +163,20 @@ const MEMBER_COLUMNS: &str = "member_id, local_persona_id, key_epoch, signing_pu
      status, added_by_member_id, is_admin, first_seen_at, removed_at_generation, removed_at, verified, \
      invitation_id";
 
-/// Every row, ordered by member id then epoch.
+/// A row whose key is named by two conflicting successor statements (items.id=659
+/// step 6) is not trusted: it is left out of every read below, so its files are
+/// held as from an unknown signer, it is not in a roster this install signs, and
+/// it is never chosen as this install's own signing key.
+const NOT_CONFLICTED: &str = "NOT EXISTS (SELECT 1 FROM group_key_successors s
+     WHERE s.conflict = 1 AND s.member_id = group_members.member_id
+       AND s.new_epoch = group_members.key_epoch
+       AND s.new_public_key = group_members.signing_public_key)";
+
+/// Every trusted row, ordered by member id then epoch.
 pub async fn list_members(conn: &mut SqliteConnection) -> Result<Vec<Member>, MemberStoreError> {
     let rows = sqlx::query(&format!(
-        "SELECT {MEMBER_COLUMNS} FROM group_members ORDER BY member_id, key_epoch"
+        "SELECT {MEMBER_COLUMNS} FROM group_members WHERE {NOT_CONFLICTED}
+         ORDER BY member_id, key_epoch"
     ))
     .fetch_all(&mut *conn)
     .await?;
@@ -211,9 +221,10 @@ pub async fn pinned_key(
     member_id: &str,
     key_epoch: u64,
 ) -> Result<Option<[u8; 32]>, MemberStoreError> {
-    let blob: Option<Option<Vec<u8>>> = sqlx::query_scalar(
-        "SELECT signing_public_key FROM group_members WHERE member_id = ? AND key_epoch = ?",
-    )
+    let blob: Option<Option<Vec<u8>>> = sqlx::query_scalar(&format!(
+        "SELECT signing_public_key FROM group_members
+         WHERE member_id = ? AND key_epoch = ? AND {NOT_CONFLICTED}"
+    ))
     .bind(member_id)
     .bind(to_i64(key_epoch, "key_epoch")?)
     .fetch_optional(&mut *conn)
@@ -623,6 +634,25 @@ pub async fn pin_snapshot(
 // Joining and roster changes (items.id=659 step 5)
 // ---------------------------------------------------------------------------
 
+/// The admin signs the roster it holds again at the next generation (after it
+/// pinned a member's new key, items.id=659 step 6). Admin only: `admin_key`
+/// must be the pinned admin key for the roster's admin epoch.
+pub async fn re_sign_roster(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    admin_key: &SigningKey,
+) -> Result<(), MemberStoreError> {
+    if !is_admin_self(conn).await? {
+        return Err(MemberStoreError::Refused(
+            "only the group admin signs the roster",
+        ));
+    }
+    let mut tx = conn.begin().await?;
+    resign_roster(&mut tx, group_id, admin_key).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// What `apply_join` did with a statement.
 #[derive(Debug, PartialEq, Eq)]
 pub enum JoinOutcome {
@@ -882,13 +912,243 @@ pub async fn apply_roster(
             }
         }
     }
-    sqlx::query("UPDATE group_roster_state SET generation = ?, signature = ? WHERE id = 1")
-        .bind(to_i64(roster.generation, "generation")?)
-        .bind(signature.to_vec())
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE group_roster_state SET generation = ?, admin_epoch = ?, signature = ? WHERE id = 1",
+    )
+    .bind(to_i64(roster.generation, "generation")?)
+    .bind(to_i64(roster.admin_epoch, "admin_epoch")?)
+    .bind(signature.to_vec())
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(RosterOutcome::Applied)
+}
+
+// ---------------------------------------------------------------------------
+// Key successors (items.id=659 step 6)
+// ---------------------------------------------------------------------------
+
+/// What `apply_successor` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SuccessorOutcome {
+    /// The new key is pinned for the member at the new epoch.
+    Pinned,
+    /// This exact statement was already applied.
+    AlreadyKnown,
+    /// Two different statements name one old key (or the new epoch already
+    /// holds another key): neither new key is trusted. Not resolved here.
+    Conflict,
+}
+
+/// Apply a member's successor statement: it must be for this group, signed by
+/// the key this install pins for (member, old epoch) (never a key it carries),
+/// and the member must still be active. Then the new key is pinned for the new
+/// epoch (an active row that copies the old row's standing: admin flag, local
+/// Persona, who added them).
+///
+/// CONFLICT. If a different statement already names that old key, or the new
+/// epoch is already pinned to another key, every statement for that old key is
+/// marked `conflict` and the new keys are not trusted (NOT_CONFLICTED). A
+/// stolen old key can always sign a competing statement, so this install does
+/// not pick a side: the member is out until a person removes them and
+/// invites them again under a new member id.
+pub async fn apply_successor(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    stmt: &group_signing::SuccessorStatement,
+    signature: &[u8; 64],
+    now: &str,
+) -> Result<SuccessorOutcome, MemberStoreError> {
+    if stmt.group_id != group_id {
+        return Err(MemberStoreError::WrongGroup);
+    }
+    if !is_member_id(&stmt.member_id) {
+        return Err(MemberStoreError::NotAMemberId);
+    }
+    let old = list_members(conn)
+        .await?
+        .into_iter()
+        .find(|m| m.member_id == stmt.member_id && m.key_epoch == stmt.old_epoch)
+        .ok_or(MemberStoreError::Refused(
+            "it succeeds a key this install does not pin",
+        ))?;
+    let old_key = old
+        .signing_public_key
+        .ok_or(MemberStoreError::Refused("the old key is not pinned"))?;
+    if old.status != MemberStatus::Active {
+        return Err(MemberStoreError::Refused(
+            "a removed member has no successor",
+        ));
+    }
+    group_signing::verify_successor(stmt, signature, &old_key)?;
+
+    let new_epoch = to_i64(stmt.new_epoch, "new_epoch")?;
+    let old_epoch = to_i64(stmt.old_epoch, "old_epoch")?;
+    let same: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_key_successors
+         WHERE member_id = ? AND old_epoch = ? AND new_epoch = ? AND new_public_key = ?",
+    )
+    .bind(&stmt.member_id)
+    .bind(old_epoch)
+    .bind(new_epoch)
+    .bind(stmt.new_public_key.to_vec())
+    .fetch_one(&mut *conn)
+    .await?;
+    let rival: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_key_successors
+         WHERE member_id = ? AND old_epoch = ?
+           AND NOT (new_epoch = ? AND new_public_key = ?)",
+    )
+    .bind(&stmt.member_id)
+    .bind(old_epoch)
+    .bind(new_epoch)
+    .bind(stmt.new_public_key.to_vec())
+    .fetch_one(&mut *conn)
+    .await?;
+    // The new epoch may already hold a key (a roster pinned it): another key
+    // there is a rival too.
+    let held: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT signing_public_key FROM group_members WHERE member_id = ? AND key_epoch = ?",
+    )
+    .bind(&stmt.member_id)
+    .bind(new_epoch)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let held_other = held
+        .as_ref()
+        .is_some_and(|k| k.as_deref() != Some(stmt.new_public_key.as_slice()));
+
+    if same > 0 && rival == 0 && !held_other {
+        return Ok(SuccessorOutcome::AlreadyKnown);
+    }
+    let mut tx = conn.begin().await?;
+    if same == 0 {
+        sqlx::query(
+            "INSERT INTO group_key_successors
+             (member_id, old_epoch, new_epoch, new_public_key, signature, received_at, conflict)
+             VALUES (?, ?, ?, ?, ?, ?, 0)",
+        )
+        .bind(&stmt.member_id)
+        .bind(old_epoch)
+        .bind(new_epoch)
+        .bind(stmt.new_public_key.to_vec())
+        .bind(signature.to_vec())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if rival > 0 || held_other {
+        sqlx::query(
+            "UPDATE group_key_successors SET conflict = 1 WHERE member_id = ? AND old_epoch = ?",
+        )
+        .bind(&stmt.member_id)
+        .bind(old_epoch)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(SuccessorOutcome::Conflict);
+    }
+    if held.is_none() {
+        sqlx::query(
+            "INSERT INTO group_members
+             (member_id, local_persona_id, key_epoch, signing_public_key, status,
+              added_by_member_id, is_admin, first_seen_at, verified)
+             VALUES (?, ?, ?, ?, 'active', ?, ?, ?, 0)",
+        )
+        .bind(&stmt.member_id)
+        .bind(&old.local_persona_id)
+        .bind(new_epoch)
+        .bind(stmt.new_public_key.to_vec())
+        .bind(&old.added_by_member_id)
+        .bind(i64::from(old.is_admin))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(SuccessorOutcome::Pinned)
+}
+
+/// Every statement this install holds, with its conflict flag, for a person to
+/// see (step 8) and for publishing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSuccessor {
+    pub statement: group_signing::SuccessorStatement,
+    pub signature: [u8; 64],
+    pub conflict: bool,
+}
+
+pub async fn list_successors(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+) -> Result<Vec<StoredSuccessor>, MemberStoreError> {
+    let rows = sqlx::query(
+        "SELECT member_id, old_epoch, new_epoch, new_public_key, signature, conflict
+         FROM group_key_successors ORDER BY member_id, old_epoch, new_epoch",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let key: Vec<u8> = r.try_get("new_public_key")?;
+        let sig: Vec<u8> = r.try_get("signature")?;
+        out.push(StoredSuccessor {
+            statement: group_signing::SuccessorStatement {
+                group_id: group_id.to_owned(),
+                member_id: r.try_get("member_id")?,
+                old_epoch: to_u64(r.try_get("old_epoch")?, "old_epoch")?,
+                new_epoch: to_u64(r.try_get("new_epoch")?, "new_epoch")?,
+                new_public_key: <[u8; 32]>::try_from(key.as_slice())
+                    .map_err(|_| MemberStoreError::OutOfRange("successor key length"))?,
+            },
+            signature: <[u8; 64]>::try_from(sig.as_slice())
+                .map_err(|_| MemberStoreError::OutOfRange("successor signature length"))?,
+            conflict: r.try_get::<i64, _>("conflict")? == 1,
+        });
+    }
+    Ok(out)
+}
+
+/// This install's own key changed: sign the statement with the OLD key, apply
+/// it, and, if this install is the group's admin, move the roster's admin epoch
+/// to the new one and re-sign the roster at the next generation with the NEW
+/// key (so the admin can invite again and members take the new admin key from
+/// the roster once they hold the statement). The old key must be the pinned one.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_own_successor(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    member_id: &str,
+    old_epoch: u64,
+    old_key: &SigningKey,
+    new_epoch: u64,
+    new_key: &SigningKey,
+    now: &str,
+) -> Result<SuccessorOutcome, MemberStoreError> {
+    let stmt = group_signing::SuccessorStatement {
+        group_id: group_id.to_owned(),
+        member_id: member_id.to_owned(),
+        old_epoch,
+        new_epoch,
+        new_public_key: new_key.verifying_key().to_bytes(),
+    };
+    let signature = group_signing::sign_successor(&stmt, old_key)?;
+    let mut tx = conn.begin().await?;
+    let outcome = apply_successor(&mut tx, group_id, &stmt, &signature, now).await?;
+    if outcome == SuccessorOutcome::Pinned {
+        let state = roster_state(&mut tx).await?;
+        if let Some(state) = state.filter(|s| s.admin_member_id == member_id) {
+            if state.admin_epoch == old_epoch {
+                sqlx::query("UPDATE group_roster_state SET admin_epoch = ? WHERE id = 1")
+                    .bind(to_i64(new_epoch, "admin_epoch")?)
+                    .execute(&mut *tx)
+                    .await?;
+                resign_roster(&mut tx, group_id, new_key).await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(outcome)
 }
 
 #[cfg(test)]
