@@ -8,6 +8,7 @@ paths:
   - "src-tauri/schema/personal_010.sql"
   - "src-tauri/schema/shared_044.sql"
   - "frontend/src/chat/*ollectionConsent*"
+  - "frontend/src/focusTools/**"
 ---
 
 ## Collection consent (items.id=920 stage 1, decisions.id=944, decisions.id=509)
