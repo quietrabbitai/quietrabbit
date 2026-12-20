@@ -14,6 +14,7 @@ pub mod export_password_slot;
 pub mod group_creation;
 pub mod group_invitations;
 pub mod group_membership;
+pub mod group_signing;
 pub mod idle_timeout;
 pub mod kdf;
 pub mod key_rotation;

@@ -7,10 +7,17 @@
 // either sharing protocol itself.
 //
 // CRYPTOGRAPHIC ARCHITECTURE (locked -- Jason + two external technical
-// reviews, 2026-08-16): X25519 for key agreement (NOT Ed25519 -- no
-// sender-authenticity requirement exists here, only that the recipient can
-// decrypt), HKDF-SHA256 for all subkey derivation, ChaCha20-Poly1305 for the
-// envelope AEAD. Bare primitives, no crypto_box/hpke wrapper -- matches this
+// reviews, 2026-08-16; amended by decisions.id=918, 2026-10-25): X25519 for
+// key agreement, HKDF-SHA256 for all subkey derivation, ChaCha20-Poly1305 for
+// the envelope AEAD. This module's envelopes stay confidentiality-only: the
+// recipient can decrypt, and nothing here proves who sent one. That line is
+// unchanged. What decisions.id=918 added is sender authenticity for group sync
+// artifacts and for group invitation and rotation envelopes ONLY, as Ed25519
+// signatures made by auth::group_signing with a per-Persona, per-group,
+// per-epoch key derived from the DEK (auth::subkeys::derive_signing_seed). It
+// is a layer beside this one, never inside the X25519 or HKDF steps here, and
+// it claims only that a holder of that key signed those bytes: not freshness,
+// not that the content is good, and not confidentiality from other members. Bare primitives, no crypto_box/hpke wrapper -- matches this
 // codebase's existing minimal-dependency style (see the argon2 comment in
 // Cargo.toml). The raw X25519 scalar/DH output is NEVER used directly as key
 // material anywhere in this module -- always through an HKDF step first (see

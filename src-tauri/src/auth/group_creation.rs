@@ -54,12 +54,16 @@
 
 use thiserror::Error;
 
-use crate::auth::envelope_payload::{encode_invitation, EnvelopePayloadError, InvitationPayload};
+use crate::auth::envelope_payload::{
+    encode_invitation, EnvelopePayloadError, InvitationPayload, RosterSnapshot,
+};
 use crate::auth::group_invitations::{self, GroupInvitationError};
+use crate::auth::group_signing;
 use crate::auth::kdf;
 use crate::auth::registry::{key_hex, GroupKeyRegistry, KeyRegistry, UnlockedGroupKey};
 use crate::auth::sharing_keypair::{self, SharingKeypairError};
 use crate::persistence::group_key_store;
+use crate::persistence::group_member_store;
 use crate::persistence::group_store::{self, GroupStoreError};
 use crate::persistence::personal_store::PersonalStoreError;
 
@@ -79,6 +83,10 @@ pub enum GroupCreationError {
     Payload(#[from] EnvelopePayloadError),
     #[error("Could not generate random bytes: {0}")]
     RandomSource(String),
+    #[error("Group signing error: {0}")]
+    Signing(#[from] crate::auth::group_signing::SigningError),
+    #[error("Group members error: {0}")]
+    Members(#[from] crate::persistence::group_member_store::MemberStoreError),
     #[error("No account is currently logged in")]
     NotLoggedIn,
     #[error("Persona '{0}' is not owned by the currently logged-in account")]
@@ -108,8 +116,15 @@ pub async fn create_group(
     key_registry: &KeyRegistry,
 ) -> Result<String, GroupCreationError> {
     // 1. Resolve the caller -- hard requirement, see module header.
-    let (current_user_id, personal_key_hex) = key_registry
-        .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
+    let (current_user_id, personal_key_hex, creator_dek, key_epoch) = key_registry
+        .with_key(|k| {
+            (
+                k.user_id.clone(),
+                key_hex(&k.data_key),
+                zeroize::Zeroizing::new(k.data_key),
+                k.key_epoch,
+            )
+        })
         .await
         .ok_or(GroupCreationError::NotLoggedIn)?;
 
@@ -132,12 +147,46 @@ pub async fn create_group(
     let group_key_hex = key_hex(&group_key);
 
     // 4. Materialize the creator's own local group.db -- open_group_db
-    // self-heals (migrates) a file that has never existed. Nothing further
-    // to write into group.db itself: group_001.sql's own header is explicit
-    // that a group's identity is carried by file path + shared.db, "not by
-    // a row in here."
-    let _conn = group_store::open_group_db(creator_persona_id, &group_id, &group_key_hex).await?;
-    drop(_conn);
+    // self-heals (migrates) a file that has never existed. A group's identity
+    // is still carried by file path + shared.db, but since items.id=659 the
+    // creator is also seeded here as the group's immutable admin
+    // (decisions.id=921), with its signing key for the current key epoch and a
+    // signed roster of generation 1. The key is derived from the DEK, never
+    // stored (auth::group_signing).
+    let mut group_conn =
+        group_store::open_group_db(creator_persona_id, &group_id, &group_key_hex).await?;
+    let creator_signing_key = group_signing::signing_key(
+        &creator_dek,
+        &group_id,
+        creator_persona_id,
+        &current_user_id,
+        key_epoch,
+    )?;
+    // The creator's name INSIDE this group: random, its own, never its Persona
+    // id (items.id=660 U1, audit L-27).
+    let creator_member_id = group_signing::new_member_id()?;
+    group_member_store::seed_creator(
+        &mut group_conn,
+        &group_id,
+        creator_persona_id,
+        &creator_member_id,
+        key_epoch,
+        &creator_signing_key,
+        &crate::providers::utils::now(),
+    )
+    .await?;
+    let seeded_roster = group_member_store::current_roster(&mut group_conn, &group_id)
+        .await?
+        .ok_or(GroupCreationError::Members(
+            crate::persistence::group_member_store::MemberStoreError::NoAdmin,
+        ))?;
+    let seeded_signature = group_member_store::roster_state(&mut group_conn)
+        .await?
+        .ok_or(GroupCreationError::Members(
+            crate::persistence::group_member_store::MemberStoreError::NoAdmin,
+        ))?
+        .signature;
+    drop(group_conn);
 
     // 5. Make the key resident, then durable -- same ordering
     // accept_invitation uses and for the same reason: a failure here must
@@ -180,6 +229,7 @@ pub async fn create_group(
         group_key,
         group_display_name: group_display_name.to_owned(),
         sender_label: creator_label.to_owned(),
+        roster: RosterSnapshot::from_roster(&seeded_roster, seeded_signature),
     })?;
     let envelope = sharing_keypair::encrypt_to_public_key(&creator_public_key, &payload)?;
 
@@ -458,6 +508,131 @@ mod tests {
         );
     }
 
+    /// items.id=659 step 3: the creator is the group's one immutable admin,
+    /// pinned with its own signing key for the current epoch, and the roster
+    /// of generation 1 is signed by that key (decisions.id=921).
+    #[tokio::test]
+    async fn create_group_seeds_the_creator_as_the_immutable_admin() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let key_registry = KeyRegistry::default();
+        let group_key_registry = GroupKeyRegistry::default();
+        let (user_id, persona_id) =
+            make_logged_in_user_with_persona(pool, "Erin", 0x77, &key_registry).await;
+
+        let group_id = create_group(
+            pool,
+            &persona_id,
+            "The Household",
+            "Erin",
+            &group_key_registry,
+            &key_registry,
+        )
+        .await
+        .expect("create_group must succeed");
+
+        let group_key_hex = group_key_registry
+            .with_key(&persona_id, &group_id, |k| key_hex(&k.group_key))
+            .await
+            .expect("the group key is resident");
+        let mut conn = group_store::open_group_db(&persona_id, &group_id, &group_key_hex)
+            .await
+            .unwrap();
+        let members = group_member_store::list_members(&mut conn).await.unwrap();
+        assert_eq!(members.len(), 1, "only the creator");
+        let me = &members[0];
+        // Named inside the group by a random member id, never by its Persona
+        // id, which stays local (items.id=660 U1).
+        assert!(group_signing::is_member_id(&me.member_id));
+        assert_ne!(me.member_id, persona_id);
+        assert_eq!(me.local_persona_id.as_deref(), Some(persona_id.as_str()));
+        assert_eq!(
+            group_member_store::self_member(&mut conn).await.unwrap(),
+            Some((me.member_id.clone(), persona_id.clone()))
+        );
+        assert!(group_member_store::is_admin_self(&mut conn).await.unwrap());
+        assert!(me.is_admin && !me.verified);
+        assert_eq!(
+            me.status,
+            crate::persistence::group_member_store::MemberStatus::Active
+        );
+        assert_eq!(me.key_epoch, 1);
+        let dek = [0x77u8; kdf::MASTER_KEY_LEN];
+        let want = group_signing::public_key(&dek, &group_id, &persona_id, &user_id, 1).unwrap();
+        assert_eq!(me.signing_public_key, Some(want));
+
+        // The roster of generation 1 verifies against that key.
+        let roster = group_member_store::current_roster(&mut conn, &group_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(roster.generation, 1);
+        let state = group_member_store::roster_state(&mut conn)
+            .await
+            .unwrap()
+            .unwrap();
+        group_signing::verify_roster(&roster, &state.signature, &want).unwrap();
+
+        // Immutable: the flag cannot be cleared and no second admin can be added.
+        assert!(sqlx::query("UPDATE group_members SET is_admin = 0")
+            .execute(&mut conn)
+            .await
+            .is_err());
+        assert!(sqlx::query(
+            "INSERT INTO group_members (member_id, key_epoch, signing_public_key, status,
+             added_by_member_id, is_admin, first_seen_at)
+             VALUES ('other', 1, x'00', 'active', 'x', 1, 't')"
+        )
+        .execute(&mut conn)
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_same_persona_gets_unrelated_member_ids_in_two_groups() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let key_registry = KeyRegistry::default();
+        let group_key_registry = GroupKeyRegistry::default();
+        let (_user_id, persona_id) =
+            make_logged_in_user_with_persona(pool, "Alice", 0x77, &key_registry).await;
+        let mut seen = Vec::new();
+        for name in ["one", "two"] {
+            let group_id = create_group(
+                pool,
+                &persona_id,
+                name,
+                "L",
+                &group_key_registry,
+                &key_registry,
+            )
+            .await
+            .unwrap();
+            let hex = group_key_registry
+                .key_hex_for(&persona_id, &group_id)
+                .await
+                .unwrap();
+            let mut conn = group_store::open_group_db(&persona_id, &group_id, &hex)
+                .await
+                .unwrap();
+            let (member_id, _) = group_member_store::self_member(&mut conn)
+                .await
+                .unwrap()
+                .unwrap();
+            // The roster and its signed bytes name no Persona id.
+            let roster = group_member_store::current_roster(&mut conn, &group_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let bytes = roster.canonical_bytes().unwrap();
+            assert!(!bytes
+                .windows(persona_id.len())
+                .any(|w| w == persona_id.as_bytes()));
+            seen.push(member_id);
+        }
+        assert_ne!(seen[0], seen[1], "one Persona, two groups, two ids");
+    }
+
     #[tokio::test]
     async fn create_group_fails_when_not_logged_in() {
         let _env = setup().await;
@@ -549,7 +724,7 @@ mod tests {
         let (grace_sharing_private_key, _) =
             sharing_keypair::derive_sharing_keypair(&grace_master_key, &_grace_user_id, 1);
 
-        let invitation_id = group_invitations::send_invitation(
+        let invitation_id = group_invitations::send_invitation_for_test(
             pool,
             &grace_persona_id,
             &group_id,

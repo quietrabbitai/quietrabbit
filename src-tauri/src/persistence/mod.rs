@@ -24,6 +24,7 @@ pub mod focus_settings_store;
 pub mod group_fact_sources_store;
 pub mod group_fact_store;
 pub mod group_key_store;
+pub mod group_member_store;
 pub mod group_store;
 pub mod handles;
 pub mod handoff_draft_store;

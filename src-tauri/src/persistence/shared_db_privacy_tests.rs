@@ -249,7 +249,7 @@ async fn a_fresh_installs_shared_db_contains_no_names_types_paths_or_labels() {
     let group_key = [0x55u8; kdf::MASTER_KEY_LEN];
     let registry = GroupKeyRegistry::default();
     for member in [&bob, &carol] {
-        let invitation = group_invitations::send_invitation(
+        let invitation = group_invitations::send_invitation_for_test(
             &pool,
             &member.persona_id,
             group_id,
