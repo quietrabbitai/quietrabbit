@@ -24,14 +24,19 @@
 // conversion for no benefit, and staying byte-oriented avoids forcing UTF-8
 // validation into this module's concern.
 //
-// TRANSIENT COPIES: hash_password_into() writes directly into the
-// caller-supplied output buffer -- there is no second internal allocation
-// on the crate's side that this module then copies out of. The 32-byte
-// output here is the only copy this module creates. Zeroizing that output
-// once the caller (the future KeyRegistry, a later step) is done with it is
-// the caller's responsibility, not this module's -- this module creates
-// bytes and returns them, owns no long-lived state, and holds no secret
-// material after derive_password_key() returns.
+// TRANSIENT COPIES: the 32-byte output is written directly into the caller's
+// buffer, and zeroizing it once the caller is done with it is the caller's
+// job. The Argon2 working memory (block_count() blocks of 1 KiB, 64 MiB at
+// the default cost) is a second, much larger secret-dependent buffer. Argon2's
+// own hash_password_into allocates it and drops it unwiped, so this module
+// owns it instead (WorkingMemory, items.id=1057) and wipes it once, in Drop, on
+// every exit: success, an error, or a panic unwinding. argon2 0.5.3 also copies
+// blocks on the stack while it fills them (Block is Copy); those temporaries
+// are overwritten by later calls and are not wiped here, since wiping them
+// would need a fork of the crate. With its "zeroize" feature (Cargo.toml,
+// items.id=980) the crate itself wipes the initial hash H0 and the final block
+// hash. This module holds no secret material after derive_password_key()
+// returns.
 
 // UNICODE NORMALISATION (items.id=777 stage 0, decisions.id=858): the password
 // is normalised to NFKC INSIDE derive_password_key, the single choke point for
@@ -44,9 +49,9 @@
 // what NFKC means: an account keyed from a raw, not-NFKC-stable password before
 // this change no longer opens with that typing and is reached through the
 // recovery phrase (restore does not use the old password).
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use unicode_normalization::{is_nfkc, UnicodeNormalization};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A password as it is fed to the KDF: the caller's own bytes when they are
 /// already normal (or not UTF-8), otherwise a zeroizing normalised copy.
@@ -132,14 +137,39 @@ pub fn derive_password_key(
     derive_threads::record();
     let params = Params::new(memory_kib, iterations, parallelism, Some(MASTER_KEY_LEN))
         .map_err(|e| AuthError::Derivation(e.to_string()))?;
+    // Before Argon2::new takes the params: the memory is sized from them.
+    let mut memory = WorkingMemory::for_params(&params);
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
     let password = normalise_password(password);
     let mut output = [0u8; MASTER_KEY_LEN];
     argon2
-        .hash_password_into(password.as_bytes(), salt, &mut output)
+        .hash_password_into_with_memory(password.as_bytes(), salt, &mut output, &mut memory.0[..])
         .map_err(|e| AuthError::Derivation(e.to_string()))?;
     Ok(output)
+}
+
+/// The Argon2 working memory, block_count() blocks of 1 KiB, owned here so it
+/// is wiped when it drops: after a derivation, after an error, and while a
+/// panic unwinds (items.id=1057; see the module note on transient copies).
+struct WorkingMemory(Vec<Block>);
+
+impl WorkingMemory {
+    fn for_params(params: &Params) -> Self {
+        Self(vec![Block::default(); params.block_count()])
+    }
+
+    /// Zero every block. Block is not DefaultIsZeroes, so the slice form of
+    /// zeroize does not apply; each block is zeroized in place.
+    fn wipe(&mut self) {
+        self.0.iter_mut().zeroize();
+    }
+}
+
+impl Drop for WorkingMemory {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 /// derive_password_key on the blocking thread pool (items.id=630). Argon2id at
@@ -447,6 +477,114 @@ mod tests {
         assert_eq!(
             derive_password_key(raw, &salt, 1024, 1, 1).unwrap(),
             derive_password_key(raw, &salt, 1024, 1, 1).unwrap()
+        );
+    }
+
+    // items.id=1057: the Argon2 working memory is owned by WorkingMemory and
+    // wiped when it drops.
+
+    fn small_params() -> Params {
+        Params::new(1024, 1, 1, Some(MASTER_KEY_LEN)).unwrap()
+    }
+
+    fn fill(memory: &mut WorkingMemory, params: Params) {
+        let mut out = [0u8; MASTER_KEY_LEN];
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into_with_memory(
+                b"password123",
+                &fixed_salt(),
+                &mut out,
+                &mut memory.0[..],
+            )
+            .unwrap();
+    }
+
+    fn has_non_zero_word(memory: &WorkingMemory) -> bool {
+        memory.0.iter().any(|b| b.as_ref().iter().any(|w| *w != 0))
+    }
+
+    /// wipe() leaves every word of every block zero. The control buffer, filled
+    /// the same way and not wiped, has a non-zero word, so the test fails if
+    /// wipe() stops writing (or the fill writes nothing).
+    #[test]
+    fn working_memory_is_zero_after_a_wipe() {
+        let mut control = WorkingMemory::for_params(&small_params());
+        fill(&mut control, small_params());
+        assert!(has_non_zero_word(&control), "the fill wrote nothing");
+
+        let mut wiped = WorkingMemory::for_params(&small_params());
+        fill(&mut wiped, small_params());
+        wiped.wipe();
+        assert!(!has_non_zero_word(&wiped), "a block word survived the wipe");
+    }
+
+    /// Exactly block_count() blocks: never MemoryTooLittle, never more memory
+    /// than the crate's own path allocates.
+    #[test]
+    fn working_memory_has_block_count_blocks() {
+        for (m, t, p) in [(1024, 1, 1), (8192, 2, 2), (65536, 3, 4)] {
+            let params = Params::new(m, t, p, Some(MASTER_KEY_LEN)).unwrap();
+            assert_eq!(
+                WorkingMemory::for_params(&params).0.len(),
+                params.block_count()
+            );
+        }
+    }
+
+    /// The key is the one the crate's own hash_password_into derives, for the
+    /// seven golden parameter sets (beside the frozen hex above).
+    #[test]
+    fn the_same_key_as_the_crates_own_path() {
+        let cases: [(&[u8], u32, u32, u32); 7] = [
+            (b"password123", 1024, 1, 1),
+            (b"correct horse battery staple", 1024, 1, 1),
+            (b"  leading and trailing  ", 1024, 1, 1),
+            (b"", 1024, 1, 1),
+            (b"P@ss w0rd! #1 ~ \"quoted\"", 8192, 2, 2),
+            (
+                "na\u{ef}ve caf\u{e9} \u{2713} \u{65e5}\u{672c}\u{8a9e}".as_bytes(),
+                1024,
+                1,
+                1,
+            ),
+            (b"a real-shaped password", 65536, 3, 4),
+        ];
+        for (pw, m, t, p) in cases {
+            let params = Params::new(m, t, p, Some(MASTER_KEY_LEN)).unwrap();
+            let mut want = [0u8; MASTER_KEY_LEN];
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password_into(normalise_password(pw).as_bytes(), &fixed_salt(), &mut want)
+                .unwrap();
+            assert_eq!(
+                derive_password_key(pw, &fixed_salt(), m, t, p).unwrap(),
+                want
+            );
+        }
+    }
+
+    /// Production code calls the caller-owned-memory API once and never the
+    /// crate-allocating one, whose blocks are dropped unwiped.
+    #[test]
+    fn production_code_owns_the_argon2_memory() {
+        let source = include_str!("kdf.rs");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            !production.contains(".hash_password_into("),
+            "hash_password_into allocates blocks this module cannot wipe"
+        );
+        assert_eq!(
+            production
+                .matches(".hash_password_into_with_memory(")
+                .count(),
+            1
+        );
+        // The wipe test above calls wipe() itself, so it cannot see a Drop that
+        // stops calling it: pin that here.
+        assert!(
+            production.contains(
+                "impl Drop for WorkingMemory {\n    fn drop(&mut self) {\n        self.wipe();\n    }\n}"
+            ),
+            "WorkingMemory's Drop must wipe"
         );
     }
 }
