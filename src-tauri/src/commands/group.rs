@@ -39,11 +39,13 @@ use specta::Type;
 use tauri::State;
 
 use crate::auth::group_creation;
+use crate::auth::group_member_view;
 use crate::auth::group_membership::{self, DepartureReason};
 use crate::auth::registry::{key_hex, GroupKeyRegistry, KeyRegistry};
 use crate::group_sync::settings_store;
 use crate::persistence::group_fact_sources_store;
 use crate::persistence::group_key_store;
+use crate::persistence::persona_store;
 
 #[derive(Debug, Serialize, Type)]
 pub struct GroupSyncSettingsInfo {
@@ -176,6 +178,91 @@ pub async fn remove_group_member(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The members of one group, for the acting Persona's own view (items.id=659
+/// step 8). Public-key fingerprints and flags only: see auth::group_member_view
+/// for what it never returns (a Persona id, an invitation id, key material).
+/// `acting_persona_id` must belong to the logged-in account and have the group's
+/// key unlocked.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_group_members(
+    group_id: String,
+    acting_persona_id: String,
+    group_key_registry: State<'_, GroupKeyRegistry>,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<Vec<group_member_view::GroupMemberInfo>, String> {
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &acting_persona_id)
+        .await?;
+    let key_hex = group_view_key_hex(&group_key_registry, &acting_persona_id, &group_id).await?;
+    let (user_id, data_key_hex) =
+        crate::commands::persona::session_user_and_key(&key_registry).await?;
+    let labels: std::collections::HashMap<String, String> =
+        persona_store::list_personas_for_user(&pool, &user_id, &data_key_hex)
+            .await
+            .map_err(|e| {
+                log::warn!("list_group_members: persona names not read: {e}");
+                group_member_view::MemberViewError::Unreadable.to_string()
+            })?
+            .into_iter()
+            .map(|p| (p.id, p.display_name))
+            .collect();
+    let mut conn = group_member_view::open(&acting_persona_id, &group_id, &key_hex)
+        .await
+        .map_err(|e| e.to_string())?;
+    group_member_view::list(&mut conn, &group_id, &labels)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Record that the acting Persona compared a member's fingerprint with the key
+/// this install pins for them (items.id=659 step 8, decisions.id=919). The
+/// fingerprint must match the member's CURRENT key: a mismatch writes nothing.
+/// Each person's own act, held only in their own group.db, and never synced.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_group_member_verified(
+    group_id: String,
+    acting_persona_id: String,
+    member_id: String,
+    fingerprint: String,
+    group_key_registry: State<'_, GroupKeyRegistry>,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &acting_persona_id)
+        .await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let key_hex = group_view_key_hex(&group_key_registry, &acting_persona_id, &group_id).await?;
+    let mut conn = group_member_view::open(&acting_persona_id, &group_id, &key_hex)
+        .await
+        .map_err(|e| e.to_string())?;
+    group_member_view::set_verified(
+        &mut conn,
+        &group_id,
+        &acting_persona_id,
+        &member_id,
+        &fingerprint,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The group key as hex for one Persona's group, or the same refusal as a group
+/// the Persona does not have.
+async fn group_view_key_hex(
+    registry: &GroupKeyRegistry,
+    persona_id: &str,
+    group_id: &str,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    registry
+        .with_key(persona_id, group_id, |k| key_hex(&k.group_key))
+        .await
+        .ok_or_else(|| group_member_view::MemberViewError::GroupUnavailable.to_string())
 }
 
 /// Create a new group: generates its symmetric key and id, materializes the
