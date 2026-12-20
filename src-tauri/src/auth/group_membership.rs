@@ -102,13 +102,16 @@ use x25519_dalek::StaticSecret;
 use crate::auth::envelope_payload::{
     decode_rotation, encode_rotation, EnvelopePayloadError, RotationPayload,
 };
+use crate::auth::envelope_signing::{self, EnvelopeError};
 use crate::auth::group_invitations::{self, GroupInvitationError};
+use crate::auth::group_signing::{self, SigningError};
 use crate::auth::kdf;
 use crate::auth::key_rotation_io::{self, DbKeyState};
 use crate::auth::registry::{GroupKeyRegistry, KeyRegistry, UnlockedGroupKey};
 use crate::auth::sharing_keypair::{self, SharingKeypairError};
 use crate::group_sync::engine as group_sync_engine;
 use crate::persistence::group_key_store;
+use crate::persistence::group_member_store::{self, MemberStoreError};
 use crate::persistence::group_store::{self, GroupStoreError};
 use crate::persistence::personal_store::PersonalStoreError;
 
@@ -141,7 +144,29 @@ pub enum GroupMembershipError {
     #[error("Persona '{0}' may not do this in group '{1}'")]
     NotAuthorized(String, String),
     #[error("Group members error: {0}")]
-    Members(#[from] crate::persistence::group_member_store::MemberStoreError),
+    Members(#[from] MemberStoreError),
+    #[error("Group signing error: {0}")]
+    Signing(#[from] SigningError),
+    #[error("Signed envelope error: {0}")]
+    Envelope(#[from] EnvelopeError),
+    /// items.id=660 U5: this Persona holds no key for the group, so it cannot sign.
+    #[error("Persona '{0}' has no unlocked key for group '{1}'")]
+    NoGroupKey(String, String),
+    /// Signing as this member needs the key epoch the group.db has pinned for it.
+    #[error("The group pins this member's signing key for another key epoch than the current one")]
+    SignerEpochChanged,
+    /// HOLD (decisions, items.id=660): the sender's key is not one this install
+    /// pins, so the envelope is neither applied nor discarded. It stays pending
+    /// and is looked at again on the next poll.
+    #[error("Rotation '{0}' is from a sender this group does not pin a key for: held")]
+    UnknownSigner(String),
+    /// The envelope is signed wrongly, names another group or recipient, or is
+    /// from someone who may not rotate this group's key. It is never applied.
+    #[error("Rotation '{0}' is refused: {1}")]
+    EnvelopeRejected(String, String),
+    /// The envelope's generation is not higher than the key this Persona holds.
+    #[error("Rotation '{0}' is generation {1}, not above the held generation {2}: refused")]
+    Rollback(String, u64, u64),
     #[error("Failed to durably persist group key: {0}")]
     PersonalStore(#[from] PersonalStoreError),
     /// items.id=635: neither stored key opens the group's database, so the
@@ -334,7 +359,195 @@ pub async fn authorize_departure(
 /// else's persona), there's nothing local to delete, by construction, not
 /// by failure -- see this module's own header ("a household's members each
 /// run their own QR install").
+#[allow(clippy::too_many_arguments)]
 pub async fn remove_member(
+    pool: &sqlx::SqlitePool,
+    group_id: &str,
+    acting_persona_id: &str,
+    departing_persona_id: &str,
+    reason: DepartureReason,
+    sender_label: &str,
+    group_key_registry: &GroupKeyRegistry,
+    key_registry: &KeyRegistry,
+) -> Result<(), GroupMembershipError> {
+    // The rotation envelopes are signed by the acting Persona's member key
+    // (items.id=660 U5). Everything that can refuse comes first, before the
+    // departure is recorded.
+    let signer = RotationSigner::for_acting_persona(
+        pool,
+        group_id,
+        acting_persona_id,
+        departing_persona_id,
+        reason,
+        group_key_registry,
+        key_registry,
+    )
+    .await?;
+    remove_member_signed(
+        pool,
+        group_id,
+        departing_persona_id,
+        reason,
+        sender_label,
+        group_key_registry,
+        key_registry,
+        &signer,
+    )
+    .await
+}
+
+/// Who signs the rotation envelopes of one removal or departure, and what they
+/// say: the acting member's id, key and epoch, the generation the new key
+/// creates, and the hash of the roster the sender holds.
+pub struct RotationSigner {
+    member_id: String,
+    epoch: u64,
+    key: ed25519_dalek::SigningKey,
+    generation: u64,
+    roster_hash: [u8; 32],
+    reason: envelope_signing::Reason,
+}
+
+impl RotationSigner {
+    /// The signer for `acting_persona_id`, from its own group.db and the
+    /// resident data key. A "removed" rotation needs the acting member to be
+    /// the pinned admin, a "left" one needs the acting Persona to be the one
+    /// leaving. The key must be the one pinned for the current key epoch.
+    #[allow(clippy::too_many_arguments)]
+    async fn for_acting_persona(
+        pool: &sqlx::SqlitePool,
+        group_id: &str,
+        acting_persona_id: &str,
+        departing_persona_id: &str,
+        reason: DepartureReason,
+        group_key_registry: &GroupKeyRegistry,
+        key_registry: &KeyRegistry,
+    ) -> Result<Self, GroupMembershipError> {
+        let not_authorized = || {
+            GroupMembershipError::NotAuthorized(acting_persona_id.to_owned(), group_id.to_owned())
+        };
+        let group_key = group_key_registry
+            .with_key(acting_persona_id, group_id, |k| {
+                zeroize::Zeroizing::new(k.group_key)
+            })
+            .await
+            .ok_or_else(|| {
+                GroupMembershipError::NoGroupKey(acting_persona_id.to_owned(), group_id.to_owned())
+            })?;
+        let (user_id, dek, epoch) = key_registry
+            .with_key(|k| {
+                (
+                    k.user_id.clone(),
+                    zeroize::Zeroizing::new(k.data_key),
+                    k.key_epoch,
+                )
+            })
+            .await
+            .ok_or_else(not_authorized)?;
+        {
+            let mut conn = pool.acquire().await?;
+            let owner =
+                group_invitations::resolve_persona_owner(acting_persona_id, &mut conn).await?;
+            if owner != user_id {
+                return Err(not_authorized());
+            }
+        }
+        if reason == DepartureReason::Left && acting_persona_id != departing_persona_id {
+            return Err(not_authorized());
+        }
+
+        let mut group_conn = group_store::open_group_db(
+            acting_persona_id,
+            group_id,
+            &crate::auth::registry::key_hex(&group_key),
+        )
+        .await?;
+        let (own_member, own_persona) = group_member_store::self_member(&mut group_conn)
+            .await?
+            .ok_or_else(not_authorized)?;
+        if own_persona != acting_persona_id {
+            return Err(not_authorized());
+        }
+        if reason == DepartureReason::Removed
+            && !group_member_store::is_admin_self(&mut group_conn).await?
+        {
+            return Err(not_authorized());
+        }
+        let key = group_signing::signing_key(&dek, group_id, acting_persona_id, &user_id, epoch)?;
+        let pinned = group_member_store::pinned_key(&mut group_conn, &own_member, epoch).await?;
+        if pinned != Some(key.verifying_key().to_bytes()) {
+            return Err(GroupMembershipError::SignerEpochChanged);
+        }
+        let roster = group_member_store::current_roster(&mut group_conn, group_id)
+            .await?
+            .ok_or_else(not_authorized)?;
+
+        // The next generation: above the one this Persona holds and above any
+        // rotation this install has queued and not yet applied.
+        let held = group_key_store::get_group_key(
+            &user_id,
+            acting_persona_id,
+            &crate::auth::registry::key_hex(&dek),
+            group_id,
+        )
+        .await?
+        .map_or(0, |row| row.key_generation);
+        let queued = highest_queued_generation(pool, group_id).await?;
+        Ok(RotationSigner {
+            member_id: own_member,
+            epoch,
+            key,
+            generation: held.max(queued) + 1,
+            roster_hash: envelope_signing::roster_hash(&roster)?,
+            reason: match reason {
+                DepartureReason::Left => envelope_signing::Reason::Left,
+                DepartureReason::Removed => envelope_signing::Reason::Removed,
+            },
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(group_id: &str, generation: u64, reason: DepartureReason) -> Self {
+        let (member_id, key) = group_invitations::test_admin(group_id);
+        RotationSigner {
+            member_id,
+            epoch: 1,
+            key,
+            generation,
+            roster_hash: [0u8; 32],
+            reason: match reason {
+                DepartureReason::Left => envelope_signing::Reason::Left,
+                DepartureReason::Removed => envelope_signing::Reason::Removed,
+            },
+        }
+    }
+}
+
+/// The highest generation among rotation rows this install holds for a group
+/// that are still pending. Rows that do not parse are ignored.
+async fn highest_queued_generation(
+    pool: &sqlx::SqlitePool,
+    group_id: &str,
+) -> Result<u64, GroupMembershipError> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT encrypted_group_key FROM pending_group_key_rotations
+         WHERE group_id = ? AND status = 'pending'",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|(hex,)| hex_decode("queued", hex).ok())
+        .filter_map(|bytes| envelope_signing::parse(&bytes).ok())
+        .map(|p| p.header.generation)
+        .max()
+        .unwrap_or(0))
+}
+
+/// `remove_member` with the signer already decided (see `RotationSigner`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remove_member_signed(
     pool: &sqlx::SqlitePool,
     group_id: &str,
     departing_persona_id: &str,
@@ -342,6 +555,7 @@ pub async fn remove_member(
     sender_label: &str,
     group_key_registry: &GroupKeyRegistry,
     key_registry: &KeyRegistry,
+    signer: &RotationSigner,
 ) -> Result<(), GroupMembershipError> {
     let mut conn = pool.acquire().await?;
 
@@ -356,6 +570,7 @@ pub async fn remove_member(
         departing_persona_id,
         reason,
         sender_label,
+        signer,
     )
     .await;
 
@@ -430,6 +645,7 @@ async fn remove_member_inner(
     departing_persona_id: &str,
     reason: DepartureReason,
     sender_label: &str,
+    signer: &RotationSigner,
 ) -> Result<(), GroupMembershipError> {
     let already_departed: Option<(String,)> = sqlx::query_as(
         "SELECT persona_id FROM group_departures WHERE group_id = ? AND persona_id = ?",
@@ -474,7 +690,18 @@ async fn remove_member_inner(
             group_key: new_group_key,
             sender_label: sender_label.to_owned(),
         })?;
-        let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &payload)?;
+        let header = envelope_signing::Header {
+            kind: envelope_signing::Kind::Rotation,
+            reason: signer.reason,
+            group_id: group_id.to_owned(),
+            sender_member_id: signer.member_id.clone(),
+            sender_epoch: signer.epoch,
+            generation: signer.generation,
+            recipient_tag: envelope_signing::recipient_tag(group_id, &member_persona_id),
+            recipient_public_key,
+            roster_hash: signer.roster_hash,
+        };
+        let envelope = envelope_signing::seal(&header, &payload, &signer.key)?;
 
         sqlx::query(
             "INSERT INTO pending_group_key_rotations
@@ -573,20 +800,24 @@ pub async fn apply_pending_rotations(
             personal_key_hex,
             registry: group_key_registry,
         };
-        // A row whose envelope can't be read can never be applied, so it holds
-        // nothing back.
-        let outcome = match read_rotation_key(sharing_private_key, &rotation_id, &encrypted_hex) {
-            Ok(new_group_key) => {
-                let applied =
-                    apply_one_rotation(&ctx, &mut conn, &rotation_id, &group_id, new_group_key)
-                        .await;
-                if applied.is_err() {
-                    waiting.insert(group_id.clone());
-                }
-                applied
+        // A row that is refused, held for an unknown sender, or unreadable can
+        // not be applied now, and holds nothing back: a planted row must not
+        // be able to stop the group's real rotations. Only a failure of the
+        // apply steps themselves makes the group's later rotations wait.
+        let outcome = apply_one_rotation(
+            &ctx,
+            &mut conn,
+            &rotation_id,
+            &group_id,
+            &encrypted_hex,
+            sharing_private_key,
+        )
+        .await;
+        if let Err(e) = &outcome {
+            if e.blocks_later_rotations() {
+                waiting.insert(group_id.clone());
             }
-            Err(e) => Err(e),
-        };
+        }
         if let Err(e) = outcome {
             log::warn!(
                 "apply_pending_rotations: rotation {rotation_id} for persona={persona_id} \
@@ -610,18 +841,108 @@ struct RotationCtx<'a> {
     registry: &'a GroupKeyRegistry,
 }
 
-/// The new group key a rotation row carries, opened with the Persona's
-/// sharing key.
-fn read_rotation_key(
-    sharing_private_key: &StaticSecret,
+impl GroupMembershipError {
+    /// True for a failure of the apply steps (re-keying, saving a key), which
+    /// makes the group's later rotations wait. False for a row that was refused,
+    /// held or unreadable before anything was applied.
+    fn blocks_later_rotations(&self) -> bool {
+        !matches!(
+            self,
+            GroupMembershipError::UnknownSigner(_)
+                | GroupMembershipError::EnvelopeRejected(_, _)
+                | GroupMembershipError::Rollback(_, _, _)
+                | GroupMembershipError::CorruptPayload(_, _)
+                | GroupMembershipError::CorruptStoredEnvelope(_)
+                | GroupMembershipError::Envelope(_)
+        )
+    }
+}
+
+/// A rotation envelope that passed every check: its generation and the new key.
+struct VerifiedRotation {
+    generation: u64,
+    group_key: [u8; kdf::MASTER_KEY_LEN],
+}
+
+/// Check one stored rotation envelope BEFORE opening it (audit R42-1,
+/// decisions.id=920 point 5): it names this group and this recipient, its
+/// sender is a member this group.db pins a key for (the admin, for a removal),
+/// and the signature verifies. Only then is it decrypted. An unknown sender is
+/// HELD: UnknownSigner, nothing applied or discarded.
+///
+/// `candidate_keys` are the keys group.db may be under: the resident key and,
+/// when a rotation was left half done, its pending key.
+async fn verify_rotation(
+    ctx: &RotationCtx<'_>,
     rotation_id: &str,
+    group_id: &str,
     encrypted_hex: &str,
-) -> Result<[u8; kdf::MASTER_KEY_LEN], GroupMembershipError> {
-    let envelope = hex_decode(rotation_id, encrypted_hex)?;
-    let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &envelope)?;
-    Ok(decode_rotation(&plaintext)
-        .map_err(|e| GroupMembershipError::CorruptPayload(rotation_id.to_owned(), e))?
-        .group_key)
+    sharing_private_key: &StaticSecret,
+    candidate_keys: &[String],
+) -> Result<VerifiedRotation, GroupMembershipError> {
+    let refuse =
+        |why: &str| GroupMembershipError::EnvelopeRejected(rotation_id.to_owned(), why.to_owned());
+    let bytes = hex_decode(rotation_id, encrypted_hex)?;
+    let parsed = envelope_signing::parse(&bytes)?;
+    let header = &parsed.header;
+    if header.kind != envelope_signing::Kind::Rotation {
+        return Err(refuse("it is not a rotation"));
+    }
+    // R42-1c: an envelope moved from another group's row.
+    if header.group_id != group_id {
+        return Err(refuse("it was made for another group"));
+    }
+    if header.recipient_tag != envelope_signing::recipient_tag(group_id, ctx.persona_id)
+        || header.recipient_public_key
+            != x25519_dalek::PublicKey::from(sharing_private_key).to_bytes()
+    {
+        return Err(refuse("it was made for another recipient"));
+    }
+
+    let path =
+        group_store::get_group_db_path(ctx.persona_id, group_id).map_err(GroupStoreError::from)?;
+    if !path.exists() {
+        // No pinned members: no sender can be known.
+        return Err(GroupMembershipError::UnknownSigner(rotation_id.to_owned()));
+    }
+    let mut opening = None;
+    for key in candidate_keys {
+        if key_rotation_io::db_opens_under(&path, key).await {
+            opening = Some(key);
+            break;
+        }
+    }
+    let opening =
+        opening.ok_or_else(|| GroupMembershipError::NoStoredKeyOpens(rotation_id.to_owned()))?;
+    let mut conn = group_store::open_group_db(ctx.persona_id, group_id, opening).await?;
+    let signer = group_member_store::list_members(&mut conn)
+        .await?
+        .into_iter()
+        .find(|m| {
+            m.member_id == header.sender_member_id
+                && m.key_epoch == header.sender_epoch
+                && m.status == group_member_store::MemberStatus::Active
+        })
+        .and_then(|m| m.signing_public_key.map(|k| (k, m.is_admin)));
+    let Some((signer_key, signer_is_admin)) = signer else {
+        return Err(GroupMembershipError::UnknownSigner(rotation_id.to_owned()));
+    };
+    // decisions.id=921: only the admin removes. A rotation for a departure is
+    // signed by the one who left, and any active member may leave.
+    if header.reason == envelope_signing::Reason::Removed && !signer_is_admin {
+        return Err(refuse("a removal must be signed by the group admin"));
+    }
+    parsed
+        .verify(&signer_key)
+        .map_err(|_| refuse("its signature does not verify"))?;
+
+    let plaintext = parsed.open(sharing_private_key)?;
+    let payload = decode_rotation(&plaintext)
+        .map_err(|e| GroupMembershipError::CorruptPayload(rotation_id.to_owned(), e))?;
+    Ok(VerifiedRotation {
+        generation: header.generation,
+        group_key: payload.group_key,
+    })
 }
 
 async fn apply_one_rotation(
@@ -629,13 +950,38 @@ async fn apply_one_rotation(
     conn: &mut SqliteConnection,
     rotation_id: &str,
     group_id: &str,
-    new_group_key: [u8; kdf::MASTER_KEY_LEN],
+    encrypted_hex: &str,
+    sharing_private_key: &StaticSecret,
 ) -> Result<(), GroupMembershipError> {
     let persona_id = ctx.persona_id;
     let Some(mut old_key_hex) = ctx.registry.key_hex_for(persona_id, group_id).await else {
         return Ok(());
     };
 
+    // Verify before anything is written or decrypted (items.id=660 U5). A
+    // half-finished earlier rotation may have left group.db under its pending
+    // key, so that key is a candidate too.
+    let mut candidates = vec![old_key_hex.to_string()];
+    if let Some(row) = group_key_store::get_group_key(
+        ctx.owner_user_id,
+        persona_id,
+        ctx.personal_key_hex,
+        group_id,
+    )
+    .await?
+    {
+        candidates.extend(row.pending_group_key_hex);
+    }
+    let verified = verify_rotation(
+        ctx,
+        rotation_id,
+        group_id,
+        encrypted_hex,
+        sharing_private_key,
+        &candidates,
+    )
+    .await?;
+    let new_group_key = verified.group_key;
     let new_key_hex = crate::auth::registry::key_hex(&new_group_key);
 
     // Recovery first: a pending key left by an earlier stopped rotation is
@@ -680,12 +1026,34 @@ async fn apply_one_rotation(
         }
     }
 
+    // R42-1b: the key must be a newer generation than the one held. The same
+    // generation with the same key is this very rotation, applied before a stop
+    // and not yet marked applied, so it goes on to be marked.
+    let held_generation = group_key_store::get_group_key(
+        ctx.owner_user_id,
+        persona_id,
+        ctx.personal_key_hex,
+        group_id,
+    )
+    .await?
+    .map_or(0, |row| row.key_generation);
+    if verified.generation < held_generation
+        || (verified.generation == held_generation && new_key_hex != old_key_hex)
+        || verified.generation == 0
+    {
+        return Err(GroupMembershipError::Rollback(
+            rotation_id.to_owned(),
+            verified.generation,
+            held_generation,
+        ));
+    }
+
     let path =
         group_store::get_group_db_path(persona_id, group_id).map_err(GroupStoreError::from)?;
     if new_key_hex != old_key_hex {
         let now = crate::providers::utils::now();
         // (a)
-        group_key_store::save_pending_group_key(
+        group_key_store::save_pending_group_key_at_generation(
             ctx.owner_user_id,
             persona_id,
             ctx.personal_key_hex,
@@ -693,6 +1061,7 @@ async fn apply_one_rotation(
             &old_key_hex,
             &new_key_hex,
             &now,
+            Some(verified.generation),
         )
         .await?;
         // (b) and (c). A group.db that doesn't exist yet has nothing to
@@ -1096,7 +1465,7 @@ mod tests {
         let group_id = "group-idempotent-1";
         let registry = GroupKeyRegistry::default();
 
-        remove_member(
+        remove_member_signed(
             pool,
             group_id,
             &b_persona,
@@ -1104,11 +1473,12 @@ mod tests {
             &sender_persona,
             &registry,
             &KeyRegistry::default(),
+            &RotationSigner::for_test(group_id, 2, DepartureReason::Left),
         )
         .await
         .expect("first remove_member must succeed");
 
-        let second = remove_member(
+        let second = remove_member_signed(
             pool,
             group_id,
             &b_persona,
@@ -1116,6 +1486,7 @@ mod tests {
             &sender_persona,
             &registry,
             &KeyRegistry::default(),
+            &RotationSigner::for_test(group_id, 2, DepartureReason::Left),
         )
         .await;
         assert!(matches!(
@@ -1181,7 +1552,7 @@ mod tests {
         assert!(registry.is_occupied(&b_persona, group_id).await);
         assert!(registry.is_occupied(&c_persona, group_id).await);
 
-        remove_member(
+        remove_member_signed(
             pool,
             group_id,
             &b_persona,
@@ -1189,6 +1560,7 @@ mod tests {
             &sender_persona,
             &registry,
             &KeyRegistry::default(),
+            &RotationSigner::for_test(group_id, 2, DepartureReason::Removed),
         )
         .await
         .expect("remove_member must succeed");
@@ -1220,7 +1592,18 @@ mod tests {
         assert_eq!(rows[0].0, c_persona);
 
         let envelope = hex_decode("test", &rows[0].1).unwrap();
-        let decrypted = sharing_keypair::decrypt_own_envelope(&c_private_key, &envelope).unwrap();
+        let parsed = envelope_signing::parse(&envelope).unwrap();
+        let (admin_member, admin_key) = group_invitations::test_admin(group_id);
+        assert_eq!(parsed.header.sender_member_id, admin_member);
+        assert_eq!(
+            parsed.header.generation, 2,
+            "the invitation was generation 1"
+        );
+        assert_eq!(parsed.header.reason, envelope_signing::Reason::Removed);
+        parsed
+            .verify(&admin_key.verifying_key().to_bytes())
+            .unwrap();
+        let decrypted = parsed.open(&c_private_key).unwrap();
         let payload = decode_rotation(&decrypted).expect("a rotation payload");
         assert_ne!(
             payload.group_key, group_key,
@@ -1300,7 +1683,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result, Err(GroupMembershipError::CorruptPayload(_, _))),
+            matches!(result, Err(GroupMembershipError::Envelope(_))),
             "{result:?}"
         );
         let status: String = sqlx::query_scalar(
@@ -1372,7 +1755,7 @@ mod tests {
             crate::persistence::savepoint::arm_release_failure(&mut b, "group_departures").await;
         }
 
-        let result = remove_member(
+        let result = remove_member_signed(
             &two,
             group_id,
             &b_persona,
@@ -1380,6 +1763,7 @@ mod tests {
             &sender_persona,
             &registry,
             &KeyRegistry::default(),
+            &RotationSigner::for_test(group_id, 2, DepartureReason::Removed),
         )
         .await;
         assert!(
@@ -1471,7 +1855,7 @@ mod tests {
             })
             .await;
 
-        remove_member(
+        remove_member_signed(
             pool,
             group_id,
             &departing_persona,
@@ -1479,6 +1863,7 @@ mod tests {
             &sender_persona,
             &registry,
             &key_registry,
+            &RotationSigner::for_test(group_id, 2, DepartureReason::Left),
         )
         .await
         .expect("remove_member must succeed");
@@ -1553,14 +1938,7 @@ mod tests {
             })
             .await;
 
-        remove_member(pool,
-            group_id,
-            &departing_persona,
-            DepartureReason::Removed,
-            &sender_persona,
-            &registry,
-            &key_registry,
-        )
+        remove_member_signed(pool, group_id, &departing_persona, DepartureReason::Removed, &sender_persona, &registry, &key_registry, &RotationSigner::for_test(group_id, 2, DepartureReason::Removed))
         .await
         .expect("remove_member must succeed even when it can't reach the departing persona's own personal.db");
 
@@ -1650,7 +2028,7 @@ mod tests {
         .await
         .unwrap();
 
-        remove_member(
+        remove_member_signed(
             pool,
             group_id,
             &departing_persona,
@@ -1658,6 +2036,7 @@ mod tests {
             &sender_persona,
             &registry,
             &KeyRegistry::default(),
+            &RotationSigner::for_test(group_id, 2, DepartureReason::Left),
         )
         .await
         .unwrap();
@@ -1759,7 +2138,7 @@ mod tests {
         .await
         .unwrap();
 
-        remove_member(
+        remove_member_signed(
             pool,
             group_id,
             &departing_persona,
@@ -1767,6 +2146,7 @@ mod tests {
             &sender_persona,
             &registry,
             &KeyRegistry::default(),
+            &RotationSigner::for_test(group_id, 2, DepartureReason::Left),
         )
         .await
         .unwrap();
@@ -1897,7 +2277,30 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let envelope = sharing_keypair::encrypt_to_public_key(&public, &payload).unwrap();
+        // Signed by the group's test admin, one generation above the last one
+        // queued here (joining was generation 1).
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pending_group_key_rotations
+             WHERE recipient_persona_id = ? AND group_id = ?",
+        )
+        .bind(persona)
+        .bind(group_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let (admin_member, admin_key) = group_invitations::test_admin(group_id);
+        let header = envelope_signing::Header {
+            kind: envelope_signing::Kind::Rotation,
+            reason: envelope_signing::Reason::Removed,
+            group_id: group_id.to_owned(),
+            sender_member_id: admin_member,
+            sender_epoch: 1,
+            generation: 2 + queued as u64,
+            recipient_tag: envelope_signing::recipient_tag(group_id, persona),
+            recipient_public_key: public,
+            roster_hash: [0u8; 32],
+        };
+        let envelope = envelope_signing::seal(&header, &payload, &admin_key).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO pending_group_key_rotations
@@ -2407,5 +2810,570 @@ mod tests {
             .await
         );
         assert_eq!(i635_status(pool, &rotation).await, "pending");
+    }
+
+    // ---- items.id=660 U5: signed rotation envelopes (audit R42-1) ----------
+
+    /// A stored rotation row built field by field, so a test can damage exactly
+    /// one thing. `row_group` is the group the ROW names, `header.group_id`
+    /// the group the envelope was made for.
+    #[allow(clippy::too_many_arguments)]
+    async fn u5_row(
+        pool: &sqlx::SqlitePool,
+        user: &str,
+        persona: &str,
+        row_group: &str,
+        new_key: &[u8; kdf::MASTER_KEY_LEN],
+        signer_member: &str,
+        signer_key: &ed25519_dalek::SigningKey,
+        generation: u64,
+        reason: envelope_signing::Reason,
+        tweak: impl Fn(&mut envelope_signing::Header),
+    ) -> String {
+        let payload = encode_rotation(&RotationPayload {
+            group_key: *new_key,
+            sender_label: "Sender".to_owned(),
+        })
+        .unwrap();
+        let public = sharing_keypair::get_public_key(pool, user)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut header = envelope_signing::Header {
+            kind: envelope_signing::Kind::Rotation,
+            reason,
+            group_id: row_group.to_owned(),
+            sender_member_id: signer_member.to_owned(),
+            sender_epoch: 1,
+            generation,
+            recipient_tag: envelope_signing::recipient_tag(row_group, persona),
+            recipient_public_key: public,
+            roster_hash: [0u8; 32],
+        };
+        tweak(&mut header);
+        let envelope = envelope_signing::seal(&header, &payload, signer_key).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO pending_group_key_rotations
+             (id, recipient_persona_id, group_id, encrypted_group_key, status, created_at)
+             VALUES (?, ?, ?, ?, 'pending', ?)",
+        )
+        .bind(&id)
+        .bind(persona)
+        .bind(row_group)
+        .bind(hex_encode(&envelope))
+        .bind(crate::providers::utils::now())
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn u5_current_key(registry: &GroupKeyRegistry, persona: &str, group: &str) -> String {
+        registry
+            .key_hex_for(persona, group)
+            .await
+            .unwrap()
+            .to_string()
+    }
+
+    /// R42-1a, inverted. A rotation made by someone who is not a member of the
+    /// group is NOT applied: it stays pending, the key does not change.
+    #[tokio::test]
+    async fn r42_1a_a_rotation_planted_by_a_non_member_is_held_not_applied() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-r42-1a";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let before = u5_current_key(&registry, &persona, group_id).await;
+
+        let outsider = group_signing::signing_key(&[7u8; 32], group_id, "x", "y", 1).unwrap();
+        let planted = u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x5fu8; kdf::MASTER_KEY_LEN],
+            &"f".repeat(32),
+            &outsider,
+            9,
+            envelope_signing::Reason::Removed,
+            |_| {},
+        )
+        .await;
+
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::UnknownSigner(_))),
+            "a held row is reported, not silent: {result:?}"
+        );
+        assert_eq!(i635_status(pool, &planted).await, "pending");
+        assert_eq!(u5_current_key(&registry, &persona, group_id).await, before);
+        assert!(
+            crate::auth::key_rotation_io::db_opens_under(
+                &i635_group_db(&persona, group_id),
+                &before
+            )
+            .await,
+            "group.db is untouched"
+        );
+    }
+
+    /// A planted row holds nothing back: a real rotation queued after it, in
+    /// the same group, is still applied. (Unknown signer is HOLD, other files
+    /// unaffected.)
+    #[tokio::test]
+    async fn a_held_row_does_not_stop_the_groups_real_rotation() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-u5-held";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let outsider = group_signing::signing_key(&[7u8; 32], group_id, "x", "y", 1).unwrap();
+        let planted = u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x5fu8; kdf::MASTER_KEY_LEN],
+            &"f".repeat(32),
+            &outsider,
+            9,
+            envelope_signing::Reason::Removed,
+            |_| {},
+        )
+        .await;
+        let real = i635_queue_rotation(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x60u8; kdf::MASTER_KEY_LEN],
+        )
+        .await;
+
+        let _ = apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await;
+        assert_eq!(i635_status(pool, &planted).await, "pending");
+        assert_eq!(i635_status(pool, &real).await, "applied");
+        assert_eq!(
+            u5_current_key(&registry, &persona, group_id).await,
+            *crate::auth::registry::key_hex(&[0x60u8; kdf::MASTER_KEY_LEN])
+        );
+    }
+
+    /// R42-1b, inverted. An applied rotation set back to 'pending' is NOT
+    /// applied again: its generation is below the one the group holds.
+    #[tokio::test]
+    async fn r42_1b_an_applied_rotation_set_back_to_pending_is_refused_as_a_rollback() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-r42-1b";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x61).await;
+
+        let first = i635_queue_rotation(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x62u8; kdf::MASTER_KEY_LEN],
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let after_removal = [0x63u8; kdf::MASTER_KEY_LEN];
+        i635_queue_rotation(pool, &user, &persona, group_id, &after_removal).await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let current = u5_current_key(&registry, &persona, group_id).await;
+        assert_eq!(current, *crate::auth::registry::key_hex(&after_removal));
+
+        sqlx::query("UPDATE pending_group_key_rotations SET status = 'pending' WHERE id = ?")
+            .bind(&first)
+            .execute(pool)
+            .await
+            .unwrap();
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::Rollback(_, 2, 3))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &first).await, "pending");
+        assert_eq!(u5_current_key(&registry, &persona, group_id).await, current);
+        assert!(
+            crate::auth::key_rotation_io::db_opens_under(
+                &i635_group_db(&persona, group_id),
+                &current
+            )
+            .await,
+            "group.db is still under the newest key"
+        );
+    }
+
+    /// The same generation with a DIFFERENT key is refused too: two rotations
+    /// at one generation are not told apart by number, so the held key wins.
+    #[tokio::test]
+    async fn a_second_key_at_the_same_generation_is_refused() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-u5-same-gen";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x61).await;
+        let (member, key) = group_invitations::test_admin(group_id);
+        let first = u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x62u8; kdf::MASTER_KEY_LEN],
+            &member,
+            &key,
+            5,
+            envelope_signing::Reason::Removed,
+            |_| {},
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let held = u5_current_key(&registry, &persona, group_id).await;
+        let rival = u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x63u8; kdf::MASTER_KEY_LEN],
+            &member,
+            &key,
+            5,
+            envelope_signing::Reason::Removed,
+            |_| {},
+        )
+        .await;
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::Rollback(_, 5, 5))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &first).await, "applied");
+        assert_eq!(i635_status(pool, &rival).await, "pending");
+        assert_eq!(u5_current_key(&registry, &persona, group_id).await, held);
+    }
+
+    /// R42-1c, inverted. An envelope made for one group, moved onto a row of
+    /// another group the recipient is also in, is refused.
+    #[tokio::test]
+    async fn r42_1c_an_envelope_for_one_group_is_refused_on_another_groups_row() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let (user, persona, private_key) =
+            i635_member(pool, &registry, "group-r42-1c-a", 0x71).await;
+        let (_other_user, other_sender, _) = make_user_with_persona(pool, "Other", 0x78).await;
+        i635_join(
+            pool,
+            &registry,
+            &persona,
+            &private_key,
+            &other_sender,
+            "group-r42-1c-b",
+            0x79,
+        )
+        .await;
+        let before_b = u5_current_key(&registry, &persona, "group-r42-1c-b").await;
+
+        // Group A's own admin signs a perfectly good rotation for A...
+        let (a_member, a_key) = group_invitations::test_admin("group-r42-1c-a");
+        let moved = u5_row(
+            pool,
+            &user,
+            &persona,
+            "group-r42-1c-b",
+            &[0x7fu8; kdf::MASTER_KEY_LEN],
+            &a_member,
+            &a_key,
+            9,
+            envelope_signing::Reason::Removed,
+            // ...and the envelope still names group A, but sits on B's row.
+            |h| {
+                h.group_id = "group-r42-1c-a".into();
+                h.recipient_tag = envelope_signing::recipient_tag("group-r42-1c-a", &persona);
+            },
+        )
+        .await;
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::EnvelopeRejected(_, _))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &moved).await, "pending");
+        assert_eq!(
+            u5_current_key(&registry, &persona, "group-r42-1c-b").await,
+            before_b
+        );
+    }
+
+    /// A rotation with any one thing wrong is refused and nothing changes.
+    #[tokio::test]
+    async fn a_rotation_with_one_thing_wrong_is_refused_and_applies_nothing() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-u5-hostile";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let before = u5_current_key(&registry, &persona, group_id).await;
+        let (admin, admin_key) = group_invitations::test_admin(group_id);
+        let other_key = group_signing::signing_key(&[3u8; 32], group_id, "q", "r", 1).unwrap();
+
+        type Tweak = Box<dyn Fn(&mut envelope_signing::Header)>;
+        let cases: Vec<(&str, &ed25519_dalek::SigningKey, Tweak)> = vec![
+            ("signed with another key", &other_key, Box::new(|_| {})),
+            (
+                "made for another recipient",
+                &admin_key,
+                Box::new(|h| h.recipient_tag = [1u8; 16]),
+            ),
+            (
+                "made for another recipient key",
+                &admin_key,
+                Box::new(|h| h.recipient_public_key = [1u8; 32]),
+            ),
+            (
+                "an invitation, not a rotation",
+                &admin_key,
+                Box::new(|h| {
+                    h.kind = envelope_signing::Kind::Invitation;
+                    h.reason = envelope_signing::Reason::None;
+                }),
+            ),
+            (
+                // Signed by the real admin over the damaged header, with the
+                // recipient tag the row's group expects: only the group id
+                // check refuses it.
+                "an envelope that names another group",
+                &admin_key,
+                Box::new(|h| h.group_id = "group-elsewhere".into()),
+            ),
+            (
+                "a signer epoch the roster does not pin",
+                &admin_key,
+                Box::new(|h| h.sender_epoch = 4),
+            ),
+        ];
+        for (what, key, tweak) in cases {
+            let row = u5_row(
+                pool,
+                &user,
+                &persona,
+                group_id,
+                &[0x5fu8; kdf::MASTER_KEY_LEN],
+                &admin,
+                key,
+                9,
+                envelope_signing::Reason::Removed,
+                |h| tweak(h),
+            )
+            .await;
+            let result =
+                apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                    .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(GroupMembershipError::EnvelopeRejected(_, _))
+                        | Err(GroupMembershipError::UnknownSigner(_))
+                        | Err(GroupMembershipError::Envelope(_))
+                ),
+                "{what}: {result:?}"
+            );
+            assert_eq!(i635_status(pool, &row).await, "pending", "{what}");
+            assert_eq!(
+                u5_current_key(&registry, &persona, group_id).await,
+                before,
+                "{what}"
+            );
+            sqlx::query("DELETE FROM pending_group_key_rotations WHERE id = ?")
+                .bind(&row)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// decisions.id=921: a removal signed by a member who is not the admin is
+    /// refused, but the same member may sign a rotation for their own leaving.
+    #[tokio::test]
+    async fn a_removal_must_come_from_the_admin_but_a_leaving_may_come_from_any_member() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-u5-admin-only";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+
+        // The receiving Persona itself is a pinned, non-admin member.
+        let mut conn = group_store::open_group_db(
+            &persona,
+            group_id,
+            &u5_current_key(&registry, &persona, group_id).await,
+        )
+        .await
+        .unwrap();
+        let (own_member, _) = group_member_store::self_member(&mut conn)
+            .await
+            .unwrap()
+            .unwrap();
+        let own_key =
+            group_signing::signing_key(&[0x42u8; 32], group_id, &persona, &user, 1).unwrap();
+        sqlx::query("UPDATE group_members SET signing_public_key = ? WHERE member_id = ?")
+            .bind(own_key.verifying_key().to_bytes().to_vec())
+            .bind(&own_member)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let removal = u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x5fu8; kdf::MASTER_KEY_LEN],
+            &own_member,
+            &own_key,
+            9,
+            envelope_signing::Reason::Removed,
+            |_| {},
+        )
+        .await;
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::EnvelopeRejected(_, _))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &removal).await, "pending");
+        sqlx::query("DELETE FROM pending_group_key_rotations WHERE id = ?")
+            .bind(&removal)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let leaving = u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x5eu8; kdf::MASTER_KEY_LEN],
+            &own_member,
+            &own_key,
+            9,
+            envelope_signing::Reason::Left,
+            |_| {},
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        assert_eq!(i635_status(pool, &leaving).await, "applied");
+    }
+
+    /// The generation moves with the key, in the same step: after a rotation
+    /// the personal.db row holds the envelope's generation.
+    #[tokio::test]
+    async fn applying_a_rotation_moves_the_generation_with_the_key() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-u5-gen";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let at = |user: String, persona: String| async move {
+            group_key_store::get_group_key(&user, &persona, PERSONAL_KEY_HEX, group_id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let row = at(user.clone(), persona.clone()).await;
+        assert_eq!(row.key_generation, 1, "joining set generation 1");
+        i635_queue_rotation(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x60u8; kdf::MASTER_KEY_LEN],
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let row = at(user, persona).await;
+        assert_eq!(row.key_generation, 2);
+        assert_eq!(row.pending_key_generation, None);
+    }
+
+    /// A member who has been removed no longer counts as a signer: a rotation
+    /// signed by their old key is held like any unknown sender's.
+    #[tokio::test]
+    async fn a_rotation_signed_by_a_removed_member_is_held() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-u5-removed-signer";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let mut conn = group_store::open_group_db(
+            &persona,
+            group_id,
+            &u5_current_key(&registry, &persona, group_id).await,
+        )
+        .await
+        .unwrap();
+        let (own_member, _) = group_member_store::self_member(&mut conn)
+            .await
+            .unwrap()
+            .unwrap();
+        let own_key =
+            group_signing::signing_key(&[0x42u8; 32], group_id, &persona, &user, 1).unwrap();
+        sqlx::query(
+            "UPDATE group_members SET signing_public_key = ?, status = 'removed' WHERE member_id = ?",
+        )
+        .bind(own_key.verifying_key().to_bytes().to_vec())
+        .bind(&own_member)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        drop(conn);
+        let row = u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x5fu8; kdf::MASTER_KEY_LEN],
+            &own_member,
+            &own_key,
+            9,
+            envelope_signing::Reason::Left,
+            |_| {},
+        )
+        .await;
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::UnknownSigner(_))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &row).await, "pending");
     }
 }

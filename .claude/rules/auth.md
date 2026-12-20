@@ -133,8 +133,8 @@ the registry, mark the row applied. Which key group.db is under is found by open
 - group_003.sql: group_members, group_self, group_roster_state, group_key_successors. The admin flag and admin row are
   immutable and there is one admin Persona (decisions.id=921: the creator). An invited member has no key
   (key_epoch 0) and is not in a roster until its join statement exists (step 5, not built).
-- Invitation payload is format version 2 and carries the signed roster snapshot; the rotation payload stays
-  version 1 until items.id=660 signs it. No v1 invitation parses. send_invitation takes an `Inviter`,
+- Invitation payload is format version 2 and carries the signed roster snapshot; the rotation payload is
+  version 1 inside a signed wrapper (below). No v1 invitation parses. send_invitation takes an `Inviter`,
   is admin-only and fails closed when the admin key epoch changed (until step 6, the successor statement).
   Tests that only need a shared.db invitation row use send_invitation_for_test.
 - remove_group_member takes `acting_persona_id` (checked with require_persona_of);
@@ -142,3 +142,33 @@ the registry, mark the row applied. Which key group.db is under is found by open
 - NOT built, must land before items.id=407 or any release build: step 5 (join statements, roster and member
   sync paths) and step 6 (the after_sharing_key_rotation successor statement, pass `&run.old_dek`). Until
   then a late joiner's leave is refused by the roster checks that need step 5, and no screen reaches these commands.
+- Signed envelopes (items.id=660 U5, audit R42-1, decisions.id=920 point 5): invitations and rotations are
+  wrapped by auth/envelope_signing.rs. The wrapper names the kind (invitation iff reason none), reason (left or
+  removed), group id, sender member id and epoch, a u64 key generation, a group-salted recipient tag (no raw
+  Persona id on the wire), the recipient sharing public key and the roster hash. The Ed25519 signature
+  covers all of it plus SHA-256 of the sealed body, and the same header is the AEAD's associated data, so a
+  header change fails both.
+- Rotation receive order (group_membership::verify_rotation, then apply_one_rotation): parse, kind is
+  rotation, header group id equals the ROW's group id (R42-1c), recipient tag and sharing key are ours, the
+  signer is an Active pinned member with a key for that epoch in OUR group.db (candidate keys: the resident
+  key and any pending key), a "removed" rotation needs the signer to be the admin, the signature verifies;
+  only then decrypt. After settling a half-done earlier rotation the generation is compared with
+  `group_keys.key_generation`: lower, or equal with a different key, is `Rollback` (R42-1b); equal with the
+  same key is this rotation finished after a stop and is marked applied.
+- Unknown signer is HOLD (`UnknownSigner`): the row is untouched and stays pending, a visible non-fatal
+  error is returned and logged, other rows and files are unaffected. Held, rejected, rollback and unreadable
+  rows never make later rotations of the group wait (a planted row cannot stop a real one); only a failure
+  of the apply steps does. They are retried and reported on every poll, there is no `rejected` status.
+- Generation counter: personal.db `group_keys.key_generation` (personal_014, NOT an edit of personal_005)
+  and `pending_key_generation`, moved by `promote_pending_group_key` in the same statement as the key. The
+  creator's key is generation 1, an invitee takes the envelope's, a rotation is held + 1 (and above any
+  pending queued row) as signed by `RotationSigner`.
+- An invitation cannot be verified before it is decrypted, because the admin key it is checked against is
+  in the roster snapshot inside it (trust on first use). `open_invitation` decrypts, verifies the snapshot,
+  then verifies the wrapper against that admin key and the same roster hash, and nothing is written before.
+- `remove_member` takes `acting_persona_id` and builds the signer itself (admin for "removed", the leaver for
+  "left", key must equal the pinned key for the current epoch, else `SignerEpochChanged`). Tests that queue
+  rotations by hand use `group_invitations::test_admin(group_id)` and `RotationSigner::for_test`.
+- Limits, stated not fixed: until step 5 only the admin's key reaches other members, so a rotation signed by
+  a non-admin leaver is held on every receiver. Two rotations signed at one generation do not merge: the
+  first applied wins and the rival stays pending. The sender chooses recipients (a roster check needs step 5).

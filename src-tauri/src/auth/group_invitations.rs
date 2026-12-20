@@ -75,7 +75,8 @@ use x25519_dalek::StaticSecret;
 use crate::auth::envelope_payload::{
     decode_invitation, encode_invitation, EnvelopePayloadError, InvitationPayload, RosterSnapshot,
 };
-use crate::auth::group_signing::{self, SigningError};
+use crate::auth::envelope_signing::{self, EnvelopeError};
+use crate::auth::group_signing::{self, Roster, SigningError};
 use crate::auth::kdf;
 use crate::auth::registry::{GroupKeyRegistry, UnlockedGroupKey};
 use crate::auth::sharing_keypair::{self, SharingKeypairError};
@@ -122,6 +123,10 @@ pub enum GroupInvitationError {
     AdminKeyEpochChanged { pinned: u64, current: u64 },
     #[error("Invitation '{0}' carries a roster that does not verify: {1}")]
     RosterRejected(String, String),
+    #[error("Invitation '{0}' is refused: {1}")]
+    EnvelopeRejected(String, String),
+    #[error("Signed envelope error: {0}")]
+    Envelope(#[from] EnvelopeError),
     #[error("Group database error: {0}")]
     GroupStore(#[from] GroupStoreError),
     #[error("Group members error: {0}")]
@@ -299,7 +304,28 @@ pub async fn send_invitation(
         sender_label: sender_label.to_owned(),
         roster: RosterSnapshot::from_roster(&roster, signature),
     })?;
-    let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &payload)?;
+    // Signed by the admin (items.id=660 U5): the header names the group, the
+    // recipient, the roster this invitation carries and the key generation.
+    let generation = group_key_store::get_group_key(
+        &inviter_user_id,
+        inviter.persona_id,
+        &crate::auth::registry::key_hex(inviter.dek),
+        group_id,
+    )
+    .await?
+    .map_or(1, |row| row.key_generation.max(1));
+    let header = envelope_signing::Header {
+        kind: envelope_signing::Kind::Invitation,
+        reason: envelope_signing::Reason::None,
+        group_id: group_id.to_owned(),
+        sender_member_id: admin.member_id.clone(),
+        sender_epoch: inviter.key_epoch,
+        generation,
+        recipient_tag: envelope_signing::recipient_tag(group_id, recipient_persona_id),
+        recipient_public_key,
+        roster_hash: envelope_signing::roster_hash(&roster)?,
+    };
+    let envelope = envelope_signing::seal(&header, &payload, &admin_key)?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let created_at = crate::providers::utils::now();
@@ -335,6 +361,26 @@ pub async fn send_invitation(
     Ok(id)
 }
 
+/// TEST ONLY. The made-up admin of a group whose invitations come from
+/// `send_invitation_for_test`: the same member id and key for one group id, so
+/// rotation envelopes the tests sign verify against the roster the invitees
+/// pinned.
+#[cfg(test)]
+pub(crate) fn test_admin(group_id: &str) -> (String, ed25519_dalek::SigningKey) {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("QuietRabbit-test-admin|{group_id}").as_bytes());
+    let member_id: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let key = group_signing::signing_key(
+        &[0x99u8; kdf::MASTER_KEY_LEN],
+        group_id,
+        "test-admin-persona",
+        "test-admin-user",
+        1,
+    )
+    .expect("test admin key");
+    (member_id, key)
+}
+
 /// TEST ONLY. The old shape of `send_invitation`, for the tests that use an
 /// invitation as a shared.db row (membership, departures, privacy) and never
 /// look at who may invite: it writes a valid version 2 invitation whose roster
@@ -355,21 +401,14 @@ pub(crate) async fn send_invitation_for_test(
         .await?
         .ok_or_else(|| GroupInvitationError::RecipientHasNoSharingKey(owner_user_id.clone()))?;
 
-    let admin_member = group_signing::new_member_id()?;
-    let admin_key = group_signing::signing_key(
-        &[0x99u8; kdf::MASTER_KEY_LEN],
-        group_id,
-        "test-admin-persona",
-        "test-admin-user",
-        1,
-    )?;
+    let (admin_member, admin_key) = test_admin(group_id);
     let roster = group_signing::Roster {
         group_id: group_id.to_owned(),
         generation: 1,
         admin_member_id: admin_member.clone(),
         admin_epoch: 1,
         entries: vec![group_signing::RosterEntry {
-            member_id: admin_member,
+            member_id: admin_member.clone(),
             key_epoch: 1,
             status: group_signing::RosterStatus::Active,
             is_admin: true,
@@ -383,7 +422,18 @@ pub(crate) async fn send_invitation_for_test(
         sender_label: sender_label.to_owned(),
         roster: RosterSnapshot::from_roster(&roster, signature),
     })?;
-    let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &payload)?;
+    let header = envelope_signing::Header {
+        kind: envelope_signing::Kind::Invitation,
+        reason: envelope_signing::Reason::None,
+        group_id: group_id.to_owned(),
+        sender_member_id: admin_member,
+        sender_epoch: 1,
+        generation: 1,
+        recipient_tag: envelope_signing::recipient_tag(group_id, recipient_persona_id),
+        recipient_public_key,
+        roster_hash: envelope_signing::roster_hash(&roster)?,
+    };
+    let envelope = envelope_signing::seal(&header, &payload, &admin_key)?;
 
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
@@ -429,15 +479,19 @@ pub async fn list_pending_invitations(
         let stored: String = r.get("encrypted_group_key");
         // A row this install cannot open still lists, without its text: the
         // user can see an invitation exists and decline it.
-        let opened = hex_decode(&id, &stored)
-            .ok()
-            .and_then(|envelope| {
-                sharing_keypair::decrypt_own_envelope(sharing_private_key, &envelope).ok()
-            })
-            .and_then(|plaintext| decode_invitation(&plaintext).ok());
+        let group_id: String = r.get("group_id");
+        let opened = open_invitation(
+            &id,
+            &group_id,
+            recipient_persona_id,
+            sharing_private_key,
+            &stored,
+        )
+        .ok()
+        .map(|o| o.payload);
         out.push(PendingInvitation {
             id,
-            group_id: r.get("group_id"),
+            group_id,
             group_display_name: opened.as_ref().map(|p| p.group_display_name.clone()),
             sender_label: opened.as_ref().map(|p| p.sender_label.clone()),
             created_at: r.get("created_at"),
@@ -485,6 +539,93 @@ async fn fetch_pending_invitation(
     })
 }
 
+/// An invitation opened and checked, nothing written yet.
+struct OpenedInvitation {
+    payload: InvitationPayload,
+    generation: u64,
+    snapshot_roster: Roster,
+}
+
+/// Parse, decrypt and check one stored invitation (items.id=660 U5). It cannot
+/// be verified before it is decrypted, because the admin's key is in the
+/// roster snapshot inside it (trust on first use, decisions.id=919); so the
+/// order is: parse the signed wrapper, check it is for this group and this
+/// recipient, decrypt, read the payload, verify the roster snapshot against
+/// the admin key it carries, then verify the wrapper's signature against that
+/// same key and check it is the admin's, for this very roster. A caller writes
+/// nothing before this returns.
+fn open_invitation(
+    invitation_id: &str,
+    invitation_group_id: &str,
+    recipient_persona_id: &str,
+    sharing_private_key: &StaticSecret,
+    stored_hex: &str,
+) -> Result<OpenedInvitation, GroupInvitationError> {
+    let refuse = |why: &str| {
+        GroupInvitationError::EnvelopeRejected(invitation_id.to_owned(), why.to_owned())
+    };
+    let bytes = hex_decode(invitation_id, stored_hex)?;
+    let parsed = envelope_signing::parse(&bytes)?;
+    let header = parsed.header.clone();
+    if header.kind != envelope_signing::Kind::Invitation {
+        return Err(refuse("it is not an invitation"));
+    }
+    if header.group_id != invitation_group_id {
+        return Err(refuse("it was made for another group"));
+    }
+    if header.recipient_tag
+        != envelope_signing::recipient_tag(invitation_group_id, recipient_persona_id)
+        || header.recipient_public_key
+            != x25519_dalek::PublicKey::from(sharing_private_key).to_bytes()
+    {
+        return Err(refuse("it was made for another recipient"));
+    }
+    if header.generation == 0 {
+        return Err(refuse("it has no key generation"));
+    }
+
+    let plaintext = parsed.open(sharing_private_key)?;
+    let payload = decode_invitation(&plaintext)
+        .map_err(|e| GroupInvitationError::CorruptPayload(invitation_id.to_owned(), e))?;
+
+    let snapshot_roster = payload.roster.to_roster(invitation_group_id);
+    group_member_store::verify_snapshot(
+        invitation_group_id,
+        &snapshot_roster,
+        &payload.roster.signature,
+    )
+    .map_err(|e| GroupInvitationError::RosterRejected(invitation_id.to_owned(), e.to_string()))?;
+
+    // The wrapper must be the admin's own, for this roster.
+    let admin_key = snapshot_roster
+        .entries
+        .iter()
+        .find(|e| {
+            e.member_id == snapshot_roster.admin_member_id
+                && e.key_epoch == snapshot_roster.admin_epoch
+                && e.is_admin
+        })
+        .map(|e| e.public_key)
+        .ok_or_else(|| refuse("its roster has no admin"))?;
+    if header.sender_member_id != snapshot_roster.admin_member_id
+        || header.sender_epoch != snapshot_roster.admin_epoch
+    {
+        return Err(refuse("it is not signed by the roster's admin"));
+    }
+    if header.roster_hash != envelope_signing::roster_hash(&snapshot_roster)? {
+        return Err(refuse("it names a different roster"));
+    }
+    parsed
+        .verify(&admin_key)
+        .map_err(|_| refuse("its signature does not verify"))?;
+
+    Ok(OpenedInvitation {
+        generation: header.generation,
+        payload,
+        snapshot_roster,
+    })
+}
+
 /// Accept a pending invitation: decrypt its envelope with the recipient's
 /// own resident sharing private key (KeyRegistry::with_key exposes it as
 /// UnlockedKey.sharing_private_key -- reconstruct via
@@ -524,26 +665,20 @@ pub async fn accept_invitation(
     let invitation =
         fetch_pending_invitation(invitation_id, recipient_persona_id, &mut conn).await?;
 
-    let envelope = hex_decode(invitation_id, &invitation.encrypted_group_key)?;
-    let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &envelope)?;
-
-    let payload = decode_invitation(&plaintext)
-        .map_err(|e| GroupInvitationError::CorruptPayload(invitation_id.to_owned(), e))?;
+    let opened = open_invitation(
+        invitation_id,
+        &invitation.group_id,
+        recipient_persona_id,
+        sharing_private_key,
+        &invitation.encrypted_group_key,
+    )?;
+    let payload = opened.payload;
+    let snapshot_roster = opened.snapshot_roster;
+    let generation = opened.generation;
     // The payload wipes its key on drop, so it cannot be partly moved out of:
     // copy the key and clone the name.
     let group_key: [u8; kdf::MASTER_KEY_LEN] = payload.group_key;
     let group_display_name = payload.group_display_name.clone();
-
-    // Trust on first use (decisions.id=919): the roster snapshot must be this
-    // group's and must verify against the admin key it carries, BEFORE anything
-    // is written. A snapshot that does not verify leaves the invitation pending.
-    let snapshot_roster = payload.roster.to_roster(&invitation.group_id);
-    group_member_store::verify_snapshot(
-        &invitation.group_id,
-        &snapshot_roster,
-        &payload.roster.signature,
-    )
-    .map_err(|e| GroupInvitationError::RosterRejected(invitation_id.to_owned(), e.to_string()))?;
 
     let unlocked_at = crate::providers::utils::now();
     group_key_registry
@@ -565,7 +700,7 @@ pub async fn accept_invitation(
     // this fn's own doc comment on ORDERING) -- a failure here must abort
     // before the row is marked accepted, not complete silently without it.
     let owner_user_id = resolve_persona_owner(recipient_persona_id, &mut conn).await?;
-    group_key_store::save_group_key(
+    group_key_store::save_group_key_at_generation(
         &owner_user_id,
         recipient_persona_id,
         personal_key_hex,
@@ -573,6 +708,7 @@ pub async fn accept_invitation(
         &crate::auth::registry::key_hex(&group_key),
         &unlocked_at,
         Some(&group_display_name),
+        generation,
     )
     .await?;
 
@@ -1038,7 +1174,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result, Err(GroupInvitationError::CorruptPayload(_, _))),
+            matches!(result, Err(GroupInvitationError::Envelope(_))),
             "{result:?}"
         );
         let pending = list_pending_invitations(pool, &recipient_persona, &recipient_private_key)
@@ -1114,8 +1250,9 @@ mod tests {
         .await
         .unwrap();
         let mut bytes = hex_decode("test", &encrypted_hex).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xFF;
+        // A byte inside the sealed ciphertext (the signature is the last 64).
+        let inside_ciphertext = bytes.len() - 64 - 1;
+        bytes[inside_ciphertext] ^= 0xFF;
         sqlx::query("UPDATE pending_group_invitations SET encrypted_group_key = ? WHERE id = ?")
             .bind(hex_encode(&bytes))
             .bind(&invitation_id)
@@ -1137,9 +1274,9 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(GroupInvitationError::Sharing(
+                Err(GroupInvitationError::Envelope(EnvelopeError::Sharing(
                     SharingKeypairError::DecryptionFailed
-                ))
+                )))
             ),
             "expected DecryptionFailed, got {result:?}"
         );
@@ -1627,7 +1764,7 @@ mod tests {
 
     /// Put an invitation row for `recipient` holding `payload`, as a hostile or
     /// broken sender could.
-    async fn plant(
+    async fn plant_raw(
         pool: &sqlx::SqlitePool,
         recipient: &str,
         recipient_user_fill: u8,
@@ -1651,6 +1788,55 @@ mod tests {
         .bind(&id)
         .bind(recipient)
         .bind(group_id)
+        .bind(hex_encode(&envelope))
+        .bind(crate::providers::utils::now())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// An invitation row whose payload carries `snapshot` and whose wrapper is
+    /// the roster admin's own (so the checks of the roster itself are what is
+    /// tested), with `tweak` free to damage the wrapper's header first.
+    async fn plant_signed(
+        pool: &sqlx::SqlitePool,
+        recipient: &str,
+        row_group: &str,
+        snapshot: &RosterSnapshot,
+        outer_key: &ed25519_dalek::SigningKey,
+        tweak: impl Fn(&mut envelope_signing::Header),
+    ) -> String {
+        let mut conn = pool.acquire().await.unwrap();
+        let owner = resolve_persona_owner(recipient, &mut conn).await.unwrap();
+        let public = sharing_keypair::get_public_key(pool, &owner)
+            .await
+            .unwrap()
+            .unwrap();
+        let roster = snapshot.to_roster(row_group);
+        let mut header = envelope_signing::Header {
+            kind: envelope_signing::Kind::Invitation,
+            reason: envelope_signing::Reason::None,
+            group_id: row_group.to_owned(),
+            sender_member_id: snapshot.admin_member_id.clone(),
+            sender_epoch: snapshot.admin_epoch,
+            generation: 1,
+            recipient_tag: envelope_signing::recipient_tag(row_group, recipient),
+            recipient_public_key: public,
+            roster_hash: envelope_signing::roster_hash(&roster).unwrap(),
+        };
+        tweak(&mut header);
+        let payload = payload_with(snapshot.clone());
+        let envelope = envelope_signing::seal(&header, &payload, outer_key).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO pending_group_invitations
+             (id, recipient_persona_id, group_id, encrypted_group_key, status, created_at)
+             VALUES (?, ?, ?, ?, 'pending', ?)",
+        )
+        .bind(&id)
+        .bind(recipient)
+        .bind(row_group)
         .bind(hex_encode(&envelope))
         .bind(crate::providers::utils::now())
         .execute(&mut *conn)
@@ -1705,36 +1891,30 @@ mod tests {
         let admin = group_signing::signing_key(&[1u8; 32], gid, "mallory", "mu", 1).unwrap();
         let other = group_signing::signing_key(&[2u8; 32], gid, "eve", "eu", 1).unwrap();
 
-        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        let cases: Vec<(&str, RosterSnapshot, &str)> = vec![
             (
                 "signed by a key that is not the admin entry's",
-                payload_with(snapshot_signed_by(gid, MALLORY, &admin, &other, 1)),
+                snapshot_signed_by(gid, MALLORY, &admin, &other, 1),
                 gid,
             ),
             (
                 "a roster made for another group",
-                payload_with(snapshot_signed_by(
-                    "another-group",
-                    "mallory",
-                    &admin,
-                    &admin,
-                    1,
-                )),
+                snapshot_signed_by("another-group", MALLORY, &admin, &admin, 1),
                 gid,
             ),
             (
                 "a roster that names its admin by a Persona id, not a member id",
-                payload_with(snapshot_signed_by(gid, "mallory", &admin, &admin, 1)),
+                snapshot_signed_by(gid, "mallory", &admin, &admin, 1),
                 gid,
             ),
             (
                 "a valid roster but the row names another group",
-                payload_with(snapshot_signed_by(gid, MALLORY, &admin, &admin, 1)),
+                snapshot_signed_by(gid, MALLORY, &admin, &admin, 1),
                 "group-elsewhere",
             ),
         ];
-        for (what, payload, row_group) in cases {
-            let id = plant(pool, &bob, 0xB2, row_group, &payload).await;
+        for (what, snapshot, row_group) in cases {
+            let id = plant_signed(pool, &bob, row_group, &snapshot, &admin, |_| {}).await;
             let registry = GroupKeyRegistry::default();
             let result = accept_invitation(
                 pool,
@@ -1781,7 +1961,7 @@ mod tests {
             old.extend_from_slice(&(text.len() as u16).to_be_bytes());
             old.extend_from_slice(text.as_bytes());
         }
-        let id = plant(pool, &bob, 0xB2, "group-old", &old).await;
+        let id = plant_raw(pool, &bob, 0xB2, "group-old", &old).await;
         let result = accept_invitation(
             pool,
             &id,
@@ -1791,13 +1971,11 @@ mod tests {
             &crate::auth::registry::key_hex_plain(&BOB_DEK),
         )
         .await;
-        assert!(matches!(
-            result,
-            Err(GroupInvitationError::CorruptPayload(
-                _,
-                EnvelopePayloadError::UnsupportedVersion(1)
-            ))
-        ));
+        // The old unsigned form never gets as far as its payload.
+        assert!(
+            matches!(result, Err(GroupInvitationError::Envelope(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1902,5 +2080,112 @@ mod tests {
             .await
             .is_err());
         assert!(!group_store::get_group_db_path(carol, g).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn an_invitation_whose_signed_wrapper_is_wrong_is_refused_and_stays_pending() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (_bob_user, bob, bob_private) = make_user_with_persona(pool, "Bob", 0xB2).await;
+        let gid = "group-wrapper";
+        const MALLORY: &str = "dddddddddddddddddddddddddddddddd";
+        let admin = group_signing::signing_key(&[1u8; 32], gid, "mallory", "mu", 1).unwrap();
+        let other = group_signing::signing_key(&[2u8; 32], gid, "eve", "eu", 1).unwrap();
+        let snapshot = snapshot_signed_by(gid, MALLORY, &admin, &admin, 1);
+
+        type Tweak = Box<dyn Fn(&mut envelope_signing::Header)>;
+        let cases: Vec<(&str, &ed25519_dalek::SigningKey, Tweak)> = vec![
+            (
+                "signed by a key that is not the admin's",
+                &other,
+                Box::new(|_| {}),
+            ),
+            (
+                "another recipient",
+                &admin,
+                Box::new(|h| h.recipient_tag = [9u8; 16]),
+            ),
+            (
+                "another recipient key",
+                &admin,
+                Box::new(|h| h.recipient_public_key = [9u8; 32]),
+            ),
+            (
+                "a different roster than the one inside",
+                &admin,
+                Box::new(|h| h.roster_hash = [9u8; 32]),
+            ),
+            ("no key generation", &admin, Box::new(|h| h.generation = 0)),
+            (
+                "sent by a member that is not the roster's admin",
+                &admin,
+                Box::new(|h| h.sender_member_id = "e".repeat(32)),
+            ),
+            (
+                "sent for another admin epoch",
+                &admin,
+                Box::new(|h| h.sender_epoch = 7),
+            ),
+            (
+                "made for another group",
+                &admin,
+                Box::new(|h| h.group_id = "elsewhere".into()),
+            ),
+        ];
+        for (what, key, tweak) in cases {
+            let id = plant_signed(pool, &bob, gid, &snapshot, key, |h| tweak(h)).await;
+            let registry = GroupKeyRegistry::default();
+            let result = accept_invitation(
+                pool,
+                &id,
+                &bob,
+                &bob_private,
+                &registry,
+                &crate::auth::registry::key_hex_plain(&BOB_DEK),
+            )
+            .await;
+            // A header the AEAD binds fails to decrypt, a header the signature
+            // covers fails to verify: either way it is refused.
+            assert!(
+                matches!(
+                    result,
+                    Err(GroupInvitationError::EnvelopeRejected(_, _))
+                        | Err(GroupInvitationError::Envelope(_))
+                ),
+                "{what}: {result:?}"
+            );
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM pending_group_invitations WHERE id = ?")
+                    .bind(&id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "pending", "{what}");
+            assert!(registry.resident_keys().await.is_empty(), "{what}");
+            assert!(
+                !group_store::get_group_db_path(&bob, gid).unwrap().exists(),
+                "{what}: no group.db was made"
+            );
+        }
+        // Control: the same invitation with nothing damaged is accepted.
+        let ok = plant_signed(pool, &bob, gid, &snapshot, &admin, |_| {}).await;
+        accept_invitation(
+            pool,
+            &ok,
+            &bob,
+            &bob_private,
+            &GroupKeyRegistry::default(),
+            &crate::auth::registry::key_hex_plain(&BOB_DEK),
+        )
+        .await
+        .expect("the untouched invitation is accepted");
+        let mut conn =
+            group_store::open_group_db(&bob, gid, &crate::auth::registry::key_hex(&[0x77u8; 32]))
+                .await
+                .unwrap();
+        assert!(group_member_store::roster_state(&mut conn)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

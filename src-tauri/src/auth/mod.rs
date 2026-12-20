@@ -9,6 +9,7 @@
 
 pub mod data_key;
 pub mod envelope_payload;
+pub mod envelope_signing;
 pub mod epoch_guard;
 pub mod export_password_slot;
 pub mod group_creation;
