@@ -251,10 +251,22 @@ pub async fn send_invitation(
     }
     let mut group_conn =
         group_store::open_group_db(inviter.persona_id, group_id, &group_key_hex).await?;
-    let admin = group_member_store::admin_member(&mut group_conn)
-        .await?
-        .filter(|a| a.persona_id == inviter.persona_id)
-        .ok_or_else(|| GroupInvitationError::NotGroupAdmin(inviter.persona_id.to_owned()))?;
+    // The admin is a member id (items.id=660 U1): the inviter is the admin when
+    // this group.db's own member, for this Persona, is the pinned admin row.
+    let admin = group_member_store::admin_member(&mut group_conn).await?;
+    let own = group_member_store::self_member(&mut group_conn).await?;
+    let admin = match (admin, own) {
+        (Some(a), Some((own_member, own_persona)))
+            if a.member_id == own_member && own_persona == inviter.persona_id =>
+        {
+            a
+        }
+        _ => {
+            return Err(GroupInvitationError::NotGroupAdmin(
+                inviter.persona_id.to_owned(),
+            ))
+        }
+    };
     if admin.key_epoch != inviter.key_epoch {
         return Err(GroupInvitationError::AdminKeyEpochChanged {
             pinned: admin.key_epoch,
@@ -295,7 +307,7 @@ pub async fn send_invitation(
     group_member_store::mark_invited(
         &mut group_conn,
         recipient_persona_id,
-        inviter.persona_id,
+        &admin.member_id,
         &id,
         &created_at,
     )
@@ -314,9 +326,7 @@ pub async fn send_invitation(
     .execute(&mut *conn)
     .await;
     if let Err(e) = inserted {
-        if let Err(undo) =
-            group_member_store::forget_invited(&mut group_conn, recipient_persona_id, &id).await
-        {
+        if let Err(undo) = group_member_store::forget_invited(&mut group_conn, &id).await {
             log::warn!("send_invitation: could not take back the invited row for {id}: {undo}");
         }
         return Err(e.into());
@@ -345,21 +355,21 @@ pub(crate) async fn send_invitation_for_test(
         .await?
         .ok_or_else(|| GroupInvitationError::RecipientHasNoSharingKey(owner_user_id.clone()))?;
 
-    let admin_persona = format!("test-admin-of-{group_id}");
+    let admin_member = group_signing::new_member_id()?;
     let admin_key = group_signing::signing_key(
         &[0x99u8; kdf::MASTER_KEY_LEN],
         group_id,
-        &admin_persona,
+        "test-admin-persona",
         "test-admin-user",
         1,
     )?;
     let roster = group_signing::Roster {
         group_id: group_id.to_owned(),
         generation: 1,
-        admin_persona_id: admin_persona.clone(),
+        admin_member_id: admin_member.clone(),
         admin_epoch: 1,
         entries: vec![group_signing::RosterEntry {
-            persona_id: admin_persona,
+            member_id: admin_member,
             key_epoch: 1,
             status: group_signing::RosterStatus::Active,
             is_admin: true,
@@ -587,12 +597,16 @@ pub async fn accept_invitation(
     .await?;
     match group_member_store::roster_state(&mut group_conn).await? {
         None => {
+            // The invitee names itself inside the group: a random id of its
+            // own, chosen here and never one it was handed (items.id=660 U1).
+            let own_member_id = group_signing::new_member_id()?;
             group_member_store::pin_snapshot(
                 &mut group_conn,
                 &invitation.group_id,
                 &snapshot_roster,
                 &payload.roster.signature,
                 recipient_persona_id,
+                &own_member_id,
                 own_epoch,
                 &own_public_key,
                 invitation_id,
@@ -1341,6 +1355,21 @@ mod tests {
         }
     }
 
+    async fn member_id_of(persona_id: &str, group_id: &str, group_key: &[u8; 32]) -> String {
+        let mut conn = group_store::open_group_db(
+            persona_id,
+            group_id,
+            &crate::auth::registry::key_hex(group_key),
+        )
+        .await
+        .unwrap();
+        group_member_store::self_member(&mut conn)
+            .await
+            .unwrap()
+            .expect("a joined Persona has a self row")
+            .0
+    }
+
     async fn members_of(
         persona_id: &str,
         group_id: &str,
@@ -1377,12 +1406,18 @@ mod tests {
 
         // Alice's side: Bob is 'invited', with no key yet.
         let alice_view = members_of(&a.persona_id, &a.group_id, &a.group_key).await;
+        let alice_mid = member_id_of(&a.persona_id, &a.group_id, &a.group_key).await;
         assert_eq!(alice_view.len(), 2);
-        let invited = alice_view.iter().find(|m| m.persona_id == bob).unwrap();
+        let invited = alice_view
+            .iter()
+            .find(|m| m.local_persona_id.as_deref() == Some(bob.as_str()))
+            .unwrap();
+        // It has no member id yet: the invitee picks its own when it joins.
+        assert_eq!(invited.member_id, format!("invited:{inv}"));
         assert_eq!(invited.status, group_member_store::MemberStatus::Invited);
         assert_eq!(invited.signing_public_key, None);
         assert_eq!(invited.invitation_id.as_deref(), Some(inv.as_str()));
-        assert_eq!(invited.added_by_persona_id, a.persona_id);
+        assert_eq!(invited.added_by_member_id, alice_mid);
 
         // Bob accepts.
         let registry = GroupKeyRegistry::default();
@@ -1400,10 +1435,7 @@ mod tests {
         // Bob's side: Alice pinned as the admin with her real key, himself active.
         let bob_view = members_of(&bob, &a.group_id, &a.group_key).await;
         assert_eq!(bob_view.len(), 2);
-        let alice_row = bob_view
-            .iter()
-            .find(|m| m.persona_id == a.persona_id)
-            .unwrap();
+        let alice_row = bob_view.iter().find(|m| m.member_id == alice_mid).unwrap();
         assert!(alice_row.is_admin && !alice_row.verified);
         assert_eq!(
             alice_row.signing_public_key,
@@ -1412,7 +1444,20 @@ mod tests {
                     .unwrap()
             )
         );
-        let own = bob_view.iter().find(|m| m.persona_id == bob).unwrap();
+        let own = bob_view
+            .iter()
+            .find(|m| m.local_persona_id.as_deref() == Some(bob.as_str()))
+            .unwrap();
+        // Bob chose his own id: random, his, and neither Alice's nor his Persona id.
+        assert!(group_signing::is_member_id(&own.member_id));
+        assert_ne!(own.member_id, alice_mid);
+        assert_ne!(own.member_id, bob);
+        // Nothing Bob holds about the group names a Persona: Alice's row carries
+        // her member id and no local Persona (Bob does not know it).
+        assert_eq!(alice_row.local_persona_id, None);
+        assert!(bob_view
+            .iter()
+            .all(|m| m.member_id != a.persona_id && m.added_by_member_id != a.persona_id));
         assert_eq!(own.status, group_member_store::MemberStatus::Active);
         assert!(!own.is_admin);
         assert_eq!(
@@ -1625,10 +1670,10 @@ mod tests {
         let roster = group_signing::Roster {
             group_id: group_id.to_owned(),
             generation,
-            admin_persona_id: admin_persona.to_owned(),
+            admin_member_id: admin_persona.to_owned(),
             admin_epoch: 1,
             entries: vec![group_signing::RosterEntry {
-                persona_id: admin_persona.to_owned(),
+                member_id: admin_persona.to_owned(),
                 key_epoch: 1,
                 status: group_signing::RosterStatus::Active,
                 is_admin: true,
@@ -1656,13 +1701,14 @@ mod tests {
         let pool = &_env.pool;
         let (_bob_user, bob, bob_private) = make_user_with_persona(pool, "Bob", 0xB2).await;
         let gid = "group-hostile";
+        const MALLORY: &str = "dddddddddddddddddddddddddddddddd";
         let admin = group_signing::signing_key(&[1u8; 32], gid, "mallory", "mu", 1).unwrap();
         let other = group_signing::signing_key(&[2u8; 32], gid, "eve", "eu", 1).unwrap();
 
         let cases: Vec<(&str, Vec<u8>, &str)> = vec![
             (
                 "signed by a key that is not the admin entry's",
-                payload_with(snapshot_signed_by(gid, "mallory", &admin, &other, 1)),
+                payload_with(snapshot_signed_by(gid, MALLORY, &admin, &other, 1)),
                 gid,
             ),
             (
@@ -1677,8 +1723,13 @@ mod tests {
                 gid,
             ),
             (
-                "a valid roster but the row names another group",
+                "a roster that names its admin by a Persona id, not a member id",
                 payload_with(snapshot_signed_by(gid, "mallory", &admin, &admin, 1)),
+                gid,
+            ),
+            (
+                "a valid roster but the row names another group",
+                payload_with(snapshot_signed_by(gid, MALLORY, &admin, &admin, 1)),
                 "group-elsewhere",
             ),
         ];

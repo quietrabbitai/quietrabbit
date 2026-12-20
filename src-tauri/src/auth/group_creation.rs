@@ -162,10 +162,14 @@ pub async fn create_group(
         &current_user_id,
         key_epoch,
     )?;
+    // The creator's name INSIDE this group: random, its own, never its Persona
+    // id (items.id=660 U1, audit L-27).
+    let creator_member_id = group_signing::new_member_id()?;
     group_member_store::seed_creator(
         &mut group_conn,
         &group_id,
         creator_persona_id,
+        &creator_member_id,
         key_epoch,
         &creator_signing_key,
         &crate::providers::utils::now(),
@@ -537,7 +541,16 @@ mod tests {
         let members = group_member_store::list_members(&mut conn).await.unwrap();
         assert_eq!(members.len(), 1, "only the creator");
         let me = &members[0];
-        assert_eq!(me.persona_id, persona_id);
+        // Named inside the group by a random member id, never by its Persona
+        // id, which stays local (items.id=660 U1).
+        assert!(group_signing::is_member_id(&me.member_id));
+        assert_ne!(me.member_id, persona_id);
+        assert_eq!(me.local_persona_id.as_deref(), Some(persona_id.as_str()));
+        assert_eq!(
+            group_member_store::self_member(&mut conn).await.unwrap(),
+            Some((me.member_id.clone(), persona_id.clone()))
+        );
+        assert!(group_member_store::is_admin_self(&mut conn).await.unwrap());
         assert!(me.is_admin && !me.verified);
         assert_eq!(
             me.status,
@@ -566,13 +579,58 @@ mod tests {
             .await
             .is_err());
         assert!(sqlx::query(
-            "INSERT INTO group_members (persona_id, key_epoch, signing_public_key, status,
-             added_by_persona_id, is_admin, first_seen_at)
+            "INSERT INTO group_members (member_id, key_epoch, signing_public_key, status,
+             added_by_member_id, is_admin, first_seen_at)
              VALUES ('other', 1, x'00', 'active', 'x', 1, 't')"
         )
         .execute(&mut conn)
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_same_persona_gets_unrelated_member_ids_in_two_groups() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let key_registry = KeyRegistry::default();
+        let group_key_registry = GroupKeyRegistry::default();
+        let (_user_id, persona_id) =
+            make_logged_in_user_with_persona(pool, "Alice", 0x77, &key_registry).await;
+        let mut seen = Vec::new();
+        for name in ["one", "two"] {
+            let group_id = create_group(
+                pool,
+                &persona_id,
+                name,
+                "L",
+                &group_key_registry,
+                &key_registry,
+            )
+            .await
+            .unwrap();
+            let hex = group_key_registry
+                .key_hex_for(&persona_id, &group_id)
+                .await
+                .unwrap();
+            let mut conn = group_store::open_group_db(&persona_id, &group_id, &hex)
+                .await
+                .unwrap();
+            let (member_id, _) = group_member_store::self_member(&mut conn)
+                .await
+                .unwrap()
+                .unwrap();
+            // The roster and its signed bytes name no Persona id.
+            let roster = group_member_store::current_roster(&mut conn, &group_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let bytes = roster.canonical_bytes().unwrap();
+            assert!(!bytes
+                .windows(persona_id.len())
+                .any(|w| w == persona_id.as_bytes()));
+            seen.push(member_id);
+        }
+        assert_ne!(seen[0], seen[1], "one Persona, two groups, two ids");
     }
 
     #[tokio::test]

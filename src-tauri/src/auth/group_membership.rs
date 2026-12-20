@@ -283,11 +283,14 @@ pub async fn authorize_departure(
                 &crate::auth::registry::key_hex(group_key),
             )
             .await?;
+            // The admin is a member id (items.id=660 U1): the acting Persona is
+            // the admin when its own member in this group.db is the pinned
+            // admin row.
             let admin = crate::persistence::group_member_store::admin_member(&mut conn).await?;
-            match admin {
-                Some(a)
-                    if a.persona_id == acting_persona_id
-                        && a.persona_id != departing_persona_id =>
+            let own = crate::persistence::group_member_store::self_member(&mut conn).await?;
+            match (admin, own) {
+                (Some(a), Some((own_member, own_persona)))
+                    if a.member_id == own_member && own_persona == acting_persona_id =>
                 {
                     Ok(())
                 }

@@ -25,9 +25,9 @@
 //                u16 BE length + UTF-8 sender_label,
 //                the admin-signed roster snapshot (RosterSnapshot below):
 //                  u64 BE generation,
-//                  u16 BE length + UTF-8 admin_persona_id, u64 BE admin_epoch,
+//                  u16 BE length + UTF-8 admin_member_id, u64 BE admin_epoch,
 //                  u16 BE entry count, then per entry
-//                    u16 BE length + UTF-8 persona_id, u64 BE key_epoch,
+//                    u16 BE length + UTF-8 member_id, u64 BE key_epoch,
 //                    u8 status (1 active, 2 removed), u8 is_admin (0 or 1),
 //                    32-byte Ed25519 public key,
 //                  64-byte Ed25519 signature
@@ -103,7 +103,7 @@ pub struct InvitationPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterSnapshot {
     pub generation: u64,
-    pub admin_persona_id: String,
+    pub admin_member_id: String,
     pub admin_epoch: u64,
     pub entries: Vec<RosterEntry>,
     pub signature: [u8; 64],
@@ -113,7 +113,7 @@ impl RosterSnapshot {
     pub fn from_roster(roster: &Roster, signature: [u8; 64]) -> Self {
         RosterSnapshot {
             generation: roster.generation,
-            admin_persona_id: roster.admin_persona_id.clone(),
+            admin_member_id: roster.admin_member_id.clone(),
             admin_epoch: roster.admin_epoch,
             entries: roster.entries.clone(),
             signature,
@@ -125,7 +125,7 @@ impl RosterSnapshot {
         Roster {
             group_id: group_id.to_owned(),
             generation: self.generation,
-            admin_persona_id: self.admin_persona_id.clone(),
+            admin_member_id: self.admin_member_id.clone(),
             admin_epoch: self.admin_epoch,
             entries: self.entries.clone(),
         }
@@ -174,11 +174,11 @@ fn push_snapshot(out: &mut Vec<u8>, snap: &RosterSnapshot) -> Result<(), Envelop
         return Err(EnvelopePayloadError::BadSnapshot);
     }
     out.extend_from_slice(&snap.generation.to_be_bytes());
-    push_text(out, &snap.admin_persona_id)?;
+    push_text(out, &snap.admin_member_id)?;
     out.extend_from_slice(&snap.admin_epoch.to_be_bytes());
     out.extend_from_slice(&(snap.entries.len() as u16).to_be_bytes());
     for e in &snap.entries {
-        push_text(out, &e.persona_id)?;
+        push_text(out, &e.member_id)?;
         out.extend_from_slice(&e.key_epoch.to_be_bytes());
         out.push(match e.status {
             RosterStatus::Active => 1,
@@ -263,7 +263,7 @@ impl<'a> Reader<'a> {
 
     fn snapshot(&mut self) -> Result<RosterSnapshot, EnvelopePayloadError> {
         let generation = self.u64()?;
-        let admin_persona_id = self.text()?;
+        let admin_member_id = self.text()?;
         let admin_epoch = self.u64()?;
         let count_bytes = self.take(2)?;
         let count = u16::from_be_bytes([count_bytes[0], count_bytes[1]]) as usize;
@@ -272,7 +272,7 @@ impl<'a> Reader<'a> {
         }
         let mut entries = Vec::with_capacity(count.min(64));
         for _ in 0..count {
-            let persona_id = self.text()?;
+            let member_id = self.text()?;
             let key_epoch = self.u64()?;
             let status = match self.u8()? {
                 1 => RosterStatus::Active,
@@ -287,7 +287,7 @@ impl<'a> Reader<'a> {
             let mut public_key = [0u8; 32];
             public_key.copy_from_slice(self.take(32)?);
             entries.push(RosterEntry {
-                persona_id,
+                member_id,
                 key_epoch,
                 status,
                 is_admin,
@@ -298,7 +298,7 @@ impl<'a> Reader<'a> {
         signature.copy_from_slice(self.take(64)?);
         Ok(RosterSnapshot {
             generation,
-            admin_persona_id,
+            admin_member_id,
             admin_epoch,
             entries,
             signature,
@@ -363,7 +363,7 @@ mod tests {
     fn snapshot() -> RosterSnapshot {
         let entry =
             |persona: &str, epoch: u64, admin: bool, status: RosterStatus, fill: u8| RosterEntry {
-                persona_id: persona.to_owned(),
+                member_id: persona.to_owned(),
                 key_epoch: epoch,
                 status,
                 is_admin: admin,
@@ -371,7 +371,7 @@ mod tests {
             };
         RosterSnapshot {
             generation: 5,
-            admin_persona_id: "alice".to_owned(),
+            admin_member_id: "alice".to_owned(),
             admin_epoch: 2,
             entries: vec![
                 entry("alice", 2, true, RosterStatus::Active, 1),
@@ -552,7 +552,7 @@ mod tests {
         let mut many = invitation();
         many.roster.entries = (0..=MAX_SNAPSHOT_ENTRIES)
             .map(|i| RosterEntry {
-                persona_id: format!("p{i}"),
+                member_id: format!("p{i}"),
                 key_epoch: 1,
                 status: RosterStatus::Active,
                 is_admin: false,

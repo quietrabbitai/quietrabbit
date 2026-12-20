@@ -28,9 +28,9 @@
 //
 // CANONICAL ENCODING. Domain tag, then length-prefixed fields: a string is a
 // u32 big-endian length and its bytes, a number is fixed width big-endian. The
-// entries are sorted by (persona_id, key_epoch) before encoding, so the same
+// entries are sorted by (member_id, key_epoch) before encoding, so the same
 // roster always gives the same bytes whatever order it was built in, and a
-// duplicate (persona_id, key_epoch) is refused rather than encoded twice.
+// duplicate (member_id, key_epoch) is refused rather than encoded twice.
 // Every field of every entry is covered, so changing any one changes the bytes.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -67,6 +67,29 @@ pub enum SigningError {
     BadSignature,
     #[error("the roster's admin is not one of its own active entries with that key")]
     AdminNotInRoster,
+    #[error("no random bytes for a member id: {0}")]
+    RandomSource(String),
+}
+
+/// A member id: the name a member has INSIDE one group (items.id=660 U1,
+/// decisions.id=918 contextual separation, audit L-27). It is 128 random bits
+/// as 32 lowercase hex digits, chosen once by the member's own install when it
+/// joins (the creator's at creation), and never derived from the Persona id, so
+/// nobody who sees the member in two groups can link the two ids.
+pub const MEMBER_ID_LEN: usize = 32;
+
+pub fn new_member_id() -> Result<String, SigningError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| SigningError::RandomSource(e.to_string()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// True for the shape `new_member_id` makes. Anything else (a Persona UUID, a
+/// name) is not a member id and is refused where a roster is pinned.
+pub fn is_member_id(s: &str) -> bool {
+    s.len() == MEMBER_ID_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A member's state in a roster. `Invited` is not here: an invited member has
@@ -88,20 +111,20 @@ impl RosterStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterEntry {
-    pub persona_id: String,
+    pub member_id: String,
     pub key_epoch: u64,
     pub status: RosterStatus,
     pub is_admin: bool,
     pub public_key: [u8; 32],
 }
 
-/// The roster the admin signs. `admin_persona_id` and `admin_epoch` name the
+/// The roster the admin signs. `admin_member_id` and `admin_epoch` name the
 /// entry whose key made (or must verify) the signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Roster {
     pub group_id: String,
     pub generation: u64,
-    pub admin_persona_id: String,
+    pub admin_member_id: String,
     pub admin_epoch: u64,
     pub entries: Vec<RosterEntry>,
 }
@@ -149,22 +172,22 @@ impl Roster {
         }
         let mut entries: Vec<&RosterEntry> = self.entries.iter().collect();
         entries.sort_by(|a, b| {
-            (a.persona_id.as_str(), a.key_epoch).cmp(&(b.persona_id.as_str(), b.key_epoch))
+            (a.member_id.as_str(), a.key_epoch).cmp(&(b.member_id.as_str(), b.key_epoch))
         });
         for pair in entries.windows(2) {
-            if pair[0].persona_id == pair[1].persona_id && pair[0].key_epoch == pair[1].key_epoch {
-                return Err(SigningError::DuplicateEntry(pair[0].persona_id.clone()));
+            if pair[0].member_id == pair[1].member_id && pair[0].key_epoch == pair[1].key_epoch {
+                return Err(SigningError::DuplicateEntry(pair[0].member_id.clone()));
             }
         }
         let mut out = Vec::with_capacity(128 + entries.len() * 96);
         out.extend_from_slice(ROSTER_DOMAIN);
         push_str(&mut out, &self.group_id)?;
         out.extend_from_slice(&self.generation.to_be_bytes());
-        push_str(&mut out, &self.admin_persona_id)?;
+        push_str(&mut out, &self.admin_member_id)?;
         out.extend_from_slice(&self.admin_epoch.to_be_bytes());
         out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
         for e in entries {
-            push_str(&mut out, &e.persona_id)?;
+            push_str(&mut out, &e.member_id)?;
             out.extend_from_slice(&e.key_epoch.to_be_bytes());
             out.push(e.status.code());
             out.push(u8::from(e.is_admin));
@@ -177,7 +200,7 @@ impl Roster {
     /// names as its signer.
     fn admin_entry(&self) -> Option<&RosterEntry> {
         self.entries.iter().find(|e| {
-            e.persona_id == self.admin_persona_id
+            e.member_id == self.admin_member_id
                 && e.key_epoch == self.admin_epoch
                 && e.is_admin
                 && e.status == RosterStatus::Active
@@ -253,7 +276,7 @@ mod tests {
 
     fn entry(persona: &str, epoch: u64, admin: bool, group: &str) -> RosterEntry {
         RosterEntry {
-            persona_id: persona.to_owned(),
+            member_id: persona.to_owned(),
             key_epoch: epoch,
             status: RosterStatus::Active,
             is_admin: admin,
@@ -265,7 +288,7 @@ mod tests {
         Roster {
             group_id: "g1".into(),
             generation: 3,
-            admin_persona_id: "alice".into(),
+            admin_member_id: "alice".into(),
             admin_epoch: 1,
             entries: vec![
                 entry("alice", 1, true, "g1"),
@@ -351,7 +374,7 @@ mod tests {
             (
                 "admin persona",
                 Roster {
-                    admin_persona_id: "bob".into(),
+                    admin_member_id: "bob".into(),
                     ..r.clone()
                 },
             ),
@@ -364,7 +387,7 @@ mod tests {
             ),
             ("entry persona", {
                 let mut t = r.clone();
-                t.entries[1].persona_id = "bobby".into();
+                t.entries[1].member_id = "bobby".into();
                 t
             }),
             ("entry epoch", {
@@ -550,5 +573,25 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(member_fingerprint(&k), want);
+    }
+
+    #[test]
+    fn a_member_id_is_random_hex_and_never_a_persona_id() {
+        let a = new_member_id().unwrap();
+        let b = new_member_id().unwrap();
+        assert_ne!(a, b, "128 random bits");
+        assert!(is_member_id(&a) && is_member_id(&b));
+        assert_eq!(a.len(), MEMBER_ID_LEN);
+        for not in [
+            "",
+            "alice",
+            "0b2c8d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "gggggggggggggggggggggggggggggggg",
+        ] {
+            assert!(!is_member_id(not), "{not:?}");
+        }
     }
 }

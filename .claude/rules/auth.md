@@ -126,7 +126,11 @@ the registry, mark the row applied. Which key group.db is under is found by open
 - The roster is admin-signed canonical bytes (Roster::canonical_bytes, domain `QuietRabbit-v1|group-roster|`).
   verify_roster is strict and needs the pinned admin key. Trust on first use: an invitee pins the admin key
   the snapshot carries (group_member_store::pin_snapshot); later rosters must verify against that pin.
-- group_003.sql: group_members, group_roster_state, group_key_successors. The admin flag and admin row are
+- Member ids (items.id=660 U1, audit L-27): inside a group a member is named by a random 128-bit id its own
+  install chose (the creator at creation, the invitee at accept), never by a Persona id. Rosters, invitations and
+  sync files carry member ids only. A Persona id stays in two LOCAL columns: group_members.local_persona_id and
+  the group_self row. An invited row is keyed `invited:<invitation id>` until the join statement names it.
+- group_003.sql: group_members, group_self, group_roster_state, group_key_successors. The admin flag and admin row are
   immutable and there is one admin Persona (decisions.id=921: the creator). An invited member has no key
   (key_epoch 0) and is not in a roster until its join statement exists (step 5, not built).
 - Invitation payload is format version 2 and carries the signed roster snapshot; the rotation payload stays
