@@ -183,6 +183,38 @@ pub async fn list_members(conn: &mut SqliteConnection) -> Result<Vec<Member>, Me
     rows.iter().map(member_from_row).collect()
 }
 
+/// Every row, conflicted ones included, ordered by member id then epoch. ONLY
+/// for showing a person the state of a member (items.id=659 step 8): nothing
+/// that decides trust reads it, because a conflicted key must not be trusted.
+pub async fn list_all_rows(conn: &mut SqliteConnection) -> Result<Vec<Member>, MemberStoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {MEMBER_COLUMNS} FROM group_members ORDER BY member_id, key_epoch"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.iter().map(member_from_row).collect()
+}
+
+/// Mark one active row's key as checked by a person (items.id=659 step 8).
+/// LOCAL ONLY: nothing that is signed, published or synced carries the flag, so
+/// each person's check is their own. Returns whether a row changed.
+pub async fn set_verified(
+    conn: &mut SqliteConnection,
+    member_id: &str,
+    key_epoch: u64,
+) -> Result<bool, MemberStoreError> {
+    let changed = sqlx::query(
+        "UPDATE group_members SET verified = 1
+         WHERE member_id = ? AND key_epoch = ? AND status = 'active'",
+    )
+    .bind(member_id)
+    .bind(to_i64(key_epoch, "key_epoch")?)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
 /// The admin's newest row, or None while the group has none.
 pub async fn admin_member(conn: &mut SqliteConnection) -> Result<Option<Member>, MemberStoreError> {
     let row = sqlx::query(&format!(

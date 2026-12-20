@@ -1320,6 +1320,10 @@ mod tests {
     /// take a lease, each with the reason it is safe (or required) to skip.
     const COMMAND_EXEMPT: &[(&str, &str)] = &[
         (
+            "group::list_group_members",
+            "read-only (items.id=659 step 8): reads the Persona's own group.db and the Persona names, writes nothing, so a rotation cannot lose a write of it",
+        ),
+        (
             "auth::login",
             "runs before a session exists; its account-data work is inside finish_login, which takes its own lease",
         ),

@@ -376,11 +376,17 @@ pub fn db_key_for(
 /// The (group id, group key hex) pairs in the personal.db at `path`, read under
 /// `key_hex`. For the group key successor step at the end of a rotation, which
 /// runs while the store openers refuse the account (items.id=659 step 6): it
-/// reads, never creates a file (a database set aside or missing stays so). A database with no group_keys table has none.
+/// reads, never creates a file (a database set aside or missing stays so). A
+/// database with no group_keys table has none.
+///
+/// Each group key string comes back in a `Zeroizing<String>` so the caller's copy
+/// is wiped when it is dropped. The row sqlx decodes it from holds its own
+/// buffer that this code cannot wipe: the string is moved out of it, not copied
+/// again, so no further plain copy is made here.
 pub async fn read_group_keys(
     path: &Path,
     key_hex: &str,
-) -> Result<Vec<(String, String)>, RekeyError> {
+) -> Result<Vec<(String, Zeroizing<String>)>, RekeyError> {
     let failed = |detail: String| RekeyError::Unreadable(detail);
     let mut conn = crate::providers::utils::connect_options_encrypted(path, key_hex)
         .map_err(|e| failed(e.to_string()))?
@@ -393,7 +399,7 @@ pub async fn read_group_keys(
             .fetch_optional(&mut conn)
             .await
             .map_err(|e| failed(e.to_string()))?;
-    let rows = if exists.is_some() {
+    let rows: Vec<(String, String)> = if exists.is_some() {
         sqlx::query_as("SELECT group_id, group_key_hex FROM group_keys ORDER BY group_id")
             .fetch_all(&mut conn)
             .await
@@ -402,7 +408,10 @@ pub async fn read_group_keys(
         Vec::new()
     };
     let _ = conn.close().await;
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|(group, key)| (group, Zeroizing::new(key)))
+        .collect())
 }
 
 /// Delete the OWNER rows of persona_share_sync_settings for `personas` in the

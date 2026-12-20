@@ -186,3 +186,5 @@ the registry, mark the row applied. Which key group.db is under is found by open
 - Step 6 (items.id=659): a data-key rotation signs a successor statement with the old group key for every group of the
   account, from `key_rotation::complete`. The admin's own change re-signs the roster at the new admin epoch. See
   group-sync.md.
+- Step 8 (items.id=659): list_group_members and set_group_member_verified (auth/group_member_view.rs). Fingerprint
+  check is display only and local. See group-sync.md.

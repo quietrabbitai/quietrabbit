@@ -135,6 +135,35 @@ Limits: a member whose group was skipped at rotation (see above), or whose insta
 no statement and is held until removed and invited again. A key change on an install that never ran the sweep is seen by
 others only after it does. Two statements that conflict are never merged.
 
+### The member list and the fingerprint check (items.id=659 step 8)
+
+`auth/group_member_view.rs` is what a person sees of a group's members. Its commands (`list_group_members`,
+`set_group_member_verified`) are registered in ipc.rs, take `acting_persona_id`, and open only that Persona's own
+group.db (never creating one: a group it does not have gives the same fixed refusal as one that does not exist).
+
+- **List**: one entry per member, the admin first. The current key is the newest TRUSTED row (a key named by two
+  conflicting statements is not trusted, `list_all_rows` is for display only and no trust read uses it). It shows the
+  key's fingerprint (`member_fingerprint`), `verified`, `key_changed`, `previous_fingerprint` and
+  `conflicted` with both disputed candidate fingerprints. A name appears only for a Persona on this install (no label
+  is stored for any other member). An invited row has NO member id and no invitation id. A Persona id never appears.
+- **`key_changed`** is true while the member has more than one trusted epoch, and stays true after the new key is
+  checked. `previous_fingerprint` is always the key immediately before the current one.
+- **Verify** (`set_verified`): the typed fingerprint (spaces and case ignored) is compared with the current epoch's
+  key this install pins. Wrong gives one fixed text and writes nothing. Refused: own key, an unknown or invited member, a
+  removed member, a disputed member ("remove them and invite them again"), a pre-659 group (no member list), and another
+  Persona's group. It writes one column of the local group.db. It is LOCAL: no roster, statement or sync file carries
+  it (test: roster, state and statements are unchanged by it).
+- **What `verified` gates: nothing.** No apply, invitation or sync path reads it. A gate would break every group at first
+  contact, since nobody starts verified. A successor row is inserted unverified, so a changed key shows unverified until
+  checked again (the old row keeps its flag as history).
+- **The conflict hold is unchanged.** decisions.id=919 point 4 says a person verifies the fingerprint. What is built holds
+  the member's files until removal and re-invitation, and verifying one of two disputed candidates is not possible (neither
+  is pinned). The list shows both so a person can see what is disputed. Choosing one would need the admin to re-sign
+  the roster: a design question, not built.
+- **Not built (note for the cross-install design)**: `remove_group_member` takes a departing Persona id and finds the member
+  through `local_persona_id`, which only a Persona on this install has. The admin cannot remove a member who lives on
+  another install by this command. A remove-by-member-id path is needed before the items.id=407 screen can offer removal.
+
 ### A group made before signed rosters (no admin row)
 
 Such a group.db has documents and no `group_self`, no roster and no admin row. It is NOT migrated and never gets one.

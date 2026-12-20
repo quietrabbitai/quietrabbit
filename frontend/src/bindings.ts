@@ -829,6 +829,21 @@ export const commands = {
 	 */
 	removeGroupMember: (groupId: string, actingPersonaId: string, departingPersonaId: string, reason: string, senderLabel: string) => typedError<null, string>(__TAURI_INVOKE("remove_group_member", { groupId, actingPersonaId, departingPersonaId, reason, senderLabel })),
 	/**
+	 *  The members of one group, for the acting Persona's own view (items.id=659
+	 *  step 8). Public-key fingerprints and flags only: see auth::group_member_view
+	 *  for what it never returns (a Persona id, an invitation id, key material).
+	 *  `acting_persona_id` must belong to the logged-in account and have the group's
+	 *  key unlocked.
+	 */
+	listGroupMembers: (groupId: string, actingPersonaId: string) => typedError<GroupMemberInfo[], string>(__TAURI_INVOKE("list_group_members", { groupId, actingPersonaId })),
+	/**
+	 *  Record that the acting Persona compared a member's fingerprint with the key
+	 *  this install pins for them (items.id=659 step 8, decisions.id=919). The
+	 *  fingerprint must match the member's CURRENT key: a mismatch writes nothing.
+	 *  Each person's own act, held only in their own group.db, and never synced.
+	 */
+	setGroupMemberVerified: (groupId: string, actingPersonaId: string, memberId: string, fingerprint: string) => typedError<null, string>(__TAURI_INVOKE("set_group_member_verified", { groupId, actingPersonaId, memberId, fingerprint })),
+	/**
 	 *  Create a new group: generates its symmetric key and id, materializes the
 	 *  creator's own local group.db, and establishes the creator's own
 	 *  membership state (items.id=291). See auth::group_creation's own module
@@ -1972,6 +1987,32 @@ export type GpuInfo = {
 
 export type GpuVendor = "nvidia" | "amd" | "intel" | "apple" | "other";
 
+export type GroupMemberInfo = {
+	/**  The wire id. None while invited (the invitee picks it when it joins). */
+	member_id: string | null,
+	/**
+	 *  The Persona's name when the row is a Persona on this install. No name is
+	 *  stored for any other member.
+	 */
+	label: string | null,
+	is_self: boolean,
+	is_admin: boolean,
+	status: MemberStatusView,
+	/**  The current key's fingerprint (None while invited). */
+	fingerprint: string | null,
+	key_epoch: number,
+	/**  This person checked the current key's fingerprint. */
+	verified: boolean,
+	/**  The member has more than one trusted key epoch. */
+	key_changed: boolean,
+	/**  The key immediately before the current one, when there is one. */
+	previous_fingerprint: string | null,
+	/**  Two statements name different new keys for the current key. */
+	conflicted: boolean,
+	/**  The fingerprints of the disputed new keys (empty unless conflicted). */
+	conflicting_fingerprints: string[],
+};
+
 export type GroupSyncSettingsInfo = {
 	folder_path: string,
 	last_synced_at: string | null,
@@ -2321,6 +2362,8 @@ export type LocalModelSummary = {
 	cloud_chat_visible: boolean,
 	hardware_requirement: string | null,
 };
+
+export type MemberStatusView = "invited" | "active" | "removed";
 
 export type MessageInfo = {
 	id: string,
