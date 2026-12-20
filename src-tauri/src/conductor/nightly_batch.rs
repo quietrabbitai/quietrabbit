@@ -12,14 +12,16 @@
 // Part 1 scope only: this self-check confirms qr-admin.focus resolves via
 // load_focus_definition -- the identity anchor items.id=52's scoping doc
 // calls for -- and updates its own schedule state. It creates no Topic or
-// output row; items.id=52 Part 3+ (quality re-assessment, gap-detection,
-// dedup) is what will have real findings to write, once built.
+// output row. items.id=593 (Part 2, the nightly quality pass) runs on the
+// same tick from main.rs, in conductor::nightly_quality, with its own
+// completion key (quality_pass_done_at); it reads read_nightly_batch_hour and
+// is_due from here. Part 3+ (gap-detection, dedup) is unbuilt.
 
 use chrono::{DateTime, Local, LocalResult, TimeZone, Utc};
 
 const DEFAULT_HOUR: u32 = 2;
 
-async fn read_nightly_batch_hour(pool: &sqlx::SqlitePool) -> u32 {
+pub(crate) async fn read_nightly_batch_hour(pool: &sqlx::SqlitePool) -> u32 {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT value FROM instance_config WHERE key = 'nightly_batch_hour'")
             .fetch_optional(pool)
@@ -65,7 +67,11 @@ async fn write_last_run_at(pool: &sqlx::SqlitePool, now: DateTime<Utc>) {
 /// given the last completed run (if any)? Kept separate from its DB-reading
 /// caller for the same reason auth::idle_timeout::is_idle_expired is --
 /// directly unit-testable without a database.
-fn is_due(hour: u32, last_run_at: Option<DateTime<Utc>>, now_local: DateTime<Local>) -> bool {
+pub(crate) fn is_due(
+    hour: u32,
+    last_run_at: Option<DateTime<Utc>>,
+    now_local: DateTime<Local>,
+) -> bool {
     let Some(naive_boundary) = now_local.date_naive().and_hms_opt(hour, 0, 0) else {
         log::error!("nightly_batch: could not construct {hour}:00:00, skipping tick");
         return false;
