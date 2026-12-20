@@ -2033,6 +2033,35 @@ export type GpuInfo = {
 	usable_by_ollama: OllamaUsability,
 };
 
+/**
+ *  Whether the GPU rows are what the OS could verify (items.id=608/609 S1).
+ *  Complete: nothing was missed. Partial: some rows were read, and the gaps
+ *  say what was not. Failed: the backend read no row (any rows are wgpu's
+ *  presence-only fallback). Only a Complete profile is cached for good.
+ */
+export type GpuReading = "complete" | ({ partial: GpuReadingGap[] }) & { failed?: never } | ({ failed: GpuReadingGap[] }) & { partial?: never };
+
+/**
+ *  Why a GPU reading is not complete (items.id=608/609 S1). Short codes only:
+ *  the screen that shows them (items.id=580) owns the words.
+ */
+export type GpuReadingGap = 
+/**  An NVIDIA card is present and NVML gave nothing (no driver, or it failed). */
+"nvml_unavailable" | 
+/**  Windows (items.id=608): the DXGI adapter walk failed. */
+"dxgi_failed" | 
+/**  macOS (items.id=609): Metal listed no device. */
+"metal_no_device" | 
+/**  macOS (items.id=609): Metal gave no working-set budget. */
+"metal_no_budget" | 
+/**  Linux: a GPU adapter was seen but /sys/class/drm could not be read. */
+"sysfs_unreadable" | 
+/**
+ *  This build has no GPU reader for this OS yet (until items.id=608 and
+ *  609 replace the no-op backend), and an adapter was seen.
+ */
+"no_os_reader";
+
 export type GpuVendor = "nvidia" | "amd" | "intel" | "apple" | "other";
 
 export type GroupMemberInfo = {
@@ -2119,6 +2148,11 @@ export type HardwareProfile = {
 	 *  dedicated over integrated, then most VRAM. None when no GPU.
 	 */
 	primary_gpu: GpuInfo | null,
+	/**
+	 *  Whether `gpus` is everything the OS could verify (items.id=608/609 S1).
+	 *  Not Complete tells "could not read the GPU" apart from "no GPU".
+	 */
+	gpu_reading: GpuReading,
 };
 
 export type HealthResponse = {

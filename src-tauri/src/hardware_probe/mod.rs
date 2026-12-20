@@ -75,7 +75,7 @@
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use sysinfo::System;
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -137,8 +137,9 @@ impl RamClass {
 
 /// Bumped whenever the HardwareProfile shape or detection semantics change.
 /// A cached profile with a different (or missing) version is re-detected.
-/// v1 = pre-items.id=606 shape (gpu_present/gpu_vram_class); v2 = gpus list.
-pub const PROFILE_VERSION: u32 = 2;
+/// v1 = pre-items.id=606 shape (gpu_present/gpu_vram_class); v2 = gpus list;
+/// v3 = gpu_reading (items.id=608/609 S1).
+pub const PROFILE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -197,22 +198,97 @@ pub struct AdapterHint {
     pub is_integrated: bool,
 }
 
-/// Per-OS GPU backend. Linux is implemented (items.id=606); Windows
-/// (items.id=608) and macOS (items.id=609) implement this and replace the
-/// no-op backend below. Backends return only what they can verify; vendors
-/// they miss fall back to a wgpu-derived Unknown entry.
-pub trait GpuBackend {
-    fn probe(&self, hints: &[AdapterHint]) -> Vec<GpuInfo>;
+/// Why a GPU reading is not complete (items.id=608/609 S1). Short codes only:
+/// the screen that shows them (items.id=580) owns the words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuReadingGap {
+    /// An NVIDIA card is present and NVML gave nothing (no driver, or it failed).
+    NvmlUnavailable,
+    /// Windows (items.id=608): the DXGI adapter walk failed.
+    DxgiFailed,
+    /// macOS (items.id=609): Metal listed no device.
+    MetalNoDevice,
+    /// macOS (items.id=609): Metal gave no working-set budget.
+    MetalNoBudget,
+    /// Linux: a GPU adapter was seen but /sys/class/drm could not be read.
+    SysfsUnreadable,
+    /// This build has no GPU reader for this OS yet (until items.id=608 and
+    /// 609 replace the no-op backend), and an adapter was seen.
+    NoOsReader,
 }
 
-/// Stand-in until 608/609 land: contributes nothing, so the wgpu fallback
-/// supplies presence-only entries with usable_by_ollama = Unknown.
+/// Whether the GPU rows are what the OS could verify (items.id=608/609 S1).
+/// Complete: nothing was missed. Partial: some rows were read, and the gaps
+/// say what was not. Failed: the backend read no row (any rows are wgpu's
+/// presence-only fallback). Only a Complete profile is cached for good.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuReading {
+    Complete,
+    Partial(Vec<GpuReadingGap>),
+    Failed(Vec<GpuReadingGap>),
+}
+
+impl GpuReading {
+    /// Complete with no gaps; otherwise Partial when the backend read a row,
+    /// Failed when it read none. Gaps are sorted and listed once.
+    pub fn from_backend(backend_rows: usize, mut gaps: Vec<GpuReadingGap>) -> Self {
+        gaps.sort();
+        gaps.dedup();
+        if gaps.is_empty() {
+            GpuReading::Complete
+        } else if backend_rows == 0 {
+            GpuReading::Failed(gaps)
+        } else {
+            GpuReading::Partial(gaps)
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        matches!(self, GpuReading::Complete)
+    }
+}
+
+/// What a backend read: the rows it can verify and what it could not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackendReading {
+    pub gpus: Vec<GpuInfo>,
+    pub gaps: Vec<GpuReadingGap>,
+}
+
+/// Per-OS GPU backend. Linux is implemented (items.id=606); Windows
+/// (items.id=608) and macOS (items.id=609) implement this and replace the
+/// no-op backend below. Backends return only what they can verify, plus a gap
+/// for what they could not read; vendors they miss fall back to a
+/// wgpu-derived Unknown entry.
+pub trait GpuBackend {
+    fn probe(&self, hints: &[AdapterHint]) -> BackendReading;
+}
+
+/// Stand-in until 608/609 land: contributes no row, so the wgpu fallback
+/// supplies presence-only entries with usable_by_ollama = Unknown, and the
+/// reading is not Complete when an adapter was seen (so it is not cached for
+/// good, and a build with a reader re-detects).
 #[cfg(not(target_os = "linux"))]
 struct NoopBackend;
 #[cfg(not(target_os = "linux"))]
 impl GpuBackend for NoopBackend {
-    fn probe(&self, _hints: &[AdapterHint]) -> Vec<GpuInfo> {
-        Vec::new()
+    fn probe(&self, hints: &[AdapterHint]) -> BackendReading {
+        noop_reading(hints)
+    }
+}
+
+/// NoopBackend's reading, platform-neutral so Linux tests cover it.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn noop_reading(hints: &[AdapterHint]) -> BackendReading {
+    BackendReading {
+        gpus: Vec::new(),
+        gaps: if hints.is_empty() {
+            Vec::new()
+        } else {
+            vec![GpuReadingGap::NoOsReader]
+        },
     }
 }
 
@@ -246,6 +322,9 @@ pub struct HardwareProfile {
     /// The GPU a recommendation should reason about: Usable first, then
     /// dedicated over integrated, then most VRAM. None when no GPU.
     pub primary_gpu: Option<GpuInfo>,
+    /// Whether `gpus` is everything the OS could verify (items.id=608/609 S1).
+    /// Not Complete tells "could not read the GPU" apart from "no GPU".
+    pub gpu_reading: GpuReading,
 }
 
 /// Picks the primary GPU. See HardwareProfile::primary_gpu.
@@ -261,10 +340,15 @@ pub fn select_primary(gpus: &[GpuInfo]) -> Option<GpuInfo> {
         .cloned()
 }
 
-/// Pure, synchronous RAM/CPU probe -- `sysinfo::System::new_all()` refreshes
-/// everything this needs in one call, no separate refresh_* calls required.
+/// Pure, synchronous RAM/CPU probe. Reads memory and the CPU list only
+/// (PROC-12): `System::new_all()` also listed every process, disk and
+/// network interface, which this never used. Runs on the blocking pool.
 fn detect_ram_and_cpu() -> (u32, u32) {
-    let sys = System::new_all();
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_memory(MemoryRefreshKind::nothing().with_ram())
+            .with_cpu(CpuRefreshKind::nothing()),
+    );
     let ram_bytes = sys.total_memory(); // bytes since sysinfo 0.26.0, not KB
     let ram_mb = (ram_bytes / 1_000_000) as u32;
     let cpu_cores = System::physical_core_count().unwrap_or_else(|| sys.cpus().len()) as u32;
@@ -316,22 +400,43 @@ fn fallback_gpus(hints: &[AdapterHint], found: &[GpuInfo]) -> Vec<GpuInfo> {
     extra
 }
 
-async fn detect_gpus() -> Vec<GpuInfo> {
-    let hints = enumerate_adapters().await;
-    let mut gpus = platform_backend().probe(&hints);
-    let extra = fallback_gpus(&hints, &gpus);
+/// The backend rows plus the wgpu fallback, and the reading they make.
+fn assemble_gpus(hints: &[AdapterHint], reading: BackendReading) -> (Vec<GpuInfo>, GpuReading) {
+    let BackendReading { mut gpus, gaps } = reading;
+    let status = GpuReading::from_backend(gpus.len(), gaps);
+    let extra = fallback_gpus(hints, &gpus);
     gpus.extend(extra);
-    gpus
+    (gpus, status)
 }
 
 /// Runs a fresh probe unconditionally -- callers wanting the cache-once
-/// behavior should use `get_or_detect` instead.
+/// behavior should use `get_or_detect` instead. The wgpu enumeration stays
+/// async; the RAM, CPU and backend reads (sysfs, NVML) block, so they run on
+/// the blocking pool, off the runtime (PROC-12).
 pub async fn detect() -> HardwareProfile {
-    let (ram_mb, cpu_cores) = detect_ram_and_cpu();
-    let gpus = detect_gpus().await;
+    let hints = enumerate_adapters().await;
+    let for_probe = hints.clone();
+    let measured = tokio::task::spawn_blocking(move || {
+        (detect_ram_and_cpu(), platform_backend().probe(&for_probe))
+    })
+    .await;
+    let ((ram_mb, cpu_cores), reading, join_failed) = match measured {
+        Ok((ram_and_cpu, reading)) => (ram_and_cpu, reading, false),
+        Err(e) => {
+            // A panicking reader: keep the RAM and CPU figures, report the
+            // GPU reading as failed (re-detected at the next start).
+            log::warn!("hardware_probe: the blocking probe failed: {e}");
+            (detect_ram_and_cpu(), BackendReading::default(), true)
+        }
+    };
+    let (gpus, mut gpu_reading) = assemble_gpus(&hints, reading);
+    if join_failed {
+        gpu_reading = GpuReading::Failed(Vec::new());
+    }
     log::info!(
-        "hardware_probe: detected {} GPU(s); support table written against Ollama {}",
+        "hardware_probe: detected {} GPU(s), reading {:?}; support table written against Ollama {}",
         gpus.len(),
+        gpu_reading,
         support_table::OLLAMA_SUPPORT_TABLE_VERSION
     );
 
@@ -342,6 +447,7 @@ pub async fn detect() -> HardwareProfile {
         cpu_cores,
         primary_gpu: select_primary(&gpus),
         gpus,
+        gpu_reading,
     }
 }
 
@@ -350,6 +456,29 @@ pub async fn detect() -> HardwareProfile {
 /// inline sqlx::query() idiom against instance_config -- no dedicated store
 /// module, following that table's established "config as data" convention.
 pub async fn get_or_detect(pool: &sqlx::SqlitePool) -> HardwareProfile {
+    get_or_detect_with(pool, &SESSION_PROFILE, detect).await
+}
+
+/// A profile detected this session whose reading was not Complete
+/// (items.id=608/609 S1, decision D5): re-detected once per app start, then
+/// kept here, so a fixed driver is read again at the next start and a failed
+/// reading is never cached for good.
+static SESSION_PROFILE: tokio::sync::Mutex<Option<HardwareProfile>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// get_or_detect with its memo and detector passed in, for tests. A cached
+/// profile of this version is reused only when its reading is Complete;
+/// otherwise the memo is used, and only when it is empty does `detect_fn`
+/// run. Every fresh profile is stored.
+async fn get_or_detect_with<F, Fut>(
+    pool: &sqlx::SqlitePool,
+    memo: &tokio::sync::Mutex<Option<HardwareProfile>>,
+    detect_fn: F,
+) -> HardwareProfile
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = HardwareProfile>,
+{
     let cached: Option<(String,)> =
         sqlx::query_as("SELECT value FROM instance_config WHERE key = ?")
             .bind(CACHE_KEY_PROFILE)
@@ -360,7 +489,17 @@ pub async fn get_or_detect(pool: &sqlx::SqlitePool) -> HardwareProfile {
     if let Some((raw,)) = cached {
         if !raw.is_empty() {
             match serde_json::from_str::<HardwareProfile>(&raw) {
-                Ok(profile) if profile.profile_version == PROFILE_VERSION => return profile,
+                Ok(profile)
+                    if profile.profile_version == PROFILE_VERSION
+                        && profile.gpu_reading.is_complete() =>
+                {
+                    return profile
+                }
+                Ok(profile) if profile.profile_version == PROFILE_VERSION => log::info!(
+                    "hardware_probe: cached profile's GPU reading is {:?}; re-detecting once \
+                     this session",
+                    profile.gpu_reading
+                ),
                 Ok(profile) => log::info!(
                     "hardware_probe: cached profile is version {}, current is {}; re-detecting",
                     profile.profile_version,
@@ -374,8 +513,15 @@ pub async fn get_or_detect(pool: &sqlx::SqlitePool) -> HardwareProfile {
         }
     }
 
-    let profile = detect().await;
+    let mut memo = memo.lock().await;
+    if let Some(profile) = memo.as_ref() {
+        return profile.clone();
+    }
+    let profile = detect_fn().await;
     store_profile(pool, &profile).await;
+    if !profile.gpu_reading.is_complete() {
+        *memo = Some(profile.clone());
+    }
     profile
 }
 
@@ -445,6 +591,7 @@ mod tests {
             cpu_cores: 8,
             primary_gpu: select_primary(&gpus),
             gpus,
+            gpu_reading: GpuReading::Complete,
         }
     }
 
@@ -656,5 +803,208 @@ mod tests {
             Some(v) => std::env::set_var("QR_DATA_ROOT", v),
             None => std::env::remove_var("QR_DATA_ROOT"),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // items.id=608/609 S1: the GPU reading and the cache.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_reading_is_complete_only_with_no_gap() {
+        use GpuReadingGap::*;
+        assert_eq!(GpuReading::from_backend(2, vec![]), GpuReading::Complete);
+        assert_eq!(GpuReading::from_backend(0, vec![]), GpuReading::Complete);
+        assert_eq!(
+            GpuReading::from_backend(1, vec![NvmlUnavailable, NvmlUnavailable]),
+            GpuReading::Partial(vec![NvmlUnavailable])
+        );
+        assert_eq!(
+            GpuReading::from_backend(0, vec![SysfsUnreadable, NvmlUnavailable]),
+            GpuReading::Failed(vec![NvmlUnavailable, SysfsUnreadable])
+        );
+    }
+
+    #[test]
+    fn the_reading_and_its_codes_serialize_as_short_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&GpuReading::Complete).unwrap(),
+            r#""complete""#
+        );
+        assert_eq!(
+            serde_json::to_string(&GpuReading::Partial(vec![GpuReadingGap::NvmlUnavailable]))
+                .unwrap(),
+            r#"{"partial":["nvml_unavailable"]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&GpuReading::Failed(vec![GpuReadingGap::NoOsReader])).unwrap(),
+            r#"{"failed":["no_os_reader"]}"#
+        );
+    }
+
+    #[test]
+    fn the_fallback_rows_do_not_make_a_failed_reading_complete() {
+        let hints = [AdapterHint {
+            vendor_id: 0x10de,
+            device_id: 0x2206,
+            name: "NVIDIA GeForce RTX 3080".into(),
+            is_integrated: false,
+        }];
+        // A backend that read nothing and says why: the wgpu row is added for
+        // presence, the reading stays Failed.
+        let (gpus, reading) = assemble_gpus(
+            &hints,
+            BackendReading {
+                gpus: vec![],
+                gaps: vec![GpuReadingGap::NvmlUnavailable],
+            },
+        );
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].usable_by_ollama, OllamaUsability::Unknown);
+        assert_eq!(
+            reading,
+            GpuReading::Failed(vec![GpuReadingGap::NvmlUnavailable])
+        );
+    }
+
+    #[test]
+    fn the_no_op_backend_is_not_complete_when_an_adapter_was_seen() {
+        let hint = AdapterHint {
+            vendor_id: 0x8086,
+            device_id: 1,
+            name: "Intel".into(),
+            is_integrated: true,
+        };
+        assert_eq!(noop_reading(&[]), BackendReading::default());
+        assert_eq!(noop_reading(&[hint]).gaps, vec![GpuReadingGap::NoOsReader]);
+    }
+
+    fn partial_profile() -> HardwareProfile {
+        let mut p = fixture_profile();
+        p.ram_mb = 1_234;
+        p.gpu_reading = GpuReading::Partial(vec![GpuReadingGap::NvmlUnavailable]);
+        p
+    }
+
+    async fn counted_detect(
+        calls: &std::sync::atomic::AtomicUsize,
+        profile: HardwareProfile,
+    ) -> HardwareProfile {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        profile
+    }
+
+    /// The defect S1 fixes: a failed reading used to be cached until the next
+    /// version bump. A cached Partial is re-detected, a Complete is reused.
+    #[tokio::test]
+    async fn a_cached_reading_that_is_not_complete_is_redetected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let pool = pool_for_cache_test().await;
+
+        let calls = AtomicUsize::new(0);
+        let memo = tokio::sync::Mutex::const_new(None);
+        store_profile(&pool, &partial_profile()).await;
+        let fresh =
+            get_or_detect_with(&pool, &memo, || counted_detect(&calls, fixture_profile())).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a cached Partial must be re-detected"
+        );
+        assert_eq!(fresh.gpu_reading, GpuReading::Complete);
+
+        // The Complete result was stored, so it is reused without detecting.
+        let again =
+            get_or_detect_with(&pool, &memo, || counted_detect(&calls, partial_profile())).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a cached Complete must be reused"
+        );
+        assert_eq!(again.ram_mb, fixture_profile().ram_mb);
+
+        match &saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+    }
+
+    /// D5: while the reading is not Complete it is re-detected once per app
+    /// start (one memo per process), not on every call.
+    #[tokio::test]
+    async fn a_reading_that_stays_partial_is_detected_once_per_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let pool = pool_for_cache_test().await;
+
+        let calls = AtomicUsize::new(0);
+        let session_one = tokio::sync::Mutex::const_new(None);
+        for _ in 0..3 {
+            let p = get_or_detect_with(&pool, &session_one, || {
+                counted_detect(&calls, partial_profile())
+            })
+            .await;
+            assert_eq!(p.ram_mb, 1_234);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "once in one session");
+
+        // The next start (a new memo) reads again.
+        let session_two = tokio::sync::Mutex::const_new(None);
+        get_or_detect_with(&pool, &session_two, || {
+            counted_detect(&calls, partial_profile())
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "again at the next start");
+
+        match &saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+    }
+
+    /// A version-2 profile (before gpu_reading) has no reading field, so it no
+    /// longer parses and is re-detected.
+    #[tokio::test]
+    async fn a_version_2_cached_profile_is_redetected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let pool = pool_for_cache_test().await;
+
+        put_raw_cache(
+            &pool,
+            r#"{"profile_version":2,"ram_mb":17179,"ram_class":"high","cpu_cores":8,
+                "gpus":[],"primary_gpu":null}"#,
+        )
+        .await;
+        let calls = AtomicUsize::new(0);
+        let memo = tokio::sync::Mutex::const_new(None);
+        let p =
+            get_or_detect_with(&pool, &memo, || counted_detect(&calls, fixture_profile())).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p.profile_version, 3);
+
+        match &saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+    }
+
+    /// PROC-12: the RAM, CPU and backend reads go through spawn_blocking and
+    /// still return one whole profile, also from a current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn detect_returns_a_whole_profile_from_the_blocking_pool() {
+        let p = detect().await;
+        assert_eq!(p.profile_version, PROFILE_VERSION);
+        assert!(p.ram_mb > 0);
+        assert!(p.cpu_cores > 0);
     }
 }

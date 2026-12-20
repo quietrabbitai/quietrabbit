@@ -1511,6 +1511,10 @@ mod tests {
         ),
         ("auth/kdf.rs", "Argon2 on spawn_blocking, no database"),
         (
+            "hardware_probe/mod.rs",
+            "RAM, CPU and GPU reads on spawn_blocking (PROC-12), no database",
+        ),
+        (
             "task_supervision.rs",
             "generic supervisor: the supervised bodies take their own leases (see MAIN_TASKS)",
         ),

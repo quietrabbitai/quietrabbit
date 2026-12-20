@@ -626,6 +626,7 @@ mod tests {
             cpu_cores: 8,
             gpus: gpu.iter().cloned().collect(),
             primary_gpu: gpu,
+            gpu_reading: crate::hardware_probe::GpuReading::Complete,
         }
     }
 

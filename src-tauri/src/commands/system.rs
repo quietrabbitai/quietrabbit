@@ -694,6 +694,7 @@ mod tests {
             cpu_cores: 4,
             gpus: Vec::new(),
             primary_gpu: None,
+            gpu_reading: hardware_probe::GpuReading::Complete,
         };
         let r = recommendation::recommend(&profile, &catalog);
         let providers = provider_store::list_active_providers(&_env.pool)
