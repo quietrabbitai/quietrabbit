@@ -131,6 +131,7 @@ pub async fn get_group_sync_folder(
 /// must belong to the logged-in account.
 #[tauri::command]
 #[specta::specta]
+#[allow(clippy::too_many_arguments)] // the IPC arguments plus the managed state
 pub async fn remove_group_member(
     group_id: String,
     acting_persona_id: String,
@@ -149,7 +150,9 @@ pub async fn remove_group_member(
         .parse()
         .map_err(|e: group_membership::GroupMembershipError| e.to_string())?;
     let group_key = group_key_registry
-        .with_key(&acting_persona_id, &group_id, |k| k.group_key)
+        .with_key(&acting_persona_id, &group_id, |k| {
+            zeroize::Zeroizing::new(k.group_key)
+        })
         .await
         .ok_or_else(|| "this Persona has no unlocked key for that group".to_owned())?;
     group_membership::authorize_departure(
