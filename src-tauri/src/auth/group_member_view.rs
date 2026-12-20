@@ -5,7 +5,8 @@
 //
 // `list` turns a group.db's member rows into one entry per member: its current
 // key as a fingerprint, whether this person has checked it, whether it changed
-// and whether a rival statement holds it in dispute.
+// and whether a rival statement holds it in dispute. `set_verified` records that
+// a person compared a member's fingerprint with the key this install pins.
 //
 // WHAT LEAVES THIS MODULE. Public-key fingerprints, member ids of joined
 // members, status and flags. Never a Persona id (a local Persona is shown by its
@@ -80,6 +81,16 @@ pub enum MemberViewError {
     GroupUnavailable,
     #[error("This group has no member list.")]
     NoMemberList,
+    #[error("No such member in this group.")]
+    NoSuchMember,
+    #[error("Your own key does not need to be checked.")]
+    OwnKey,
+    #[error("This member is not active.")]
+    NotActive,
+    #[error("This member's key is in dispute. Remove them and invite them again.")]
+    Disputed,
+    #[error("That fingerprint does not match this member's key.")]
+    DoesNotMatch,
     #[error("The member list could not be read.")]
     Unreadable,
 }
@@ -257,6 +268,72 @@ pub async fn list(
             .then_with(|| a.member_id.cmp(&b.member_id))
     });
     Ok(out.into_iter().map(|(_, m)| m).collect())
+}
+
+/// Hex digits only, lower case: spaces and case in what a person typed do not
+/// matter.
+fn normalize(fingerprint: &str) -> String {
+    fingerprint
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Record that this person compared `fingerprint` with `member_id`'s current key.
+/// Only the current epoch's key of an active member is checked, against the key
+/// this install pins. A wrong fingerprint writes nothing.
+pub async fn set_verified(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    acting_persona_id: &str,
+    member_id: &str,
+    fingerprint: &str,
+) -> Result<(), MemberViewError> {
+    let Some((own, persona)) = store::self_member(conn).await.map_err(unreadable)? else {
+        return Err(MemberViewError::NoMemberList);
+    };
+    if persona != acting_persona_id {
+        return Err(MemberViewError::GroupUnavailable);
+    }
+    let rows = store::list_all_rows(conn).await.map_err(unreadable)?;
+    let successors = store::list_successors(conn, group_id)
+        .await
+        .map_err(unreadable)?;
+    let member_rows: Vec<&Member> = rows
+        .iter()
+        .filter(|m| m.member_id == member_id && !m.member_id.starts_with(INVITED_PREFIX))
+        .collect();
+    let Some(st) = standing(&member_rows, &successors) else {
+        return Err(MemberViewError::NoSuchMember);
+    };
+    if member_id == own {
+        return Err(MemberViewError::OwnKey);
+    }
+    if !st.disputed_keys.is_empty() {
+        return Err(MemberViewError::Disputed);
+    }
+    if st.current.status != MemberStatus::Active {
+        return Err(MemberViewError::NotActive);
+    }
+    let key = st
+        .current
+        .signing_public_key
+        .expect("a trusted row has a key");
+    let wanted = normalize(&member_fingerprint(&key));
+    if normalize(fingerprint) != wanted {
+        return Err(MemberViewError::DoesNotMatch);
+    }
+    let epoch = st.current.key_epoch;
+    // The row was just read as active, so a change of zero rows means it was
+    // removed in between.
+    if !store::set_verified(conn, member_id, epoch)
+        .await
+        .map_err(unreadable)?
+    {
+        return Err(MemberViewError::NotActive);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
