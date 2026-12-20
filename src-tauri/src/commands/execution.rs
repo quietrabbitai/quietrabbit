@@ -578,6 +578,7 @@ fn panicked_run_status(run_id: &str) -> crate::conductor::lifecycle::RunStatusPa
         personal_flagged: None,
         audit_unavailable: None,
         park_code: None,
+        skipped_steps: 0,
     }
 }
 
