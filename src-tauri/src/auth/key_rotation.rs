@@ -2091,6 +2091,26 @@ async fn complete(
     };
     #[cfg(test)]
     record_hook_call(run.env).await;
+    // Each group key of the account changed with the data key: sign a successor
+    // for every group while the old data key is still in memory (items.id=659
+    // step 6). Best effort and logged: a group never fails the rotation.
+    let changed = crate::auth::group_key_successor::after_epoch_change(
+        run.env.pool,
+        run.env.user_id,
+        &run.old_dek,
+        &run.new_dek,
+        run.from_epoch,
+        run.to_epoch,
+    )
+    .await;
+    if changed != Default::default() {
+        log::info!(
+            "key_rotation: group key successors for user={}: {} recorded, {} skipped",
+            run.env.user_id,
+            changed.recorded,
+            changed.skipped
+        );
+    }
     after_sharing_key_rotation(
         run.env.pool,
         run.env.user_id,

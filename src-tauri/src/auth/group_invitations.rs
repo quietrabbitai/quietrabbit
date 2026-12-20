@@ -1747,6 +1747,184 @@ mod tests {
             .unwrap();
     }
 
+    /// items.id=659 step 6: the admin's own key changes (a password change or a
+    /// key rotation). The successor is recorded, the roster moves to the new admin
+    /// epoch and is re-signed with the new key, and the admin can invite again at
+    /// the new epoch (and not at the old one). A member who joins then pins the
+    /// new admin key from the roster the invitation carries.
+    #[tokio::test]
+    async fn the_admin_can_invite_again_after_its_own_key_changes() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let a = alice_creates_a_group(pool).await;
+        let (_bob_user, bob, bob_private) = make_user_with_persona(pool, "Bob", 0xB2).await;
+        let (_carol_user, carol, _) = make_user_with_persona(pool, "Carol", 0xC3).await;
+
+        let recorded = crate::auth::group_key_successor::record_for_group(
+            &a.user_id,
+            &a.persona_id,
+            &a.group_id,
+            &crate::auth::registry::key_hex(&a.group_key),
+            &ALICE_DEK,
+            &ALICE_DEK,
+            1,
+            2,
+        )
+        .await
+        .expect("the successor is recorded");
+        assert!(recorded);
+
+        // The old epoch is no longer the admin's.
+        let stale =
+            send_invitation(pool, &alice(&a), &bob, &a.group_id, "F", "A", &a.group_key).await;
+        assert!(
+            matches!(
+                stale,
+                Err(GroupInvitationError::AdminKeyEpochChanged { .. })
+            ),
+            "{stale:?}"
+        );
+        // The new one is, and the invitation carries a roster the invitee accepts.
+        let at_two = Inviter {
+            persona_id: &a.persona_id,
+            dek: &ALICE_DEK,
+            key_epoch: 2,
+        };
+        let inv = send_invitation(pool, &at_two, &bob, &a.group_id, "F", "A", &a.group_key)
+            .await
+            .expect("the admin invites at its new epoch");
+        accept_invitation(
+            pool,
+            &inv,
+            &bob,
+            &bob_private,
+            &GroupKeyRegistry::default(),
+            &crate::auth::registry::key_hex_plain(&BOB_DEK),
+        )
+        .await
+        .expect("a roster at the new admin epoch is accepted");
+        let mut conn = group_store::open_group_db(
+            &bob,
+            &a.group_id,
+            &crate::auth::registry::key_hex(&a.group_key),
+        )
+        .await
+        .unwrap();
+        let state = group_member_store::roster_state(&mut conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.admin_epoch, 2);
+        assert_eq!(state.generation, 2, "the re-sign moved the generation");
+        let admin = group_member_store::admin_member(&mut conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admin.key_epoch, 2);
+        assert_eq!(
+            admin.signing_public_key,
+            Some(
+                group_signing::public_key(&ALICE_DEK, &a.group_id, &a.persona_id, &a.user_id, 2)
+                    .unwrap()
+            )
+        );
+        let _ = carol;
+    }
+
+    /// A group made before signed rosters has no member identity: a key change
+    /// records nothing for it and does not fail.
+    #[tokio::test]
+    async fn a_key_change_leaves_a_group_with_no_member_identity_alone() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (user, dave, _) = make_user_with_persona(pool, "Dave", 0xD4).await;
+        let dek = [0xD4u8; 32];
+        let group_key = [0x66u8; 32];
+        group_key_store::save_group_key_at_generation(
+            &user,
+            &dave,
+            &crate::auth::registry::key_hex_plain(&dek),
+            "old-group",
+            &crate::auth::registry::key_hex(&group_key),
+            &crate::providers::utils::now(),
+            Some("Old"),
+            1,
+        )
+        .await
+        .unwrap();
+        group_store::create_document(
+            &dave,
+            "old-group",
+            &crate::auth::registry::key_hex(&group_key),
+            &dave,
+            "Doc",
+            "x",
+        )
+        .await
+        .unwrap();
+        let recorded = crate::auth::group_key_successor::record_for_group(
+            &user,
+            &dave,
+            "old-group",
+            &crate::auth::registry::key_hex(&group_key),
+            &dek,
+            &dek,
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(!recorded, "no member identity, nothing recorded");
+    }
+
+    /// A successor is only made for the key the old data key really derives, and
+    /// only for the Persona the group.db says it is.
+    #[tokio::test]
+    async fn a_successor_is_refused_for_a_key_that_is_not_the_pinned_one() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let a = alice_creates_a_group(pool).await;
+        let key_hex = crate::auth::registry::key_hex(&a.group_key);
+        // The wrong old data key: derives another key than the one pinned.
+        let wrong = crate::auth::group_key_successor::record_for_group(
+            &a.user_id,
+            &a.persona_id,
+            &a.group_id,
+            &key_hex,
+            &[0x13u8; 32],
+            &ALICE_DEK,
+            1,
+            2,
+        )
+        .await;
+        assert!(wrong.is_err(), "{wrong:?}");
+        // Opened as a Persona that is not the one the group.db's identity names.
+        let (_u, other, _) = make_user_with_persona(pool, "Other", 0xE5).await;
+        let mut conn = group_store::open_group_db(&other, &a.group_id, &key_hex)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO group_self (id, persona_id, member_id) VALUES (1, ?, ?)")
+            .bind("someone-else")
+            .bind(group_signing::new_member_id().unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let skipped = crate::auth::group_key_successor::record_for_group(
+            &a.user_id,
+            &other,
+            &a.group_id,
+            &key_hex,
+            &ALICE_DEK,
+            &ALICE_DEK,
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(!skipped);
+    }
+
     #[tokio::test]
     async fn a_persona_that_is_not_the_admin_cannot_invite() {
         let _env = setup().await;

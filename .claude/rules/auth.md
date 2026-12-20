@@ -183,3 +183,6 @@ the registry, mark the row applied. Which key group.db is under is found by open
 - Step 5 (items.id=659): a join statement and the roster file make a new member known to everyone, see group-sync.md.
   `accept_invitation` runs the pinned-roster check before the registry and personal.db writes. A rotation that names a
   departing member marks them removed (with `removed_at`) when it is applied.
+- Step 6 (items.id=659): a data-key rotation signs a successor statement with the old group key for every group of the
+  account, from `key_rotation::complete`. The admin's own change re-signs the roster at the new admin epoch. See
+  group-sync.md.

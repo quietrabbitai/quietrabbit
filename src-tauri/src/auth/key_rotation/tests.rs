@@ -3745,3 +3745,113 @@ async fn a_set_aside_recipient_share_pulls_again() {
     assert_eq!(kept, None, "the recipient copy is pulled again");
     assert_eq!(owners, 0, "the owner rows are gone");
 }
+
+/// items.id=659 step 6: a password change rotates the data key, and the
+/// account's group member keys change with it. The successor is signed by the
+/// OLD key while the old data key is still in memory, and the admin's roster
+/// moves to the new epoch and is re-signed with the new key.
+#[tokio::test]
+async fn a_password_change_signs_a_successor_for_every_group_of_the_account() {
+    use crate::auth::group_signing;
+    use crate::persistence::{group_key_store, group_member_store, group_store};
+    let fx = Fixture::new().await;
+    let group = "group-rot";
+    let group_key = [0x77u8; 32];
+    let group_key_hex = key_hex(&group_key);
+    let old_hex = key_hex(&fx.dek);
+    sqlx::query("INSERT OR IGNORE INTO personas (id, created_at) VALUES (?, 't')")
+        .bind(PERSONA)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_personas (user_id, persona_id, joined_at) VALUES (?, ?, 't')")
+        .bind(USER)
+        .bind(PERSONA)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    group_key_store::save_group_key_at_generation(
+        USER,
+        PERSONA,
+        &old_hex,
+        group,
+        &group_key_hex,
+        "t",
+        Some("G"),
+        1,
+    )
+    .await
+    .unwrap();
+    let member = group_signing::new_member_id().unwrap();
+    let old_key = group_signing::signing_key(&fx.dek, group, PERSONA, USER, 1).unwrap();
+    let mut conn = group_store::open_group_db(PERSONA, group, &group_key_hex)
+        .await
+        .unwrap();
+    group_member_store::seed_creator(&mut conn, group, PERSONA, &member, 1, &old_key, "t")
+        .await
+        .unwrap();
+    drop(conn);
+
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    let new_dek = outcome.new_dek.clone();
+
+    let mut conn = group_store::open_group_db(PERSONA, group, &group_key_hex)
+        .await
+        .unwrap();
+    let new_key = group_signing::signing_key(&new_dek, group, PERSONA, USER, 2).unwrap();
+    assert_eq!(
+        group_member_store::pinned_key(&mut conn, &member, 2)
+            .await
+            .unwrap(),
+        Some(new_key.verifying_key().to_bytes()),
+        "the new key is pinned for the new epoch"
+    );
+    assert!(
+        group_member_store::pinned_key(&mut conn, &member, 1)
+            .await
+            .unwrap()
+            .is_some(),
+        "the old one stays for what it signed"
+    );
+    let state = group_member_store::roster_state(&mut conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((state.admin_epoch, state.generation), (2, 2));
+    let roster = group_member_store::current_roster(&mut conn, group)
+        .await
+        .unwrap()
+        .unwrap();
+    group_signing::verify_roster(
+        &roster,
+        &state.signature,
+        &new_key.verifying_key().to_bytes(),
+    )
+    .expect("signed by the new key");
+    let successors = group_member_store::list_successors(&mut conn, group)
+        .await
+        .unwrap();
+    assert_eq!(successors.len(), 1);
+    group_signing::verify_successor(
+        &successors[0].statement,
+        &successors[0].signature,
+        &old_key.verifying_key().to_bytes(),
+    )
+    .expect("signed by the old key");
+}
+
+/// The successor step reads each persona's personal.db and must never create
+/// one: a database set aside (or missing) stays absent.
+#[tokio::test]
+async fn the_group_key_read_does_not_create_a_missing_database() {
+    let fx = Fixture::new().await;
+    let missing = fx
+        .user_dir
+        .join("personas")
+        .join("nobody")
+        .join("personal.db");
+    std::fs::create_dir_all(missing.parent().unwrap()).unwrap();
+    let r = io::read_group_keys(&missing, &key_hex(&fx.dek)).await;
+    assert!(r.is_err());
+    assert!(!missing.exists());
+}
