@@ -79,20 +79,49 @@ pub fn check(kind: SegmentKind, value: &str) -> Result<&str, UnsafePathSegment> 
 /// Looser check for ids the finding does not name (output, focus and topic
 /// ids), which can arrive from an import and so may predate the strict rule:
 /// refuses only what could leave the folder or break the path (empty, `.`,
-/// `..`, a `/` or `\\`, a NUL or other control character, over 255 bytes).
+/// `..`, a `/` or `\\`, a NUL or other control character, over 255 bytes),
+/// and, on every OS, what Windows would read as something other than a plain
+/// folder name (items.id=1030 R42-4): a `:` (`C:evil` joined to a base path
+/// replaces it; `name:stream` is an alternate data stream), the other
+/// characters Windows forbids in a file name (`<>"|?*`), a trailing dot or
+/// space (Windows drops them, so `a.` is the folder `a` and `...` collapses),
+/// and the reserved device names (CON, PRN, AUX, NUL, COM0-9, LPT0-9 and the
+/// superscript-digit forms, with or without an extension). The same id gets
+/// the same answer on Linux, Windows and macOS, so an id that travels through
+/// an import stays usable everywhere.
 pub fn check_loose(kind: SegmentKind, value: &str) -> Result<&str, UnsafePathSegment> {
     let bad = value.is_empty()
         || value == "."
         || value == ".."
         || value.len() > 255
-        || value
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c.is_control());
+        || value.chars().any(|c| {
+            matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()
+        })
+        || value.ends_with('.')
+        || value.ends_with(' ')
+        || is_windows_device_name(value);
     if bad {
         Err(UnsafePathSegment { kind })
     } else {
         Ok(value)
     }
+}
+
+/// True when Windows reads `value` as a device (CON, PRN, AUX, NUL, COM0-9,
+/// LPT0-9, COM and LPT with a superscript 1, 2 or 3), in any case, whatever
+/// follows the first dot, and with trailing spaces before it ignored.
+fn is_windows_device_name(value: &str) -> bool {
+    let stem = value.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let (Some(prefix), Some(last)) = (upper.get(..3), upper.chars().nth(3)) else {
+        return false;
+    };
+    upper.chars().count() == 4
+        && matches!(prefix, "COM" | "LPT")
+        && (last.is_ascii_digit() || matches!(last, '\u{b9}' | '\u{b2}' | '\u{b3}'))
 }
 
 fn data_root() -> PathBuf {
@@ -252,5 +281,87 @@ mod tests {
             assert!(check_db_path(Path::new(nul)).is_err());
         }
         assert!(check_db_path(Path::new("/x/users/u/personas/p/personal.db")).is_ok());
+    }
+
+    /// R42-4 (handoff 7 task 42, inverted here, items.id=1030). The finding's test
+    /// showed these ids pass check_loose; on Windows `Path::join("C:evil")`
+    /// replaces the base path, and `name:stream` names an alternate data stream.
+    /// Fails on the old code, passes once check_loose refuses ':'.
+    #[test]
+    fn r42_4_check_loose_refuses_a_drive_prefix() {
+        for id in ["C:", "C:evil", "c:evil", "focus:stream", "x::$DATA"] {
+            assert!(check_loose(SegmentKind::Focus, id).is_err(), "{id}");
+        }
+    }
+
+    /// Windows file-name rules, checked on every OS (items.id=1030 R42-4): an id
+    /// that travels through an import or a data-folder move must name the same
+    /// plain folder everywhere. Fixtures are Windows-style ids, run on Linux.
+    #[test]
+    fn check_loose_refuses_what_windows_would_read_as_something_else() {
+        for bad in [
+            // A device, not a file, in any folder, with or without an extension.
+            "CON",
+            "con",
+            "Prn",
+            "AUX",
+            "NUL",
+            "nul.txt",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt0",
+            "COM\u{b9}",
+            "LPT\u{b3}.x",
+            "CON .txt",
+            "con.",
+            // Windows drops trailing dots and spaces: "a." is the folder "a",
+            // and "..." would collapse.
+            "a.",
+            "a ",
+            "...",
+            "a. .",
+            // Not allowed in a Windows file name.
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            // UNC and device-namespace shapes (also caught by '\\' and ':').
+            "\\\\server\\share",
+            "\\\\?\\C:\\x",
+            "C:..\\x",
+        ] {
+            assert!(check_loose(SegmentKind::Topic, bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            "CONSOLE",
+            "con-1",
+            "com10",
+            "lpt",
+            "nul_x",
+            "a.b",
+            "x y",
+            "Ünïcode",
+            "out-1",
+            "6f1c2a9e-1d2b-4c3d-9e8f-0123456789ab",
+            "writing_assistant",
+        ] {
+            assert!(check_loose(SegmentKind::Topic, ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    /// The Windows half of R42-4, inverted: no id check_loose accepts leaves the
+    /// folder when joined. Compiled and run only on Windows (not run here).
+    #[cfg(windows)]
+    #[test]
+    fn r42_4_on_windows_a_drive_prefixed_id_is_refused_before_the_join() {
+        let base = Path::new(r"D:\data\users\u\personas\p\focuses");
+        assert!(check_loose(SegmentKind::Focus, "C:evil").is_err());
+        for ok in ["writing_assistant", "a.b", "x y"] {
+            let joined = base.join(check_loose(SegmentKind::Focus, ok).unwrap());
+            assert!(joined.starts_with(base), "{joined:?}");
+        }
     }
 }
