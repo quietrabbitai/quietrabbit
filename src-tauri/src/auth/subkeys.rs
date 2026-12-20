@@ -218,9 +218,53 @@ pub fn resident_or_initial_epoch(user_id: &str) -> Result<u64, SubkeyError> {
     match epoch_guard::effective_epoch(user_id) {
         Some(epoch) => Ok(epoch),
         #[cfg(test)]
+        None if no_initial_epoch_fallback_for(user_id) => {
+            Err(SubkeyError::NoResidentEpoch(user_id.to_owned()))
+        }
+        #[cfg(test)]
         None => Ok(INITIAL_KEY_EPOCH),
         #[cfg(not(test))]
         None => Err(SubkeyError::NoResidentEpoch(user_id.to_owned())),
+    }
+}
+
+/// Test hook (items.id=651): the users for whom the cfg(test) fallback to the
+/// initial epoch above is OFF, so a test sees what a release build sees (an
+/// error with no resident or pinned epoch). Per user and never the resident
+/// slot, so it needs no slot guard and cannot disturb another test.
+#[cfg(test)]
+static NO_FALLBACK_USERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn no_initial_epoch_fallback_for(user_id: &str) -> bool {
+    NO_FALLBACK_USERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|u| u == user_id)
+}
+
+/// Turns the fallback off for `user_id` until the returned guard drops.
+#[cfg(test)]
+#[must_use = "the fallback is back on when this is dropped"]
+pub(crate) fn no_initial_epoch_fallback(user_id: &str) -> NoInitialEpochFallback {
+    NO_FALLBACK_USERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(user_id.to_owned());
+    NoInitialEpochFallback(user_id.to_owned())
+}
+
+#[cfg(test)]
+pub(crate) struct NoInitialEpochFallback(String);
+
+#[cfg(test)]
+impl Drop for NoInitialEpochFallback {
+    fn drop(&mut self) {
+        let mut users = NO_FALLBACK_USERS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(at) = users.iter().position(|u| *u == self.0) {
+            users.remove(at);
+        }
     }
 }
 

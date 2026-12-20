@@ -1228,7 +1228,7 @@ mod tests {
 
     /// Points QR_DATA_ROOT at a fresh directory for one test and restores it.
     struct DataRoot {
-        _lock: tokio::sync::MutexGuard<'static, ()>,
+        _lock: Option<tokio::sync::MutexGuard<'static, ()>>,
         saved: Option<String>,
         _dir: tempfile::TempDir,
     }
@@ -1240,7 +1240,20 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::env::set_var("QR_DATA_ROOT", dir.path());
             Self {
-                _lock: lock,
+                _lock: Some(lock),
+                saved,
+                _dir: dir,
+            }
+        }
+
+        /// For a test that takes `ENV_MUTEX` itself first (it writes the
+        /// resident-epoch slot, which the slot scan requires a guard for).
+        fn unlocked() -> Self {
+            let saved = std::env::var("QR_DATA_ROOT").ok();
+            let dir = tempfile::tempdir().unwrap();
+            std::env::set_var("QR_DATA_ROOT", dir.path());
+            Self {
+                _lock: None,
                 saved,
                 _dir: dir,
             }
@@ -1400,6 +1413,90 @@ mod tests {
         );
         drop(flag);
         assert_eq!(status_of(user, "run-1").await, "running");
+    }
+
+    // -- items.id=651 F1: the cleanup after the session ended --------------------
+    //
+    // These run with the cfg(test) fallback to the initial epoch OFF for their
+    // user (subkeys::no_initial_epoch_fallback), so a store open with no
+    // resident and no pinned epoch fails as it does in a release build.
+
+    /// Registers a shared.db pool that says `epoch` is `user`'s key epoch, for
+    /// the data root the test set.
+    async fn shared_says(user: &str, epoch: i64) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE user_key_wrappers (user_id TEXT PRIMARY KEY, key_epoch INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_key_wrappers (user_id, key_epoch) VALUES (?, ?)")
+            .bind(user)
+            .bind(epoch)
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::auth::epoch_guard::register_shared_pool(&pool);
+        // A returned connection reaches the pool through a spawned task, and the
+        // guard only uses an idle one.
+        while pool.num_idle() == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Clears the resident slot for a user when the test ends, pass or fail.
+    struct ClearResident(&'static str);
+    impl Drop for ClearResident {
+        fn drop(&mut self) {
+            crate::auth::epoch_guard::clear_resident_for(self.0);
+        }
+    }
+
+    /// The run's epoch in these tests (not the initial one, so a wrong epoch
+    /// cannot pass by luck).
+    const RUN_EPOCH: u64 = 5;
+
+    /// F1: the account locked while the run was going, then its task panicked.
+    /// The run's lease went with the task, and the cleanup runs with no
+    /// resident epoch. It must still save the failed status under the epoch
+    /// the run started with.
+    #[tokio::test]
+    async fn a_run_that_panics_after_the_session_ended_still_ends_failed() {
+        use crate::auth::epoch_guard::{clear_resident_for, set_resident};
+        let _slot = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = DataRoot::unlocked();
+        let user = "panic-signed-out";
+        let _clear = ClearResident(user);
+        let _no_fallback = crate::auth::subkeys::no_initial_epoch_fallback(user);
+        shared_says(user, RUN_EPOCH as i64).await;
+        set_resident(user, RUN_EPOCH);
+        seed_run(user, "run-1", "running", 1).await;
+        let lease = writer_gate::acquire(user, Kind::FocusRun).unwrap();
+
+        let on_panic = panicked(user, "run-1", false);
+        let end = crate::task_supervision::supervise_run(
+            "test_run",
+            async move {
+                // The session ends mid-run; then the task dies and drops its lease.
+                clear_resident_for(user);
+                let _lease = lease;
+                panicking_run()
+            },
+            move || on_panic.finish(),
+        )
+        .await;
+        assert!(
+            matches!(end, crate::task_supervision::RunEnd::Panicked(_)),
+            "{end:?}"
+        );
+        set_resident(user, RUN_EPOCH);
+        assert_eq!(status_of(user, "run-1").await, "failed");
+        assert_eq!(snapshots_of(user, "run-1").await, 0);
     }
 
     /// A lost run id is not an error: nothing to finish.
