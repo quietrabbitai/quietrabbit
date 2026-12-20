@@ -127,6 +127,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/group_002.sql"),
     },
     SchemaFile {
+        prefix: "group",
+        version: 3,
+        sql: include_str!("../../schema/group_003.sql"),
+    },
+    SchemaFile {
         prefix: "keys",
         version: 1,
         sql: include_str!("../../schema/keys_001.sql"),
@@ -4239,12 +4244,19 @@ mod tests {
 
         assert_eq!(
             result.expect("migration must apply cleanly to a real encrypted file"),
-            2,
-            "group_001 + group_002 must both apply in one pass"
+            3,
+            "group_001, group_002 and group_003 must all apply in one pass"
         );
 
         let mut conn = open_verify_conn(&db_path, Some(TEST_KEY_HEX)).await;
-        for table in ["documents", "document_permissions", "group_facts"] {
+        for table in [
+            "documents",
+            "document_permissions",
+            "group_facts",
+            "group_members",
+            "group_roster_state",
+            "group_key_successors",
+        ] {
             assert!(
                 table_exists(&mut conn, table).await,
                 "table {table} must exist after migration to a real encrypted file"
@@ -4271,7 +4283,7 @@ mod tests {
             std::env::remove_var("QR_DATA_ROOT");
         }
 
-        assert_eq!(first.expect("first migration must succeed"), 2);
+        assert_eq!(first.expect("first migration must succeed"), 3);
         assert_eq!(
             second.expect("second migration on an already-migrated real file must not error"),
             0,
@@ -5074,6 +5086,37 @@ mod tests {
         .execute(&mut conn)
         .await
         .expect_err("persona_floor_consent holds exactly one row");
+    }
+
+    /// items.id=659: group_003.sql is additive, so it reaches a group.db made
+    /// by group_002, keeps its rows, and re-running it is a no-op.
+    #[tokio::test]
+    async fn group_003_applies_on_top_of_a_group_002_database() {
+        let mut conn = make_test_conn().await;
+        apply_versions_up_to(&mut conn, "group", 2).await;
+        exec_all(
+            &mut conn,
+            &["INSERT INTO group_facts
+               (id, owner_persona_id, field_name, field_value, sensitivity, created_at, updated_at)
+               VALUES ('f1', 'p1', 'name', x'01', 'general', 't', 't')"],
+        )
+        .await;
+        assert!(!table_exists(&mut conn, "group_members").await);
+        assert_eq!(run_migrations(&mut conn, "group", None).await.unwrap(), 1);
+        for table in [
+            "group_members",
+            "group_roster_state",
+            "group_key_successors",
+        ] {
+            assert!(table_exists(&mut conn, table).await, "{table}");
+        }
+        assert_eq!(row_count(&mut conn, "group_facts").await, 1);
+        assert_eq!(row_count(&mut conn, "group_members").await, 0);
+        assert_eq!(
+            run_migrations(&mut conn, "group", None).await.unwrap(),
+            0,
+            "a second run is a no-op"
+        );
     }
 
     /// items.id=920: personal_010.sql is additive, so it reaches a database
