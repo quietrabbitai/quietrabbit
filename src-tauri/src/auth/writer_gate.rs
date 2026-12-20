@@ -46,6 +46,15 @@
 // lease; `pinned_epoch` hands it to epoch_guard::effective_epoch while the
 // lease is live, and it ends with the lease.
 //
+// A PANICKED RUN'S CLEANUP RE-PINS THE RUN'S EPOCH (items.id=651, F1). The
+// run's lease drops as its task unwinds, so by the time the supervisor's
+// cleanup takes its own Sweep lease the account may have locked and no epoch is
+// resident. The spawn site therefore records the run's OWN lease epoch
+// (`WriterLease::pinned_epoch`, never the user-wide `pinned_epoch` fn, which
+// answers for any live lease) and the cleanup takes `acquire_with_epoch`, which
+// pins the resident epoch if there is one and else that epoch. No other lease
+// changes, and the shared.db comparison still refuses a replaced epoch.
+//
 // A USER'S CANCEL REACHES A RUN BY ITS ID (items.id=816). A run binds its lease
 // to its Focus run id (FocusRun::attach_lease -> WriterLease::bind_run), and
 // `request_stop_for_run(user, run_id)` trips that lease's stop token: the same
@@ -244,6 +253,15 @@ impl WriterLease {
     pub fn user_id(&self) -> &str {
         &self.user_id
     }
+    /// The key epoch THIS lease pinned when it was taken (None if none was
+    /// resident then). Unlike the free fn `pinned_epoch`, which answers for any
+    /// live lease of the user, this is the lease's own (items.id=651).
+    pub fn pinned_epoch(&self) -> Option<u64> {
+        gate()
+            .users
+            .get(&self.user_id)
+            .and_then(|u| u.epochs.get(&self.id).copied())
+    }
     /// Tripped when the user chose to stop this work for a rotation. Only
     /// visible leases are ever cancelled.
     pub fn stop_token(&self) -> &CancellationToken {
@@ -322,11 +340,28 @@ impl Drop for WriterLease {
 /// A lease can therefore never be admitted unseen while a rotation starts. The
 /// three start commands go further and close the gate first.
 pub fn acquire(user_id: &str, kind: Kind) -> Result<WriterLease, GateError> {
+    acquire_with_epoch(user_id, kind, None)
+}
+
+/// [`acquire`] for work that finishes another lease's work after its session
+/// ended (items.id=651, F1: a panicked run's cleanup). The lease pins the
+/// resident epoch when there is one, exactly as `acquire` does, and otherwise
+/// `fallback_epoch`: the epoch the finished lease had pinned
+/// ([`WriterLease::pinned_epoch`]), so the cleanup saves under the key epoch
+/// the run started with. A resident epoch always wins over the fallback. The
+/// pin is still compared with shared.db on every store open, so an epoch a
+/// rotation elsewhere has replaced is refused, never written over. Everything
+/// else (the rotating-flag checks, admission by phase, lock order) is `acquire`.
+pub fn acquire_with_epoch(
+    user_id: &str,
+    kind: Kind,
+    fallback_epoch: Option<u64>,
+) -> Result<WriterLease, GateError> {
     if crate::auth::epoch_guard::is_rotating_for(user_id) {
         return Err(GateError::Rotating);
     }
     // Read before the gate lock is taken: the two locks are never nested here.
-    let epoch = crate::auth::epoch_guard::resident_epoch(user_id);
+    let epoch = crate::auth::epoch_guard::resident_epoch(user_id).or(fallback_epoch);
     let lease = {
         let mut g = gate();
         g.next_id += 1;
@@ -1272,6 +1307,48 @@ mod tests {
         assert_eq!(acquire(u, Kind::Command).unwrap_err(), GateError::Rotating);
         drop(guard);
         assert!(acquire(u, Kind::Command).is_ok());
+    }
+
+    /// items.id=651 F1: a lease reports its own pin; a cleanup lease re-pins the
+    /// epoch it is given when none is resident, and a resident epoch wins.
+    #[test]
+    fn a_lease_reports_its_own_pin_and_a_fallback_pins_only_without_a_resident_epoch() {
+        let _serial = crate::test_support::ENV_MUTEX.blocking_lock();
+        let u = "gate-own-pin";
+        crate::auth::epoch_guard::set_resident(u, 7);
+        let own = acquire(u, Kind::Reply).unwrap();
+        crate::auth::epoch_guard::clear_resident_for(u);
+        let other = acquire(u, Kind::Command).unwrap();
+        assert_eq!(own.pinned_epoch(), Some(7));
+        assert_eq!(other.pinned_epoch(), None, "its own, not the user's");
+        drop((own, other));
+
+        // No resident epoch: the fallback is pinned.
+        let cleanup = acquire_with_epoch(u, Kind::Sweep, Some(7)).unwrap();
+        assert_eq!(cleanup.pinned_epoch(), Some(7));
+        assert_eq!(pinned_epoch(u), Some(7));
+        drop(cleanup);
+        assert_eq!(pinned_epoch(u), None);
+        // No fallback either: nothing is pinned, as `acquire` does.
+        let none = acquire_with_epoch(u, Kind::Sweep, None).unwrap();
+        assert_eq!(none.pinned_epoch(), None);
+        drop(none);
+
+        // A resident epoch wins over the fallback.
+        crate::auth::epoch_guard::set_resident(u, 9);
+        let resident = acquire_with_epoch(u, Kind::Sweep, Some(7)).unwrap();
+        crate::auth::epoch_guard::clear_resident_for(u);
+        assert_eq!(resident.pinned_epoch(), Some(9));
+        drop(resident);
+
+        // A rotation under way still refuses it.
+        let flag = crate::auth::epoch_guard::begin_rotation(u).unwrap();
+        assert_eq!(
+            acquire_with_epoch(u, Kind::Sweep, Some(7)).unwrap_err(),
+            GateError::Rotating
+        );
+        drop(flag);
+        assert!(is_idle(u));
     }
 
     #[test]

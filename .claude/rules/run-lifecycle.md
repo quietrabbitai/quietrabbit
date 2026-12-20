@@ -49,6 +49,13 @@ in the same tick and login pass, settles them (same section).
   cancels, never resumes). The injected clock is `now`; only the supervised tick reads Utc::now. The login pass
   has no AppHandle and emits no event (the UI reads run state after login); the hourly tick emits
   run-status-update.
+- PANICKED DETACHED RUN (items.id=651; commands/execution.rs PanickedRun, task_supervision::spawn_supervised_run).
+  The three detached spawns (submit, resume, chat reply) are supervised: a panic runs PanickedRun::finish under a
+  Sweep lease of its own, because the run's lease went with the task. The cleanup saves under the run's key epoch
+  even after the account locked: each spawn site records `run.lease.pinned_epoch()` (the run's OWN lease, never
+  the user-wide writer_gate::pinned_epoch) in PanickedRun.epoch and the cleanup takes
+  writer_gate::acquire_with_epoch (resident epoch wins, else the recorded one; shared.db still refuses a replaced
+  epoch). Tests turn off the cfg(test) initial-epoch fallback per user with subkeys::no_initial_epoch_fallback.
 - RESUME STALENESS (conductor/resume_staleness.rs, pure `check`). rehydrate_focus_run reads the snapshot's
   personal_context_manifest and compares field_hashes ONLY with the fresh PersonalTrack. A resume is STALE when a
   field that a COMPLETED step used has changed or is gone. "Used" = a name in the disclosure buffer of a step in

@@ -442,6 +442,7 @@ pub async fn submit_focus_run(
         persona_id: run.persona_id.clone(),
         key_hex: key_hex_str.clone(),
         run_id: run_id.clone(),
+        epoch: run.lease.as_ref().and_then(|l| l.pinned_epoch()),
         chat: false,
         app_handle: run.app_handle.clone(),
     };
@@ -462,6 +463,11 @@ pub(crate) struct PanickedRun {
     pub(crate) persona_id: String,
     pub(crate) key_hex: zeroize::Zeroizing<String>,
     pub(crate) run_id: String,
+    /// The key epoch the run's own writer lease pinned (items.id=651, F1). The
+    /// lease goes with the task when it panics, and the account may have locked
+    /// or signed out by then, so the cleanup lease pins this when no epoch is
+    /// resident and the cleanup saves under the key the run started with.
+    pub(crate) epoch: Option<u64>,
     /// A chat reply: its placeholder is finalized with the generic failure.
     pub(crate) chat: bool,
     pub(crate) app_handle: Option<tauri::AppHandle>,
@@ -499,9 +505,10 @@ impl PanickedRun {
     /// finalize_chat_reply. A placeholder is finalized only when the row was
     /// live, so a panic inside finalize_chat_reply itself does not run it again.
     pub(crate) async fn finish_with_outcome(&self) -> PanicCleanup {
-        let _lease = match crate::auth::writer_gate::acquire(
+        let _lease = match crate::auth::writer_gate::acquire_with_epoch(
             &self.user_id,
             crate::auth::writer_gate::Kind::Sweep,
+            self.epoch,
         ) {
             Ok(lease) => lease,
             Err(e) => {
@@ -939,6 +946,7 @@ pub async fn resume_run(
                 persona_id: request.persona_id.clone(),
                 key_hex: key_hex_str.clone(),
                 run_id: request.run_id.clone(),
+                epoch: run.lease.as_ref().and_then(|l| l.pinned_epoch()),
                 chat: true,
                 app_handle: Some(app_handle.clone()),
             };
@@ -1322,6 +1330,7 @@ mod tests {
             persona_id: PERSONA.to_owned(),
             key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
             run_id: run_id.to_owned(),
+            epoch: None,
             chat,
             app_handle: None,
         }
@@ -1478,7 +1487,10 @@ mod tests {
         seed_run(user, "run-1", "running", 1).await;
         let lease = writer_gate::acquire(user, Kind::FocusRun).unwrap();
 
-        let on_panic = panicked(user, "run-1", false);
+        // What the spawn site records from the run's own lease.
+        let mut on_panic = panicked(user, "run-1", false);
+        on_panic.epoch = lease.pinned_epoch();
+        assert_eq!(on_panic.epoch, Some(RUN_EPOCH));
         let end = crate::task_supervision::supervise_run(
             "test_run",
             async move {
@@ -1497,6 +1509,97 @@ mod tests {
         set_resident(user, RUN_EPOCH);
         assert_eq!(status_of(user, "run-1").await, "failed");
         assert_eq!(snapshots_of(user, "run-1").await, 0);
+    }
+
+    /// F1, the safety side: the run's epoch is no longer the account's (another
+    /// session rotated the key while this one was signed out). The pin is still
+    /// compared with shared.db, so the cleanup is refused, nothing is written,
+    /// the row stays for the next login's demotion, and the loss is reported
+    /// (write_failure::report logs it at error).
+    #[tokio::test]
+    async fn the_cleanup_of_a_stale_pin_is_refused_and_writes_nothing() {
+        use crate::auth::epoch_guard::{clear_resident_for, set_resident};
+        let _slot = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = DataRoot::unlocked();
+        let user = "panic-stale-pin";
+        let _clear = ClearResident(user);
+        let _no_fallback = crate::auth::subkeys::no_initial_epoch_fallback(user);
+        shared_says(user, RUN_EPOCH as i64).await;
+        set_resident(user, RUN_EPOCH);
+        seed_run(user, "run-1", "running", 1).await;
+        let lease = writer_gate::acquire(user, Kind::FocusRun).unwrap();
+        let mut run = panicked(user, "run-1", false);
+        run.epoch = lease.pinned_epoch();
+        clear_resident_for(user);
+        drop(lease);
+
+        // Another session rotated: shared.db now says a newer epoch.
+        shared_says(user, RUN_EPOCH as i64 + 1).await;
+        assert_eq!(run.finish_with_outcome().await, PanicCleanup::WriteFailed);
+
+        shared_says(user, RUN_EPOCH as i64).await;
+        set_resident(user, RUN_EPOCH);
+        assert_eq!(status_of(user, "run-1").await, "running");
+        assert_eq!(snapshots_of(user, "run-1").await, 1);
+    }
+
+    /// F1: a resident epoch wins over the recorded one, as for any lease, so a
+    /// cleanup in a live session is unchanged.
+    #[tokio::test]
+    async fn a_resident_epoch_wins_over_the_recorded_one_in_the_cleanup() {
+        use crate::auth::epoch_guard::set_resident;
+        let _slot = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = DataRoot::unlocked();
+        let user = "panic-resident-wins";
+        let _clear = ClearResident(user);
+        let _no_fallback = crate::auth::subkeys::no_initial_epoch_fallback(user);
+        shared_says(user, RUN_EPOCH as i64).await;
+        set_resident(user, RUN_EPOCH);
+        seed_run(user, "run-1", "running", 0).await;
+        // A recorded epoch that is wrong must not be used while one is resident.
+        let mut run = panicked(user, "run-1", false);
+        run.epoch = Some(RUN_EPOCH + 40);
+        assert_eq!(
+            run.finish_with_outcome().await,
+            PanicCleanup::MarkedFailed(None)
+        );
+        assert_eq!(status_of(user, "run-1").await, "failed");
+    }
+
+    /// F1: the epoch is read from the run's OWN lease at every spawn site (not
+    /// writer_gate::pinned_epoch, which answers for any live lease of the user).
+    /// The spawn sites cannot be run here (they need Tauri State), so this
+    /// reads the source.
+    #[test]
+    fn every_spawn_site_records_the_runs_own_lease_epoch() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sites = 0;
+        for file in ["commands/execution.rs", "commands/messages.rs"] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let prod = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let mut at = 0;
+            while let Some(i) = prod[at..].find("PanickedRun {") {
+                let start = at + i;
+                at = start + 1;
+                // A construction, not `struct PanickedRun {` or `impl PanickedRun {`.
+                let before = prod[..start].trim_end();
+                if before.ends_with("struct") || before.ends_with("impl") {
+                    continue;
+                }
+                let site = &prod[start..];
+                let body = &site[..site.find("}").unwrap()];
+                assert!(
+                    body.contains("epoch: run.lease.as_ref().and_then(|l| l.pinned_epoch())"),
+                    "{file}: a PanickedRun without the run's own lease epoch: {body}"
+                );
+                sites += 1;
+            }
+            assert!(
+                !prod.contains("writer_gate::pinned_epoch("),
+                "{file} reads the user-wide pin"
+            );
+        }
+        assert_eq!(sites, 3, "the three detached spawn sites");
     }
 
     /// A lost run id is not an error: nothing to finish.
