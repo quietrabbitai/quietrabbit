@@ -246,6 +246,7 @@ pub async fn create_group(
         generation: 1,
         recipient_tag: envelope_signing::recipient_tag(&group_id, creator_persona_id),
         roster_hash: envelope_signing::roster_hash(&seeded_roster)?,
+        departing_member_id: None,
     };
     let envelope =
         envelope_signing::seal(&header, &creator_public_key, &payload, &creator_signing_key)?;
@@ -938,5 +939,23 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(row.key_generation, 2, "creation was 1, the rotation 2");
+
+        // The rotation names no departing member: until step 5's join statement
+        // the admin's roster has only a pseudo id for an invited member, so it
+        // cannot yet name Grace. A "left" one names its own signer.
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT encrypted_group_key FROM pending_group_key_rotations WHERE group_id = ?",
+        )
+        .bind(&group_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let raw: Vec<u8> = (0..rows[0].0.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&rows[0].0[i..i + 2], 16).unwrap())
+            .collect();
+        let parsed = envelope_signing::parse(&raw).unwrap();
+        assert_eq!(parsed.header.reason, envelope_signing::Reason::Removed);
+        assert_eq!(parsed.header.departing_member_id, None);
     }
 }

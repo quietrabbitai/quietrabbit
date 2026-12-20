@@ -323,6 +323,7 @@ pub async fn send_invitation(
         generation,
         recipient_tag: envelope_signing::recipient_tag(group_id, recipient_persona_id),
         roster_hash: envelope_signing::roster_hash(&roster)?,
+        departing_member_id: None,
     };
     let envelope = envelope_signing::seal(&header, &recipient_public_key, &payload, &admin_key)?;
 
@@ -430,6 +431,7 @@ pub(crate) async fn send_invitation_for_test(
         generation: 1,
         recipient_tag: envelope_signing::recipient_tag(group_id, recipient_persona_id),
         roster_hash: envelope_signing::roster_hash(&roster)?,
+        departing_member_id: None,
     };
     let envelope = envelope_signing::seal(&header, &recipient_public_key, &payload, &admin_key)?;
 
@@ -1819,6 +1821,7 @@ mod tests {
             generation: 1,
             recipient_tag: envelope_signing::recipient_tag(row_group, recipient),
             roster_hash: envelope_signing::roster_hash(&roster).unwrap(),
+            departing_member_id: None,
         };
         tweak(&mut header);
         let payload = payload_with(snapshot.clone());

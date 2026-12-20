@@ -132,6 +132,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/group_003.sql"),
     },
     SchemaFile {
+        prefix: "group",
+        version: 4,
+        sql: include_str!("../../schema/group_004.sql"),
+    },
+    SchemaFile {
         prefix: "keys",
         version: 1,
         sql: include_str!("../../schema/keys_001.sql"),
@@ -4249,8 +4254,8 @@ mod tests {
 
         assert_eq!(
             result.expect("migration must apply cleanly to a real encrypted file"),
-            3,
-            "group_001, group_002 and group_003 must all apply in one pass"
+            4,
+            "group_001 through group_004 must all apply in one pass"
         );
 
         let mut conn = open_verify_conn(&db_path, Some(TEST_KEY_HEX)).await;
@@ -4288,7 +4293,7 @@ mod tests {
             std::env::remove_var("QR_DATA_ROOT");
         }
 
-        assert_eq!(first.expect("first migration must succeed"), 3);
+        assert_eq!(first.expect("first migration must succeed"), 4);
         assert_eq!(
             second.expect("second migration on an already-migrated real file must not error"),
             0,
@@ -5108,7 +5113,7 @@ mod tests {
         )
         .await;
         assert!(!table_exists(&mut conn, "group_members").await);
-        assert_eq!(run_migrations(&mut conn, "group", None).await.unwrap(), 1);
+        assert_eq!(run_migrations(&mut conn, "group", None).await.unwrap(), 2);
         for table in [
             "group_members",
             "group_roster_state",
@@ -5123,6 +5128,32 @@ mod tests {
             0,
             "a second run is a no-op"
         );
+    }
+
+    /// items.id=660: group_004.sql is additive. A document written before it
+    /// keeps its row at version 1, and re-running it is a no-op.
+    #[tokio::test]
+    async fn group_004_applies_on_top_of_a_group_003_database() {
+        let mut conn = make_test_conn().await;
+        apply_versions_up_to(&mut conn, "group", 3).await;
+        exec_all(
+            &mut conn,
+            &["INSERT INTO documents (id, title, content_ref, owner_persona_id, created_at, updated_at)
+               VALUES ('d1', 'T', 'c', 'p1', 't', 't')"],
+        )
+        .await;
+        assert_eq!(run_migrations(&mut conn, "group", None).await.unwrap(), 1);
+        let (v, pv): (i64, i64) =
+            sqlx::query_as("SELECT version, permissions_version FROM documents WHERE id = 'd1'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!((v, pv), (1, 1), "an existing document is version 1");
+        sqlx::query("SELECT removed_at FROM group_members")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(run_migrations(&mut conn, "group", None).await.unwrap(), 0);
     }
 
     /// items.id=920: personal_010.sql is additive, so it reaches a database

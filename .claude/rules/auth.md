@@ -172,3 +172,11 @@ the registry, mark the row applied. Which key group.db is under is found by open
 - Limits, stated not fixed: until step 5 only the admin's key reaches other members, so a rotation signed by
   a non-admin leaver is held on every receiver. Two rotations signed at one generation do not merge: the
   first applied wins and the rival stays pending. The sender chooses recipients (a roster check needs step 5).
+- The rotation header names the departing member (items.id=660 U6): a "left" rotation names its own signer and
+  cannot be built or parsed otherwise, a "removed" one names the member removed (never the signer) or nobody when
+  the admin cannot yet name them, an invitation names nobody. The id is signed and part of the AEAD's associated
+  data. A refused or held rotation row is logged once per row per process; a failed apply is logged every poll.
+- The recipient's account-wide sharing public key is NOT in the wire header (only a group-salted recipient tag),
+  so two envelopes for one person in two groups cannot be linked by it. The mailbox rows stay in this install's
+  shared.db and no transport for them exists yet.
+- Group documents and manifests are signed by the same member keys: see group-sync.md.

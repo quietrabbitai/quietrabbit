@@ -14,6 +14,10 @@
 //   string       sender member id (auth::group_signing::new_member_id)
 //   u64          sender key epoch
 //   u64          group-key generation the envelope creates
+//   byte + string  departing member id: flag 0 (none) or 1 then the id. A "left"
+//                rotation names its own signer, a "removed" one names the member
+//                removed, or nothing when the admin cannot yet name them, and an
+//                invitation names nobody
 //   [16]         recipient tag, see recipient_tag()
 //   [32]         roster hash, SHA-256 of the sender's roster bytes
 //   u32          length of the sealed sharing envelope, then its bytes
@@ -132,6 +136,8 @@ pub struct Header {
     pub sender_member_id: String,
     pub sender_epoch: u64,
     pub generation: u64,
+    /// The member who is leaving or was removed (items.id=660 U6).
+    pub departing_member_id: Option<String>,
     pub recipient_tag: [u8; 16],
     pub roster_hash: [u8; 32],
 }
@@ -146,6 +152,24 @@ fn push_text(out: &mut Vec<u8>, s: &str) -> Result<(), EnvelopeError> {
 }
 
 impl Header {
+    /// The combinations of kind, reason and departing member that exist. A
+    /// "left" rotation is the leaver's own, so it names its signer: it can
+    /// verify only if the signer is that member (items.id=660 U6).
+    fn check_shape(&self) -> Result<(), EnvelopeError> {
+        let ok = match (self.kind, self.reason, &self.departing_member_id) {
+            (Kind::Invitation, Reason::None, None) => true,
+            (Kind::Rotation, Reason::Left, Some(id)) => *id == self.sender_member_id,
+            (Kind::Rotation, Reason::Removed, Some(id)) => *id != self.sender_member_id,
+            (Kind::Rotation, Reason::Removed, None) => true,
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(EnvelopeError::Malformed)
+        }
+    }
+
     /// The header fields in wire order, without the version byte.
     fn field_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
         let mut out = Vec::with_capacity(160);
@@ -155,6 +179,13 @@ impl Header {
         push_text(&mut out, &self.sender_member_id)?;
         out.extend_from_slice(&self.sender_epoch.to_be_bytes());
         out.extend_from_slice(&self.generation.to_be_bytes());
+        match &self.departing_member_id {
+            Some(id) => {
+                out.push(1);
+                push_text(&mut out, id)?;
+            }
+            None => out.push(0),
+        }
         out.extend_from_slice(&self.recipient_tag);
         out.extend_from_slice(&self.roster_hash);
         Ok(out)
@@ -204,6 +235,7 @@ pub fn seal(
     plaintext: &[u8],
     signer: &SigningKey,
 ) -> Result<Vec<u8>, EnvelopeError> {
+    header.check_shape()?;
     let ciphertext = sharing_keypair::encrypt_to_public_key_with_aad(
         recipient_public_key,
         plaintext,
@@ -277,6 +309,11 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, EnvelopeError> {
     let sender_member_id = r.text()?;
     let sender_epoch = r.u64()?;
     let generation = r.u64()?;
+    let departing_member_id = match r.u8()? {
+        0 => None,
+        1 => Some(r.text()?),
+        _ => return Err(EnvelopeError::Malformed),
+    };
     let mut recipient_tag = [0u8; 16];
     recipient_tag.copy_from_slice(r.take(16)?);
     let mut roster_hash = [0u8; 32];
@@ -299,12 +336,14 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, EnvelopeError> {
             sender_member_id,
             sender_epoch,
             generation,
+            departing_member_id,
             recipient_tag,
             roster_hash,
         },
         ciphertext,
         signature,
     })
+    .and_then(|p| p.header.check_shape().map(|()| p))
 }
 
 impl Parsed {
@@ -341,7 +380,7 @@ mod tests {
         (private, public, SigningKey::from_bytes(&[9u8; 32]))
     }
 
-    fn header(public: [u8; 32]) -> Header {
+    fn header(_public: [u8; 32]) -> Header {
         Header {
             kind: Kind::Rotation,
             reason: Reason::Removed,
@@ -351,6 +390,7 @@ mod tests {
             generation: 5,
             recipient_tag: recipient_tag("g1", "persona-bob"),
             roster_hash: [4u8; 32],
+            departing_member_id: None,
         }
     }
 
@@ -479,5 +519,71 @@ mod tests {
             !bytes.windows(32).any(|w| w == public),
             "the public key must not appear in the envelope"
         );
+    }
+
+    fn rotation_header(public: [u8; 32], reason: Reason, departing: Option<&str>) -> Header {
+        let mut h = header(public);
+        h.kind = Kind::Rotation;
+        h.reason = reason;
+        h.departing_member_id = departing.map(str::to_owned);
+        h
+    }
+
+    /// items.id=660 U6: a "left" rotation names its own signer as the one who
+    /// left, and cannot be built or parsed any other way.
+    #[test]
+    fn a_left_rotation_verifies_only_if_the_signer_is_the_departing_member() {
+        let (_private, public, signer) = keys();
+        let sender = header(public).sender_member_id;
+        // The leaver's own: fine.
+        let ok = rotation_header(public, Reason::Left, Some(&sender));
+        let bytes = seal(&ok, &public, b"p", &signer).unwrap();
+        assert_eq!(
+            parse(&bytes).unwrap().header.departing_member_id,
+            Some(sender)
+        );
+        // Naming someone else, or nobody: refused at seal and at parse.
+        for departing in [Some("b".repeat(32)), None] {
+            let bad = rotation_header(public, Reason::Left, departing.as_deref());
+            assert!(matches!(
+                seal(&bad, &public, b"p", &signer),
+                Err(EnvelopeError::Malformed)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_removal_names_another_member_or_nobody_and_an_invitation_names_nobody() {
+        let (_private, public, signer) = keys();
+        let sender = header(public).sender_member_id;
+        for departing in [Some("b".repeat(32)), None] {
+            let h = rotation_header(public, Reason::Removed, departing.as_deref());
+            assert!(seal(&h, &public, b"p", &signer).is_ok());
+        }
+        // The admin cannot name itself as the member removed.
+        let me = rotation_header(public, Reason::Removed, Some(&sender));
+        assert!(matches!(
+            seal(&me, &public, b"p", &signer),
+            Err(EnvelopeError::Malformed)
+        ));
+        let mut inv = header(public);
+        inv.kind = Kind::Invitation;
+        inv.reason = Reason::None;
+        inv.departing_member_id = Some("b".repeat(32));
+        assert!(matches!(
+            seal(&inv, &public, b"p", &signer),
+            Err(EnvelopeError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn the_departing_member_is_signed_and_bound_into_the_encryption() {
+        let (private, public, signer) = keys();
+        let h = rotation_header(public, Reason::Removed, Some(&"b".repeat(32)));
+        let bytes = seal(&h, &public, b"p", &signer).unwrap();
+        let mut other = parse(&bytes).unwrap();
+        other.header.departing_member_id = Some("c".repeat(32));
+        assert!(other.verify(&signer.verifying_key().to_bytes()).is_err());
+        assert!(other.open(&private).is_err());
     }
 }

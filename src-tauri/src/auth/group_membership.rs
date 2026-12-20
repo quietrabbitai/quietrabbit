@@ -406,6 +406,8 @@ pub struct RotationSigner {
     generation: u64,
     roster_hash: [u8; 32],
     reason: envelope_signing::Reason,
+    /// The member leaving or removed, as the envelope names them.
+    departing_member_id: Option<String>,
 }
 
 impl RotationSigner {
@@ -493,6 +495,15 @@ impl RotationSigner {
         .await?
         .map_or(0, |row| row.key_generation);
         let queued = highest_queued_generation(pool, group_id).await?;
+        // A leaver names themself. For a removal the admin names the member if
+        // its own roster can (a joined member's id is known only after step 5's
+        // join statement, so until then it may be None).
+        let departing_member_id = match reason {
+            DepartureReason::Left => Some(own_member.clone()),
+            DepartureReason::Removed => {
+                group_member_store::wire_id(&mut group_conn, departing_persona_id).await?
+            }
+        };
         Ok(RotationSigner {
             member_id: own_member,
             epoch,
@@ -503,12 +514,14 @@ impl RotationSigner {
                 DepartureReason::Left => envelope_signing::Reason::Left,
                 DepartureReason::Removed => envelope_signing::Reason::Removed,
             },
+            departing_member_id,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(group_id: &str, generation: u64, reason: DepartureReason) -> Self {
         let (member_id, key) = group_invitations::test_admin(group_id);
+        let departing_member_id = (reason == DepartureReason::Left).then(|| member_id.clone());
         RotationSigner {
             member_id,
             epoch: 1,
@@ -519,6 +532,7 @@ impl RotationSigner {
                 DepartureReason::Left => envelope_signing::Reason::Left,
                 DepartureReason::Removed => envelope_signing::Reason::Removed,
             },
+            departing_member_id,
         }
     }
 }
@@ -699,6 +713,7 @@ async fn remove_member_inner(
             generation: signer.generation,
             recipient_tag: envelope_signing::recipient_tag(group_id, &member_persona_id),
             roster_hash: signer.roster_hash,
+            departing_member_id: signer.departing_member_id.clone(),
         };
         let envelope =
             envelope_signing::seal(&header, &recipient_public_key, &payload, &signer.key)?;
@@ -819,10 +834,18 @@ pub async fn apply_pending_rotations(
             }
         }
         if let Err(e) = outcome {
-            log::warn!(
+            let message = format!(
                 "apply_pending_rotations: rotation {rotation_id} for persona={persona_id} \
                  group={group_id} failed and stays pending: {e}"
             );
+            // A row that is refused or held is polled again every cycle and
+            // would say the same thing each time, so it is logged once per row
+            // per process. A failed apply is a real retry and is logged each time.
+            if e.blocks_later_rotations() {
+                log::warn!("{message}");
+            } else {
+                crate::group_sync::engine::warn_once(format!("rotation/{rotation_id}"), &message);
+            }
             failures.push(e);
         }
     }
@@ -2295,6 +2318,7 @@ mod tests {
             generation: 2 + queued as u64,
             recipient_tag: envelope_signing::recipient_tag(group_id, persona),
             roster_hash: [0u8; 32],
+            departing_member_id: None,
         };
         let envelope = envelope_signing::seal(&header, &public, &payload, &admin_key).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
@@ -2844,6 +2868,8 @@ mod tests {
             generation,
             recipient_tag: envelope_signing::recipient_tag(row_group, persona),
             roster_hash: [0u8; 32],
+            departing_member_id: (reason == envelope_signing::Reason::Left)
+                .then(|| signer_member.to_owned()),
         };
         tweak(&mut header);
         let envelope = envelope_signing::seal(&header, &public, &payload, signer_key).unwrap();
