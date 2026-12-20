@@ -257,10 +257,19 @@ async fn a_failure_with_no_registered_park_code_stores_nothing_and_is_returned_w
     .await;
 }
 
+/// items.id=1055: the run id this test stores. run_with gives a random v4 UUID, and about 1 in
+/// 2,100 of those holds the digits 4242 (the version digit 4 followed by 242 is 1 in 4,096 by
+/// itself), which failed the column check below once on CI. A fixed id holds none of the
+/// markers, and the run_id column is checked by equality, so a leak into it is still caught.
+const NO_TEXT_RUN_ID: &str = "6f1d0c8e-3b5a-4c7d-9e2f-1a0b3c5d7e9f";
+
 #[tokio::test]
 async fn no_row_of_run_parks_holds_text() {
     with_root(async {
         let prose = "Jane Doe lives at 5 Elm Street and her card ends 4242";
+        let markers = ["Jane", "Elm", "4242"];
+        assert!(markers.iter().all(|m| prose.contains(m)));
+        assert!(markers.iter().all(|m| !NO_TEXT_RUN_ID.contains(m)));
         let mut f = from_block(
             &SpendBlock::new(Code::BlockLimitReached)
                 .with("limit_id", "lim-1")
@@ -271,6 +280,7 @@ async fn no_row_of_run_parks_holds_text() {
         );
         f.plain_language = prose.to_owned();
         let mut run = run_with(KEY, None);
+        run.focus_run_id = Some(NO_TEXT_RUN_ID.to_owned());
         let r = run.handle_step_failure(f).await.unwrap();
         // The failure itself is untouched: only the stored row is filtered.
         assert_eq!(r.failure.unwrap().plain_language, prose);
@@ -283,8 +293,18 @@ async fn no_row_of_run_parks_holds_text() {
         .unwrap();
         assert_eq!(rows.len(), 1);
         let (run_id_, action, code, params, _) = &rows[0];
-        for col in [run_id_, action, code, params] {
-            assert!(!col.contains("Jane") && !col.contains("Elm") && !col.contains("4242"));
+        assert_eq!(
+            run_id_, NO_TEXT_RUN_ID,
+            "run_id column holds only the run's id"
+        );
+        for (name, col) in [
+            ("action_id", action),
+            ("code", code),
+            ("params_json", params),
+        ] {
+            for m in markers {
+                assert!(!col.contains(m), "run_parks.{name} holds {m:?}: {col}");
+            }
         }
         assert!(crate::persistence::run_park_store::is_registered_code(code));
         assert!(!params.contains(' ') && !params.contains('\n'));
