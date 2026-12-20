@@ -322,10 +322,9 @@ pub async fn send_invitation(
         sender_epoch: inviter.key_epoch,
         generation,
         recipient_tag: envelope_signing::recipient_tag(group_id, recipient_persona_id),
-        recipient_public_key,
         roster_hash: envelope_signing::roster_hash(&roster)?,
     };
-    let envelope = envelope_signing::seal(&header, &payload, &admin_key)?;
+    let envelope = envelope_signing::seal(&header, &recipient_public_key, &payload, &admin_key)?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let created_at = crate::providers::utils::now();
@@ -430,10 +429,9 @@ pub(crate) async fn send_invitation_for_test(
         sender_epoch: 1,
         generation: 1,
         recipient_tag: envelope_signing::recipient_tag(group_id, recipient_persona_id),
-        recipient_public_key,
         roster_hash: envelope_signing::roster_hash(&roster)?,
     };
-    let envelope = envelope_signing::seal(&header, &payload, &admin_key)?;
+    let envelope = envelope_signing::seal(&header, &recipient_public_key, &payload, &admin_key)?;
 
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
@@ -575,8 +573,6 @@ fn open_invitation(
     }
     if header.recipient_tag
         != envelope_signing::recipient_tag(invitation_group_id, recipient_persona_id)
-        || header.recipient_public_key
-            != x25519_dalek::PublicKey::from(sharing_private_key).to_bytes()
     {
         return Err(refuse("it was made for another recipient"));
     }
@@ -1822,12 +1818,11 @@ mod tests {
             sender_epoch: snapshot.admin_epoch,
             generation: 1,
             recipient_tag: envelope_signing::recipient_tag(row_group, recipient),
-            recipient_public_key: public,
             roster_hash: envelope_signing::roster_hash(&roster).unwrap(),
         };
         tweak(&mut header);
         let payload = payload_with(snapshot.clone());
-        let envelope = envelope_signing::seal(&header, &payload, outer_key).unwrap();
+        let envelope = envelope_signing::seal(&header, &public, &payload, outer_key).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO pending_group_invitations
@@ -2104,11 +2099,6 @@ mod tests {
                 "another recipient",
                 &admin,
                 Box::new(|h| h.recipient_tag = [9u8; 16]),
-            ),
-            (
-                "another recipient key",
-                &admin,
-                Box::new(|h| h.recipient_public_key = [9u8; 32]),
             ),
             (
                 "a different roster than the one inside",

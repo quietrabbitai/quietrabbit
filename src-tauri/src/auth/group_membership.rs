@@ -698,10 +698,10 @@ async fn remove_member_inner(
             sender_epoch: signer.epoch,
             generation: signer.generation,
             recipient_tag: envelope_signing::recipient_tag(group_id, &member_persona_id),
-            recipient_public_key,
             roster_hash: signer.roster_hash,
         };
-        let envelope = envelope_signing::seal(&header, &payload, &signer.key)?;
+        let envelope =
+            envelope_signing::seal(&header, &recipient_public_key, &payload, &signer.key)?;
 
         sqlx::query(
             "INSERT INTO pending_group_key_rotations
@@ -892,10 +892,7 @@ async fn verify_rotation(
     if header.group_id != group_id {
         return Err(refuse("it was made for another group"));
     }
-    if header.recipient_tag != envelope_signing::recipient_tag(group_id, ctx.persona_id)
-        || header.recipient_public_key
-            != x25519_dalek::PublicKey::from(sharing_private_key).to_bytes()
-    {
+    if header.recipient_tag != envelope_signing::recipient_tag(group_id, ctx.persona_id) {
         return Err(refuse("it was made for another recipient"));
     }
 
@@ -2297,10 +2294,9 @@ mod tests {
             sender_epoch: 1,
             generation: 2 + queued as u64,
             recipient_tag: envelope_signing::recipient_tag(group_id, persona),
-            recipient_public_key: public,
             roster_hash: [0u8; 32],
         };
-        let envelope = envelope_signing::seal(&header, &payload, &admin_key).unwrap();
+        let envelope = envelope_signing::seal(&header, &public, &payload, &admin_key).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO pending_group_key_rotations
@@ -2847,11 +2843,10 @@ mod tests {
             sender_epoch: 1,
             generation,
             recipient_tag: envelope_signing::recipient_tag(row_group, persona),
-            recipient_public_key: public,
             roster_hash: [0u8; 32],
         };
         tweak(&mut header);
-        let envelope = envelope_signing::seal(&header, &payload, signer_key).unwrap();
+        let envelope = envelope_signing::seal(&header, &public, &payload, signer_key).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO pending_group_key_rotations
@@ -3144,11 +3139,6 @@ mod tests {
                 "made for another recipient",
                 &admin_key,
                 Box::new(|h| h.recipient_tag = [1u8; 16]),
-            ),
-            (
-                "made for another recipient key",
-                &admin_key,
-                Box::new(|h| h.recipient_public_key = [1u8; 32]),
             ),
             (
                 "an invitation, not a rotation",

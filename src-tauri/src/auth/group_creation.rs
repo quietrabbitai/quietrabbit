@@ -245,10 +245,10 @@ pub async fn create_group(
         sender_epoch: key_epoch,
         generation: 1,
         recipient_tag: envelope_signing::recipient_tag(&group_id, creator_persona_id),
-        recipient_public_key: creator_public_key,
         roster_hash: envelope_signing::roster_hash(&seeded_roster)?,
     };
-    let envelope = envelope_signing::seal(&header, &payload, &creator_signing_key)?;
+    let envelope =
+        envelope_signing::seal(&header, &creator_public_key, &payload, &creator_signing_key)?;
 
     let invitation_id = uuid::Uuid::new_v4().to_string();
     let now = crate::providers::utils::now();

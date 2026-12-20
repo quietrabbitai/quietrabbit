@@ -15,7 +15,6 @@
 //   u64          sender key epoch
 //   u64          group-key generation the envelope creates
 //   [16]         recipient tag, see recipient_tag()
-//   [32]         recipient sharing public key
 //   [32]         roster hash, SHA-256 of the sender's roster bytes
 //   u32          length of the sealed sharing envelope, then its bytes
 //   [64]         Ed25519 signature
@@ -134,7 +133,6 @@ pub struct Header {
     pub sender_epoch: u64,
     pub generation: u64,
     pub recipient_tag: [u8; 16],
-    pub recipient_public_key: [u8; 32],
     pub roster_hash: [u8; 32],
 }
 
@@ -158,7 +156,6 @@ impl Header {
         out.extend_from_slice(&self.sender_epoch.to_be_bytes());
         out.extend_from_slice(&self.generation.to_be_bytes());
         out.extend_from_slice(&self.recipient_tag);
-        out.extend_from_slice(&self.recipient_public_key);
         out.extend_from_slice(&self.roster_hash);
         Ok(out)
     }
@@ -203,11 +200,12 @@ pub fn roster_hash(roster: &Roster) -> Result<[u8; 32], crate::auth::group_signi
 /// header and ciphertext with `signer`, and return the wire bytes.
 pub fn seal(
     header: &Header,
+    recipient_public_key: &[u8; 32],
     plaintext: &[u8],
     signer: &SigningKey,
 ) -> Result<Vec<u8>, EnvelopeError> {
     let ciphertext = sharing_keypair::encrypt_to_public_key_with_aad(
-        &header.recipient_public_key,
+        recipient_public_key,
         plaintext,
         &header.aad()?,
     )?;
@@ -281,8 +279,6 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, EnvelopeError> {
     let generation = r.u64()?;
     let mut recipient_tag = [0u8; 16];
     recipient_tag.copy_from_slice(r.take(16)?);
-    let mut recipient_public_key = [0u8; 32];
-    recipient_public_key.copy_from_slice(r.take(32)?);
     let mut roster_hash = [0u8; 32];
     roster_hash.copy_from_slice(r.take(32)?);
     let len = u32::from_be_bytes(r.take(4)?.try_into().expect("4 bytes")) as usize;
@@ -304,7 +300,6 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, EnvelopeError> {
             sender_epoch,
             generation,
             recipient_tag,
-            recipient_public_key,
             roster_hash,
         },
         ciphertext,
@@ -355,7 +350,6 @@ mod tests {
             sender_epoch: 3,
             generation: 5,
             recipient_tag: recipient_tag("g1", "persona-bob"),
-            recipient_public_key: public,
             roster_hash: [4u8; 32],
         }
     }
@@ -364,7 +358,7 @@ mod tests {
     fn a_sealed_envelope_verifies_and_opens() {
         let (private, public, signer) = keys();
         let h = header(public);
-        let bytes = seal(&h, b"the payload", &signer).unwrap();
+        let bytes = seal(&h, &public, b"the payload", &signer).unwrap();
         let parsed = parse(&bytes).unwrap();
         assert_eq!(parsed.header, h);
         parsed
@@ -376,7 +370,7 @@ mod tests {
     #[test]
     fn another_key_or_any_changed_field_fails_the_signature() {
         let (_private, public, signer) = keys();
-        let bytes = seal(&header(public), b"p", &signer).unwrap();
+        let bytes = seal(&header(public), &public, b"p", &signer).unwrap();
         let other = SigningKey::from_bytes(&[1u8; 32])
             .verifying_key()
             .to_bytes();
@@ -411,7 +405,7 @@ mod tests {
     #[test]
     fn a_tampered_ciphertext_fails_both_the_signature_and_the_decryption() {
         let (private, public, signer) = keys();
-        let mut bytes = seal(&header(public), b"p", &signer).unwrap();
+        let mut bytes = seal(&header(public), &public, b"p", &signer).unwrap();
         let at = bytes.len() - 64 - 3;
         bytes[at] ^= 1;
         let p = parse(&bytes).unwrap();
@@ -424,7 +418,7 @@ mod tests {
         // The AAD binds the header: even with the signature ignored, a different
         // group id on the same ciphertext fails to decrypt.
         let (private, public, signer) = keys();
-        let bytes = seal(&header(public), b"p", &signer).unwrap();
+        let bytes = seal(&header(public), &public, b"p", &signer).unwrap();
         let mut p = parse(&bytes).unwrap();
         p.header.group_id = "g2".into();
         assert!(p.open(&private).is_err());
@@ -439,7 +433,7 @@ mod tests {
     #[test]
     fn strict_parse_refuses_old_truncated_and_trailing_forms() {
         let (_private, public, signer) = keys();
-        let bytes = seal(&header(public), b"p", &signer).unwrap();
+        let bytes = seal(&header(public), &public, b"p", &signer).unwrap();
         for cut in 0..bytes.len() {
             assert!(parse(&bytes[..cut]).is_err(), "cut {cut}");
         }
@@ -470,8 +464,20 @@ mod tests {
         let (_private, public, signer) = keys();
         let mut h = header(public);
         h.recipient_tag = recipient_tag("g1", "persona-bob-uuid-0123456789");
-        let bytes = seal(&h, b"p", &signer).unwrap();
+        let bytes = seal(&h, &public, b"p", &signer).unwrap();
         let needle = b"persona-bob-uuid";
         assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+    }
+
+    /// The recipient's account-wide sharing public key is not on the wire, so
+    /// two envelopes for one person in two groups cannot be linked by it.
+    #[test]
+    fn the_recipients_sharing_public_key_is_not_in_the_bytes() {
+        let (_private, public, signer) = keys();
+        let bytes = seal(&header(public), &public, b"p", &signer).unwrap();
+        assert!(
+            !bytes.windows(32).any(|w| w == public),
+            "the public key must not appear in the envelope"
+        );
     }
 }
