@@ -577,6 +577,7 @@ fn panicked_run_status(run_id: &str) -> crate::conductor::lifecycle::RunStatusPa
         provenance_omissions: Vec::new(),
         personal_flagged: None,
         audit_unavailable: None,
+        park_code: None,
     }
 }
 

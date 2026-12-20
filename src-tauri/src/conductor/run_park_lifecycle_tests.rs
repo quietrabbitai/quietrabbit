@@ -861,6 +861,11 @@ async fn no_other_emit_carries_a_park_code() {
     // The sweep's own emit (run_retention.rs) sends none.
     let retention = include_str!("run_retention.rs");
     assert!(retention.contains("park_code: None,"));
+    // So does the panicked run's emit (commands/execution.rs, items.id=651).
+    let execution = include_str!("../commands/execution.rs");
+    let panicked = &execution[execution.find("fn panicked_run_status(").unwrap()..];
+    let panicked = &panicked[..panicked.find("\n}\n").unwrap()];
+    assert!(panicked.contains("park_code: None,"));
 }
 
 #[tokio::test]
