@@ -904,11 +904,78 @@
     }
   },
   "plan": {
-    "stop": {
-      "exceeded": "This step would go beyond what you approved for this run, so nothing was sent."
+    "title": "Choose how to write this",
+    "pick": "Pick one. You approve it once for this chat.",
+    "loading": "Getting the options…",
+    "notNow": "Not now",
+    "local": {
+      "name": "On this computer",
+      "mode": "Local",
+      "cost": "Nothing to pay. It runs on this computer.",
+      "belowBar": "This computer's writing model isn't strong enough for this document, so it can't be chosen.",
+      "none": "No writing model on this computer can do this yet."
+    },
+    "api": {
+      "name": "One step in the cloud",
+      "mode": "Cloud · API",
+      "provider": "Uses {{names}}",
+      "providerUnknown": "a cloud service",
+      "uncovered": "One step of this can't be done in the cloud or on this computer, so this can't be chosen.",
+      "overMax": "This would cost more than the {{amount}} one run may spend, so it can't be chosen."
+    },
+    "web": {
+      "name": "Copy to a cloud chat",
+      "mode": "Cloud · Web",
+      "notHere": "You can't start this from here yet."
+    },
+    "chip": {
+      "local": "Local model"
+    },
+    "fact": {
+      "cost": "Cost",
+      "time": "Time",
+      "leaves": "What leaves",
+      "quality": "Quality"
     },
     "cost": {
+      "estimate": "About {{amount}}, an estimate",
+      "web": "Whatever your cloud chat service charges.",
       "plan_note": "This is an estimate at the provider's list price. Your plan with this provider may cover some or all of it. Check your plan's usage with the provider."
+    },
+    "time": {
+      "unmeasured": "Not measured yet",
+      "web": "However long the reply takes. You paste it back."
+    },
+    "leaves": {
+      "local": "Nothing leaves this computer.",
+      "api": "Your brief only. You see it first if it includes saved details.",
+      "web": "What you copy. You review it before you copy it."
+    },
+    "quality": {
+      "good": "Good for short, simple letters.",
+      "basic": "Basic. Expect to edit it more.",
+      "unmeasured": "Not measured yet",
+      "web": "Depends on the service you use."
+    },
+    "weak": {
+      "canUse": "This computer's measured writing models aren't strong enough for this kind of document. You can still try one that hasn't been measured yet, or pick a cloud option.",
+      "cannot": "This computer's writing model isn't strong enough for this kind of document yet."
+    },
+    "suggested": "Suggested: nothing to pay, and everything stays here.",
+    "ceiling": "Spend at most {{amount}} each time it writes. It stops if it would go over.",
+    "ceilingInput": {
+      "label": "Most it may spend each time it writes, in US dollars",
+      "notANumber": "Enter an amount in dollars, like 2.50.",
+      "tooLow": "Enter at least {{amount}}, the estimate.",
+      "tooHigh": "Enter at most {{amount}}."
+    },
+    "approve": "Approve and start",
+    "approved": "Approved for this chat: {{name}}",
+    "approvedPaid": "Approved for this chat: {{name}} (up to {{amount}} each time it writes)",
+    "approvedNote": "Local writing needs no further approval. If a step would go past what you approved, it stops and asks.",
+    "oneTime": "This chat isn't saved, so this approval lasts only until you close Quiet Rabbit.",
+    "stop": {
+      "exceeded": "This step would have gone past what you approved for this chat."
     },
     "error": {
       "persona_not_found": "That persona could not be found.",
@@ -920,7 +987,7 @@
       "plan_changed": "The plan changed since it was shown. Review it again.",
       "invalid_choice": "One of the choices is not available for this plan.",
       "invalid_ceiling": "That spending limit is not allowed for this plan.",
-      "plan_too_many_paths": "This Focus is too complex to plan, so nothing outside your device will run.",
+      "plan_too_many_paths": "This Focus is too complex to plan, so nothing will run outside your computer.",
       "plan_unavailable": "The plan could not be prepared. Nothing was approved."
     }
   },
@@ -947,16 +1014,26 @@
       "step_review_unavailable": "Couldn't check the privacy review for this request. Try again in a moment."
     },
     "stop": {
-      "required": "Quiet Rabbit found something in this request that needs your decision before it can be sent. Nothing was sent.",
-      "privacy_filter_unavailable": "The privacy check is not available, so this request was not sent.",
-      "blocked": "The privacy check could not be completed, so this request was not sent.",
-      "refused": "You chose not to send this request, so it was stopped.",
+      "required": "This request is waiting for your decision.",
+      "privacy_filter_unavailable": "The privacy check isn't available right now, so this can't leave your computer.",
+      "blocked": "The privacy check couldn't finish.",
+      "refused": "You chose not to send this, so it was stopped.",
       "too_long": "This request is too long for the privacy check, so it was not sent. Shorten it and try again."
     }
   },
   "promotion": {
     "stop": {
       "sensitive_blocked": "This step's result contains sensitive information that can't be passed to a service outside your device, so the run stopped here. Nothing was sent."
+    }
+  },
+  "runStop": {
+    "nothingSent": "Nothing was sent.",
+    "generic": "This run stopped before it finished.",
+    "genericHelp": "You can try again.",
+    "action": {
+      "local": "Write it on this computer",
+      "retry": "Try again",
+      "choose": "Choose again"
     }
   },
   "errors": {

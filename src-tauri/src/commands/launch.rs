@@ -1,7 +1,7 @@
 // src-tauri/src/commands/launch.rs
 //
 // items.id=897 stage 4 (decisions.id=942 point 8, decisions.id=948 point 4): the
-// LAUNCH COMMANDS, for the generic Focus screen (items.id=902). Three commands, no
+// LAUNCH COMMANDS, for the generic Focus screen (items.id=902). Five commands, no
 // screen:
 //
 //   get_focus_launch_config(focus_id)
@@ -21,7 +21,24 @@
 //       validates every answer against the shipped data (ids only, no free text, no
 //       unasked question, run_change parsed as a settings patch whose steps exist)
 //       and writes them in one transaction through the typed launch-answer store.
+//       run_change replaces the stored change WHOLE: null removes it (items.id=902
+//       G3-4, design D3 A; the screen always sends the full current change).
 //       Returns the new state.
+//   get_focus_tool_panels(focus_id)
+//       items.id=902 rider 2 (PLAN_902 D7 A): SHIPPED DATA ONLY, read only: the panel
+//       ids the Focus tools slot hosts for the Focus, in order
+//       (focus_display::read_tool_panels, known ids only). Needs no Focus definition,
+//       so it answers for a Focus that has panels but no shipped definition yet
+//       (Tech Support). A Focus with none returns an empty list.
+//   get_document_settings(persona_id, context_key, focus_id)
+//       items.id=902 step 2: READ ONLY. Every visible setting with its named steps
+//       in scale order (ids only: the labels are the frontend's, Chat-BRAND's), and
+//       for this chat the document type the run would use with its usual settings
+//       (layer 1, the shipped default, and layer 2, the saved adjustments, empty
+//       until items.id=905) and the chosen ones (plus the stored per-run change),
+//       and which settings the change moves. Computed by run_settings::resolve, the
+//       run-start step's own rules, so the screen shows what a run would use. No
+//       number (temperature, word count) is returned.
 //
 // WHAT THIS NEVER DOES: approve a hosted or metered step (decisions.id=942 Q3: that
 // always takes one explicit plan approval), widen a ceiling, or switch a gate off.
@@ -60,7 +77,7 @@ use crate::conductor::bound_spec;
 use crate::conductor::focus_display::{self, FocusDisplayError};
 use crate::conductor::launch_config::{self, LaunchConfig, QuestionKind};
 use crate::conductor::lifecycle::LifecycleError;
-use crate::conductor::model_block::document_type::registry;
+use crate::conductor::model_block::document_type::{registry, Latitude, Settings};
 use crate::persistence::launch_answer_store::{self, PutError};
 use crate::persistence::{output_store, session_store};
 
@@ -200,6 +217,213 @@ async fn read_config(
     launch_config::read_validated(pool, focus_id, reg)
         .await
         .map_err(|e| unavailable("launch config", e))
+}
+
+// ---------------------------------------------------------------------------
+// get_document_settings
+// ---------------------------------------------------------------------------
+
+/// A visible setting of a document type. Ids, never labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentSettingName {
+    Directness,
+    Formality,
+    Pacing,
+    Tone,
+    Length,
+    Latitude,
+}
+
+impl DocumentSettingName {
+    pub const ALL: [DocumentSettingName; 6] = [
+        Self::Directness,
+        Self::Formality,
+        Self::Pacing,
+        Self::Tone,
+        Self::Length,
+        Self::Latitude,
+    ];
+
+    fn value(self, s: &Settings) -> &str {
+        match self {
+            Self::Directness => &s.directness,
+            Self::Formality => &s.formality,
+            Self::Pacing => &s.pacing,
+            Self::Tone => &s.tone,
+            Self::Length => &s.length,
+            Self::Latitude => s.latitude.as_str(),
+        }
+    }
+}
+
+/// One setting and its named steps, in scale order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct DocumentSettingScale {
+    pub setting: DocumentSettingName,
+    pub steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct DocumentSettingsView {
+    pub focus_id: String,
+    /// Every visible setting, in DocumentSettingName::ALL order.
+    pub scales: Vec<DocumentSettingScale>,
+    /// The type a run of this chat would use; None when the Focus asks no
+    /// document_type question (then usual and chosen are None too).
+    pub document_type: Option<String>,
+    /// The shipped default for that type with the saved adjustments over it.
+    pub usual: Option<Settings>,
+    /// The usual settings with this chat's per-run change over them.
+    pub chosen: Option<Settings>,
+    /// The settings where chosen differs from usual, in ALL order.
+    pub changed: Vec<DocumentSettingName>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_document_settings(
+    persona_id: String,
+    context_key: String,
+    focus_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<DocumentSettingsView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    get_document_settings_for_session(
+        &pool,
+        &user_id,
+        &key_hex,
+        &persona_id,
+        &context_key,
+        &focus_id,
+    )
+    .await
+}
+
+pub(crate) async fn get_document_settings_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    context_key: &str,
+    focus_id: &str,
+) -> Result<DocumentSettingsView, String> {
+    use crate::conductor::run_settings::{
+        resolve, saved_settings_patch, selected_document_type, ResolveError, SavedSettingsContext,
+    };
+    require_persona(pool, user_id, persona_id).await?;
+    require_focus_id(focus_id)?;
+    require_context_key(context_key)?;
+    let reg = registry().map_err(|e| unavailable("document types", e))?;
+    let config = read_config(pool, focus_id).await?;
+    let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
+        .await
+        .map_err(|e| unavailable("open outputs.db", e))?;
+    let stored = launch_answer_store::read_answers(&mut conn, context_key, focus_id)
+        .await
+        .map_err(|e| unavailable("read the stored answers", e))?;
+
+    let voice = &reg.scales.voice;
+    let ids = |steps: &[crate::conductor::model_block::document_type::ScaleStep]| {
+        steps.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+    };
+    let scales = DocumentSettingName::ALL
+        .iter()
+        .map(|&setting| DocumentSettingScale {
+            setting,
+            steps: match setting {
+                DocumentSettingName::Directness => ids(&voice.directness),
+                DocumentSettingName::Formality => ids(&voice.formality),
+                DocumentSettingName::Pacing => ids(&voice.pacing),
+                DocumentSettingName::Tone => ids(&voice.tone),
+                DocumentSettingName::Length => reg.scales.length.clone(),
+                DocumentSettingName::Latitude => {
+                    [Latitude::Strict, Latitude::Framed, Latitude::Free]
+                        .iter()
+                        .map(|l| l.as_str().to_owned())
+                        .collect()
+                }
+            },
+        })
+        .collect();
+
+    let document_type = selected_document_type(config.as_ref(), &stored);
+    let saved = match &document_type {
+        Some(t) => saved_settings_patch(
+            &SavedSettingsContext {
+                user_id,
+                persona_id,
+                key_hex,
+            },
+            t,
+        )
+        .await
+        .map_err(|e| unavailable("saved settings", e))?,
+        None => None,
+    };
+    // A stale stored answer is the user's to fix (get_launch_state flags it), so it
+    // has the submit's own code. Anything else is a store or data problem.
+    let resolve_err = |e: ResolveError| match e {
+        ResolveError::StaleAnswer { .. } => "invalid_answer".to_owned(),
+        other => unavailable("resolve the settings", other),
+    };
+    let chosen = resolve(config.as_ref(), &stored, saved.as_ref(), reg)
+        .map_err(resolve_err)?
+        .resolution
+        .settings;
+    let mut without_change = stored.clone();
+    without_change.remove(bound_spec::RUN_CHANGE);
+    let usual = resolve(config.as_ref(), &without_change, saved.as_ref(), reg)
+        .map_err(resolve_err)?
+        .resolution
+        .settings;
+    let changed = match (&usual, &chosen) {
+        (Some(u), Some(c)) => DocumentSettingName::ALL
+            .iter()
+            .copied()
+            .filter(|n| n.value(u) != n.value(c))
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(DocumentSettingsView {
+        focus_id: focus_id.to_owned(),
+        scales,
+        document_type,
+        usual,
+        chosen,
+        changed,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// get_focus_tool_panels
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_focus_tool_panels(
+    focus_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<Vec<String>, String> {
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    session_user_and_key(&key_registry).await?;
+    get_focus_tool_panels_for_session(&pool, &focus_id).await
+}
+
+pub(crate) async fn get_focus_tool_panels_for_session(
+    pool: &sqlx::SqlitePool,
+    focus_id: &str,
+) -> Result<Vec<String>, String> {
+    require_focus_id(focus_id)?;
+    focus_display::read_tool_panels(pool, focus_id)
+        .await
+        .map_err(|e| unavailable("focus tool panels", e))
 }
 
 // ---------------------------------------------------------------------------
@@ -612,6 +836,187 @@ mod tests {
             .unwrap();
     }
 
+    async fn settings(e: &Env, chat: &str, focus: &str) -> Result<DocumentSettingsView, String> {
+        get_document_settings_for_session(&e.pool, &e.user, &e.key, &e.persona, chat, focus).await
+    }
+
+    const WA: &str = "writing-assistant";
+
+    async fn submit_wa(
+        e: &Env,
+        chat: &str,
+        answers: &[LaunchAnswerInput],
+        run_change: Option<&str>,
+    ) -> Result<LaunchState, String> {
+        submit_launch_answers_for_session(
+            &e.pool, &e.user, &e.key, &e.persona, chat, WA, answers, run_change,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_document_settings_lists_steps_in_scale_order() {
+        let e = env().await;
+        let v = settings(&e, CHAT, WA).await.unwrap();
+        let reg = registry().unwrap();
+        let names: Vec<_> = v.scales.iter().map(|s| s.setting).collect();
+        assert_eq!(names, DocumentSettingName::ALL);
+        let steps = |n: DocumentSettingName| {
+            v.scales
+                .iter()
+                .find(|s| s.setting == n)
+                .unwrap()
+                .steps
+                .clone()
+        };
+        let file: Vec<String> = reg.scales.voice.tone.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(steps(DocumentSettingName::Tone), file);
+        assert_eq!(
+            steps(DocumentSettingName::Tone),
+            ["warm", "neutral", "firm"]
+        );
+        assert_eq!(steps(DocumentSettingName::Length), reg.scales.length);
+        assert_eq!(
+            steps(DocumentSettingName::Latitude),
+            ["strict", "framed", "free"]
+        );
+        // Ids only: no step is a number.
+        for s in &v.scales {
+            for step in &s.steps {
+                assert!(step.parse::<f64>().is_err(), "{step}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_document_settings_marks_usual_and_chosen() {
+        let e = env().await;
+        let reg = registry().unwrap();
+        // A fresh chat: the Focus default type, no change.
+        let v = settings(&e, CHAT, WA).await.unwrap();
+        let ty = v
+            .document_type
+            .clone()
+            .expect("writing assistant asks the type");
+        let shipped = reg.document_type(&ty).unwrap().settings.clone();
+        assert_eq!(v.usual.as_ref(), Some(&shipped));
+        assert_eq!(v.chosen, v.usual);
+        assert!(v.changed.is_empty());
+
+        // The chat picks a type and changes the tone for this run.
+        let state = get_launch_state_for_session(&e.pool, &e.user, &e.key, &e.persona, CHAT, WA)
+            .await
+            .unwrap();
+        let config = read_config(&e.pool, WA).await.unwrap().unwrap();
+        let q = config.question_for_slot("document_type").unwrap();
+        assert!(state.questions.iter().any(|s| s.question_id == q.id));
+        submit_wa(
+            &e,
+            CHAT,
+            &[a(&q.id, "rma_letter")],
+            Some(r#"{"tone":"warm"}"#),
+        )
+        .await
+        .unwrap();
+        let v = settings(&e, CHAT, WA).await.unwrap();
+        assert_eq!(v.document_type.as_deref(), Some("rma_letter"));
+        let rma = reg.document_type("rma_letter").unwrap().settings.clone();
+        assert_eq!(v.usual.as_ref(), Some(&rma));
+        assert_eq!(rma.tone, "neutral");
+        assert_eq!(v.chosen.as_ref().unwrap().tone, "warm");
+        assert_eq!(v.changed, [DocumentSettingName::Tone]);
+        // Another chat is untouched.
+        assert!(settings(&e, "other-chat", WA)
+            .await
+            .unwrap()
+            .changed
+            .is_empty());
+
+        // A preset (unasked) type applies as the run would apply it.
+        let v = settings(&e, CHAT, FOCUS).await.unwrap();
+        assert_eq!(v.document_type.as_deref(), Some("rma_letter"));
+        // A Focus with no launch config has no type and no settings.
+        let v = settings(&e, CHAT, "no-launch-config").await.unwrap();
+        assert!(v.document_type.is_none() && v.usual.is_none() && v.chosen.is_none());
+        assert!(v.changed.is_empty());
+        assert_eq!(v.scales.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn get_document_settings_refuses_unknown_persona_and_a_malformed_focus() {
+        let e = env().await;
+        let other = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            get_document_settings_for_session(&e.pool, &e.user, &e.key, &other, CHAT, WA)
+                .await
+                .unwrap_err(),
+            "persona_not_found"
+        );
+        assert_eq!(
+            settings(&e, CHAT, "Not A Focus").await.unwrap_err(),
+            "invalid_focus_id"
+        );
+        assert_eq!(
+            settings(&e, "", WA).await.unwrap_err(),
+            "invalid_context_key"
+        );
+        // A stored type that is no longer an option: the submit's own code.
+        let mut conn = output_store::open_outputs_db(&e.user, &e.persona, &e.key)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO session_variables
+               (context_key, focus_id, name, value, version, written_by_run, created_at, updated_at)
+             VALUES (?, ?, 'document_type', 'not_a_type', 1, 'r', 'now', 'now')",
+        )
+        .bind("stale-chat")
+        .bind(WA)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            settings(&e, "stale-chat", WA).await.unwrap_err(),
+            "invalid_answer"
+        );
+        // Every code is a documented one.
+        for code in [
+            "persona_not_found",
+            "invalid_focus_id",
+            "invalid_context_key",
+            "invalid_answer",
+        ] {
+            assert!(ERROR_CODES.contains(&code), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tool_panels_are_shipped_data_and_need_no_focus_definition() {
+        let e = env().await;
+        // Tech Support has a panel row and no shipped definition yet.
+        assert_eq!(
+            get_focus_tool_panels_for_session(&e.pool, "tech-support")
+                .await
+                .unwrap(),
+            vec!["collection_consent".to_owned()]
+        );
+        assert!(get_focus_tool_panels_for_session(&e.pool, FOCUS)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            get_focus_tool_panels_for_session(&e.pool, "Not A Focus").await,
+            Err("invalid_focus_id".to_owned())
+        );
+        sqlx::query("DROP TABLE focus_tool_panels")
+            .execute(&e.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_focus_tool_panels_for_session(&e.pool, "tech-support").await,
+            Err("launch_unavailable".to_owned())
+        );
+    }
+
     #[tokio::test]
     async fn the_config_is_shipped_data_with_the_display_fields_and_no_mode_profile() {
         let e = env().await;
@@ -699,6 +1104,19 @@ mod tests {
         // A read returns the same, and another chat is untouched.
         assert_eq!(state(&e, CHAT).await.unwrap(), s);
         assert!(state(&e, "other-chat").await.unwrap().questions[0].from_default);
+    }
+
+    #[tokio::test]
+    async fn a_submit_with_no_run_change_clears_the_stored_one() {
+        let e = env().await;
+        let s = submit(&e, CHAT, &[a("how", "careful")], Some(r#"{"tone":"firm"}"#))
+            .await
+            .unwrap();
+        assert_eq!(s.run_change.as_deref(), Some(r#"{"tone":"firm"}"#));
+        let s = submit(&e, CHAT, &[], None).await.unwrap();
+        assert!(s.run_change.is_none());
+        assert_eq!(s.questions[0].effective, "careful", "the answer stays");
+        assert_eq!(state(&e, CHAT).await.unwrap(), s);
     }
 
     #[tokio::test]

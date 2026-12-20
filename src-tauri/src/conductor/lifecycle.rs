@@ -1747,6 +1747,18 @@ pub struct RunStatusPayload {
     /// items.id=735: the flagged reply's disclosure-log entry could not be
     /// written. Some(true) only alongside personal_flagged, None otherwise.
     pub audit_unavailable: Option<bool>,
+    /// items.id=904: why the run parked, as a registered code (spend::codes::Code::as_str,
+    /// one of the run_park families) and nothing else: no parameter, no text. Some only on
+    /// the "awaiting_user" emit that follows a park in handle_step_failure (the same park
+    /// get_run_park reads back); None on every other emit. The screen maps it to a stop
+    /// notice. commands/consent.rs's raw emit leaves it absent (D6 A).
+    pub park_code: Option<String>,
+    /// items.id=902 rider (decisions.id=965, design D4 C plus A): how many guarded rows
+    /// this pass has passed over so far (their guard was false). DIAGNOSTICS ONLY: the
+    /// screen never shows a step total, and total_steps still counts every row of the
+    /// definition. A skipped row emits nothing, so the count shows on the next emit.
+    /// It counts this process's pass: a resume starts again at 0.
+    pub skipped_steps: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -1889,6 +1901,10 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// Explicit step index (D6-347). Not an implicit counter.
     /// Updated at the start of each step iteration for correct resume behavior.
     pub current_step: usize,
+
+    /// items.id=902 rider: guarded rows passed over in this pass (diagnostics only,
+    /// carried as RunStatusPayload.skipped_steps).
+    skipped_steps: usize,
 
     /// True when a F8 (SnapshotWrite) failure has suspended checkpointing.
     _checkpointing_suspended: bool,
@@ -2066,6 +2082,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             _focus_external_access: ExternalAccess::LocalOnly,
             _output_id: None,
             current_step: 0,
+            skipped_steps: 0,
             _checkpointing_suspended: false,
             _persona_context_rendered: String::new(),
             crisis_floor_triggered: false,
@@ -2153,6 +2170,24 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             step_content,
             crisis_resource_block,
             None,
+            None,
+        );
+    }
+
+    /// items.id=904: the "awaiting_user" emit that follows a park, carrying the park's
+    /// registered code. The ONLY caller that passes a park code (a source scan pins it).
+    fn emit_parked(
+        &self,
+        crisis_resource_block: Option<&str>,
+        park_code: Option<crate::spend::codes::Code>,
+    ) {
+        self.emit_status_payload(
+            "awaiting_user",
+            None,
+            None,
+            crisis_resource_block,
+            None,
+            park_code,
         );
     }
 
@@ -2166,6 +2201,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             step_content,
             None,
             self.last_step_reply_flags(),
+            None,
         );
     }
 
@@ -2188,6 +2224,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         step_content: Option<&str>,
         crisis_resource_block: Option<&str>,
         reply_flags: Option<bool>,
+        park_code: Option<crate::spend::codes::Code>,
     ) {
         #[cfg(test)]
         self.emitted_for_test
@@ -2199,6 +2236,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 step_content,
                 crisis_resource_block,
                 reply_flags,
+                park_code,
             ));
         let Some(handle) = &self.app_handle else {
             return; // no handle in tests — silent no-op
@@ -2209,6 +2247,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             step_content,
             crisis_resource_block,
             reply_flags,
+            park_code,
         );
         use tauri::Emitter;
         if let Err(e) = handle.emit("run-status-update", &payload) {
@@ -2225,6 +2264,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         step_content: Option<&str>,
         crisis_resource_block: Option<&str>,
         reply_flags: Option<bool>,
+        park_code: Option<crate::spend::codes::Code>,
     ) -> RunStatusPayload {
         let total = self.focus_def.as_ref().map(|d| d.steps.len()).unwrap_or(0);
         let provenance_omissions = self
@@ -2243,6 +2283,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             provenance_omissions,
             personal_flagged: reply_flags.map(|_| true),
             audit_unavailable: reply_flags.filter(|unavailable| *unavailable),
+            park_code: park_code.map(|c| c.as_str().to_owned()),
+            skipped_steps: self.skipped_steps,
         }
     }
 
@@ -2329,13 +2371,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             None => Default::default(),
         };
         // Layer 2, the read seam (nothing stores saved adjustments until items.id=905).
-        let selected_type = config
-            .as_ref()
-            .and_then(|c| c.question_for_slot(crate::conductor::launch_config::SLOT_DOCUMENT_TYPE))
-            .map(|q| match (stored.get(q.slot.as_str()), q.asked) {
-                (Some(v), true) if q.option(v).is_some() => v.clone(),
-                _ => q.default_option.clone(),
-            });
+        let selected_type =
+            crate::conductor::run_settings::selected_document_type(config.as_ref(), &stored);
         let saved = match &selected_type {
             Some(t) => saved_settings_patch(
                 &SavedSettingsContext {
@@ -3425,6 +3462,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                         step.action_id,
                         g.var
                     );
+                    self.skipped_steps += 1;
                     continue;
                 }
             }
@@ -4489,11 +4527,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             if let (false, Some(p)) = (stored, park.as_ref()) {
                 self.hold_park_in_memory(p);
             }
-            self.emit_status_with_content(
-                "awaiting_user",
-                None,
-                None,
+            // items.id=904: the event carries the park's code, so the screen can say why.
+            self.emit_parked(
                 crisis_resource_block.as_deref(),
+                park.as_ref().map(|p| p.code),
             );
         }
 
@@ -9342,7 +9379,7 @@ mod tests {
         });
         let flags = run.last_step_reply_flags();
         assert_eq!(flags, None);
-        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags);
+        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags, None);
         assert_eq!((p.personal_flagged, p.audit_unavailable), (None, None));
 
         // A flagged step with the audit entry written.
@@ -9352,7 +9389,7 @@ mod tests {
             .add_step(flagged_step(3, false));
         let flags = run.last_step_reply_flags();
         assert_eq!(flags, Some(false));
-        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags);
+        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags, None);
         assert_eq!(
             (p.personal_flagged, p.audit_unavailable),
             (Some(true), None)
@@ -9364,7 +9401,7 @@ mod tests {
             .unwrap()
             .add_step(flagged_step(3, true));
         let flags = run.last_step_reply_flags();
-        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags);
+        let p = run.build_status_payload("running", Some("Draft"), Some("c"), None, flags, None);
         assert_eq!(
             (p.personal_flagged, p.audit_unavailable),
             (Some(true), Some(true))
@@ -9382,7 +9419,7 @@ mod tests {
         // emit_status_with_content (the failed / awaiting_user / draft path)
         // passes no flags whatever the last step recorded.
         for status in ["failed", "awaiting_user", "awaiting_feedback"] {
-            let p = run.build_status_payload(status, None, None, None, None);
+            let p = run.build_status_payload(status, None, None, None, None, None);
             assert_eq!((p.personal_flagged, p.audit_unavailable), (None, None));
         }
     }
@@ -13353,6 +13390,55 @@ mod tests {
             .unwrap();
             let ledger: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
             assert_eq!(ledger, ["check_a", "check_b", "check_c"]);
+        })
+        .await;
+    }
+
+    /// items.id=902 rider (design D4 A, diagnostics only): the status payload
+    /// counts the guarded rows this pass passed over. The skipped rows emit
+    /// nothing themselves, so the count shows on the next emit; total_steps keeps
+    /// meaning every row of the definition (the screen never shows "Step N of M").
+    #[tokio::test]
+    async fn status_payload_counts_skipped_guarded_steps() {
+        with_temp_data_root(async {
+            let mut run = tier3_ready_run(false);
+            run.focus_def = Some(guarded_hand_built_def());
+            let rows = run.focus_def.as_ref().unwrap().steps.len();
+            run.task_track
+                .as_mut()
+                .unwrap()
+                .add_step(draft_step("the assessed draft"));
+            crate::persistence::output_store::test_seed_focus_run(
+                &run.user_id,
+                &run.persona_id,
+                CRISIS_TEST_KEY_HEX,
+                run.focus_run_id.as_deref().unwrap(),
+                "f",
+            )
+            .await
+            .unwrap();
+
+            // Before the pass nothing was skipped.
+            let before = run.build_status_payload("running", None, None, None, None, None);
+            assert_eq!(before.skipped_steps, 0);
+
+            let r = run.execute().await.expect("execute must not error");
+            assert!(r.is_none(), "every row done or skipped: {r:?}");
+            let ran = ran_ids(&run).len() - 1; // the seeded draft did not run here
+            let skipped = run
+                .focus_def
+                .as_ref()
+                .unwrap()
+                .steps
+                .iter()
+                .filter(|s| s.action_id.starts_with("skip_"))
+                .count();
+            assert!(skipped >= 2, "the fixture skips at least two rows");
+
+            let after = run.build_status_payload("complete", None, None, None, None, None);
+            assert_eq!(after.skipped_steps, skipped);
+            assert_eq!(after.total_steps, rows, "total_steps is unchanged");
+            assert!(ran + skipped <= rows);
         })
         .await;
     }

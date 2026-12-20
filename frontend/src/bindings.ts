@@ -1104,6 +1104,8 @@ export const commands = {
 	getFocusLaunchConfig: (focusId: string) => typedError<FocusLaunchConfig, string>(__TAURI_INVOKE("get_focus_launch_config", { focusId })),
 	getLaunchState: (personaId: string, contextKey: string, focusId: string) => typedError<LaunchState, string>(__TAURI_INVOKE("get_launch_state", { personaId, contextKey, focusId })),
 	submitLaunchAnswers: (personaId: string, contextKey: string, focusId: string, answers: LaunchAnswerInput[], runChange: string | null) => typedError<LaunchState, string>(__TAURI_INVOKE("submit_launch_answers", { personaId, contextKey, focusId, answers, runChange })),
+	getFocusToolPanels: (focusId: string) => typedError<string[], string>(__TAURI_INVOKE("get_focus_tool_panels", { focusId })),
+	getDocumentSettings: (personaId: string, contextKey: string, focusId: string) => typedError<DocumentSettingsView, string>(__TAURI_INVOKE("get_document_settings", { personaId, contextKey, focusId })),
 	getRunPlan: (personaId: string, contextKey: string | null, focusId: string) => typedError<RunPlanView, string>(__TAURI_INVOKE("get_run_plan", { personaId, contextKey, focusId })),
 	approveRunPlan: (request: ApproveRunPlanRequest) => typedError<RunPlanApprovalView, string>(__TAURI_INVOKE("approve_run_plan", { request })),
 	getRunPlanApproval: (personaId: string, contextKey: string, focusId: string) => typedError<RunPlanApprovalView, string>(__TAURI_INVOKE("get_run_plan_approval", { personaId, contextKey, focusId })),
@@ -1116,6 +1118,7 @@ export const commands = {
 	/**  A JSON object of ids, counts and reason words, at most 4096 bytes. */
 	params_json: string,
 } | null, string>(__TAURI_INVOKE("get_run_park", { personaId, runId })),
+	getPlanProviderFacts: (providerIds: string[]) => typedError<PlanProviderFact[], string>(__TAURI_INVOKE("get_plan_provider_facts", { providerIds })),
 	getFactPolicies: (personaId: string) => typedError<FactPolicyInfo[], string>(__TAURI_INVOKE("get_fact_policies", { personaId })),
 	setFactPolicy: (personaId: string, fieldName: string, tier: number, policy: string) => typedError<FactPolicyInfo, string>(__TAURI_INVOKE("set_fact_policy", { personaId, fieldName, tier, policy })),
 	setDocumentPrivacyFlag: (personaId: string, contextKey: string, focusId: string, flag: DocumentPrivacyFlag, outputId: string | null) => typedError<DocumentSessionView, string>(__TAURI_INVOKE("set_document_privacy_flag", { personaId, contextKey, focusId, flag, outputId })),
@@ -1647,6 +1650,32 @@ export type DocumentSessionView = {
 	local_only: boolean,
 };
 
+/**  A visible setting of a document type. Ids, never labels. */
+export type DocumentSettingName = "directness" | "formality" | "pacing" | "tone" | "length" | "latitude";
+
+/**  One setting and its named steps, in scale order. */
+export type DocumentSettingScale = {
+	setting: DocumentSettingName,
+	steps: string[],
+};
+
+export type DocumentSettingsView = {
+	focus_id: string,
+	/**  Every visible setting, in DocumentSettingName::ALL order. */
+	scales: DocumentSettingScale[],
+	/**
+	 *  The type a run of this chat would use; None when the Focus asks no
+	 *  document_type question (then usual and chosen are None too).
+	 */
+	document_type: string | null,
+	/**  The shipped default for that type with the saved adjustments over it. */
+	usual: Settings | null,
+	/**  The usual settings with this chat's per-run change over them. */
+	chosen: Settings | null,
+	/**  The settings where chosen differs from usual, in ALL order. */
+	changed: DocumentSettingName[],
+};
+
 export type EarlierValue = {
 	value: string,
 	provenance: FactProvenance | null,
@@ -2096,6 +2125,18 @@ export type LastRotationOutcome =
  *  or the recovery phrase (or a cancel, if it was not yet promoted).
  */
 "failed";
+
+/**
+ *  How much the model may add beyond the supplied points (addendum 3 d). A
+ *  document-type setting that replaces any fixed accuracy floor.
+ */
+export type Latitude = 
+/**  Only supplied facts: an RMA letter, a complaint, a scholarly essay. */
+"strict" | 
+/**  Persuasive framing allowed, no new facts: a cover letter. */
+"framed" | 
+/**  Invention is the point: a creative story. */
+"free";
 
 /**  One answer in a submit: ids only, no free text. */
 export type LaunchAnswerInput = {
@@ -2600,6 +2641,19 @@ export type PinView = {
 	strategy: string,
 	provider_id: string,
 	model_id: string,
+};
+
+export type PlanProviderFact = {
+	provider_id: string,
+	/**  The catalogue's display name for the provider. */
+	display_name: string,
+	/**
+	 *  The provider's privacy level, the input of the privacy chip. None when the row has
+	 *  none (the screen then shows no chip, never a guessed one).
+	 */
+	privacy_level: PrivacyGuardianDefaultLevel | null,
+	/**  A local model (providers.is_local): the chip is the neutral Local model chip. */
+	is_local: boolean,
 };
 
 export type PlanStepView = {
@@ -3317,6 +3371,20 @@ export type SetPriceOverrideRequest = {
 	 *  explicit confirmation.
 	 */
 	confirmed_free: boolean,
+};
+
+/**
+ *  A document type's settings: ids of named steps, never numbers (addendum 3 g).
+ *  Labels are Chat-BRAND's (items.id=506); these ids are internal.
+ */
+export type Settings = {
+	directness: string,
+	formality: string,
+	pacing: string,
+	tone: string,
+	/**  A step id of the length scale: short, standard or long. */
+	length: string,
+	latitude: Latitude,
 };
 
 export type SharedLogFocus = {

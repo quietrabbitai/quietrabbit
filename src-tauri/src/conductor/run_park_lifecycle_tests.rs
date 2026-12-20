@@ -782,3 +782,107 @@ async fn a_cancel_that_fails_part_way_changes_nothing() {
     })
     .await;
 }
+
+// -- items.id=904: the park's code travels on the status event ----------------------------
+
+fn awaiting_user_emits(run: &FocusRun) -> Vec<RunStatusPayload> {
+    run.emitted_for_test
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.status == "awaiting_user")
+        .cloned()
+        .collect()
+}
+
+fn families_with_promotion() -> Vec<(&'static str, FailureResult)> {
+    let mut all = families();
+    all.push((
+        "promotion",
+        from_block(&SpendBlock::new(Code::PromotionSensitiveBlocked).with("action_id", "draft")),
+    ));
+    all
+}
+
+#[tokio::test]
+async fn an_awaiting_user_emit_after_a_park_carries_its_code() {
+    with_root(async {
+        for (name, f) in families_with_promotion() {
+            let mut run = run_with(KEY, None);
+            let expected = crate::conductor::run_park::from_failure(&f).expect(name);
+            run.handle_step_failure(f).await.unwrap();
+            let emits = awaiting_user_emits(&run);
+            assert_eq!(emits.len(), 1, "{name}: one awaiting_user emit");
+            assert_eq!(
+                emits[0].park_code.as_deref(),
+                Some(expected.code.as_str()),
+                "{name}"
+            );
+            // The same code get_run_park reads back.
+            let mut c = conn().await;
+            let stored = get_park(&mut c, &run_id(&run)).await.unwrap().expect(name);
+            assert_eq!(emits[0].park_code.as_deref(), Some(stored.code.as_str()));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_other_emit_carries_a_park_code() {
+    with_root(async {
+        // A pause that leaves no park (no registered code) carries none.
+        let mut run = run_with(KEY, None);
+        run.handle_step_failure(failure(None)).await.unwrap();
+        let emits = awaiting_user_emits(&run);
+        assert_eq!(emits.len(), 1);
+        assert_eq!(emits[0].park_code, None, "no park, no code");
+
+        // Every emit that is not the parked awaiting_user one carries none, in every family.
+        for (name, f) in families_with_promotion() {
+            let mut run = run_with(KEY, None);
+            run.handle_step_failure(f).await.unwrap();
+            for p in run.emitted_for_test.lock().unwrap().iter() {
+                if p.status != "awaiting_user" {
+                    assert_eq!(p.park_code, None, "{name}: {}", p.status);
+                }
+            }
+        }
+    })
+    .await;
+
+    // Only emit_parked passes a park code, and handle_step_failure is its one caller.
+    let src = include_str!("lifecycle.rs");
+    let prod = &src[..src.find("#[cfg(test)]\nmod ").unwrap_or(src.len())];
+    assert_eq!(prod.matches("self.emit_parked(").count(), 1);
+    assert_eq!(prod.matches("self.emit_status_payload(").count(), 3);
+    let parked_body = &prod[prod.find("fn emit_parked(").unwrap()..];
+    let parked_body = &parked_body[..parked_body.find("\n    }\n").unwrap()];
+    assert!(parked_body.contains("park_code,"));
+    // The sweep's own emit (run_retention.rs) sends none.
+    let retention = include_str!("run_retention.rs");
+    assert!(retention.contains("park_code: None,"));
+    // So does the panicked run's emit (commands/execution.rs, items.id=651).
+    let execution = include_str!("../commands/execution.rs");
+    let panicked = &execution[execution.find("fn panicked_run_status(").unwrap()..];
+    let panicked = &panicked[..panicked.find("\n}\n").unwrap()];
+    assert!(panicked.contains("park_code: None,"));
+}
+
+#[tokio::test]
+async fn the_park_code_is_a_registered_code_and_never_text() {
+    with_root(async {
+        for (name, f) in families_with_promotion() {
+            let mut run = run_with(KEY, None);
+            run.handle_step_failure(f).await.unwrap();
+            for p in run.emitted_for_test.lock().unwrap().iter() {
+                if let Some(code) = p.park_code.as_deref() {
+                    let known = crate::conductor::run_park::registered_code(code)
+                        .unwrap_or_else(|| panic!("{name}: {code} is not registered"));
+                    assert!(crate::conductor::run_park::is_park_family(known), "{name}");
+                    assert!(!code.contains(' '), "{name}: a code, never prose");
+                }
+            }
+        }
+    })
+    .await;
+}

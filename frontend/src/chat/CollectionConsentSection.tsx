@@ -1,5 +1,6 @@
 // The collection-consent section of ChatPane (items.id=920 stage 3,
-// decisions.id=944). Rendered only for a Focus that asks (usesCollectionConsent):
+// decisions.id=944). Mounted by the Focus tools slot only for a Focus whose
+// shipped panel list has collection_consent (items.id=902):
 //
 //   * on opening it reads get_collection_consent_state and shows the confirm
 //     ONLY when the backend says needs_decision (not_asked, or granted or
@@ -32,7 +33,7 @@ export function CollectionConsentSection({ personaId, focusId }: CollectionConse
   // items.id=891: the device library, a second small entry beside the memory one.
   const [devicesOpen, setDevicesOpen] = useState(false)
 
-  if (consent.status === 'idle' || consent.status === 'loading') return null
+  if (consent.status === 'loading') return null
 
   if (consent.status === 'error' || !consent.state) {
     return (

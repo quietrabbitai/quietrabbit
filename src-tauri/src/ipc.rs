@@ -266,6 +266,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::launch::get_focus_launch_config,
         commands::launch::get_launch_state,
         commands::launch::submit_launch_answers,
+        // items.id=902 rider 2: the panels the Focus tools slot hosts for a Focus
+        commands::launch::get_focus_tool_panels,
+        commands::launch::get_document_settings,
         // Group 36 in this list (Group 39 of HANDOFF_IPC_SURFACE.md) -- The run plan
         // before a run starts: the plan a run would act under, its approval (a chat's
         // two homes, or a run with no chat by token), the revocation and the park
@@ -275,6 +278,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::run_plan::get_run_plan_approval,
         commands::run_plan::revoke_run_plan_approval,
         commands::run_plan::get_run_park,
+        // items.id=904: the display name, privacy level and is_local of the providers a
+        // plan names, for the strategy chooser's cards (read only)
+        commands::plan_provider_facts::get_plan_provider_facts,
         // Group 37 in this list -- The user's disclosure policy for the catalogued
         // personal facts that may reach an external step: the four fields with their
         // choices and effective policy, and one choice per field and tier

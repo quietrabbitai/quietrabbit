@@ -11,14 +11,10 @@
 // for exactly that.
 import type { CollectionConsentState } from '../bindings.ts'
 
-/** The Focuses that ask for the one setup consent (posture focus_level). The
- *  backend owns the posture; the frontend only needs to know which Focus to ask
- *  for, so this is the one place that names it. */
-export const COLLECTION_CONSENT_FOCUS_IDS: readonly string[] = ['tech-support']
-
-export function usesCollectionConsent(focusId: string): boolean {
-  return COLLECTION_CONSENT_FOCUS_IDS.includes(focusId)
-}
+// WHICH FOCUS ASKS is shipped data, not a list here (items.id=902): a Focus
+// asks when its focus_tool_panels rows list the collection_consent panel, and
+// the Focus tools slot (focusTools/FocusToolsSlot.tsx) mounts the section only
+// then.
 
 /** Whether to show the confirm. Reads the backend's own field, nothing else. */
 export function shouldAskForConsent(state: CollectionConsentState): boolean {

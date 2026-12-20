@@ -21,11 +21,24 @@
 // belongs to Chat-BRAND (items.id=506), because four of the six existing
 // descriptions are longer than 100 characters. It lives in focus_launch_display and
 // is None for a Focus that has no row.
+//
+// items.id=902 rider 2 (PLAN_902 D7 A): read_tool_panels, the panels the Focus tools
+// slot hosts for the Focus, in order, from focus_tool_panels (shared_054.sql). It needs
+// no Focus definition (Tech Support, the first Focus with a panel, has none shipped
+// yet), so it is its own read and not a field of FocusDisplay. Only the
+// ids in KNOWN_TOOL_PANELS are returned: an id this build does not know is dropped
+// (and logged), so a screen never gets an id it cannot render. The frontend's
+// registry (frontend/src/focusTools/toolPanels.ts) has one entry per known id, and
+// a frontend test keeps the two lists equal.
 
 use sqlx::SqlitePool;
 
 use crate::conductor::launch_config::read_one_liner;
 use crate::conductor::lifecycle::{load_focus_definition, LifecycleError};
+
+/// The tool panel ids a Focus may list. One entry per component in the frontend
+/// registry; a new panel adds an id here, a registry entry and a data row.
+pub const KNOWN_TOOL_PANELS: [&str; 1] = ["collection_consent"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusDisplay {
@@ -54,6 +67,31 @@ pub async fn read(pool: &SqlitePool, focus_id: &str) -> Result<FocusDisplay, Foc
         description: def.description,
         ui_one_liner,
     })
+}
+
+/// The known tool panel ids of `focus_id`, in position order.
+pub async fn read_tool_panels(
+    pool: &SqlitePool,
+    focus_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT panel_id FROM focus_tool_panels WHERE focus_id = ? ORDER BY position",
+    )
+    .bind(focus_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|id| {
+            let known = KNOWN_TOOL_PANELS.contains(&id.as_str());
+            if !known {
+                log::warn!(
+                    "focus tool panel {id} of {focus_id} is not known to this build, dropped"
+                );
+            }
+            known
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -149,14 +187,88 @@ mod tests {
         assert_eq!(d.display_name, row);
     }
 
+    #[tokio::test]
+    async fn tech_support_hosts_the_collection_consent_panel_and_writing_assistant_none() {
+        let (pool, _dir) = migrated().await;
+        assert_eq!(
+            read_tool_panels(&pool, "tech-support").await.unwrap(),
+            vec!["collection_consent".to_owned()]
+        );
+        assert!(read_tool_panels(&pool, "writing-assistant")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(read_tool_panels(&pool, "quick-ask")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_shipped_tool_panel_row_is_a_known_id() {
+        let (pool, _dir) = migrated().await;
+        let rows: Vec<String> = sqlx::query_scalar("SELECT panel_id FROM focus_tool_panels")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(!rows.is_empty());
+        for id in rows {
+            assert!(
+                KNOWN_TOOL_PANELS.contains(&id.as_str()),
+                "{id} is not a known panel"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_panels_come_in_position_order_and_an_unknown_id_is_dropped() {
+        let (pool, _dir) = migrated().await;
+        for (panel, pos) in [("from_a_newer_build", 1), ("collection_consent", 2)] {
+            sqlx::query(
+                "INSERT INTO focus_tool_panels (focus_id, panel_id, position) VALUES ('fx', ?, ?)",
+            )
+            .bind(panel)
+            .bind(pos)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            read_tool_panels(&pool, "fx").await.unwrap(),
+            vec!["collection_consent".to_owned()]
+        );
+        assert!(read_tool_panels(&pool, "no-such-focus")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_focus_cannot_list_a_panel_twice_or_two_panels_at_one_position() {
+        let (pool, _dir) = migrated().await;
+        let twice = sqlx::query(
+            "INSERT INTO focus_tool_panels (focus_id, panel_id, position) VALUES ('tech-support', 'collection_consent', 2)",
+        )
+        .execute(&pool)
+        .await;
+        assert!(twice.is_err());
+        let same_position = sqlx::query(
+            "INSERT INTO focus_tool_panels (focus_id, panel_id, position) VALUES ('tech-support', 'other', 1)",
+        )
+        .execute(&pool)
+        .await;
+        assert!(same_position.is_err());
+    }
+
     #[test]
     fn no_launch_table_has_a_name_or_description_column() {
         // The new tables hold no copy of a display name or a description.
         use crate::persistence::shared_db_residual::RESIDUAL_SHARED_SCHEMA;
-        for t in RESIDUAL_SHARED_SCHEMA
-            .iter()
-            .filter(|t| t.name.starts_with("focus_launch_") || t.name == "focus_mode_profiles")
-        {
+        for t in RESIDUAL_SHARED_SCHEMA.iter().filter(|t| {
+            t.name.starts_with("focus_launch_")
+                || t.name == "focus_mode_profiles"
+                || t.name == "focus_tool_panels"
+        }) {
             for c in t.columns {
                 assert!(
                     !matches!(*c, "display_name" | "description" | "name"),

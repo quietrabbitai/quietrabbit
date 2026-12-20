@@ -359,6 +359,23 @@ pub fn trial_expand(
     Ok(())
 }
 
+/// The document type a chat's run uses: the stored answer to the Focus's
+/// document_type question when the question is asked and the answer is one of its
+/// options, else the question's default. None when the Focus has no such question.
+/// The run-start step and get_document_settings both use this, so the settings
+/// screen shows the type the run will use.
+pub fn selected_document_type(
+    config: Option<&LaunchConfig>,
+    stored: &StoredAnswers,
+) -> Option<String> {
+    config
+        .and_then(|c| c.question_for_slot(SLOT_DOCUMENT_TYPE))
+        .map(|q| match (stored.get(q.slot.as_str()), q.asked) {
+            (Some(v), true) if q.option(v).is_some() => v.clone(),
+            _ => q.default_option.clone(),
+        })
+}
+
 /// Who the saved adjustments are for.
 pub struct SavedSettingsContext<'a> {
     pub user_id: &'a str,

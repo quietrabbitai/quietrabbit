@@ -14,8 +14,9 @@ paths:
 ## Run plan and strategy approval (items.id=901, decisions.id=942 Q2 and Q3)
 Before a run that has model-block steps starts, the user can see what it could do and approve
 what goes beyond the resolver's local picks. Built: the plan, the approval stores and the two
-homes, enforcement at selection and at the spend gate, the park reason, five IPC commands. NOT
-built: any screen (items.id=902 or 904).
+homes, enforcement at selection and at the spend gate, the park reason, five IPC commands, and
+(items.id=904) the chooser in the chat pane: see "The chooser screen" below. NOT built: the
+generic Focus screen (items.id=902), a revoke control, a view of an existing approval on open.
 - SCOPE. Only steps that carry a `requirement` (expanded from a model block, kind model_block).
   A Focus with none has NO plan: run_plan::has_planned_step is false and nothing is read or
   written for it. Ordinary external steps and API Chat keep today's spend gate and outbound review
@@ -118,9 +119,9 @@ built: any screen (items.id=902 or 904).
     get_run_park(persona_id, run_id) (memory first, then run_parks). Micro-USD travel as decimal
     strings. Each takes writer_gate::command first and the user from the session (no user_id
     argument); the Persona id is a canonical UUID owned by the user (persona_not_found for malformed
-    and foreign alike). Codes (ERROR_CODES, each with a placeholder plan.error.<code> key in en.json
-    held in the orphan allowlist of styleAndI18nConsistency.test.ts until items.id=902 or 904
-    shows them): persona_not_found, invalid_focus_id, invalid_context_key, invalid_plan_token,
+    and foreign alike). Codes (ERROR_CODES, each with a plan.error.<code> key in en.json that the
+    chooser shows through frontend runPlan/planErrors.ts; planStops.test.ts keeps the two lists
+    equal): persona_not_found, invalid_focus_id, invalid_context_key, invalid_plan_token,
     invalid_run_id, no_plan, plan_changed, invalid_choice, invalid_ceiling, plan_too_many_paths,
     plan_unavailable. The wording is placeholder, Chat-BRAND's. A step's label is not in the plan:
     the screen maps an action id to the Focus's own data.
@@ -160,12 +161,26 @@ built: any screen (items.id=902 or 904).
      turns hosted blocks on. The real hosted client is HTTPS only.
   10. An approval and an offer never widen a gate: the executor, the spend gate and the outbound
       review still run for every approved step.
+- THE CHOOSER SCREEN (items.id=904, frontend/src/runPlan/). A send answered `plan_required`
+  (nothing saved) opens StrategyChooser above the chat input; approving a card re-sends the same
+  text. A parked run's awaiting_user event carries `park_code` (RunStatusPayload, set ONLY on the
+  emit right after a park; consent.rs's raw emit leaves it absent; the same payload's
+  skipped_steps, items.id=902, counts guarded rows passed over this pass, diagnostics only, and
+  no screen shows a step total), and ChatPane shows
+  RunStopNotice for a park code with the actions planStops.ts gives it (Choose again opens the
+  chooser on that run, then resume_run). The cards are a pure function of the RunPlanView
+  (planCards.ts): local, one step in the cloud (first selectable paid_api offer per step, D8 A),
+  copy to a cloud chat (listed, never choosable here). The cloud card's estimate is the SUM of its
+  pinned steps, never below the backend's max-path figure, so approve never fails on it. The
+  provider name and privacy chip come from get_plan_provider_facts(provider_ids) (commands/
+  plan_provider_facts.rs: display name, privacy level, is_local; read only; at most 64 ids). Cost
+  wording keeps the 2026-12-18 ruling (known behaviour 8). A dev build can fake all of it with
+  localStorage qr.devSimulateRunPlan = local | cloud | too_weak (devSimulatedRunPlan.ts).
 - PENDING POINTERS:
   - items.id=888: BUILT (see "Resume state, archive hook and store sweeps").
-  - items.id=902 or 904 (the screens): show the plan, the approval and the park reason from the
-    five commands, and the plan.error keys and the plan.stop.exceeded key (orphan-allowlisted
-    today). items.id=906: named for this pass; its scope is not recorded in this repo and nothing
-    here depends on it.
+  - items.id=904: BUILT (see "The chooser screen"). items.id=902 (the generic Focus screen) still
+    owns the plan outside a chat. items.id=906: named for this pass; its scope is not recorded in
+    this repo and nothing here depends on it.
   - items.id=913 (hosted blocks on): see known behaviour 9; its dependency on 888 (context_key on
     rehydrate) is built.
   - ORDINARY EXTERNAL STEPS ARE NOT PLAN-GATED: Q3's "always" is open for them. A new item,

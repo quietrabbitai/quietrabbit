@@ -375,6 +375,12 @@ pub const RESIDUAL_SHARED_SCHEMA: &[ResidualTable] = &[
         class: ResidualClass::GlobalCatalog,
         columns: &["focus_id", "ui_one_liner"],
     },
+    // items.id=902 rider 2: the panels the Focus tools slot hosts, shipped data.
+    ResidualTable {
+        name: "focus_tool_panels",
+        class: ResidualClass::GlobalCatalog,
+        columns: &["focus_id", "panel_id", "position"],
+    },
     ResidualTable {
         name: "provider_models",
         class: ResidualClass::GlobalCatalog,

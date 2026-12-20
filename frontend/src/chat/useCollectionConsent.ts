@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CollectionConsentDecision, CollectionConsentState } from '../bindings'
 import { readConsentState, sendConsentDecision, sendConsentWithdrawal } from './collectionConsentApi'
-import { consentErrorKind, displayedTextVersion, usesCollectionConsent, type ConsentErrorKind } from './collectionConsent'
+import { consentErrorKind, displayedTextVersion, type ConsentErrorKind } from './collectionConsent'
 
 export type ConsentActionError =
   | { kind: ConsentErrorKind; message: string }
@@ -15,8 +15,9 @@ export type ConsentActionError =
   | { kind: 'withdraw-pending'; message: string }
 
 export interface CollectionConsentController {
-  /** idle = this Focus does not ask. */
-  status: 'idle' | 'loading' | 'ready' | 'error'
+  /** The section is mounted only for a Focus that hosts the consent panel
+   *  (the Focus tools slot), so it always reads. */
+  status: 'loading' | 'ready' | 'error'
   state: CollectionConsentState | null
   loadError: string | null
   busy: boolean
@@ -26,8 +27,7 @@ export interface CollectionConsentController {
 }
 
 export function useCollectionConsent(personaId: string, focusId: string): CollectionConsentController {
-  const asks = usesCollectionConsent(focusId)
-  const [status, setStatus] = useState<CollectionConsentController['status']>(asks ? 'loading' : 'idle')
+  const [status, setStatus] = useState<CollectionConsentController['status']>('loading')
   const [state, setState] = useState<CollectionConsentState | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -55,8 +55,8 @@ export function useCollectionConsent(personaId: string, focusId: string): Collec
   // The caller remounts this hook's component (a `key`) when the Persona or the
   // Focus changes, so state never carries over and this only has to fetch.
   useEffect(() => {
-    if (usesCollectionConsent(focusId)) void load()
-  }, [focusId, load])
+    void load()
+  }, [load])
 
   const decide = useCallback(
     async (decision: CollectionConsentDecision) => {
