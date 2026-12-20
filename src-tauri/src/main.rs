@@ -603,11 +603,41 @@ async fn async_main() {
 
                         let sidecar_state = handle.state::<Mutex<OllamaSidecar>>();
                         let startup_state = handle.state::<RwLock<SidecarStartup>>();
-                        quietrabbit_lib::ollama_sidecar::run_sidecar(
+                        // items.id=598: each time the sidecar comes up, make the
+                        // local models' installed flags agree with what it lists.
+                        // Spawned, so the watch loop is not held up.
+                        let reconcile_handle = handle.clone();
+                        let on_up = move || {
+                            let handle = reconcile_handle.clone();
+                            quietrabbit_lib::task_supervision::spawn_supervised(
+                                "local_model_reconcile",
+                                false,
+                                move || {
+                                    let handle = handle.clone();
+                                    async move {
+                                        let Some(pool) = handle.try_state::<sqlx::SqlitePool>()
+                                        else {
+                                            log::warn!(
+                                                "main: no shared.db pool; the local models' \
+                                                 installed flags were not reconciled"
+                                            );
+                                            return;
+                                        };
+                                        let client = handle.state::<OllamaClient>();
+                                        quietrabbit_lib::providers::local_model_reconcile::reconcile_with_sidecar(
+                                            &pool, &client,
+                                        )
+                                        .await;
+                                    }
+                                },
+                            );
+                        };
+                        quietrabbit_lib::ollama_sidecar::run_sidecar_with(
                             &sidecar_state,
                             &startup_state,
                             &resource_dir,
                             quietrabbit_lib::ollama_sidecar::SupervisePolicy::default(),
+                            &on_up,
                         )
                         .await;
                     }
@@ -1391,6 +1421,34 @@ mod tests {
         assert!(
             !production.contains("std::fs::create_dir_all(&dir)"),
             "the data root must not be made with a bare create_dir_all"
+        );
+    }
+
+    /// items.id=598: the sidecar task hands run_sidecar_with an on_up that
+    /// spawns the installed-flag reconciliation, so it runs after every start
+    /// and restart. Textual; ollama_sidecar's on_up test and
+    /// local_model_reconcile's tests check the behaviour.
+    #[test]
+    fn every_sidecar_start_reconciles_the_installed_flags() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+        let on_up = at("let on_up = move || {");
+        let spawn = at("\"local_model_reconcile\",");
+        let reconcile = at("local_model_reconcile::reconcile_with_sidecar(");
+        let run = at("quietrabbit_lib::ollama_sidecar::run_sidecar_with(");
+        let passed = at("&on_up,");
+        assert!(on_up < spawn && spawn < reconcile && reconcile < run && run < passed);
+        assert!(
+            !production.contains("ollama_sidecar::run_sidecar(\n"),
+            "the sidecar task must use run_sidecar_with"
         );
     }
 

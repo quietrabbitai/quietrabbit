@@ -281,6 +281,33 @@ fn digest_check_on() -> bool {
     }
 }
 
+/// items.id=598: one model as `/api/tags` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagEntry {
+    /// The `name` field, which is what QR's own calls send as `model`.
+    pub name: String,
+    /// The `digest` field as Ollama wrote it (bare hex), if any.
+    pub digest: Option<String>,
+}
+
+/// items.id=598: the models in a `/api/tags` body. `None` when the body has
+/// no `models` array, so a malformed answer is never read as "no models".
+/// An entry with no string `name` is skipped.
+pub fn parse_tags(body: &Value) -> Option<Vec<TagEntry>> {
+    let models = body.get("models")?.as_array()?;
+    Some(
+        models
+            .iter()
+            .filter_map(|m| {
+                Some(TagEntry {
+                    name: m.get("name")?.as_str()?.to_owned(),
+                    digest: m.get("digest").and_then(Value::as_str).map(str::to_owned),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// The plain-language refusal when a local model is not the checked one.
 const MODEL_NOT_VERIFIED: &str = "This AI model on your computer isn't the version Quiet \
     Rabbit checked, so it wasn't used.";
@@ -874,6 +901,19 @@ impl OllamaClient {
             .and_then(|m| m.get("digest"))
             .and_then(|d| d.as_str())
             .map(str::to_owned))
+    }
+
+    /// items.id=598: every model the sidecar lists in `/api/tags`, with its
+    /// digest, or `None` when the sidecar is not trusted or the list could not
+    /// be read (a reader must then change nothing). Never raises.
+    pub async fn list_tags(&self) -> Option<Vec<TagEntry>> {
+        let base = trusted_base_url()?;
+        let url = format!("{base}/api/tags");
+        let resp = self.health_client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        parse_tags(&resp.json::<Value>().await.ok()?)
     }
 
     /// items.id=1035 (M-6): whether the installed `tag` has its pinned

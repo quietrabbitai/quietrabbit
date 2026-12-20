@@ -1449,6 +1449,10 @@ mod tests {
     const MAIN_TASKS: &[(&str, &str)] = &[
         ("ollama_detection", "no database"),
         (
+            "local_model_reconcile",
+            "shared.db only (the local models' installed flags, items.id=598); no account store, so no lease",
+        ),
+        (
             "group_persona_sync_sweep",
             "takes a Sweep lease for the tick; the persona-share sweeps take their own",
         ),
@@ -1684,7 +1688,7 @@ mod tests {
     #[test]
     fn every_spawn_site_takes_a_lease_or_is_listed() {
         let spawn_re = regex::Regex::new(
-            r"\b(tokio::spawn|spawn_supervised|tauri::async_runtime::spawn|std::thread::spawn|thread::spawn|spawn_blocking)\s*\(",
+            r"\b(tokio::spawn|spawn_supervised|spawn_supervised_run|tauri::async_runtime::spawn|std::thread::spawn|thread::spawn|spawn_blocking)\s*\(",
         )
         .unwrap();
         let mut files = Vec::new();

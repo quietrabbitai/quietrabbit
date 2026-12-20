@@ -945,6 +945,7 @@ fn a_pure_block_does_not_change_the_track_and_leaks_no_input_text() {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         let before = track.steps().len();
         let seeds = std::collections::HashMap::new();

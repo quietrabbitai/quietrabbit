@@ -345,7 +345,9 @@ pub struct Provider {
     /// items.id=436 (shared_024.sql): true once this local model's weights
     /// have actually been pulled. Distinct from the catalog entry existing
     /// at all -- a curated model can be listed here with `installed: false`.
-    /// Mutated only by set_local_model_installed/set_local_model_uninstalled.
+    /// Mutated only by set_local_model_installed/set_local_model_uninstalled
+    /// (the install and delete paths, and the startup reconciliation of
+    /// items.id=598 in providers::local_model_reconcile).
     pub installed: bool,
     /// items.id=436 (shared_024.sql): "keep the files, stop QR routing to
     /// this model" -- distinct from deletion, which removes the weights
@@ -1407,6 +1409,40 @@ pub async fn set_local_model_installed(
         return Err(ProviderStoreError::NotFound(provider_id.to_owned()));
     }
     Ok(())
+}
+
+/// items.id=598: what the startup reconciliation needs of one local_model
+/// row: its id, its Ollama tag and whether it is marked installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModelInstallRow {
+    pub id: String,
+    pub local_model_tag: Option<String>,
+    pub installed: bool,
+}
+
+/// items.id=598: every provider_type='local_model' row, whatever its
+/// activation_status (the flag is about the disk, not the catalog), ordered
+/// by id. Read-only.
+pub async fn list_local_model_install_state(
+    pool: &sqlx::SqlitePool,
+) -> Result<Vec<LocalModelInstallRow>, ProviderStoreError> {
+    let mut conn = pool.acquire().await?;
+    let rows = sqlx::query(
+        "SELECT id, local_model_tag, installed FROM providers
+         WHERE provider_type = 'local_model' ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let installed: i64 = r.try_get("installed")?;
+        out.push(LocalModelInstallRow {
+            id: r.try_get("id")?,
+            local_model_tag: r.try_get("local_model_tag")?,
+            installed: installed != 0,
+        });
+    }
+    Ok(out)
 }
 
 /// Reverses set_local_model_installed after a successful delete. Clears

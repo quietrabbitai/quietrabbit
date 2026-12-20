@@ -4029,6 +4029,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             personal_flagged: inherited.personal_flagged,
             audit_unavailable: inherited.audit_unavailable,
             truncated: false,
+            producer: None,
         });
         Ok(None)
     }
@@ -4095,6 +4096,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         Ok(None)
     }
@@ -4844,7 +4846,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// Save final output; purge snapshots; write run_history; set awaiting_feedback.
     /// Python oracle: FocusRun.output()
     pub async fn output(&mut self) -> Result<RunResult, LifecycleError> {
-        use crate::persistence::output_store::save_output;
+        use crate::persistence::output_store::{save_output_with_metadata, OutputCreationMetadata};
 
         let mut final_content = self
             .task_track
@@ -4901,7 +4903,19 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         .await
         .map_err(|e| LifecycleError::PrivacyScan(e.to_string()))?;
 
-        save_output(
+        // items.id=592: the output names the model and task type of the step whose
+        // content it is (the last step on the track, as final_content above). A last
+        // step that called no model (a block or a hand-off render) names none.
+        let producer = self
+            .task_track
+            .as_ref()
+            .and_then(|t| t.steps().last())
+            .and_then(|s| s.producer.clone());
+        let metadata = OutputCreationMetadata {
+            producing_model_id: producer.as_ref().map(|p| p.model_id.clone()),
+            producing_task_type: producer.map(|p| p.task_type),
+        };
+        save_output_with_metadata(
             &self.user_id,
             &self.persona_id,
             &key_hex,
@@ -4911,6 +4925,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             &sensitivity,
             Some(&output_id),
             Some(&scan_result),
+            &metadata,
         )
         .await
         .map_err(|e| LifecycleError::OutputStore(e.to_string()))?;
@@ -5664,10 +5679,11 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
 
         for action_id in &plan.discarded_action_ids {
             // No-op (0 rows) is expected and fine when this step never got a
-            // focus_run_steps row in the first place -- nothing writes rows
-            // for ordinary forward execution yet (items.id=574 follow-up,
-            // not this dispatch); this UPDATE only ever affects rows a prior
-            // reenter_step() call itself inserted.
+            // focus_run_steps row: forward execution writes one per step
+            // through ensure_focus_run_step_row (items.id=496), but that
+            // write is non-fatal, so a step can lack a row. Nothing trims
+            // the 'discarded' rows this UPDATE leaves (outputs_009.sql
+            // RETENTION: the per-step cap is not built, items.id=655).
             sqlx::query(
                 "UPDATE focus_run_steps SET status = 'discarded', updated_at = ?
                  WHERE focus_run_id = ? AND action_id = ? AND status != 'discarded'",
@@ -5821,7 +5837,7 @@ pub async fn demote_interrupted_runs(
 /// comment) is unchanged by this function.
 ///
 /// Shared foundation for items.id=245 (resume_run's not_implemented arms)
-/// and this item's own follow-up dispatch (reenter_step(), not built yet).
+/// and this item's own follow-up dispatch (reenter_step(), built since).
 /// This function only rebuilds the FocusRun object in memory — it never
 /// writes to focus_runs (the row already exists; its status is the
 /// caller's to change, not this function's) and never calls execute().
@@ -7198,6 +7214,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         run.task_track = Some(tt);
         run
@@ -8062,6 +8079,71 @@ mod tests {
         .await;
     }
 
+    /// items.id=592: the saved output names the model and task type of the step whose
+    /// content it is (the last step), not of an earlier step; a last step that called
+    /// no model writes no keys (the column's `{}`).
+    #[tokio::test]
+    async fn the_saved_output_names_the_producer_of_its_last_step() {
+        fn produced(id: &str, model: &str, task: &str) -> TaskStep {
+            let mut s = recorded(id, Some(id), "out");
+            s.producer = Some(crate::conductor::types::StepProducer {
+                model_id: model.to_owned(),
+                task_type: task.to_owned(),
+            });
+            s
+        }
+        with_temp_data_root(async {
+            for (steps, expected) in [
+                (
+                    vec![
+                        produced("a", "model-one", "generate"),
+                        produced("b", "model-two", "summarize"),
+                    ],
+                    serde_json::json!({
+                        "producing_model_id": "model-two",
+                        "producing_task_type": "summarize",
+                    }),
+                ),
+                (
+                    vec![produced("a", "model-one", "generate"), tiered("block", 1)],
+                    serde_json::json!({}),
+                ),
+            ] {
+                let mut run = tier3_ready_run(false);
+                for s in steps {
+                    run.task_track.as_mut().unwrap().add_step(s);
+                }
+                let run_id = run.focus_run_id.clone().unwrap();
+                crate::persistence::output_store::test_seed_focus_run(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    &run_id,
+                    "f",
+                )
+                .await
+                .expect("test_seed_focus_run must succeed");
+                run.output().await.unwrap();
+                let mut conn = crate::persistence::output_store::open_outputs_db(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                )
+                .await
+                .unwrap();
+                let meta: String =
+                    sqlx::query_scalar("SELECT extra_metadata FROM outputs WHERE focus_run_id = ?")
+                        .bind(&run_id)
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
+                let got: serde_json::Value = serde_json::from_str(&meta).unwrap();
+                assert_eq!(got, expected);
+            }
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn tier3_boundary_sets_crisis_resource_block_when_triggered() {
         with_temp_data_root(async {
@@ -8119,6 +8201,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             let result = run
                 .execute()
@@ -8581,6 +8664,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         run.task_track = Some(tt);
         let mut ss = SharedStateTrack::new();
@@ -9220,6 +9304,7 @@ mod tests {
             personal_flagged: true,
             audit_unavailable,
             truncated: false,
+            producer: None,
         }
     }
 
@@ -9767,6 +9852,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             seed_run.task_track = Some(task_track);
             seed_run.shared_state = Some(SharedStateTrack::new());
@@ -9862,6 +9948,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         };
         {
             let mut seed_run: FocusRun = FocusRun::new(
@@ -10001,6 +10088,7 @@ mod tests {
                     personal_flagged: false,
                     audit_unavailable: false,
                     truncated: false,
+                    producer: None,
                 });
             }
             seed_run.task_track = Some(task_track);
@@ -10263,6 +10351,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             run.task_track = Some(task_track);
             run.shared_state = Some(SharedStateTrack::new());
@@ -10352,6 +10441,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             parked_run.task_track = Some(task_track);
             parked_run.shared_state = Some(SharedStateTrack::new());
@@ -10870,6 +10960,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             run.attach_lease(
                 crate::auth::writer_gate::acquire(user, crate::auth::writer_gate::Kind::FocusRun)
@@ -10972,6 +11063,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             }
         }
 
@@ -11342,6 +11434,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             task_track.add_step(TaskStep {
                 action_id: "draft_writing".to_owned(),
@@ -11352,6 +11445,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             task_track.add_step(TaskStep {
                 action_id: "quality_check".to_owned(),
@@ -11362,6 +11456,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             task_track.add_step(TaskStep {
                 action_id: "voice_transform".to_owned(),
@@ -11372,6 +11467,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
             seed_run.task_track = Some(task_track);
             // One rejected position before the re-entry target, one after it.
@@ -11501,6 +11597,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         run.task_track.as_mut().unwrap().add_step(TaskStep {
             action_id: "quality_check".to_owned(),
@@ -11511,6 +11608,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         run.task_track.as_mut().unwrap().add_step(TaskStep {
             action_id: "voice_transform".to_owned(),
@@ -11521,6 +11619,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
 
         // Reenter draft_writing again -- the HARD INVARIANT under test:
@@ -12286,6 +12385,7 @@ mod tests {
                 personal_flagged: false,
                 audit_unavailable: false,
                 truncated: false,
+                producer: None,
             });
 
             let failure = run.execute_step(&step, 0).await.expect("block step runs");
@@ -12334,6 +12434,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         }
     }
 
@@ -12405,6 +12506,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
         tt.add_step(TaskStep {
             action_id: "voice_transform".to_owned(),
@@ -12415,6 +12517,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         });
 
         let out = extraction_step_outputs(&tt, &def);
@@ -13467,6 +13570,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         }
     }
 
@@ -15497,6 +15601,7 @@ steps:
                 personal_flagged: flagged,
                 audit_unavailable: flagged,
                 truncated: false,
+                producer: None,
             };
             let record_of = |run: &FocusRun<crate::conductor::privacy::logger::TestLogger>| {
                 run.task_track
@@ -18359,7 +18464,8 @@ steps:
         let claim = resume
             .find("run.claim_resume().await")
             .expect("claim in resume_run");
-        let spawn = resume.find("tokio::spawn(").expect("spawn");
+        // items.id=651: the continuation is spawned supervised.
+        let spawn = resume.find("spawn_supervised_run(").expect("spawn");
         assert!(claim < spawn, "the claim is before the spawn");
         assert!(resume[spawn..].contains("run.resume_claimed_run().await"));
         assert!(!resume.contains("run.resume_execution()"));

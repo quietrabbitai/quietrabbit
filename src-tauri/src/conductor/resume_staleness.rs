@@ -215,6 +215,7 @@ mod tests {
             personal_flagged: false,
             audit_unavailable: false,
             truncated: false,
+            producer: None,
         }
     }
 

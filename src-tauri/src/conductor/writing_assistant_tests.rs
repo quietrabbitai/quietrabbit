@@ -266,6 +266,7 @@ fn record(
         personal_flagged: false,
         audit_unavailable: false,
         truncated,
+        producer: None,
     });
 }
 

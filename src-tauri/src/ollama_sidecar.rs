@@ -877,6 +877,21 @@ pub async fn run_sidecar(
     resource_dir: &Path,
     policy: SupervisePolicy,
 ) {
+    run_sidecar_with(sidecar, startup, resource_dir, policy, &|| {}).await
+}
+
+/// [`run_sidecar`], calling `on_up` each time a start comes up: the first
+/// start and every restart, after `startup` says `Sidecar` and the sidecar is
+/// trusted, before the first liveness check. `on_up` must not wait (main.rs
+/// spawns the installed-flag reconciliation of items.id=598 from it), because
+/// the watch loop does not start until it returns.
+pub async fn run_sidecar_with(
+    sidecar: &tokio::sync::Mutex<OllamaSidecar>,
+    startup: &tokio::sync::RwLock<SidecarStartup>,
+    resource_dir: &Path,
+    policy: SupervisePolicy,
+    on_up: &(dyn Fn() + Send + Sync),
+) {
     let mut restarts = 0u32;
     let mut wait = policy.first_restart_wait;
     let mut longer_window = false;
@@ -902,6 +917,7 @@ pub async fn run_sidecar(
 
         if up {
             ever_up = true;
+            on_up();
             let since = tokio::time::Instant::now();
             loop {
                 tokio::time::sleep(policy.poll_every).await;
@@ -1971,6 +1987,59 @@ mod tests {
         }
         assert!(reported_down, "the source still said sidecar after it died");
         assert!(restarted, "the sidecar was not started again after it died");
+    }
+
+    /// items.id=598: `on_up` runs once when the sidecar first comes up and
+    /// once more after it is restarted, each time with the sidecar trusted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_up_runs_after_the_first_start_and_after_a_restart() {
+        use std::sync::atomic::AtomicUsize;
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let (resources, sidecar, policy) = supervised_fixture(&root);
+        let startup = tokio::sync::RwLock::new(SidecarStartup {
+            source: OllamaSource::Unavailable,
+            system_ollama_contention: false,
+        });
+        let sidecar = std::sync::Arc::new(sidecar);
+        let startup = std::sync::Arc::new(startup);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let trusted_at_call = std::sync::Arc::new(AtomicUsize::new(0));
+        let task = {
+            let (sidecar, startup) = (sidecar.clone(), startup.clone());
+            let (calls, trusted_at_call) = (calls.clone(), trusted_at_call.clone());
+            tokio::spawn(async move {
+                let on_up = move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if is_trusted() {
+                        trusted_at_call.fetch_add(1, Ordering::SeqCst);
+                    }
+                };
+                run_sidecar_with(&sidecar, &startup, &resources, policy, &on_up).await
+            })
+        };
+        let _abort = AbortOnDrop(task.abort_handle());
+
+        let first_up = eventually(Duration::from_secs(30), async || {
+            calls.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert!(first_up, "on_up did not run after the first start");
+        let first = held_pid(&sidecar).await.expect("a child is held");
+        let _kill_first = KillGroupOnDrop(first as libc::pid_t);
+        unsafe { libc::kill(first as libc::pid_t, libc::SIGKILL) };
+
+        let again = eventually(Duration::from_secs(30), async || {
+            calls.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        if let Some(pid) = held_pid(&sidecar).await {
+            let _kill_second = KillGroupOnDrop(pid as libc::pid_t);
+            sidecar.lock().await.stop().await;
+        }
+        assert!(again, "on_up did not run after the restart");
+        assert_eq!(trusted_at_call.load(Ordering::SeqCst), 2);
     }
 
     /// Stacking guard (handoff 3, task 8): unloading the local models when

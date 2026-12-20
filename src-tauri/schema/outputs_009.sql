@@ -107,21 +107,27 @@
 -- table size becomes O(steps_per_run x N) regardless of how many times any
 -- one step gets revisited, which is the exact unbounded-growth vector
 -- described. This also needs no purge_after column or startup sweep at
--- all -- unlike focus_run_snapshots' deferred/scheduled purge, the cap is
--- enforced SYNCHRONOUSLY at the same point growth happens (reenter_step()
--- retires the old live row and trims that action_id's 'discarded' history to
--- N in the same transaction), so there is no backlog window where an
--- un-swept excess can accumulate. 'complete'/'failed'/'pending'/'running'
--- rows never need capping in the first place -- idx_focus_run_steps_live
--- below already guarantees at most one of those exists per step at a time;
--- only 'discarded' rows accumulate. The actual cap enforcement is
--- reenter_step()'s own application-layer logic (follow-up dispatch, not
--- built here, matching this migration's schema-only scope) -- suggested
--- default N=10 via an env var following this file's own
+-- all -- unlike focus_run_snapshots' deferred/scheduled purge, the cap was
+-- designed to be enforced SYNCHRONOUSLY at the same point growth happens
+-- (reenter_step() would retire the old live row and trim that action_id's
+-- 'discarded' history to N in the same transaction), so there would be no
+-- backlog window where an un-swept excess can accumulate.
+-- 'complete'/'failed'/'pending'/'running' rows never need capping in the
+-- first place -- idx_focus_run_steps_live below already guarantees at most
+-- one of those exists per step at a time, and only 'discarded' rows
+-- accumulate. The cap was left to reenter_step()'s own application-layer
+-- logic (follow-up dispatch, matching this migration's schema-only scope)
+-- -- suggested default N=10 via an env var following this file's own
 -- QR_CHECKPOINT_EVERY_N_STEPS precedent (e.g.
 -- QR_FOCUS_RUN_STEPS_RETAIN_PER_STEP) rather than a hardcoded constant.
+-- NOT BUILT (items.id=655, checked at 40959cd): reenter_step() now exists
+-- (conductor/lifecycle.rs) and marks the old row 'discarded' and inserts
+-- the next attempt, but it trims nothing, no QR_FOCUS_RUN_STEPS_RETAIN_PER_STEP
+-- exists, and no sweep deletes focus_run_steps rows. Discarded attempts are
+-- therefore not capped today.
 -- idx_focus_run_steps_retention below is the index that enforcement needs
--- to run as an indexed top-N-by-attempt scan instead of a full table scan.
+-- to run as an indexed top-N-by-attempt scan instead of a full table scan
+-- (created, but no query uses it until the cap is built).
 --
 -- FOUR INDEXES:
 --   idx_focus_run_steps_live: UNIQUE, partial (status != 'discarded') --

@@ -17,6 +17,14 @@ use crate::task_progress::{emit_progress, ProgressThrottle, TaskProgressPayload}
 /// Tauri event `kind` for every payload this module emits.
 const PROGRESS_KIND: &str = "ollama_pull";
 
+/// items.id=598: held while the installed flags are compared with, or changed
+/// to match, what the sidecar lists: by an install's last step (check the
+/// pulled digest, mark installed), by a delete (remove, mark uninstalled) and
+/// by the startup reconciliation (`providers::local_model_reconcile`), which
+/// reads `/api/tags` and writes inside it. So a reconciliation never reads the
+/// list before an install or delete and writes after it.
+pub(crate) static MODEL_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
     #[error(transparent)]
@@ -149,6 +157,7 @@ pub async fn run_install<R: tauri::Runtime>(
     // (not one seen mid-stream, see get_model_digest's doc comment) and
     // require the pinned one. Anything else removes the pulled copy and
     // fails the install closed.
+    let state_guard = MODEL_STATE_LOCK.lock().await;
     let digest = match client.verify_pulled_model(local_model_tag).await {
         Ok(digest) => digest,
         Err(e) => {
@@ -166,6 +175,7 @@ pub async fn run_install<R: tauri::Runtime>(
         emit_failed(handle, task_id, &e);
         return Err(e.into());
     }
+    drop(state_guard);
 
     throttle.clear(task_id);
     emit_progress(handle, &progress(task_id, "complete", None, None, None));
@@ -187,6 +197,7 @@ pub async fn run_delete(
     provider_id: &str,
     local_model_tag: &str,
 ) -> Result<(), InstallError> {
+    let _state_guard = MODEL_STATE_LOCK.lock().await;
     client.delete_model(local_model_tag).await?;
     provider_store::set_local_model_uninstalled(pool, provider_id).await?;
     log::info!("ollama_install: '{local_model_tag}' deleted (provider '{provider_id}')");
