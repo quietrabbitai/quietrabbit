@@ -3855,3 +3855,42 @@ async fn the_group_key_read_does_not_create_a_missing_database() {
     assert!(r.is_err());
     assert!(!missing.exists());
 }
+
+/// The group key strings come back wrapped, so the caller's copies are wiped,
+/// and the read returns what personal.db holds.
+#[tokio::test]
+async fn the_group_keys_read_back_in_a_zeroizing_wrapper() {
+    let fx = Fixture::new().await;
+    sqlx::query("INSERT OR IGNORE INTO personas (id, created_at) VALUES (?, 't')")
+        .bind(PERSONA)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    crate::persistence::group_key_store::save_group_key_at_generation(
+        USER,
+        PERSONA,
+        &key_hex(&fx.dek),
+        "group-z",
+        &key_hex(&[0x55u8; 32]),
+        "t",
+        Some("Z"),
+        1,
+    )
+    .await
+    .unwrap();
+    let target = io::DbTarget {
+        purpose: crate::auth::subkeys::DbPurpose::Personal,
+        scope: PERSONA.to_owned(),
+    };
+    let db_key = io::db_key_for(&target, &fx.dek, USER, 1).unwrap();
+    let path = fx
+        .user_dir
+        .join("personas")
+        .join(PERSONA)
+        .join("personal.db");
+    let rows: Vec<(String, zeroize::Zeroizing<String>)> =
+        io::read_group_keys(&path, &db_key).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "group-z");
+    assert_eq!(rows[0].1.as_str(), key_hex(&[0x55u8; 32]).as_str());
+}
