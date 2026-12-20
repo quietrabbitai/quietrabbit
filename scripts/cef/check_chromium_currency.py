@@ -29,7 +29,16 @@ For every release that counts:
   * otherwise: a warning naming the release and the days left.
 
 Exit status: 0 ok or warnings only, 1 a limit is passed, 2 the check could not
-run (feed unreachable, unreadable, or no stable post found). A check that
+run (feed unreachable, unreadable, or no stable post found).
+
+It also cannot run, and says so with status 2, when the feed it was given cannot
+show a lag it must fail on (items.id=1037 follow-up, task120 P7-1 and P7-2):
+  * the feed's oldest post is not older than MIN_WINDOW_DAYS: a release that is
+    just past MAX_LAG_DAYS must still be in the window on the next weekly run;
+  * the newest stable post has no Linux version this check can read: Google's
+    wording changed and newer releases would be skipped without a word;
+  * no stable or extended post in the feed says anything about security fixes:
+    the same, for the security wording. A check that
 cannot run fails too: a passing check that saw nothing would be the old
 problem again (the crate-age check always exited 0).
 
@@ -60,6 +69,11 @@ FEED_URL = (
 )
 ITW_DAYS = 7
 MAX_LAG_DAYS = 56
+# The feed must reach further back than MAX_LAG_DAYS by one run of the weekly
+# schedule (.github/workflows/cef-currency.yml), or a release that passes the
+# limit between two runs can drop out of the 50 posts before a run sees it.
+SCHEDULE_DAYS = 7
+MIN_WINDOW_DAYS = MAX_LAG_DAYS + SCHEDULE_DAYS
 ATOM = "{http://www.w3.org/2005/Atom}"
 VERSION = r"(\d+\.\d+\.\d+\.\d+)"
 # "143.0.7499.40 for Linux", "143.0.7499.40 to Linux", "... for Windows, Mac and
@@ -121,33 +135,66 @@ def to_text(fragment: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment)))
 
 
+@dataclass
+class FeedWindow:
+    """What one read of the feed holds, and what it can show."""
+
+    releases: list[Release]
+    # The oldest post of any kind in the feed, or None when no post has a date.
+    oldest: dt.datetime | None
+    # The newest post titled as a stable desktop update, and whether its Linux
+    # version could be read.
+    newest_stable: dt.datetime | None
+    newest_stable_readable: bool
+    # True when any stable or extended post says anything about security fixes.
+    any_security_wording: bool
+
+
+def parse_published(entry: ET.Element) -> dt.datetime | None:
+    text = (entry.findtext(f"{ATOM}published") or "").strip()
+    try:
+        return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
 def parse_feed(xml_text: str) -> list[Release]:
+    return parse_feed_window(xml_text).releases
+
+
+def parse_feed_window(xml_text: str) -> FeedWindow:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as error:
         raise CannotCheck(f"the feed is not readable XML: {error}") from error
     releases = []
+    oldest = newest_stable = None
+    newest_stable_readable = False
+    any_security_wording = False
     for entry in root.iter(f"{ATOM}entry"):
         title = (entry.findtext(f"{ATOM}title") or "").strip()
+        published = parse_published(entry)
+        if published is not None and (oldest is None or published < oldest):
+            oldest = published
         if STABLE_TITLE.fullmatch(title):
             channel, pattern = "stable", LINUX_VERSION
         elif EXTENDED_TITLE.fullmatch(title):
             channel, pattern = "extended", EXTENDED_VERSION
         else:
             continue
-        published_text = entry.findtext(f"{ATOM}published") or ""
-        try:
-            published = dt.datetime.fromisoformat(published_text.strip().replace("Z", "+00:00"))
-        except ValueError:
+        if published is None:
             continue
         body = to_text(entry.findtext(f"{ATOM}content") or "")
+        any_security_wording |= bool(SECURITY.search(body))
         match = pattern.search(body)
+        if channel == "stable" and (newest_stable is None or published > newest_stable):
+            newest_stable, newest_stable_readable = published, bool(match)
         if not match:
             continue
         releases.append(
             Release(
                 title=title,
-                published=published.astimezone(dt.timezone.utc),
+                published=published,
                 linux_version=version_tuple(match.group(1)),
                 security=bool(SECURITY.search(body)),
                 in_the_wild=bool(IN_THE_WILD.search(body)),
@@ -156,7 +203,36 @@ def parse_feed(xml_text: str) -> list[Release]:
         )
     if not any(r.channel == "stable" for r in releases):
         raise CannotCheck("the feed has no stable desktop release this check can read")
-    return releases
+    return FeedWindow(
+        releases=releases,
+        oldest=oldest,
+        newest_stable=newest_stable,
+        newest_stable_readable=newest_stable_readable,
+        any_security_wording=any_security_wording,
+    )
+
+
+def check_window(window: FeedWindow, now: dt.datetime) -> None:
+    """Raise CannotCheck when this read of the feed cannot show a lag the check
+    must fail on (task120 P7-1 and P7-2)."""
+    if window.oldest is None or (now - window.oldest).days < MIN_WINDOW_DAYS:
+        reach = "no dated post" if window.oldest is None else f"posts back to {window.oldest.date()}"
+        raise CannotCheck(
+            f"the feed holds {reach}, less than the {MIN_WINDOW_DAYS} days this check needs "
+            f"to see every release past the {MAX_LAG_DAYS}-day limit: ask for more posts "
+            "(--feed-url with a larger max-results)"
+        )
+    if not window.newest_stable_readable:
+        raise CannotCheck(
+            f"the newest stable desktop post ({window.newest_stable.date()}) names no Linux "
+            "version this check can read: Google's wording may have changed, so newer "
+            "releases would be skipped (update LINUX_VERSION)"
+        )
+    if not window.any_security_wording:
+        raise CannotCheck(
+            "no stable or extended desktop post in the feed mentions security fixes: Google's "
+            "wording may have changed (update SECURITY)"
+        )
 
 
 def judge(
@@ -224,7 +300,9 @@ def cannot_check(error: Exception) -> int:
 def run(pin_text: str, feed_text: str, now: dt.datetime) -> int:
     try:
         pinned = pinned_chromium(pin_text)
-        releases = parse_feed(feed_text)
+        window = parse_feed_window(feed_text)
+        check_window(window, now)
+        releases = window.releases
     except CannotCheck as error:
         return cannot_check(error)
     failures, warnings = judge(pinned, releases, now)
@@ -258,6 +336,13 @@ def feed(*entries: tuple[str, str, str]) -> str:
 
 STABLE = "Stable Channel Update for Desktop"
 EXTENDED = "Extended Stable Updates for Desktop"
+# An old Beta post: it makes a test feed reach back past MIN_WINDOW_DAYS, as the
+# live feed's 50 posts do, without counting as a release.
+OLD_BETA = ("Beta Channel Update for Desktop", "2026-08-01T18:00:00Z", "<p>The Beta channel...</p>")
+
+
+def covered(*entries: tuple[str, str, str]) -> str:
+    return feed(*entries, OLD_BETA)
 
 
 def post(version: str, cves: bool = True, itw: bool = False, linux: str = "to") -> str:
@@ -312,38 +397,65 @@ def self_test() -> int:
         found = parse_feed(feed((STABLE, "2026-12-01T18:00:00Z", post("158.0.8127.120", linux=wording))))
         expect([r.linux_version for r in found] == [(158, 0, 8127, 120)],
                f"\"{wording} Linux\" names the Linux version")
-    expect(status(feed((STABLE, "2026-12-01T18:00:00Z", post("158.0.8127.108")))) == 0,
+    expect(status(covered((STABLE, "2026-12-01T18:00:00Z", post("158.0.8127.108")))) == 0,
            "the pinned version itself passes")
-    expect(status(feed((STABLE, "2026-12-01T18:00:00Z", post("158.0.8127.120", itw=True)))) == 1,
+    expect(status(covered((STABLE, "2026-12-01T18:00:00Z", post("158.0.8127.120", itw=True)))) == 1,
            "an exploited-in-the-wild fix 12 days old fails")
-    expect(status(feed((STABLE, "2026-12-09T18:00:00Z", post("158.0.8127.120", itw=True)))) == 0,
+    expect(status(covered((STABLE, "2026-12-09T18:00:00Z", post("158.0.8127.120", itw=True)))) == 0,
            "an exploited-in-the-wild fix 3 days old only warns")
-    expect(status(feed((STABLE, "2026-10-01T18:00:00Z", post("158.0.8127.110")))) == 1,
+    expect(status(covered((STABLE, "2026-10-01T18:00:00Z", post("158.0.8127.110")))) == 1,
            "a security release more than 56 days old fails")
-    expect(status(feed((STABLE, "2026-11-20T18:00:00Z", post("158.0.8127.110")))) == 0,
+    expect(status(covered((STABLE, "2026-11-20T18:00:00Z", post("158.0.8127.110")))) == 0,
            "a security release 23 days old only warns")
-    expect(status(feed((STABLE, "2026-10-01T18:00:00Z", post("158.0.8127.110", cves=False)))) == 0,
+    # An older milestone's patch carries the security wording the feed must have.
+    older = (EXTENDED, "2026-11-25T18:00:00Z", extended("157.0.8000.10"))
+    expect(status(covered((STABLE, "2026-10-01T18:00:00Z", post("158.0.8127.110", cves=False)), older)) == 0,
            "a release without security fixes does not count")
 
     # Extended Stable: a later milestone is not a lag while Google still patches the
     # pin's milestone, and the pin is judged against that milestone's patches.
     later = (STABLE, "2026-12-01T18:00:00Z", post("159.0.8200.50", itw=True))
-    expect(status(feed(later, (EXTENDED, "2026-12-02T18:00:00Z", extended("158.0.8127.108")))) == 0,
+    expect(status(covered(later, (EXTENDED, "2026-12-02T18:00:00Z", extended("158.0.8127.108")))) == 0,
            "a patched Extended Stable pin is not behind because 159 exists")
-    expect(status(feed(later, (EXTENDED, "2026-12-02T18:00:00Z", extended("158.0.8127.130", itw=True)))) == 1,
+    expect(status(covered(later, (EXTENDED, "2026-12-02T18:00:00Z", extended("158.0.8127.130", itw=True)))) == 1,
            "an Extended Stable patch of the pin's milestone it lacks, exploited, 11 days old, fails")
-    expect(status(feed(later, (EXTENDED, "2026-12-11T18:00:00Z", extended("158.0.8127.130")))) == 0,
+    expect(status(covered(later, (EXTENDED, "2026-12-11T18:00:00Z", extended("158.0.8127.130")))) == 0,
            "an Extended Stable patch 2 days old only warns")
-    expect(status(feed(later, (EXTENDED, "2026-10-20T18:00:00Z", extended("158.0.8127.108", cves=False)))) == 1,
+    expect(status(covered(later, (EXTENDED, "2026-10-20T18:00:00Z", extended("158.0.8127.108", cves=False)))) == 1,
            "once the pin's milestone is no longer patched, a later exploited release counts")
-    expect(status(feed(later)) == 1,
+    expect(status(covered(later)) == 1,
            "a later exploited release counts when the feed has no post for the pin's milestone")
-    expect(status(feed((STABLE, "2026-12-11T18:00:00Z", post("159.0.8200.50", itw=True)))) == 0,
+    expect(status(covered((STABLE, "2026-12-11T18:00:00Z", post("159.0.8200.50", itw=True)))) == 0,
            "a later exploited release 2 days old only warns")
 
     # Fails closed when it cannot check.
-    expect(status(feed((EXTENDED, "2026-10-01T18:00:00Z", extended("158.0.8127.130", itw=True)))) == 2,
+    expect(status(covered((EXTENDED, "2026-10-01T18:00:00Z", extended("158.0.8127.130", itw=True)))) == 2,
            "a feed with no stable post cannot be checked")
+
+    # P7-1: a feed that does not reach back far enough cannot be checked, however
+    # clean it looks: a release just past the limit may have dropped out of it.
+    recent = (STABLE, "2026-12-01T18:00:00Z", post("158.0.8127.108"))
+    expect(status(feed(recent)) == 2,
+           "a feed whose oldest post is 12 days old cannot be checked")
+    expect(status(feed(recent, (STABLE, "2026-10-11T18:00:00Z", post("158.0.8127.100")))) == 2,
+           f"a feed reaching back 62 days, under {MIN_WINDOW_DAYS}, cannot be checked")
+    expect(status(feed(recent, (STABLE, "2026-10-10T18:00:00Z", post("158.0.8127.100")))) == 0,
+           f"a feed reaching back {MIN_WINDOW_DAYS} days can be checked")
+    # P7-2: Google rewords the Linux line or the security line.
+    reworded = (
+        "<p>The Stable channel has been updated to 158.0.8127.140 for all desktop platforms.</p>"
+        + fixes(True, True)
+    )
+    expect(status(covered((STABLE, "2026-12-01T18:00:00Z", reworded),
+                          (STABLE, "2026-11-20T18:00:00Z", post("158.0.8127.108")))) == 2,
+           "a newest stable post with no readable Linux version cannot be checked")
+    expect(status(covered((STABLE, "2026-11-20T18:00:00Z", reworded),
+                          (STABLE, "2026-12-01T18:00:00Z", post("158.0.8127.108")))) == 0,
+           "an older stable post with no readable Linux version is only skipped")
+    no_security = post("158.0.8127.140", cves=False) + "<p>This update includes 2 bug patches.</p>"
+    expect(status(covered((STABLE, "2026-12-01T18:00:00Z", no_security),
+                          (EXTENDED, "2026-11-25T18:00:00Z", extended("157.0.8000.10", cves=False)))) == 2,
+           "a feed in which no post mentions security fixes cannot be checked")
     try:
         parse_feed("not xml")
         expect(False, "unreadable XML cannot be checked")

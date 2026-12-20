@@ -16,6 +16,14 @@
 # from two separate downloads made by cef-dll-sys's own build script: both matched
 # the CDN index SHA-1 below and each other's SHA-256.
 # Linux x86_64 only: it is the only target CI and the release workflow build.
+#
+# WHAT THE BUILD GATE CHECKS (task120 P7-3). build.rs (src-tauri/cef_pin.rs
+# check_cef_dir) compares the marker file fetch_cef.py leaves in the CEF folder
+# with the file and sha256 lines here. It does not hash the unpacked folder, so
+# it stops the accident it is for (cef-dll-sys fetching CEF by itself), not a
+# folder made by hand with a copied marker. The archive itself is hashed by
+# fetch_cef.py, which CI runs in the same job that builds (the cache holds the
+# archive, not the folder).
 
 cef_dll_sys = 158.1.1+158.0.7
 target = x86_64-unknown-linux-gnu
