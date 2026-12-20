@@ -136,6 +136,12 @@ pub enum GroupMembershipError {
     Payload(#[from] EnvelopePayloadError),
     #[error("Invalid departure reason '{0}' -- must be 'left' or 'removed'")]
     InvalidReason(String),
+    /// items.id=659, decisions.id=921: only the group's admin removes someone,
+    /// and a Persona can only record its own departure as leaving.
+    #[error("Persona '{0}' may not do this in group '{1}'")]
+    NotAuthorized(String, String),
+    #[error("Group members error: {0}")]
+    Members(#[from] crate::persistence::group_member_store::MemberStoreError),
     #[error("Failed to durably persist group key: {0}")]
     PersonalStore(#[from] PersonalStoreError),
     /// items.id=635: neither stored key opens the group's database, so the
@@ -235,6 +241,61 @@ pub(crate) async fn remaining_members(
 // ---------------------------------------------------------------------------
 // Remove member (initiator's install)
 // ---------------------------------------------------------------------------
+
+/// Who may end a membership (items.id=659 step 7, decisions.id=921):
+/// - Left: only the departing Persona itself ("any member may leave").
+/// - Removed: only the group's admin, as `acting_persona_id`'s own pinned
+///   group.db has it, and never the admin itself (the admin leaves, it is not
+///   removed).
+///
+/// The check reads the acting Persona's own group.db. A Persona with no
+/// group.db for the group is not a member and is refused without a file being
+/// made. A late joiner's `Left` needs only the first rule.
+pub async fn authorize_departure(
+    acting_persona_id: &str,
+    departing_persona_id: &str,
+    reason: DepartureReason,
+    group_id: &str,
+    group_key: &[u8; crate::auth::kdf::MASTER_KEY_LEN],
+) -> Result<(), GroupMembershipError> {
+    let refuse =
+        || GroupMembershipError::NotAuthorized(acting_persona_id.to_owned(), group_id.to_owned());
+    match reason {
+        DepartureReason::Left => {
+            if acting_persona_id != departing_persona_id {
+                return Err(refuse());
+            }
+            Ok(())
+        }
+        DepartureReason::Removed => {
+            if acting_persona_id == departing_persona_id {
+                return Err(refuse());
+            }
+            if !crate::persistence::group_store::get_group_db_path(acting_persona_id, group_id)
+                .map_err(crate::persistence::group_store::GroupStoreError::from)?
+                .exists()
+            {
+                return Err(refuse());
+            }
+            let mut conn = crate::persistence::group_store::open_group_db(
+                acting_persona_id,
+                group_id,
+                &crate::auth::registry::key_hex(group_key),
+            )
+            .await?;
+            let admin = crate::persistence::group_member_store::admin_member(&mut conn).await?;
+            match admin {
+                Some(a)
+                    if a.persona_id == acting_persona_id
+                        && a.persona_id != departing_persona_id =>
+                {
+                    Ok(())
+                }
+                _ => Err(refuse()),
+            }
+        }
+    }
+}
 
 /// Record `departing_persona_id`'s departure from `group_id`, generate a
 /// fresh group key, and queue one encrypted rotation envelope per remaining

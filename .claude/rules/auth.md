@@ -117,3 +117,24 @@ the registry, mark the row applied. Which key group.db is under is found by open
 - A group's rotations apply in the order queued: after a readable row fails, that group's later rows
   wait. Applying a newer key and then the older one would hand group.db back to a removed member.
 - save_group_key clears the pending key: call it only when stating the key group.db is under.
+
+## Group signing and the members table (items.id=659; decisions.id=861, 918, 919, 921)
+- Per-Persona, per-group, per-DEK-epoch Ed25519 key: seed = HKDF-SHA256 of the data key, info
+  `QuietRabbit-v1|group-signing|<group_id>/<persona_id>|<user_id>|epoch:<n>` (subkeys::derive_signing_seed).
+  Never stored, not a DbPurpose; auth/group_signing.rs builds the key. ed25519-dalek is pinned exactly
+  (`=3.0.0`); upgrade deliberately.
+- The roster is admin-signed canonical bytes (Roster::canonical_bytes, domain `QuietRabbit-v1|group-roster|`).
+  verify_roster is strict and needs the pinned admin key. Trust on first use: an invitee pins the admin key
+  the snapshot carries (group_member_store::pin_snapshot); later rosters must verify against that pin.
+- group_003.sql: group_members, group_roster_state, group_key_successors. The admin flag and admin row are
+  immutable and there is one admin Persona (decisions.id=921: the creator). An invited member has no key
+  (key_epoch 0) and is not in a roster until its join statement exists (step 5, not built).
+- Invitation payload is format version 2 and carries the signed roster snapshot; the rotation payload stays
+  version 1 until items.id=660 signs it. No v1 invitation parses. send_invitation takes an `Inviter`,
+  is admin-only and fails closed when the admin key epoch changed (until step 6, the successor statement).
+  Tests that only need a shared.db invitation row use send_invitation_for_test.
+- remove_group_member takes `acting_persona_id` (checked with require_persona_of);
+  group_membership::authorize_departure: "left" only for oneself, "removed" only by the admin, never of oneself.
+- NOT built, must land before items.id=407 or any release build: step 5 (join statements, roster and member
+  sync paths) and step 6 (the after_sharing_key_rotation successor statement, pass `&run.old_dek`). Until
+  then a late joiner's leave is refused by the roster checks that need step 5, and no screen reaches these commands.

@@ -125,14 +125,15 @@ pub async fn get_group_sync_folder(
 /// `reason` is "left" or "removed" -- any other value is rejected with a
 /// string error before reaching group_membership::remove_member.
 ///
-/// No group-admin/permission model gates who may call this -- there is no
-/// group-admin concept anywhere in this schema yet; building one is a
-/// separate scope decision, not made here (known limitation, not silently
-/// assumed away).
+/// Who may call this (items.id=659, decisions.id=921): "left" only for the
+/// acting Persona's own departure, "removed" only when the acting Persona is
+/// the group's admin as its own group.db has it pinned. `acting_persona_id`
+/// must belong to the logged-in account.
 #[tauri::command]
 #[specta::specta]
 pub async fn remove_group_member(
     group_id: String,
+    acting_persona_id: String,
     departing_persona_id: String,
     reason: String,
     sender_label: String,
@@ -140,10 +141,26 @@ pub async fn remove_group_member(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<(), String> {
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &acting_persona_id)
+        .await?;
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let reason: DepartureReason = reason
         .parse()
         .map_err(|e: group_membership::GroupMembershipError| e.to_string())?;
+    let group_key = group_key_registry
+        .with_key(&acting_persona_id, &group_id, |k| k.group_key)
+        .await
+        .ok_or_else(|| "this Persona has no unlocked key for that group".to_owned())?;
+    group_membership::authorize_departure(
+        &acting_persona_id,
+        &departing_persona_id,
+        reason,
+        &group_id,
+        &group_key,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     group_membership::remove_member(
         &pool,
         &group_id,

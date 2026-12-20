@@ -809,12 +809,12 @@ export const commands = {
 	 *  `reason` is "left" or "removed" -- any other value is rejected with a
 	 *  string error before reaching group_membership::remove_member.
 	 * 
-	 *  No group-admin/permission model gates who may call this -- there is no
-	 *  group-admin concept anywhere in this schema yet; building one is a
-	 *  separate scope decision, not made here (known limitation, not silently
-	 *  assumed away).
+	 *  Who may call this (items.id=659, decisions.id=921): "left" only for the
+	 *  acting Persona's own departure, "removed" only when the acting Persona is
+	 *  the group's admin as its own group.db has it pinned. `acting_persona_id`
+	 *  must belong to the logged-in account.
 	 */
-	removeGroupMember: (groupId: string, departingPersonaId: string, reason: string, senderLabel: string) => typedError<null, string>(__TAURI_INVOKE("remove_group_member", { groupId, departingPersonaId, reason, senderLabel })),
+	removeGroupMember: (groupId: string, actingPersonaId: string, departingPersonaId: string, reason: string, senderLabel: string) => typedError<null, string>(__TAURI_INVOKE("remove_group_member", { groupId, actingPersonaId, departingPersonaId, reason, senderLabel })),
 	/**
 	 *  Create a new group: generates its symmetric key and id, materializes the
 	 *  creator's own local group.db, and establishes the creator's own

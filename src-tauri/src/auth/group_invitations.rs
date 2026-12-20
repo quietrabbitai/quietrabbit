@@ -1791,4 +1791,65 @@ mod tests {
             "nothing was added twice"
         );
     }
+
+    // -- items.id=659 step 7: who may end a membership ----------------------------
+
+    #[tokio::test]
+    async fn only_the_admin_removes_and_only_oneself_leaves() {
+        use crate::auth::group_membership::{authorize_departure, DepartureReason::*};
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let a = alice_creates_a_group(pool).await;
+        let (_bob_user, bob, bob_private) = make_user_with_persona(pool, "Bob", 0xB2).await;
+        let inv = send_invitation(pool, &alice(&a), &bob, &a.group_id, "F", "A", &a.group_key)
+            .await
+            .unwrap();
+        accept_invitation(
+            pool,
+            &inv,
+            &bob,
+            &bob_private,
+            &GroupKeyRegistry::default(),
+            &crate::auth::registry::key_hex_plain(&BOB_DEK),
+        )
+        .await
+        .unwrap();
+        let (g, k) = (a.group_id.as_str(), &a.group_key);
+        let (alice_id, carol) = (a.persona_id.as_str(), "carol-not-here");
+
+        // The admin removes a member, and the admin may leave.
+        assert!(authorize_departure(alice_id, &bob, Removed, g, k)
+            .await
+            .is_ok());
+        assert!(authorize_departure(alice_id, alice_id, Left, g, k)
+            .await
+            .is_ok());
+        // A member leaves; a member cannot remove the admin or anyone else.
+        assert!(authorize_departure(&bob, &bob, Left, g, k).await.is_ok());
+        for (acting, departing) in [(&bob[..], alice_id), (&bob[..], carol)] {
+            assert!(
+                matches!(
+                    authorize_departure(acting, departing, Removed, g, k).await,
+                    Err(crate::auth::group_membership::GroupMembershipError::NotAuthorized(_, _))
+                ),
+                "{acting} removing {departing}"
+            );
+        }
+        // Nobody records another Persona's departure as leaving, and nobody
+        // is "removed" by themselves.
+        assert!(authorize_departure(alice_id, &bob, Left, g, k)
+            .await
+            .is_err());
+        assert!(authorize_departure(&bob, alice_id, Left, g, k)
+            .await
+            .is_err());
+        assert!(authorize_departure(alice_id, alice_id, Removed, g, k)
+            .await
+            .is_err());
+        // A Persona with no group.db is refused, and no file is made for it.
+        assert!(authorize_departure(carol, &bob, Removed, g, k)
+            .await
+            .is_err());
+        assert!(!group_store::get_group_db_path(carol, g).unwrap().exists());
+    }
 }
