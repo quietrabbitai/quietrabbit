@@ -15,6 +15,8 @@ import {
   simulatedPlan,
 } from './devSimulatedRunPlan.ts'
 import { approvalRequest, planCards } from './planCards.ts'
+// runPlanFlow.test.ts runs from here, so frontend/package.json (a hot file) is not touched.
+await import('./runPlanFlow.test.ts')
 
 // Guard: under Node there is no Vite env, so the guarded entry point is inert, the
 // same inertness a production build gets (even with the switch set).
@@ -104,6 +106,7 @@ const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string
     'runPlan/devSimulatedRunPlan.test.ts',
     'runPlan/devSimulatedRunPlan.ts',
     'runPlan/runPlanApi.ts',
+    'runPlan/runPlanFlow.test.ts', // a test: it borrows simulatedPlan as a fixture
   ])
   const pane = fs.readFileSync(path.join(srcDir, 'chat', 'ChatPane.tsx'), 'utf8')
   const paneCalls = pane.match(/simulatedSendNeedsPlan\(/g) ?? []

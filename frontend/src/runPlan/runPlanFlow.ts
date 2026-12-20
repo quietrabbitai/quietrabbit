@@ -1,7 +1,8 @@
 // The run plan reads and the approval as steps with no React (items.id=904 F6 of the
 // task125 review): useRunPlan calls these and puts what they return into its state, so
 // the steps can be tested under plain Node. Each takes the calls it makes, so a test can
-// hand it calls that fail.
+// hand it calls that fail. A call that rejects ends the step as a failed answer
+// (REJECTED_CALL), so the chooser never stays loading or busy (task125 review F6).
 import type { ApproveRunPlanRequest, PlanProviderFact, RunPlanApprovalView, RunPlanView } from '../bindings.ts'
 import type { ReadToken } from '../lib/reads.ts'
 
@@ -24,6 +25,19 @@ export type RunPlanState =
 
 export type ReadyState = Extract<RunPlanState, { phase: 'ready' }>
 
+/** The error code a call that rejected (an invoke that threw instead of answering) is
+ *  shown as: the plan cannot be read now (task125 review F6). */
+export const REJECTED_CALL = 'plan_unavailable'
+
+/** A call's answer, or the rejected-call error when the call threw. */
+function settled<T>(call: () => Promise<PlanResult<T>>): Promise<PlanResult<T>> {
+  try {
+    return call().catch(() => ({ status: 'error', error: REJECTED_CALL }))
+  } catch {
+    return Promise.resolve({ status: 'error', error: REJECTED_CALL })
+  }
+}
+
 export interface PlanReads {
   getRunPlan: () => Promise<PlanResult<RunPlanView>>
   getPlanProviderFacts: (providerIds: string[]) => Promise<PlanResult<PlanProviderFact[]>>
@@ -38,14 +52,14 @@ function providerIdsOf(plan: RunPlanView): string[] {
 /** Reads the plan and its providers' facts. Null when the read went stale meanwhile
  *  (its answer is dropped). */
 export async function readPlan(api: PlanReads, read: ReadToken, changed: boolean): Promise<RunPlanState | null> {
-  const result = await api.getRunPlan()
+  const result = await settled(api.getRunPlan)
   if (read.stale) return null
   if (result.status !== 'ok') return { phase: 'failed', error: result.error }
   const plan = result.data
   const ids = providerIdsOf(plan)
   // The facts only name and colour the cards: when they cannot be read, the cards
   // show the id-free fallback and no chip (never a guessed one).
-  const facts = ids.length === 0 ? null : await api.getPlanProviderFacts(ids)
+  const facts = ids.length === 0 ? null : await settled(() => api.getPlanProviderFacts(ids))
   if (read.stale) return null
   return {
     phase: 'ready',
@@ -72,7 +86,7 @@ export async function sendApproval(
   sending: ReadyState,
   request: ApproveRunPlanRequest,
 ): Promise<ApprovalStep> {
-  const result = await approve(request)
+  const result = await settled(() => approve(request))
   if (read.stale) return { state: null, reload: false, approval: null }
   if (result.status === 'ok') {
     return { state: { ...sending, busy: false, error: null }, reload: false, approval: result.data }
