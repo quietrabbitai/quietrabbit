@@ -176,13 +176,10 @@ fn destination(
     }
 }
 
-/// The Cloud Chat rail rule (cloud_chat_pane::is_rail_visible), repeated here
-/// so the two cannot drift: a test below compares them on the seeded catalog.
+/// A Web destination: the one Cloud Chat rail rule
+/// (cloud_chat_pane::is_rail_visible, its single home) and an active provider.
 fn is_web(p: &Provider) -> bool {
-    matches!(
-        p.provider_type.as_str(),
-        "split_screen_web" | "external_service"
-    ) && p.preference_tier == "preferred"
+    crate::commands::cloud_chat_pane::is_rail_visible(p)
         && p.activation_status == ActivationStatus::Active
 }
 

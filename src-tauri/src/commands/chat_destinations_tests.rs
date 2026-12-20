@@ -580,3 +580,31 @@ async fn a_local_model_the_curators_keep_out_of_chat_is_not_a_destination() {
     })
     .await;
 }
+
+/// The Web rule is the Cloud Chat rail rule plus Active, with no copy of it:
+/// on every seeded provider, in both activation states, `is_web` equals
+/// `is_rail_visible && Active`, so a change to the rail rule moves both.
+#[tokio::test]
+async fn the_web_rule_is_the_rail_rule_and_active() {
+    with_rig(|rig| async move {
+        let all = provider_store::list_active_providers(&rig.pool)
+            .await
+            .unwrap();
+        assert!(all
+            .iter()
+            .any(crate::commands::cloud_chat_pane::is_rail_visible));
+        assert!(all
+            .iter()
+            .any(|p| !crate::commands::cloud_chat_pane::is_rail_visible(p)));
+        for p in all {
+            let rail = crate::commands::cloud_chat_pane::is_rail_visible(&p);
+            let mut active = p.clone();
+            active.activation_status = ActivationStatus::Active;
+            assert_eq!(is_web(&active), rail, "{}", p.id);
+            let mut retired = p;
+            retired.activation_status = ActivationStatus::Deprecated;
+            assert!(!is_web(&retired), "a deprecated provider is never Web");
+        }
+    })
+    .await;
+}
