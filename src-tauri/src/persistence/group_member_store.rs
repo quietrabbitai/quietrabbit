@@ -1498,6 +1498,84 @@ mod tests {
         ));
     }
 
+    /// items.id=1069 T3 (Duet task 131, mutation M09). A roster that the pinned
+    /// admin signed correctly, at a higher generation, that flags a second admin:
+    /// once as a new member, once as a member already pinned. Only "it names a
+    /// second admin" refuses either (for the new member the group.db trigger
+    /// would refuse the row too, but as a database error, after the check).
+    #[tokio::test]
+    async fn t3_a_correctly_signed_roster_that_names_a_second_admin_is_refused() {
+        const CAROL: &str = "cccccccccccccccccccccccccccccccc";
+        let (snapshot, sig) = admin_snapshot().await;
+        let mut b = conn().await;
+        let bob_pub = key("bob", 1).verifying_key().to_bytes();
+        pin_snapshot(
+            &mut b, "g1", &snapshot, &sig, "bob", BOB, 1, &bob_pub, "inv-1", NOW,
+        )
+        .await
+        .unwrap();
+        let entry = |member: &str, persona: &str, is_admin: bool| RosterEntry {
+            member_id: member.to_owned(),
+            key_epoch: 1,
+            status: RosterStatus::Active,
+            is_admin,
+            public_key: key(persona, 1).verifying_key().to_bytes(),
+        };
+        let roster_with = |entries: Vec<RosterEntry>| Roster {
+            generation: 2,
+            entries,
+            ..snapshot.clone()
+        };
+        let alice = || entry(ALICE, "alice", true);
+        let cases = [
+            (
+                "a new member",
+                vec![
+                    alice(),
+                    entry(BOB, "bob", false),
+                    entry(CAROL, "carol", true),
+                ],
+            ),
+            ("a pinned member", vec![alice(), entry(BOB, "bob", true)]),
+        ];
+        for (what, entries) in cases {
+            let roster = roster_with(entries);
+            let signed = group_signing::sign_roster(&roster, &key("alice", 1)).unwrap();
+            let out = apply_roster(&mut b, "g1", &roster, &signed, NOW).await;
+            assert!(
+                matches!(
+                    out,
+                    Err(MemberStoreError::Refused("it names a second admin"))
+                ),
+                "{what}: {out:?}"
+            );
+            assert_eq!(
+                roster_state(&mut b).await.unwrap().unwrap().generation,
+                1,
+                "{what}"
+            );
+            assert_eq!(pinned_key(&mut b, CAROL, 1).await.unwrap(), None, "{what}");
+            assert_eq!(
+                admin_member(&mut b).await.unwrap().unwrap().member_id,
+                ALICE
+            );
+        }
+        // The same roster with only the one admin applies: the flag alone refused it.
+        let roster = roster_with(vec![
+            alice(),
+            entry(BOB, "bob", false),
+            entry(CAROL, "carol", false),
+        ]);
+        let signed = group_signing::sign_roster(&roster, &key("alice", 1)).unwrap();
+        assert_eq!(
+            apply_roster(&mut b, "g1", &roster, &signed, NOW)
+                .await
+                .unwrap(),
+            RosterOutcome::Applied
+        );
+        assert_eq!(roster_state(&mut b).await.unwrap().unwrap().generation, 2);
+    }
+
     /// A signature made over the roster's bytes by a key that is not the admin's.
     fn group_signing_forge(roster: &Roster, key: &SigningKey) -> [u8; 64] {
         use ed25519_dalek::Signer;
