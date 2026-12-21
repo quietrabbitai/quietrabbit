@@ -152,6 +152,14 @@ jobs:
         timeout-minutes: 2
         run: .github/scripts/release-gate.sh self-test
 
+      # items.id=1037 (Duet audit M-11 and M-12): the pinned CEF archive fetch
+      # and the Chromium security-release check, proven offline.
+      - name: Self-test of the pinned CEF fetch
+        run: python3 scripts/cef/fetch_cef.py --self-test --work-dir "$RUNNER_TEMP/selftest-fetch-cef"
+
+      - name: Self-test of the Chromium security-release check
+        run: python3 scripts/cef/check_chromium_currency.py --self-test
+
       - name: AppArmor profile and package scripts
         timeout-minutes: 5
         run: QR_THROWAWAY_HOST=1 .github/scripts/ci-package-scripts.sh
@@ -304,6 +312,21 @@ jobs:
       - name: Point pkg-config / the linker at the FTS5-enabled SQLCipher build
         run: cat "$HOME/.cache/sqlcipher-fts5/build.env" >> "$GITHUB_ENV"
 
+      # items.id=1037 (Duet audit M-11): build against the CEF archive whose
+      # SHA-256 is pinned in scripts/cef/cef-archive-pin.txt, not one
+      # cef-dll-sys downloads and checks only against the CDN's own SHA-1 index.
+      # The cache holds the archive alone; the script hashes it again each run.
+      - name: Cache the pinned CEF archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/qr-cef-archive
+          key: cef-${{ runner.os }}-${{ hashFiles('scripts/cef/cef-archive-pin.txt') }}
+
+      - name: Fetch the pinned CEF and check its SHA-256
+        run: |
+          python3 scripts/cef/fetch_cef.py --dest "$RUNNER_TEMP/cef" --archive-cache "$HOME/.cache/qr-cef-archive"
+          echo "QR_REQUIRE_PINNED_CEF=1" >> "$GITHUB_ENV"
+
       - name: Clippy
         working-directory: src-tauri
         run: cargo clippy --tests -- -D warnings
@@ -449,6 +472,21 @@ jobs:
       # PKG_CONFIG_PATH and LD_LIBRARY_PATH, as the script wrote them.
       - name: Point pkg-config / the linker at the FTS5-enabled SQLCipher build
         run: cat "$HOME/.cache/sqlcipher-fts5/build.env" >> "$GITHUB_ENV"
+
+      # items.id=1037 (Duet audit M-11): build against the CEF archive whose
+      # SHA-256 is pinned in scripts/cef/cef-archive-pin.txt, not one
+      # cef-dll-sys downloads and checks only against the CDN's own SHA-1 index.
+      # The cache holds the archive alone; the script hashes it again each run.
+      - name: Cache the pinned CEF archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/qr-cef-archive
+          key: cef-${{ runner.os }}-${{ hashFiles('scripts/cef/cef-archive-pin.txt') }}
+
+      - name: Fetch the pinned CEF and check its SHA-256
+        run: |
+          python3 scripts/cef/fetch_cef.py --dest "$RUNNER_TEMP/cef" --archive-cache "$HOME/.cache/qr-cef-archive"
+          echo "QR_REQUIRE_PINNED_CEF=1" >> "$GITHUB_ENV"
 
       # items.id=800 / items.id=566: a SIGSEGV at test-binary exit has hit CI 5
       # times with no stack. Capture a core to /tmp/cores so the failure-only
