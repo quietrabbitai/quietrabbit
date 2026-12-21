@@ -95,7 +95,7 @@ pull). Two file kinds in `groups/<group>/members/`: `roster.qrsync` (the admin's
 - **A rotation that names a departing member** (`apply_one_rotation`, after the re-key, before the row is marked
   applied): that member is marked removed with `removed_at`. On the admin's install the roster is re-signed too and the
   next sweep publishes it. A failure leaves the row pending (retried). A name this install does not know marks nothing.
-  The admin row is never marked: an admin who leaves still changes the key and is said once. There is no successor admin.
+  The admin row is never marked. There is no successor admin, and the admin cannot leave while others remain (below).
 - **New document ids** are `<creator member id>-<uuid>` (`signed_files::new_document_id`). A first-seen file is applied
   only if its id starts with its owner's member id, so no other member can claim an id the creator has not pushed yet.
   An owner change keeps the id. Documents made before this step (plain uuid ids) are not accepted as new by other
@@ -141,6 +141,29 @@ active member has a successor.
 Limits: a member whose group was skipped at rotation (see above), or whose install was down for the whole rotation, has
 no statement and is held until removed and invited again. A key change on an install that never ran the sweep is seen by
 others only after it does. Two statements that conflict are never merged.
+
+### Rotation generations and the admin's departure (items.id=1071, decisions.id=1005 points 3, 4)
+
+- **Next generation only.** A receiver applies held + 1. A member's rotation further ahead is `GapHeld`: it stays
+  pending and holds no other row back. The ADMIN's applies at any higher number. Above `i64::MAX` is refused before
+  anything is saved. One poll applies rows lowest first (unverified header, each still verified).
+- **The sender's number** (`next_generation`): from held, walk the group's rows of any status whose signature verifies
+  against a pinned key, replaced keys included. An admin row may jump, another counts only if exactly the next one.
+  Never go back to a plain maximum: a planted row would push the admin's next rotation out of reach.
+- **Re-key** (`rekey_group`, command of the same name, admin only, no screen yet): a new key to every remaining member,
+  the admin included. On the wire it is `removed` with no departing member, so nothing is marked.
+- **The admin's departure** is refused while other accepted members remain (`AdminCannotLeave`, text provisional until
+  Chat-BRAND confirms), and a received admin `left` is refused. An admin alone may leave. Closing a group is
+  items.id=1073.
+
+Limits, stated not fixed:
+- A member that missed a generation AND the admin's data-key change in the same gap holds the admin's rotation as an
+  unknown signer (the successor file is under a key it lacks): remove and re-invite.
+- A held `left` row the admin's rotation overtakes becomes a rollback, and that install never marks the leaver.
+- Nobody tells the admin a member is behind.
+- An invitation sent while a rotation is queued carries the old generation, and its invitee is not a recipient.
+- A refused, held or rollback row is retried every poll. There is no rejected status.
+- An admin may leave with an invitation unanswered (items.id=1073).
 
 ### A replaced key signs nothing new (items.id=1070 H1, decisions.id=1005 point 1)
 

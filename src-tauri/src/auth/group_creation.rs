@@ -280,6 +280,7 @@ mod tests {
     use super::*;
     use crate::auth::registry::UnlockedKey;
     use crate::auth::sharing_keypair;
+    use crate::auth::{envelope_signing, group_invitations, kdf};
     use crate::persistence::persona_store;
     use crate::test_support::ENV_MUTEX;
 
@@ -957,5 +958,354 @@ mod tests {
         let parsed = envelope_signing::parse(&raw).unwrap();
         assert_eq!(parsed.header.reason, envelope_signing::Reason::Removed);
         assert_eq!(parsed.header.departing_member_id, None);
+    }
+
+    // --- items.id=1071: group signing hardening 2 ---------------------------
+
+    struct Member {
+        persona: String,
+        user: String,
+        keys: KeyRegistry,
+        groups: GroupKeyRegistry,
+        fill: u8,
+    }
+
+    /// Frank creates a group and really invites each of `others`, who accept.
+    async fn i1071_group(pool: &sqlx::SqlitePool, others: &[(&str, u8)]) -> (String, Vec<Member>) {
+        let mut members = Vec::new();
+        for (name, fill) in [("Frank", 0x66u8)].iter().chain(others) {
+            let keys = KeyRegistry::default();
+            let (user, persona) = make_logged_in_user_with_persona(pool, name, *fill, &keys).await;
+            members.push(Member {
+                persona,
+                user,
+                keys,
+                groups: GroupKeyRegistry::default(),
+                fill: *fill,
+            });
+        }
+        let frank = &members[0];
+        let group_id = create_group(
+            pool,
+            &frank.persona,
+            "The Household",
+            "Frank",
+            &frank.groups,
+            &frank.keys,
+        )
+        .await
+        .unwrap();
+        for m in &members[1..] {
+            let (private, _) =
+                sharing_keypair::derive_sharing_keypair(&[m.fill; kdf::MASTER_KEY_LEN], &m.user, 1);
+            let invitation = group_invitations::send_invitation(
+                pool,
+                &group_invitations::Inviter {
+                    persona_id: &frank.persona,
+                    dek: &[frank.fill; kdf::MASTER_KEY_LEN],
+                    key_epoch: 1,
+                },
+                &m.persona,
+                &group_id,
+                "The Household",
+                "Frank",
+                &frank
+                    .groups
+                    .with_key(&frank.persona, &group_id, |k| k.group_key)
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            group_invitations::accept_invitation(
+                pool,
+                &invitation,
+                &m.persona,
+                &private,
+                &m.groups,
+                &m.keys.personal_key_hex().await.unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        (group_id, members)
+    }
+
+    async fn i1071_remove(
+        pool: &sqlx::SqlitePool,
+        group_id: &str,
+        by: &Member,
+        departing: &Member,
+        reason: crate::auth::group_membership::DepartureReason,
+    ) -> Result<(), crate::auth::group_membership::GroupMembershipError> {
+        crate::auth::group_membership::remove_member(
+            pool,
+            group_id,
+            &by.persona,
+            &departing.persona,
+            reason,
+            "Sender",
+            &by.groups,
+            &by.keys,
+        )
+        .await
+    }
+
+    /// The header generations queued for `recipient`, in queued order.
+    async fn i1071_queued(pool: &sqlx::SqlitePool, recipient: &Member) -> Vec<u64> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT encrypted_group_key FROM pending_group_key_rotations
+             WHERE recipient_persona_id = ? ORDER BY rowid",
+        )
+        .bind(&recipient.persona)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.iter()
+            .map(|(hex,)| {
+                let raw: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
+                envelope_signing::parse(&raw).unwrap().header.generation
+            })
+            .collect()
+    }
+
+    /// A planted row far ahead does not move the admin's next generation.
+    #[tokio::test]
+    async fn a_planted_row_does_not_move_the_admins_next_generation() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77), ("Heidi", 0x78)]).await;
+        let outsider =
+            crate::auth::group_signing::signing_key(&[7u8; 32], &group_id, "x", "y", 1).unwrap();
+        let header = envelope_signing::Header {
+            kind: envelope_signing::Kind::Rotation,
+            reason: envelope_signing::Reason::Removed,
+            group_id: group_id.clone(),
+            sender_member_id: "f".repeat(32),
+            sender_epoch: 1,
+            generation: i64::MAX as u64 - 5,
+            recipient_tag: envelope_signing::recipient_tag(&group_id, &m[2].persona),
+            roster_hash: [0u8; 32],
+            departing_member_id: None,
+        };
+        let public = sharing_keypair::get_public_key(pool, &m[2].user)
+            .await
+            .unwrap()
+            .unwrap();
+        let planted = envelope_signing::seal(&header, &public, b"x", &outsider).unwrap();
+        sqlx::query(
+            "INSERT INTO pending_group_key_rotations
+             (id, recipient_persona_id, group_id, encrypted_group_key, status, created_at)
+             VALUES ('planted', ?, ?, ?, 'pending', 't')",
+        )
+        .bind(&m[2].persona)
+        .bind(&group_id)
+        .bind(
+            planted
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[1],
+            crate::auth::group_membership::DepartureReason::Removed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(i1071_queued(pool, &m[0]).await, vec![2]);
+    }
+
+    async fn i1071_apply(pool: &sqlx::SqlitePool, member: &Member) -> Result<(), String> {
+        let (private, _) = sharing_keypair::derive_sharing_keypair(
+            &[member.fill; kdf::MASTER_KEY_LEN],
+            &member.user,
+            1,
+        );
+        crate::auth::group_membership::apply_pending_rotations(
+            pool,
+            &member.persona,
+            &member.groups,
+            &private,
+            &member.keys.personal_key_hex().await.unwrap(),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    async fn i1071_key(member: &Member, group_id: &str) -> String {
+        member
+            .groups
+            .key_hex_for(&member.persona, group_id)
+            .await
+            .unwrap()
+            .to_string()
+    }
+
+    /// The wedge: Grace misses a key change and nobody is left to remove who
+    /// would bring her up. The admin's re-key does, and marks nobody removed.
+    #[tokio::test]
+    async fn a_re_key_brings_up_a_member_that_missed_a_generation() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77), ("Heidi", 0x78)]).await;
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[2],
+            crate::auth::group_membership::DepartureReason::Removed,
+        )
+        .await
+        .unwrap();
+        // Grace's envelope is lost.
+        sqlx::query("DELETE FROM pending_group_key_rotations WHERE recipient_persona_id = ?")
+            .bind(&m[1].persona)
+            .execute(pool)
+            .await
+            .unwrap();
+        i1071_apply(pool, &m[0]).await.unwrap();
+        let graces_old = i1071_key(&m[1], &group_id).await;
+        assert_ne!(graces_old, i1071_key(&m[0], &group_id).await);
+
+        crate::auth::group_membership::rekey_group(
+            pool,
+            &group_id,
+            &m[0].persona,
+            "Frank",
+            &m[0].groups,
+            &m[0].keys,
+        )
+        .await
+        .unwrap();
+        assert_eq!(i1071_queued(pool, &m[0]).await, vec![2, 3]);
+        assert_eq!(i1071_queued(pool, &m[1]).await, vec![3]);
+        assert_eq!(i1071_queued(pool, &m[2]).await, Vec::<u64>::new());
+        i1071_apply(pool, &m[0]).await.unwrap();
+        i1071_apply(pool, &m[1]).await.unwrap();
+
+        let current = i1071_key(&m[0], &group_id).await;
+        assert_eq!(i1071_key(&m[1], &group_id).await, current);
+        assert_ne!(current, graces_old);
+        let mut conn =
+            crate::persistence::group_store::open_group_db(&m[1].persona, &group_id, &current)
+                .await
+                .expect("Grace's group.db is under the new key");
+        let removed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM group_members WHERE status = 'removed'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(removed, 0, "the re-key names nobody");
+    }
+
+    #[tokio::test]
+    async fn a_member_who_is_not_the_admin_cannot_re_key() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        let refused = crate::auth::group_membership::rekey_group(
+            pool,
+            &group_id,
+            &m[1].persona,
+            "Grace",
+            &m[1].groups,
+            &m[1].keys,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::auth::group_membership::GroupMembershipError::NotAuthorized(_, _))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(i1071_queued(pool, &m[0]).await, Vec::<u64>::new());
+    }
+
+    async fn i1071_departures(pool: &sqlx::SqlitePool, group_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM group_departures WHERE group_id = ?")
+            .bind(group_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn i1071_has_key_row(member: &Member, group_id: &str) -> bool {
+        crate::persistence::group_key_store::get_group_key(
+            &member.user,
+            &member.persona,
+            &member.keys.personal_key_hex().await.unwrap(),
+            group_id,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    }
+
+    #[tokio::test]
+    async fn the_admin_cannot_leave_while_others_remain_and_nothing_is_queued() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        let refused = i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[0],
+            crate::auth::group_membership::DepartureReason::Left,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::auth::group_membership::GroupMembershipError::AdminCannotLeave)
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(i1071_queued(pool, &m[1]).await, Vec::<u64>::new());
+        assert_eq!(i1071_departures(pool, &group_id).await, 0);
+        assert!(i1071_has_key_row(&m[0], &group_id).await);
+        assert!(m[0]
+            .groups
+            .key_hex_for(&m[0].persona, &group_id)
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn an_admin_who_is_alone_may_leave() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[1],
+            crate::auth::group_membership::DepartureReason::Removed,
+        )
+        .await
+        .unwrap();
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[0],
+            crate::auth::group_membership::DepartureReason::Left,
+        )
+        .await
+        .expect("nobody else is left");
+        assert_eq!(i1071_departures(pool, &group_id).await, 2);
+        assert!(!i1071_has_key_row(&m[0], &group_id).await);
     }
 }

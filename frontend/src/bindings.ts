@@ -829,6 +829,14 @@ export const commands = {
 	 */
 	removeGroupMember: (groupId: string, actingPersonaId: string, departingPersonaId: string, reason: string, senderLabel: string) => typedError<null, string>(__TAURI_INVOKE("remove_group_member", { groupId, actingPersonaId, departingPersonaId, reason, senderLabel })),
 	/**
+	 *  Give every remaining member of a group a new key without removing anyone
+	 *  (items.id=1071): brings up a member that missed a key change. Admin only,
+	 *  as the acting Persona's own group.db has it pinned. `acting_persona_id`
+	 *  must belong to the logged-in account. Each member takes the key on its next
+	 *  poll. No screen calls it yet (items.id=407).
+	 */
+	rekeyGroup: (groupId: string, actingPersonaId: string, senderLabel: string) => typedError<null, string>(__TAURI_INVOKE("rekey_group", { groupId, actingPersonaId, senderLabel })),
+	/**
 	 *  The members of one group, for the acting Persona's own view (items.id=659
 	 *  step 8). Public-key fingerprints and flags only: see auth::group_member_view
 	 *  for what it never returns (a Persona id, an invitation id, key material).

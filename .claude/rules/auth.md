@@ -139,6 +139,7 @@ the registry, mark the row applied. Which key group.db is under is found by open
   Tests that only need a shared.db invitation row use send_invitation_for_test.
 - remove_group_member takes `acting_persona_id` (checked with require_persona_of);
   group_membership::authorize_departure: "left" only for oneself, "removed" only by the admin, never of oneself.
+  The admin's own "left" is refused while others remain (items.id=1071); `rekey_group` is admin only.
 - NOT built, must land before items.id=407 or any release build: step 5 (join statements, roster and member
   sync paths) and step 6 (the after_sharing_key_rotation successor statement, pass `&run.old_dek`). Until
   then a late joiner's leave is refused by the roster checks that need step 5, and no screen reaches these commands.
@@ -154,15 +155,16 @@ the registry, mark the row applied. Which key group.db is under is found by open
   key and any pending key), a "removed" rotation needs the signer to be the admin, the signature verifies;
   only then decrypt. After settling a half-done earlier rotation the generation is compared with
   `group_keys.key_generation`: lower, or equal with a different key, is `Rollback` (R42-1b); equal with the
-  same key is this rotation finished after a stop and is marked applied.
+  same key is this rotation finished after a stop and is marked applied; more than one higher is `GapHeld` unless
+  the signer is the admin (items.id=1071, group-sync.md). A "left" signed by the admin is refused.
 - Unknown signer is HOLD (`UnknownSigner`): the row is untouched and stays pending, a visible non-fatal
   error is returned and logged, other rows and files are unaffected. Held, rejected, rollback and unreadable
   rows never make later rotations of the group wait (a planted row cannot stop a real one); only a failure
   of the apply steps does. They are retried and reported on every poll, there is no `rejected` status.
 - Generation counter: personal.db `group_keys.key_generation` (personal_014, NOT an edit of personal_005)
   and `pending_key_generation`, moved by `promote_pending_group_key` in the same statement as the key. The
-  creator's key is generation 1, an invitee takes the envelope's, a rotation is held + 1 (and above any
-  pending queued row) as signed by `RotationSigner`.
+  creator's key is generation 1, an invitee takes the envelope's, a rotation is numbered by `next_generation`
+  (group-sync.md) as signed by `RotationSigner`.
 - An invitation cannot be verified before it is decrypted, because the admin key it is checked against is
   in the roster snapshot inside it (trust on first use). `open_invitation` decrypts, verifies the snapshot,
   then verifies the wrapper against that admin key and the same roster hash, and nothing is written before.
