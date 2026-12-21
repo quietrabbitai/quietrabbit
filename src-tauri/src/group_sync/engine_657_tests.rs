@@ -1297,3 +1297,69 @@ async fn an_equal_version_is_the_normal_echo_and_is_not_warned_about() {
         "nothing was said about an equal version"
     );
 }
+
+/// items.id=1069 T1 (Duet task 131, mutation M04). The tests above that change
+/// a file after it was signed use ids that carry no member id, so the id check
+/// refuses them even with no signature check at all. Here the id is Alice's own
+/// and every other rule holds: only the signature check can refuse the file.
+#[tokio::test]
+async fn t1_a_bound_document_changed_by_one_byte_after_signing_is_refused() {
+    let env = env().await;
+    let id = format!("{}-t1-flip", member_id_for("alice"));
+    let path = sync_file_path(env.shared(), "group-1", &id);
+    let honest = doc(&id, "alice", "2026-12-01T10:00:00+00:00", "honest");
+    let sig = sign_doc("alice", &honest);
+    let mut changed = honest.clone();
+    changed.content = "hones!".into();
+    write_sync_file(&path, KEY_HEX, &changed, &sig)
+        .await
+        .unwrap();
+    assert_eq!(pulled("bob").await.applied, 0);
+    assert_eq!(content_of("bob", &id).await, None);
+    // The same file as Alice signed it applies: only the changed byte refused it.
+    write_sync_file(&path, KEY_HEX, &honest, &sig)
+        .await
+        .unwrap();
+    assert_eq!(pulled("bob").await.applied, 1);
+    assert_eq!(content_of("bob", &id).await.as_deref(), Some("honest"));
+}
+
+/// items.id=1069 T1 (M04), the other half: a key nobody pins signs a file that
+/// names Alice as its signer. The signer's member id and epoch are pinned, so
+/// only the check of the signature against Alice's pinned key refuses it.
+#[tokio::test]
+async fn t1_a_bound_document_signed_by_a_strangers_key_in_alices_name_is_refused() {
+    let env = env().await;
+    let id = format!("{}-t1-stranger", member_id_for("alice"));
+    let path = sync_file_path(env.shared(), "group-1", &id);
+    let d = doc(&id, "alice", "2026-12-01T10:00:00+00:00", "not alice's");
+    let (_, stranger_key) = mallory();
+    let forged = sign_as(&member_id_for("alice"), &stranger_key, &d);
+    write_sync_file(&path, KEY_HEX, &d, &forged).await.unwrap();
+    assert_eq!(pulled("bob").await.applied, 0);
+    assert_eq!(content_of("bob", &id).await, None);
+}
+
+/// items.id=1069 T2 (Duet task 131, mutation M02). `a_new_document_must_be_signed_by_its_own_owner`
+/// above uses an id with no member id, so the id check refuses it on its own.
+/// Here the id and the owner are both Alice's and Carol, a pinned member, signs
+/// it correctly with her own key: only "a new document must be signed by its
+/// owner" refuses it.
+#[tokio::test]
+async fn t2_a_new_bound_document_signed_by_another_member_is_refused() {
+    let env = env().await;
+    let id = format!("{}-t2", member_id_for("alice"));
+    let path = sync_file_path(env.shared(), "group-1", &id);
+    let d = doc(
+        &id,
+        "alice",
+        "2026-12-01T10:00:00+00:00",
+        "carol wrote this",
+    );
+    write_signed(&path, KEY_HEX, &d, "carol").await;
+    assert_eq!(pulled("bob").await.applied, 0);
+    assert_eq!(content_of("bob", &id).await, None);
+    // Signed by Alice, the same document applies.
+    write_signed(&path, KEY_HEX, &d, "alice").await;
+    assert_eq!(pulled("bob").await.applied, 1);
+}

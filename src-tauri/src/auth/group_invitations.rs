@@ -1897,7 +1897,28 @@ mod tests {
             2,
         )
         .await;
-        assert!(wrong.is_err(), "{wrong:?}");
+        // items.id=1069 T4 (Duet task 131, mutation M21): it is this install's
+        // own check that refuses it, before any statement is signed. Without it
+        // apply_successor would still refuse the statement (its signature fails
+        // against the pinned key), so only the reason tells the two apart.
+        let reason = wrong
+            .expect_err("a key that is not the pinned one")
+            .to_string();
+        assert_eq!(
+            reason, "the key the old data key derives is not the one pinned for this member",
+            "{reason}"
+        );
+        let mut conn = group_store::open_group_db(&a.persona_id, &a.group_id, &key_hex)
+            .await
+            .unwrap();
+        assert!(
+            group_member_store::list_successors(&mut conn, &a.group_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no statement was recorded"
+        );
+        drop(conn);
         // Opened as a Persona that is not the one the group.db's identity names.
         let (_u, other, _) = make_user_with_persona(pool, "Other", 0xE5).await;
         let mut conn = group_store::open_group_db(&other, &a.group_id, &key_hex)
