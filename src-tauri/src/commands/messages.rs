@@ -855,6 +855,7 @@ pub(crate) async fn start_reply(
         persona_id: persona_id.to_owned(),
         key_hex: zeroize::Zeroizing::new(key_hex_str.to_owned()),
         run_id: run_id.clone(),
+        epoch: run.lease.as_ref().and_then(|l| l.pinned_epoch()),
         chat: true,
         app_handle: run.app_handle.clone(),
     };
@@ -1616,6 +1617,7 @@ mod tests {
             persona_id: PERSONA_ID.to_owned(),
             key_hex: zeroize::Zeroizing::new(key.clone()),
             run_id: "run-panic".to_owned(),
+            epoch: None,
             chat: true,
             app_handle: None,
         };
