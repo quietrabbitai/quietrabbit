@@ -877,10 +877,16 @@ pub enum RosterOutcome {
 /// Apply a roster the admin published. It must be for this group, name the
 /// PINNED admin, verify against the PINNED admin key (never a key it carries),
 /// have a strictly higher generation, and agree with every key already pinned:
-/// a roster never changes a key (a key change is a successor statement, a
-/// later step), never makes a removed member active again, and never names a
-/// second admin. New entries are added active, removed ones are marked removed
-/// (removed_at is `now` the first time).
+/// a roster never changes a key (a key change is a successor statement), never
+/// makes a removed member active again, and never names a second admin.
+///
+/// KEY ADDITIONS (items.id=1070 M1, decisions.id=1005 point 2). A roster adds a
+/// key only under a member id this install has no row for. A new epoch for a
+/// member it already has is pinned by that member's successor statement, never
+/// by a roster: such an entry is skipped, said once, and the rest applies (once
+/// the statement is here the key is already a row and agrees). New entries are
+/// added active, removed ones are marked removed (removed_at is `now` the first
+/// time).
 pub async fn apply_roster(
     conn: &mut SqliteConnection,
     group_id: &str,
@@ -928,6 +934,14 @@ pub async fn apply_roster(
     }
 
     let mut tx = conn.begin().await?;
+    // The member ids pinned BEFORE this roster, so a member it introduces may
+    // come with more than one epoch.
+    let pinned_members: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT DISTINCT member_id FROM group_members")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
     for e in &roster.entries {
         let known = sqlx::query(
             "SELECT signing_public_key, status FROM group_members
@@ -940,6 +954,10 @@ pub async fn apply_roster(
         match known {
             Some(row) => {
                 let key: Option<Vec<u8>> = row.try_get("signing_public_key")?;
+                // items.id=659 step 10 ATTACH POINT 2: a recovered key may
+                // share its epoch with a losing candidate already pinned
+                // here. Its exception goes on this refusal, and
+                // NOT_CONFLICTED needs one for the recovered key too.
                 if key.as_deref() != Some(e.public_key.as_slice()) {
                     return Err(MemberStoreError::Refused("it changes a key already pinned"));
                 }
@@ -968,6 +986,23 @@ pub async fn apply_roster(
                 }
             }
             None => {
+                // items.id=1070 M1. Removed entries too: a removed key still
+                // signs files dated before the removal.
+                // items.id=659 step 10 ATTACH POINT 1: a recovered entry is
+                // the one case that is not skipped.
+                if pinned_members.contains(&e.member_id) {
+                    crate::group_sync::engine::warn_once(
+                        format!("roster-key/{group_id}/{}/{}", e.member_id, e.key_epoch),
+                        &format!(
+                            "group_sync: group={group_id} roster names key epoch {} for \
+                             member {}, whom this install already knows: a roster cannot add \
+                             a key for an existing member, so the entry is skipped until the \
+                             member's own key change arrives",
+                            e.key_epoch, e.member_id
+                        ),
+                    );
+                    continue;
+                }
                 let removed = e.status == RosterStatus::Removed;
                 sqlx::query(
                     "INSERT INTO group_members
@@ -1820,5 +1855,90 @@ mod tests {
         let out = apply_roster(&mut b, "g1", &next, &sig, NOW).await;
         assert!(matches!(out, Err(MemberStoreError::Refused(_))), "{out:?}");
         assert_eq!(roster_state(&mut b).await.unwrap().unwrap().admin_epoch, 2);
+    }
+
+    // --- items.id=1070 M1: what a roster may add ----------------------------
+
+    fn entry(member: &str, persona: &str, epoch: u64, status: RosterStatus) -> RosterEntry {
+        RosterEntry {
+            member_id: member.to_owned(),
+            key_epoch: epoch,
+            status,
+            is_admin: false,
+            public_key: key(persona, epoch).verifying_key().to_bytes(),
+        }
+    }
+
+    const CAROL: &str = "cccccccccccccccccccccccccccccccc";
+
+    /// Probe P2 turned around. Carol's db knows Alice and Bob@1. A roster that
+    /// adds Bob@2 (and Bob@3 as removed) without his statement pins neither,
+    /// and the rest of it applies. The statement then pins Bob@2.
+    #[tokio::test]
+    async fn p2_a_roster_adds_no_key_for_a_known_member_without_its_successor() {
+        let (_, mut c) = admin_and_bob().await;
+        let base = current_roster(&mut c, "g1").await.unwrap().unwrap();
+        let mut next = base.clone();
+        next.generation += 1;
+        next.entries.extend([
+            entry(BOB, "bob", 2, RosterStatus::Active),
+            entry(BOB, "bob", 3, RosterStatus::Removed),
+            entry(CAROL, "carol", 1, RosterStatus::Active),
+        ]);
+        let sig = group_signing::sign_roster(&next, &key("alice", 1)).unwrap();
+        // Bob's db has Bob@1 as its own row.
+        assert_eq!(
+            apply_roster(&mut c, "g1", &next, &sig, NOW).await.unwrap(),
+            RosterOutcome::Applied
+        );
+        assert!(pinned_signer(&mut c, BOB, 2).await.unwrap().is_none());
+        assert!(pinned_signer(&mut c, BOB, 3).await.unwrap().is_none());
+        assert!(pinned_signer(&mut c, CAROL, 1).await.unwrap().is_some());
+        assert!(
+            !pinned_signer(&mut c, BOB, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded
+        );
+        assert_eq!(
+            roster_state(&mut c).await.unwrap().unwrap().generation,
+            next.generation
+        );
+
+        let stmt = successor_of_bob(&key("bob", 2));
+        let sig = group_signing::sign_successor(&stmt, &key("bob", 1)).unwrap();
+        assert_eq!(
+            apply_successor(&mut c, "g1", &stmt, &sig, NOW)
+                .await
+                .unwrap(),
+            SuccessorOutcome::Pinned
+        );
+        // A later roster carrying it agrees with the pinned row.
+        next.generation += 1;
+        next.entries
+            .retain(|e| !(e.member_id == BOB && e.key_epoch == 3));
+        let sig = group_signing::sign_roster(&next, &key("alice", 1)).unwrap();
+        assert_eq!(
+            apply_roster(&mut c, "g1", &next, &sig, NOW).await.unwrap(),
+            RosterOutcome::Applied
+        );
+        assert!(pinned_signer(&mut c, BOB, 2).await.unwrap().is_some());
+    }
+
+    /// A member this install has never seen may arrive with both its epochs.
+    #[tokio::test]
+    async fn a_roster_adds_a_new_member_with_two_epochs() {
+        let (_, mut c) = admin_and_bob().await;
+        let mut next = current_roster(&mut c, "g1").await.unwrap().unwrap();
+        next.generation += 1;
+        next.entries.extend([
+            entry(CAROL, "carol", 1, RosterStatus::Active),
+            entry(CAROL, "carol", 2, RosterStatus::Active),
+        ]);
+        let sig = group_signing::sign_roster(&next, &key("alice", 1)).unwrap();
+        apply_roster(&mut c, "g1", &next, &sig, NOW).await.unwrap();
+        assert!(pinned_signer(&mut c, CAROL, 1).await.unwrap().is_some());
+        assert!(pinned_signer(&mut c, CAROL, 2).await.unwrap().is_some());
     }
 }
