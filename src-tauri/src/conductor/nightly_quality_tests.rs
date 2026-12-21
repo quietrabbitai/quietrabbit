@@ -682,6 +682,74 @@ async fn a_dropped_verdict_is_persisted_and_never_retried() {
     assert_eq!(*judge.asked.lock().unwrap(), 3);
 }
 
+/// Ticks until the pass is no longer owed: (scores written, verdicts dropped).
+async fn run_the_day(env: &Env, judge: &dyn Judge, now: DateTime<Utc>) -> (u32, u32) {
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let a = account();
+    let (mut judged, mut dropped) = (0, 0);
+    for _ in 0..(DAILY_CAP / PER_TICK + 5) {
+        match run_tick(&env.pool, Some(&a), &scheduler, judge, now).await {
+            Ok(s) => {
+                judged += s.judged;
+                dropped += s.dropped;
+            }
+            Err(Skip::NotDue) => break,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    (judged, dropped)
+}
+
+/// A dropped verdict uses one of the day's DAILY_CAP, so outputs that all drop
+/// cannot take more judge calls than that. The next day takes only the rest.
+#[tokio::test]
+async fn dropped_verdicts_count_toward_the_daily_cap() {
+    let env = env(&["p-1"]).await;
+    let ids: Vec<String> = (0..DAILY_CAP + 3).map(|i| format!("cd-{i:02}")).collect();
+    let rows: Vec<(&str, &str, Option<&str>)> = ids
+        .iter()
+        .map(|i| (i.as_str(), "llama3.2:3b", None))
+        .collect();
+    seed("p-1", &rows).await;
+    let judge = FakeJudge::answering(r#"{"score":3,"confidence":0.5}"#);
+    let now = Utc::now();
+
+    assert_eq!(run_the_day(&env, &judge, now).await, (0, DAILY_CAP));
+    assert_eq!(judge.calls().len(), DAILY_CAP as usize);
+    assert_ne!(done_at(&env.pool).await, "");
+
+    let next_day = now + chrono::Duration::days(1);
+    assert_eq!(run_the_day(&env, &judge, next_day).await, (0, 3));
+    assert_eq!(judge.calls().len(), DAILY_CAP as usize + 3);
+}
+
+/// Scored and dropped verdicts together stop at DAILY_CAP.
+#[tokio::test]
+async fn scored_and_dropped_verdicts_together_stop_at_the_daily_cap() {
+    let env = env(&["p-1"]).await;
+    let ids: Vec<String> = (0..DAILY_CAP + 4).map(|i| format!("cm-{i:02}")).collect();
+    let rows: Vec<(&str, &str, Option<&str>)> = ids
+        .iter()
+        .map(|i| (i.as_str(), "llama3.2:3b", None))
+        .collect();
+    seed("p-1", &rows).await;
+    {
+        let mut conn = quality_score_store::open(USER, "p-1", KEY).await.unwrap();
+        sqlx::query("UPDATE outputs SET content = 'UNSURE' WHERE substr(id, -1) IN ('1', '3', '5', '7', '9')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let judge = SplitJudge {
+        asked: Mutex::new(0),
+    };
+    let (judged, dropped) = run_the_day(&env, &judge, Utc::now()).await;
+    assert!(judged > 0 && dropped > 0, "a mix: {judged} {dropped}");
+    assert_eq!(judged + dropped, DAILY_CAP);
+    assert_eq!(*judge.asked.lock().unwrap(), DAILY_CAP);
+    assert_ne!(done_at(&env.pool).await, "");
+}
+
 /// DAILY_CAP outputs that failed twice do not fill the selection's limit: a
 /// newer output is still judged and the day is not marked done over it.
 #[tokio::test]

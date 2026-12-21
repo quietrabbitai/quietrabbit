@@ -12,7 +12,8 @@
 //   D2 never more than LOOKBACK_DAYS (7) back; an output already judged is
 //      never judged again (the selection and the write both refuse it);
 //   D3 at most DAILY_CAP (20) outputs a day per account (re-set after the
-//      items.id=436 smoke test);
+//      items.id=436 smoke test). A dropped verdict counts toward it as a scored
+//      one does (Jason, 2026-12-21). An unreadable answer does not;
 //   D4 an output a HOSTED model produced is judged too, by the local judge,
 //      and the row stays local;
 //   D5 the judge sees the head and tail of the output, about INPUT_CHARS
@@ -54,8 +55,9 @@
 // output that failed twice is passed over for the rest of the app session (in
 // memory only), before the DAILY_CAP limit of the selection.
 // DROPS. A verdict below the drop confidence writes no score. It is persisted as a
-// marker (nightly_judge_drops, outputs_021.sql) and the output is never judged
-// again.
+// marker (nightly_judge_drops, outputs_021.sql), the output is never judged
+// again and it counts toward the day's DAILY_CAP, so the cap bounds the judge
+// calls that reached a verdict, not only the scores written.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -586,13 +588,15 @@ pub async fn run_tick(
     Ok(summary)
 }
 
-/// Nightly scores recorded since `since` in one outputs.db.
+/// Verdicts recorded since `since` in one outputs.db: nightly scores and drops.
 async fn count_since(conn: &mut sqlx::SqliteConnection, since: &str) -> u32 {
     let n: i64 = sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM model_quality_scores
-         WHERE json_extract(extra_metadata, '$.source') = '{}' AND recorded_at >= ?",
+        "SELECT (SELECT COUNT(*) FROM model_quality_scores
+                 WHERE json_extract(extra_metadata, '$.source') = '{}' AND recorded_at >= ?)
+              + (SELECT COUNT(*) FROM nightly_judge_drops WHERE recorded_at >= ?)",
         quality_score_store::NIGHTLY_SOURCE
     ))
+    .bind(since)
     .bind(since)
     .fetch_one(&mut *conn)
     .await

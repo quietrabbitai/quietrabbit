@@ -32,7 +32,9 @@ the device: the judge is always a local model through OllamaClient.
   outputs.db (nightly_judge_drops: output id, judge model, confidence, time; outputs_021.sql,
   deleted with its output) and the output is never retried. The marker is not a
   model_quality_scores row and never counts as a score or a rated run. A dropped verdict does
-  not count toward the 20 a day.
+  count toward the 20 a day, as a scored one does, so the cap bounds verdicts, not only scores.
+  An unreadable or failed answer writes nothing and does not count (at most two tries per
+  output per app session).
 - LEASES: a Sweep lease for each account-store read and each write, never held across a judge
   call. The judge call runs under the scheduler's inference slot at Background priority,
   waited for 2 s at most.
