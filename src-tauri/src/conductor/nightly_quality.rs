@@ -19,8 +19,16 @@
 //   D5 the judge sees the head and tail of the output, about INPUT_CHARS
 //      (6000) characters, and a cut is recorded (truncated);
 //   D6 the judge's reasons are asked for but never stored or logged;
-//   D7 the day's pass ends by writing instance_config.quality_pass_done_at
-//      (shared_055.sql), not the Part 1 key.
+//   D7 the day's pass ends for an account when it has nothing left today
+//      (items.id=1072, Chat-PM ruling 2026-12-21, which replaced the first D7:
+//      one instance_config.quality_pass_done_at key for the whole install).
+//      NOTHING IS STORED: each tick decides per account, from that account's
+//      own outputs.db, whether its day is done (DAILY_CAP reached or nothing
+//      left to judge), so one account's finished day never stops another's.
+//      No key in shared.db (decisions.id=862: no plaintext per-account
+//      activity times there) and none in the keys database. The
+//      quality_pass_done_at row that shared_055.sql created stays on existing
+//      installs, written by nothing and read by nothing.
 // CONDITIONS (a) to (c):
 //   (a) scores are grouped by the producer's provider AND model
 //       (StepProducer::provider_id, None for a local model; task125 F4);
@@ -34,8 +42,9 @@
 //
 // WHEN IT RUNS (decisions.id=847: only while the session is unlocked). Every
 // 300 s tick of the nightly loop (main.rs) asks; the pass goes on only when
-// ALL hold: the day's pass is owed (after nightly_batch_hour, fire late, never
-// skip); a data key is resident; the account's writer gate is Open (no key
+// ALL hold: the day's pass is owed (after nightly_batch_hour; fire late, never
+// skip; done for the resident account only when its own count says so, D7); a
+// data key is resident; the account's writer gate is Open (no key
 // rotation, no drain) and no reply or Focus run lease is live; the user has
 // been inactive IDLE_MINUTES; a judge model is installed and not turned off.
 // Anything else: return quietly and ask again next tick. Never an error to the
@@ -46,6 +55,16 @@
 // for each read and each write and NOT held across a judge call, so a key
 // change never waits for a model. A write whose lease is refused (a rotation
 // began) drops that judgement; the output is judged again later.
+// RESIDENCY (items.id=1072, task 145 F2 and F3). The tick works with its own
+// copy of the data key, so a lease alone would let it write after the session
+// ended: a sign-out or an idle lock does not drain the writer gate, and a
+// rotation that starts AND finishes during the judge call leaves no lease to
+// refuse. So, as commands::auth's interrupted-run recovery does, the tick
+// notes the epoch this process holds the account resident under when it
+// starts, and before each write checks that the account is still resident
+// under that same epoch. If not (a sign-out, a lock, another account signed
+// in, a re-login under a new epoch after a rotation), the verdict is dropped,
+// nothing is written and the tick ends; the output is judged again later.
 //
 // LIMITS PER TICK. At most PER_TICK outputs, one judge call each, each under
 // the scheduler's inference slot at background priority. The slot is waited for
@@ -325,6 +344,8 @@ fn record_failure(output_id: &str) {
 pub struct Account {
     pub user_id: String,
     pub key_hex: zeroize::Zeroizing<String>,
+    /// The key epoch the registry's key was unlocked under.
+    pub key_epoch: u64,
 }
 
 /// What a tick did (for tests and one log line: counts only).
@@ -333,7 +354,8 @@ pub struct TickSummary {
     pub judged: u32,
     pub dropped: u32,
     pub failed: u32,
-    /// The day's pass finished (cap reached or nothing left) and was recorded.
+    /// This account's day is done (cap reached or nothing left). Nothing is
+    /// recorded: the next tick finds the same from the account's own store (D7).
     pub finished: bool,
 }
 
@@ -348,35 +370,13 @@ fn day_boundary(hour: u32, now: DateTime<chrono::Local>) -> Option<DateTime<Utc>
     }
 }
 
-async fn read_config(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>("SELECT value FROM instance_config WHERE key = ?")
-        .bind(key)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-}
-
-async fn write_done_at(pool: &sqlx::SqlitePool, now: DateTime<Utc>) {
-    if let Err(e) =
-        sqlx::query("UPDATE instance_config SET value = ? WHERE key = 'quality_pass_done_at'")
-            .bind(now.to_rfc3339())
-            .execute(pool)
-            .await
-    {
-        log::warn!("nightly_quality: could not record the finished pass: {e}");
-    }
-}
-
-/// Whether today's pass is still owed: after the nightly hour, and not finished
-/// since then (D7). Fire late, never skip.
+/// Whether today's pass may run: the nightly hour has passed today. Fire late,
+/// never skip. Whether the resident account's day is DONE is not decided here
+/// but in run_tick, from that account's own count (D7, items.id=1072): this
+/// reads nothing per account and nothing it could share between accounts.
 pub async fn is_owed(pool: &sqlx::SqlitePool, now_local: DateTime<chrono::Local>) -> bool {
     let hour = super::nightly_batch::read_nightly_batch_hour(pool).await;
-    let done = read_config(pool, "quality_pass_done_at")
-        .await
-        .and_then(|v| DateTime::parse_from_rfc3339(&v).ok())
-        .map(|d| d.with_timezone(&Utc));
-    super::nightly_batch::is_due(hour, done, now_local)
+    super::nightly_batch::is_due(hour, None, now_local)
 }
 
 async fn last_active_at(pool: &sqlx::SqlitePool, user_id: &str) -> Option<DateTime<Utc>> {
@@ -414,6 +414,7 @@ pub async fn resident_account(
         .with_key(|k| Account {
             user_id: k.user_id.clone(),
             key_hex: crate::auth::registry::key_hex(&k.data_key),
+            key_epoch: k.key_epoch,
         })
         .await
 }
@@ -423,6 +424,15 @@ fn gate_is_free(user_id: &str) -> bool {
     crate::auth::writer_gate::phase(user_id) == crate::auth::writer_gate::Phase::Open
         && crate::auth::writer_gate::counts(user_id).visible() == 0
         && !crate::auth::epoch_guard::is_rotating_for(user_id)
+}
+
+/// Whether `user_id` is still resident under the epoch the tick started with
+/// (see RESIDENCY in the header). The same slot commands::auth's
+/// finish_login sets and KeyRegistry::clear empties. With nothing registered
+/// at the start (no real sign-in in this process, as in tests that install a
+/// key through a helper) there is nothing to compare, as in epoch_guard.
+fn still_resident(user_id: &str, held: Option<u64>) -> bool {
+    crate::auth::epoch_guard::resident_epoch(user_id) == held
 }
 
 /// One tick of the pass. `account` is the resident account (None: no key).
@@ -449,6 +459,12 @@ pub async fn run_tick(
     may_run(&conditions)?;
     let account = account.ok_or(Skip::NoKey)?;
     let user = account.user_id.as_str();
+    // RESIDENCY: the epoch the account is resident under now. A copy of the
+    // key from another epoch than the resident one is not used at all.
+    let held = crate::auth::epoch_guard::resident_epoch(user);
+    if held.is_some_and(|e| e != account.key_epoch) {
+        return Err(Skip::NoKey);
+    }
     let since = (now - chrono::Duration::days(LOOKBACK_DAYS)).to_rfc3339();
     let today = day_boundary(
         super::nightly_batch::read_nightly_batch_hour(pool).await,
@@ -491,12 +507,15 @@ pub async fn run_tick(
     }
     let mut summary = TickSummary::default();
     let remaining = DAILY_CAP.saturating_sub(judged_today);
+    // D7: this account's day is done when its own count says so. Nothing is
+    // written; another account on the install is not touched.
     if remaining == 0 || queue.is_empty() {
-        write_done_at(pool, now).await;
         summary.finished = true;
-        log::info!(
-            "nightly_quality: the day's pass is done ({judged_today} judged today, \
-             {unattributed} outputs with no recorded producer skipped)"
+        // Debug, not info: with no stored marker every later tick of the day
+        // finds the same, and one line per 300 s tick is noise.
+        log::debug!(
+            "nightly_quality: the day's pass is done for this account ({judged_today} judged \
+             today, {unattributed} outputs with no recorded producer skipped)"
         );
         return Ok(summary);
     }
@@ -550,6 +569,15 @@ pub async fn run_tick(
         else {
             break;
         };
+        // RESIDENCY: a sign-out, a lock or a new key during the call drops
+        // the verdict and ends the tick.
+        if !still_resident(user, held) {
+            log::info!(
+                "nightly_quality: the account is no longer resident under the key the tick \
+                 started with; the verdict is dropped"
+            );
+            break;
+        }
         let mut conn = match quality_score_store::open(user, &persona, &account.key_hex).await {
             Ok(conn) => conn,
             Err(e) => {

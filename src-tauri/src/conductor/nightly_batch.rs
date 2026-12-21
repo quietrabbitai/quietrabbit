@@ -13,9 +13,9 @@
 // load_focus_definition -- the identity anchor items.id=52's scoping doc
 // calls for -- and updates its own schedule state. It creates no Topic or
 // output row. items.id=593 (Part 2, the nightly quality pass) runs on the
-// same tick from main.rs, in conductor::nightly_quality, with its own
-// completion key (quality_pass_done_at); it reads read_nightly_batch_hour and
-// is_due from here. Part 3+ (gap-detection, dedup) is unbuilt.
+// same tick from main.rs, in conductor::nightly_quality, which decides per
+// account whether its day is done and stores no completion key (items.id=1072);
+// it reads read_nightly_batch_hour and is_due from here. Part 3+ (gap-detection, dedup) is unbuilt.
 
 use chrono::{DateTime, Local, LocalResult, TimeZone, Utc};
 

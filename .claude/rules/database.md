@@ -67,7 +67,12 @@ Order: check, key, cipher_compatibility, journal_mode.
   another host or a running pid keeps the 300 s age rule (lock_holder_is_gone).
 - A full integrity check marks a file checked only when it returned ok. The entry is for that file
   (path and file identity), so a file put in its place is checked again. A failed file gets the check
-  again on every open; a check that errored records nothing.
+  again on every open. A check whose pragma raises an error (SQLITE_CORRUPT, SQLITE_NOTADB) counts
+  as failed: the same plain message, and the file is recorded as failed (items.id=1067 D3).
+- Before a NEW version is applied (version 1 counts only on a version-0 file), run_pending runs a
+  quick_check under the migration lock, unless this process already saw the file pass. A failed
+  pre-check applies nothing: the file keeps its old version and is recorded as failed. A passed
+  pre-check records nothing, and the trailing check still runs (items.id=1067, D1 and D2).
 - The lock identity "host:pid:uuid" is built once per process, so a host rename does not change it.
 - Each migration step's SAVEPOINT starts with a no-op write to the migration_lock row, so the write
   lock is taken by the first statement and busy_timeout applies (a read upgraded to a write fails at

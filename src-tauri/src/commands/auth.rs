@@ -1377,6 +1377,10 @@ mod tests {
     // before this fix). Fixed by importing the one shared mutex instead.
     use crate::test_support::ENV_MUTEX;
 
+    /// The name prefix of this module's fixture connection threads (at most
+    /// 15 bytes with the id, the kernel's limit for a thread name).
+    const FIXTURE_THREADS: &str = "qrfx-auth-";
+
     struct TestEnv {
         _tempdir: tempfile::TempDir,
         _lock: tokio::sync::MutexGuard<'static, ()>,
@@ -1386,6 +1390,10 @@ mod tests {
 
     impl Drop for TestEnv {
         fn drop(&mut self) {
+            // items.id=742 U3: the mock apps of this module keep this pool
+            // alive after they are dropped; close it here, before ENV_MUTEX
+            // (a field, dropped after this body) lets the next fixture start.
+            crate::test_support::close_pool_on_drop(&self.pool);
             match &self.saved_root {
                 Some(v) => std::env::set_var("QR_DATA_ROOT", v),
                 None => std::env::remove_var("QR_DATA_ROOT"),
@@ -1404,12 +1412,16 @@ mod tests {
             .await
             .expect("shared.db migration must succeed in test setup");
 
-        let pool =
-            sqlx::SqlitePool::connect_with(crate::providers::utils::connect_options_unencrypted(
+        // Named connection threads (items.id=742 U3), so the guard test can
+        // count this module's fixture connections apart from other tests'.
+        let pool = sqlx::SqlitePool::connect_with(
+            crate::providers::utils::connect_options_unencrypted(
                 &crate::providers::utils::db_path_shared(),
-            ))
-            .await
-            .expect("shared.db pool must connect");
+            )
+            .thread_name(|id| format!("{FIXTURE_THREADS}{id}")),
+        )
+        .await
+        .expect("shared.db pool must connect");
 
         TestEnv {
             _tempdir: tempdir,
@@ -1432,6 +1444,57 @@ mod tests {
         app.manage(crate::provider_credentials::session::ConnectSessions::default());
         app.manage(pool);
         app
+    }
+
+    /// items.id=742 rider U3, the guard test: a fixture whose pool went to a
+    /// mock app and through a real sign-in leaves no connection thread and no
+    /// open descriptor once it is dropped. The counts are this module's own
+    /// (named fixture threads, descriptors under the fixture's directory), so
+    /// tests running beside it in other modules do not move them. Without the
+    /// close in TestEnv's Drop the mock app keeps the pool alive and both stay
+    /// above zero (Duet handoff 19 task 144: about 100 threads and 330
+    /// descriptors over commands::auth, 22 and 87 over auth::idle_timeout).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dropped_fixture_leaves_no_connection_or_descriptor_open() {
+        use crate::test_support::{descriptors_under, settles, threads_named};
+        let env = setup().await;
+        let dir = env._tempdir.path().to_path_buf();
+        let app = mock_app_with_registry(env.pool.clone());
+        {
+            let registry = app.state::<KeyRegistry>();
+            let group_key_registry = app.state::<GroupKeyRegistry>();
+            let pool = app.state::<sqlx::SqlitePool>();
+            login(
+                "Alice".to_owned(),
+                "correct horse battery staple".to_owned(),
+                registry.clone(),
+                group_key_registry.clone(),
+                pool.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            threads_named(FIXTURE_THREADS) > 0 && descriptors_under(&dir) > 0,
+            "the counts see the fixture's connections: {} threads, {} descriptors",
+            threads_named(FIXTURE_THREADS),
+            descriptors_under(&dir)
+        );
+        drop(app);
+        drop(env);
+        // No other fixture of this module can start while this is held.
+        let _serial = ENV_MUTEX.lock().await;
+        assert!(
+            settles(|| threads_named(FIXTURE_THREADS) == 0),
+            "fixture connection threads left after the fixture was dropped: {}",
+            threads_named(FIXTURE_THREADS)
+        );
+        assert!(
+            settles(|| descriptors_under(&dir) == 0),
+            "descriptors left open on the dropped fixture's files: {}",
+            descriptors_under(&dir)
+        );
     }
 
     #[tokio::test]

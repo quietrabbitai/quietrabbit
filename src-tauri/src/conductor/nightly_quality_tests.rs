@@ -255,6 +255,9 @@ struct Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        // A test that signed USER in leaves the resident slot as it found it
+        // (the slot guard, ENV_MUTEX, is still held here).
+        crate::auth::epoch_guard::clear_resident_for(USER);
         match &self.saved {
             Some(v) => std::env::set_var("QR_DATA_ROOT", v),
             None => std::env::remove_var("QR_DATA_ROOT"),
@@ -265,7 +268,13 @@ impl Drop for Env {
 /// A migrated shared.db with the account, its Personas, an idle session, the
 /// judge installed and the nightly hour at 0 (so the pass is owed all day).
 async fn env(personas: &[&str]) -> Env {
-    let lock = crate::test_support::ENV_MUTEX.lock().await;
+    env_held(crate::test_support::ENV_MUTEX.lock().await, personas).await
+}
+
+/// env() for a test that took ENV_MUTEX itself, because it writes the
+/// resident-epoch slot (writer_gate's slot-guard scan wants the guard bound in
+/// the test that writes).
+async fn env_held(lock: tokio::sync::MutexGuard<'static, ()>, personas: &[&str]) -> Env {
     let saved = std::env::var("QR_DATA_ROOT").ok();
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("QR_DATA_ROOT", dir.path());
@@ -355,9 +364,12 @@ fn account() -> Account {
     Account {
         user_id: USER.to_owned(),
         key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+        key_epoch: crate::auth::data_key::INITIAL_KEY_EPOCH,
     }
 }
 
+/// The instance_config row shared_055.sql created. Nothing writes it since
+/// items.id=1072 (D7: no stored marker), so it stays ''.
 async fn done_at(pool: &sqlx::SqlitePool) -> String {
     sqlx::query_scalar("SELECT value FROM instance_config WHERE key = 'quality_pass_done_at'")
         .fetch_one(pool)
@@ -365,8 +377,8 @@ async fn done_at(pool: &sqlx::SqlitePool) -> String {
         .unwrap()
 }
 
-/// Two per tick, then the rest, then the day is recorded as done and the pass
-/// is no longer owed. A hosted producer is judged by the LOCAL judge (D4), the
+/// Two per tick, then the rest, then the day is done for the account and later
+/// ticks judge nothing more. Nothing is recorded (D7). A hosted producer is judged by the LOCAL judge (D4), the
 /// judge sees the output and the rows do not, and the scores group by provider.
 #[tokio::test]
 async fn a_day_of_ticks_judges_every_output_once_then_stops() {
@@ -394,23 +406,21 @@ async fn a_day_of_ticks_judges_every_output_once_then_stops() {
         .await
         .unwrap();
     assert_eq!(second.judged, 1);
-    assert_eq!(done_at(&env.pool).await, "", "not done while it judged");
     let third = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
         .await
         .unwrap();
     assert!(third.finished && third.judged == 0);
-    assert_ne!(done_at(&env.pool).await, "");
-    assert_eq!(
-        run_tick(
-            &env.pool,
-            Some(&a),
-            &scheduler,
-            &judge,
-            now + chrono::Duration::minutes(5)
-        )
-        .await,
-        Err(Skip::NotDue)
-    );
+    let later = run_tick(
+        &env.pool,
+        Some(&a),
+        &scheduler,
+        &judge,
+        now + chrono::Duration::minutes(5),
+    )
+    .await
+    .unwrap();
+    assert!(later.finished && later.judged == 0, "{later:?}");
+    assert_eq!(done_at(&env.pool).await, "", "nothing is stored (D7)");
 
     let calls = judge.calls();
     assert_eq!(calls.len(), 3);
@@ -457,15 +467,16 @@ async fn the_daily_cap_holds() {
     let a = account();
     let now = Utc::now();
     let mut judged = 0;
+    let mut finished = false;
     for _ in 0..(DAILY_CAP / PER_TICK + 3) {
-        match run_tick(&env.pool, Some(&a), &scheduler, &judge, now).await {
-            Ok(s) => judged += s.judged,
-            Err(Skip::NotDue) => break,
-            Err(other) => panic!("{other:?}"),
-        }
+        let s = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
+            .await
+            .unwrap();
+        judged += s.judged;
+        finished = s.finished;
     }
     assert_eq!(judged, DAILY_CAP);
-    assert_ne!(done_at(&env.pool).await, "");
+    assert!(finished, "the cap ends the account's day");
 }
 
 /// D2: an output older than LOOKBACK_DAYS is never judged.
@@ -634,7 +645,7 @@ impl Judge for SplitJudge {
 }
 
 /// Two low-confidence outputs, older than a third: each is judged once, the
-/// third is reached, the day is marked done, and a new app session the next day
+/// third is reached, the day is done, and a new app session the next day
 /// still leaves the two alone.
 #[tokio::test]
 async fn a_dropped_verdict_is_persisted_and_never_retried() {
@@ -670,7 +681,6 @@ async fn a_dropped_verdict_is_persisted_and_never_retried() {
     }
     assert_eq!((judged, dropped), (1, 2));
     assert_eq!(*judge.asked.lock().unwrap(), 3, "each output judged once");
-    assert_ne!(done_at(&env.pool).await, "");
 
     // A new app session: the in-memory tally is gone, the markers are not.
     failures().lock().unwrap().clear();
@@ -682,19 +692,19 @@ async fn a_dropped_verdict_is_persisted_and_never_retried() {
     assert_eq!(*judge.asked.lock().unwrap(), 3);
 }
 
-/// Ticks until the pass is no longer owed: (scores written, verdicts dropped).
+/// Ticks until the account's day is done: (scores written, verdicts dropped).
 async fn run_the_day(env: &Env, judge: &dyn Judge, now: DateTime<Utc>) -> (u32, u32) {
     let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
     let a = account();
     let (mut judged, mut dropped) = (0, 0);
     for _ in 0..(DAILY_CAP / PER_TICK + 5) {
-        match run_tick(&env.pool, Some(&a), &scheduler, judge, now).await {
-            Ok(s) => {
-                judged += s.judged;
-                dropped += s.dropped;
-            }
-            Err(Skip::NotDue) => break,
-            Err(other) => panic!("{other:?}"),
+        let s = run_tick(&env.pool, Some(&a), &scheduler, judge, now)
+            .await
+            .unwrap();
+        judged += s.judged;
+        dropped += s.dropped;
+        if s.finished {
+            break;
         }
     }
     (judged, dropped)
@@ -716,7 +726,6 @@ async fn dropped_verdicts_count_toward_the_daily_cap() {
 
     assert_eq!(run_the_day(&env, &judge, now).await, (0, DAILY_CAP));
     assert_eq!(judge.calls().len(), DAILY_CAP as usize);
-    assert_ne!(done_at(&env.pool).await, "");
 
     let next_day = now + chrono::Duration::days(1);
     assert_eq!(run_the_day(&env, &judge, next_day).await, (0, 3));
@@ -747,11 +756,10 @@ async fn scored_and_dropped_verdicts_together_stop_at_the_daily_cap() {
     assert!(judged > 0 && dropped > 0, "a mix: {judged} {dropped}");
     assert_eq!(judged + dropped, DAILY_CAP);
     assert_eq!(*judge.asked.lock().unwrap(), DAILY_CAP);
-    assert_ne!(done_at(&env.pool).await, "");
 }
 
 /// DAILY_CAP outputs that failed twice do not fill the selection's limit: a
-/// newer output is still judged and the day is not marked done over it.
+/// newer output is still judged and the day is not done over it.
 #[tokio::test]
 async fn outputs_that_failed_twice_do_not_hide_newer_ones() {
     let env = env(&["p-1"]).await;
@@ -772,7 +780,383 @@ async fn outputs_that_failed_twice_do_not_hide_newer_ones() {
         .await
         .unwrap();
     assert_eq!((s.judged, s.finished), (1, false), "{s:?}");
-    assert_eq!(done_at(&env.pool).await, "");
+}
+
+// -- one account's day never ends another's (items.id=1072) ---------------------
+
+const USER_B: &str = "nq-user-b";
+
+/// An idle session for `user` in shared.db, as env() makes for USER.
+async fn idle_session(pool: &sqlx::SqlitePool, session_id: &str, user: &str) {
+    let ten_minutes_ago = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    sqlx::query(
+        "INSERT INTO auth_sessions (session_id, user_id, created_at, last_active_at, expires_at)
+         VALUES (?, ?, ?, ?, '2999-01-01T00:00:00Z')",
+    )
+    .bind(session_id)
+    .bind(user)
+    .bind(&ten_minutes_ago)
+    .bind(&ten_minutes_ago)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// One output of `user`'s Persona, as seed() makes for USER.
+async fn seed_one(user: &str, persona: &str, id: &str) {
+    crate::persistence::output_store::test_seed_focus_run(user, persona, KEY, "run-1", "f")
+        .await
+        .unwrap();
+    let meta = OutputCreationMetadata {
+        producing_model_id: Some("llama3.2:3b".to_owned()),
+        producing_provider_id: None,
+        producing_task_type: Some("generate".to_owned()),
+    };
+    save_output_with_metadata(
+        user,
+        persona,
+        KEY,
+        "run-1",
+        "draft",
+        "TEXT",
+        "general",
+        Some(id),
+        None,
+        &meta,
+    )
+    .await
+    .unwrap();
+}
+
+/// items.id=1072, the regression test (Duet handoff 19 task 145's t145_x1): the
+/// done-today decision is per account. Account A finishes its day; account B
+/// signs in on the same install the same day and its output is still judged.
+/// Before the fix B's tick answered NotDue: one instance-wide key said done.
+#[tokio::test]
+async fn one_accounts_finished_day_does_not_stop_another_account() {
+    let env = env(&["p-a"]).await;
+    crate::test_support::grant_persona(&env.pool, USER_B, "p-b").await;
+    idle_session(&env.pool, "s-b", USER_B).await;
+    seed_one(USER, "p-a", "o-a").await;
+    seed_one(USER_B, "p-b", "o-b").await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let now = Utc::now();
+    let a = account();
+    let b = Account {
+        user_id: USER_B.to_owned(),
+        key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+        key_epoch: crate::auth::data_key::INITIAL_KEY_EPOCH,
+    };
+
+    let first = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
+        .await
+        .unwrap();
+    assert_eq!(first.judged, 1);
+    let done = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
+        .await
+        .unwrap();
+    assert!(done.finished, "A's day is done: {done:?}");
+
+    let b_tick = run_tick(&env.pool, Some(&b), &scheduler, &judge, now).await;
+    assert_eq!(
+        b_tick.map(|s| s.judged),
+        Ok(1),
+        "account B's output is judged although account A finished its day"
+    );
+    // And B finishing does not undo A's: A still judges nothing more today.
+    let a_again = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
+        .await
+        .unwrap();
+    assert!(a_again.finished && a_again.judged == 0, "{a_again:?}");
+    assert_eq!(judge.calls().len(), 2, "one judge call per output");
+    assert_eq!(done_at(&env.pool).await, "", "nothing is stored (D7)");
+}
+
+/// An account whose store gives nothing (here: no Persona at all) is done at
+/// once, and that ends nobody else's day. Before the fix it marked the whole
+/// install done (task 145 F1).
+#[tokio::test]
+async fn an_account_with_nothing_to_judge_does_not_end_another_accounts_day() {
+    let env = env(&["p-a"]).await;
+    sqlx::query(
+        "INSERT INTO users (id, display_name, created_at) VALUES (?, 'b', '2026-01-01T00:00:00Z')",
+    )
+    .bind(USER_B)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    idle_session(&env.pool, "s-b", USER_B).await;
+    seed_one(USER, "p-a", "o-a2").await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let now = Utc::now();
+    let b = Account {
+        user_id: USER_B.to_owned(),
+        key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+        key_epoch: crate::auth::data_key::INITIAL_KEY_EPOCH,
+    };
+    let b_tick = run_tick(&env.pool, Some(&b), &scheduler, &judge, now)
+        .await
+        .unwrap();
+    assert!(b_tick.finished && b_tick.judged == 0, "{b_tick:?}");
+    let a_tick = run_tick(&env.pool, Some(&account()), &scheduler, &judge, now).await;
+    assert_eq!(a_tick.map(|s| s.judged), Ok(1));
+}
+
+// -- the account must still be resident at the write (items.id=1072) ------------
+
+/// What a sign-in leaves behind for the store openers: the account's key epoch
+/// in <root>/instance/shared.db, where epoch_guard::ensure_current reads it.
+async fn record_key_epoch(user: &str, epoch: i64) {
+    use sqlx::ConnectOptions;
+    let path = crate::providers::utils::db_path_shared();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS user_key_wrappers (user_id TEXT PRIMARY KEY, key_epoch INTEGER NOT NULL)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO user_key_wrappers (user_id, key_epoch) VALUES (?, ?)")
+        .bind(user)
+        .bind(epoch)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+/// A real KeyRegistry holding USER's key ([4; 32], KEY) at the initial epoch.
+async fn registry_with_user() -> std::sync::Arc<crate::auth::registry::KeyRegistry> {
+    let registry = std::sync::Arc::new(crate::auth::registry::KeyRegistry::default());
+    registry
+        .replace(crate::auth::registry::UnlockedKey {
+            user_id: USER.to_owned(),
+            data_key: [4; crate::auth::kdf::MASTER_KEY_LEN],
+            key_epoch: crate::auth::data_key::INITIAL_KEY_EPOCH,
+            sharing_private_key: [0; 32],
+            unlocked_at: "2026-12-21T00:00:00Z".to_owned(),
+        })
+        .await;
+    registry
+}
+
+async fn scores_in(persona: &str) -> i64 {
+    let mut conn = quality_score_store::open(USER, persona, KEY).await.unwrap();
+    sqlx::query_scalar("SELECT COUNT(*) FROM model_quality_scores")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+}
+
+/// The control: signed in for real (the registry and the resident slot, as
+/// finish_login leaves them), the tick judges and writes as before.
+#[tokio::test]
+async fn a_resident_account_is_judged_and_written() {
+    let serial = crate::test_support::ENV_MUTEX.lock().await;
+    let env = env_held(serial, &["p-1"]).await;
+    record_key_epoch(USER, 1).await;
+    crate::auth::epoch_guard::set_resident(USER, crate::auth::data_key::INITIAL_KEY_EPOCH);
+    let registry = registry_with_user().await;
+    seed("p-1", &[("res-1", "llama3.2:3b", None)]).await;
+    let account = resident_account(&registry).await.unwrap();
+    assert_eq!(account.key_hex.as_str(), KEY);
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let s = run_tick(&env.pool, Some(&account), &scheduler, &judge, Utc::now()).await;
+    assert_eq!(s.map(|s| s.judged), Ok(1));
+    assert_eq!(scores_in("p-1").await, 1);
+}
+
+/// Signs the account out during the judge call, the way a sign-out or an idle
+/// lock does: KeyRegistry::clear(), which also empties the resident slot.
+struct SignOutJudge {
+    registry: std::sync::Arc<crate::auth::registry::KeyRegistry>,
+    asked: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl Judge for SignOutJudge {
+    async fn judge(&self, _model: &str, _prompt: &str) -> Result<String, String> {
+        *self.asked.lock().unwrap() += 1;
+        self.registry.clear().await;
+        Ok(r#"{"score":4,"confidence":0.9}"#.to_owned())
+    }
+}
+
+/// task 145 F2 (t145_x3, which showed the write happening): a sign-out during
+/// the judge call drops the verdict, writes nothing and ends the tick, so the
+/// second output owed this tick gets no judge call.
+#[tokio::test]
+async fn a_sign_out_during_the_judge_call_writes_nothing() {
+    let serial = crate::test_support::ENV_MUTEX.lock().await;
+    let env = env_held(serial, &["p-1"]).await;
+    record_key_epoch(USER, 1).await;
+    crate::auth::epoch_guard::set_resident(USER, crate::auth::data_key::INITIAL_KEY_EPOCH);
+    let registry = registry_with_user().await;
+    seed(
+        "p-1",
+        &[("so-1", "llama3.2:3b", None), ("so-2", "llama3.2:3b", None)],
+    )
+    .await;
+    let account = resident_account(&registry).await.unwrap();
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = SignOutJudge {
+        registry: registry.clone(),
+        asked: Mutex::new(0),
+    };
+    let s = run_tick(&env.pool, Some(&account), &scheduler, &judge, Utc::now()).await;
+    assert_eq!(s.map(|s| (s.judged, s.dropped)), Ok((0, 0)));
+    assert_eq!(
+        *judge.asked.lock().unwrap(),
+        1,
+        "the tick ended at the sign-out"
+    );
+    assert_eq!(crate::auth::epoch_guard::resident_epoch(USER), None);
+    assert_eq!(
+        scores_in("p-1").await,
+        0,
+        "nothing was written after the sign-out"
+    );
+}
+
+/// A copy of the key from another epoch than the one resident now (the
+/// registry changed between reading the account and the tick) is not used.
+#[tokio::test]
+async fn a_key_from_another_epoch_than_the_resident_one_is_not_used() {
+    let serial = crate::test_support::ENV_MUTEX.lock().await;
+    let env = env_held(serial, &["p-1"]).await;
+    seed("p-1", &[("ep-1", "llama3.2:3b", None)]).await;
+    record_key_epoch(USER, 2).await;
+    crate::auth::epoch_guard::set_resident(USER, 2);
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now()).await;
+    assert_eq!(s, Err(Skip::NoKey));
+    assert!(judge.calls().is_empty());
+}
+
+// -- the leases, each held where it must be (items.id=1072, task 145 F4) --------
+
+/// Starts a key change (a drain of the writer gate) during the judge call.
+struct DrainingJudge {
+    guard: Mutex<Option<crate::auth::writer_gate::DrainGuard>>,
+}
+
+#[async_trait::async_trait]
+impl Judge for DrainingJudge {
+    async fn judge(&self, _model: &str, _prompt: &str) -> Result<String, String> {
+        *self.guard.lock().unwrap() = Some(crate::auth::writer_gate::begin_drain(USER).unwrap());
+        Ok(r#"{"score":4,"confidence":0.9}"#.to_owned())
+    }
+}
+
+/// The WRITE lease (task 145's t145_x2, mutation N01): a key change that
+/// begins during the judge call refuses the write, and nothing is written.
+#[tokio::test]
+async fn a_key_change_that_starts_during_the_call_refuses_the_write() {
+    let env = env(&["p-1"]).await;
+    seed("p-1", &[("wl-1", "llama3.2:3b", None)]).await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = DrainingJudge {
+        guard: Mutex::new(None),
+    };
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now()).await;
+    drop(judge.guard.lock().unwrap().take());
+    assert_eq!(s.map(|s| (s.judged, s.dropped)), Ok((0, 0)));
+    assert_eq!(
+        scores_in("p-1").await,
+        0,
+        "nothing written after the key change began"
+    );
+}
+
+/// Starts a chat reply (a visible lease) during the judge call and keeps it.
+struct ReplyStartsJudge {
+    reply: Mutex<Option<crate::auth::writer_gate::WriterLease>>,
+    asked: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl Judge for ReplyStartsJudge {
+    async fn judge(&self, _model: &str, _prompt: &str) -> Result<String, String> {
+        *self.asked.lock().unwrap() += 1;
+        let mut reply = self.reply.lock().unwrap();
+        if reply.is_none() {
+            *reply = Some(
+                crate::auth::writer_gate::acquire(USER, crate::auth::writer_gate::Kind::Reply)
+                    .unwrap(),
+            );
+        }
+        Ok(r#"{"score":4,"confidence":0.9}"#.to_owned())
+    }
+}
+
+/// The IN-LOOP gate check (mutation N02): the user's reply that starts during
+/// the first judge call stops the tick before the second call. The first
+/// verdict is still written: a reply lease does not refuse a Sweep lease.
+#[tokio::test]
+async fn a_reply_that_starts_during_the_call_stops_the_next_judge_call() {
+    let env = env(&["p-1"]).await;
+    seed(
+        "p-1",
+        &[("lg-1", "llama3.2:3b", None), ("lg-2", "llama3.2:3b", None)],
+    )
+    .await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = ReplyStartsJudge {
+        reply: Mutex::new(None),
+        asked: Mutex::new(0),
+    };
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now()).await;
+    drop(judge.reply.lock().unwrap().take());
+    assert_eq!(s.map(|s| s.judged), Ok(1));
+    assert_eq!(*judge.asked.lock().unwrap(), 1, "no second judge call");
+    assert_eq!(scores_in("p-1").await, 1);
+}
+
+/// The READ lease (mutation N14): while the tick reads the account's stores a
+/// Sweep lease is live, so a key change cannot start under the reads. A task
+/// beside the tick looks at the gate each time the tick waits on SQLite. With
+/// nothing to judge, the read is the only lease the tick takes.
+#[tokio::test]
+async fn the_reads_run_under_a_sweep_lease() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = env(&["p-1", "p-2"]).await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let seen = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (seen, stop) = (seen.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                if crate::auth::writer_gate::counts(USER).sweeps > 0 {
+                    seen.store(true, Ordering::SeqCst);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now()).await;
+    stop.store(true, Ordering::SeqCst);
+    watcher.await.unwrap();
+    assert!(s.is_ok_and(|s| s.finished));
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "no Sweep lease was live while the tick read the stores"
+    );
+    assert_eq!(
+        crate::auth::writer_gate::counts(USER).sweeps,
+        0,
+        "and none after"
+    );
 }
 
 // -- what the pass must never do (source scans) --------------------------------
