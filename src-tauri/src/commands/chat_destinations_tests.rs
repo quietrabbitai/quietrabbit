@@ -184,6 +184,8 @@ struct Rig {
     pool: sqlx::SqlitePool,
     provider: String,
     model: String,
+    /// Where the rig put shared.db, read right after QR_DATA_ROOT was set.
+    db_path: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -196,6 +198,7 @@ where
     let saved = std::env::var("QR_DATA_ROOT").ok();
     let dir = tempfile::tempdir().expect("tempdir");
     std::env::set_var("QR_DATA_ROOT", dir.path());
+    let db_path = crate::providers::utils::db_path_shared();
     crate::persistence::migrations::migrate_shared_db()
         .await
         .expect("migrate shared.db");
@@ -230,6 +233,7 @@ where
         pool,
         provider,
         model,
+        db_path,
         _dir: dir,
     })
     .await;
@@ -240,6 +244,58 @@ where
 }
 
 impl Rig {
+    /// items.id=742 (flake hunt): what a failed query leaves to look at. The
+    /// rider test failed in CI with SQLITE_CANTOPEN (code 14, no detail) on a
+    /// connection the pool opened late. This prints the state that tells a
+    /// missing directory from a changed QR_DATA_ROOT from a descriptor limit:
+    /// the rig's own tempdir beside the env var and the path the process now
+    /// resolves, whether shared.db and its parent exist, the directory
+    /// listings, the pool's size and idle count, and the open-descriptor
+    /// count. Read-only; it changes nothing.
+    fn context(&self, err: &dyn std::fmt::Debug) -> String {
+        fn ls(p: &std::path::Path) -> String {
+            match std::fs::read_dir(p) {
+                Ok(d) => {
+                    let mut names: Vec<String> = d
+                        .map(|e| match e {
+                            Ok(e) => e.file_name().to_string_lossy().into_owned(),
+                            Err(e) => format!("<{e}>"),
+                        })
+                        .collect();
+                    names.sort();
+                    format!("{names:?}")
+                }
+                Err(e) => format!("unreadable: {e}"),
+            }
+        }
+        let rig_dir = self._dir.path();
+        let parent = self.db_path.parent().unwrap_or(rig_dir);
+        let fds = std::fs::read_dir("/proc/self/fd")
+            .map(|d| d.count().to_string())
+            .unwrap_or_else(|e| format!("unavailable: {e}"));
+        let env_root = std::env::var("QR_DATA_ROOT");
+        let resolved_now = crate::providers::utils::db_path_shared();
+        format!(
+            "rig diagnostic: {err:?}\n  rig tempdir: {rig_dir:?} exists={} ls={}\n  \
+             QR_DATA_ROOT now: {env_root:?} (same as rig tempdir: {})\n  \
+             db path at rig start: {:?} exists={}\n  \
+             db path resolved now: {resolved_now:?} (same as at start: {})\n  \
+             parent {parent:?} exists={} ls={}\n  \
+             pool size={} idle={} open descriptors={fds} thread={:?}",
+            rig_dir.exists(),
+            ls(rig_dir),
+            env_root.as_deref().map(std::path::Path::new) == Ok(rig_dir),
+            self.db_path,
+            self.db_path.exists(),
+            resolved_now == self.db_path,
+            parent.exists(),
+            ls(parent),
+            self.pool.size(),
+            self.pool.num_idle(),
+            std::thread::current().name(),
+        )
+    }
+
     async fn list(&self, privacy_filter: bool) -> Vec<ChatDestination> {
         list_destinations_inner(
             &self.pool,
@@ -251,7 +307,7 @@ impl Rig {
             Utc::now(),
         )
         .await
-        .expect("listing")
+        .unwrap_or_else(|e| panic!("{}", self.context(&e)))
     }
 
     async fn api(&self, privacy_filter: bool) -> ChatDestination {
@@ -589,7 +645,7 @@ async fn the_web_rule_is_the_rail_rule_and_active() {
     with_rig(|rig| async move {
         let all = provider_store::list_active_providers(&rig.pool)
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{}", rig.context(&e)));
         assert!(all
             .iter()
             .any(crate::commands::cloud_chat_pane::is_rail_visible));
