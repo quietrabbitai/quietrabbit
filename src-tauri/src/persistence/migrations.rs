@@ -1989,29 +1989,57 @@ async fn run_pending(
     // every subsequent open — see integrity_check_decision's own doc
     // comment for why this doesn't weaken corruption detection.
     if let Some(full_check) = integrity_check_decision(db_path, applied) {
-        let pragma = if full_check {
-            "PRAGMA integrity_check"
-        } else {
-            "PRAGMA quick_check"
-        };
-        let check: Option<(String,)> = sqlx::query_as(pragma).fetch_optional(&mut *conn).await?;
-        let ok = matches!(check, Some((ref s,)) if s == "ok");
+        let ok = consistency_check(conn, full_check, prefix).await;
         if let Some(path) = db_path {
             record_integrity_result(path, ok);
         }
-
         if !ok {
-            return Err(MigrationError::Failed {
-                db_path: prefix.to_owned(),
-                plain_language: "Quiet Rabbit found a problem with its database. \
-                    Your data may need attention."
-                    .to_owned(),
-                diagnostic: None,
-            });
+            return Err(damaged_file(prefix));
         }
     }
 
     Ok(applied)
+}
+
+/// items.id=1067: the one home of the consistency check, for the trailing check
+/// above and the pre-check before a new version (run_pending). `full` runs
+/// PRAGMA integrity_check, otherwise PRAGMA quick_check. True only when the
+/// pragma answers `ok`.
+///
+/// D3 (Jason, 2026-12-19): an error the pragma RAISES (SQLITE_CORRUPT or
+/// SQLITE_NOTADB on a badly damaged file) counts as a failed check, like one
+/// that reports rows. Before this it left through `?` as MigrationError::Sqlx,
+/// so the user saw SQLite's own text and the file was not recorded as failed.
+/// The raised text goes to the log only.
+async fn consistency_check(conn: &mut SqliteConnection, full: bool, prefix: &str) -> bool {
+    let pragma = if full {
+        "PRAGMA integrity_check"
+    } else {
+        "PRAGMA quick_check"
+    };
+    match sqlx::query_as::<_, (String,)>(pragma)
+        .fetch_optional(&mut *conn)
+        .await
+    {
+        Ok(Some((answer,))) => answer == "ok",
+        Ok(None) => false,
+        Err(e) => {
+            log::warn!("migrations: {prefix}: {pragma} raised an error: {e}");
+            false
+        }
+    }
+}
+
+/// What a failed consistency check returns, the pre-check's and the trailing
+/// check's alike, so callers handle both one way.
+fn damaged_file(prefix: &str) -> MigrationError {
+    MigrationError::Failed {
+        db_path: prefix.to_owned(),
+        plain_language: "Quiet Rabbit found a problem with its database. \
+            Your data may need attention."
+            .to_owned(),
+        diagnostic: None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8065,5 +8093,41 @@ mod tests {
         );
         assert!(table_exists(&mut verify, "added").await);
         assert_eq!(migration_lock_row(&mut verify).await, (None, None));
+    }
+
+    /// items.id=1067 D3: a consistency check whose pragma RAISES an error is a
+    /// failed check, not an error of its own. Here the error is SQLITE_NOTADB
+    /// from a connection keyed with the wrong key, the plainest way to make the
+    /// pragma raise; the trailing check used to pass such an error up with `?`
+    /// as MigrationError::Sqlx (SQLite's own text, the file not recorded).
+    #[tokio::test]
+    async fn i1067_a_check_that_raises_an_error_is_a_failed_check() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("raised.db");
+        let mut conn = open_keyed_scratch(&db).await;
+        exec_all(&mut conn, &["CREATE TABLE t (x INTEGER)"]).await;
+        conn.close().await.unwrap();
+        let wrong = "1".repeat(64);
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&db)
+            .pragma("key", format!("\"x'{wrong}'\""))
+            .connect()
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("PRAGMA quick_check")
+                .fetch_optional(&mut conn)
+                .await
+                .is_err(),
+            "the pragma itself raises on this connection"
+        );
+        assert!(!consistency_check(&mut conn, false, "fake").await);
+        assert!(!consistency_check(&mut conn, true, "fake").await);
+        assert!(matches!(
+            damaged_file("fake"),
+            MigrationError::Failed { diagnostic: None, ref plain_language, .. }
+                if plain_language.contains("found a problem")
+        ));
     }
 }
