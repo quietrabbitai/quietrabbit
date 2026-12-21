@@ -50,9 +50,12 @@
 // the scheduler's inference slot at background priority. The slot is waited for
 // SLOT_WAIT at most: a user's call holding it ends the tick.
 //
-// FAILURES. A judgement that does not parse, is out of range or below the drop
-// confidence writes nothing. An output that failed twice is passed over for the
-// rest of the app session (in memory only).
+// FAILURES. A judgement that does not parse or is out of range writes nothing. An
+// output that failed twice is passed over for the rest of the app session (in
+// memory only), before the DAILY_CAP limit of the selection.
+// DROPS. A verdict below the drop confidence writes no score. It is persisted as a
+// marker (nightly_judge_drops, outputs_021.sql) and the output is never judged
+// again.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -295,11 +298,15 @@ fn failures() -> &'static Mutex<HashMap<String, u8>> {
     F.get_or_init(Default::default)
 }
 
-fn failed_twice(output_id: &str) -> bool {
+/// The outputs passed over for the rest of this app session.
+fn failed_twice() -> Vec<String> {
     failures()
         .lock()
-        .map(|m| m.get(output_id).copied().unwrap_or(0) >= 2)
-        .unwrap_or(true)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(_, n)| **n >= 2)
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 fn record_failure(output_id: &str) {
@@ -455,6 +462,7 @@ pub async fn run_tick(
     let mut judged_today: u32 = 0;
     let mut queue: Vec<(String, UnjudgedOutput)> = Vec::new();
     let mut unattributed: u64 = 0;
+    let passed_over = failed_twice();
     {
         let _lease = crate::auth::writer_gate::acquire(user, crate::auth::writer_gate::Kind::Sweep)
             .map_err(|_| Skip::GateBusy)?;
@@ -467,15 +475,18 @@ pub async fn run_tick(
             unattributed += quality_score_store::count_unattributed(&mut conn, &since)
                 .await
                 .unwrap_or(0);
-            if let Ok(found) =
-                quality_score_store::list_unjudged_attributed_outputs(&mut conn, &since, DAILY_CAP)
-                    .await
+            if let Ok(found) = quality_score_store::list_unjudged_attributed_outputs(
+                &mut conn,
+                &since,
+                DAILY_CAP,
+                &passed_over,
+            )
+            .await
             {
                 queue.extend(found.into_iter().map(|o| (persona.clone(), o)));
             }
         }
     }
-    queue.retain(|(_, o)| !failed_twice(&o.output_id));
     let mut summary = TickSummary::default();
     let remaining = DAILY_CAP.saturating_sub(judged_today);
     if remaining == 0 || queue.is_empty() {
@@ -516,39 +527,52 @@ pub async fn run_tick(
             };
             judge.judge(&judge_model, &prompt).await
         };
-        let row = answer.ok().and_then(|a| parse_verdict(&a)).map(|v| {
-            score_row(
-                &output,
-                &v,
-                &judge_model,
-                self_assessed,
-                truncated,
-                &now.to_rfc3339(),
-            )
-        });
-        match row {
-            None => {
-                record_failure(&output.output_id);
-                summary.failed += 1;
+        let Some(verdict) = answer.ok().and_then(|a| parse_verdict(&a)) else {
+            record_failure(&output.output_id);
+            summary.failed += 1;
+            continue;
+        };
+        let recorded_at = now.to_rfc3339();
+        let row = score_row(
+            &output,
+            &verdict,
+            &judge_model,
+            self_assessed,
+            truncated,
+            &recorded_at,
+        );
+        // Written under a lease of its own, taken only now: a key change that
+        // began during the call refuses it and nothing is written.
+        let Ok(_lease) =
+            crate::auth::writer_gate::acquire(user, crate::auth::writer_gate::Kind::Sweep)
+        else {
+            break;
+        };
+        let mut conn = match quality_score_store::open(user, &persona, &account.key_hex).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                log::warn!("nightly_quality: outputs.db not opened: {e}");
+                continue;
             }
-            Some(None) => summary.dropped += 1,
-            Some(Some(score)) => {
-                // Written under a lease of its own, taken only now: a key change
-                // that began during the call refuses it and nothing is written.
-                let Ok(_lease) =
-                    crate::auth::writer_gate::acquire(user, crate::auth::writer_gate::Kind::Sweep)
-                else {
-                    break;
-                };
-                match quality_score_store::open(user, &persona, &account.key_hex).await {
-                    Ok(mut conn) => {
-                        match quality_score_store::insert_nightly_score(&mut conn, &score).await {
-                            Ok(true) => summary.judged += 1,
-                            Ok(false) => {}
-                            Err(e) => log::warn!("nightly_quality: a score was not saved: {e}"),
-                        }
-                    }
-                    Err(e) => log::warn!("nightly_quality: outputs.db not opened: {e}"),
+        };
+        match row {
+            None => match quality_score_store::insert_drop(
+                &mut conn,
+                &output.output_id,
+                &judge_model,
+                verdict.confidence,
+                &recorded_at,
+            )
+            .await
+            {
+                Ok(()) => summary.dropped += 1,
+                Err(e) => log::warn!("nightly_quality: a drop was not saved: {e}"),
+            },
+            Some(score) => {
+                match quality_score_store::insert_nightly_score(&mut conn, &score).await {
+                    Ok(true) => summary.judged += 1,
+                    Ok(false) => {}
+                    Err(e) => log::warn!("nightly_quality: a score was not saved: {e}"),
                 }
             }
         }

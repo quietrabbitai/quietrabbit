@@ -617,6 +617,96 @@ async fn a_tick_does_nothing_unless_every_condition_holds() {
     assert_eq!(n, 0);
 }
 
+// -- dropped verdicts and passed-over outputs ----------------------------------
+
+/// Unsure (below the floor) about any output whose text says UNSURE.
+struct SplitJudge {
+    asked: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl Judge for SplitJudge {
+    async fn judge(&self, _model: &str, prompt: &str) -> Result<String, String> {
+        *self.asked.lock().unwrap() += 1;
+        let confidence = if prompt.contains("UNSURE") { 0.5 } else { 0.9 };
+        Ok(format!(r#"{{"score":3,"confidence":{confidence}}}"#))
+    }
+}
+
+/// Two low-confidence outputs, older than a third: each is judged once, the
+/// third is reached, the day is marked done, and a new app session the next day
+/// still leaves the two alone.
+#[tokio::test]
+async fn a_dropped_verdict_is_persisted_and_never_retried() {
+    let env = env(&["p-1"]).await;
+    seed(
+        "p-1",
+        &[
+            ("drop-1", "llama3.2:3b", None),
+            ("drop-2", "llama3.2:3b", None),
+            ("drop-3", "llama3.2:3b", None),
+        ],
+    )
+    .await;
+    {
+        let mut conn = quality_score_store::open(USER, "p-1", KEY).await.unwrap();
+        sqlx::query("UPDATE outputs SET content = 'UNSURE' WHERE id IN ('drop-1', 'drop-2')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = SplitJudge {
+        asked: Mutex::new(0),
+    };
+    let a = account();
+    let now = Utc::now();
+    let (mut judged, mut dropped) = (0, 0);
+    for _ in 0..10 {
+        if let Ok(s) = run_tick(&env.pool, Some(&a), &scheduler, &judge, now).await {
+            judged += s.judged;
+            dropped += s.dropped;
+        }
+    }
+    assert_eq!((judged, dropped), (1, 2));
+    assert_eq!(*judge.asked.lock().unwrap(), 3, "each output judged once");
+    assert_ne!(done_at(&env.pool).await, "");
+
+    // A new app session: the in-memory tally is gone, the markers are not.
+    failures().lock().unwrap().clear();
+    let next_day = now + chrono::Duration::days(1);
+    let s = run_tick(&env.pool, Some(&a), &scheduler, &judge, next_day)
+        .await
+        .unwrap();
+    assert!(s.finished, "nothing is left to judge: {s:?}");
+    assert_eq!(*judge.asked.lock().unwrap(), 3);
+}
+
+/// DAILY_CAP outputs that failed twice do not fill the selection's limit: a
+/// newer output is still judged and the day is not marked done over it.
+#[tokio::test]
+async fn outputs_that_failed_twice_do_not_hide_newer_ones() {
+    let env = env(&["p-1"]).await;
+    let mut ids: Vec<String> = (0..DAILY_CAP).map(|i| format!("hid-{i:02}")).collect();
+    for id in &ids {
+        record_failure(id);
+        record_failure(id);
+    }
+    ids.push("hid-newer".to_owned());
+    let rows: Vec<(&str, &str, Option<&str>)> = ids
+        .iter()
+        .map(|i| (i.as_str(), "llama3.2:3b", None))
+        .collect();
+    seed("p-1", &rows).await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!((s.judged, s.finished), (1, false), "{s:?}");
+    assert_eq!(done_at(&env.pool).await, "");
+}
+
 // -- what the pass must never do (source scans) --------------------------------
 
 fn production(src: &str) -> &str {

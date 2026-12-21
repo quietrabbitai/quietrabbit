@@ -7,8 +7,8 @@
 // READS. The outputs a pass may judge: saved by Quiet Rabbit (source
 // 'qr_generated'), not deleted, not archived, with content, from a run that
 // completed and was not marked invalid, newer than the lookback start, that name
-// the model and task type that made them (items.id=592, outputs.extra_metadata)
-// and that no nightly score names yet. An output from before items.id=592 has no
+// the model and task type that made them (items.id=592, outputs.extra_metadata),
+// that no nightly score names yet and that have no drop marker. An output from before items.id=592 has no
 // producer keys and is never returned; only their count is (for one log line).
 //
 // WRITES. One model_quality_scores row per judged output, signal_validity
@@ -18,6 +18,10 @@
 // in extra_metadata and is part of the key scores are grouped by
 // (score_groups), because one hosted model id can exist at two providers
 // (task125 F4).
+//
+// DROPS. A verdict below the confidence floor is not a score: it leaves a row in
+// nightly_judge_drops (outputs_021.sql: output id, judge, confidence, time) so
+// the output is never selected again.
 //
 // NOT READ FOR ROUTING. Nothing in the app reads these rows to choose a model,
 // and they are never copied into shared.db's model_capabilities (Jason's
@@ -57,11 +61,14 @@ const SELECTABLE: &str = "o.source = 'qr_generated'
        AND o.created_at > ?";
 
 /// Up to `limit` outputs to judge, oldest first, created after `since`.
+/// `passed_over` ids are left out BEFORE the limit, so they never fill it.
 pub async fn list_unjudged_attributed_outputs(
     conn: &mut SqliteConnection,
     since: &str,
     limit: u32,
+    passed_over: &[String],
 ) -> Result<Vec<UnjudgedOutput>, OutputStoreError> {
+    let passed_over = serde_json::json!(passed_over).to_string();
     let rows = sqlx::query(&format!(
         "SELECT o.id, o.focus_run_id, o.content, r.user_input,
                 json_extract(o.extra_metadata, '$.{PRODUCING_MODEL_ID_KEY}') AS model_id,
@@ -74,10 +81,13 @@ pub async fn list_unjudged_attributed_outputs(
            AND NOT EXISTS (SELECT 1 FROM model_quality_scores q
                            WHERE json_extract(q.extra_metadata, '$.output_id') = o.id
                              AND json_extract(q.extra_metadata, '$.source') = '{NIGHTLY_SOURCE}')
+           AND NOT EXISTS (SELECT 1 FROM nightly_judge_drops d WHERE d.output_id = o.id)
+           AND o.id NOT IN (SELECT value FROM json_each(?))
          ORDER BY o.created_at, o.id
          LIMIT ?"
     ))
     .bind(since)
+    .bind(passed_over)
     .bind(i64::from(limit))
     .fetch_all(&mut *conn)
     .await?;
@@ -184,6 +194,29 @@ pub async fn insert_nightly_score(
     .await?
     .rows_affected();
     Ok(inserted == 1)
+}
+
+/// Mark an output whose verdict was dropped, so it is never judged again. Not a
+/// score: ids and numbers only, in its own table.
+pub async fn insert_drop(
+    conn: &mut SqliteConnection,
+    output_id: &str,
+    judge_model: &str,
+    confidence: f64,
+    recorded_at: &str,
+) -> Result<(), OutputStoreError> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO nightly_judge_drops
+             (output_id, judge_model, confidence, recorded_at)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(output_id)
+    .bind(judge_model)
+    .bind(confidence)
+    .bind(recorded_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// The nightly scores of one Persona grouped by who produced them: provider
@@ -382,7 +415,7 @@ mod tests {
             .await
             .unwrap();
 
-        let got = list_unjudged_attributed_outputs(&mut c, SINCE, 20)
+        let got = list_unjudged_attributed_outputs(&mut c, SINCE, 20, &[])
             .await
             .unwrap();
         let ids: Vec<&str> = got.iter().map(|o| o.output_id.as_str()).collect();
@@ -392,14 +425,14 @@ mod tests {
         assert_eq!(count_unattributed(&mut c, SINCE).await.unwrap(), 1);
         // The cap and the lookback start hold.
         assert_eq!(
-            list_unjudged_attributed_outputs(&mut c, SINCE, 1)
+            list_unjudged_attributed_outputs(&mut c, SINCE, 1, &[])
                 .await
                 .unwrap()
                 .len(),
             1
         );
         assert!(
-            list_unjudged_attributed_outputs(&mut c, "2999-01-01T00:00:00Z", 20)
+            list_unjudged_attributed_outputs(&mut c, "2999-01-01T00:00:00Z", 20, &[])
                 .await
                 .unwrap()
                 .is_empty()
@@ -419,7 +452,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(list_unjudged_attributed_outputs(&mut c, SINCE, 20)
+        assert!(list_unjudged_attributed_outputs(&mut c, SINCE, 20, &[])
             .await
             .unwrap()
             .is_empty());
@@ -510,5 +543,50 @@ mod tests {
                 (Some("provider-b"), 1, 0.0)
             ]
         );
+    }
+
+    /// A dropped verdict's marker takes its output out of the selection, is not
+    /// a score, holds no text, and goes with its output.
+    #[tokio::test]
+    async fn a_dropped_output_is_never_selected_again_and_is_not_a_score() {
+        let _r = root().await;
+        run("run-ok", "complete").await;
+        output("o-1", "run-ok", Some(("llama3.1:8b", None))).await;
+        output("o-2", "run-ok", Some(("llama3.1:8b", None))).await;
+        let mut c = open(USER, PERSONA, KEY).await.unwrap();
+        for _ in 0..2 {
+            insert_drop(&mut c, "o-1", "llama3.1:8b", 0.5, "2026-12-21T03:00:00Z")
+                .await
+                .unwrap();
+        }
+        let got = list_unjudged_attributed_outputs(&mut c, SINCE, 20, &[])
+            .await
+            .unwrap();
+        let ids: Vec<&str> = got.iter().map(|o| o.output_id.as_str()).collect();
+        assert_eq!(ids, ["o-2"]);
+        assert!(score_groups(&mut c).await.unwrap().is_empty());
+        let scores: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_quality_scores")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(scores, 0);
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('nightly_judge_drops')")
+                .fetch_all(&mut c)
+                .await
+                .unwrap();
+        assert_eq!(
+            columns,
+            ["output_id", "judge_model", "confidence", "recorded_at"]
+        );
+        sqlx::query("DELETE FROM outputs WHERE id = 'o-1'")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nightly_judge_drops")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the marker goes with its output");
     }
 }
