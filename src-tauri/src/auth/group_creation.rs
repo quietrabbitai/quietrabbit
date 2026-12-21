@@ -1124,4 +1124,111 @@ mod tests {
         .unwrap();
         assert_eq!(i1071_queued(pool, &m[0]).await, vec![2]);
     }
+
+    async fn i1071_apply(pool: &sqlx::SqlitePool, member: &Member) -> Result<(), String> {
+        let (private, _) = sharing_keypair::derive_sharing_keypair(
+            &[member.fill; kdf::MASTER_KEY_LEN],
+            &member.user,
+            1,
+        );
+        crate::auth::group_membership::apply_pending_rotations(
+            pool,
+            &member.persona,
+            &member.groups,
+            &private,
+            &member.keys.personal_key_hex().await.unwrap(),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    async fn i1071_key(member: &Member, group_id: &str) -> String {
+        member
+            .groups
+            .key_hex_for(&member.persona, group_id)
+            .await
+            .unwrap()
+            .to_string()
+    }
+
+    /// The wedge: Grace misses a key change and nobody is left to remove who
+    /// would bring her up. The admin's re-key does, and marks nobody removed.
+    #[tokio::test]
+    async fn a_re_key_brings_up_a_member_that_missed_a_generation() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77), ("Heidi", 0x78)]).await;
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[2],
+            crate::auth::group_membership::DepartureReason::Removed,
+        )
+        .await
+        .unwrap();
+        // Grace's envelope is lost.
+        sqlx::query("DELETE FROM pending_group_key_rotations WHERE recipient_persona_id = ?")
+            .bind(&m[1].persona)
+            .execute(pool)
+            .await
+            .unwrap();
+        i1071_apply(pool, &m[0]).await.unwrap();
+        let graces_old = i1071_key(&m[1], &group_id).await;
+        assert_ne!(graces_old, i1071_key(&m[0], &group_id).await);
+
+        crate::auth::group_membership::rekey_group(
+            pool,
+            &group_id,
+            &m[0].persona,
+            "Frank",
+            &m[0].groups,
+            &m[0].keys,
+        )
+        .await
+        .unwrap();
+        assert_eq!(i1071_queued(pool, &m[0]).await, vec![2, 3]);
+        assert_eq!(i1071_queued(pool, &m[1]).await, vec![3]);
+        assert_eq!(i1071_queued(pool, &m[2]).await, Vec::<u64>::new());
+        i1071_apply(pool, &m[0]).await.unwrap();
+        i1071_apply(pool, &m[1]).await.unwrap();
+
+        let current = i1071_key(&m[0], &group_id).await;
+        assert_eq!(i1071_key(&m[1], &group_id).await, current);
+        assert_ne!(current, graces_old);
+        let mut conn =
+            crate::persistence::group_store::open_group_db(&m[1].persona, &group_id, &current)
+                .await
+                .expect("Grace's group.db is under the new key");
+        let removed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM group_members WHERE status = 'removed'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(removed, 0, "the re-key names nobody");
+    }
+
+    #[tokio::test]
+    async fn a_member_who_is_not_the_admin_cannot_re_key() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        let refused = crate::auth::group_membership::rekey_group(
+            pool,
+            &group_id,
+            &m[1].persona,
+            "Grace",
+            &m[1].groups,
+            &m[1].keys,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::auth::group_membership::GroupMembershipError::NotAuthorized(_, _))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(i1071_queued(pool, &m[0]).await, Vec::<u64>::new());
+    }
 }

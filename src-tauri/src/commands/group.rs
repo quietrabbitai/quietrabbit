@@ -15,7 +15,7 @@
 // unlocked, only on the account being unlocked.
 //
 // Group 16 — Group membership (items.id=288, group.db 266f).
-// Commands: remove_group_member.
+// Commands: remove_group_member, rekey_group.
 //
 // Ships ahead of frontend too, same precedent as Group 15 above -- but for
 // a sharper reason than "that's what we did last time": document CRUD
@@ -172,6 +172,37 @@ pub async fn remove_group_member(
         &acting_persona_id,
         &departing_persona_id,
         reason,
+        &sender_label,
+        &group_key_registry,
+        &key_registry,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Give every remaining member of a group a new key without removing anyone
+/// (items.id=1071): brings up a member that missed a key change. Admin only,
+/// as the acting Persona's own group.db has it pinned. `acting_persona_id`
+/// must belong to the logged-in account. Each member takes the key on its next
+/// poll. No screen calls it yet (items.id=407).
+#[tauri::command]
+#[specta::specta]
+pub async fn rekey_group(
+    group_id: String,
+    acting_persona_id: String,
+    sender_label: String,
+    group_key_registry: State<'_, GroupKeyRegistry>,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &acting_persona_id)
+        .await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    group_membership::rekey_group(
+        &pool,
+        &group_id,
+        &acting_persona_id,
         &sender_label,
         &group_key_registry,
         &key_registry,

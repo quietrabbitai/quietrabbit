@@ -165,6 +165,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::group::get_group_sync_folder,
         // Group 16 -- Group membership (items.id=288, group.db 266f)
         commands::group::remove_group_member,
+        commands::group::rekey_group,
         // Group 24 -- Member list and fingerprint check (items.id=659 step 8)
         commands::group::list_group_members,
         commands::group::set_group_member_verified,

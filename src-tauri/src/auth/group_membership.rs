@@ -392,7 +392,7 @@ pub async fn remove_member(
         pool,
         group_id,
         acting_persona_id,
-        departing_persona_id,
+        Some(departing_persona_id),
         reason,
         group_key_registry,
         key_registry,
@@ -429,13 +429,14 @@ impl RotationSigner {
     /// The signer for `acting_persona_id`, from its own group.db and the
     /// resident data key. A "removed" rotation needs the acting member to be
     /// the pinned admin, a "left" one needs the acting Persona to be the one
-    /// leaving. The key must be the one pinned for the current key epoch.
+    /// leaving. `departing_persona_id` is None for a re-key, which removes
+    /// nobody. The key must be the one pinned for the current key epoch.
     #[allow(clippy::too_many_arguments)]
     async fn for_acting_persona(
         pool: &sqlx::SqlitePool,
         group_id: &str,
         acting_persona_id: &str,
-        departing_persona_id: &str,
+        departing_persona_id: Option<&str>,
         reason: DepartureReason,
         group_key_registry: &GroupKeyRegistry,
         key_registry: &KeyRegistry,
@@ -469,7 +470,7 @@ impl RotationSigner {
                 return Err(not_authorized());
             }
         }
-        if reason == DepartureReason::Left && acting_persona_id != departing_persona_id {
+        if reason == DepartureReason::Left && departing_persona_id != Some(acting_persona_id) {
             return Err(not_authorized());
         }
 
@@ -514,9 +515,10 @@ impl RotationSigner {
         // join statement, so until then it may be None).
         let departing_member_id = match reason {
             DepartureReason::Left => Some(own_member.clone()),
-            DepartureReason::Removed => {
-                group_member_store::wire_id(&mut group_conn, departing_persona_id).await?
-            }
+            DepartureReason::Removed => match departing_persona_id {
+                Some(departing) => group_member_store::wire_id(&mut group_conn, departing).await?,
+                None => None,
+            },
         };
         Ok(RotationSigner {
             member_id: own_member,
@@ -730,11 +732,24 @@ async fn remove_member_inner(
     .execute(&mut *conn)
     .await?;
 
+    queue_new_key(pool, conn, group_id, remaining, sender_label, signer).await
+}
+
+/// Make a new group key and queue one signed envelope of it for each of
+/// `recipients`.
+async fn queue_new_key(
+    pool: &sqlx::SqlitePool,
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    recipients: Vec<String>,
+    sender_label: &str,
+    signer: &RotationSigner,
+) -> Result<(), GroupMembershipError> {
     let mut new_group_key = [0u8; kdf::MASTER_KEY_LEN];
     getrandom::fill(&mut new_group_key)
         .map_err(|e| GroupMembershipError::RandomSource(e.to_string()))?;
 
-    for member_persona_id in remaining {
+    for member_persona_id in recipients {
         let owner_user_id =
             group_invitations::resolve_persona_owner(&member_persona_id, conn).await?;
         let recipient_public_key = sharing_keypair::get_public_key(pool, &owner_user_id)
@@ -775,6 +790,48 @@ async fn remove_member_inner(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Re-key (the admin's install)
+// ---------------------------------------------------------------------------
+
+/// Give every remaining member a new group key without removing anyone
+/// (items.id=1071, decisions.id=1005 addendum): the admin's way to bring up a
+/// member that missed a generation when there is nobody to remove. Admin only.
+/// On the wire it is a removal that names nobody, which receivers already
+/// require the admin to have signed. The admin's own Persona is a recipient
+/// like any other and takes the key on its next poll.
+pub async fn rekey_group(
+    pool: &sqlx::SqlitePool,
+    group_id: &str,
+    acting_persona_id: &str,
+    sender_label: &str,
+    group_key_registry: &GroupKeyRegistry,
+    key_registry: &KeyRegistry,
+) -> Result<(), GroupMembershipError> {
+    let signer = RotationSigner::for_acting_persona(
+        pool,
+        group_id,
+        acting_persona_id,
+        None,
+        DepartureReason::Removed,
+        group_key_registry,
+        key_registry,
+    )
+    .await?;
+
+    let mut conn = pool.acquire().await?;
+    sqlx::query("SAVEPOINT rekey_group")
+        .execute(&mut *conn)
+        .await?;
+    let result = async {
+        // Nobody is departing, so nobody is left out.
+        let recipients = remaining_members(group_id, "", &mut conn).await?;
+        queue_new_key(pool, &mut conn, group_id, recipients, sender_label, &signer).await
+    }
+    .await;
+    end_savepoint(conn, "rekey_group", result).await
 }
 
 // ---------------------------------------------------------------------------
