@@ -175,7 +175,10 @@ generic Focus screen (items.id=902), a revoke control, a view of an existing app
   provider name and privacy chip come from get_plan_provider_facts(provider_ids) (commands/
   plan_provider_facts.rs: display name, privacy level, is_local; read only; at most 64 ids). Cost
   wording keeps the 2026-12-18 ruling (known behaviour 8). A dev build can fake all of it with
-  localStorage qr.devSimulateRunPlan = local | cloud | too_weak (devSimulatedRunPlan.ts).
+  localStorage qr.devSimulateRunPlan = local | cloud | too_weak | one_time (devSimulatedRunPlan.ts).
+  The plan read and the approval are React-free steps in runPlanFlow.ts (useRunPlan puts what
+  they return into state): a call that rejects ends the step as `plan_unavailable`, so the
+  chooser never stays loading or busy.
 - PENDING POINTERS:
   - items.id=888: BUILT (see "Resume state, archive hook and store sweeps").
   - items.id=904: BUILT (see "The chooser screen"). items.id=902 (the generic Focus screen) still
