@@ -164,6 +164,17 @@ pub enum GroupMembershipError {
     /// from someone who may not rotate this group's key. It is never applied.
     #[error("Rotation '{0}' is refused: {1}")]
     EnvelopeRejected(String, String),
+    /// items.id=1071 M5, decisions.id=1005 point 3: the envelope is more than
+    /// one generation above the key held and its signer is not the admin. It
+    /// stays pending and applies once the generation before it has.
+    #[error(
+        "Rotation '{0}' is generation {1} and this install holds {2}: it skips a key \
+         generation, so it waits for the one before it"
+    )]
+    GapHeld(String, u64, u64),
+    /// No generation is left above the ones already used for this group.
+    #[error("Group '{0}' has no next key generation")]
+    NoNextGeneration(String),
     /// The envelope's generation is not higher than the key this Persona holds.
     #[error("Rotation '{0}' is generation {1}, not above the held generation {2}: refused")]
     Rollback(String, u64, u64),
@@ -262,6 +273,10 @@ pub(crate) async fn remaining_members(
 
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
+
+/// The highest key generation that can be stored (personal.db keeps it as a
+/// signed 64-bit integer).
+const MAX_GENERATION: u64 = i64::MAX as u64;
 
 // ---------------------------------------------------------------------------
 // Remove member (initiator's install)
@@ -484,8 +499,7 @@ impl RotationSigner {
             .await?
             .ok_or_else(not_authorized)?;
 
-        // The next generation: above the one this Persona holds and above any
-        // rotation this install has queued and not yet applied.
+        // The next generation: see next_generation.
         let held = group_key_store::get_group_key(
             &user_id,
             acting_persona_id,
@@ -494,7 +508,7 @@ impl RotationSigner {
         )
         .await?
         .map_or(0, |row| row.key_generation);
-        let queued = highest_queued_generation(pool, group_id).await?;
+        let generation = next_generation(pool, &mut group_conn, group_id, held).await?;
         // A leaver names themself. For a removal the admin names the member if
         // its own roster can (a joined member's id is known only after step 5's
         // join statement, so until then it may be None).
@@ -508,7 +522,7 @@ impl RotationSigner {
             member_id: own_member,
             epoch,
             key,
-            generation: held.max(queued) + 1,
+            generation,
             roster_hash: envelope_signing::roster_hash(&roster)?,
             reason: match reason {
                 DepartureReason::Left => envelope_signing::Reason::Left,
@@ -537,26 +551,54 @@ impl RotationSigner {
     }
 }
 
-/// The highest generation among rotation rows this install holds for a group
-/// that are still pending. Rows that do not parse are ignored.
-async fn highest_queued_generation(
+/// The generation a new rotation of `group_id` creates: one above the last one
+/// a receiver could have reached from `held` (items.id=1071 M5). The same rule
+/// a receiver applies, run over this install's rows of any status: an admin row
+/// may jump, another row counts only if it is exactly the next number. A row
+/// counts only if its signature verifies against a key `group_conn` pins
+/// (replaced keys included, since others may have applied what they signed), so
+/// a planted row, or one far ahead, moves nothing.
+async fn next_generation(
     pool: &sqlx::SqlitePool,
+    group_conn: &mut SqliteConnection,
     group_id: &str,
+    held: u64,
 ) -> Result<u64, GroupMembershipError> {
     let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT encrypted_group_key FROM pending_group_key_rotations
-         WHERE group_id = ? AND status = 'pending'",
+        "SELECT encrypted_group_key FROM pending_group_key_rotations WHERE group_id = ?",
     )
     .bind(group_id)
     .fetch_all(pool)
     .await?;
-    Ok(rows
+    let members = group_member_store::list_members(group_conn).await?;
+    let mut signed: Vec<(u64, bool)> = rows
         .iter()
-        .filter_map(|(hex,)| hex_decode("queued", hex).ok())
-        .filter_map(|bytes| envelope_signing::parse(&bytes).ok())
-        .map(|p| p.header.generation)
-        .max()
-        .unwrap_or(0))
+        .filter_map(|(hex,)| {
+            let parsed = envelope_signing::parse(&hex_decode("queued", hex).ok()?).ok()?;
+            let header = &parsed.header;
+            if header.kind != envelope_signing::Kind::Rotation || header.group_id != group_id {
+                return None;
+            }
+            let signer = members.iter().find(|m| {
+                m.member_id == header.sender_member_id && m.key_epoch == header.sender_epoch
+            })?;
+            if header.reason == envelope_signing::Reason::Removed && !signer.is_admin {
+                return None;
+            }
+            parsed.verify(&signer.signing_public_key?).ok()?;
+            Some((header.generation, signer.is_admin))
+        })
+        .collect();
+    signed.sort_unstable();
+    let mut tip = held;
+    for (generation, by_admin) in signed {
+        if generation <= MAX_GENERATION && generation > tip && (by_admin || generation - tip == 1) {
+            tip = generation;
+        }
+    }
+    tip.checked_add(1)
+        .filter(|next| *next <= MAX_GENERATION)
+        .ok_or_else(|| GroupMembershipError::NoNextGeneration(group_id.to_owned()))
 }
 
 /// `remove_member` with the signer already decided (see `RotationSigner`).
@@ -789,7 +831,7 @@ pub async fn apply_pending_rotations(
 ) -> Result<(), GroupMembershipError> {
     let mut conn = pool.acquire().await?;
 
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
+    let mut rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, group_id, encrypted_group_key FROM pending_group_key_rotations
          WHERE recipient_persona_id = ? AND status = 'pending'
          ORDER BY rowid",
@@ -799,6 +841,18 @@ pub async fn apply_pending_rotations(
     .await?;
 
     let owner_user_id = group_invitations::resolve_persona_owner(persona_id, &mut conn).await?;
+
+    // Lowest generation first (items.id=1071 M5), so held + 1 and held + 2
+    // queued the other way round both apply in this pass. The header read here
+    // is unverified: it only orders the rows, and each is verified before
+    // anything is applied. Equal generations and unreadable rows keep their
+    // queued order.
+    rows.sort_by_cached_key(|(_, _, hex)| {
+        hex_decode("queued", hex)
+            .ok()
+            .and_then(|bytes| envelope_signing::parse(&bytes).ok())
+            .map_or(0, |parsed| parsed.header.generation)
+    });
 
     let mut failures = Vec::new();
     // Groups whose later rotations wait for an earlier, retryable failure:
@@ -874,6 +928,7 @@ impl GroupMembershipError {
             GroupMembershipError::UnknownSigner(_)
                 | GroupMembershipError::EnvelopeRejected(_, _)
                 | GroupMembershipError::Rollback(_, _, _)
+                | GroupMembershipError::GapHeld(_, _, _)
                 | GroupMembershipError::CorruptPayload(_, _)
                 | GroupMembershipError::CorruptStoredEnvelope(_)
                 | GroupMembershipError::Envelope(_)
@@ -884,6 +939,8 @@ impl GroupMembershipError {
 /// A rotation envelope that passed every check: its generation and the new key.
 struct VerifiedRotation {
     generation: u64,
+    /// The signer is the group's admin, who alone may skip a generation.
+    signer_is_admin: bool,
     /// The member the signed header names as leaving or removed, if it names one.
     departing_member_id: Option<String>,
     group_key: [u8; kdf::MASTER_KEY_LEN],
@@ -919,6 +976,12 @@ async fn verify_rotation(
     }
     if header.recipient_tag != envelope_signing::recipient_tag(group_id, ctx.persona_id) {
         return Err(refuse("it was made for another recipient"));
+    }
+
+    // items.id=1071 M5: refused before anything is saved. A number that can
+    // not be stored would otherwise fail the apply and make the group wait.
+    if header.generation > MAX_GENERATION {
+        return Err(refuse("its key generation is out of range"));
     }
 
     let path =
@@ -972,6 +1035,7 @@ async fn verify_rotation(
         .map_err(|e| GroupMembershipError::CorruptPayload(rotation_id.to_owned(), e))?;
     Ok(VerifiedRotation {
         generation: header.generation,
+        signer_is_admin,
         departing_member_id: header.departing_member_id.clone(),
         group_key: payload.group_key,
     })
@@ -1074,6 +1138,16 @@ async fn apply_one_rotation(
         || verified.generation == 0
     {
         return Err(GroupMembershipError::Rollback(
+            rotation_id.to_owned(),
+            verified.generation,
+            held_generation,
+        ));
+    }
+    // items.id=1071 M5, decisions.id=1005 point 3 and its addendum: the next
+    // generation only, except that the admin's rotation fills a gap, so one
+    // that never arrives does not stop this install for good.
+    if !verified.signer_is_admin && verified.generation > held_generation.saturating_add(1) {
+        return Err(GroupMembershipError::GapHeld(
             rotation_id.to_owned(),
             verified.generation,
             held_generation,
@@ -3397,7 +3471,7 @@ mod tests {
             &[0x5eu8; kdf::MASTER_KEY_LEN],
             &own_member,
             &own_key,
-            9,
+            2,
             envelope_signing::Reason::Left,
             |_| {},
         )
@@ -3792,6 +3866,260 @@ mod tests {
             .unwrap();
         assert_eq!(i635_status(pool, &id).await, "applied");
         assert_eq!(u5_current_key(&registry, &persona, group_id).await, new);
+    }
+
+    // --- items.id=1071 M5: the next generation only --------------------------
+
+    /// A "left" rotation signed by a pinned non-admin member, at `generation`.
+    async fn i1071_leaves(
+        pool: &sqlx::SqlitePool,
+        user: &str,
+        persona: &str,
+        group_id: &str,
+        signer: &(String, ed25519_dalek::SigningKey),
+        generation: u64,
+        fill: u8,
+    ) -> String {
+        u5_row(
+            pool,
+            user,
+            persona,
+            group_id,
+            &[fill; kdf::MASTER_KEY_LEN],
+            &signer.0,
+            &signer.1,
+            generation,
+            envelope_signing::Reason::Left,
+            |_| {},
+        )
+        .await
+    }
+
+    /// A removal signed by the test admin, at `generation`.
+    async fn i1071_admin_row(
+        pool: &sqlx::SqlitePool,
+        user: &str,
+        persona: &str,
+        group_id: &str,
+        generation: u64,
+        fill: u8,
+    ) -> String {
+        let (member, key) = group_invitations::test_admin(group_id);
+        u5_row(
+            pool,
+            user,
+            persona,
+            group_id,
+            &[fill; kdf::MASTER_KEY_LEN],
+            &member,
+            &key,
+            generation,
+            envelope_signing::Reason::Removed,
+            |_| {},
+        )
+        .await
+    }
+
+    fn i1071_hex(fill: u8) -> String {
+        crate::auth::registry::key_hex_plain(&[fill; kdf::MASTER_KEY_LEN])
+    }
+
+    #[tokio::test]
+    async fn a_rotation_two_generations_ahead_waits_and_both_apply_in_one_pass() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1071-gap";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let old = u5_current_key(&registry, &persona, group_id).await;
+        let erin = step5_pin_member(&persona, group_id, &old, 0x33).await;
+        let frank = step5_pin_member(&persona, group_id, &old, 0x34).await;
+
+        let ahead = i1071_leaves(pool, &user, &persona, group_id, &erin, 3, 0x73).await;
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::GapHeld(_, 3, 1))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &ahead).await, "pending");
+        assert_eq!(u5_current_key(&registry, &persona, group_id).await, old);
+
+        // The missing generation is queued AFTER the one waiting for it.
+        let next = i1071_leaves(pool, &user, &persona, group_id, &frank, 2, 0x72).await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        assert_eq!(i635_status(pool, &next).await, "applied");
+        assert_eq!(i635_status(pool, &ahead).await, "applied");
+        assert_eq!(
+            u5_current_key(&registry, &persona, group_id).await,
+            i1071_hex(0x73)
+        );
+    }
+
+    /// Admin-signed on purpose: a member's would be held by the gap rule and
+    /// hide a missing range check.
+    #[tokio::test]
+    async fn a_generation_that_can_not_be_stored_is_refused_and_blocks_nothing() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1071-range";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let huge = i1071_admin_row(pool, &user, &persona, group_id, MAX_GENERATION + 1, 0x74).await;
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::EnvelopeRejected(_, _))),
+            "{result:?}"
+        );
+        let honest = i1071_admin_row(pool, &user, &persona, group_id, 2, 0x75).await;
+        let _ = apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await;
+        assert_eq!(i635_status(pool, &huge).await, "pending");
+        assert_eq!(i635_status(pool, &honest).await, "applied");
+    }
+
+    #[tokio::test]
+    async fn the_admins_rotation_fills_a_gap_and_the_waiting_one_is_then_a_rollback() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1071-fill";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let old = u5_current_key(&registry, &persona, group_id).await;
+        let erin = step5_pin_member(&persona, group_id, &old, 0x33).await;
+        let waiting = i1071_leaves(pool, &user, &persona, group_id, &erin, 3, 0x73).await;
+        let admins = i1071_admin_row(pool, &user, &persona, group_id, 4, 0x74).await;
+
+        let _ = apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await;
+        assert_eq!(i635_status(pool, &admins).await, "applied");
+        assert_eq!(
+            u5_current_key(&registry, &persona, group_id).await,
+            i1071_hex(0x74)
+        );
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::Rollback(_, 3, 4))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &waiting).await, "pending");
+    }
+
+    /// A lower row refused because its key was replaced holds nothing back.
+    #[tokio::test]
+    async fn a_refused_lower_row_does_not_stop_the_admins_next_one() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1071-stuck";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let before = u5_current_key(&registry, &persona, group_id).await;
+        i1070_admin_replaces_its_key(&persona, group_id, &before).await;
+        let stuck = i1071_admin_row(pool, &user, &persona, group_id, 2, 0x72).await;
+        let (admin, _) = group_invitations::test_admin(group_id);
+        let new_key = group_signing::signing_key(&[0x98u8; 32], group_id, "a", "b", 2).unwrap();
+        let next = u5_row(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x73u8; kdf::MASTER_KEY_LEN],
+            &admin,
+            &new_key,
+            3,
+            envelope_signing::Reason::Removed,
+            |h| h.sender_epoch = 2,
+        )
+        .await;
+        let _ = apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await;
+        assert_eq!(i635_status(pool, &stuck).await, "pending");
+        assert_eq!(i635_status(pool, &next).await, "applied");
+    }
+
+    /// A lower row whose apply FAILED still makes the group wait, the admin's
+    /// gap-filling rotation included.
+    #[tokio::test]
+    async fn a_failed_lower_row_still_makes_the_admins_higher_one_wait() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1071-wait";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let old = u5_current_key(&registry, &persona, group_id).await;
+        let erin = step5_pin_member(&persona, group_id, &old, 0x33).await;
+        let higher = i1071_admin_row(pool, &user, &persona, group_id, 3, 0x73).await;
+        let lower = i1071_leaves(pool, &user, &persona, group_id, &erin, 2, 0x72).await;
+        i635_personal_sql(
+            &user,
+            &persona,
+            &format!(
+                "CREATE TRIGGER i1071_block BEFORE UPDATE OF pending_group_key_hex ON group_keys
+                 WHEN NEW.pending_group_key_hex = '{}'
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+                i1071_hex(0x72)
+            ),
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .expect_err("the lower rotation fails");
+        assert_eq!(i635_status(pool, &lower).await, "pending");
+        assert_eq!(i635_status(pool, &higher).await, "pending");
+
+        i635_personal_sql(&user, &persona, "DROP TRIGGER i1071_block").await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        assert_eq!(i635_status(pool, &lower).await, "applied");
+        assert_eq!(i635_status(pool, &higher).await, "applied");
+        assert_eq!(
+            u5_current_key(&registry, &persona, group_id).await,
+            i1071_hex(0x73)
+        );
+    }
+
+    /// The sender's numbering walks the receiver's rule, so a member's row far
+    /// ahead moves nothing and the admin's jump does.
+    #[tokio::test]
+    async fn a_new_rotation_is_numbered_from_rows_a_receiver_would_apply() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1071-next";
+        let (user, persona, _) = i635_member(pool, &registry, group_id, 0x51).await;
+        let key_hex = u5_current_key(&registry, &persona, group_id).await;
+        let erin = step5_pin_member(&persona, group_id, &key_hex, 0x33).await;
+        let mut conn = group_store::open_group_db(&persona, group_id, &key_hex)
+            .await
+            .unwrap();
+
+        i1071_leaves(pool, &user, &persona, group_id, &erin, 50, 0x71).await;
+        assert_eq!(
+            next_generation(pool, &mut conn, group_id, 1).await.unwrap(),
+            2
+        );
+        i1071_admin_row(pool, &user, &persona, group_id, 7, 0x72).await;
+        assert_eq!(
+            next_generation(pool, &mut conn, group_id, 1).await.unwrap(),
+            8
+        );
+        i1071_leaves(pool, &user, &persona, group_id, &erin, 8, 0x73).await;
+        assert_eq!(
+            next_generation(pool, &mut conn, group_id, 1).await.unwrap(),
+            9
+        );
+        assert!(matches!(
+            next_generation(pool, &mut conn, group_id, MAX_GENERATION).await,
+            Err(GroupMembershipError::NoNextGeneration(_))
+        ));
     }
 
     /// items.id=1070: the background poll applies pending rotations before its
