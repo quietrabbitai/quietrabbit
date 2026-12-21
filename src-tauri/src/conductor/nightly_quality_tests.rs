@@ -358,6 +358,8 @@ fn account() -> Account {
     }
 }
 
+/// The instance_config row shared_055.sql created. Nothing writes it since
+/// items.id=1072 (D7: no stored marker), so it stays ''.
 async fn done_at(pool: &sqlx::SqlitePool) -> String {
     sqlx::query_scalar("SELECT value FROM instance_config WHERE key = 'quality_pass_done_at'")
         .fetch_one(pool)
@@ -365,8 +367,8 @@ async fn done_at(pool: &sqlx::SqlitePool) -> String {
         .unwrap()
 }
 
-/// Two per tick, then the rest, then the day is recorded as done and the pass
-/// is no longer owed. A hosted producer is judged by the LOCAL judge (D4), the
+/// Two per tick, then the rest, then the day is done for the account and later
+/// ticks judge nothing more. Nothing is recorded (D7). A hosted producer is judged by the LOCAL judge (D4), the
 /// judge sees the output and the rows do not, and the scores group by provider.
 #[tokio::test]
 async fn a_day_of_ticks_judges_every_output_once_then_stops() {
@@ -394,23 +396,21 @@ async fn a_day_of_ticks_judges_every_output_once_then_stops() {
         .await
         .unwrap();
     assert_eq!(second.judged, 1);
-    assert_eq!(done_at(&env.pool).await, "", "not done while it judged");
     let third = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
         .await
         .unwrap();
     assert!(third.finished && third.judged == 0);
-    assert_ne!(done_at(&env.pool).await, "");
-    assert_eq!(
-        run_tick(
-            &env.pool,
-            Some(&a),
-            &scheduler,
-            &judge,
-            now + chrono::Duration::minutes(5)
-        )
-        .await,
-        Err(Skip::NotDue)
-    );
+    let later = run_tick(
+        &env.pool,
+        Some(&a),
+        &scheduler,
+        &judge,
+        now + chrono::Duration::minutes(5),
+    )
+    .await
+    .unwrap();
+    assert!(later.finished && later.judged == 0, "{later:?}");
+    assert_eq!(done_at(&env.pool).await, "", "nothing is stored (D7)");
 
     let calls = judge.calls();
     assert_eq!(calls.len(), 3);
@@ -457,15 +457,16 @@ async fn the_daily_cap_holds() {
     let a = account();
     let now = Utc::now();
     let mut judged = 0;
+    let mut finished = false;
     for _ in 0..(DAILY_CAP / PER_TICK + 3) {
-        match run_tick(&env.pool, Some(&a), &scheduler, &judge, now).await {
-            Ok(s) => judged += s.judged,
-            Err(Skip::NotDue) => break,
-            Err(other) => panic!("{other:?}"),
-        }
+        let s = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
+            .await
+            .unwrap();
+        judged += s.judged;
+        finished = s.finished;
     }
     assert_eq!(judged, DAILY_CAP);
-    assert_ne!(done_at(&env.pool).await, "");
+    assert!(finished, "the cap ends the account's day");
 }
 
 /// D2: an output older than LOOKBACK_DAYS is never judged.
@@ -634,7 +635,7 @@ impl Judge for SplitJudge {
 }
 
 /// Two low-confidence outputs, older than a third: each is judged once, the
-/// third is reached, the day is marked done, and a new app session the next day
+/// third is reached, the day is done, and a new app session the next day
 /// still leaves the two alone.
 #[tokio::test]
 async fn a_dropped_verdict_is_persisted_and_never_retried() {
@@ -670,7 +671,6 @@ async fn a_dropped_verdict_is_persisted_and_never_retried() {
     }
     assert_eq!((judged, dropped), (1, 2));
     assert_eq!(*judge.asked.lock().unwrap(), 3, "each output judged once");
-    assert_ne!(done_at(&env.pool).await, "");
 
     // A new app session: the in-memory tally is gone, the markers are not.
     failures().lock().unwrap().clear();
@@ -682,19 +682,19 @@ async fn a_dropped_verdict_is_persisted_and_never_retried() {
     assert_eq!(*judge.asked.lock().unwrap(), 3);
 }
 
-/// Ticks until the pass is no longer owed: (scores written, verdicts dropped).
+/// Ticks until the account's day is done: (scores written, verdicts dropped).
 async fn run_the_day(env: &Env, judge: &dyn Judge, now: DateTime<Utc>) -> (u32, u32) {
     let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
     let a = account();
     let (mut judged, mut dropped) = (0, 0);
     for _ in 0..(DAILY_CAP / PER_TICK + 5) {
-        match run_tick(&env.pool, Some(&a), &scheduler, judge, now).await {
-            Ok(s) => {
-                judged += s.judged;
-                dropped += s.dropped;
-            }
-            Err(Skip::NotDue) => break,
-            Err(other) => panic!("{other:?}"),
+        let s = run_tick(&env.pool, Some(&a), &scheduler, judge, now)
+            .await
+            .unwrap();
+        judged += s.judged;
+        dropped += s.dropped;
+        if s.finished {
+            break;
         }
     }
     (judged, dropped)
@@ -716,7 +716,6 @@ async fn dropped_verdicts_count_toward_the_daily_cap() {
 
     assert_eq!(run_the_day(&env, &judge, now).await, (0, DAILY_CAP));
     assert_eq!(judge.calls().len(), DAILY_CAP as usize);
-    assert_ne!(done_at(&env.pool).await, "");
 
     let next_day = now + chrono::Duration::days(1);
     assert_eq!(run_the_day(&env, &judge, next_day).await, (0, 3));
@@ -747,11 +746,10 @@ async fn scored_and_dropped_verdicts_together_stop_at_the_daily_cap() {
     assert!(judged > 0 && dropped > 0, "a mix: {judged} {dropped}");
     assert_eq!(judged + dropped, DAILY_CAP);
     assert_eq!(*judge.asked.lock().unwrap(), DAILY_CAP);
-    assert_ne!(done_at(&env.pool).await, "");
 }
 
 /// DAILY_CAP outputs that failed twice do not fill the selection's limit: a
-/// newer output is still judged and the day is not marked done over it.
+/// newer output is still judged and the day is not done over it.
 #[tokio::test]
 async fn outputs_that_failed_twice_do_not_hide_newer_ones() {
     let env = env(&["p-1"]).await;
@@ -772,7 +770,126 @@ async fn outputs_that_failed_twice_do_not_hide_newer_ones() {
         .await
         .unwrap();
     assert_eq!((s.judged, s.finished), (1, false), "{s:?}");
-    assert_eq!(done_at(&env.pool).await, "");
+}
+
+// -- one account's day never ends another's (items.id=1072) ---------------------
+
+const USER_B: &str = "nq-user-b";
+
+/// An idle session for `user` in shared.db, as env() makes for USER.
+async fn idle_session(pool: &sqlx::SqlitePool, session_id: &str, user: &str) {
+    let ten_minutes_ago = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    sqlx::query(
+        "INSERT INTO auth_sessions (session_id, user_id, created_at, last_active_at, expires_at)
+         VALUES (?, ?, ?, ?, '2999-01-01T00:00:00Z')",
+    )
+    .bind(session_id)
+    .bind(user)
+    .bind(&ten_minutes_ago)
+    .bind(&ten_minutes_ago)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// One output of `user`'s Persona, as seed() makes for USER.
+async fn seed_one(user: &str, persona: &str, id: &str) {
+    crate::persistence::output_store::test_seed_focus_run(user, persona, KEY, "run-1", "f")
+        .await
+        .unwrap();
+    let meta = OutputCreationMetadata {
+        producing_model_id: Some("llama3.2:3b".to_owned()),
+        producing_provider_id: None,
+        producing_task_type: Some("generate".to_owned()),
+    };
+    save_output_with_metadata(
+        user,
+        persona,
+        KEY,
+        "run-1",
+        "draft",
+        "TEXT",
+        "general",
+        Some(id),
+        None,
+        &meta,
+    )
+    .await
+    .unwrap();
+}
+
+/// items.id=1072, the regression test (Duet handoff 19 task 145's t145_x1): the
+/// done-today decision is per account. Account A finishes its day; account B
+/// signs in on the same install the same day and its output is still judged.
+/// Before the fix B's tick answered NotDue: one instance-wide key said done.
+#[tokio::test]
+async fn one_accounts_finished_day_does_not_stop_another_account() {
+    let env = env(&["p-a"]).await;
+    crate::test_support::grant_persona(&env.pool, USER_B, "p-b").await;
+    idle_session(&env.pool, "s-b", USER_B).await;
+    seed_one(USER, "p-a", "o-a").await;
+    seed_one(USER_B, "p-b", "o-b").await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let now = Utc::now();
+    let a = account();
+    let b = Account {
+        user_id: USER_B.to_owned(),
+        key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+    };
+
+    let first = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
+        .await
+        .unwrap();
+    assert_eq!(first.judged, 1);
+    let done = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
+        .await
+        .unwrap();
+    assert!(done.finished, "A's day is done: {done:?}");
+
+    let b_tick = run_tick(&env.pool, Some(&b), &scheduler, &judge, now).await;
+    assert_eq!(
+        b_tick.map(|s| s.judged),
+        Ok(1),
+        "account B's output is judged although account A finished its day"
+    );
+    // And B finishing does not undo A's: A still judges nothing more today.
+    let a_again = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
+        .await
+        .unwrap();
+    assert!(a_again.finished && a_again.judged == 0, "{a_again:?}");
+    assert_eq!(judge.calls().len(), 2, "one judge call per output");
+    assert_eq!(done_at(&env.pool).await, "", "nothing is stored (D7)");
+}
+
+/// An account whose store gives nothing (here: no Persona at all) is done at
+/// once, and that ends nobody else's day. Before the fix it marked the whole
+/// install done (task 145 F1).
+#[tokio::test]
+async fn an_account_with_nothing_to_judge_does_not_end_another_accounts_day() {
+    let env = env(&["p-a"]).await;
+    sqlx::query(
+        "INSERT INTO users (id, display_name, created_at) VALUES (?, 'b', '2026-01-01T00:00:00Z')",
+    )
+    .bind(USER_B)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    idle_session(&env.pool, "s-b", USER_B).await;
+    seed_one(USER, "p-a", "o-a2").await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let now = Utc::now();
+    let b = Account {
+        user_id: USER_B.to_owned(),
+        key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+    };
+    let b_tick = run_tick(&env.pool, Some(&b), &scheduler, &judge, now)
+        .await
+        .unwrap();
+    assert!(b_tick.finished && b_tick.judged == 0, "{b_tick:?}");
+    let a_tick = run_tick(&env.pool, Some(&account()), &scheduler, &judge, now).await;
+    assert_eq!(a_tick.map(|s| s.judged), Ok(1));
 }
 
 // -- what the pass must never do (source scans) --------------------------------

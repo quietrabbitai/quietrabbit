@@ -19,8 +19,16 @@
 //   D5 the judge sees the head and tail of the output, about INPUT_CHARS
 //      (6000) characters, and a cut is recorded (truncated);
 //   D6 the judge's reasons are asked for but never stored or logged;
-//   D7 the day's pass ends by writing instance_config.quality_pass_done_at
-//      (shared_055.sql), not the Part 1 key.
+//   D7 the day's pass ends for an account when it has nothing left today
+//      (items.id=1072, Chat-PM ruling 2026-12-21, which replaced the first D7:
+//      one instance_config.quality_pass_done_at key for the whole install).
+//      NOTHING IS STORED: each tick decides per account, from that account's
+//      own outputs.db, whether its day is done (DAILY_CAP reached or nothing
+//      left to judge), so one account's finished day never stops another's.
+//      No key in shared.db (decisions.id=862: no plaintext per-account
+//      activity times there) and none in the keys database. The
+//      quality_pass_done_at row that shared_055.sql created stays on existing
+//      installs, written by nothing and read by nothing.
 // CONDITIONS (a) to (c):
 //   (a) scores are grouped by the producer's provider AND model
 //       (StepProducer::provider_id, None for a local model; task125 F4);
@@ -34,8 +42,9 @@
 //
 // WHEN IT RUNS (decisions.id=847: only while the session is unlocked). Every
 // 300 s tick of the nightly loop (main.rs) asks; the pass goes on only when
-// ALL hold: the day's pass is owed (after nightly_batch_hour, fire late, never
-// skip); a data key is resident; the account's writer gate is Open (no key
+// ALL hold: the day's pass is owed (after nightly_batch_hour; fire late, never
+// skip; done for the resident account only when its own count says so, D7); a
+// data key is resident; the account's writer gate is Open (no key
 // rotation, no drain) and no reply or Focus run lease is live; the user has
 // been inactive IDLE_MINUTES; a judge model is installed and not turned off.
 // Anything else: return quietly and ask again next tick. Never an error to the
@@ -333,7 +342,8 @@ pub struct TickSummary {
     pub judged: u32,
     pub dropped: u32,
     pub failed: u32,
-    /// The day's pass finished (cap reached or nothing left) and was recorded.
+    /// This account's day is done (cap reached or nothing left). Nothing is
+    /// recorded: the next tick finds the same from the account's own store (D7).
     pub finished: bool,
 }
 
@@ -348,35 +358,13 @@ fn day_boundary(hour: u32, now: DateTime<chrono::Local>) -> Option<DateTime<Utc>
     }
 }
 
-async fn read_config(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>("SELECT value FROM instance_config WHERE key = ?")
-        .bind(key)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-}
-
-async fn write_done_at(pool: &sqlx::SqlitePool, now: DateTime<Utc>) {
-    if let Err(e) =
-        sqlx::query("UPDATE instance_config SET value = ? WHERE key = 'quality_pass_done_at'")
-            .bind(now.to_rfc3339())
-            .execute(pool)
-            .await
-    {
-        log::warn!("nightly_quality: could not record the finished pass: {e}");
-    }
-}
-
-/// Whether today's pass is still owed: after the nightly hour, and not finished
-/// since then (D7). Fire late, never skip.
+/// Whether today's pass may run: the nightly hour has passed today. Fire late,
+/// never skip. Whether the resident account's day is DONE is not decided here
+/// but in run_tick, from that account's own count (D7, items.id=1072): this
+/// reads nothing per account and nothing it could share between accounts.
 pub async fn is_owed(pool: &sqlx::SqlitePool, now_local: DateTime<chrono::Local>) -> bool {
     let hour = super::nightly_batch::read_nightly_batch_hour(pool).await;
-    let done = read_config(pool, "quality_pass_done_at")
-        .await
-        .and_then(|v| DateTime::parse_from_rfc3339(&v).ok())
-        .map(|d| d.with_timezone(&Utc));
-    super::nightly_batch::is_due(hour, done, now_local)
+    super::nightly_batch::is_due(hour, None, now_local)
 }
 
 async fn last_active_at(pool: &sqlx::SqlitePool, user_id: &str) -> Option<DateTime<Utc>> {
@@ -491,12 +479,15 @@ pub async fn run_tick(
     }
     let mut summary = TickSummary::default();
     let remaining = DAILY_CAP.saturating_sub(judged_today);
+    // D7: this account's day is done when its own count says so. Nothing is
+    // written; another account on the install is not touched.
     if remaining == 0 || queue.is_empty() {
-        write_done_at(pool, now).await;
         summary.finished = true;
-        log::info!(
-            "nightly_quality: the day's pass is done ({judged_today} judged today, \
-             {unattributed} outputs with no recorded producer skipped)"
+        // Debug, not info: with no stored marker every later tick of the day
+        // finds the same, and one line per 300 s tick is noise.
+        log::debug!(
+            "nightly_quality: the day's pass is done for this account ({judged_today} judged \
+             today, {unattributed} outputs with no recorded producer skipped)"
         );
         return Ok(summary);
     }
