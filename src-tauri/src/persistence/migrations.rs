@@ -1596,6 +1596,21 @@ fn integrity_check_decision(
     }
 }
 
+/// items.id=1067 (items.id=261 D1 ruling B): whether run_pending checks the
+/// file BEFORE it applies a new version, so a damaged file is reported and
+/// keeps its old version instead of being migrated first. Pure, like
+/// integrity_check_decision. Asked only when a NEW version is pending (version
+/// 1 counts only on a version-0 file), so an ordinary open pays nothing. Runs
+/// with no path; on a file that failed a check in this process run; and on a
+/// file not yet checked in this run. Skipped only for a file that passed a
+/// check earlier in this run (items.id=484's per-process gate).
+fn pre_check_decision(db_path: Option<&Path>) -> bool {
+    match db_path {
+        None => true,
+        Some(path) => failed_this_run(path) || !already_checked_this_run(path),
+    }
+}
+
 /// Apply all pending migrations for the given prefix to conn.
 /// PRAGMA key (if provided) is applied before any other operation.
 /// Returns number of migrations applied.
@@ -1825,6 +1840,27 @@ async fn run_pending(
 ) -> Result<u32, MigrationError> {
     let current_version = get_applied_version(conn).await;
     let mut applied: u32 = 0;
+
+    // items.id=1067 (items.id=261 D1 ruling B; D2: here, under the migration
+    // lock, before the first SAVEPOINT): a damaged file is reported BEFORE a
+    // new version is applied, and keeps its old version. Only when a NEW version
+    // is pending (version 1 is new only on a version-0 file), so an open with
+    // nothing new pays nothing. A passed pre-check records nothing: the trailing
+    // check below still runs as before (D1) and checks what this call wrote.
+    let new_version_pending = steps.iter().any(|s| s.version > current_version);
+    if new_version_pending
+        && pre_check_decision(db_path)
+        && !consistency_check(conn, false, prefix).await
+    {
+        if let Some(path) = db_path {
+            record_integrity_result(path, false);
+        }
+        log::warn!(
+            "migrations: {prefix} at v{current_version} failed its check before a new version; \
+             nothing was applied"
+        );
+        return Err(damaged_file(prefix));
+    }
 
     for step in steps {
         let (version, sql) = (step.version, step.sql);
@@ -8039,13 +8075,12 @@ mod tests {
         assert!(!shown.contains("jane"), "{shown}");
     }
 
-    /// The trailing integrity check runs after the versions have committed, so a
-    /// damaged file that also had a version to apply reports the damage AND keeps
-    /// the new version. This pins today's order (items.id=484 Option D); whether a
-    /// damaged file should be migrated at all is a question for the item, not a
-    /// change here.
+    /// Test 6 of items.id=261, turned round by items.id=1067 (D1 ruling B): a
+    /// damaged file that has a version to apply is reported BEFORE anything is
+    /// applied, and keeps its old version (here 0: v1 never ran, so there is no
+    /// schema_version at all), its tables and rows as they were, and a free lock.
     #[tokio::test]
-    async fn i261_a_damaged_file_reports_the_damage_after_the_new_version_committed() {
+    async fn i261_a_damaged_file_is_reported_and_keeps_its_old_version() {
         use sqlx::Connection;
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("damaged.db");
@@ -8081,18 +8116,27 @@ mod tests {
             ],
         )
         .await;
-        let (plain, _) = failed_diagnostic(&result);
+        let (plain, diagnostic) = failed_diagnostic(&result);
         assert!(plain.contains("found a problem"), "{plain}");
+        assert!(diagnostic.is_empty());
         conn.close().await.unwrap();
 
         let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 0, "nothing applied");
+        assert!(!table_exists(&mut verify, "schema_version").await);
+        assert!(!table_exists(&mut verify, "added").await);
         assert_eq!(
-            get_applied_version(&mut verify).await,
-            2,
-            "the version applied before the check stays applied"
+            row_count(&mut verify, "t").await,
+            1,
+            "the file is untouched"
         );
-        assert!(table_exists(&mut verify, "added").await);
         assert_eq!(migration_lock_row(&mut verify).await, (None, None));
+        assert!(failed_this_run(&db), "recorded as failed");
+        assert_eq!(
+            integrity_check_decision(Some(&db), 0),
+            Some(true),
+            "its next open runs the full check"
+        );
     }
 
     /// items.id=1067 D3: a consistency check whose pragma RAISES an error is a
@@ -8129,5 +8173,203 @@ mod tests {
             MigrationError::Failed { diagnostic: None, ref plain_language, .. }
                 if plain_language.contains("found a problem")
         ));
+    }
+
+    fn fake_steps(up_to: u32) -> Vec<Step> {
+        let mut steps = vec![Step {
+            version: 1,
+            sql: FAKE_V1,
+            fk_off: false,
+        }];
+        for (version, sql) in [
+            (2, "CREATE TABLE v2 (id INTEGER);"),
+            (3, "CREATE TABLE v3 (id INTEGER);"),
+        ] {
+            if version <= up_to {
+                steps.push(Step {
+                    version,
+                    sql,
+                    fk_off: false,
+                });
+            }
+        }
+        steps
+    }
+
+    /// A keyed scratch file migrated to `version` without a path (so nothing is
+    /// recorded as checked), then given a CHECK violation.
+    async fn migrated_then_damaged(db: &Path, version: u32) {
+        use sqlx::Connection;
+        let mut conn = open_keyed_scratch(db).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            None,
+            &fake_steps(version),
+        )
+        .await
+        .unwrap();
+        exec_all(
+            &mut conn,
+            &[
+                "CREATE TABLE t (x INTEGER CHECK (x > 0))",
+                "PRAGMA ignore_check_constraints = ON",
+                "INSERT INTO t (x) VALUES (-1)",
+            ],
+        )
+        .await;
+        conn.close().await.unwrap();
+    }
+
+    /// items.id=1067, the realistic case: a file at version 2 with damage and a
+    /// version 3 to apply stays at version 2 with no version-3 table.
+    #[tokio::test]
+    async fn i1067_a_damaged_file_with_a_new_version_pending_stays_at_its_version() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("at-v2.db");
+        migrated_then_damaged(&db, 2).await;
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_steps(3),
+        )
+        .await;
+        assert!(failed_diagnostic(&result).0.contains("found a problem"));
+        conn.close().await.unwrap();
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 2);
+        assert!(!table_exists(&mut verify, "v3").await);
+        assert_eq!(migration_lock_row(&mut verify).await, (None, None));
+    }
+
+    /// items.id=1067 on SQLCipher's own kind of damage: a page that no longer
+    /// decrypts and checks (SQLCipher 4.21.0 reports it as quick_check rows,
+    /// "btreeInitPage() returns error code 11", not as an error). A file at
+    /// version 1 with such a page and a version 2 pending keeps version 1.
+    #[tokio::test]
+    async fn i1067_a_damaged_page_stops_the_new_version_too() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("page.db");
+        let mut conn = open_keyed_scratch(&db).await;
+        run_migrations_with_steps(&mut conn, "fake", Some(TEST_KEY_HEX), None, &fake_steps(1))
+            .await
+            .unwrap();
+        exec_all(
+            &mut conn,
+            &[
+                "CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT)",
+                "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000) \
+                 INSERT INTO big (v) SELECT hex(randomblob(300)) FROM c",
+            ],
+        )
+        .await;
+        conn.close().await.unwrap();
+        damage_a_middle_page(&db);
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_steps(2),
+        )
+        .await;
+        assert!(failed_diagnostic(&result).0.contains("found a problem"));
+        conn.close().await.unwrap();
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 1);
+        assert!(!table_exists(&mut verify, "v2").await);
+    }
+
+    /// A damaged file at its latest version (only the v1 re-run to do) gets no
+    /// pre-check: it is reported, as before, by the trailing quick_check, and its
+    /// version does not change.
+    #[tokio::test]
+    async fn i1067_with_nothing_new_the_trailing_check_still_reports_the_damage() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("latest.db");
+        migrated_then_damaged(&db, 2).await;
+        let mut conn = open_keyed_scratch(&db).await;
+        let result = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_steps(2),
+        )
+        .await;
+        assert!(failed_diagnostic(&result).0.contains("found a problem"));
+        conn.close().await.unwrap();
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 2);
+        assert!(failed_this_run(&db));
+    }
+
+    /// pre_check_decision: no path runs it; a fresh file runs it; a file that
+    /// passed a check this run skips it; a file that failed one runs it again.
+    #[test]
+    fn i1067_pre_check_decision_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = tmp.path().join("fresh.db");
+        std::fs::write(&fresh, b"x").unwrap();
+        assert!(pre_check_decision(None));
+        assert!(pre_check_decision(Some(&fresh)));
+        let passed = tmp.path().join("passed.db");
+        std::fs::write(&passed, b"x").unwrap();
+        record_integrity_result(&passed, true);
+        assert!(is_marked_checked_for_test(&passed));
+        assert!(!pre_check_decision(Some(&passed)));
+        let failed = tmp.path().join("failed.db");
+        std::fs::write(&failed, b"x").unwrap();
+        record_integrity_result(&failed, false);
+        assert!(pre_check_decision(Some(&failed)));
+    }
+
+    /// A healthy file with a new version passes the pre-check, gets the version,
+    /// and the trailing full check still runs and marks it checked (D1).
+    #[tokio::test]
+    async fn i1067_a_healthy_file_passes_the_pre_check_and_keeps_the_trailing_check() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("healthy.db");
+        let mut conn = open_keyed_scratch(&db).await;
+        run_migrations_with_steps(&mut conn, "fake", Some(TEST_KEY_HEX), None, &fake_steps(1))
+            .await
+            .unwrap();
+        assert!(!is_marked_checked_for_test(&db));
+        let applied = run_migrations_with_steps(
+            &mut conn,
+            "fake",
+            Some(TEST_KEY_HEX),
+            Some(&db),
+            &fake_steps(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied, 2);
+        assert!(
+            is_marked_checked_for_test(&db),
+            "the trailing check ran and passed"
+        );
+        conn.close().await.unwrap();
+    }
+
+    /// Overwrites 64 bytes in the middle of a page halfway through the file, past
+    /// page 1 (the header) so the file still opens with its key.
+    fn damage_a_middle_page(db: &Path) {
+        use std::io::{Seek, SeekFrom, Write};
+        let len = std::fs::metadata(db).unwrap().len();
+        let page = 4096;
+        let at = (len / page / 2).max(2) * page + 1024;
+        let mut file = std::fs::OpenOptions::new().write(true).open(db).unwrap();
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(&[0x5a; 64]).unwrap();
     }
 }
