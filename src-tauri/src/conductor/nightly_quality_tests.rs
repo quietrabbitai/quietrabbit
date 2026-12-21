@@ -1042,6 +1042,123 @@ async fn a_key_from_another_epoch_than_the_resident_one_is_not_used() {
     assert!(judge.calls().is_empty());
 }
 
+// -- the leases, each held where it must be (items.id=1072, task 145 F4) --------
+
+/// Starts a key change (a drain of the writer gate) during the judge call.
+struct DrainingJudge {
+    guard: Mutex<Option<crate::auth::writer_gate::DrainGuard>>,
+}
+
+#[async_trait::async_trait]
+impl Judge for DrainingJudge {
+    async fn judge(&self, _model: &str, _prompt: &str) -> Result<String, String> {
+        *self.guard.lock().unwrap() = Some(crate::auth::writer_gate::begin_drain(USER).unwrap());
+        Ok(r#"{"score":4,"confidence":0.9}"#.to_owned())
+    }
+}
+
+/// The WRITE lease (task 145's t145_x2, mutation N01): a key change that
+/// begins during the judge call refuses the write, and nothing is written.
+#[tokio::test]
+async fn a_key_change_that_starts_during_the_call_refuses_the_write() {
+    let env = env(&["p-1"]).await;
+    seed("p-1", &[("wl-1", "llama3.2:3b", None)]).await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = DrainingJudge {
+        guard: Mutex::new(None),
+    };
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now()).await;
+    drop(judge.guard.lock().unwrap().take());
+    assert_eq!(s.map(|s| (s.judged, s.dropped)), Ok((0, 0)));
+    assert_eq!(
+        scores_in("p-1").await,
+        0,
+        "nothing written after the key change began"
+    );
+}
+
+/// Starts a chat reply (a visible lease) during the judge call and keeps it.
+struct ReplyStartsJudge {
+    reply: Mutex<Option<crate::auth::writer_gate::WriterLease>>,
+    asked: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl Judge for ReplyStartsJudge {
+    async fn judge(&self, _model: &str, _prompt: &str) -> Result<String, String> {
+        *self.asked.lock().unwrap() += 1;
+        let mut reply = self.reply.lock().unwrap();
+        if reply.is_none() {
+            *reply = Some(
+                crate::auth::writer_gate::acquire(USER, crate::auth::writer_gate::Kind::Reply)
+                    .unwrap(),
+            );
+        }
+        Ok(r#"{"score":4,"confidence":0.9}"#.to_owned())
+    }
+}
+
+/// The IN-LOOP gate check (mutation N02): the user's reply that starts during
+/// the first judge call stops the tick before the second call. The first
+/// verdict is still written: a reply lease does not refuse a Sweep lease.
+#[tokio::test]
+async fn a_reply_that_starts_during_the_call_stops_the_next_judge_call() {
+    let env = env(&["p-1"]).await;
+    seed(
+        "p-1",
+        &[("lg-1", "llama3.2:3b", None), ("lg-2", "llama3.2:3b", None)],
+    )
+    .await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = ReplyStartsJudge {
+        reply: Mutex::new(None),
+        asked: Mutex::new(0),
+    };
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now()).await;
+    drop(judge.reply.lock().unwrap().take());
+    assert_eq!(s.map(|s| s.judged), Ok(1));
+    assert_eq!(*judge.asked.lock().unwrap(), 1, "no second judge call");
+    assert_eq!(scores_in("p-1").await, 1);
+}
+
+/// The READ lease (mutation N14): while the tick reads the account's stores a
+/// Sweep lease is live, so a key change cannot start under the reads. A task
+/// beside the tick looks at the gate each time the tick waits on SQLite. With
+/// nothing to judge, the read is the only lease the tick takes.
+#[tokio::test]
+async fn the_reads_run_under_a_sweep_lease() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = env(&["p-1", "p-2"]).await;
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let seen = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (seen, stop) = (seen.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                if crate::auth::writer_gate::counts(USER).sweeps > 0 {
+                    seen.store(true, Ordering::SeqCst);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now()).await;
+    stop.store(true, Ordering::SeqCst);
+    watcher.await.unwrap();
+    assert!(s.is_ok_and(|s| s.finished));
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "no Sweep lease was live while the tick read the stores"
+    );
+    assert_eq!(
+        crate::auth::writer_gate::counts(USER).sweeps,
+        0,
+        "and none after"
+    );
+}
+
 // -- what the pass must never do (source scans) --------------------------------
 
 fn production(src: &str) -> &str {
