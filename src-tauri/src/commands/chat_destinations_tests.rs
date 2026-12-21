@@ -186,6 +186,9 @@ struct Rig {
     model: String,
     /// Where the rig put shared.db, read right after QR_DATA_ROOT was set.
     db_path: std::path::PathBuf,
+    /// The inode and mtime of shared.db's directory, read right after the
+    /// rig's setup queries ran, so the WAL files they made are in it (see `dir_stamp`).
+    instance_stamp_at_start: String,
     _dir: tempfile::TempDir,
 }
 
@@ -229,11 +232,14 @@ where
     .fetch_one(&pool)
     .await
     .expect("a seeded hosted provider with a default model");
+    // After the setup queries: the WAL files they made are already in the directory.
+    let instance_stamp_at_start = dir_stamp(db_path.parent().expect("shared.db has a parent"));
     f(Rig {
         pool,
         provider,
         model,
         db_path,
+        instance_stamp_at_start,
         _dir: dir,
     })
     .await;
@@ -241,6 +247,94 @@ where
         Some(v) => std::env::set_var("QR_DATA_ROOT", v),
         None => std::env::remove_var("QR_DATA_ROOT"),
     }
+}
+
+/// A directory's inode and mtime as one string, or why they cannot be read. The
+/// rig takes it at start and again in the failure block: a different inode means
+/// the directory was removed and made again, a different mtime means something
+/// created or removed an entry in it.
+fn dir_stamp(p: &std::path::Path) -> String {
+    match std::fs::metadata(p) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
+                .unwrap_or_else(|| "unreadable".into());
+            #[cfg(unix)]
+            let ino = std::os::unix::fs::MetadataExt::ino(&m).to_string();
+            #[cfg(not(unix))]
+            let ino = "n/a".to_string();
+            format!("inode={ino} mtime={mtime}")
+        }
+        Err(e) => format!("unreadable: {e}"),
+    }
+}
+
+/// A real create of a file in `dir`, the open SQLite's own create would make:
+/// what it did, as the io error's kind and OS error number. The probe is
+/// removed again.
+fn probe_create(dir: &std::path::Path) -> String {
+    let probe = dir.join(format!(".rig-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+            "created and removed".into()
+        }
+        Err(e) => format!(
+            "failed: kind={:?} os_error={:?} ({e})",
+            e.kind(),
+            e.raw_os_error()
+        ),
+    }
+}
+
+/// This process's threads as `name x count`, and the total, from /proc.
+fn thread_summary() -> String {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return "unavailable".into();
+    };
+    let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut total = 0;
+    for t in tasks.flatten() {
+        total += 1;
+        let name = std::fs::read_to_string(t.path().join("comm"))
+            .map(|n| n.trim().to_string())
+            .unwrap_or_else(|_| "?".into());
+        *tally.entry(name).or_default() += 1;
+    }
+    let list: Vec<String> = tally.iter().map(|(n, c)| format!("{n} x{c}")).collect();
+    format!("{total} threads: {}", list.join(", "))
+}
+
+/// The "Max open files" line of /proc/self/limits: soft and hard.
+fn open_file_limit() -> String {
+    std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|l| {
+            l.lines()
+                .find(|l| l.starts_with("Max open files"))
+                .map(|l| l.split_whitespace().skip(3).collect::<Vec<_>>().join(" "))
+        })
+        .map(|l| format!("soft/hard {l}"))
+        .unwrap_or_else(|| "unavailable".into())
+}
+
+/// Free bytes on the filesystem that holds the first of `paths` that exists,
+/// named with that path.
+fn free_space(paths: &[&std::path::Path]) -> String {
+    for p in paths {
+        if let Some(b) = crate::auth::key_rotation_io::available_space(p) {
+            return format!("{b} bytes free on the filesystem of {p:?}");
+        }
+    }
+    "unavailable".into()
 }
 
 impl Rig {
@@ -275,13 +369,22 @@ impl Rig {
             .unwrap_or_else(|e| format!("unavailable: {e}"));
         let env_root = std::env::var("QR_DATA_ROOT");
         let resolved_now = crate::providers::utils::db_path_shared();
+        let stamp_now = dir_stamp(parent);
+        let probe = probe_create(parent);
+        let space = free_space(&[parent, rig_dir, std::env::temp_dir().as_path()]);
         format!(
             "rig diagnostic: {err:?}\n  rig tempdir: {rig_dir:?} exists={} ls={}\n  \
              QR_DATA_ROOT now: {env_root:?} (same as rig tempdir: {})\n  \
              db path at rig start: {:?} exists={}\n  \
              db path resolved now: {resolved_now:?} (same as at start: {})\n  \
              parent {parent:?} exists={} ls={}\n  \
-             pool size={} idle={} open descriptors={fds} thread={:?}",
+             probe create in parent: {probe}\n  \
+             parent inode/mtime at rig start: {}\n  \
+             parent inode/mtime now:          {stamp_now} (unchanged: {})\n  \
+             pool size={} idle={} open descriptors={fds} limit={}\n  \
+             {}\n  \
+             {space}\n  \
+             thread={:?}",
             rig_dir.exists(),
             ls(rig_dir),
             env_root.as_deref().map(std::path::Path::new) == Ok(rig_dir),
@@ -290,8 +393,12 @@ impl Rig {
             resolved_now == self.db_path,
             parent.exists(),
             ls(parent),
+            self.instance_stamp_at_start,
+            stamp_now == self.instance_stamp_at_start,
             self.pool.size(),
             self.pool.num_idle(),
+            open_file_limit(),
+            thread_summary(),
             std::thread::current().name(),
         )
     }
