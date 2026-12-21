@@ -483,6 +483,11 @@ TABLE model_quality_scores
   focus_run_id TEXT notnull=1 pk=0 default=None
   recorded_at TEXT notnull=1 pk=0 default=None
   extra_metadata TEXT notnull=1 pk=0 default=Some("'{}'")
+TABLE nightly_judge_drops
+  output_id TEXT notnull=1 pk=1 default=None
+  judge_model TEXT notnull=1 pk=0 default=None
+  confidence REAL notnull=1 pk=0 default=None
+  recorded_at TEXT notnull=1 pk=0 default=None
 TABLE outputs
   id TEXT notnull=0 pk=1 default=None
   focus_run_id TEXT notnull=1 pk=0 default=None

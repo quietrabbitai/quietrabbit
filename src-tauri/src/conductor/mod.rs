@@ -37,6 +37,7 @@ pub mod model_resolver;
 pub mod model_resolver_input;
 pub mod model_selection;
 pub mod nightly_batch;
+pub mod nightly_quality;
 pub mod personal_fact_bridge;
 pub mod personal_fact_fields;
 pub mod plan_approval;

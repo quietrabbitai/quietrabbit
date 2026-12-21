@@ -1551,7 +1551,7 @@ mod tests {
         ),
         (
             "nightly_batch_sweep",
-            "shared.db only today (nightly_batch::run_periodic_sweep); it must take a lease before it ever touches an account store",
+            "nightly_batch::run_periodic_sweep is shared.db only; nightly_quality::run_tick (items.id=593) takes a Sweep lease for each account-store read and each write, none held across a judge call",
         ),
     ];
 

@@ -986,7 +986,8 @@ async fn async_main() {
             // shouldn't take down other sweeps" precedent. Part 1 only
             // resolves qr-admin.focus's identity as a self-check; it writes no
             // Topic/output rows -- that's items.id=52 Part 3+ once real
-            // findings exist to attach.
+            // findings exist to attach. items.id=593 (Part 2) adds the nightly
+            // quality pass to the same tick; it takes its own Sweep leases.
             let nightly_batch_handle = app.handle().clone();
             quietrabbit_lib::task_supervision::spawn_supervised(
                 "nightly_batch_sweep",
@@ -994,12 +995,30 @@ async fn async_main() {
                 move || {
                     let nightly_batch_handle = nightly_batch_handle.clone();
                     async move {
+                        use quietrabbit_lib::conductor::nightly_quality;
+                        // items.id=593: the nightly quality pass asks on the same
+                        // tick. Its judge has its own local-only client (one
+                        // owner, as OllamaClient asks); run_tick returns quietly
+                        // unless every condition holds (nightly_quality.rs).
+                        let judge = nightly_quality::OllamaJudge(OllamaClient::new());
                         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
                         loop {
                             ticker.tick().await;
                             let pool = nightly_batch_handle.state::<sqlx::SqlitePool>();
                             quietrabbit_lib::conductor::nightly_batch::run_periodic_sweep(&pool)
                                 .await;
+                            let keys = nightly_batch_handle
+                                .state::<quietrabbit_lib::auth::registry::KeyRegistry>();
+                            let scheduler = nightly_batch_handle.state::<Arc<ConductorScheduler>>();
+                            let account = nightly_quality::resident_account(&keys).await;
+                            let _ = nightly_quality::run_tick(
+                                &pool,
+                                account.as_ref(),
+                                &scheduler,
+                                &judge,
+                                chrono::Utc::now(),
+                            )
+                            .await;
                         }
                     }
                 },

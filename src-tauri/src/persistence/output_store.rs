@@ -431,6 +431,9 @@ pub async fn save_output(
 pub struct OutputCreationMetadata {
     /// The model that produced the content (key `producing_model_id`).
     pub producing_model_id: Option<String>,
+    /// The hosted provider it was called at (key `producing_provider_id`,
+    /// items.id=593); None, and no key, for a local model.
+    pub producing_provider_id: Option<String>,
     /// That step's task type (key `producing_task_type`).
     pub producing_task_type: Option<String>,
 }
@@ -438,6 +441,7 @@ pub struct OutputCreationMetadata {
 /// The JSON key names, one place (items.id=592).
 pub const PRODUCING_MODEL_ID_KEY: &str = "producing_model_id";
 pub const PRODUCING_TASK_TYPE_KEY: &str = "producing_task_type";
+pub const PRODUCING_PROVIDER_ID_KEY: &str = "producing_provider_id";
 
 impl OutputCreationMetadata {
     /// The extra_metadata text: a JSON object with only the keys that are set.
@@ -448,6 +452,9 @@ impl OutputCreationMetadata {
         }
         if let Some(t) = &self.producing_task_type {
             map.insert(PRODUCING_TASK_TYPE_KEY.to_owned(), t.clone().into());
+        }
+        if let Some(p) = &self.producing_provider_id {
+            map.insert(PRODUCING_PROVIDER_ID_KEY.to_owned(), p.clone().into());
         }
         serde_json::Value::Object(map).to_string()
     }
@@ -4144,10 +4151,11 @@ mod tests {
             let full = OutputCreationMetadata {
                 producing_model_id: Some("model-one".to_owned()),
                 producing_task_type: Some("generate".to_owned()),
+                ..Default::default()
             };
             let model_only = OutputCreationMetadata {
                 producing_model_id: Some("model-two".to_owned()),
-                producing_task_type: None,
+                ..Default::default()
             };
             for (id, meta) in [
                 ("o-full", Some(&full)),

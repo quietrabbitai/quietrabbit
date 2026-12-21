@@ -307,6 +307,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/outputs_020.sql"),
     },
     SchemaFile {
+        prefix: "outputs",
+        version: 21,
+        sql: include_str!("../../schema/outputs_021.sql"),
+    },
+    SchemaFile {
         prefix: "personal",
         version: 1,
         sql: include_str!("../../schema/personal_001.sql"),
@@ -655,6 +660,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         prefix: "shared",
         version: 54,
         sql: include_str!("../../schema/shared_054.sql"),
+    },
+    SchemaFile {
+        prefix: "shared",
+        version: 55,
+        sql: include_str!("../../schema/shared_055.sql"),
     },
     SchemaFile {
         prefix: "tier3_cookies",
@@ -2898,15 +2908,15 @@ mod tests {
             .await
             .expect("shared migration chain must apply cleanly on a fresh db");
         assert_eq!(
-            applied, 54,
-            "expected all fifty-four shared schema versions to apply"
+            applied, 55,
+            "expected all fifty-five shared schema versions to apply"
         );
 
         let version: (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_version")
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 54);
+        assert_eq!(version.0, 55);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3502,8 +3512,8 @@ mod tests {
             .expect("drift-healing run must succeed");
 
         assert_eq!(
-            applied, 53,
-            "shared v2 through v54 should count as newly applied from a stale v1 database"
+            applied, 54,
+            "shared v2 through v55 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -4397,7 +4407,7 @@ mod tests {
 
         assert_eq!(
             result.expect("migration must apply cleanly"),
-            20,
+            21,
             "outputs_001 + outputs_002 + outputs_003 + outputs_004 + outputs_005 + \
              outputs_006 + outputs_007 + outputs_008 + outputs_009 + outputs_010 + \
              outputs_011 + outputs_012 + outputs_013 + outputs_014 + outputs_015 + \
@@ -4910,7 +4920,7 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=54).collect::<Vec<i64>>());
+        assert_eq!(versions, (1..=55).collect::<Vec<i64>>());
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)
@@ -6246,9 +6256,9 @@ mod tests {
             .await
             .expect("v11 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 10,
+            applied, 11,
             "outputs_011, outputs_012, outputs_013, outputs_014, outputs_015, outputs_016, \
-             outputs_017, outputs_018, outputs_019 and outputs_020 were pending"
+             outputs_017, outputs_018, outputs_019, outputs_020 and outputs_021 were pending"
         );
 
         for (table, expected) in FOCUS_RUN_TABLES.iter().zip(before) {
@@ -6301,9 +6311,9 @@ mod tests {
             .await
             .expect("v12 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 9,
-            "outputs_012, outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019 \
-             and outputs_020 were pending"
+            applied, 10,
+            "outputs_012, outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, \
+             outputs_020 and outputs_021 were pending"
         );
 
         let row: (i64, i64, i64) = sqlx::query_as(
@@ -6361,8 +6371,8 @@ mod tests {
             .await
             .expect("v13 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 8,
-            "outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019 and outputs_020 were pending"
+            applied, 9,
+            "outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020 and outputs_021 were pending"
         );
         assert_eq!(row_count(&mut conn, "outputs").await, 1);
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -6440,8 +6450,8 @@ mod tests {
             .await
             .expect("v14 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 7,
-            "outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019 and outputs_020 were pending"
+            applied, 8,
+            "outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020 and outputs_021 were pending"
         );
 
         for table in [
@@ -6580,8 +6590,8 @@ mod tests {
             .await
             .expect("v15 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 6,
-            "outputs_015, outputs_016, outputs_017, outputs_018, outputs_019 and outputs_020 were pending"
+            applied, 7,
+            "outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020 and outputs_021 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -6654,8 +6664,8 @@ mod tests {
             .await
             .expect("v16 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 5,
-            "outputs_016, outputs_017, outputs_018, outputs_019 and outputs_020 were pending"
+            applied, 6,
+            "outputs_016, outputs_017, outputs_018, outputs_019, outputs_020 and outputs_021 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -6705,6 +6715,33 @@ mod tests {
         );
     }
 
+    /// items.id=593: outputs_021 adds nightly_judge_drops. A populated v20 database
+    /// keeps its rows and the new table starts empty.
+    #[tokio::test]
+    async fn outputs_v20_to_v21_keeps_rows_and_adds_an_empty_drop_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = open_keyed_scratch(&tmp.path().join("outputs.db")).await;
+        apply_versions_up_to(&mut conn, "outputs", 20).await;
+        exec_all(
+            &mut conn,
+            &[
+                "INSERT INTO focus_runs (id, focus_id, started_at) \
+                 VALUES ('run1', 'f', '2026-01-01T00:00:00Z')",
+                "INSERT INTO outputs (id, focus_run_id, output_type, created_at, updated_at) \
+                 VALUES ('o1', 'run1', 'doc', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            ],
+        )
+        .await;
+
+        let applied = run_migrations(&mut conn, "outputs", Some(TEST_KEY_HEX))
+            .await
+            .expect("v21 must apply to a populated outputs.db");
+        assert_eq!(applied, 1, "outputs_021 was pending");
+        assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
+        assert_eq!(row_count(&mut conn, "outputs").await, 1);
+        assert_eq!(row_count(&mut conn, "nightly_judge_drops").await, 0);
+    }
+
     /// items.id=888 stage 4: outputs_019 adds focus_runs.context_key. A populated v18 database
     /// keeps its row, and the new column is NULL for it (a resumed run then has no chat:
     /// no latch read, no approval, as before this migration).
@@ -6725,7 +6762,10 @@ mod tests {
         let applied = run_migrations(&mut conn, "outputs", Some(TEST_KEY_HEX))
             .await
             .expect("v19 must apply to a populated outputs.db");
-        assert_eq!(applied, 2, "outputs_019 and outputs_020 were pending");
+        assert_eq!(
+            applied, 3,
+            "outputs_019, outputs_020 and outputs_021 were pending"
+        );
 
         let row: (Option<String>, Option<String>) =
             sqlx::query_as("SELECT user_input, context_key FROM focus_runs WHERE id = 'run1'")
@@ -6756,8 +6796,8 @@ mod tests {
             .await
             .expect("v18 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 3,
-            "outputs_018, outputs_019 and outputs_020 were pending"
+            applied, 4,
+            "outputs_018, outputs_019, outputs_020 and outputs_021 were pending"
         );
 
         let row: (Option<String>, Option<String>) =
@@ -6794,8 +6834,8 @@ mod tests {
             .await
             .expect("v17 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 4,
-            "outputs_017, outputs_018, outputs_019 and outputs_020 were pending"
+            applied, 5,
+            "outputs_017, outputs_018, outputs_019, outputs_020 and outputs_021 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);

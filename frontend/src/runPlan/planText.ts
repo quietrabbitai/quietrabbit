@@ -143,6 +143,14 @@ export function ceilingProblem(
   }
 }
 
+/** The notes under the approved chip: what an approval means, and for a one-time chat
+ *  that it lasts only until Quiet Rabbit is closed (the memory home). */
+export function approvedNotes(oneTimeChat: boolean, t: TFunction): string[] {
+  const notes = [t('plan.approvedNote')]
+  if (oneTimeChat) notes.push(t('plan.oneTime'))
+  return notes
+}
+
 /** The chip after approval (S1): the card's name, and the limit for a paid choice. */
 export function approvedLine(kind: CardKind, ceiling: bigint | null, t: TFunction): string {
   const name = cardName(kind, t)

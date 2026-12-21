@@ -3,7 +3,7 @@
 // its approval lasts only until Quiet Rabbit is closed (the memory home).
 import { useTranslation } from 'react-i18next'
 import type { CardKind } from './planCards'
-import { approvedLine } from './planText'
+import { approvedLine, approvedNotes } from './planText'
 import './runPlan.css'
 
 export interface PlanApprovedChipProps {
@@ -17,8 +17,11 @@ export function PlanApprovedChip({ kind, ceiling, oneTimeChat }: PlanApprovedChi
   return (
     <output className="run-plan-approved">
       <span className="run-plan-approved__chip">{approvedLine(kind, ceiling, t)}</span>
-      <span className="run-plan-approved__note">{t('plan.approvedNote')}</span>
-      {oneTimeChat && <span className="run-plan-approved__note">{t('plan.oneTime')}</span>}
+      {approvedNotes(oneTimeChat, t).map((note) => (
+        <span key={note} className="run-plan-approved__note">
+          {note}
+        </span>
+      ))}
     </output>
   )
 }

@@ -15,6 +15,8 @@ import {
   simulatedPlan,
 } from './devSimulatedRunPlan.ts'
 import { approvalRequest, planCards } from './planCards.ts'
+// runPlanFlow.test.ts runs from here, so frontend/package.json (a hot file) is not touched.
+await import('./runPlanFlow.test.ts')
 
 // Guard: under Node there is no Vite env, so the guarded entry point is inert, the
 // same inertness a production build gets (even with the switch set).
@@ -24,7 +26,7 @@ import { approvalRequest, planCards } from './planCards.ts'
 assert.equal(devSimulatedRunPlan(), null)
 delete (globalThis as { localStorage?: unknown }).localStorage
 
-assert.deepEqual([...SIMULATED_MODES], ['local', 'cloud', 'too_weak'])
+assert.deepEqual([...SIMULATED_MODES], ['local', 'cloud', 'too_weak', 'one_time'])
 
 const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string }): T => {
   assert.equal(r.status, 'ok', JSON.stringify(r))
@@ -60,6 +62,20 @@ const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string
   assert.equal(approval.approved, true)
   assert.equal(sim.sendNeedsPlan('chat-a'), false)
   assert.equal(sim.sendNeedsPlan('chat-b'), true)
+}
+
+// Only the one_time mode approves a one-time chat (task125 review F5).
+{
+  for (const mode of SIMULATED_MODES) {
+    const sim = new SimulatedRunPlan(mode)
+    const plan = must(sim.getRunPlan('f'))
+    const card = planCards(plan).cards.find((c) => c.choosable)
+    assert.ok(card, mode)
+    const approval = must(sim.approve(approvalRequest(plan, card, 2_000_000n, { personaId: 'p', contextKey: 'chat-a' })))
+    assert.equal(approval.one_time_chat, mode === 'one_time', mode)
+  }
+  const oneTime = planCards(simulatedPlan('one_time', 'f'))
+  assert.equal(oneTime.preselected, 'local', 'one_time shows the local plan')
 }
 
 // A stale digest answers the backend's code and approves nothing.
@@ -104,6 +120,7 @@ const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string
     'runPlan/devSimulatedRunPlan.test.ts',
     'runPlan/devSimulatedRunPlan.ts',
     'runPlan/runPlanApi.ts',
+    'runPlan/runPlanFlow.test.ts', // a test: it borrows simulatedPlan as a fixture
   ])
   const pane = fs.readFileSync(path.join(srcDir, 'chat', 'ChatPane.tsx'), 'utf8')
   const paneCalls = pane.match(/simulatedSendNeedsPlan\(/g) ?? []
