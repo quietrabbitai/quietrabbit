@@ -97,11 +97,16 @@ Focus and items.id=916 flips it; the hard purge ships before that.
   list_devices, get_device_sheet (read-only view; also addable_facts), preview_device_purge,
   purge_device, purge_all_devices (the separate withdraw-with-purge control), rename_device (device
   first, then refresh_subject_label of PRIMARY-subject cases; a retry completes it),
-  set_device_fact, clear_device_fact. Devices are named by E- handle. Codes: persona_not_found,
-  invalid_focus_id, device_not_found, invalid_device_name, name_in_use, unknown_field, invalid_value,
-  runs_still_running, catalogue_unavailable. NOT in R1: archive, manual create, per-case/delta delete,
-  editing the case and change parts of the sheet, ANY visibility setter or flag inheritance (the
-  decisions.id=513 flags exist on entities and nothing in R1 reads or writes them for owned entities).
+  set_device_fact, clear_device_fact, set_device_visibility (items.id=952: the privacy level
+  "normal", "sensitive" or "private" as the two decisions.id=513 flags through
+  owned_entity_store::set_owned_visibility; a STRICTER level stops the Focus's live runs first and
+  refuses with nothing changed, runs_still_running; the list and sheet carry privacy_level and each fact
+  kept_out). Devices are named by E- handle. Codes: persona_not_found, invalid_focus_id,
+  device_not_found, invalid_device_name, name_in_use, unknown_field, invalid_value (also a level that is
+  not one of the three), runs_still_running, catalogue_unavailable. NOT in R1: archive, manual create,
+  per-case/delta delete, editing the case and change parts of the sheet, flag inheritance. The flags
+  are READ at seeding (conductor::device_seeding: Sensitive keeps the name and every non-general fact
+  out, Private leaves the device out of every external rendering) and WRITTEN only by the setter.
 - Frontend (frontend/src/chat/DeviceLibrary.tsx, DeleteEverythingControl.tsx, useDeviceLibrary.ts,
   deviceLibraryApi.ts): a Devices entry beside the memory entry in CollectionConsentSection (not
   shown while the consent confirm is showing), the delete-everything control on the memory screen.

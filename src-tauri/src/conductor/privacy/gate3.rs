@@ -1562,8 +1562,9 @@ fn taxonomy_label(category: &str) -> String {
         "private_date" => "Personal date",
         "account_number" => "Account number",
         "secret" => "Sensitive value",
-        // items.id=933: placeholder wording, Chat-BRAND's.
-        CARRIED_FIELD_CATEGORY => "Personal detail",
+        // items.id=933: placeholder wording, Chat-BRAND's. items.id=952: "Saved"
+        // tells it apart from what the user typed in this request.
+        CARRIED_FIELD_CATEGORY => "Saved personal detail",
         // items.id=924: placeholder wording, Chat-BRAND's.
         DEVICE_FIELD_CATEGORY => "Device detail",
         _ => "Sensitive information",
@@ -4074,7 +4075,7 @@ mod tests {
         ];
         let spans = build_consent_spans(&entities, 1, 2, &sources);
         assert_eq!(spans[0].category, CARRIED_FIELD_CATEGORY);
-        assert_eq!(spans[0].user_label, "Personal detail");
+        assert_eq!(spans[0].user_label, "Saved personal detail");
         assert_eq!(spans[0].suggestion.as_deref(), Some("[a city]"));
         assert_eq!(spans[1].suggestion, None);
         assert_eq!(spans[2].suggestion.as_deref(), Some("[email address]"));

@@ -39,9 +39,17 @@
 //       the user's edit of one catalogued fact (conductor::device_fields).
 //   clear_device_fact(persona_id, focus_id, device, field)
 //       removes every version of one catalogued fact.
+//   set_device_visibility(persona_id, focus_id, device, level)
+//       items.id=952 (decisions.id=964): the device's privacy level, "normal",
+//       "sensitive" or "private" (owned_entity_store::set_owned_visibility; it
+//       applies to future outside requests, conductor::device_seeding). A change to a
+//       STRICTER level first stops the Focus's live runs, like a purge, and refuses
+//       with nothing changed if one ignores the stop (runs_still_running); a run
+//       parked before any change is refused at its resume by the seed pin. Built on
+//       recommendation (items.id=952 D1: A for a looser level, B for a stricter one).
 // NOT in R1 (decisions.id=891 plan): archiving a device, creating one by hand,
-// per-case or per-change delete, editing the case and change parts of the sheet,
-// and any visibility setter.
+// per-case or per-change delete, and editing the case and change parts of the
+// sheet.
 //
 // EVERY command: takes writer_gate::command first (a key rotation waits for it),
 // derives the user and the data key from the unlocked session through
@@ -52,7 +60,8 @@
 //
 // Error strings are short codes for the frontend: persona_not_found,
 // invalid_focus_id, device_not_found, invalid_device_name, name_in_use,
-// unknown_field, invalid_value, runs_still_running, catalogue_unavailable.
+// unknown_field, invalid_value (also a privacy level that is not one of the
+// three), runs_still_running, catalogue_unavailable.
 // Anything else is a store error's own text.
 
 use std::time::Duration;
@@ -63,7 +72,8 @@ use tauri::State;
 
 use crate::auth::registry::KeyRegistry;
 use crate::commands::persona::session_user_and_key;
-use crate::conductor::device_fields::{self, ValueError, SUBJECT_CLASS_FIELD};
+use crate::conductor::device_fields::{self, FieldDef, ValueError, SUBJECT_CLASS_FIELD};
+use crate::conductor::device_seeding::covers;
 use crate::persistence::case_store::{self, EntityRole};
 use crate::persistence::entity_purge::{self, PurgeCounts, PurgeError};
 use crate::persistence::handles::{self, HandleError};
@@ -79,11 +89,43 @@ const SHEET_CHANGES_MAX: usize = 50;
 // IPC types
 // ---------------------------------------------------------------------------
 
+/// items.id=952: a device's privacy level as the screen shows and sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum DevicePrivacyLevel {
+    Normal,
+    Sensitive,
+    Private,
+}
+
+impl From<owned::PrivacyLevel> for DevicePrivacyLevel {
+    fn from(l: owned::PrivacyLevel) -> Self {
+        match l {
+            owned::PrivacyLevel::Normal => DevicePrivacyLevel::Normal,
+            owned::PrivacyLevel::Sensitive => DevicePrivacyLevel::Sensitive,
+            owned::PrivacyLevel::Private => DevicePrivacyLevel::Private,
+        }
+    }
+}
+
+/// The level a command argument names; anything else is invalid_value.
+fn parse_level(raw: &str) -> Result<owned::PrivacyLevel, String> {
+    match raw {
+        "normal" => Ok(owned::PrivacyLevel::Normal),
+        "sensitive" => Ok(owned::PrivacyLevel::Sensitive),
+        "private" => Ok(owned::PrivacyLevel::Private),
+        _ => Err("invalid_value".to_owned()),
+    }
+}
+
 /// One device in the list. `handle` names it in every other command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct DeviceSummary {
     pub handle: String,
     pub display_name: String,
+    /// items.id=952: Normal, Sensitive or Private. Private means the device is left
+    /// out of every outside request.
+    pub privacy_level: DevicePrivacyLevel,
     /// The subject class fact (device:endpoint:laptop), when set.
     pub subject_class: Option<String>,
     /// Active catalogued facts.
@@ -100,6 +142,11 @@ pub struct DeviceFact {
     pub category: String,
     pub value: String,
     pub recorded_at: String,
+    /// items.id=952: true when the device's level keeps this fact out of outside
+    /// requests (the level is not Normal and the catalogue's sensitivity tag of the
+    /// field is covered, device_seeding::covers). The screen marks it from this flag
+    /// only, never from a list of its own.
+    pub kept_out: bool,
 }
 
 /// A case kept for the device, as a summary. No id: R1 has no per-case action.
@@ -160,6 +207,11 @@ fn summary_of(c: &PurgeCounts) -> DevicePurgeSummary {
         changes: n(c.deltas),
         facts: n(c.facts),
     }
+}
+
+/// items.id=952: whether `level` keeps a fact of this field out of outside requests.
+fn kept_out(level: owned::PrivacyLevel, def: &FieldDef) -> bool {
+    level != owned::PrivacyLevel::Normal && covers(&def.sensitivity)
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +324,7 @@ async fn summarize(
     Ok(DeviceSummary {
         handle: handles::entity_handle(focus_id, &entity.id),
         display_name: entity.display_name.clone(),
+        privacy_level: owned::PrivacyLevel::of(entity).into(),
         subject_class: facts
             .iter()
             .find(|f| f.field_name == SUBJECT_CLASS_FIELD)
@@ -341,6 +394,7 @@ pub(crate) async fn get_device_sheet_for_session(
             category: def.category.clone(),
         })
         .collect();
+    let level = owned::PrivacyLevel::of(&entity);
     let facts = active
         .into_iter()
         .filter_map(|f| {
@@ -348,6 +402,7 @@ pub(crate) async fn get_device_sheet_for_session(
             Some(DeviceFact {
                 label: def.label.clone(),
                 category: def.category.clone(),
+                kept_out: kept_out(level, def),
                 field_name: f.field_name,
                 value: f.value,
                 recorded_at: f.created_at,
@@ -519,9 +574,13 @@ pub(crate) async fn set_device_fact_for_session(
         .into_iter()
         .find(|f| f.field_name == def.name)
         .ok_or_else(|| "device_not_found".to_owned())?;
+    let entity = owned::get_owned_active(&mut db.personal, focus_id, &entity_id)
+        .await
+        .map_err(owned_err)?;
     Ok(DeviceFact {
         label: def.label.clone(),
         category: def.category.clone(),
+        kept_out: kept_out(owned::PrivacyLevel::of(&entity), def),
         field_name: fact.field_name,
         value: fact.value,
         recorded_at: fact.created_at,
@@ -545,6 +604,47 @@ pub(crate) async fn clear_device_fact_for_session(
         .await
         .map_err(purge_err)?;
     Ok(())
+}
+
+/// items.id=952: set the device's privacy level. `wait` is how long the Focus's live
+/// runs get to end when the level becomes stricter (the command passes
+/// entity_purge::RUN_STOP_WAIT; tests shorten it). Setting the level it already has
+/// changes nothing and stops nothing.
+#[allow(clippy::too_many_arguments)] // the session, the Persona, the Focus, the device, the level and the wait, as in the purge bodies
+pub(crate) async fn set_device_visibility_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    focus_id: &str,
+    device: &str,
+    level: &str,
+    wait: Duration,
+) -> Result<DeviceSummary, String> {
+    require_persona(pool, user_id, persona_id).await?;
+    require_focus_id(focus_id)?;
+    let level = parse_level(level)?;
+    let (entity_id, current) = {
+        let mut db = open_dbs(user_id, persona_id, key_hex).await?;
+        let entity_id = resolve(&mut db, focus_id, device).await?;
+        let entity = owned::get_owned_active(&mut db.personal, focus_id, &entity_id)
+            .await
+            .map_err(owned_err)?;
+        (entity_id, owned::PrivacyLevel::of(&entity))
+    };
+    // D1 B: a live pass seeded the device at the old level and would keep using it,
+    // so a stricter level stops the Focus's live runs first. A looser one (D1 A) only
+    // applies to future requests.
+    if level > current {
+        entity_purge::stop_focus_runs(user_id, persona_id, focus_id, wait)
+            .await
+            .map_err(purge_err)?;
+    }
+    let mut db = open_dbs(user_id, persona_id, key_hex).await?;
+    let entity = owned::set_owned_visibility(&mut db.personal, focus_id, &entity_id, level)
+        .await
+        .map_err(owned_err)?;
+    summarize(&mut db, focus_id, &entity).await
 }
 
 // ---------------------------------------------------------------------------
@@ -737,6 +837,38 @@ pub async fn clear_device_fact(
         &focus_id,
         &device,
         &field,
+    )
+    .await
+}
+
+/// items.id=952: sets the device's privacy level ("normal", "sensitive" or
+/// "private") for future outside requests. A stricter level stops the Focus's live
+/// runs first (up to a minute); Err("runs_still_running") means one ignored the stop
+/// and NOTHING was changed: try again.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_device_visibility(
+    persona_id: String,
+    focus_id: String,
+    device: String,
+    level: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<DeviceSummary, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    set_device_visibility_for_session(
+        &pool,
+        &user_id,
+        &key_hex,
+        &persona_id,
+        &focus_id,
+        &device,
+        &level,
+        entity_purge::RUN_STOP_WAIT,
     )
     .await
 }
@@ -1579,6 +1711,256 @@ mod tests {
         assert!(list(&e).await.unwrap().is_empty());
     }
 
+    // -- items.id=952: the privacy level ------------------------------------------
+
+    async fn set_level(e: &Env, handle: &str, level: &str) -> Result<DeviceSummary, String> {
+        set_device_visibility_for_session(
+            &e.pool, &e.user, &e.key, &e.persona, FOCUS, handle, level, SHORT,
+        )
+        .await
+    }
+
+    /// T3: a handle of another Focus or Persona, a malformed handle and a level that is
+    /// not one of the three are refused with the codes, and nothing changes.
+    #[tokio::test]
+    async fn set_device_visibility_refuses_a_handle_from_another_persona_or_focus() {
+        let e = env().await;
+        let (_router, h) = device(&e, FOCUS, "Router", "r:1").await;
+        let err = set_device_visibility_for_session(
+            &e.pool, &e.user, &e.key, &e.persona, OTHER, &h, "private", SHORT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "device_not_found");
+        let other_persona = add_persona(&e.pool, &e.user, &e.key).await;
+        let err = set_device_visibility_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &other_persona,
+            FOCUS,
+            &h,
+            "private",
+            SHORT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "device_not_found");
+        for bad in ["E-nothing", "", "not a handle"] {
+            assert_eq!(
+                set_level(&e, bad, "private").await.unwrap_err(),
+                "device_not_found",
+                "{bad}"
+            );
+        }
+        for bad in ["secret", "Private", " private", ""] {
+            assert_eq!(
+                set_level(&e, &h, bad).await.unwrap_err(),
+                "invalid_value",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            list(&e).await.unwrap()[0].privacy_level,
+            DevicePrivacyLevel::Normal
+        );
+    }
+
+    /// T8: the list and the sheet carry the level, and kept_out follows the catalogue's
+    /// sensitivity tag of each field (never a list of the screen's own).
+    #[tokio::test]
+    async fn the_device_list_and_sheet_carry_the_level_and_kept_out_follows_the_catalogue_tag() {
+        let e = env().await;
+        let (router, h) = device(&e, FOCUS, "Router", "r:1").await;
+        put(&e, &router, "firmware_version", "1.0").await;
+        put(&e, &router, "serial_number", "SN-1").await;
+        put(&e, &router, "isp_context", "Fibre Co").await;
+        let catalogue = device_fields::registry().unwrap();
+        for (level, want) in [
+            ("sensitive", DevicePrivacyLevel::Sensitive),
+            ("private", DevicePrivacyLevel::Private),
+            ("normal", DevicePrivacyLevel::Normal),
+        ] {
+            let summary = set_level(&e, &h, level).await.unwrap();
+            assert_eq!(summary.privacy_level, want);
+            assert_eq!(list(&e).await.unwrap()[0].privacy_level, want);
+            let sheet = sheet(&e, &h).await.unwrap();
+            assert_eq!(sheet.device.privacy_level, want);
+            assert_eq!(sheet.facts.len(), 3);
+            for f in &sheet.facts {
+                let covered = covers(&catalogue.field(&f.field_name).unwrap().sensitivity);
+                assert_eq!(
+                    f.kept_out,
+                    want != DevicePrivacyLevel::Normal && covered,
+                    "{level} {}",
+                    f.field_name
+                );
+            }
+            let fact = set_device_fact_for_session(
+                &e.pool,
+                &e.user,
+                &e.key,
+                &e.persona,
+                FOCUS,
+                &h,
+                "serial_number",
+                "SN-2",
+            )
+            .await
+            .unwrap();
+            assert_eq!(fact.kept_out, want != DevicePrivacyLevel::Normal, "{level}");
+        }
+        // The serialized words are the three lowercase levels.
+        assert_eq!(
+            serde_json::to_string(&DevicePrivacyLevel::Sensitive).unwrap(),
+            "\"sensitive\""
+        );
+    }
+
+    /// T9 and D1: the setter needs no consent and works in a latched chat; a stricter
+    /// level stops the Focus's live runs first and refuses with nothing changed when one
+    /// ignores the stop; a looser level stops nothing.
+    #[tokio::test]
+    async fn the_setter_is_not_consent_gated_and_a_stricter_level_stops_live_runs_first() {
+        let e = env().await;
+        let (_router, h) = device(&e, FOCUS, "Router", "r:1").await;
+        {
+            let mut db = dbs(&e).await;
+            latch_write_suppressed(&mut db.outputs, CHAT, FOCUS, "run-1")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            set_level(&e, &h, "sensitive").await.unwrap().privacy_level,
+            DevicePrivacyLevel::Sensitive
+        );
+
+        let lease =
+            crate::auth::writer_gate::acquire(&e.user, crate::auth::writer_gate::Kind::FocusRun)
+                .unwrap();
+        lease.bind_focus(&e.persona, FOCUS);
+        // Stricter, a run that ignores the stop: refused, nothing changed, the stop asked.
+        assert_eq!(
+            set_level(&e, &h, "private").await.unwrap_err(),
+            "runs_still_running"
+        );
+        assert!(
+            lease.stop_token().is_cancelled(),
+            "the run was asked to stop"
+        );
+        assert_eq!(
+            list(&e).await.unwrap()[0].privacy_level,
+            DevicePrivacyLevel::Sensitive
+        );
+        drop(lease);
+
+        // Looser with a live run: no stop, applies to future requests.
+        let lease =
+            crate::auth::writer_gate::acquire(&e.user, crate::auth::writer_gate::Kind::FocusRun)
+                .unwrap();
+        lease.bind_focus(&e.persona, FOCUS);
+        assert_eq!(
+            set_level(&e, &h, "normal").await.unwrap().privacy_level,
+            DevicePrivacyLevel::Normal
+        );
+        assert!(
+            !lease.stop_token().is_cancelled(),
+            "a looser level stops nothing"
+        );
+        // The same level again stops nothing either.
+        assert_eq!(
+            set_level(&e, &h, "normal").await.unwrap().privacy_level,
+            DevicePrivacyLevel::Normal
+        );
+        assert!(!lease.stop_token().is_cancelled());
+
+        // Stricter with a run that honours the stop: it ends and the level is set.
+        let stop = lease.stop_token().clone();
+        let run = tokio::spawn(async move {
+            stop.cancelled().await;
+            drop(lease);
+        });
+        assert_eq!(
+            set_level(&e, &h, "private").await.unwrap().privacy_level,
+            DevicePrivacyLevel::Private
+        );
+        run.await.unwrap();
+    }
+
+    /// T10: the setter is never model facing: no store op, writer, block or Focus file
+    /// names it or the store function behind it.
+    #[test]
+    fn the_setter_is_never_model_facing() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        walk(&root.join("src/conductor"), &mut files);
+        walk(&root.join("block_data"), &mut files);
+        walk(&root.join("../app/core_artifacts"), &mut files);
+        assert!(files.len() > 20, "the scan found the sources");
+        for f in files {
+            let Ok(text) = std::fs::read_to_string(&f) else {
+                continue;
+            };
+            // The file without its test module (tests elsewhere may call the store).
+            let production = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
+            for name in ["set_device_visibility", "set_owned_visibility"] {
+                assert!(!production.contains(name), "{} names {name}", f.display());
+            }
+        }
+    }
+
+    /// T11: the level changes only what goes outside: a Private device is still
+    /// listed, its sheet shows every fact, and it can be renamed and edited.
+    #[tokio::test]
+    async fn a_suppressed_device_is_still_listed_and_editable_locally() {
+        let e = env().await;
+        let (router, h) = device(&e, FOCUS, "Router", "r:1").await;
+        put(&e, &router, "serial_number", "SN-1").await;
+        set_level(&e, &h, "private").await.unwrap();
+        let listed = list(&e).await.unwrap();
+        assert_eq!(
+            (listed.len(), listed[0].display_name.as_str()),
+            (1, "Router")
+        );
+        let renamed = rename_device_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            FOCUS,
+            &h,
+            "Home router",
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed.privacy_level, DevicePrivacyLevel::Private);
+        set_device_fact_for_session(
+            &e.pool, &e.user, &e.key, &e.persona, FOCUS, &h, "make", "Acme",
+        )
+        .await
+        .unwrap();
+        let sheet = sheet(&e, &h).await.unwrap();
+        let values: Vec<&str> = sheet.facts.iter().map(|f| f.value.as_str()).collect();
+        assert!(
+            values.contains(&"SN-1") && values.contains(&"Acme"),
+            "{values:?}"
+        );
+        assert_eq!(sheet.device.display_name, "Home router");
+    }
+
     // -- shape ---------------------------------------------------------------
 
     fn production() -> String {
@@ -1595,7 +1977,11 @@ mod tests {
     fn every_command_takes_the_gate_first_and_derives_the_user_from_the_session() {
         let src = production();
         let commands: Vec<&str> = src.split("#[tauri::command]").skip(1).collect();
-        assert_eq!(commands.len(), 8, "the R1 set, no more");
+        assert_eq!(
+            commands.len(),
+            9,
+            "the R1 set and the privacy level (items.id=952), no more"
+        );
         for body in commands {
             let sig_end = body.find("{\n").unwrap();
             let sig = &body[..sig_end];
@@ -1614,15 +2000,16 @@ mod tests {
         }
     }
 
-    /// The R1 set has no archive, no manual create, no visibility setter, and none of
-    /// the commands consults or sets the collection consent or the latch.
+    /// The R1 set has no archive and no manual create, and none of the commands
+    /// consults or sets the collection consent or the latch. The privacy level
+    /// (items.id=952) never names the two flags here: the store maps a level to them
+    /// (owned_entity_store::PrivacyLevel), so no command can set one alone.
     #[test]
-    fn the_r1_set_has_no_archive_create_or_visibility_and_touches_no_consent() {
+    fn the_r1_set_has_no_archive_or_create_and_touches_no_consent() {
         let src = production();
         for forbidden in [
             "archive_device",
             "create_device",
-            "set_device_visibility",
             "redact_identification",
             "hide_from_shared_surfaces",
             "requires_collection_consent",

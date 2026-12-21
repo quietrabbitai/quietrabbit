@@ -395,9 +395,22 @@ async fn extract_text(kind: DocumentKind, bytes: &Arc<Vec<u8>>) -> Result<String
     }
 }
 
+/// items.id=596: what store_ingested_document did. Exactly one field is set:
+/// `output_id` when the document was stored, `duplicate_of` when an earlier
+/// import of this Persona has the same content and the caller did not ask to
+/// import it anyway (nothing was stored).
 #[derive(Debug, Serialize, Type)]
 pub struct StoreIngestedDocumentResponse {
+    pub output_id: Option<String>,
+    pub duplicate_of: Option<DuplicateDocument>,
+}
+
+/// items.id=596: the earlier import with the same content, for the Library's
+/// notice (open it, or import anyway).
+#[derive(Debug, Serialize, Type)]
+pub struct DuplicateDocument {
     pub output_id: String,
+    pub original_filename: Option<String>,
 }
 
 /// Store an uploaded/ingested document: writes its bytes to an encrypted
@@ -430,6 +443,7 @@ pub async fn store_ingested_document(
     sensitivity: String,
     content: Option<String>,
     file_path: Option<String>,
+    import_duplicate: Option<bool>,
 ) -> Result<StoreIngestedDocumentResponse, String> {
     // items.id=638: the account comes from the session, never from the webview.
     let user_id = crate::auth::session::require_session(&key_registry)
@@ -500,6 +514,21 @@ pub async fn store_ingested_document(
         }
         _ => unreachable!("validated exactly one of content/file_path above"),
     };
+
+    // items.id=596: an exact duplicate (same plaintext SHA-256) of a document this
+    // Persona already imported is not stored unless the caller asks for it: the
+    // user is shown a notice and chooses to open the earlier one or import anyway.
+    // A failed lookup does not block the import (the check is a convenience).
+    if !import_duplicate.unwrap_or(false) {
+        if let Some(earlier) =
+            find_duplicate_import(&user_id, &persona_id, &key_hex_str, &bytes).await
+        {
+            return Ok(StoreIngestedDocumentResponse {
+                output_id: None,
+                duplicate_of: Some(earlier),
+            });
+        }
+    }
 
     let output_id = uuid::Uuid::new_v4().to_string();
     persist_ingested_document(
@@ -602,7 +631,32 @@ pub async fn store_ingested_document(
         });
     }
 
-    Ok(StoreIngestedDocumentResponse { output_id })
+    Ok(StoreIngestedDocumentResponse {
+        output_id: Some(output_id),
+        duplicate_of: None,
+    })
+}
+
+/// items.id=596: the newest earlier import of this Persona with exactly these
+/// bytes, or None. A lookup that fails is logged and counts as no duplicate,
+/// so it never stops an import.
+async fn find_duplicate_import(
+    user_id: &str,
+    persona_id: &str,
+    key_hex_str: &str,
+    bytes: &[u8],
+) -> Option<DuplicateDocument> {
+    let hash = crate::persistence::ingested_document_store::content_sha256_hex(bytes);
+    match output_store::find_ingested_duplicate(user_id, persona_id, key_hex_str, &hash).await {
+        Ok(found) => found.map(|d| DuplicateDocument {
+            output_id: d.output_id,
+            original_filename: d.original_filename,
+        }),
+        Err(e) => {
+            log::warn!("store_ingested_document: the duplicate check could not run: {e}");
+            None
+        }
+    }
 }
 
 /// Retrieve an ingested document's current-version bytes, decrypted.
@@ -1101,6 +1155,146 @@ mod tests {
             .await
             .unwrap();
         assert!(record.is_some(), "the outputs row must exist");
+    }
+
+    // -- import-time exact-duplicate detection (items.id=596) ------------------
+
+    async fn persist_bytes(
+        persona: &str,
+        output_id: &str,
+        key_hex_str: &str,
+        name: &str,
+        bytes: &[u8],
+    ) {
+        persist_ingested_document(
+            TEST_USER,
+            persona,
+            &TEST_DATA_KEY,
+            key_hex_str,
+            output_id,
+            INGESTED_DOCUMENT_OUTPUT_TYPE,
+            "writing-assistant",
+            None,
+            "general",
+            name,
+            bytes,
+            None,
+        )
+        .await
+        .expect("must save");
+    }
+
+    /// Every import keeps the SHA-256 of its plaintext in extra_metadata.
+    #[tokio::test]
+    async fn an_import_keeps_the_sha256_of_its_plaintext() {
+        let _root = DataRoot::new().await;
+        let key = key_hex(&TEST_DATA_KEY);
+        persist_bytes(TEST_PERSONA, "out-h", &key, "a.txt", b"abc").await;
+        let mut conn = output_store::open_outputs_db(TEST_USER, TEST_PERSONA, &key)
+            .await
+            .unwrap();
+        let meta: String =
+            sqlx::query_scalar("SELECT extra_metadata FROM outputs WHERE id = 'out-h'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        // The published SHA-256 of "abc".
+        assert_eq!(
+            meta["content_sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_bytes_in_the_same_persona_are_a_duplicate() {
+        let _root = DataRoot::new().await;
+        let key = key_hex(&TEST_DATA_KEY);
+        persist_bytes(TEST_PERSONA, "out-first", &key, "first.txt", b"same text").await;
+        let found = find_duplicate_import(TEST_USER, TEST_PERSONA, &key, b"same text")
+            .await
+            .expect("an exact duplicate");
+        assert_eq!(found.output_id, "out-first");
+        assert_eq!(found.original_filename.as_deref(), Some("first.txt"));
+        assert!(
+            find_duplicate_import(TEST_USER, TEST_PERSONA, &key, b"same text ")
+                .await
+                .is_none(),
+            "one byte more is not an exact duplicate"
+        );
+    }
+
+    /// Contextual separation: another Persona's import is never compared.
+    #[tokio::test]
+    async fn another_personas_import_is_never_a_duplicate() {
+        let _root = DataRoot::new().await;
+        let key = key_hex(&TEST_DATA_KEY);
+        persist_bytes("ingest-596-other", "out-other", &key, "x.txt", b"shared").await;
+        assert!(
+            find_duplicate_import(TEST_USER, TEST_PERSONA, &key, b"shared")
+                .await
+                .is_none()
+        );
+    }
+
+    /// A deleted or archived document, an import made before hashes were stored,
+    /// and a document that got a new version are not matched.
+    #[tokio::test]
+    async fn only_a_document_the_library_shows_with_its_first_content_matches() {
+        let _root = DataRoot::new().await;
+        let key = key_hex(&TEST_DATA_KEY);
+        for id in ["out-del", "out-arch", "out-old", "out-bumped"] {
+            persist_bytes(TEST_PERSONA, id, &key, "d.txt", id.as_bytes()).await;
+        }
+        output_store::delete_output(TEST_USER, TEST_PERSONA, &key, "out-del", None)
+            .await
+            .unwrap();
+        output_store::bump_ingested_document_version(
+            TEST_USER,
+            TEST_PERSONA,
+            &key,
+            "out-bumped",
+            "/fake/v2.enc",
+        )
+        .await
+        .unwrap();
+        {
+            let mut conn = output_store::open_outputs_db(TEST_USER, TEST_PERSONA, &key)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE outputs SET status = 'archived' WHERE id = 'out-arch'")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE outputs SET extra_metadata = '{}' WHERE id = 'out-old'")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        for id in ["out-del", "out-arch", "out-old", "out-bumped"] {
+            assert!(
+                find_duplicate_import(TEST_USER, TEST_PERSONA, &key, id.as_bytes())
+                    .await
+                    .is_none(),
+                "{id}"
+            );
+        }
+    }
+
+    /// The check is a convenience: a lookup that cannot run (the account's key is
+    /// being changed) does not stop the import, it just finds nothing.
+    #[tokio::test]
+    async fn a_duplicate_check_that_cannot_run_does_not_block() {
+        let _root = DataRoot::new().await;
+        let key = key_hex(&TEST_DATA_KEY);
+        persist_bytes(TEST_PERSONA, "out-r", &key, "r.txt", b"rotating").await;
+        let flag = crate::auth::epoch_guard::begin_rotation(TEST_USER).unwrap();
+        assert!(
+            find_duplicate_import(TEST_USER, TEST_PERSONA, &key, b"rotating")
+                .await
+                .is_none()
+        );
+        drop(flag);
     }
 
     #[tokio::test]

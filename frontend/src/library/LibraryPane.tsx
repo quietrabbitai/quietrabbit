@@ -34,6 +34,7 @@ import { DocumentRow, getDocumentDisplayName } from './DocumentRow'
 import { latestReads } from '../lib/reads'
 import './LibraryPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
+import { importOutcome } from './importOutcome.ts'
 
 export interface LibraryPaneProps {
   userId: string
@@ -172,8 +173,17 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   const [viewError, setViewError] = useState<string | null>(null)
   const [copyStatus, setCopyStatus] = useState<'pending' | 'success' | 'error' | null>(null)
   const [copyError, setCopyError] = useState<string | null>(null)
-  const [importStatus, setImportStatus] = useState<'pending' | 'success' | 'error' | null>(null)
+  const [importStatus, setImportStatus] = useState<
+    'pending' | 'success' | 'error' | 'duplicate' | null
+  >(null)
   const [importError, setImportError] = useState<string | null>(null)
+  // items.id=596: the earlier import with the same content, and the picked file,
+  // so "Import anyway" can send it again with import_duplicate set.
+  const [duplicateOf, setDuplicateOf] = useState<{
+    outputId: string
+    name: string | null
+    path: string
+  } | null>(null)
 
   // items.id=573: set when a lineage link jumps across the qr_generated/
   // external_ingested toggle -- the sourceView-change effect below resets
@@ -335,43 +345,59 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   // which parameter supplied it, so no extension allowlist is needed
   // client-side any more. This also fixes original_filename for text files:
   // the content path always hardcoded "pasted-content.txt".
-  const handleImportClick = useCallback(() => {
-    if (selectedOutputId === null) return
+  // Stores the picked file and links it as the selected document's new version.
+  // items.id=596: an exact duplicate of an earlier import in this Persona is not
+  // stored unless importDuplicate is set; the pane shows a notice instead.
+  const runImport = useCallback(
+    (path: string, importDuplicate: boolean) => {
+      if (selectedOutputId === null) return
+      const selected = outputs.find((o) => o.id === selectedOutputId)
+      const focusSlug = selected?.focus_slug ?? null
 
-    open({ multiple: false, directory: false })
-      .then((path) => {
-        if (path === null) return // dialog cancelled
+      setAction('import')
+      setImportStatus('pending')
+      setImportError(null)
+      setDuplicateOf(null)
 
-        const selected = outputs.find((o) => o.id === selectedOutputId)
-        const focusSlug = selected?.focus_slug ?? null
+      if (!selected || focusSlug === null) {
+        setImportStatus('error')
+        setImportError(t('navShell.libraryPane.importMissingFocusError'))
+        return
+      }
 
-        setAction('import')
-        setImportStatus('pending')
-        setImportError(null)
-
-        if (!selected || focusSlug === null) {
-          setImportStatus('error')
-          setImportError(t('navShell.libraryPane.importMissingFocusError'))
-          return
-        }
-
-        return commands
-          .storeIngestedDocument(
-            personaId,
-            focusSlug,
-            selected.project_entity_id,
-            selected.sensitivity,
-            null,
-            path,
-          )
-          .then((storeResult) => {
-            if (storeResult.status !== 'ok') {
-              setImportStatus('error')
-              setImportError(storeResult.error)
-              return
-            }
-            return commands
-              .updateActiveDocument(storeResult.data.output_id, selectedOutputId,personaId)
+      return commands
+        .storeIngestedDocument(
+          personaId,
+          focusSlug,
+          selected.project_entity_id,
+          selected.sensitivity,
+          null,
+          path,
+          importDuplicate,
+        )
+        .then((storeResult) => {
+          if (storeResult.status !== 'ok') {
+            setImportStatus('error')
+            setImportError(storeResult.error)
+            return
+          }
+          const outcome = importOutcome(storeResult.data)
+          if (outcome.kind === 'duplicate') {
+            setImportStatus('duplicate')
+            setDuplicateOf({
+              outputId: outcome.earlierOutputId,
+              name: outcome.earlierName,
+              path,
+            })
+            return
+          }
+          if (outcome.kind === 'malformed') {
+            setImportStatus('error')
+            setImportError('')
+            return
+          }
+          return commands
+              .updateActiveDocument(outcome.outputId, selectedOutputId,personaId)
               .then((linkResult) => {
                 if (linkResult.status !== 'ok') {
                   setImportStatus('error')
@@ -385,14 +411,34 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
                   if (result.status === 'ok') setOutputs(result.data)
                 })
               })
-          })
+        })
+    },
+    [selectedOutputId, personaId, outputs, sourceView, t],
+  )
+
+  const handleImportClick = useCallback(() => {
+    if (selectedOutputId === null) return
+
+    open({ multiple: false, directory: false })
+      .then((path) => {
+        if (path === null) return // dialog cancelled
+        return runImport(path, false)
       })
       .catch((err: unknown) => {
         setAction('import')
         setImportStatus('error')
         setImportError(err instanceof Error ? err.message : String(err))
       })
-  }, [selectedOutputId, personaId, outputs, sourceView, t])
+  }, [selectedOutputId, runImport])
+
+  // items.id=596: "Import anyway" sends the same file again, allowing the duplicate.
+  const handleImportAnyway = useCallback(() => {
+    if (duplicateOf === null) return
+    Promise.resolve(runImport(duplicateOf.path, true)).catch((err: unknown) => {
+      setImportStatus('error')
+      setImportError(err instanceof Error ? err.message : String(err))
+    })
+  }, [duplicateOf, runImport])
 
   // items.id=558: the discoverable entry point toggles between the two
   // views -- no separate "close" affordance needed, since re-clicking it
@@ -434,6 +480,21 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     },
     [sourceView, applyLineageSelection],
   )
+
+  // items.id=596: "Open it" on the duplicate notice goes to the earlier import,
+  // which is always in the Imported view, the same way a lineage link does.
+  const handleOpenDuplicate = useCallback(() => {
+    if (duplicateOf === null) return
+    const target = duplicateOf.outputId
+    setDuplicateOf(null)
+    setImportStatus(null)
+    if (sourceView !== 'external_ingested') {
+      setPendingLineageTarget({ outputId: target, openView: true })
+      setSourceView('external_ingested')
+      return
+    }
+    applyLineageSelection(target, true)
+  }, [duplicateOf, sourceView, applyLineageSelection])
 
   const otherSourceLinkKey =
     sourceView === 'qr_generated'
@@ -554,6 +615,21 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         <div className="library-pane__action-pane">
           {importStatus === 'pending' && <p>{t('navShell.libraryPane.importPending')}</p>}
           {importStatus === 'success' && <p>{t('navShell.libraryPane.importSuccess')}</p>}
+          {importStatus === 'duplicate' && duplicateOf !== null && (
+            <output>
+              <p>
+                {duplicateOf.name === null
+                  ? t('navShell.libraryPane.importDuplicateNoticeNoName')
+                  : t('navShell.libraryPane.importDuplicateNotice', { name: duplicateOf.name })}
+              </p>
+              <button type="button" onClick={handleOpenDuplicate}>
+                {t('navShell.libraryPane.importDuplicateOpen')}
+              </button>
+              <button type="button" onClick={handleImportAnyway}>
+                {t('navShell.libraryPane.importDuplicateImportAnyway')}
+              </button>
+            </output>
+          )}
           {importStatus === 'error' && (
             <p role="alert" className="library-pane__copy-error">
               {sharedErrorText(t, importError ?? '')}

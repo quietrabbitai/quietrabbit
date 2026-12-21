@@ -63,9 +63,16 @@
 // persisted, serialized or logged (Debug prints counts only), rebuilt by every pass and
 // so on resume. The carry scan of a hosted step (carry_scan::classify_devices) raises or
 // removes every occurrence of an ask or never value of it. Its fingerprint (a SHA-256 of
-// the entity ids, fields, values and disclosures, never a value) is what a checkpoint
-// pins (resume_pin DEVICE_SEED_KEY): a device edited, renamed, added or re-disclosed
-// between a park and its resume refuses the resume.
+// the entity ids, fields, values and disclosures and each device's level, never a value)
+// is what a checkpoint pins (resume_pin DEVICE_SEED_KEY): a device edited, renamed,
+// added, re-disclosed or set to another privacy level (items.id=952) between a park and
+// its resume refuses the resume.
+//
+// PRIVACY LEVEL (items.id=952, decisions.id=964): the user's Normal, Sensitive or
+// Private on the device screen is stored as the two decisions.id=513 flags
+// (owned_entity_store, the device screen only). Sensitive (redact) keeps the name and
+// every covered fact out (covers(): every sensitivity but general); Private (hide) also
+// leaves the device out of every external rendering. Locally nothing changes.
 
 use std::collections::HashMap;
 
@@ -127,15 +134,36 @@ struct SeededDevice {
     visibility: VisibilityDecision,
 }
 
-/// items.id=924 unit 3: a value's disclosure once decisions.id=513 has spoken. A
-/// device that is not Visible at the Boundary (redacted, suppressed, or anything else)
-/// keeps its pass facts and turns its name and every other fact into never: Boundary
-/// behaviour is invariant, so no answer in a review may release them.
-fn effective(d: Disclosure, visibility: VisibilityDecision) -> Disclosure {
-    if visibility == VisibilityDecision::Visible || d == Disclosure::Pass {
+/// items.id=924 unit 3, amended by items.id=952 (decisions.id=964): a value's
+/// disclosure once decisions.id=513 has spoken. A device that is Visible at the
+/// Boundary keeps the catalogue's word. Any other answer (Redacted is the Sensitive
+/// level, Suppressed the Private one) turns every COVERED value into never and leaves
+/// the rest at the catalogue's word: Boundary behaviour is invariant, so no answer in a
+/// review may release a covered value. What is covered follows the field's
+/// SENSITIVITY, not its disclosure (`covers`), so a personal field the catalogue later
+/// makes pass still stays out at Sensitive (items.id=953).
+fn effective(d: Disclosure, visibility: VisibilityDecision, covered: bool) -> Disclosure {
+    if visibility == VisibilityDecision::Visible || !covered {
         d
     } else {
         Disclosure::Never
+    }
+}
+
+/// items.id=952 D2: the sensitivities the Sensitive and Private levels keep out:
+/// every tag but general (personal, medical, financial, and any tag added later).
+/// Built on recommendation (D2 B). A device's name is always covered.
+pub fn covers(sensitivity: &str) -> bool {
+    sensitivity != "general"
+}
+
+/// The word a fingerprint row holds for a visibility answer.
+fn visibility_word(v: VisibilityDecision) -> &'static str {
+    match v {
+        VisibilityDecision::Visible => "visible",
+        VisibilityDecision::Redacted => "redacted",
+        VisibilityDecision::Suppressed => "suppressed",
+        VisibilityDecision::EligibleInSpecializedSurfaceOnly => "specialized_only",
     }
 }
 
@@ -150,6 +178,10 @@ pub struct DeviceSeed {
     subject: Option<SeededDevice>,
     /// The devices the brief listed, when it was read.
     brief: Vec<SeededDevice>,
+    /// items.id=952: each seeded device's answer at the Boundary (its privacy level),
+    /// once per entity, for the fingerprint: Sensitive and Private seed the same
+    /// values, so the values alone cannot tell them apart.
+    levels: Vec<(String, VisibilityDecision)>,
 }
 
 impl std::fmt::Debug for DeviceSeed {
@@ -182,7 +214,10 @@ impl DeviceSeed {
     ) -> SeededDevice {
         let visibility = evaluate_object_visibility(entity, "entity", SurfaceClass::Boundary, None);
         let entity_id = entity.id.as_str();
-        let name_disclosure = effective(catalogue.device_name_disclosure, visibility);
+        if !self.levels.iter().any(|(id, _)| id == entity_id) {
+            self.levels.push((entity_id.to_owned(), visibility));
+        }
+        let name_disclosure = effective(catalogue.device_name_disclosure, visibility, true);
         let mut push =
             |field: &str, value: &str, d: Disclosure, cred: bool, sugg: &Option<String>| {
                 let value = value.trim();
@@ -215,23 +250,22 @@ impl DeviceSeed {
                 push(
                     &def.name,
                     &f.value,
-                    effective(def.disclosure, visibility),
+                    effective(def.disclosure, visibility, covers(&def.sensitivity)),
                     def.access_credential_flag,
                     &def.suggestion,
                 );
             }
         }
-        let (class, facts) = split_facts(catalogue, facts.to_vec());
+        let (class, _) = split_facts(catalogue, facts.to_vec());
+        // The same facts split_facts keeps (catalogued, subject class apart), in the
+        // same order, each at its effective word.
         let facts = facts
-            .into_iter()
-            .map(|(label, value, word)| {
-                // split_facts carries the catalogue's word; an unknown one is never.
-                let d = match word.as_str() {
-                    "pass" => Disclosure::Pass,
-                    "ask" => Disclosure::Ask,
-                    _ => Disclosure::Never,
-                };
-                (label, value, effective(d, visibility).as_str().to_owned())
+            .iter()
+            .filter(|f| f.field_name != SUBJECT_CLASS_FIELD)
+            .filter_map(|f| {
+                let def = catalogue.field(&f.field_name)?;
+                let d = effective(def.disclosure, visibility, covers(&def.sensitivity));
+                Some((def.label.clone(), f.value.clone(), d.as_str().to_owned()))
             })
             .collect();
         SeededDevice {
@@ -335,8 +369,8 @@ impl DeviceSeed {
     }
 
     /// The pin of this seed: None when nothing was seeded (no entry is written), else
-    /// a SHA-256 over every (entity, field, value, disclosure), sorted, and the brief's
-    /// device count. Never a value.
+    /// a SHA-256 over every (entity, field, value, disclosure), sorted, each seeded
+    /// device's level (items.id=952) and the brief's device count. Never a value.
     pub fn fingerprint(&self) -> Option<String> {
         if self.is_empty() {
             return None;
@@ -357,6 +391,18 @@ impl DeviceSeed {
         rows.sort();
         let mut h = Sha256::new();
         for r in &rows {
+            h.update(r.as_bytes());
+            h.update(b"\n");
+        }
+        // items.id=952: each device's level, so a change between Sensitive and Private
+        // (which seed the same values) also refuses a resume.
+        let mut levels: Vec<String> = self
+            .levels
+            .iter()
+            .map(|(id, v)| format!("{id}\0level\0{}", visibility_word(*v)))
+            .collect();
+        levels.sort();
+        for r in &levels {
             h.update(r.as_bytes());
             h.update(b"\n");
         }
@@ -1677,5 +1723,234 @@ mod tests {
             "- E-a: Study laptop (device:endpoint:laptop) | Make: Lenovo | Model: ThinkPad X1\n\
              - E-b: [device] (device:endpoint:laptop) | Make: Lenovo | Model: ThinkPad X1"
         );
+    }
+
+    // -- items.id=952: the privacy level ------------------------------------------
+
+    /// T4: at Sensitive the name and every covered (non-general) fact stay out of the
+    /// external subject_context and brief, and the general facts are kept.
+    #[test]
+    fn sensitive_keeps_the_name_and_every_covered_fact_out_and_leaves_general_facts() {
+        let cat = device_fields::registry().unwrap();
+        let mut subject = DeviceSeed::default();
+        subject.add_for_test(
+            cat,
+            &entity_for_test("ent-1", "Study laptop", true, false),
+            &rma_facts_for_test(),
+            true,
+        );
+        let outside = subject.external_subject_context();
+        assert_eq!(
+            outside,
+            "Device: [device] (device:endpoint:laptop)\nMake: Lenovo\nModel: ThinkPad X1"
+        );
+        for kept_out in [
+            "Study laptop",
+            "2025-03-14",
+            "PF2ABC3D",
+            "help@warranty.example",
+        ] {
+            assert!(!outside.contains(kept_out), "{kept_out}");
+        }
+        let mut brief = DeviceSeed::default();
+        brief.add_for_test(
+            cat,
+            &entity_for_test("ent-1", "Study laptop", true, false),
+            &rma_facts_for_test(),
+            false,
+        );
+        assert_eq!(
+            brief.external_device_brief(),
+            "- E-ent-1: [device] (device:endpoint:laptop) | Make: Lenovo | Model: ThinkPad X1"
+        );
+        for v in subject.values() {
+            let general = v.field == "subject_class"
+                || cat.field(&v.field).is_some_and(|d| !covers(&d.sensitivity));
+            let want = if general {
+                Disclosure::Pass
+            } else {
+                Disclosure::Never
+            };
+            assert_eq!(v.disclosure, want, "{}", v.field);
+        }
+    }
+
+    /// T5: at Private the device is in no external rendering, as the subject or in the
+    /// brief, whatever else the pass seeded.
+    #[test]
+    fn private_leaves_the_device_out_of_every_external_rendering() {
+        let cat = device_fields::registry().unwrap();
+        let mut subject = DeviceSeed::default();
+        subject.add_for_test(
+            cat,
+            &entity_for_test("ent-1", "Study laptop", true, true),
+            &rma_facts_for_test(),
+            true,
+        );
+        assert_eq!(subject.external_subject_context(), "");
+        let mut brief = DeviceSeed::default();
+        for (id, name, redact, hide) in [
+            ("a", "Study laptop", true, true),
+            ("b", "Kitchen tablet", false, false),
+        ] {
+            brief.add_for_test(
+                cat,
+                &entity_for_test(id, name, redact, hide),
+                &rma_facts_for_test(),
+                false,
+            );
+        }
+        let outside = brief.external_device_brief();
+        assert!(
+            !outside.contains("E-a") && !outside.contains("Study"),
+            "{outside}"
+        );
+        assert!(outside.contains("E-b: Kitchen tablet"), "{outside}");
+    }
+
+    /// T6: what Sensitive keeps out follows the field's sensitivity, not its disclosure:
+    /// a personal field the catalogue lets pass (items.id=953 will move five) is never at
+    /// Sensitive and Private, and still pass at Normal.
+    #[test]
+    fn a_personal_pass_field_is_never_at_sensitive() {
+        let mut cat = device_fields::registry().unwrap().clone();
+        let f = cat
+            .fields
+            .iter_mut()
+            .find(|f| f.name == "purchase_date")
+            .unwrap();
+        assert_eq!(f.sensitivity, "personal");
+        f.disclosure = Disclosure::Pass;
+        f.suggestion = None;
+        cat.validate().expect("still valid");
+        for (redact, hide, want) in [
+            (false, false, Disclosure::Pass),
+            (true, false, Disclosure::Never),
+            (true, true, Disclosure::Never),
+        ] {
+            let mut seed = DeviceSeed::default();
+            seed.add_for_test(
+                &cat,
+                &entity_for_test("ent-1", "Study laptop", redact, hide),
+                &rma_facts_for_test(),
+                true,
+            );
+            let v = seed
+                .values()
+                .iter()
+                .find(|v| v.field == "purchase_date")
+                .unwrap();
+            assert_eq!(v.disclosure, want, "redact {redact} hide {hide}");
+            if (redact, hide) == (true, false) {
+                assert!(!seed.external_subject_context().contains("2025-03-14"));
+            }
+        }
+        // A general field stays at the catalogue's word at every level.
+        assert!(!covers("general"));
+        for tag in ["personal", "medical", "financial", "anything-new"] {
+            assert!(covers(tag), "{tag}");
+        }
+    }
+
+    /// T7: every level change changes the seed fingerprint, all six ordered pairs,
+    /// including Sensitive to Private and back (which seed the same values).
+    #[test]
+    fn every_level_change_changes_the_seed_fingerprint() {
+        let cat = device_fields::registry().unwrap();
+        let fp = |redact: bool, hide: bool| {
+            let mut seed = DeviceSeed::default();
+            seed.add_for_test(
+                cat,
+                &entity_for_test("ent-1", "Study laptop", redact, hide),
+                &rma_facts_for_test(),
+                true,
+            );
+            seed.fingerprint().unwrap()
+        };
+        let levels = [
+            ("normal", fp(false, false)),
+            ("sensitive", fp(true, false)),
+            ("private", fp(true, true)),
+        ];
+        for (a, fa) in &levels {
+            for (b, fb) in &levels {
+                if a != b {
+                    assert_ne!(fa, fb, "{a} -> {b}");
+                }
+            }
+        }
+        // The same level read twice pins the same.
+        assert_eq!(fp(true, false), fp(true, false));
+    }
+
+    /// T7, the resume half: a run parked before a level change fails closed on resume.
+    /// check_resume_pin (lifecycle.rs) refuses when resume_pin::current_device_seed differs
+    /// from the pinned fingerprint; this drives that function over the real stores, so
+    /// lifecycle.rs (a file another open series touches) is not edited.
+    #[tokio::test]
+    async fn a_run_parked_before_a_level_change_fails_closed_on_resume() {
+        use crate::conductor::tokens::{ActionDefinition, ExternalAccess, StepType};
+        let _root = TestRoot::new().await;
+        let mut db = dbs().await;
+        let laptop = device(&mut db, FOCUS, "Study laptop", "l:1").await;
+        put(&mut db, &laptop, "make", "Lenovo").await;
+        put(&mut db, &laptop, "serial_number", "PF2ABC3D").await;
+        activate(&mut db, "c1", FOCUS, &laptop).await;
+        let steps = vec![ActionDefinition {
+            action_id: "s1".to_owned(),
+            display_name: "s1".to_owned(),
+            guide_id: "g".to_owned(),
+            task_type: "general".to_owned(),
+            routing_tier: ExternalAccess::LocalOnly,
+            step_type: StepType::Generate,
+            output_var: None,
+            prompt_template: "About the device.".to_owned(),
+            field_requirements: HashMap::new(),
+            options_override: HashMap::new(),
+            external_access_override: None,
+            requires_user_handoff: false,
+            revisitable: true,
+            block_stable_id: None,
+            block_customization: None,
+            schedule_trigger: None,
+            guard: None,
+            declared_inputs: vec![SUBJECT_CONTEXT.to_owned()],
+            store_op: None,
+            and_guards: Vec::new(),
+            requirement: None,
+        }];
+        async fn pin(db: &mut Db, steps: &[ActionDefinition]) -> Option<String> {
+            crate::conductor::resume_pin::current_device_seed(
+                &mut db.outputs,
+                &mut db.personal,
+                Some(CHAT),
+                FOCUS,
+                steps,
+            )
+            .await
+            .unwrap()
+        }
+        let mut pins = vec![pin(&mut db, &steps)
+            .await
+            .expect("the step reads subject_context")];
+        for level in [
+            owned::PrivacyLevel::Sensitive,
+            owned::PrivacyLevel::Private,
+            owned::PrivacyLevel::Sensitive,
+            owned::PrivacyLevel::Normal,
+        ] {
+            let parked = pins.last().unwrap().clone();
+            owned::set_owned_visibility(&mut db.personal, FOCUS, &laptop, level)
+                .await
+                .unwrap();
+            let now = pin(&mut db, &steps).await.unwrap();
+            assert_ne!(
+                now, parked,
+                "a run parked before the change to {level:?} is refused"
+            );
+            pins.push(now);
+        }
+        // Back at Normal the pin is the original one again: only a change refuses.
+        assert_eq!(pins.first(), pins.last());
     }
 }

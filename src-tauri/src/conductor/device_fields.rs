@@ -368,7 +368,9 @@ mod tests {
     #[test]
     fn the_bundled_catalogue_validates_and_is_pinned() {
         let c = registry().expect("the bundled catalogue must validate");
-        assert_eq!(c.catalogue_version, 3);
+        // items.id=952 D5: 4 since the access_location wording changed (built on
+        // recommendation, D5 A), so a later reader can tell the catalogues apart.
+        assert_eq!(c.catalogue_version, 4);
         // The consent text and the seed list categories that match exactly what
         // is saved, so a new field is a deliberate act: change these with the data.
         let names: Vec<&str> = c.fields.iter().map(|f| f.name.as_str()).collect();
@@ -690,5 +692,48 @@ mod tests {
             let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
             assert!(!prod.contains("abstraction_tier"), "{path}");
         }
+    }
+
+    /// items.id=952 T12: the access field names the device's own address and its
+    /// review suggestion says so, so neither reads as the user's home address.
+    #[test]
+    fn access_location_reads_device_address() {
+        let c = registry().unwrap();
+        let f = c.field("access_location").unwrap();
+        assert_eq!(f.label, "Device address");
+        assert_eq!(f.suggestion.as_deref(), Some("[device address]"));
+        assert_eq!(
+            (f.sensitivity.as_str(), f.disclosure),
+            ("personal", Disclosure::Ask)
+        );
+    }
+
+    /// items.id=952 T13 (rider COND2-8, corrected): every field that can reach a
+    /// review as ask or never, because the catalogue does not let it pass or because a
+    /// privacy level covers its sensitivity (device_seeding::covers), fits the cut a
+    /// subject_context line makes (SUBJECT_VALUE_MAX_BYTES). A longer value would be
+    /// cut before the carry scan sees it, so the scan could miss its tail. Only pass
+    /// fields that no level covers (general) may be longer.
+    #[test]
+    fn every_field_that_can_be_ask_or_never_fits_the_subject_value_cut() {
+        use crate::conductor::device_seeding::{covers, SUBJECT_VALUE_MAX_BYTES};
+        let c = registry().unwrap();
+        let mut longer_general = Vec::new();
+        for f in &c.fields {
+            let can_be_asked = f.disclosure != Disclosure::Pass || covers(&f.sensitivity);
+            if can_be_asked {
+                assert!(
+                    f.max_bytes <= SUBJECT_VALUE_MAX_BYTES,
+                    "{}: {} bytes",
+                    f.name,
+                    f.max_bytes
+                );
+            } else if f.max_bytes > SUBJECT_VALUE_MAX_BYTES {
+                longer_general.push(f.name.as_str());
+            }
+        }
+        // The two shipped exceptions, both general and pass (the carry scan skips
+        // pass values): pinned so a new one is a deliberate act.
+        assert_eq!(longer_general, ["hardware_specs", "known_issues"]);
     }
 }

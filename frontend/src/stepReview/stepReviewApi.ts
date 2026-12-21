@@ -53,6 +53,10 @@ export async function resumeParkedRun(
   }
 }
 
+/** items.id=952 (rider G3-6): a send that worked, with how many "remember this"
+ *  answers could not be saved for next time (they were still used). */
+export type Sent = { status: 'ok'; rememberFailed: number } | { status: 'error'; error: string }
+
 /** The user's answers, recorded exactly as the modal built them
  *  (submit_element_consent_decision), then the run resumed. The server applies the
  *  recorded answers to the text it renders: nothing here supplies that text. */
@@ -60,7 +64,8 @@ export async function sendAnswers(
   personaId: string,
   runId: string,
   decisions: ElementDecision[],
-): Promise<Done> {
+): Promise<Sent> {
+  let rememberFailed = 0
   try {
     const recorded = await commands.submitElementConsentDecision({
       run_id: runId,
@@ -68,10 +73,12 @@ export async function sendAnswers(
       decisions_json: JSON.stringify(decisions),
     })
     if (recorded.status !== 'ok') return { status: 'error', error: recorded.error }
+    rememberFailed = recorded.data.remember_failed
   } catch (e) {
     return { status: 'error', error: message(e) }
   }
-  return resumeParkedRun(personaId, runId)
+  const resumed = await resumeParkedRun(personaId, runId)
+  return resumed.status === 'ok' ? { status: 'ok', rememberFailed } : resumed
 }
 
 /** decline_step_review: refuses the pending review and the backend cancels the run.

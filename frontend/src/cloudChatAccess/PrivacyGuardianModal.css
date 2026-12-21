@@ -368,3 +368,25 @@
   font-size: 0.8em;
   opacity: 0.8;
 }
+
+/* items.id=952: a fact that appears more than once is one row; its occurrences
+   are listed read-only under the header. Existing colours only. */
+.pg-modal__row-occurrences {
+  margin: 4px 0 8px;
+  font-size: 12px;
+  color: rgba(36, 44, 42, 0.6);
+}
+
+.pg-modal__row-occurrences-count {
+  display: block;
+  font-weight: 600;
+}
+
+.pg-modal__row-occurrence-list {
+  margin: 2px 0;
+  padding-left: 16px;
+}
+
+.pg-modal__row-occurrences-note {
+  display: block;
+}

@@ -18,6 +18,15 @@ use crate::persistence::output_store;
 /// value commands::ingest has always written.
 pub const INGESTED_DOCUMENT_OUTPUT_TYPE: &str = "ingested_document";
 
+/// items.id=596: the SHA-256 of an imported document's plaintext, lowercase hex.
+pub(crate) fn content_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The three writes of an import: the encrypted blob, the ingest-only
 /// focus_run row, the outputs row. If any of them fails the output's blob
 /// directory is removed (items.id=664) and the ORIGINAL error is returned, so
@@ -63,7 +72,15 @@ pub(crate) async fn persist_ingested_document(
             .await
             .map_err(|e| e.to_string())?;
 
-        output_store::save_ingested_output(
+        // items.id=596: the plaintext's hash, kept for import-time duplicate
+        // detection (commands::ingest). Every import stores it.
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            output_store::CONTENT_SHA256_KEY.to_owned(),
+            content_sha256_hex(bytes).into(),
+        );
+        let metadata = serde_json::Value::Object(metadata).to_string();
+        output_store::save_ingested_output_with_metadata(
             user_id,
             persona_id,
             key_hex_str,
@@ -76,6 +93,7 @@ pub(crate) async fn persist_ingested_document(
             &storage_path.to_string_lossy(),
             original_filename,
             mirrored_content,
+            &metadata,
         )
         .await
         .map_err(|e| e.to_string())?;

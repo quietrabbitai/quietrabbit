@@ -100,7 +100,7 @@ export const commands = {
 	reenterStep: (request: ReenterStepRequest) => typedError<ReenterStepResponse, string>(__TAURI_INVOKE("reenter_step", { request })),
 	submitConsentDecision: (request: SubmitConsentDecisionRequest) => typedError<null, string>(__TAURI_INVOKE("submit_consent_decision", { request })),
 	submitFloorConsentDecision: (request: SubmitFloorConsentDecisionRequest) => typedError<null, string>(__TAURI_INVOKE("submit_floor_consent_decision", { request })),
-	submitElementConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<null, string>(__TAURI_INVOKE("submit_element_consent_decision", { request })),
+	submitElementConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<ConsentRecorded, string>(__TAURI_INVOKE("submit_element_consent_decision", { request })),
 	/**
 	 *  items.id=92 -- process the user's proceed/cancel answer to a friction-gate
 	 *  block returned by commands::persona::update_focus_settings.
@@ -241,7 +241,7 @@ export const commands = {
 	 *  output_store::write_chat_copy_consent_decisions, which also rejects any
 	 *  run_id that is not a copy-review key. No messages row is involved.
 	 */
-	submitChatCopyConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<null, string>(__TAURI_INVOKE("submit_chat_copy_consent_decision", { request })),
+	submitChatCopyConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<ConsentRecorded, string>(__TAURI_INVOKE("submit_chat_copy_consent_decision", { request })),
 	getOnboardingFocusSuggestions: (personas: string[]) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_onboarding_focus_suggestions", { personas })),
 	submitOnboardingPersonaSelection: (personas: string[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_persona_selection", { personas })),
 	submitOnboardingFocusSelection: (focusSelections: NotImplementedPlaceholder[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_focus_selection", { focusSelections })),
@@ -943,7 +943,7 @@ export const commands = {
 	 *  extraction pass, out of scope here), so silently defaulting to "general"
 	 *  for a potentially sensitive upload would be the wrong failure direction.
 	 */
-	storeIngestedDocument: (personaId: string, focusSlug: string, projectEntityId: string | null, sensitivity: string, content: string | null, filePath: string | null) => typedError<StoreIngestedDocumentResponse, string>(__TAURI_INVOKE("store_ingested_document", { personaId, focusSlug, projectEntityId, sensitivity, content, filePath })),
+	storeIngestedDocument: (personaId: string, focusSlug: string, projectEntityId: string | null, sensitivity: string, content: string | null, filePath: string | null, importDuplicate: boolean | null) => typedError<StoreIngestedDocumentResponse, string>(__TAURI_INVOKE("store_ingested_document", { personaId, focusSlug, projectEntityId, sensitivity, content, filePath, importDuplicate })),
 	/**
 	 *  Retrieve an ingested document's current-version bytes, decrypted.
 	 *  Applies the same Focus-profile visibility check as
@@ -1113,6 +1113,13 @@ export const commands = {
 	renameDevice: (personaId: string, focusId: string, device: string, newName: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("rename_device", { personaId, focusId, device, newName })),
 	setDeviceFact: (personaId: string, focusId: string, device: string, field: string, value: string) => typedError<DeviceFact, string>(__TAURI_INVOKE("set_device_fact", { personaId, focusId, device, field, value })),
 	clearDeviceFact: (personaId: string, focusId: string, device: string, field: string) => typedError<null, string>(__TAURI_INVOKE("clear_device_fact", { personaId, focusId, device, field })),
+	/**
+	 *  items.id=952: sets the device's privacy level ("normal", "sensitive" or
+	 *  "private") for future outside requests. A stricter level stops the Focus's live
+	 *  runs first (up to a minute); Err("runs_still_running") means one ignored the stop
+	 *  and NOTHING was changed: try again.
+	 */
+	setDeviceVisibility: (personaId: string, focusId: string, device: string, level: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("set_device_visibility", { personaId, focusId, device, level })),
 	getHandoffState: (personaId: string, contextKey: string, focusId: string) => typedError<HandoffState, string>(__TAURI_INVOKE("get_handoff_state", { personaId, contextKey, focusId })),
 	getPendingStepReview: (request: StepReviewRunRequest) => typedError<{
 	review_id: string,
@@ -1502,6 +1509,15 @@ export type ConsentAuditEvent = {
 	created_at: string,
 };
 
+/**  items.id=952 (rider G3-6): what recording the review's answers reports back. */
+export type ConsentRecorded = {
+	/**
+	 *  How many "remember this" answers could not be saved for next time. The
+	 *  answers were used for this request; 0 when everything was remembered.
+	 */
+	remember_failed: number,
+};
+
 export type ConsentResult = {
 	/**
 	 *  `consent_state.current` after a consent, `consent_state.revoked` after
@@ -1661,6 +1677,13 @@ export type DeviceFact = {
 	category: string,
 	value: string,
 	recorded_at: string,
+	/**
+	 *  items.id=952: true when the device's level keeps this fact out of outside
+	 *  requests (the level is not Normal and the catalogue's sensitivity tag of the
+	 *  field is covered, device_seeding::covers). The screen marks it from this flag
+	 *  only, never from a list of its own.
+	 */
+	kept_out: boolean,
 };
 
 /**
@@ -1673,6 +1696,9 @@ export type DeviceFieldChoice = {
 	label: string,
 	category: string,
 };
+
+/**  items.id=952: a device's privacy level as the screen shows and sets it. */
+export type DevicePrivacyLevel = "normal" | "sensitive" | "private";
 
 /**  What a purge removed, or (from the preview) will remove. */
 export type DevicePurgeSummary = {
@@ -1695,6 +1721,11 @@ export type DeviceSheet = {
 export type DeviceSummary = {
 	handle: string,
 	display_name: string,
+	/**
+	 *  items.id=952: Normal, Sensitive or Private. Private means the device is left
+	 *  out of every outside request.
+	 */
+	privacy_level: DevicePrivacyLevel,
 	/**  The subject class fact (device:endpoint:laptop), when set. */
 	subject_class: string | null,
 	/**  Active catalogued facts. */
@@ -1772,6 +1803,15 @@ export type DocumentSettingsView = {
 	chosen: Settings | null,
 	/**  The settings where chosen differs from usual, in ALL order. */
 	changed: DocumentSettingName[],
+};
+
+/**
+ *  items.id=596: the earlier import with the same content, for the Library's
+ *  notice (open it, or import anyway).
+ */
+export type DuplicateDocument = {
+	output_id: string,
+	original_filename: string | null,
 };
 
 export type EarlierValue = {
@@ -3606,8 +3646,15 @@ export type StepReviewRunRequest = {
 	run_id: string,
 };
 
+/**
+ *  items.id=596: what store_ingested_document did. Exactly one field is set:
+ *  `output_id` when the document was stored, `duplicate_of` when an earlier
+ *  import of this Persona has the same content and the caller did not ask to
+ *  import it anyway (nothing was stored).
+ */
 export type StoreIngestedDocumentResponse = {
-	output_id: string,
+	output_id: string | null,
+	duplicate_of: DuplicateDocument | null,
 };
 
 export type StrategyView = {

@@ -297,13 +297,21 @@ pub async fn submit_floor_consent_decision(
     Ok(())
 }
 
+/// items.id=952 (rider G3-6): what recording the review's answers reports back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ConsentRecorded {
+    /// How many "remember this" answers could not be saved for next time. The
+    /// answers were used for this request; 0 when everything was remembered.
+    pub remember_failed: u32,
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn submit_element_consent_decision(
     mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
-) -> Result<(), String> {
+) -> Result<ConsentRecorded, String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
@@ -317,7 +325,7 @@ pub async fn submit_element_consent_decision(
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
 
-    output_store::write_element_consent_decisions(
+    let remember_failed = output_store::write_element_consent_decisions(
         &request.user_id,
         &request.persona_id,
         &key_hex_str,
@@ -325,7 +333,8 @@ pub async fn submit_element_consent_decision(
         &request.decisions_json,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(ConsentRecorded { remember_failed })
 }
 
 /// items.id=92 -- process the user's proceed/cancel answer to a friction-gate
@@ -910,7 +919,7 @@ pub async fn submit_chat_copy_consent_decision(
     mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
-) -> Result<(), String> {
+) -> Result<ConsentRecorded, String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
@@ -924,7 +933,7 @@ pub async fn submit_chat_copy_consent_decision(
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
 
-    output_store::write_chat_copy_consent_decisions(
+    let remember_failed = output_store::write_chat_copy_consent_decisions(
         &request.user_id,
         &request.persona_id,
         &key_hex_str,
@@ -932,7 +941,8 @@ pub async fn submit_chat_copy_consent_decision(
         &request.decisions_json,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(ConsentRecorded { remember_failed })
 }
 
 // ---------------------------------------------------------------------------
@@ -1910,6 +1920,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 1, "the span with no fact key is not remembered");
+    }
+
+    /// items.id=952 T15 (rider G3-6): a "remember this" that cannot be saved is
+    /// reported to the caller, not only logged; the answer itself is still recorded.
+    #[tokio::test]
+    async fn a_failed_remember_is_reported_not_only_logged() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        // personal.db (where a standing preference is saved) is unreadable;
+        // outputs.db (where the decisions go) is fine.
+        let personal = crate::providers::utils::db_path_personal(USER_ID, PERSONA_ID).unwrap();
+        std::fs::create_dir_all(personal.parent().unwrap()).unwrap();
+        std::fs::write(&personal, b"not a database").unwrap();
+        let json = format!(
+            "[{},{},{}]",
+            element_json("s1", "keep_private", Some("fact-a"), true),
+            element_json("s2", "generalize", Some("fact-b"), true),
+            element_json("s3", "generalize", Some("fact-c"), false)
+        );
+
+        let recorded = submit_element_consent_decision(
+            element_request(RUN_ID, &json),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("the answers are recorded");
+
+        assert_eq!(recorded, ConsentRecorded { remember_failed: 2 });
+        assert_eq!(
+            consent_rows(RUN_ID).await.len(),
+            3,
+            "every answer is recorded"
+        );
+    }
+
+    /// Everything remembered: the report says none failed.
+    #[tokio::test]
+    async fn a_remember_that_works_reports_nothing_failed() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let json = format!(
+            "[{}]",
+            element_json("s1", "keep_private", Some("fact-a"), true)
+        );
+        let recorded = submit_element_consent_decision(
+            element_request(RUN_ID, &json),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recorded.remember_failed, 0);
     }
 
     /// Already answered: a later answer for the same span wins in the reader.

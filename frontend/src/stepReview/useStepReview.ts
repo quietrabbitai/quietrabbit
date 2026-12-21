@@ -46,6 +46,10 @@ export interface StepReviewController {
   retrySend: (runId: string) => void
   recheck: (runId: string) => void
   dismiss: (runId: string) => void
+  /** items.id=952 (rider G3-6): the last answers were used, but a "remember this"
+   *  among them could not be saved. Shown once, after the review. */
+  rememberFailed: boolean
+  dismissRememberFailed: () => void
 }
 
 export interface UseStepReviewOptions {
@@ -54,6 +58,7 @@ export interface UseStepReviewOptions {
 
 export function useStepReview({ personaId }: UseStepReviewOptions): StepReviewController {
   const [state, setState] = useState<HostState>(INITIAL_STATE)
+  const [rememberFailed, setRememberFailed] = useState(false)
   const stateRef = useRef<HostState>(INITIAL_STATE)
   const aliveRef = useRef(true)
 
@@ -79,13 +84,14 @@ export function useStepReview({ personaId }: UseStepReviewOptions): StepReviewCo
           })
           return
         case 'send':
-          void sendAnswers(personaId, effect.runId, effect.decisions).then((r) =>
+          void sendAnswers(personaId, effect.runId, effect.decisions).then((r) => {
+            if (r.status === 'ok' && r.rememberFailed > 0 && aliveRef.current) setRememberFailed(true)
             dispatch(
               r.status === 'ok'
                 ? { type: 'send_done', runId: effect.runId }
                 : { type: 'send_failed', runId: effect.runId, message: r.error },
-            ),
-          )
+            )
+          })
           return
         case 'decline':
           void declinePendingReview(personaId, effect.runId).then((r) =>
@@ -181,5 +187,7 @@ export function useStepReview({ personaId }: UseStepReviewOptions): StepReviewCo
     retrySend: useCallback((runId: string) => dispatch({ type: 'retry_send', runId }), [dispatch]),
     recheck: useCallback((runId: string) => dispatch({ type: 'recheck', runId }), [dispatch]),
     dismiss: useCallback((runId: string) => dispatch({ type: 'dismiss', runId }), [dispatch]),
+    rememberFailed,
+    dismissRememberFailed: useCallback(() => setRememberFailed(false), []),
   }
 }

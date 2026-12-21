@@ -42,8 +42,11 @@ frontend and docs (U4).
   StoreTokens: every seeded device's name and catalogued facts at their EFFECTIVE disclosure, the flag and
   the suggestion, and what the external rendering needs. In memory only (Debug prints counts), rebuilt each
   pass. decisions.id=513 is evaluated per device at seeding (evaluate_object_visibility, Boundary): a device
-  that is not Visible keeps its pass facts and its name and every other fact become never (Boundary is
-  invariant: no answer may release them).
+  that is not Visible (Sensitive or Private, items.id=952) has its name and every COVERED fact made never,
+  where covered follows the field's SENSITIVITY (device_seeding::covers: every tag but general), not its
+  disclosure; an uncovered (general) fact keeps the catalogue's word (Boundary is invariant: no answer may
+  release a covered value). The seed fingerprint includes each device's level, so any level change refuses
+  a parked run's resume.
 - THE EXTERNAL RENDERING (StoreTokens::apply_external_devices, called only by render_prompt_with_disclosure,
   after the seeds; scan). A hosted step that names subject_context or device_library_brief receives the
   same skeleton with never facts dropped, a never name shown as "[device]", and a suppressed device left
@@ -96,10 +99,12 @@ frontend and docs (U4).
       seeded device fact before it parks cannot resume. Hashing the store at checkpoint time would not fix
       it (completed steps saw the old values); the fix is keeping the seeded values in the checkpoint, a
       later design for the Tech Support build (items.id=915, 916).
-  (f) decisions.id=513's flags have no setter (decisions.id=945): redaction and suppression are tested with
-      entities built in memory and do nothing in R1.
-  (g) THE MODAL DOES NOT GROUP spans that share a fact_key: every occurrence (the serial in the device text
-      and in the user's note) is its own row with its own answer and its own "remember" box.
+  (f) The flags' only writer is the device screen's privacy level (items.id=952, set_device_visibility);
+      no store op, writer or block names it (scan).
+  (g) THE MODAL GROUPS spans that share a fact_key (items.id=952, cloudChatAccess/reviewGroups.ts): one row,
+      one answer and one "remember" box per fact, the strictest allowed answers and the most cautious
+      section, sent back as one decision per occurrence (the server's per-span rule and the audit rows are
+      unchanged). Spans without a fact_key never group.
   (h) The RMA use case is a fixture (an ordinary tier-2 step declaring subject_context). The Writing
       Assistant cannot read Tech Support's devices: decisions.id=945 ruling 1 keeps owned entities out of
       every cross-Focus loader, and narrowing it is a separate decision. Tech Support is not built.

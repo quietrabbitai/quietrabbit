@@ -3,7 +3,7 @@
 // Why it exists: Tech Support is not built yet (items.id=915), so no real Persona
 // has an owned device, and no UI creates one. Without this the device screen, its
 // purge confirmation and the delete-everything control could never be seen in a
-// dev build. This FAKES the eight commands the screen calls, in memory, with the
+// dev build. This FAKES the nine commands the screen calls, in memory, with the
 // same error codes the backend returns, and nothing reaches the real commands or
 // any database. Only the backend is simulated; the components are the real ones.
 //
@@ -22,6 +22,7 @@
 import type {
   DeviceFact,
   DeviceFieldChoice,
+  DevicePrivacyLevel,
   DevicePurgeSummary,
   DeviceSheet,
   DeviceSummary,
@@ -30,9 +31,10 @@ import type {
 export const DEV_SIMULATE_DEVICE_LIBRARY_KEY = 'qr.devSimulateDeviceLibrary'
 
 /** empty           no devices
- *  devices         three devices (no facts, partial, full) with cases and changes
- *  runs_blocked    the same devices, but a purge is refused with
- *                  runs_still_running (a chat is still going) */
+ *  devices         three devices (no facts, partial, full) with cases and changes;
+ *                  the router starts at the Sensitive level (items.id=952)
+ *  runs_blocked    the same devices, but a purge or a stricter level is refused
+ *                  with runs_still_running (a chat is still going) */
 export const SIMULATED_MODES = ['empty', 'devices', 'runs_blocked'] as const
 export type SimulatedMode = (typeof SIMULATED_MODES)[number]
 
@@ -41,6 +43,10 @@ const ok = <T>(data: T): Result<T> => ({ status: 'ok', data })
 const err = <T>(error: string): Result<T> => ({ status: 'error', error })
 
 // A small stand-in for the backend's field catalogue (name, label, category).
+// PERSONAL stands in for the catalogue's sensitivity tag (items.id=952): the backend
+// sends kept_out, the screen never decides it.
+const PERSONAL = new Set(['serial_number'])
+const STRICTNESS: Record<DevicePrivacyLevel, number> = { normal: 0, sensitive: 1, private: 2 }
 const FIELDS: DeviceFieldChoice[] = [
   { field_name: 'subject_class', label: 'Kind', category: 'identity' },
   { field_name: 'make', label: 'Make', category: 'identity' },
@@ -54,6 +60,7 @@ const FIELDS: DeviceFieldChoice[] = [
 interface SimDevice {
   handle: string
   name: string
+  level: DevicePrivacyLevel
   facts: Map<string, string>
   cases: number
   changes: number
@@ -62,10 +69,11 @@ interface SimDevice {
 function initialDevices(mode: SimulatedMode): SimDevice[] {
   if (mode === 'empty') return []
   return [
-    { handle: 'E-7K3M9XQA', name: 'Spare tablet', facts: new Map(), cases: 0, changes: 0 },
+    { handle: 'E-7K3M9XQA', name: 'Spare tablet', level: 'normal', facts: new Map(), cases: 0, changes: 0 },
     {
       handle: 'E-2B8VNC4D',
       name: 'Study laptop',
+      level: 'normal',
       facts: new Map([
         ['subject_class', 'device:endpoint:laptop'],
         ['os_version', 'Windows 11'],
@@ -76,6 +84,7 @@ function initialDevices(mode: SimulatedMode): SimDevice[] {
     {
       handle: 'E-QH5T0WRE',
       name: 'Living room router',
+      level: 'sensitive',
       facts: new Map([
         ['subject_class', 'device:network:router'],
         ['make', 'Netgear'],
@@ -108,6 +117,7 @@ export class SimulatedDeviceLibrary {
     return {
       handle: d.handle,
       display_name: d.name,
+      privacy_level: d.level,
       subject_class: d.facts.get('subject_class') ?? null,
       fact_count: d.facts.size,
       open_case_count: d.cases,
@@ -128,6 +138,7 @@ export class SimulatedDeviceLibrary {
       category: f.category,
       value: d.facts.get(f.field_name) ?? '',
       recorded_at: '2026-01-02T00:00:00Z',
+      kept_out: d.level !== 'normal' && PERSONAL.has(f.field_name),
     }))
     return ok({
       device: this.summary(d),
@@ -208,7 +219,17 @@ export class SimulatedDeviceLibrary {
       category: def.category,
       value: v,
       recorded_at: '2026-04-01T00:00:00Z',
+      kept_out: d.level !== 'normal' && PERSONAL.has(def.field_name),
     })
+  }
+
+  setLevel(handle: string, level: string): Result<DeviceSummary> {
+    const d = this.find(handle)
+    if (!d) return err('device_not_found')
+    if (level !== 'normal' && level !== 'sensitive' && level !== 'private') return err('invalid_value')
+    if (this.blocked && STRICTNESS[level] > STRICTNESS[d.level]) return err('runs_still_running')
+    d.level = level
+    return ok(this.summary(d))
   }
 
   clearFact(handle: string, field: string): Result<null> {
