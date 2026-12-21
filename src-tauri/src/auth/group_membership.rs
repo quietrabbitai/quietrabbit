@@ -8,6 +8,16 @@
 // uses, re-encrypt group.db under the new key. Section 2.5 is explicit this
 // is NOT fully scoped -- everything below is this item's own design work.
 //
+// GENERATIONS (items.id=1071, decisions.id=1005 point 3): each rotation names
+// the key generation it creates. A receiver applies only the next one. A
+// member's rotation further ahead waits, the admin's fills the gap (so a lost
+// one does not stop an install for good, and rekey_group lets the admin send
+// one when there is nobody to remove), and next_generation numbers a new one
+// by the same rule.
+//
+// THE ADMIN DOES NOT LEAVE while other members remain (items.id=1071,
+// decisions.id=1005 point 4): refused when sending and when receiving.
+//
 // TWO HALVES, deliberately split at the shared.db/local-file boundary:
 //   remove_member: runs on the initiator's install. Records the departure,
 //     derives the remaining-members roster, generates a fresh group key,
