@@ -13,11 +13,16 @@ A local model judges recent outputs and records one score per output in that Per
 outputs.db (model_quality_scores, source `nightly_judge`). No card, no message. Nothing leaves
 the device: the judge is always a local model through OllamaClient.
 - WHEN (conductor/nightly_quality.rs may_run): the day's pass is owed (after
-  instance_config.nightly_batch_hour, finished when instance_config.quality_pass_done_at is
-  later than today's boundary; fire late, never skip); a data key is resident; the account's
+  instance_config.nightly_batch_hour; fire late, never skip); a data key is resident; the account's
   writer gate is Open with no reply or Focus run lease live and no key rotation; the user has
   been inactive 3 minutes (auth_sessions.last_active_at); llama3.1:8b or qwen2.5:7b is
   installed and not turned off. Otherwise the tick returns quietly. Never an error to the user.
+- DONE FOR THE DAY (items.id=1072): decided per account on every tick, from that account's own
+  outputs.db (20 verdicts today or nothing left to judge). NOTHING IS STORED: no key in shared.db
+  (decisions.id=862) and none in the keys database. The instance_config.quality_pass_done_at row
+  that shared_055.sql created is written and read by nothing.
+- RESIDENCY: the tick notes the epoch the account is resident under when it starts and checks it
+  again before each write; a sign-out, a lock or a new key during the judge call drops the verdict.
 - LIMITS: 20 outputs a day per account, 2 per 300 s tick, outputs from the last 7 days only,
   each output judged once (selection and insert both refuse a second nightly score, and the
   selection skips a dropped one). An output that failed to get a verdict twice is left out
