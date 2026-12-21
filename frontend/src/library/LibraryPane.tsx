@@ -616,7 +616,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           {importStatus === 'pending' && <p>{t('navShell.libraryPane.importPending')}</p>}
           {importStatus === 'success' && <p>{t('navShell.libraryPane.importSuccess')}</p>}
           {importStatus === 'duplicate' && duplicateOf !== null && (
-            <div role="status">
+            <output>
               <p>
                 {duplicateOf.name === null
                   ? t('navShell.libraryPane.importDuplicateNoticeNoName')
@@ -628,7 +628,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
               <button type="button" onClick={handleImportAnyway}>
                 {t('navShell.libraryPane.importDuplicateImportAnyway')}
               </button>
-            </div>
+            </output>
           )}
           {importStatus === 'error' && (
             <p role="alert" className="library-pane__copy-error">
