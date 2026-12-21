@@ -949,6 +949,15 @@ async fn verify_rotation(
     let Some((signer_key, signer_is_admin)) = signer else {
         return Err(GroupMembershipError::UnknownSigner(rotation_id.to_owned()));
     };
+    // items.id=1070 H1: a rotation signed with a replaced key is refused. The
+    // poll applies pending rotations before its members sweep, so one queued
+    // before the sender's key changed is applied before this install learns of
+    // the change (group_membership's own tests pin that order).
+    if group_member_store::is_superseded(&mut conn, &header.sender_member_id, header.sender_epoch)
+        .await?
+    {
+        return Err(refuse("it is signed with a key its member has replaced"));
+    }
     // decisions.id=921: only the admin removes. A rotation for a departure is
     // signed by the one who left, and any active member may leave.
     if header.reason == envelope_signing::Reason::Removed && !signer_is_admin {
@@ -3701,5 +3710,99 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(i635_status(pool, &row).await, "pending");
+    }
+
+    // --- items.id=1070 H1: rotations and a replaced key ---------------------
+
+    /// The member's group.db learns that the test admin replaced its key.
+    async fn i1070_admin_replaces_its_key(persona: &str, group_id: &str, key_hex: &str) {
+        let (member_id, old_key) = group_invitations::test_admin(group_id);
+        let stmt = group_signing::SuccessorStatement {
+            group_id: group_id.to_owned(),
+            member_id,
+            old_epoch: 1,
+            new_epoch: 2,
+            new_public_key: group_signing::signing_key(&[0x98u8; 32], group_id, "a", "b", 2)
+                .unwrap()
+                .verifying_key()
+                .to_bytes(),
+        };
+        let signature = group_signing::sign_successor(&stmt, &old_key).unwrap();
+        let mut conn = group_store::open_group_db(persona, group_id, key_hex)
+            .await
+            .unwrap();
+        group_member_store::apply_successor(&mut conn, group_id, &stmt, &signature, "t")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rotation_signed_with_a_replaced_key_is_refused() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1070-rot";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let before = u5_current_key(&registry, &persona, group_id).await;
+        i1070_admin_replaces_its_key(&persona, group_id, &before).await;
+        let id = i635_queue_rotation(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x5fu8; kdf::MASTER_KEY_LEN],
+        )
+        .await;
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::EnvelopeRejected(_, _))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &id).await, "pending");
+        assert_eq!(u5_current_key(&registry, &persona, group_id).await, before);
+    }
+
+    /// The order a poll tick gives (the scan below): the rotation is applied
+    /// while the sender's old key is still its current one, and learning of the
+    /// change afterwards undoes nothing.
+    #[tokio::test]
+    async fn a_rotation_applied_before_the_successor_is_learned_stays_applied() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1070-order";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let id = i635_queue_rotation(
+            pool,
+            &user,
+            &persona,
+            group_id,
+            &[0x5fu8; kdf::MASTER_KEY_LEN],
+        )
+        .await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        let new = u5_current_key(&registry, &persona, group_id).await;
+        i1070_admin_replaces_its_key(&persona, group_id, &new).await;
+        apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+            .await
+            .unwrap();
+        assert_eq!(i635_status(pool, &id).await, "applied");
+        assert_eq!(u5_current_key(&registry, &persona, group_id).await, new);
+    }
+
+    /// items.id=1070: the background poll applies pending rotations before its
+    /// pull sweep (which learns successors). A rotation queued before its
+    /// sender's key changed depends on that order.
+    #[test]
+    fn the_poll_applies_rotations_before_it_pulls() {
+        let main = include_str!("../main.rs");
+        let apply = main.find("group_membership::apply_pending_rotations(");
+        let pull = main.find("group_sync::engine::pull_if_newer(");
+        assert!(apply.is_some() && pull.is_some());
+        assert!(apply < pull, "rotations are applied before the sweep");
     }
 }

@@ -311,6 +311,40 @@ pub struct PinnedSigner {
     pub status: MemberStatus,
     pub is_admin: bool,
     pub removed_at: Option<String>,
+    /// The member has replaced this key: nothing new signed with it is
+    /// accepted (see `is_superseded`).
+    pub superseded: bool,
+}
+
+/// True when the member has replaced the key of this epoch (items.id=1070 H1,
+/// decisions.id=1005 point 1). Derived, never stored, from either of:
+///   - a successor statement naming (member, epoch) as its old key, conflicted
+///     ones included, so in a conflict the old key is refused too;
+///   - a trusted row for the member at a higher epoch, which is what a newcomer
+///     has when its snapshot pins both keys and it has read no statement yet.
+///
+/// Applied where something NEW is checked (documents, manifests, rotations,
+/// rosters). Not a filter on `list_members` or `pinned_key`: a successor
+/// statement is verified against the old key, which is how a rival one still
+/// reaches the conflict rule. What was already applied stays.
+pub async fn is_superseded(
+    conn: &mut SqliteConnection,
+    member_id: &str,
+    key_epoch: u64,
+) -> Result<bool, MemberStoreError> {
+    let epoch = to_i64(key_epoch, "key_epoch")?;
+    let superseded: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM group_key_successors
+                         WHERE member_id = ?1 AND old_epoch = ?2)
+             OR EXISTS (SELECT 1 FROM group_members
+                         WHERE member_id = ?1 AND key_epoch > ?2
+                           AND signing_public_key IS NOT NULL AND {NOT_CONFLICTED})"
+    ))
+    .bind(member_id)
+    .bind(epoch)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(superseded)
 }
 
 /// The pinned key, status and admin flag of one member at one epoch, or None
@@ -320,18 +354,23 @@ pub async fn pinned_signer(
     member_id: &str,
     key_epoch: u64,
 ) -> Result<Option<PinnedSigner>, MemberStoreError> {
-    let members = list_members(conn).await?;
-    Ok(members
+    let Some(member) = list_members(conn)
+        .await?
         .into_iter()
         .find(|m| m.member_id == member_id && m.key_epoch == key_epoch)
-        .and_then(|m| {
-            m.signing_public_key.map(|key| PinnedSigner {
-                key,
-                status: m.status,
-                is_admin: m.is_admin,
-                removed_at: m.removed_at,
-            })
-        }))
+    else {
+        return Ok(None);
+    };
+    let Some(key) = member.signing_public_key else {
+        return Ok(None);
+    };
+    Ok(Some(PinnedSigner {
+        key,
+        status: member.status,
+        is_admin: member.is_admin,
+        removed_at: member.removed_at,
+        superseded: is_superseded(conn, member_id, key_epoch).await?,
+    }))
 }
 
 /// True when this install has a Removed row for the member (any epoch).
@@ -861,11 +900,21 @@ pub async fn apply_roster(
             "it names another admin than the pinned one",
         ));
     }
+    // items.id=1070 H1: a key the admin has replaced signs no new roster. The
+    // floor is against the stored admin epoch, the second check against what
+    // this install knows of the admin's keys.
+    const REPLACED: &str = "it is signed with an admin key that has been replaced";
+    if roster.admin_epoch < state.admin_epoch {
+        return Err(MemberStoreError::Refused(REPLACED));
+    }
     let admin_key = pinned_key(conn, &state.admin_member_id, roster.admin_epoch)
         .await?
         .ok_or(MemberStoreError::Refused(
             "it names an admin key epoch this install does not pin",
         ))?;
+    if is_superseded(conn, &state.admin_member_id, roster.admin_epoch).await? {
+        return Err(MemberStoreError::Refused(REPLACED));
+    }
     group_signing::verify_roster(roster, signature, &admin_key)?;
     if !roster.entries.iter().all(|e| is_member_id(&e.member_id)) {
         return Err(MemberStoreError::NotAMemberId);
@@ -1580,5 +1629,196 @@ mod tests {
     fn group_signing_forge(roster: &Roster, key: &SigningKey) -> [u8; 64] {
         use ed25519_dalek::Signer;
         key.sign(&roster.canonical_bytes().unwrap()).to_bytes()
+    }
+
+    // --- items.id=1070 H1: a replaced epoch signs nothing new ----------------
+
+    fn successor_of_bob(new_key: &SigningKey) -> group_signing::SuccessorStatement {
+        group_signing::SuccessorStatement {
+            group_id: "g1".into(),
+            member_id: BOB.into(),
+            old_epoch: 1,
+            new_epoch: 2,
+            new_public_key: new_key.verifying_key().to_bytes(),
+        }
+    }
+
+    /// {alice@1 admin} seeded, and a member's db pinned from it as Bob.
+    async fn admin_and_bob() -> (SqliteConnection, SqliteConnection) {
+        let mut a = conn().await;
+        seed_creator(&mut a, "g1", "alice", ALICE, 1, &key("alice", 1), NOW)
+            .await
+            .unwrap();
+        let roster = current_roster(&mut a, "g1").await.unwrap().unwrap();
+        let state = roster_state(&mut a).await.unwrap().unwrap();
+        let mut b = conn().await;
+        pin_snapshot(
+            &mut b,
+            "g1",
+            &roster,
+            &state.signature,
+            "bob",
+            BOB,
+            1,
+            &key("bob", 1).verifying_key().to_bytes(),
+            "inv-1",
+            NOW,
+        )
+        .await
+        .unwrap();
+        (a, b)
+    }
+
+    /// Probe P3 turned around. The rival statement is applied to a key already
+    /// superseded, so it still reaches the conflict rule.
+    #[tokio::test]
+    async fn p3_in_a_conflict_the_old_key_is_refused_too() {
+        let (mut a, _) = admin_and_bob().await;
+        let (_, mut b) = admin_and_bob().await;
+        // Alice's db learns Bob's key the way a join would give it.
+        sqlx::query(
+            "INSERT INTO group_members (member_id, key_epoch, signing_public_key, status,
+             added_by_member_id, is_admin, first_seen_at) VALUES (?, 1, ?, 'active', ?, 0, ?)",
+        )
+        .bind(BOB)
+        .bind(key("bob", 1).verifying_key().to_bytes().to_vec())
+        .bind(ALICE)
+        .bind(NOW)
+        .execute(&mut a)
+        .await
+        .unwrap();
+        let real = successor_of_bob(&key("bob", 2));
+        let rival = successor_of_bob(&key("mallory", 2));
+        for c in [&mut a, &mut b] {
+            for (stmt, want) in [
+                (&real, SuccessorOutcome::Pinned),
+                (&rival, SuccessorOutcome::Conflict),
+            ] {
+                let sig = group_signing::sign_successor(stmt, &key("bob", 1)).unwrap();
+                let got = apply_successor(c, "g1", stmt, &sig, NOW).await.unwrap();
+                assert_eq!(got, want);
+            }
+        }
+        assert!(pinned_signer(&mut a, BOB, 2).await.unwrap().is_none());
+        assert!(
+            pinned_signer(&mut a, BOB, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded
+        );
+    }
+
+    /// A newcomer's snapshot pins both of the admin's keys and it has read no
+    /// statement: the lower one is replaced all the same.
+    #[tokio::test]
+    async fn a_higher_pinned_epoch_replaces_the_lower_without_a_statement() {
+        let roster = Roster {
+            group_id: "g1".into(),
+            generation: 3,
+            admin_member_id: ALICE.into(),
+            admin_epoch: 2,
+            entries: [1, 2]
+                .map(|epoch| RosterEntry {
+                    member_id: ALICE.into(),
+                    key_epoch: epoch,
+                    status: RosterStatus::Active,
+                    is_admin: true,
+                    public_key: key("alice", epoch).verifying_key().to_bytes(),
+                })
+                .to_vec(),
+        };
+        let sig = group_signing::sign_roster(&roster, &key("alice", 2)).unwrap();
+        let mut c = conn().await;
+        pin_snapshot(
+            &mut c,
+            "g1",
+            &roster,
+            &sig,
+            "bob",
+            BOB,
+            1,
+            &key("bob", 1).verifying_key().to_bytes(),
+            "inv-1",
+            NOW,
+        )
+        .await
+        .unwrap();
+        assert!(list_successors(&mut c, "g1").await.unwrap().is_empty());
+        assert!(
+            pinned_signer(&mut c, ALICE, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded
+        );
+        assert!(
+            !pinned_signer(&mut c, ALICE, 2)
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded
+        );
+        assert!(
+            !pinned_signer(&mut c, BOB, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded
+        );
+    }
+
+    /// Probe P1 turned around. The member has applied the admin's statement but
+    /// no roster since, so its stored admin epoch is still 1 and only the
+    /// superseded check can refuse.
+    #[tokio::test]
+    async fn p1_the_old_admin_key_signs_no_roster_after_its_successor() {
+        let (mut a, mut b) = admin_and_bob().await;
+        record_own_successor(
+            &mut a,
+            "g1",
+            ALICE,
+            1,
+            &key("alice", 1),
+            2,
+            &key("alice", 2),
+            NOW,
+        )
+        .await
+        .unwrap();
+        for s in list_successors(&mut a, "g1").await.unwrap() {
+            apply_successor(&mut b, "g1", &s.statement, &s.signature, NOW)
+                .await
+                .unwrap();
+        }
+        assert_eq!(roster_state(&mut b).await.unwrap().unwrap().admin_epoch, 1);
+        let mut evil = current_roster(&mut b, "g1").await.unwrap().unwrap();
+        evil.generation += 1;
+        evil.admin_epoch = 1;
+        evil.entries
+            .retain(|e| e.member_id == ALICE && e.key_epoch == 1);
+        let sig = group_signing::sign_roster(&evil, &key("alice", 1)).unwrap();
+        let out = apply_roster(&mut b, "g1", &evil, &sig, NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Refused(_))), "{out:?}");
+    }
+
+    /// The floor on its own: the stored admin epoch is 2 while nothing else here
+    /// says epoch 1 was replaced (set by hand, so the check above cannot be what
+    /// refuses).
+    #[tokio::test]
+    async fn a_roster_below_the_stored_admin_epoch_is_refused() {
+        let (a, mut b) = admin_and_bob().await;
+        drop(a);
+        sqlx::query("UPDATE group_roster_state SET admin_epoch = 2")
+            .execute(&mut b)
+            .await
+            .unwrap();
+        let mut next = current_roster(&mut b, "g1").await.unwrap().unwrap();
+        next.generation += 1;
+        next.admin_epoch = 1;
+        let sig = group_signing::sign_roster(&next, &key("alice", 1)).unwrap();
+        let out = apply_roster(&mut b, "g1", &next, &sig, NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Refused(_))), "{out:?}");
+        assert_eq!(roster_state(&mut b).await.unwrap().unwrap().admin_epoch, 2);
     }
 }
