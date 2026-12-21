@@ -255,6 +255,9 @@ struct Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        // A test that signed USER in leaves the resident slot as it found it
+        // (the slot guard, ENV_MUTEX, is still held here).
+        crate::auth::epoch_guard::clear_resident_for(USER);
         match &self.saved {
             Some(v) => std::env::set_var("QR_DATA_ROOT", v),
             None => std::env::remove_var("QR_DATA_ROOT"),
@@ -265,7 +268,13 @@ impl Drop for Env {
 /// A migrated shared.db with the account, its Personas, an idle session, the
 /// judge installed and the nightly hour at 0 (so the pass is owed all day).
 async fn env(personas: &[&str]) -> Env {
-    let lock = crate::test_support::ENV_MUTEX.lock().await;
+    env_held(crate::test_support::ENV_MUTEX.lock().await, personas).await
+}
+
+/// env() for a test that took ENV_MUTEX itself, because it writes the
+/// resident-epoch slot (writer_gate's slot-guard scan wants the guard bound in
+/// the test that writes).
+async fn env_held(lock: tokio::sync::MutexGuard<'static, ()>, personas: &[&str]) -> Env {
     let saved = std::env::var("QR_DATA_ROOT").ok();
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("QR_DATA_ROOT", dir.path());
@@ -355,6 +364,7 @@ fn account() -> Account {
     Account {
         user_id: USER.to_owned(),
         key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+        key_epoch: crate::auth::data_key::INITIAL_KEY_EPOCH,
     }
 }
 
@@ -836,6 +846,7 @@ async fn one_accounts_finished_day_does_not_stop_another_account() {
     let b = Account {
         user_id: USER_B.to_owned(),
         key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+        key_epoch: crate::auth::data_key::INITIAL_KEY_EPOCH,
     };
 
     let first = run_tick(&env.pool, Some(&a), &scheduler, &judge, now)
@@ -883,6 +894,7 @@ async fn an_account_with_nothing_to_judge_does_not_end_another_accounts_day() {
     let b = Account {
         user_id: USER_B.to_owned(),
         key_hex: zeroize::Zeroizing::new(KEY.to_owned()),
+        key_epoch: crate::auth::data_key::INITIAL_KEY_EPOCH,
     };
     let b_tick = run_tick(&env.pool, Some(&b), &scheduler, &judge, now)
         .await
@@ -890,6 +902,144 @@ async fn an_account_with_nothing_to_judge_does_not_end_another_accounts_day() {
     assert!(b_tick.finished && b_tick.judged == 0, "{b_tick:?}");
     let a_tick = run_tick(&env.pool, Some(&account()), &scheduler, &judge, now).await;
     assert_eq!(a_tick.map(|s| s.judged), Ok(1));
+}
+
+// -- the account must still be resident at the write (items.id=1072) ------------
+
+/// What a sign-in leaves behind for the store openers: the account's key epoch
+/// in <root>/instance/shared.db, where epoch_guard::ensure_current reads it.
+async fn record_key_epoch(user: &str, epoch: i64) {
+    use sqlx::ConnectOptions;
+    let path = crate::providers::utils::db_path_shared();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS user_key_wrappers (user_id TEXT PRIMARY KEY, key_epoch INTEGER NOT NULL)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO user_key_wrappers (user_id, key_epoch) VALUES (?, ?)")
+        .bind(user)
+        .bind(epoch)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+/// A real KeyRegistry holding USER's key ([4; 32], KEY) at the initial epoch.
+async fn registry_with_user() -> std::sync::Arc<crate::auth::registry::KeyRegistry> {
+    let registry = std::sync::Arc::new(crate::auth::registry::KeyRegistry::default());
+    registry
+        .replace(crate::auth::registry::UnlockedKey {
+            user_id: USER.to_owned(),
+            data_key: [4; crate::auth::kdf::MASTER_KEY_LEN],
+            key_epoch: crate::auth::data_key::INITIAL_KEY_EPOCH,
+            sharing_private_key: [0; 32],
+            unlocked_at: "2026-12-21T00:00:00Z".to_owned(),
+        })
+        .await;
+    registry
+}
+
+async fn scores_in(persona: &str) -> i64 {
+    let mut conn = quality_score_store::open(USER, persona, KEY).await.unwrap();
+    sqlx::query_scalar("SELECT COUNT(*) FROM model_quality_scores")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+}
+
+/// The control: signed in for real (the registry and the resident slot, as
+/// finish_login leaves them), the tick judges and writes as before.
+#[tokio::test]
+async fn a_resident_account_is_judged_and_written() {
+    let serial = crate::test_support::ENV_MUTEX.lock().await;
+    let env = env_held(serial, &["p-1"]).await;
+    record_key_epoch(USER, 1).await;
+    crate::auth::epoch_guard::set_resident(USER, crate::auth::data_key::INITIAL_KEY_EPOCH);
+    let registry = registry_with_user().await;
+    seed("p-1", &[("res-1", "llama3.2:3b", None)]).await;
+    let account = resident_account(&registry).await.unwrap();
+    assert_eq!(account.key_hex.as_str(), KEY);
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let s = run_tick(&env.pool, Some(&account), &scheduler, &judge, Utc::now()).await;
+    assert_eq!(s.map(|s| s.judged), Ok(1));
+    assert_eq!(scores_in("p-1").await, 1);
+}
+
+/// Signs the account out during the judge call, the way a sign-out or an idle
+/// lock does: KeyRegistry::clear(), which also empties the resident slot.
+struct SignOutJudge {
+    registry: std::sync::Arc<crate::auth::registry::KeyRegistry>,
+    asked: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl Judge for SignOutJudge {
+    async fn judge(&self, _model: &str, _prompt: &str) -> Result<String, String> {
+        *self.asked.lock().unwrap() += 1;
+        self.registry.clear().await;
+        Ok(r#"{"score":4,"confidence":0.9}"#.to_owned())
+    }
+}
+
+/// task 145 F2 (t145_x3, which showed the write happening): a sign-out during
+/// the judge call drops the verdict, writes nothing and ends the tick, so the
+/// second output owed this tick gets no judge call.
+#[tokio::test]
+async fn a_sign_out_during_the_judge_call_writes_nothing() {
+    let serial = crate::test_support::ENV_MUTEX.lock().await;
+    let env = env_held(serial, &["p-1"]).await;
+    record_key_epoch(USER, 1).await;
+    crate::auth::epoch_guard::set_resident(USER, crate::auth::data_key::INITIAL_KEY_EPOCH);
+    let registry = registry_with_user().await;
+    seed(
+        "p-1",
+        &[("so-1", "llama3.2:3b", None), ("so-2", "llama3.2:3b", None)],
+    )
+    .await;
+    let account = resident_account(&registry).await.unwrap();
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = SignOutJudge {
+        registry: registry.clone(),
+        asked: Mutex::new(0),
+    };
+    let s = run_tick(&env.pool, Some(&account), &scheduler, &judge, Utc::now()).await;
+    assert_eq!(s.map(|s| (s.judged, s.dropped)), Ok((0, 0)));
+    assert_eq!(
+        *judge.asked.lock().unwrap(),
+        1,
+        "the tick ended at the sign-out"
+    );
+    assert_eq!(crate::auth::epoch_guard::resident_epoch(USER), None);
+    assert_eq!(
+        scores_in("p-1").await,
+        0,
+        "nothing was written after the sign-out"
+    );
+}
+
+/// A copy of the key from another epoch than the one resident now (the
+/// registry changed between reading the account and the tick) is not used.
+#[tokio::test]
+async fn a_key_from_another_epoch_than_the_resident_one_is_not_used() {
+    let serial = crate::test_support::ENV_MUTEX.lock().await;
+    let env = env_held(serial, &["p-1"]).await;
+    seed("p-1", &[("ep-1", "llama3.2:3b", None)]).await;
+    record_key_epoch(USER, 2).await;
+    crate::auth::epoch_guard::set_resident(USER, 2);
+    let scheduler = crate::conductor::concurrency::ConductorScheduler::new();
+    let judge = FakeJudge::answering(r#"{"score":4,"confidence":0.9}"#);
+    let s = run_tick(&env.pool, Some(&account()), &scheduler, &judge, Utc::now()).await;
+    assert_eq!(s, Err(Skip::NoKey));
+    assert!(judge.calls().is_empty());
 }
 
 // -- what the pass must never do (source scans) --------------------------------
