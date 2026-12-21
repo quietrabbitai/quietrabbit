@@ -61,6 +61,83 @@ pub fn mock_app_with_registry(pool: sqlx::SqlitePool) -> tauri::App<tauri::test:
     app
 }
 
+/// items.id=742 rider U3: close a fixture's shared.db pool when the fixture is
+/// dropped. A Tauri mock app keeps the state it manages, and so its clone of the
+/// pool and every connection the pool holds open, alive after the app itself is
+/// dropped (Duet handoff 19 task 144's probe), so without this each fixture of a
+/// module that hands its pool to a mock app leaves its SQLite connections (one
+/// sqlx worker thread and up to three descriptors each) open for the rest of the
+/// test binary. Closing any clone closes the pool for every clone.
+///
+/// Runs on a thread of its own with its own runtime, so it works from a sync
+/// Drop whatever runtime (or none) the dropping test runs on. Waits at most
+/// `CLOSE_WAIT` for connections still checked out (a task a test left running
+/// may hold one); the pool is closed either way and such a connection is closed
+/// when it is given back.
+#[cfg(test)]
+pub fn close_pool_on_drop(pool: &sqlx::SqlitePool) {
+    const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let pool = pool.clone();
+    let closer = std::thread::Builder::new()
+        .name("qr-fixture-close".to_owned())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime to close the fixture pool");
+            // The timer is made inside the runtime: it needs its reactor.
+            let closed = rt.block_on(async { tokio::time::timeout(CLOSE_WAIT, pool.close()).await });
+            if closed.is_err() {
+                eprintln!(
+                    "test_support::close_pool_on_drop: a connection was still in use after {CLOSE_WAIT:?}"
+                );
+            }
+        })
+        .expect("a thread to close the fixture pool");
+    let _ = closer.join();
+}
+
+/// The fixture's connection threads, by the name prefix its connect options
+/// gave them (`SqliteConnectOptions::thread_name`), counted from /proc/self/task.
+/// Linux only: elsewhere 0, and the guard tests that read it are Linux only.
+/// Thread names are cut at 15 bytes by the kernel, so the prefix must be short.
+#[cfg(test)]
+pub fn threads_named(prefix: &str) -> usize {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    tasks
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .filter(|comm| comm.starts_with(prefix))
+        .count()
+}
+
+/// The process's open descriptors on files under `dir` (deleted ones included:
+/// the link then ends in " (deleted)"), from /proc/self/fd. Linux only.
+#[cfg(test)]
+pub fn descriptors_under(dir: &std::path::Path) -> usize {
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+        return 0;
+    };
+    let dir = dir.to_string_lossy().into_owned();
+    fds.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|target| target.to_string_lossy().starts_with(&dir))
+        .count()
+}
+
+/// Waits up to two seconds for `done` to hold (a closed connection's worker
+/// thread exits just after it answers the close).
+#[cfg(test)]
+pub fn settles(done: impl Fn() -> bool) -> bool {
+    for _ in 0..40 {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    done()
+}
+
 /// Populates an already-managed KeyRegistry. Separate from
 /// mock_app_with_registry() (which only constructs the app) because
 /// populating requires an .await, and #[tokio::test] already runs in a
