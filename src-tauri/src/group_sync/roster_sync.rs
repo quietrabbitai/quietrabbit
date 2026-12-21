@@ -471,6 +471,21 @@ pub async fn sync_members(
     )
     .await?;
 
+    // items.id=1070: what this member signed with a key it has since replaced is
+    // signed again, after the statement above is in the folder. A failure does
+    // not stop the sweep, and the next one tries again.
+    if let Err(e) =
+        super::engine::resign_replaced_epoch_files(ctx, persona_id, group_id, key_hex).await
+    {
+        warn_once(
+            format!("resign/{persona_id}/{group_id}/{e}"),
+            &format!(
+                "group_sync: files signed with a replaced key were not signed again for \
+                 persona={persona_id} group={group_id}: {e}"
+            ),
+        );
+    }
+
     if is_admin {
         let signer = load_signer(ctx, persona_id, group_id, key_hex).await?;
         if pinned_other {

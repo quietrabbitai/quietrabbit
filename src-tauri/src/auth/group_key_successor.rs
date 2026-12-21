@@ -7,9 +7,11 @@
 // account changes with it.
 //
 // The OLD key can only be derived while the old data key is still in memory,
-// which is during the rotation itself. `after_epoch_change` runs from the end
-// of a rotation (key_rotation::complete, on a fresh rotation and on a resumed
-// one) and, for every Persona of the account and every group it is in, signs a
+// which is during the rotation itself. `after_epoch_change` runs after
+// promotion and before the rotation is finished (key_rotation, on a fresh
+// rotation and on a resumed one), while the old data key is still staged on
+// disk for a resume, and for every Persona of the account and every group it
+// is in, signs a
 // successor statement with the old key naming the new key and epoch, and
 // records it in that group's group.db. The group sync sweep then publishes it
 // (group_sync::roster_sync). For the group's admin the roster is also moved to

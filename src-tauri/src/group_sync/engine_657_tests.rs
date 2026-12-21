@@ -1363,3 +1363,61 @@ async fn t2_a_new_bound_document_signed_by_another_member_is_refused() {
     write_signed(&path, KEY_HEX, &d, "alice").await;
     assert_eq!(pulled("bob").await.applied, 1);
 }
+
+/// `persona` changes its key and `reader` applies the statement.
+async fn learns_new_key(reader: &str, persona: &str) {
+    let mut c = group_store::open_group_db(reader, "group-1", KEY_HEX)
+        .await
+        .unwrap();
+    group_member_store::record_own_successor(
+        &mut c,
+        "group-1",
+        &member_id_for(persona),
+        1,
+        &signing_key_for(&CTX, "group-1", persona, 1),
+        2,
+        &signing_key_for(&CTX, "group-1", persona, 2),
+        "2026-12-22T00:00:00+00:00",
+    )
+    .await
+    .unwrap();
+}
+
+/// items.id=1070 H1, probe P4 turned around: once Alice's successor is known
+/// here, a new document version or manifest signed with her old key is refused,
+/// and the same one signed with the new key applies.
+#[tokio::test]
+async fn p4_after_a_successor_the_old_key_signs_no_new_file() {
+    let env = env().await;
+    let id = alice_shares_a_document(&env).await;
+    learns_new_key("bob", "alice").await;
+    let now = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    let mut next = doc(&id, "alice", &now, "v2");
+    next.version = 2;
+    let path = sync_file_path(env.shared(), "group-1", &id);
+    write_signed(&path, KEY_HEX, &next, "alice").await;
+    assert_eq!(pulled("bob").await.applied, 0);
+    assert_eq!(content_of("bob", &id).await.as_deref(), Some("v1"));
+
+    let at_two = |bytes: &[u8]| FileSignature {
+        signer_member_id: member_id_for("alice"),
+        signer_epoch: 2,
+        signature: signed_files::sign(&signing_key_for(&CTX, "group-1", "alice", 2), bytes),
+    };
+    let sig = at_two(&signed_files::document_bytes("group-1", &next));
+    write_sync_file(&path, KEY_HEX, &next, &sig).await.unwrap();
+    assert_eq!(pulled("bob").await.applied, 1);
+    assert_eq!(content_of("bob", &id).await.as_deref(), Some("v2"));
+
+    let m = manifest(&id, "alice", 1, vec![grant("bob", "read_only")]);
+    let path = permission_sync_file_path(env.shared(), "group-1", &id);
+    write_permissions_sync_file(&path, KEY_HEX, &m, &sign_manifest("alice", &m))
+        .await
+        .unwrap();
+    assert_eq!(pulled_manifests("bob").await.applied, 0);
+    let sig = at_two(&signed_files::manifest_bytes("group-1", &m));
+    write_permissions_sync_file(&path, KEY_HEX, &m, &sig)
+        .await
+        .unwrap();
+    assert_eq!(pulled_manifests("bob").await.applied, 1);
+}

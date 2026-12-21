@@ -972,3 +972,148 @@ async fn a_statement_filed_under_another_name_is_not_applied() {
     assert_eq!(sweep("alice").await.successors_applied, 0);
     assert_eq!(key_at(&members("alice").await, "bob", 2), None);
 }
+
+// --- a replaced key and the files it signed (items.id=1070) -----------------
+
+use crate::group_sync::{engine, signed_files};
+
+/// Alice's document, pushed with a grant to Bob, at version 1.
+async fn alice_pushes_a_document() -> String {
+    let id = engine::create_and_push_document(&CTX, "alice", G, KEY_HEX, "alice", "Budget", "v1")
+        .await
+        .unwrap();
+    engine::grant_and_push_permission(&CTX, "alice", G, KEY_HEX, &id, "bob", "read_only")
+        .await
+        .unwrap();
+    id
+}
+
+async fn pull(persona: &str) -> usize {
+    engine::pull_if_newer(&CTX, persona, G, KEY_HEX)
+        .await
+        .unwrap()
+        .applied
+}
+
+async fn pull_manifests(persona: &str) -> usize {
+    engine::pull_permissions_if_newer(&CTX, persona, G, KEY_HEX)
+        .await
+        .unwrap()
+        .applied
+}
+
+async fn held(persona: &str, id: &str) -> Option<group_store::DocumentRecord> {
+    group_store::get_document_unchecked(persona, G, KEY_HEX, id)
+        .await
+        .unwrap()
+}
+
+fn folder_file(env: &Env, dir: &str, id: &str) -> std::path::PathBuf {
+    env.shared
+        .path()
+        .join("quietrabbit/groups")
+        .join(G)
+        .join(dir)
+        .join(format!("{id}.qrsync"))
+}
+
+#[tokio::test]
+async fn files_pushed_before_a_key_change_still_reach_a_peer_that_learns_of_it_first() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let id = alice_pushes_a_document().await;
+    assert_eq!(pull("carol").await, 1);
+    change_key("alice", 2).await;
+    sweep("alice").await;
+
+    // Bob had not pulled. He learns the successor first, then the files.
+    assert_eq!(pull("bob").await, 1);
+    assert_eq!(pull_manifests("bob").await, 1);
+    assert_eq!(held("bob", &id).await.unwrap().content, "v1");
+    // Carol had it: the same version again changes nothing.
+    assert_eq!(pull("carol").await, 0);
+}
+
+#[tokio::test]
+async fn a_handed_over_document_is_signed_again_by_the_member_who_handed_it_over() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let id = alice_pushes_a_document().await;
+    assert_eq!(pull("bob").await, 1);
+    engine::transfer_and_push_owner(&CTX, "alice", G, KEY_HEX, &id, &member_id_for("carol"))
+        .await
+        .unwrap();
+    change_key("alice", 2).await;
+    sweep("alice").await;
+
+    // Bob still holds it under Alice: the hand-over applies.
+    assert_eq!(pull("bob").await, 1);
+    assert_eq!(
+        held("bob", &id).await.unwrap().owner_persona_id,
+        member_id_for("carol")
+    );
+    // The limit: Carol never saw the document, and a new one must be signed by
+    // its owner.
+    assert_eq!(pull("carol").await, 0);
+    assert!(held("carol", &id).await.is_none());
+}
+
+#[tokio::test]
+async fn a_newer_file_is_not_replaced_with_an_older_version() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let owned = alice_pushes_a_document().await;
+    let handed = alice_pushes_a_document().await;
+    engine::transfer_and_push_owner(&CTX, "alice", G, KEY_HEX, &handed, &member_id_for("carol"))
+        .await
+        .unwrap();
+    // Folder files ahead of what Alice holds, under her old key.
+    let mut planted = Vec::new();
+    for (id, owner) in [(&owned, "alice"), (&handed, "carol")] {
+        let wire = signed_files::WireDocument {
+            id: id.clone(),
+            version: 9,
+            title: "Budget".into(),
+            content: "later".into(),
+            owner_member_id: member_id_for(owner),
+            created_at: "2026-12-01T10:00:00+00:00".into(),
+            updated_at: "2026-12-01T10:00:00+00:00".into(),
+            extra_metadata: "{}".into(),
+        };
+        let sig = signed_files::FileSignature {
+            signer_member_id: member_id_for("alice"),
+            signer_epoch: 1,
+            signature: signed_files::sign(
+                &signing_key_for(&CTX, G, "alice", 1),
+                &signed_files::document_bytes(G, &wire),
+            ),
+        };
+        let path = folder_file(&env, "documents", id);
+        engine::write_sync_file_for_test(&path, KEY_HEX, &wire, &sig)
+            .await
+            .unwrap();
+        planted.push((path.clone(), std::fs::read(&path).unwrap()));
+    }
+    change_key("alice", 2).await;
+    sweep("alice").await;
+    for (path, before) in planted {
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{}", path.display());
+    }
+}
+
+#[tokio::test]
+async fn a_failed_re_sign_is_done_on_a_later_sweep() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let id = alice_pushes_a_document().await;
+    change_key("alice", 2).await;
+    // A directory where the staging file goes: the write fails.
+    let mut blocked = folder_file(&env, "documents", &id).into_os_string();
+    blocked.push(".tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(sweep("alice").await.successors_published, 1);
+    assert_eq!(pull("bob").await, 0, "still signed with the old key");
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(sweep("alice").await.successors_published, 0);
+    assert_eq!(pull("bob").await, 1);
+}

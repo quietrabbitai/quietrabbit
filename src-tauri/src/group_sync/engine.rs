@@ -220,6 +220,17 @@ pub(super) async fn finish_staging_file(
     Ok(())
 }
 
+/// Test only: a document file as given, for tests outside this module.
+#[cfg(test)]
+pub(super) async fn write_sync_file_for_test(
+    path: &std::path::Path,
+    key_hex: &str,
+    doc: &WireDocument,
+    sig: &FileSignature,
+) -> Result<(), GroupSyncError> {
+    write_sync_file(path, key_hex, doc, sig).await
+}
+
 /// items.id=657 (L-17, S-3): opens a pulled sync file for reading. Only a
 /// regular file (not a link) of at most MAX_SYNC_FILE_BYTES is opened,
 /// read-only and with trusted_schema off, so nothing in the shared folder is
@@ -635,6 +646,131 @@ pub async fn republish_owned_documents(
     }
 
     Ok(())
+}
+
+/// items.id=1070: peers refuse a file signed with a key its member has
+/// replaced, so every folder file THIS member signed at an earlier epoch is
+/// written again, signed with its current key, from the local row. Called by
+/// every members sweep after this member's successor statement is published,
+/// and driven by what is in the folder, so a failed or interrupted write is
+/// tried again on the next sweep.
+///
+/// The version is never raised: a peer that already applied the file sees an
+/// equal version and skips it.
+///   - A document this Persona owns is written when the local version is not
+///     lower than the file's.
+///   - A document it has handed over is written only when the local version
+///     and owner are the file's own. A peer that still holds it under this
+///     Persona accepts that (the owner-change `handed_over` rule in
+///     `apply_one_synced_file`). A peer that never saw the document refuses it,
+///     as it refuses the hand-over file itself ("a new document must be signed
+///     by its owner").
+///   - A manifest is written only while this Persona owns the document.
+pub(super) async fn resign_replaced_epoch_files(
+    ctx: &GroupSyncCtx<'_>,
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+) -> Result<(), GroupSyncError> {
+    let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+    let Some((own_member, _)) = group_member_store::self_member(&mut conn).await? else {
+        return Ok(());
+    };
+    // Nothing to do for a member that has never replaced a key.
+    let mut replaced = false;
+    for row in group_member_store::list_members(&mut conn).await? {
+        if row.member_id == own_member
+            && row.signing_public_key.is_some()
+            && group_member_store::is_superseded(&mut conn, &own_member, row.key_epoch).await?
+        {
+            replaced = true;
+        }
+    }
+    drop(conn);
+    if !replaced {
+        return Ok(());
+    }
+    let Some(settings) = settings_store::get_group_sync_settings(ctx, persona_id, group_id).await?
+    else {
+        return Ok(());
+    };
+    let signer = load_signer(ctx, persona_id, group_id, key_hex).await?;
+    let stale = |sig: &FileSignature| {
+        sig.signer_member_id == signer.member_id && sig.signer_epoch < signer.epoch
+    };
+
+    let documents = sync_documents_dir(&settings.folder_path, group_id);
+    for path in qrsync_files(&documents).await? {
+        // A file that does not open or parse is the pull sweep's to report.
+        let Ok((file, sig)) = read_sync_file(&path, key_hex).await else {
+            continue;
+        };
+        if !stale(&sig) || path != sync_file_path(&settings.folder_path, group_id, &file.id) {
+            continue;
+        }
+        let Some(doc) =
+            group_store::get_document_unchecked(persona_id, group_id, key_hex, &file.id).await?
+        else {
+            continue;
+        };
+        let Some((version, _)) =
+            group_store::get_document_versions(persona_id, group_id, key_hex, &file.id).await?
+        else {
+            continue;
+        };
+        if doc.owner_persona_id == persona_id {
+            if version >= file.version {
+                push_if_owner(ctx, persona_id, group_id, key_hex, &file.id).await;
+            }
+            continue;
+        }
+        let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+        let owner = group_member_store::wire_id(&mut conn, &doc.owner_persona_id).await?;
+        drop(conn);
+        if version == file.version && owner.as_deref() == Some(file.owner_member_id.as_str()) {
+            push_changed_owner(ctx, persona_id, group_id, key_hex, &file.id).await;
+        }
+    }
+
+    let permissions = sync_permissions_dir(&settings.folder_path, group_id);
+    for path in qrsync_files(&permissions).await? {
+        let Ok((manifest, sig)) = read_permissions_sync_file(&path, key_hex).await else {
+            continue;
+        };
+        let id = &manifest.document_id;
+        if !stale(&sig) || path != permission_sync_file_path(&settings.folder_path, group_id, id) {
+            continue;
+        }
+        let Some(doc) =
+            group_store::get_document_unchecked(persona_id, group_id, key_hex, id).await?
+        else {
+            continue;
+        };
+        let version = group_store::get_document_versions(persona_id, group_id, key_hex, id)
+            .await?
+            .map_or(0, |(_, permissions_version)| permissions_version);
+        if doc.owner_persona_id == persona_id && version >= manifest.version {
+            push_permissions(ctx, persona_id, group_id, key_hex, id).await;
+        }
+    }
+    Ok(())
+}
+
+/// The `.qrsync` files in `dir`. A folder nobody has written yet has none.
+async fn qrsync_files(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, GroupSyncError> {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().and_then(std::ffi::OsStr::to_str) == Some("qrsync") {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 async fn push_if_owner(
@@ -1185,6 +1321,12 @@ async fn pinned_signer_for(
     else {
         return Err(GroupSyncError::UnknownSigner);
     };
+    // items.id=1070 H1: refused, not held. A replaced key never becomes good.
+    if signer.superseded {
+        return Err(GroupSyncError::Refused(
+            "it is signed with a key its member has replaced",
+        ));
+    }
     if signer.status == MemberStatus::Removed {
         let before_removal = match (&signer.removed_at, signed_at) {
             (Some(removed_at), Some(at)) => parse_instant(removed_at).is_some_and(|r| at < r),

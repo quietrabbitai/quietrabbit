@@ -83,10 +83,15 @@ pull). Two file kinds in `groups/<group>/members/`: `roster.qrsync` (the admin's
   join. The roster file is rewritten when it is behind what the admin holds.
 - **Members apply the roster** (`apply_roster`): it must name the pinned admin, verify against the PINNED admin key
   (never one the file carries), have a strictly higher generation, name no second admin, and agree with every key
-  already pinned. A roster never changes a key (key changes are successor statements, a later step), never makes a
+  already pinned. A roster never changes a key (key changes are successor statements), never makes a
   removed member active again, and a replayed older one is skipped. New entries are added active, removed ones marked
   removed with `removed_at` = now, once. This is how a non-admin's key reaches the others, so their documents stop being
-  held as unknown signers.
+  held as unknown signers. Its `admin_epoch` may not be below the stored one, nor name a superseded key.
+- **What a roster may add** (items.id=1070 M1, decisions.id=1005 point 2): keys only under a member id this install has
+  no row for (collected before the roster is read, so a new member may come with several epochs). A new epoch for a
+  known member, removed entries included, is skipped and said once; the rest applies. That epoch arrives by the
+  member's successor statement. items.id=659 step 10 attaches in two places in `apply_roster`, both named in the code:
+  the skip, and the "changes a key already pinned" refusal (plus a `NOT_CONFLICTED` exception).
 - **A rotation that names a departing member** (`apply_one_rotation`, after the re-key, before the row is marked
   applied): that member is marked removed with `removed_at`. On the admin's install the roster is re-signed too and the
   next sweep publishes it. A failure leaves the row pending (retried). A name this install does not know marks nothing.
@@ -108,20 +113,22 @@ derived from it with the key epoch, so every group key of the account changes. `
 key the reader already pins for (member, old epoch), never one it carries. The new epoch must be higher. Only an
 active member has a successor.
 
-- **Making one.** The old key can be derived only while the old data key is in memory, so
-  `auth/group_key_successor.rs::after_epoch_change` runs from `key_rotation::complete` (a fresh rotation and a resumed
-  one), for every Persona of the account and every group in its personal.db. The store openers refuse the account while
+- **Making one.** The old key can be derived only while the old data key is at hand, so
+  `auth/group_key_successor.rs::after_epoch_change` runs after promotion and BEFORE `finish_rotation` clears the
+  staged old key (items.id=1070 M2), on a fresh rotation and a resumed one (a second run changes nothing), for every
+  Persona of the account and every group in its personal.db. The store openers refuse the account while
   it rotates, so personal.db is read directly (`key_rotation_io::read_group_keys`, read only). A group whose own pinned
   key is not the one the old data key derives, or with no member identity (pre-659), is skipped and logged: a group never
   fails the rotation. The statement is applied locally at once (`record_own_successor`).
 - **Applying one** (`group_member_store::apply_successor`): the new key is pinned active at the new epoch, copying the
-  old row's standing (admin flag, local Persona, who added them). The old key stays pinned for what it signed.
+  old row's standing (admin flag, local Persona, who added them). The old row stays pinned, superseded.
 - **Conflict.** A different statement for the same old key, or a new epoch already pinned to another key, marks every
   statement for that old key `conflict` (group_key_successors.conflict). No side is picked, because a stolen old key can
   always sign a rival. `NOT_CONFLICTED` leaves a conflicted key out of `list_members` and `pinned_key`, so its files are
   HELD like an unknown signer's, the roster this install signs does not carry it, and it is never chosen as this
-  install's own signing key. Said once per member per process. Nothing resolves it: a person removes the member and
-  invites them again under a new member id (step 8 shows the fingerprints).
+  install's own signing key. The old key is superseded too, so the member is fully held. Said once per member per
+  process. Nothing resolves it: a person removes the member and invites them again under a new member id (step 8 shows
+  the fingerprints).
 - **The admin's own change** (`record_own_successor` when the member is the admin at the roster's admin epoch): the
   roster's `admin_epoch` moves to the new epoch and the roster is re-signed with the NEW key at generation + 1.
   `send_invitation` then passes its pinned-admin-epoch check at the new epoch (and not at the old one), and an invitation
@@ -134,6 +141,30 @@ active member has a successor.
 Limits: a member whose group was skipped at rotation (see above), or whose install was down for the whole rotation, has
 no statement and is held until removed and invited again. A key change on an install that never ran the sweep is seen by
 others only after it does. Two statements that conflict are never merged.
+
+### A replaced key signs nothing new (items.id=1070 H1, decisions.id=1005 point 1)
+
+- **Superseded** (`group_member_store::is_superseded`, derived, no column): a successor statement names (member, epoch)
+  as its old key, conflicted or not, OR a trusted row for that member has a higher epoch (a newcomer's snapshot).
+- **Refused** when signed with a superseded key: documents and manifests (`pinned_signer_for`), rotations
+  (`verify_rotation`), rosters (`apply_roster`). What was applied stays. Not applied to `list_members`, `pinned_key` or
+  `apply_successor`: a rival statement is verified against the old key and must still reach the conflict rule.
+- **Signing again** (`engine::resign_replaced_epoch_files`, every members sweep, after this member's statement is
+  published): each folder file this member signed at an earlier epoch is written again from the local row at the SAME
+  version. Never over a newer file. A handed-over document only at the file's version and owner.
+- **Rotations are not re-issued.** The poll applies all pending rotations before any sweep (a test scans main.rs), a
+  leaver makes no successor for the group left (its `group_keys` row is deleted, best effort), and a removal's sender
+  publishes its statement under the new group key once it has applied the removal.
+
+Limits, stated not fixed:
+- A rotation whose apply fails with a retryable error in a tick whose sweep then learns the sender's new key stays
+  pending and is refused from then on. Nothing re-issues it.
+- A handed-over document signed again is refused by an install that never saw the document ("a new document must be
+  signed by its owner"), as the hand-over file itself was.
+- A successor file is written once, under the group key of that moment. A peer that applies a later group-key rotation
+  before reading it cannot open it, and holds that member's newer files.
+- An invitation signed with an admin's old key is first contact: there is nothing pinned to compare.
+- A group skipped during a key change (busy or unreadable group.db) still gets no statement.
 
 ### The member list and the fingerprint check (items.id=659 step 8)
 

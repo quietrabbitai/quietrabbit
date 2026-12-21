@@ -313,6 +313,8 @@ pub enum FaultPoint {
     AfterItemCommitted(usize),
     AfterAllItems,
     AfterPromote,
+    /// The group successor statements are made, the rotation not yet finished.
+    AfterSuccessorsBeforeFinish,
     AfterFinishBeforeInstall,
     /// During a rollback, after item `n` was undone.
     RollbackAfterItem(usize),
@@ -1375,6 +1377,9 @@ async fn promote_and_finish(
     run.check_still_ours(true).await?;
     read_back(run, user, &credential).await?;
     set_aside_damaged(run).await?;
+    record_group_successors(run).await;
+    #[cfg(test)]
+    run.env.fault(FaultPoint::AfterSuccessorsBeforeFinish)?;
     user_store::finish_rotation(pool, &run.rotation_id).await?;
     scrub_shared_db(pool).await;
     Ok(())
@@ -2073,6 +2078,32 @@ async fn handle_failure(run: &Run<'_>, e: RotationError) -> RotationError {
     }
 }
 
+/// Each group key of the account changed with the data key: sign a successor
+/// for every group with the old key (items.id=659 step 6). Runs BEFORE
+/// `finish_rotation`, which clears the old data key from staging
+/// (items.id=1070 M2): a stop before that is resumed and makes the statements,
+/// and a second run finds them made. Best effort and logged: a group never
+/// fails the rotation.
+async fn record_group_successors(run: &Run<'_>) {
+    let changed = crate::auth::group_key_successor::after_epoch_change(
+        run.env.pool,
+        run.env.user_id,
+        &run.old_dek,
+        &run.new_dek,
+        run.from_epoch,
+        run.to_epoch,
+    )
+    .await;
+    if changed != Default::default() {
+        log::info!(
+            "key_rotation: group key successors for user={}: {} recorded, {} skipped",
+            run.env.user_id,
+            changed.recorded,
+            changed.skipped
+        );
+    }
+}
+
 /// The last steps of a successful rotation: run the sharing hook, end the
 /// session (clear the registry), report completion.
 async fn complete(
@@ -2091,26 +2122,6 @@ async fn complete(
     };
     #[cfg(test)]
     record_hook_call(run.env).await;
-    // Each group key of the account changed with the data key: sign a successor
-    // for every group while the old data key is still in memory (items.id=659
-    // step 6). Best effort and logged: a group never fails the rotation.
-    let changed = crate::auth::group_key_successor::after_epoch_change(
-        run.env.pool,
-        run.env.user_id,
-        &run.old_dek,
-        &run.new_dek,
-        run.from_epoch,
-        run.to_epoch,
-    )
-    .await;
-    if changed != Default::default() {
-        log::info!(
-            "key_rotation: group key successors for user={}: {} recorded, {} skipped",
-            run.env.user_id,
-            changed.recorded,
-            changed.skipped
-        );
-    }
     after_sharing_key_rotation(
         run.env.pool,
         run.env.user_id,
@@ -2341,6 +2352,7 @@ async fn finish_promoted(run: &Run<'_>, credential: &Credential<'_>) -> Result<(
     run.emit(Phase::Finishing, run.total_bytes, None);
     read_back(run, run.env.user_id, credential).await?;
     set_aside_damaged(run).await?;
+    record_group_successors(run).await;
     user_store::finish_rotation(run.env.pool, &run.rotation_id)
         .await
         .map_err(RotationError::from)?;

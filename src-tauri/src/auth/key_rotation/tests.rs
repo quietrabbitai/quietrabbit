@@ -3894,3 +3894,109 @@ async fn the_group_keys_read_back_in_a_zeroizing_wrapper() {
     assert_eq!(rows[0].0, "group-z");
     assert_eq!(rows[0].1.as_str(), key_hex(&[0x55u8; 32]).as_str());
 }
+
+// --- group successor statements (items.id=1070 M2) --------------------------
+
+const GROUP: &str = "group-rot";
+const GROUP_KEY_HEX: &str = "7777777777777777777777777777777777777777777777777777777777777777";
+
+/// PERSONA is the creator and admin of one group: its shared.db row, its
+/// personal.db group key and its group.db signed with the epoch-1 key.
+async fn seed_owned_group(fx: &Fixture) {
+    crate::persistence::persona_store::create_persona_anchor_for_test(&fx.pool, PERSONA, USER)
+        .await
+        .unwrap();
+    crate::persistence::group_key_store::save_group_key_at_generation(
+        USER,
+        PERSONA,
+        &key_hex(&fx.dek),
+        GROUP,
+        GROUP_KEY_HEX,
+        &crate::providers::utils::now(),
+        Some("Group"),
+        1,
+    )
+    .await
+    .unwrap();
+    let key = crate::auth::group_signing::signing_key(&fx.dek, GROUP, PERSONA, USER, 1).unwrap();
+    let mut conn = crate::persistence::group_store::open_group_db(PERSONA, GROUP, GROUP_KEY_HEX)
+        .await
+        .unwrap();
+    crate::persistence::group_member_store::seed_creator(
+        &mut conn,
+        GROUP,
+        PERSONA,
+        &"a".repeat(32),
+        1,
+        &key,
+        &crate::providers::utils::now(),
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
+/// (statements held, roster generation, roster admin epoch)
+async fn group_state() -> (usize, u64, u64) {
+    let mut conn = crate::persistence::group_store::open_group_db(PERSONA, GROUP, GROUP_KEY_HEX)
+        .await
+        .unwrap();
+    let statements = crate::persistence::group_member_store::list_successors(&mut conn, GROUP)
+        .await
+        .unwrap()
+        .len();
+    let roster = crate::persistence::group_member_store::roster_state(&mut conn)
+        .await
+        .unwrap()
+        .unwrap();
+    conn.close().await.unwrap();
+    (statements, roster.generation, roster.admin_epoch)
+}
+
+/// The window the review found: the old data key was cleared and the
+/// statements were not yet made. They are made first now.
+#[tokio::test]
+async fn a_stop_after_the_rotation_finished_leaves_the_successor_made() {
+    let fx = Fixture::new().await;
+    seed_owned_group(&fx).await;
+    let err = fx
+        .rotate_with_fault(
+            FaultPoint::AfterFinishBeforeInstall,
+            Fixture::change_password(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::SimulatedCrash));
+    assert_eq!(fx.wrapper().await.pending_rotation, None);
+    assert_eq!(group_state().await, (1, 2, 2));
+}
+
+#[tokio::test]
+async fn a_resume_of_a_promoted_rotation_makes_the_successor() {
+    let fx = Fixture::new().await;
+    seed_owned_group(&fx).await;
+    fx.rotate_with_fault(FaultPoint::AfterPromote, Fixture::change_password())
+        .await
+        .unwrap_err();
+    assert_eq!(group_state().await, (0, 1, 1));
+    fx.resume_with_new_password().await.unwrap();
+    assert_eq!(group_state().await, (1, 2, 2));
+}
+
+#[tokio::test]
+async fn a_resume_after_the_successor_was_made_makes_no_second_one() {
+    let fx = Fixture::new().await;
+    seed_owned_group(&fx).await;
+    let err = fx
+        .rotate_with_fault(
+            FaultPoint::AfterSuccessorsBeforeFinish,
+            Fixture::change_password(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RotationError::SimulatedCrash));
+    assert!(fx.wrapper().await.pending_rotation.is_some());
+    assert_eq!(group_state().await, (1, 2, 2));
+    fx.resume_with_new_password().await.unwrap();
+    assert_eq!(group_state().await, (1, 2, 2));
+}
