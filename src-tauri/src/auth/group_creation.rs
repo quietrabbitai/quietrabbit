@@ -1231,4 +1231,81 @@ mod tests {
         );
         assert_eq!(i1071_queued(pool, &m[0]).await, Vec::<u64>::new());
     }
+
+    async fn i1071_departures(pool: &sqlx::SqlitePool, group_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM group_departures WHERE group_id = ?")
+            .bind(group_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn i1071_has_key_row(member: &Member, group_id: &str) -> bool {
+        crate::persistence::group_key_store::get_group_key(
+            &member.user,
+            &member.persona,
+            &member.keys.personal_key_hex().await.unwrap(),
+            group_id,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    }
+
+    #[tokio::test]
+    async fn the_admin_cannot_leave_while_others_remain_and_nothing_is_queued() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        let refused = i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[0],
+            crate::auth::group_membership::DepartureReason::Left,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::auth::group_membership::GroupMembershipError::AdminCannotLeave)
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(i1071_queued(pool, &m[1]).await, Vec::<u64>::new());
+        assert_eq!(i1071_departures(pool, &group_id).await, 0);
+        assert!(i1071_has_key_row(&m[0], &group_id).await);
+        assert!(m[0]
+            .groups
+            .key_hex_for(&m[0].persona, &group_id)
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn an_admin_who_is_alone_may_leave() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[1],
+            crate::auth::group_membership::DepartureReason::Removed,
+        )
+        .await
+        .unwrap();
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[0],
+            crate::auth::group_membership::DepartureReason::Left,
+        )
+        .await
+        .expect("nobody else is left");
+        assert_eq!(i1071_departures(pool, &group_id).await, 2);
+        assert!(!i1071_has_key_row(&m[0], &group_id).await);
+    }
 }

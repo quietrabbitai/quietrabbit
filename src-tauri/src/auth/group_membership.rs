@@ -172,6 +172,14 @@ pub enum GroupMembershipError {
          generation, so it waits for the one before it"
     )]
     GapHeld(String, u64, u64),
+    /// items.id=1071 M6, decisions.id=1005 point 4: the admin cannot leave a
+    /// group other members are still in. PROVISIONAL text, to be confirmed by
+    /// Chat-BRAND.
+    #[error(
+        "You can't leave this group while other people are still in it, because you look after \
+         it. Remove the others first."
+    )]
+    AdminCannotLeave,
     /// No generation is left above the ones already used for this group.
     #[error("Group '{0}' has no next key generation")]
     NoNextGeneration(String),
@@ -423,6 +431,8 @@ pub struct RotationSigner {
     reason: envelope_signing::Reason,
     /// The member leaving or removed, as the envelope names them.
     departing_member_id: Option<String>,
+    /// The signing member is the group's admin.
+    signer_is_admin: bool,
 }
 
 impl RotationSigner {
@@ -486,9 +496,8 @@ impl RotationSigner {
         if own_persona != acting_persona_id {
             return Err(not_authorized());
         }
-        if reason == DepartureReason::Removed
-            && !group_member_store::is_admin_self(&mut group_conn).await?
-        {
+        let signer_is_admin = group_member_store::is_admin_self(&mut group_conn).await?;
+        if reason == DepartureReason::Removed && !signer_is_admin {
             return Err(not_authorized());
         }
         let key = group_signing::signing_key(&dek, group_id, acting_persona_id, &user_id, epoch)?;
@@ -531,6 +540,7 @@ impl RotationSigner {
                 DepartureReason::Removed => envelope_signing::Reason::Removed,
             },
             departing_member_id,
+            signer_is_admin,
         })
     }
 
@@ -549,6 +559,8 @@ impl RotationSigner {
                 DepartureReason::Removed => envelope_signing::Reason::Removed,
             },
             departing_member_id,
+            // The test admin's key stands in for the leaver's own.
+            signer_is_admin: false,
         }
     }
 }
@@ -720,6 +732,11 @@ async fn remove_member_inner(
     }
 
     let remaining = remaining_members(group_id, departing_persona_id, conn).await?;
+    // items.id=1071 M6: before anything is recorded. A "left" is the signer's
+    // own departure, so this is the admin walking out on the others.
+    if reason == DepartureReason::Left && signer.signer_is_admin && !remaining.is_empty() {
+        return Err(GroupMembershipError::AdminCannotLeave);
+    }
 
     sqlx::query(
         "INSERT INTO group_departures (group_id, persona_id, departed_at, reason)
@@ -1082,6 +1099,13 @@ async fn verify_rotation(
     // signed by the one who left, and any active member may leave.
     if header.reason == envelope_signing::Reason::Removed && !signer_is_admin {
         return Err(refuse("a removal must be signed by the group admin"));
+    }
+    // items.id=1071 M6: this install is a member still in the group, so an
+    // admin's departure is never applied here.
+    if header.reason == envelope_signing::Reason::Left && signer_is_admin {
+        return Err(refuse(
+            "the group's admin cannot leave while other members remain",
+        ));
     }
     parsed
         .verify(&signer_key)
@@ -2285,11 +2309,11 @@ mod tests {
             pool,
             group_id,
             &departing_persona,
-            DepartureReason::Left,
+            DepartureReason::Removed,
             &sender_persona,
             &registry,
             &KeyRegistry::default(),
-            &RotationSigner::for_test(group_id, 2, DepartureReason::Left),
+            &RotationSigner::for_test(group_id, 2, DepartureReason::Removed),
         )
         .await
         .unwrap();
@@ -4177,6 +4201,28 @@ mod tests {
             next_generation(pool, &mut conn, group_id, MAX_GENERATION).await,
             Err(GroupMembershipError::NoNextGeneration(_))
         ));
+    }
+
+    /// items.id=1071 M6, the receiver: an admin's "left" is never applied.
+    #[tokio::test]
+    async fn a_received_admin_departure_is_refused() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let registry = GroupKeyRegistry::default();
+        let group_id = "group-1071-adminleft";
+        let (user, persona, private_key) = i635_member(pool, &registry, group_id, 0x51).await;
+        let before = u5_current_key(&registry, &persona, group_id).await;
+        let admin = group_invitations::test_admin(group_id);
+        let row = i1071_leaves(pool, &user, &persona, group_id, &admin, 2, 0x72).await;
+        let result =
+            apply_pending_rotations(pool, &persona, &registry, &private_key, PERSONAL_KEY_HEX)
+                .await;
+        assert!(
+            matches!(result, Err(GroupMembershipError::EnvelopeRejected(_, _))),
+            "{result:?}"
+        );
+        assert_eq!(i635_status(pool, &row).await, "pending");
+        assert_eq!(u5_current_key(&registry, &persona, group_id).await, before);
     }
 
     /// items.id=1070: the background poll applies pending rotations before its
