@@ -102,6 +102,18 @@ const span = (
   assert.equal(editCarriesOriginalAny(r, 'Dana'), false)
 }
 
+// F5c (items.id=952 follow-up L2, mirrored): the stored form of a device value and its
+// brace-cleaned form are one value, as on the server: an edit carrying either form is
+// caught, with or without the other occurrence in the group.
+{
+  const none = { release: false, standing_release: false }
+  const [raw] = groupByFactKey([span('a', 'k1', 'AB{12}CD', 'medium', none)])
+  assert.equal(editCarriesOriginalAny(raw, 'about AB(12)CD'), true, 'the cleaned form of a raw occurrence')
+  const [cleaned] = groupByFactKey([span('a', 'k1', 'AB(12)CD', 'medium', none)])
+  assert.equal(editCarriesOriginalAny(cleaned, 'about ab{12}cd'), true, 'the raw form of a cleaned occurrence')
+  assert.equal(editCarriesOriginalAny(raw, 'about AB 12 CD'), false, 'a reformatted value is a stated limit')
+}
+
 // F6: remember is sent once per occurrence, only when the group has a fact key, and
 // never for a release the group may not remember.
 {

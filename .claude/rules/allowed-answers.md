@@ -93,7 +93,9 @@ frontend and docs (U4).
       (a serial with spaces or dashes added, a zero-padded address) is missed, a substring inside a longer
       word is caught, a device name made of common words over-asks. Aliases are not scanned.
   (b) THE GENERALIZE CHECK IS A TEXT MATCH: a replacement that carries the original reformatted (a serial
-      with spaces or dashes) passes as a generalization.
+      with spaces or dashes) passes as a generalization. The stored and the brace-cleaned form of a value
+      are compared as one (allowed_answers: both sides cleaned; items.id=952 follow-up L2), so one grouped
+      edit cannot carry either form; the modal's editCarriesOriginalAny reads them the same way.
   (c) A SERIAL THE USER TYPES in a format the Privacy Filter misses (a Lenovo "S/N PF2ABC3D") is caught
       only when that device is seeded in the pass.
   (d) Device values are scanned only in a pass that seeds the device: a value an earlier pass left in a

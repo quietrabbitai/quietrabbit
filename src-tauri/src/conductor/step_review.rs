@@ -2116,6 +2116,52 @@ mod tests {
         assert_eq!(row.spans.settled[0].allowed, AllowedAnswers::NO_RELEASE);
     }
 
+    /// items.id=952 follow-up L2, the forged-client case: the modal sends ONE edit for
+    /// every occurrence of a fact, and the stored form of a device value and its
+    /// brace-cleaned form share one fact_key. A stale or forged client that sends the
+    /// cleaned form as the edit of a span allowing no release must not get it out
+    /// through the raw occurrence, with the cleaned occurrence in the review or without
+    /// it. The old rule sent "about AB(12)CD" for the raw one.
+    #[tokio::test]
+    async fn a_forged_grouped_edit_carrying_another_form_of_the_value_is_not_sent() {
+        for (prompt, spans) in [
+            (
+                "Serial AB{12}CD, shown as AB(12)CD in the notes.",
+                vec![("s-raw", "AB{12}CD"), ("s-clean", "AB(12)CD")],
+            ),
+            ("Serial AB{12}CD only.", vec![("s-raw", "AB{12}CD")]),
+        ] {
+            let mut c = conn().await;
+            let r = ReviewReuse::default();
+            let items: Vec<ConsentSpanItem> = spans
+                .iter()
+                .map(|(id, text)| ConsentSpanItem {
+                    allowed: AllowedAnswers::NO_RELEASE,
+                    fact_key: Some("device_fact:one".to_owned()),
+                    ..asked_span(id, prompt, text)
+                })
+                .collect();
+            let scanner = FakeScanner::pending(items);
+            match parked(review_prompt(&mut c, &scanner, &r, &input(prompt)).await) {
+                Park::Pending { .. } => {}
+                other => panic!("expected pending, got {other:?}"),
+            }
+            let forged: Vec<RecordedSpanDecision> = spans
+                .iter()
+                .map(|(id, _)| answer(id, "generalize", Some("about AB(12)CD")))
+                .collect();
+            record(&mut c, &forged).await;
+            let out = sent(review_prompt(&mut c, &scanner, &r, &input(prompt)).await);
+            let lower = out.to_lowercase();
+            assert!(
+                !lower.contains("ab(12)cd") && !lower.contains("ab{12}cd"),
+                "{} spans: sent {out}",
+                spans.len()
+            );
+            assert_eq!(rows(&mut c).await[0].counts.removed, spans.len() as u32);
+        }
+    }
+
     /// Where only a live release is allowed (a span restricted to NO_STANDING_RELEASE, as an
     /// access-credential-flagged field is; the serial no longer is, decisions.id=956), the
     /// user's live release is sent as answered.
