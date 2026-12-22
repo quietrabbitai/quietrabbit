@@ -55,7 +55,9 @@ frontend and docs (U4).
 - THE CARRY SCAN, WIDENED (carry_scan::classify_devices and classify_asked, executor execute_once on every
   step with treatment.hosted and no bound API Chat run). A device value the pass seeded that is not pass is
   raised or removed at EVERY occurrence in the final prompt (the derived text, a carried output,
-  {previous_output}, the user's own words), stored or brace-cleaned form: never -> "[removed]" before the
+  {previous_output}, the user's own words), stored or brace-cleaned form, or the cut a subject_context line
+  (200 bytes) or a brief line (60 bytes) makes of a longer value (carry_scan::device_value_forms,
+  items.id=952 follow-up J1): never -> "[removed]" before the
   review and a carry_not_permitted_removed row naming the field (no value); ask -> a qr_device_field span
   ("Device detail", placeholder) with its suggestion, its own fact key `device_fact:` + SHA-256 of
   (entity, field, value), which gate3 uses in place of the Layer 1 to 3 cascade, and its allowed answers:

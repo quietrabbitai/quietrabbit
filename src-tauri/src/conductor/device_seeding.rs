@@ -377,6 +377,27 @@ impl DeviceSeed {
         render_subject_context(&entity.display_name, class.as_deref(), &f)
     }
 
+    /// Tests outside this module (items.id=952 follow-up): the LOCAL
+    /// device_library_brief a pass renders for one device, exactly as
+    /// read_device_seeds renders it (catalogue words, handle E-<id>).
+    #[cfg(test)]
+    pub(crate) fn local_brief_for_test(
+        catalogue: &Catalogue,
+        entity: &Entity,
+        facts: &[ActiveFact],
+    ) -> String {
+        let (class, facts) = split_facts(catalogue, facts.to_vec());
+        render_device_brief(
+            &[BriefDevice {
+                handle: format!("E-{}", entity.id),
+                name: entity.display_name.clone(),
+                class,
+                facts,
+            }],
+            1,
+        )
+    }
+
     /// The pin of this seed: None when nothing was seeded (no entry is written), else
     /// a SHA-256 over every (entity, field, value, disclosure), sorted, each seeded
     /// device's level (items.id=952) and the brief's device count. Never a value.

@@ -38,8 +38,15 @@
 // raises every value of it whose disclosure is not pass:
 // - TRIGGER: ANY occurrence in the final prompt (the derived name itself, a carried
 //   variable, {previous_output}, the user's own text), case-insensitive, at least 4
-//   characters, of the stored value or its brace-cleaned form. Device text has no Gate 1
-//   projection and no raw-release record, so nothing is skipped.
+//   characters, of the stored value, its brace-cleaned form, or (items.id=952
+//   follow-up J1) the cut a subject_context line (200 bytes) or a brief line (60 bytes)
+//   makes of a longer value (device_value_forms). Device text has no Gate 1 projection
+//   and no raw-release record, so nothing is skipped.
+// - PRIVATE (items.id=952 follow-up J1, J1 ENFORCE): every value of a device at the
+//   Private level is never (device_seeding::effective), its general facts included, so
+//   all of them are removed here, the user's own words included. A text match: a
+//   general value made of common words ("Windows 11", "Wi-Fi 6E", "Lenovo") is removed
+//   from any hosted prompt of a pass that seeds that device.
 // - ACTION by its disclosure: never -> removed before the review, logged by field name,
 //   never shown; ask -> a span of category qr_device_field ("Device detail", placeholder
 //   wording) with the field's suggestion, its fact key device_fact:<hash of entity, field,
@@ -52,7 +59,9 @@
 // - LIMITS, beside the ones above: a value seeded in an EARLIER pass that a session
 //   variable or artifact carries into this pass is not scanned unless this pass seeds
 //   the device again; a value reformatted (a serial with spaces or dashes added, a
-//   zero-padded address) is missed; a device name made of common words over-asks. A
+//   zero-padded address) is missed; a part of a value a model quoted that is not one of
+//   the cut forms (a sentence out of known_issues) is missed; a device name made of
+//   common words over-asks. A
 //   serial the user types in a format the Privacy Filter misses (a Lenovo "S/N
 //   PF2ABC3D") is caught only when that device is seeded in the pass.
 
@@ -200,21 +209,46 @@ pub fn classify_asked(prompt: &str, gate_track: &GateTrack, asked: &[String]) ->
     hits
 }
 
+/// items.id=924, widened by the items.id=952 follow-up J1: every form in which a
+/// rendering of the device seeds can show `value`. The stored value; its brace-cleaned
+/// form (seeding::clean, what every rendering shows); and the cleaned value CUT as a
+/// subject_context line cuts it (SUBJECT_VALUE_MAX_BYTES) and as a brief line cuts it
+/// (BRIEF_VALUE_MAX_BYTES), each without the trailing space a cut can leave, so a
+/// value longer than a line keeps (hardware_specs, known_issues, a long model) is found
+/// where a local step's output carried that line. In that order, no form twice. Whole
+/// lines a cap drops are dropped whole, never cut, so they add no form.
+pub fn device_value_forms(value: &str) -> Vec<String> {
+    use crate::conductor::device_seeding::{BRIEF_VALUE_MAX_BYTES, SUBJECT_VALUE_MAX_BYTES};
+    let cleaned = crate::conductor::seeding::clean(value);
+    let mut forms = vec![value.to_owned()];
+    let mut add = |f: String| {
+        if !f.is_empty() && !forms.contains(&f) {
+            forms.push(f);
+        }
+    };
+    add(cleaned.clone());
+    for max in [SUBJECT_VALUE_MAX_BYTES, BRIEF_VALUE_MAX_BYTES] {
+        if cleaned.len() > max {
+            let mut end = max;
+            while !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
+            add(cleaned[..end].trim_end().to_owned());
+        }
+    }
+    forms
+}
+
 /// items.id=924: the device values `seed` holds that occur anywhere in `prompt` and are
-/// not pass (see the header). The stored value and its brace-cleaned form (what a
-/// rendering shows) are both looked for.
+/// not pass (see the header). Every form a rendering can show (device_value_forms) is
+/// looked for, each found form a hit with the stored value's fact key.
 pub fn classify_devices(prompt: &str, seed: &DeviceSeed) -> CarryHits {
     let mut hits = CarryHits::default();
     for v in seed.values() {
         if v.disclosure == Disclosure::Pass {
             continue;
         }
-        let cleaned = crate::conductor::seeding::clean(&v.value);
-        let mut forms = vec![v.value.clone()];
-        if cleaned != v.value {
-            forms.push(cleaned);
-        }
-        for form in forms {
+        for form in device_value_forms(&v.value) {
             if occurrences(prompt, &form).is_empty() {
                 continue;
             }
@@ -748,5 +782,138 @@ mod tests {
             classify_devices("AB 12 CD", &seed).is_empty(),
             "reformatted: missed"
         );
+    }
+
+    // -- items.id=952 follow-up J1 (ENFORCE): Private on the carry path -------------
+
+    /// The first `max` bytes of `s` on a character boundary (the renderings' cut).
+    fn prefix(s: &str, max: usize) -> &str {
+        let mut end = max.min(s.len());
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+
+    /// J1-2: a LOCAL step received the full local subject_context and brief of a device
+    /// the user set to Private, and a later HOSTED step carries that step's output. The
+    /// carry scan removes every value of the device from the prompt, its general facts
+    /// included, and raises none for review (the old code passed make, model, versions,
+    /// specs, connection and known issues as at Sensitive). At Sensitive the general
+    /// facts still go out, as before.
+    #[test]
+    fn at_private_the_carry_scan_removes_every_value_of_a_carried_local_rendering() {
+        use crate::conductor::device_seeding::{entity_for_test, general_facts_for_test};
+        let cat = crate::conductor::device_fields::registry().unwrap();
+        let facts = general_facts_for_test();
+        for (redact, hide) in [(true, true), (true, false)] {
+            let entity = entity_for_test("ent-1", "Study laptop", redact, hide);
+            let mut seed = DeviceSeed::default();
+            let local = seed.add_for_test(cat, &entity, &facts, true);
+            let brief = DeviceSeed::local_brief_for_test(cat, &entity, &facts);
+            seed.add_for_test(cat, &entity, &facts, false);
+            let prompt = format!(
+                "Summary from the earlier step:\n{local}\n{brief}\nPlease draft the support email."
+            );
+            let hits = classify_devices(&prompt, &seed);
+            let out = remove_values(&prompt, &hits.remove).to_lowercase();
+            if hide {
+                assert!(hits.ask.is_empty(), "nothing is asked at Private");
+                assert!(!out.contains("study laptop"), "{out}");
+                for f in &facts {
+                    let v = crate::conductor::seeding::clean(&f.value).to_lowercase();
+                    for form in [v.as_str(), prefix(&v, 60), prefix(&v, 40)] {
+                        assert!(
+                            !out.contains(form.trim_end()),
+                            "{} left in the prompt: {form}",
+                            f.field_name
+                        );
+                    }
+                }
+            } else {
+                for kept in ["lenovo", "windows 11 pro 23h2", "wi-fi 6e"] {
+                    assert!(out.contains(kept), "Sensitive keeps {kept}");
+                }
+                assert!(!out.contains("pf2abc3d"), "the serial stays out");
+            }
+        }
+    }
+
+    /// J1-3: the scan looks for every form a rendering makes of a value, not only the
+    /// stored and the brace-cleaned one: the cut at SUBJECT_VALUE_MAX_BYTES a
+    /// subject_context line makes and the cut at BRIEF_VALUE_MAX_BYTES a brief line
+    /// makes, each without the trailing space a cut can leave. A cut form keeps the
+    /// stored value's fact key. A value no longer than a cut has no extra form.
+    #[test]
+    fn the_cut_forms_a_rendering_makes_are_scanned_with_the_stored_values_key() {
+        use crate::conductor::device_seeding::{BRIEF_VALUE_MAX_BYTES, SUBJECT_VALUE_MAX_BYTES};
+        let issues = format!(
+            "{}{}",
+            "a".repeat(SUBJECT_VALUE_MAX_BYTES - 1),
+            " tail ".repeat(30)
+        );
+        let model = format!("{} Deep Black Weave", "b".repeat(BRIEF_VALUE_MAX_BYTES - 1));
+        let retailer = format!("{}{}", "Electronics Superstore ".repeat(3), "of Leeds");
+        let seed = DeviceSeed::for_test(
+            vec![
+                dv("known_issues", &issues, Disclosure::Never, false, None),
+                dv("model", &model, Disclosure::Never, false, None),
+                dv(
+                    "retailer",
+                    &retailer,
+                    Disclosure::Ask,
+                    false,
+                    Some("[retailer]"),
+                ),
+            ],
+            None,
+        );
+        // Each value occurs only as a rendering cut it, the line then trimmed.
+        let cut200 = prefix(&issues, SUBJECT_VALUE_MAX_BYTES).trim_end();
+        let cut60 = prefix(&model, BRIEF_VALUE_MAX_BYTES).trim_end();
+        let retail60 = prefix(&retailer, BRIEF_VALUE_MAX_BYTES).trim_end();
+        assert!(!cut200.ends_with(' ') && cut200.len() < SUBJECT_VALUE_MAX_BYTES);
+        let prompt = format!("Known issues: {cut200}\n| Model: {cut60}\nBought at {retail60}.");
+        let hits = classify_devices(&prompt, &seed);
+        let removed: Vec<(&str, &str)> = hits
+            .remove
+            .iter()
+            .map(|h| (h.field_name.as_str(), h.value.as_str()))
+            .collect();
+        // The cut form found for each (a shorter cut of the same value may be found
+        // too, inside it: the removal takes the longest).
+        assert!(removed.contains(&("known_issues", cut200)), "{removed:?}");
+        assert!(removed.contains(&("model", cut60)), "{removed:?}");
+        assert!(removed
+            .iter()
+            .all(|(f, _)| *f == "known_issues" || *f == "model"));
+        let out = remove_values(&prompt, &hits.remove);
+        assert_eq!(
+            out,
+            format!("Known issues: [removed]\n| Model: [removed]\nBought at {retail60}.")
+        );
+        assert_eq!(
+            hits.ask.len(),
+            1,
+            "the 60-byte cut only (the 200-byte one is the whole)"
+        );
+        assert_eq!(hits.ask[0].value, retail60);
+        assert_eq!(
+            hits.ask[0].fact_key,
+            Some(device_fact_key("ent-1", "retailer", &retailer)),
+            "a cut form keeps the stored value's key"
+        );
+        // A short value has its two forms only (no duplicate hits).
+        let short = DeviceSeed::for_test(
+            vec![dv(
+                "serial_number",
+                "PF2ABC3D",
+                Disclosure::Ask,
+                false,
+                None,
+            )],
+            None,
+        );
+        assert_eq!(classify_devices("S/N PF2ABC3D", &short).ask.len(), 1);
     }
 }
