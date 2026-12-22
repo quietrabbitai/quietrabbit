@@ -1356,3 +1356,169 @@ async fn writers_refuse_on_a_closed_group_and_the_local_copy_stays_readable() {
             .any(|d| d.id == id));
     }
 }
+
+// --- task 158 (items.id=659, task 155 L1): two closed-group rules no test pinned --
+
+/// Task 155 L1 (a), mutation k08. Carol pushes a document BEFORE the close and
+/// Bob has not pulled it when he learns of the close. Her file is signed before
+/// Bob marked her removed, so her pinned key alone would still accept it
+/// (`pinned_signer_for`). Bob's pull stops at the closed gate before it reads
+/// any file: nothing applied, nothing even skipped. Applying a synced document
+/// refuses on a closed group too (`ensure_open_conn`), so the gate is the first
+/// of two stops, and this test pins the first.
+#[tokio::test]
+async fn a_closed_install_pulls_nothing_not_even_a_file_signed_before_the_close() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    sweep("bob").await;
+    sweep("carol").await;
+    let id = engine::create_and_push_document(&CTX, "carol", G, KEY_HEX, "carol", "Early", "v1")
+        .await
+        .unwrap();
+    assert!(folder_file(&env, "documents", &id).exists());
+    let signed_at = held("carol", &id).await.unwrap().updated_at;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    alice_closes().await;
+    sweep("alice").await;
+    sweep("bob").await;
+    assert!(is_closed_for("bob").await);
+    let carol_removed_at = members("bob")
+        .await
+        .into_iter()
+        .find(|m| m.member_id == member_id_for("carol"))
+        .and_then(|m| m.removed_at)
+        .unwrap();
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+    assert!(
+        at(&signed_at) < at(&carol_removed_at),
+        "the file is signed before Bob marked Carol removed"
+    );
+
+    let s = engine::pull_if_newer(&CTX, "bob", G, KEY_HEX)
+        .await
+        .unwrap();
+    assert_eq!(s, engine::PullSummary::default(), "no file is read");
+    assert!(held("bob", &id).await.is_none());
+}
+
+/// Task 155 L1 (b), mutation k16. The closed admin writes the stored closing
+/// roster to the folder again only if it still verifies against the pinned
+/// admin key: a stored signature with one byte changed is not written.
+#[tokio::test]
+async fn the_closed_admin_does_not_write_a_stored_roster_whose_signature_fails() {
+    use sqlx::Connection;
+    let env = env().await;
+    admin_published_everything(&env).await;
+    alice_closes().await;
+    assert!(sweep("alice").await.roster_published);
+    {
+        let mut c = group_store::open_group_db("alice", G, KEY_HEX)
+            .await
+            .unwrap();
+        let mut sig = group_member_store::roster_state(&mut c)
+            .await
+            .unwrap()
+            .unwrap()
+            .signature;
+        sig[0] ^= 0x01;
+        sqlx::query("UPDATE group_roster_state SET signature = ? WHERE id = 1")
+            .bind(sig.to_vec())
+            .execute(&mut c)
+            .await
+            .unwrap();
+        c.close().await.unwrap();
+    }
+    std::fs::remove_file(roster_path(env.folder(), G)).unwrap();
+    let s = sweep("alice").await;
+    assert!(!s.roster_published, "{s:?}");
+    assert!(!roster_path(env.folder(), G).exists());
+}
+
+// --- task 158 (items.id=659, task 155 M1): a behind admin install catches up -------
+
+/// Alice's install is copied, she signs two more rosters that Bob applies, and
+/// the copy is put back: her install is now two generations behind its own
+/// members (a restored backup).
+async fn alice_restored_behind_bob(env: &Env) -> u64 {
+    use sqlx::Connection;
+    admin_published_everything(env).await;
+    sweep("bob").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let path = group_store::get_group_db_path("alice", G).unwrap();
+    let backup = env.shared.path().join("alice-backup.db");
+    std::fs::copy(&path, &backup).unwrap();
+    let behind = generation("alice").await;
+    {
+        let mut c = group_store::open_group_db("alice", G, KEY_HEX)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            group_member_store::re_sign_roster(&mut c, G, &signing_key_for(&CTX, G, "alice", 1))
+                .await
+                .unwrap();
+        }
+        c.close().await.unwrap();
+    }
+    assert!(sweep("alice").await.roster_published);
+    sweep("bob").await;
+    assert_eq!(generation("bob").await, behind + 2);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for ext in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+    }
+    std::fs::copy(&backup, &path).unwrap();
+    assert_eq!(generation("alice").await, behind, "restored: behind again");
+    behind
+}
+
+/// Task 155 k17, the rule as it now stands: an admin install that is behind the
+/// folder applies ANY newer roster there that verifies against its own pinned
+/// admin key (an ordinary one too, not only a closing one), and nothing signed
+/// by another key.
+#[tokio::test]
+async fn a_behind_admin_install_applies_its_own_newer_roster_from_the_folder() {
+    let env = env().await;
+    let behind = alice_restored_behind_bob(&env).await;
+    let (folder_roster, folder_sig) = read_roster_file(&roster_path(env.folder(), G), KEY_HEX)
+        .await
+        .unwrap();
+    // Signed by Bob: not taken, and the restored install stays where it was.
+    forge_roster(&env, &signing_key_for(&CTX, G, "bob", 1), |r| {
+        r.generation += 1
+    })
+    .await;
+    let s = sweep("alice").await;
+    assert!(!s.roster_applied, "{s:?}");
+    assert_eq!(generation("alice").await, behind);
+    // Alice's own roster, ordinary, newer: taken.
+    write_roster_file(
+        &roster_path(env.folder(), G),
+        KEY_HEX,
+        &folder_roster,
+        &folder_sig,
+    )
+    .await
+    .unwrap();
+    assert!(!folder_roster.is_closing());
+    let s = sweep("alice").await;
+    assert!(s.roster_applied, "{s:?}");
+    assert_eq!(generation("alice").await, behind + 2);
+    assert!(!is_closed_for("alice").await);
+}
+
+/// Task 155 M1 (its X1 as a test). After that sweep, the restored admin install
+/// closes at a generation its members have not reached, so the close reaches
+/// Bob. Before, it closed at behind + 1, which Bob had passed: NotNewer, and he
+/// stayed open while Alice's install was closed for good.
+#[tokio::test]
+async fn a_close_from_a_restored_admin_install_reaches_a_member_ahead_of_it() {
+    let env = env().await;
+    let behind = alice_restored_behind_bob(&env).await;
+    sweep("alice").await;
+    alice_closes().await;
+    assert!(sweep("alice").await.roster_published);
+    let s = sweep("bob").await;
+    assert!(s.roster_applied, "{s:?}");
+    assert!(is_closed_for("bob").await);
+    assert_eq!(generation("bob").await, behind + 3);
+}

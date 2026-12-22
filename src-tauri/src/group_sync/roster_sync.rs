@@ -474,9 +474,18 @@ async fn closed_sweep(
     Ok(summary)
 }
 
-/// Read the folder's roster, and when it is a CLOSING roster newer than the one
-/// held, apply it (verified against the pinned admin key as every roster is).
-/// True when the group is closed afterwards.
+/// The admin's install catches up with the folder: read the folder's roster
+/// and, when it is newer than the one held, apply it through `apply_roster`,
+/// which takes it only if it names this admin and verifies against the key
+/// this install pins for the roster's admin epoch, its own key (items.id=659,
+/// task 155 M1). An install restored from a backup is then no longer behind its
+/// members, so the next roster it signs, a close included, is newer than theirs.
+/// Every roster, not only a closing one: a closing roster is the case this was
+/// first written for (the admin closed on another copy). True when the group is
+/// closed afterwards.
+///
+/// Every members sweep runs this before anything is signed; `close_group`
+/// (items.id=407, not built) must run it before `close_roster` too.
 async fn learn_close(
     conn: &mut sqlx::SqliteConnection,
     group_id: &str,
@@ -487,9 +496,6 @@ async fn learn_close(
     let Ok((roster, sig)) = read_roster_file(roster_file, key_hex).await else {
         return Ok(false);
     };
-    if !roster.is_closing() {
-        return Ok(false);
-    }
     match group_member_store::apply_roster(
         conn,
         group_id,
@@ -547,9 +553,9 @@ pub async fn sync_members(
         return closed_sweep(&mut conn, group_id, key_hex, &roster_file, summary).await;
     }
 
-    // items.id=1073: an admin install whose own roster is behind the folder's
-    // (a restored backup) learns the close from the folder. Only a CLOSING
-    // roster is taken this way: the admin writes every other roster itself.
+    // items.id=1073, items.id=659 task 155 M1: an admin install whose own
+    // roster is behind the folder's (a restored backup) takes the newer roster
+    // it signed itself before it signs anything, and learns a close that way.
     if is_admin && learn_close(&mut conn, group_id, key_hex, &roster_file, &mut summary).await? {
         return closed_sweep(&mut conn, group_id, key_hex, &roster_file, summary).await;
     }
