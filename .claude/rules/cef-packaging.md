@@ -133,19 +133,48 @@ the lists in cef_stage.rs, the spelled-out list in tests/cef_stage.rs and the
 one in scripts/cef/check_package.py.
 
 **The archive pin moves with every bump** (items.id=1037):
-scripts/cef/cef-archive-pin.txt holds the archive's SHA-256 and Chromium
-version; its header says how to record a new one. fetch_cef.py and
-tests/cef_pin.rs fail while the pin names another cef-dll-sys than Cargo.lock.
-CI and release builds fetch through fetch_cef.py and set
-QR_REQUIRE_PINNED_CEF=1, so build.rs refuses any other CEF folder; a developer
-build does not set it. The gate reads the marker file, not the unpacked bytes.
-Linux x86_64 only.
+scripts/cef/cef-archive-pin.txt holds the archive's SHA-256, its Chromium version
+and the date CEF built it. After the crates are bumped,
+`python3 scripts/cef/record_pin.py --work-dir <dir> --write` rewrites those lines
+(two downloads of the archive). Matching downloads do not show the file is
+authentic: CEF publishes no signature. fetch_cef.py and tests/cef_pin.rs fail
+while the pin names another cef-dll-sys than Cargo.lock. CI and release builds
+fetch through fetch_cef.py and set QR_REQUIRE_PINNED_CEF=1, so build.rs refuses
+any other CEF folder; a developer build does not set it. The gate reads the
+marker file, not the unpacked bytes. Linux x86_64 only.
 
-**Currency** (decisions.id=935): scripts/cef/check_chromium_currency.py fails
-when the pinned Chromium lacks a security fix past its limit, and fails closed
-when the Chrome Releases feed cannot be read or shows too little. It runs weekly
-(cef-currency.yml) and before every release build (linux-release.yml).
-.github/scripts/ci-cef-currency.sh (crate age) only warns.
+**Bumping, in order** (decisions.id=935): the check's output names the newest
+CEF build and crate; take the newest CEF that has a crate. Using a newer CEF
+patch under an older crate is untested. Then Cargo.toml (`cef`, `cef-dll-sys`)
+and Cargo.lock, the pin, the file lists above, and the re-checks below. Nothing
+opens the bump by itself.
+
+### The currency check (items.id=1037)
+scripts/cef/check_chromium_currency.py runs on a schedule (cef-currency.yml) and
+before every release build (linux-release.yml); its module doc states the two
+rules. It reads Google's VersionHistory API, CISA's KEV catalogue and each
+flaw's CVE record, never release-note prose, and exits 2 when it cannot check.
+- **Which line.** CEF builds even milestones only. An ordinary branch gets fixes
+  for about two weeks in Chrome stable, an Extended Stable one (152, 156, 160)
+  for about eight (chromiumembedded.github.io/cef/branches_and_building). Bump
+  to Extended Stable milestones only. The pin's 158 is an ordinary one, kept
+  until CEF 160 (items.id=1037 decision 1).
+- **Extended Stable is Windows and macOS only** at Google (`linux` answers HTTP
+  400), so a Linux pin is judged by the `win64` extended releases.
+- **A release counts at a rollout fraction of 0.2.** Early stable entries go up
+  to 0.1 and split rollouts start at 0.2475 (seen for Chrome 159, December 2026).
+- **KEV product names are not enough**: Chrome flaws are filed as "Skia", "Dawn"
+  and, under vendor "WebRTC", "WebRTC".
+- **kev-fixed-versions.txt**: `CVE | version | source URL | date added`, for a
+  Chromium flaw whose CVE record names no version. Chat-PM reviews every line.
+  Remove a line when the check says the record now names one.
+- **kev-waivers.txt**: `CVE | decisions.id=N | added | expires`, at most 14 days,
+  refused once any stable CEF build for the platform has the fix. That includes
+  a build on an OLDER Extended Stable milestone with the backport, and one with
+  no crate yet.
+- **Fixtures** in scripts/cef/fixtures/ are trimmed real responses; `--self-test`
+  builds its cases from them.
+- A new platform's pin is added to PIN_FILES (items.id=700).
 
 **Re-compare the sandbox probe and switch list with the new Chromium tag on
 every bump** (decisions.id=984): cloud_chat_gpu_pane/sandbox.rs copies

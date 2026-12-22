@@ -6,11 +6,12 @@
 # build.rs refuses any other CEF folder when QR_REQUIRE_PINNED_CEF=1.
 #
 # Bump together with `cef` and `cef-dll-sys` in src-tauri/Cargo.toml: fetch_cef.py
-# fails while cef_dll_sys differs from the version in src-tauri/Cargo.lock. For a
-# new version, take file and sha1 from the CDN index
-# (https://cef-builds.spotifycdn.com/index.json, the "minimal" linux64 file for the
-# version), download it, check its SHA-1 matches the index, and record its
-# SHA-256 and the chromium version from the file name.
+# fails while cef_dll_sys differs from the version in src-tauri/Cargo.lock. After
+# the bump, `python3 scripts/cef/record_pin.py --work-dir <dir> --write` rewrites
+# the value lines below from the CDN index
+# (https://cef-builds.spotifycdn.com/index.json, the "minimal" file of the
+# version): it downloads the archive twice, checks both against the index SHA-1
+# and each other's SHA-256.
 #
 # Recorded 2026-12-13 for cef-dll-sys 158.1.1+158.0.7 (items.id=1049 bumped CEF),
 # from two separate downloads made by cef-dll-sys's own build script: both matched
