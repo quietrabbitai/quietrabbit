@@ -80,8 +80,8 @@ repository is public: DO NOT ADD IT (decisions.id=973). No reader is built.
   Debug prints the text), and nothing that touches it logs. There is no maximum age.
 - A lock cannot reach a copy already taken: ask is_export_password_current before each step that
   matters.
-- NOT ZEROIZED: Argon2's working memory (the crate feature is off for every derivation,
-  items.id=980) and the command's incoming message. Not verified: scrypt's internal buffers.
+- NOT ZEROIZED: the command's incoming message, and Argon2's stack temporaries (its working memory is
+  wiped by auth/kdf.rs, items.id=1057). Not verified: scrypt's internal buffers.
 
 ### What items.id=971 and 974 must do
 - 971: take the password with take_export_password (no command argument carries it to the run). Check
