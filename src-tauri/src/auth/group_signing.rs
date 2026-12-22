@@ -202,14 +202,28 @@ impl Roster {
         Ok(out)
     }
 
-    /// The admin's own entry: the active, admin-flagged entry this roster
-    /// names as its signer.
+    /// True for the admin's final roster that closes the group (items.id=1073,
+    /// decisions.id=1005 point 4): there is at least one entry and EVERY entry,
+    /// the admin's own included, is removed.
+    pub fn is_closing(&self) -> bool {
+        !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|e| e.status == RosterStatus::Removed)
+    }
+
+    /// The admin's own entry: the admin-flagged entry this roster names as its
+    /// signer. It must be active, except in a closing roster (every entry
+    /// removed), where the signer's own entry is removed too. An open roster
+    /// with a removed signer entry has none.
     fn admin_entry(&self) -> Option<&RosterEntry> {
+        let closing = self.is_closing();
         self.entries.iter().find(|e| {
             e.member_id == self.admin_member_id
                 && e.key_epoch == self.admin_epoch
                 && e.is_admin
-                && e.status == RosterStatus::Active
+                && (e.status == RosterStatus::Active || closing)
         })
     }
 }
@@ -401,6 +415,49 @@ mod tests {
                 entry("carol", 2, false, "g1"),
             ],
         }
+    }
+
+    fn all_removed(mut r: Roster) -> Roster {
+        for e in &mut r.entries {
+            e.status = RosterStatus::Removed;
+        }
+        r
+    }
+
+    /// items.id=1073 T1.
+    #[test]
+    fn a_closing_roster_verifies_and_an_open_roster_with_a_removed_admin_does_not() {
+        let admin = key("g1", "alice", 1);
+        let pk = admin.verifying_key().to_bytes();
+
+        // Every entry removed, the admin's included: it signs and verifies.
+        let closing = all_removed(roster());
+        assert!(closing.is_closing());
+        let sig = sign_roster(&closing, &admin).unwrap();
+        verify_roster(&closing, &sig, &pk).unwrap();
+
+        // Only the admin's entry removed, the others active: not a close.
+        let mut open = roster();
+        open.entries[0].status = RosterStatus::Removed;
+        assert!(!open.is_closing());
+        assert_eq!(
+            sign_roster(&open, &admin),
+            Err(SigningError::AdminNotInRoster)
+        );
+        let forged = sign_roster_unchecked_for_test(&open, &admin);
+        assert_eq!(
+            verify_roster(&open, &forged, &pk),
+            Err(SigningError::AdminNotInRoster)
+        );
+
+        // No entries is not a close either.
+        let mut empty = roster();
+        empty.entries.clear();
+        assert!(!empty.is_closing());
+
+        // A closing roster still binds to the pinned key.
+        let other = key("g1", "bob", 1).verifying_key().to_bytes();
+        assert!(verify_roster(&closing, &sig, &other).is_err());
     }
 
     #[test]
