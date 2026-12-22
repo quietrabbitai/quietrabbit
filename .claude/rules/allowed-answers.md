@@ -41,11 +41,12 @@ frontend and docs (U4).
 - THE DEVICE SEED (conductor/device_seeding.rs). A pass that names a device name keeps a DeviceSeed on
   StoreTokens: every seeded device's name and catalogued facts at their EFFECTIVE disclosure, the flag and
   the suggestion, and what the external rendering needs. In memory only (Debug prints counts), rebuilt each
-  pass. decisions.id=513 is evaluated per device at seeding (evaluate_object_visibility, Boundary): a device
-  that is not Visible (Sensitive or Private, items.id=952) has its name and every COVERED fact made never,
-  where covered follows the field's SENSITIVITY (device_seeding::covers: every tag but general), not its
-  disclosure; an uncovered (general) fact keeps the catalogue's word (Boundary is invariant: no answer may
-  release a covered value). The seed fingerprint includes each device's level, so any level change refuses
+  pass. decisions.id=513 is evaluated per device at seeding (evaluate_object_visibility, Boundary): a
+  Redacted device (Sensitive, items.id=952) has its name and every COVERED fact made never, where covered
+  follows the field's SENSITIVITY (device_seeding::covers: every tag but general), not its disclosure; an
+  uncovered (general) fact keeps the catalogue's word. A device shown nowhere outside (Suppressed: Private)
+  has EVERY value made never, its general facts included (items.id=952 follow-up J1), so the carry scan
+  removes them all (Boundary is invariant: no answer may release a never value). The seed fingerprint includes each device's level, so any level change refuses
   a parked run's resume.
 - THE EXTERNAL RENDERING (StoreTokens::apply_external_devices, called only by render_prompt_with_disclosure,
   after the seeds; scan). A hosted step that names subject_context or device_library_brief receives the
@@ -54,7 +55,9 @@ frontend and docs (U4).
 - THE CARRY SCAN, WIDENED (carry_scan::classify_devices and classify_asked, executor execute_once on every
   step with treatment.hosted and no bound API Chat run). A device value the pass seeded that is not pass is
   raised or removed at EVERY occurrence in the final prompt (the derived text, a carried output,
-  {previous_output}, the user's own words), stored or brace-cleaned form: never -> "[removed]" before the
+  {previous_output}, the user's own words), stored or brace-cleaned form, or the cut a subject_context line
+  (200 bytes) or a brief line (60 bytes) makes of a longer value (carry_scan::device_value_forms,
+  items.id=952 follow-up J1): never -> "[removed]" before the
   review and a carry_not_permitted_removed row naming the field (no value); ask -> a qr_device_field span
   ("Device detail", placeholder) with its suggestion, its own fact key `device_fact:` + SHA-256 of
   (entity, field, value), which gate3 uses in place of the Layer 1 to 3 cascade, and its allowed answers:
@@ -90,7 +93,9 @@ frontend and docs (U4).
       (a serial with spaces or dashes added, a zero-padded address) is missed, a substring inside a longer
       word is caught, a device name made of common words over-asks. Aliases are not scanned.
   (b) THE GENERALIZE CHECK IS A TEXT MATCH: a replacement that carries the original reformatted (a serial
-      with spaces or dashes) passes as a generalization.
+      with spaces or dashes) passes as a generalization. The stored and the brace-cleaned form of a value
+      are compared as one (allowed_answers: both sides cleaned; items.id=952 follow-up L2), so one grouped
+      edit cannot carry either form; the modal's editCarriesOriginalAny reads them the same way.
   (c) A SERIAL THE USER TYPES in a format the Privacy Filter misses (a Lenovo "S/N PF2ABC3D") is caught
       only when that device is seeded in the pass.
   (d) Device values are scanned only in a pass that seeds the device: a value an earlier pass left in a

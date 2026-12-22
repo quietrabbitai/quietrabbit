@@ -47,6 +47,10 @@ const err = <T>(error: string): Result<T> => ({ status: 'error', error })
 // sends kept_out, the screen never decides it.
 const PERSONAL = new Set(['serial_number'])
 const STRICTNESS: Record<DevicePrivacyLevel, number> = { normal: 0, sensitive: 1, private: 2 }
+// items.id=952 follow-up J1, as the backend's kept_out: Sensitive keeps the personal
+// fields out, Private every field.
+const keptOutAt = (level: DevicePrivacyLevel, field: string): boolean =>
+  level === 'private' || (level === 'sensitive' && PERSONAL.has(field))
 const FIELDS: DeviceFieldChoice[] = [
   { field_name: 'subject_class', label: 'Kind', category: 'identity' },
   { field_name: 'make', label: 'Make', category: 'identity' },
@@ -138,7 +142,7 @@ export class SimulatedDeviceLibrary {
       category: f.category,
       value: d.facts.get(f.field_name) ?? '',
       recorded_at: '2026-01-02T00:00:00Z',
-      kept_out: d.level !== 'normal' && PERSONAL.has(f.field_name),
+      kept_out: keptOutAt(d.level, f.field_name),
     }))
     return ok({
       device: this.summary(d),
@@ -219,7 +223,7 @@ export class SimulatedDeviceLibrary {
       category: def.category,
       value: v,
       recorded_at: '2026-04-01T00:00:00Z',
-      kept_out: d.level !== 'normal' && PERSONAL.has(def.field_name),
+      kept_out: keptOutAt(d.level, def.field_name),
     })
   }
 

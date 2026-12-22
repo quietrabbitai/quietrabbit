@@ -40,6 +40,16 @@ assert.equal(editCarriesOriginal(never, 'serial pf2abc3d, the laptop'), true)
 assert.equal(editCarriesOriginal(never, '[serial number]'), false)
 assert.equal(editCarriesOriginal(span({ release: true, standing_release: true }), 'PF2ABC3D'), false)
 
+// items.id=952 follow-up L2, mirrored: a stored value and its brace-cleaned form are
+// one value for the check, either way round (allowed_answers::permitted).
+{
+  const none = { release: false, standing_release: false }
+  const braces = { original_text: 'AB{12}CD', fact_key: 'device_fact:abc', allowed: none }
+  assert.equal(editCarriesOriginal(braces, 'about AB(12)CD'), true)
+  assert.equal(editCarriesOriginal({ ...braces, original_text: 'AB(12)CD' }, 'about ab{12}cd'), true)
+  assert.equal(editCarriesOriginal(braces, 'a serial number'), false)
+}
+
 // No fact key or not ticked: never saved.
 assert.equal(saveForPersonaFor({ ...span(), fact_key: null }, 'generalize', true), false)
 assert.equal(saveForPersonaFor(span(), 'generalize', false), false)

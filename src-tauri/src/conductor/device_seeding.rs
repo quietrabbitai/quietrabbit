@@ -71,8 +71,11 @@
 // PRIVACY LEVEL (items.id=952, decisions.id=964): the user's Normal, Sensitive or
 // Private on the device screen is stored as the two decisions.id=513 flags
 // (owned_entity_store, the device screen only). Sensitive (redact) keeps the name and
-// every covered fact out (covers(): every sensitivity but general); Private (hide) also
-// leaves the device out of every external rendering. Locally nothing changes.
+// every covered fact out (covers(): every sensitivity but general); Private (hide)
+// leaves the device out of every external rendering and, since the items.id=952
+// follow-up J1, makes every one of its values never, so the carry scan also removes
+// its general facts from a hosted prompt that carries a local step's output. Locally
+// nothing changes.
 
 use std::collections::HashMap;
 
@@ -134,19 +137,25 @@ struct SeededDevice {
     visibility: VisibilityDecision,
 }
 
-/// items.id=924 unit 3, amended by items.id=952 (decisions.id=964): a value's
-/// disclosure once decisions.id=513 has spoken. A device that is Visible at the
-/// Boundary keeps the catalogue's word. Any other answer (Redacted is the Sensitive
-/// level, Suppressed the Private one) turns every COVERED value into never and leaves
-/// the rest at the catalogue's word: Boundary behaviour is invariant, so no answer in a
-/// review may release a covered value. What is covered follows the field's
-/// SENSITIVITY, not its disclosure (`covers`), so a personal field the catalogue later
-/// makes pass still stays out at Sensitive (items.id=953).
+/// items.id=924 unit 3, amended by items.id=952 (decisions.id=964) and its follow-up
+/// J1 (ENFORCE, Jason 2026-12-21): a value's disclosure once decisions.id=513 has
+/// spoken. A device that is Visible at the Boundary keeps the catalogue's word.
+/// Redacted (the Sensitive level) turns every COVERED value into never and leaves the
+/// rest at the catalogue's word. Any answer that shows the device nowhere outside
+/// (Suppressed, the Private level; shown_outside) turns EVERY value into never, its
+/// general facts included, so the carry scan removes each wherever a hosted prompt
+/// holds it: Private keeps the device out of every outside request, not only out of
+/// the two renderings. Boundary behaviour is invariant, so no answer in a review may
+/// release a never value. What Sensitive covers follows the field's SENSITIVITY, not
+/// its disclosure (`covers`), so a personal field the catalogue later makes pass still
+/// stays out at Sensitive (items.id=953).
 fn effective(d: Disclosure, visibility: VisibilityDecision, covered: bool) -> Disclosure {
-    if visibility == VisibilityDecision::Visible || !covered {
-        d
-    } else {
-        Disclosure::Never
+    match visibility {
+        VisibilityDecision::Visible => d,
+        VisibilityDecision::Redacted if !covered => d,
+        VisibilityDecision::Redacted
+        | VisibilityDecision::Suppressed
+        | VisibilityDecision::EligibleInSpecializedSurfaceOnly => Disclosure::Never,
     }
 }
 
@@ -366,6 +375,27 @@ impl DeviceSeed {
         let (class, f) = split_facts(catalogue, facts.to_vec());
         let f: Vec<(String, String)> = f.into_iter().map(|(l, v, _)| (l, v)).collect();
         render_subject_context(&entity.display_name, class.as_deref(), &f)
+    }
+
+    /// Tests outside this module (items.id=952 follow-up): the LOCAL
+    /// device_library_brief a pass renders for one device, exactly as
+    /// read_device_seeds renders it (catalogue words, handle E-<id>).
+    #[cfg(test)]
+    pub(crate) fn local_brief_for_test(
+        catalogue: &Catalogue,
+        entity: &Entity,
+        facts: &[ActiveFact],
+    ) -> String {
+        let (class, facts) = split_facts(catalogue, facts.to_vec());
+        render_device_brief(
+            &[BriefDevice {
+                handle: format!("E-{}", entity.id),
+                name: entity.display_name.clone(),
+                class,
+                facts,
+            }],
+            1,
+        )
     }
 
     /// The pin of this seed: None when nothing was seeded (no entry is written), else
@@ -731,6 +761,48 @@ pub(crate) fn rma_facts_for_test() -> Vec<ActiveFact> {
     .map(|(f, v)| ActiveFact {
         field_name: (*f).to_owned(),
         value: (*v).to_owned(),
+        created_at: "t".to_owned(),
+    })
+    .collect()
+}
+
+/// Tests (items.id=952 follow-up, J1): a device with EVERY general field set, two of
+/// them longer than a subject_context line keeps (hardware_specs 300 bytes,
+/// known_issues 400) and a model longer than a brief line keeps (75 bytes), beside one
+/// personal fact. Synthetic values.
+#[cfg(test)]
+pub(crate) fn general_facts_for_test() -> Vec<ActiveFact> {
+    let specs = format!(
+        "CPU Intel Core i7-1365U, 32 GB LPDDR5, 1 TB NVMe, {}",
+        "spec ".repeat(50)
+    );
+    let issues = format!(
+        "Fan rattles after sleep; battery reports 81 percent health; {}",
+        "note ".repeat(70)
+    );
+    let specs = cut(&specs, 300);
+    let issues = cut(&issues, 400);
+    assert_eq!((specs.len(), issues.len()), (300, 400));
+    [
+        ("subject_class", "device:endpoint:laptop".to_owned()),
+        ("make", "Lenovo".to_owned()),
+        (
+            "model",
+            "ThinkPad X1 Carbon Gen 11 Intel 21HM006QUS Deep Black Weave Edition".to_owned(),
+        ),
+        ("os_version", "Windows 11 Pro 23H2".to_owned()),
+        ("software_version", "Vantage 10.2401".to_owned()),
+        ("firmware_version", "N3XET53W 1.28".to_owned()),
+        ("last_updated", "2026-11-02".to_owned()),
+        ("hardware_specs", specs),
+        ("connection_type", "Wi-Fi 6E".to_owned()),
+        ("known_issues", issues),
+        ("serial_number", "PF2ABC3D".to_owned()),
+    ]
+    .into_iter()
+    .map(|(f, v)| ActiveFact {
+        field_name: f.to_owned(),
+        value: v,
         created_at: "t".to_owned(),
     })
     .collect()
@@ -1656,7 +1728,8 @@ mod tests {
 
     /// decisions.id=513 at the Boundary: a REDACTED device shows "[device]" and its pass
     /// facts only, and its name and ask values become never (removed by the carry scan,
-    /// never asked); a SUPPRESSED device renders nothing and the same values are never.
+    /// never asked); a SUPPRESSED device renders nothing and EVERY value is never, its
+    /// pass facts too (items.id=952 follow-up J1).
     #[test]
     fn a_redacted_or_suppressed_device_is_withheld_outside_and_its_values_are_never() {
         let cat = device_fields::registry().unwrap();
@@ -1679,9 +1752,10 @@ mod tests {
             true,
         );
         assert_eq!(suppressed.external_subject_context(), "");
-        for seed in [&redacted, &suppressed] {
+        for (seed, general_pass) in [(&redacted, true), (&suppressed, false)] {
             for v in seed.values() {
-                let want = if ["make", "model", "subject_class"].contains(&v.field.as_str()) {
+                let general = ["make", "model", "subject_class"].contains(&v.field.as_str());
+                let want = if general && general_pass {
                     Disclosure::Pass
                 } else {
                     Disclosure::Never
@@ -1806,6 +1880,51 @@ mod tests {
             "{outside}"
         );
         assert!(outside.contains("E-b: Kitchen tablet"), "{outside}");
+    }
+
+    /// items.id=952 follow-up J1-1 (J1 ENFORCE, Jason 2026-12-21): at Private EVERY value
+    /// of the device is never, its general facts included (make, model, versions,
+    /// hardware specs, connection, known issues, the subject class), so the carry scan
+    /// removes each. A row with hide set and redact clear reads the same (the Boundary's
+    /// Suppressed). Normal keeps the catalogue's word and Sensitive makes only the name
+    /// and the covered facts never, exactly as before.
+    #[test]
+    fn private_makes_every_value_of_the_device_never_and_the_other_levels_are_unchanged() {
+        let cat = device_fields::registry().unwrap();
+        let facts = general_facts_for_test();
+        for (redact, hide) in [(false, false), (true, false), (true, true), (false, true)] {
+            let mut seed = DeviceSeed::default();
+            seed.add_for_test(
+                cat,
+                &entity_for_test("ent-1", "Study laptop", redact, hide),
+                &facts,
+                true,
+            );
+            assert_eq!(
+                seed.values().len(),
+                facts.len() + 1,
+                "every fact and the name"
+            );
+            for v in seed.values() {
+                let (catalogue_word, covered) = if v.field == DEVICE_NAME_FIELD {
+                    (cat.device_name_disclosure, true)
+                } else {
+                    let d = cat.field(&v.field).unwrap();
+                    (d.disclosure, covers(&d.sensitivity))
+                };
+                let want = match (redact, hide) {
+                    (false, false) => catalogue_word,
+                    (true, false) if covered => Disclosure::Never,
+                    (true, false) => catalogue_word,
+                    _ => Disclosure::Never,
+                };
+                assert_eq!(
+                    v.disclosure, want,
+                    "redact {redact} hide {hide}: {}",
+                    v.field
+                );
+            }
+        }
     }
 
     /// T6: what Sensitive keeps out follows the field's sensitivity, not its disclosure:

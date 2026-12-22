@@ -40,12 +40,25 @@ export function rememberReleaseAvailable(span: SpanLike): boolean {
   return a.release && a.standing_release
 }
 
-/** A generalization whose text carries the original, case-insensitively, where no
- *  release is allowed: the server would remove the span instead (the same rule as
- *  allowed_answers::permitted). */
+/** items.id=952 follow-up L2: text in the one form the edit check compares, as the
+ *  server's allowed_answers does (seeding::clean): braces become parentheses, NUL a
+ *  space, trimmed, lower case. The stored form of a device value and its brace-cleaned
+ *  form (one fact_key) then read as one value. */
+export function checkForm(text: string): string {
+  return text.replaceAll('{', '(').replaceAll('}', ')').replaceAll('\u0000', ' ').trim().toLowerCase()
+}
+
+/** True when `text` carries `original` in any form the check compares. */
+export function carriesValue(text: string, original: string): boolean {
+  const o = checkForm(original)
+  return o.length > 0 && checkForm(text).includes(o)
+}
+
+/** A generalization whose text carries the original, case-insensitively and in either
+ *  brace form, where no release is allowed: the server would remove the span instead
+ *  (the same rule as allowed_answers::permitted). */
 export function editCarriesOriginal(span: SpanLike, text: string): boolean {
-  const original = span.original_text.trim().toLowerCase()
-  return !releaseAvailable(span) && original.length > 0 && text.toLowerCase().includes(original)
+  return !releaseAvailable(span) && carriesValue(text, span.original_text)
 }
 
 /** The save_for_persona flag sent for a span: only with a fact key, only when ticked,

@@ -709,11 +709,14 @@ mod tests {
     }
 
     /// items.id=952 T13 (rider COND2-8, corrected): every field that can reach a
-    /// review as ask or never, because the catalogue does not let it pass or because a
-    /// privacy level covers its sensitivity (device_seeding::covers), fits the cut a
-    /// subject_context line makes (SUBJECT_VALUE_MAX_BYTES). A longer value would be
-    /// cut before the carry scan sees it, so the scan could miss its tail. Only pass
-    /// fields that no level covers (general) may be longer.
+    /// review as ask, or become never at Sensitive, because the catalogue does not let
+    /// it pass or because Sensitive covers its sensitivity (device_seeding::covers),
+    /// fits the cut a subject_context line makes (SUBJECT_VALUE_MAX_BYTES), so a review
+    /// shows the whole value. Since the follow-up J1 every field is never at Private,
+    /// the two longer general fields included: the carry scan also looks for the cut
+    /// form (carry_scan::device_value_forms, test
+    /// the_cut_forms_a_rendering_makes_are_scanned_with_the_stored_values_key), so a
+    /// longer value is still found where a rendering cut it.
     #[test]
     fn every_field_that_can_be_ask_or_never_fits_the_subject_value_cut() {
         use crate::conductor::device_seeding::{covers, SUBJECT_VALUE_MAX_BYTES};
@@ -732,8 +735,8 @@ mod tests {
                 longer_general.push(f.name.as_str());
             }
         }
-        // The two shipped exceptions, both general and pass (the carry scan skips
-        // pass values): pinned so a new one is a deliberate act.
+        // The two shipped exceptions, both general and pass (never only at Private,
+        // where the cut-form scan finds them): pinned so a new one is a deliberate act.
         assert_eq!(longer_general, ["hardware_specs", "known_issues"]);
     }
 }

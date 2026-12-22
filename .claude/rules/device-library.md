@@ -106,7 +106,9 @@ Focus and items.id=916 flips it; the hard purge ships before that.
   not one of the three), runs_still_running, catalogue_unavailable. NOT in R1: archive, manual create,
   per-case/delta delete, editing the case and change parts of the sheet, flag inheritance. The flags
   are READ at seeding (conductor::device_seeding: Sensitive keeps the name and every non-general fact
-  out, Private leaves the device out of every external rendering) and WRITTEN only by the setter.
+  out, Private leaves the device out of every external rendering and makes every value of it never, so
+  the carry scan removes its general facts too, items.id=952 follow-up J1; kept_out is then true for
+  every fact) and WRITTEN only by the setter.
 - Frontend (frontend/src/chat/DeviceLibrary.tsx, DeleteEverythingControl.tsx, useDeviceLibrary.ts,
   deviceLibraryApi.ts): a Devices entry beside the memory entry in CollectionConsentSection (not
   shown while the consent confirm is showing), the delete-everything control on the memory screen.

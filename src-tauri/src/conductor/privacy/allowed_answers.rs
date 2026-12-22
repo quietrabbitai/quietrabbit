@@ -8,7 +8,9 @@
 //
 // WHAT A SPAN ALLOWS. Keep private is always allowed. Generalize is always allowed,
 // but when release is NOT allowed a replacement that contains the original text
-// (case-insensitively) is not a generalization and counts as keep private. Release
+// (case-insensitively, in any form a rendering gives it: the stored or the
+// brace-cleaned, items.id=952 follow-up L2) is not a generalization and counts as keep
+// private. Release
 // original is allowed only when `release` is true, and a REMEMBERED (standing,
 // Persona-wide) release only when `standing_release` is also true.
 //
@@ -31,6 +33,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::api_chat::redact::{Decision, SpanDecision};
+use crate::conductor::seeding::clean;
 
 /// The answers a review span allows (see the header). Serialized into the
 /// step_reviews record and the consent payload; a record written before this item
@@ -95,9 +98,15 @@ pub enum Admission {
     AskAgain,
 }
 
+/// items.id=952 follow-up L2: `hay` carries `needle` in ANY form a rendering gives the
+/// value. Both are compared brace-cleaned (seeding::clean: braces become parentheses,
+/// NUL a space, trimmed), so the stored form of a device value and its cleaned form,
+/// which share one fact_key and so one grouped edit, count as one: an edit carrying
+/// either form is caught on an occurrence of the other. Cleaning maps character by
+/// character, so this catches everything the plain comparison caught.
 fn contains_ignoring_case(hay: &str, needle: &str) -> bool {
-    let needle = needle.trim();
-    !needle.is_empty() && hay.to_lowercase().contains(&needle.to_lowercase())
+    let needle = clean(needle);
+    !needle.is_empty() && clean(hay).to_lowercase().contains(&needle.to_lowercase())
 }
 
 /// True when the answer may be applied to a span with `original` text under
@@ -398,5 +407,68 @@ mod tests {
         let old: Old = serde_json::from_str("{}").unwrap();
         assert!(old.allowed.is_all());
         assert_eq!(AllowedAnswers::default(), AllowedAnswers::ALL);
+    }
+
+    /// items.id=952 follow-up L2: a generalization is judged against every form of the
+    /// value, not only the span's own text. The stored value and its brace-cleaned
+    /// form (what a rendering shows; one fact_key, so one grouped edit is sent for
+    /// both) count as one: an edit that carries the cleaned form is refused for the
+    /// raw occurrence too, and the other way round, live and remembered alike. The old
+    /// rule accepted the cleaned form for the raw occurrence (task 151, t151_x3).
+    #[test]
+    fn a_generalization_is_judged_against_the_raw_and_the_cleaned_form() {
+        let raw = "AB{12}CD";
+        let cleaned = "AB(12)CD";
+        for (original, edit) in [
+            (raw, "about AB(12)CD"),
+            (cleaned, "about ab{12}cd"),
+            (raw, "about ab{12}cd"),
+            (cleaned, "about AB(12)CD"),
+        ] {
+            let a = SpanDecision {
+                start_byte: 0,
+                end_byte: original.len(),
+                decision: Decision::Generalize,
+                suggestion_text: Some("[serial number]".to_owned()),
+                user_modified_text: Some(edit.to_owned()),
+            };
+            assert_eq!(
+                enforce(AllowedAnswers::NO_RELEASE, original, a),
+                SpanDecision::unresolved(0, original.len()),
+                "{original} {edit}"
+            );
+            for r in [Remembered::Standing, Remembered::ThisRun] {
+                assert_eq!(
+                    admit_remembered(
+                        AllowedAnswers::NO_RELEASE,
+                        r,
+                        "generalize",
+                        Some("[serial number]"),
+                        Some(edit),
+                        original,
+                    ),
+                    Admission::KeepPrivate,
+                    "{original} {edit}"
+                );
+            }
+        }
+        // A replacement with neither form still stands, and a value without braces
+        // is judged as before.
+        let fine = SpanDecision {
+            start_byte: 0,
+            end_byte: raw.len(),
+            decision: Decision::Generalize,
+            suggestion_text: Some("[serial number]".to_owned()),
+            user_modified_text: Some("a serial number".to_owned()),
+        };
+        assert_eq!(enforce(AllowedAnswers::NO_RELEASE, raw, fine.clone()), fine);
+        assert!(!permitted(
+            AllowedAnswers::NO_RELEASE,
+            None,
+            Decision::Generalize,
+            None,
+            Some("serial c02xk1zzjgh5"),
+            ORIGINAL
+        ));
     }
 }

@@ -5,14 +5,16 @@
 // per-span rules and the one-row-per-occurrence audit log stay as they are). A span
 // with no fact_key is a group of its own. Grouping is the frontend's alone (D4 A,
 // built on recommendation): the server still applies its rule to each span, so a
-// stale or forged client cannot widen an answer.
+// stale or forged client cannot widen an answer (since the items.id=952 follow-up L2
+// the server's edit check also reads the stored and the brace-cleaned form of a value
+// as one, so one edit sent for both cannot carry either).
 //
 // A group allows only what EVERY occurrence allows, and sits in the most cautious
 // section any of its occurrences is in. A plain .ts module so its test runs on
 // Node's type stripping, as spanAnswers.ts does.
 
 import type { ElementDecision, ElementDecisionKind } from './consentDecisions.ts'
-import { allowedOf, saveForPersonaFor, type SpanAllowedAnswers } from './spanAnswers.ts'
+import { allowedOf, carriesValue, saveForPersonaFor, type SpanAllowedAnswers } from './spanAnswers.ts'
 import type { ReviewTier } from './reviewSections.ts'
 
 export interface GroupableSpan {
@@ -75,19 +77,15 @@ export function groupByFactKey<T extends GroupableSpan>(spans: T[]): ReviewGroup
 }
 
 /** A generalization that carries the original text of ANY occurrence (each
- *  compared case-insensitively) where the group allows no release: the server
- *  would remove that occurrence instead (the rule of spanAnswers.editCarriesOriginal,
- *  applied per occurrence). */
+ *  compared case-insensitively and in either brace form, spanAnswers.carriesValue)
+ *  where the group allows no release: the server would remove that occurrence instead
+ *  (the rule of spanAnswers.editCarriesOriginal, applied per occurrence). */
 export function editCarriesOriginalAny<T extends GroupableSpan>(
   group: ReviewGroup<T>,
   text: string,
 ): boolean {
   if (group.allowed.release) return false
-  const lower = text.toLowerCase()
-  return group.occurrences.some((o) => {
-    const original = o.original_text.trim().toLowerCase()
-    return original.length > 0 && lower.includes(original)
-  })
+  return group.occurrences.some((o) => carriesValue(text, o.original_text))
 }
 
 export interface GroupAnswer {
