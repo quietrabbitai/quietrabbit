@@ -187,9 +187,13 @@ pub enum GroupMembershipError {
     /// Chat-BRAND.
     #[error(
         "You can't leave this group while other people are still in it, because you look after \
-         it. Remove the others first."
+         it. Remove the others first, or close the group to end it for everyone."
     )]
     AdminCannotLeave,
+    /// items.id=1073: the admin closed the group, so nothing in it changes.
+    /// PROVISIONAL text (S4), to be confirmed by Chat-BRAND.
+    #[error("This group is closed, so it can't be changed.")]
+    GroupClosed,
     /// No generation is left above the ones already used for this group.
     #[error("Group '{0}' has no next key generation")]
     NoNextGeneration(String),
@@ -416,6 +420,31 @@ pub async fn remove_member(
         key_registry,
     )
     .await?;
+    // items.id=1073 D6: an admin who is alone leaves with nobody invited: an
+    // invitation still open would let someone join a group with no admin. Done
+    // after every refusal above and before the departure is recorded. With
+    // others remaining the leave is refused below, and nothing is withdrawn.
+    if reason == DepartureReason::Left && signer.signer_is_admin {
+        let mut conn = pool.acquire().await?;
+        let alone = remaining_members(group_id, departing_persona_id, &mut conn)
+            .await?
+            .is_empty();
+        drop(conn);
+        if alone {
+            if let Some(key_hex) = group_key_registry
+                .key_hex_for(acting_persona_id, group_id)
+                .await
+            {
+                group_invitations::withdraw_open_invitations(
+                    pool,
+                    acting_persona_id,
+                    group_id,
+                    &key_hex,
+                )
+                .await?;
+            }
+        }
+    }
     remove_member_signed(
         pool,
         group_id,
@@ -505,6 +534,12 @@ impl RotationSigner {
             .ok_or_else(not_authorized)?;
         if own_persona != acting_persona_id {
             return Err(not_authorized());
+        }
+        // items.id=1073: a closed group takes no departure, removal or re-key.
+        match group_member_store::ensure_open(&mut group_conn).await {
+            Ok(()) => {}
+            Err(MemberStoreError::Closed) => return Err(GroupMembershipError::GroupClosed),
+            Err(e) => return Err(e.into()),
         }
         let signer_is_admin = group_member_store::is_admin_self(&mut group_conn).await?;
         if reason == DepartureReason::Removed && !signer_is_admin {
@@ -953,6 +988,18 @@ pub async fn apply_pending_rotations(
             personal_key_hex,
             registry: group_key_registry,
         };
+        // items.id=1073: a closed group is never re-keyed. The row stays as it
+        // is, said once, and holds nothing back.
+        if rotation_group_is_closed(&ctx, &group_id).await {
+            crate::group_sync::engine::warn_once(
+                format!("rotation-closed/{rotation_id}"),
+                &format!(
+                    "apply_pending_rotations: rotation {rotation_id} for persona={persona_id} \
+                     group={group_id} is not applied: the group is closed"
+                ),
+            );
+            continue;
+        }
         // A row that is refused, held for an unknown sender, or unreadable can
         // not be applied now, and holds nothing back: a planted row must not
         // be able to stop the group's real rotations. Only a failure of the
@@ -993,6 +1040,19 @@ pub async fn apply_pending_rotations(
         1 => Err(failures.remove(0)),
         _ => Err(GroupMembershipError::SeveralRotationsFailed(failures)),
     }
+}
+
+/// True when this Persona's group.db for the group exists, opens under the
+/// resident key and is closed (items.id=1073). A group.db that does not open
+/// here (a half-finished rotation leaves it under another key) is not closed
+/// for this purpose: the rotation's own checks decide.
+async fn rotation_group_is_closed(ctx: &RotationCtx<'_>, group_id: &str) -> bool {
+    let Some(key_hex) = ctx.registry.key_hex_for(ctx.persona_id, group_id).await else {
+        return false;
+    };
+    crate::group_sync::engine::group_is_closed(ctx.persona_id, group_id, &key_hex)
+        .await
+        .unwrap_or(false)
 }
 
 struct RotationCtx<'a> {

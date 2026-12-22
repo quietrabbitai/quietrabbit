@@ -545,6 +545,9 @@ pub(super) async fn load_signer(
     if own_persona != persona_id {
         return Err(GroupSyncError::NoIdentity);
     }
+    // items.id=1073: every signed file goes through here, so a closed group
+    // signs nothing, whatever its rows say.
+    group_member_store::ensure_open(&mut conn).await?;
     let own = group_member_store::list_members(&mut conn)
         .await?
         .into_iter()

@@ -131,6 +131,10 @@ pub enum GroupInvitationError {
     GroupStore(#[from] GroupStoreError),
     #[error("Group members error: {0}")]
     Members(#[from] MemberStoreError),
+    /// items.id=1073: the admin closed the group. PROVISIONAL text (S4), to be
+    /// confirmed by Chat-BRAND.
+    #[error("This group is closed, so it can't be changed.")]
+    GroupClosed,
     #[error("Group signing error: {0}")]
     Signing(#[from] SigningError),
     #[error("Key derivation error: {0}")]
@@ -272,6 +276,12 @@ pub async fn send_invitation(
             ))
         }
     };
+    // items.id=1073: a closed group invites nobody.
+    match group_member_store::ensure_open(&mut group_conn).await {
+        Ok(()) => {}
+        Err(MemberStoreError::Closed) => return Err(GroupInvitationError::GroupClosed),
+        Err(e) => return Err(e.into()),
+    }
     if admin.key_epoch != inviter.key_epoch {
         return Err(GroupInvitationError::AdminKeyEpochChanged {
             pinned: admin.key_epoch,
@@ -826,6 +836,49 @@ pub async fn accept_invitation(
     }
 
     Ok(())
+}
+
+/// Withdraw every invitation of `group_id` that nobody has answered
+/// (items.id=1073, decisions.id=1005 point 4, D6). Called for the admin of the
+/// group before it closes the group, and before an admin who is alone leaves:
+/// an invitation still open would let someone join a group with no admin.
+///
+/// The invitation's status becomes 'declined', the one status that stops an
+/// accept (the table's CHECK allows only pending, accepted and declined, and no
+/// migration is made). `responded_at` stays NULL, so a withdrawn invitation can
+/// be told from one the invitee declined. The admin's own 'invited:' row for it
+/// is taken back (`forget_invited`). The group.db side goes first, so a failure
+/// part way leaves the invitations pending and the call can simply be made again.
+/// Invitations already accepted are not touched. Returns how many were withdrawn.
+pub(crate) async fn withdraw_open_invitations(
+    pool: &sqlx::SqlitePool,
+    admin_persona_id: &str,
+    group_id: &str,
+    group_key_hex: &str,
+) -> Result<usize, GroupInvitationError> {
+    let mut conn = pool.acquire().await?;
+    let ids: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM pending_group_invitations WHERE group_id = ? AND status = 'pending'",
+    )
+    .bind(group_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut group_conn =
+        group_store::open_group_db(admin_persona_id, group_id, group_key_hex).await?;
+    for (id,) in &ids {
+        group_member_store::forget_invited(&mut group_conn, id).await?;
+    }
+    sqlx::query(
+        "UPDATE pending_group_invitations SET status = 'declined'
+         WHERE group_id = ? AND status = 'pending'",
+    )
+    .bind(group_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(ids.len())
 }
 
 /// Decline a pending invitation. No decryption -- just a status update.

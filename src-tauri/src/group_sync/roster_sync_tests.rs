@@ -1257,3 +1257,102 @@ async fn an_unlisted_invitee_writes_no_join_statement_after_the_close() {
         Some(MemberStatus::Removed)
     );
 }
+
+fn is_closed_error(e: &engine::GroupSyncError) -> bool {
+    use crate::persistence::group_store::GroupStoreError;
+    matches!(
+        e,
+        engine::GroupSyncError::Store(GroupStoreError::Closed)
+            | engine::GroupSyncError::Members(MemberStoreError::Closed)
+    )
+}
+
+/// T9, T10 and T16. A closed group refuses every write, at the store and at the
+/// engine, on the admin's install and a member's, and its local copy stays
+/// readable.
+#[tokio::test]
+async fn writers_refuse_on_a_closed_group_and_the_local_copy_stays_readable() {
+    use crate::persistence::group_store::GroupStoreError;
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let id = alice_pushes_a_document().await;
+    assert_eq!(pull("bob").await, 1);
+    assert_eq!(pull_manifests("bob").await, 1);
+    alice_closes().await;
+    sweep("alice").await;
+    assert_eq!(pull("bob").await, 0);
+    assert!(is_closed_for("bob").await);
+    let file_before = std::fs::read(folder_file(&env, "documents", &id)).unwrap();
+
+    for persona in ["alice", "bob"] {
+        // The engine's writers.
+        let e = engine::create_and_push_document(&CTX, persona, G, KEY_HEX, persona, "New", "v1")
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} create: {e:?}");
+        let e = engine::update_and_push_document(&CTX, persona, G, KEY_HEX, &id, "v2")
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} update: {e:?}");
+        let e = engine::grant_and_push_permission(&CTX, persona, G, KEY_HEX, &id, "carol", "write")
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} grant: {e:?}");
+        let e = engine::revoke_and_push_permission(&CTX, persona, G, KEY_HEX, &id, "bob")
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} revoke: {e:?}");
+        let e =
+            engine::transfer_and_push_owner(&CTX, persona, G, KEY_HEX, &id, &member_id_for("bob"))
+                .await
+                .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} transfer: {e:?}");
+        let e = engine::claim_document_as_admin(&CTX, persona, G, KEY_HEX, &id)
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} claim: {e:?}");
+
+        // The store's writers, with no engine in front.
+        assert!(matches!(
+            group_store::create_document(persona, G, KEY_HEX, persona, "N", "c").await,
+            Err(GroupStoreError::Closed)
+        ));
+        assert!(matches!(
+            group_store::update_document(persona, G, KEY_HEX, &id, "x").await,
+            Err(GroupStoreError::Closed)
+        ));
+        assert!(matches!(
+            group_store::grant_permission(persona, G, KEY_HEX, &id, "carol", "write").await,
+            Err(GroupStoreError::Closed)
+        ));
+        assert!(matches!(
+            group_store::revoke_permission(persona, G, KEY_HEX, &id, "bob").await,
+            Err(GroupStoreError::Closed)
+        ));
+        assert!(matches!(
+            group_store::checkout_document(persona, G, KEY_HEX, &id).await,
+            Err(GroupStoreError::Closed)
+        ));
+    }
+    // Nothing was written to the folder.
+    engine::republish_owned_documents(&CTX, "alice", G, KEY_HEX)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(folder_file(&env, "documents", &id)).unwrap(),
+        file_before
+    );
+
+    // The local copy reads, for the admin and for the member.
+    for persona in ["alice", "bob"] {
+        let doc = group_store::get_document(persona, G, KEY_HEX, &id)
+            .await
+            .unwrap();
+        assert_eq!(doc.content, "v1");
+        assert!(group_store::list_documents(persona, G, KEY_HEX)
+            .await
+            .unwrap()
+            .iter()
+            .any(|d| d.id == id));
+    }
+}

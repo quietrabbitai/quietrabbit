@@ -1308,4 +1308,377 @@ mod tests {
         assert_eq!(i1071_departures(pool, &group_id).await, 2);
         assert!(!i1071_has_key_row(&m[0], &group_id).await);
     }
+
+    // --- items.id=1073: closing the group ------------------------------------
+
+    /// Frank (the admin, m[0]) closes the group on his own install: the final
+    /// roster, signed with his key. Returns it with its signature.
+    async fn i1073_close(m: &Member, group_id: &str) -> (group_signing::Roster, [u8; 64]) {
+        let key_hex = i1071_key(m, group_id).await;
+        let mut conn = group_store::open_group_db(&m.persona, group_id, &key_hex)
+            .await
+            .unwrap();
+        let key = group_signing::signing_key(
+            &[m.fill; kdf::MASTER_KEY_LEN],
+            group_id,
+            &m.persona,
+            &m.user,
+            1,
+        )
+        .unwrap();
+        group_member_store::close_roster(&mut conn, group_id, &key, "2026-12-21T00:00:00+00:00")
+            .await
+            .unwrap()
+    }
+
+    async fn i1073_status(pool: &sqlx::SqlitePool, invitation: &str) -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, responded_at FROM pending_group_invitations WHERE id = ?")
+            .bind(invitation)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn i1073_invite(
+        pool: &sqlx::SqlitePool,
+        admin: &Member,
+        group_id: &str,
+        to: &Member,
+    ) -> String {
+        group_invitations::send_invitation(
+            pool,
+            &group_invitations::Inviter {
+                persona_id: &admin.persona,
+                dek: &[admin.fill; kdf::MASTER_KEY_LEN],
+                key_epoch: 1,
+            },
+            &to.persona,
+            group_id,
+            "The Household",
+            "Frank",
+            &admin
+                .groups
+                .with_key(&admin.persona, group_id, |k| k.group_key)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn i1073_outsider(pool: &sqlx::SqlitePool) -> Member {
+        let keys = KeyRegistry::default();
+        let (user, persona) = make_logged_in_user_with_persona(pool, "Ivan", 0x79, &keys).await;
+        Member {
+            persona,
+            user,
+            keys,
+            groups: GroupKeyRegistry::default(),
+            fill: 0x79,
+        }
+    }
+
+    /// T9 (membership side). A closed group takes no re-key, removal, leave or
+    /// invitation, and queues nothing.
+    #[tokio::test]
+    async fn a_closed_group_takes_no_re_key_removal_leave_or_invitation() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        let ivan = i1073_outsider(pool).await;
+        i1073_close(&m[0], &group_id).await;
+
+        let closed = |r: Result<(), crate::auth::group_membership::GroupMembershipError>| {
+            assert!(
+                matches!(
+                    r,
+                    Err(crate::auth::group_membership::GroupMembershipError::GroupClosed)
+                ),
+                "{r:?}"
+            );
+        };
+        closed(
+            crate::auth::group_membership::rekey_group(
+                pool,
+                &group_id,
+                &m[0].persona,
+                "Frank",
+                &m[0].groups,
+                &m[0].keys,
+            )
+            .await,
+        );
+        closed(
+            i1071_remove(
+                pool,
+                &group_id,
+                &m[0],
+                &m[1],
+                crate::auth::group_membership::DepartureReason::Removed,
+            )
+            .await,
+        );
+        closed(
+            i1071_remove(
+                pool,
+                &group_id,
+                &m[0],
+                &m[0],
+                crate::auth::group_membership::DepartureReason::Left,
+            )
+            .await,
+        );
+        let invite = group_invitations::send_invitation(
+            pool,
+            &group_invitations::Inviter {
+                persona_id: &m[0].persona,
+                dek: &[m[0].fill; kdf::MASTER_KEY_LEN],
+                key_epoch: 1,
+            },
+            &ivan.persona,
+            &group_id,
+            "The Household",
+            "Frank",
+            &m[0]
+                .groups
+                .with_key(&m[0].persona, &group_id, |k| k.group_key)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            matches!(invite, Err(GroupInvitationError::GroupClosed)),
+            "{invite:?}"
+        );
+
+        assert_eq!(i1071_queued(pool, &m[1]).await, Vec::<u64>::new());
+        assert_eq!(i1071_departures(pool, &group_id).await, 0);
+        assert!(
+            i1071_has_key_row(&m[0], &group_id).await,
+            "the local copy stays readable"
+        );
+    }
+
+    /// T19. A rotation queued before the close is not applied after it, is no
+    /// failure, and leaves the key alone.
+    #[tokio::test]
+    async fn a_queued_rotation_for_a_closed_group_is_skipped() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77), ("Heidi", 0x78)]).await;
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[2],
+            crate::auth::group_membership::DepartureReason::Removed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(i1071_queued(pool, &m[1]).await, vec![2]);
+        // Grace learns the close before she applies the rotation.
+        let (roster, sig) = i1073_close(&m[0], &group_id).await;
+        let grace_key = i1071_key(&m[1], &group_id).await;
+        let mut conn = group_store::open_group_db(&m[1].persona, &group_id, &grace_key)
+            .await
+            .unwrap();
+        group_member_store::apply_roster(
+            &mut conn,
+            &group_id,
+            &roster,
+            &sig,
+            "2026-12-21T00:00:00+00:00",
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
+        i1071_apply(pool, &m[1])
+            .await
+            .expect("a skipped row is no failure");
+        i1071_apply(pool, &m[1]).await.expect("and again");
+        assert_eq!(i1071_key(&m[1], &group_id).await, grace_key);
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pending_group_key_rotations
+             WHERE recipient_persona_id = ? AND status = 'pending'",
+        )
+        .bind(&m[1].persona)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 1, "the row stays as it is");
+    }
+
+    /// D6. An admin who is alone withdraws the invitations nobody answered when
+    /// she leaves, and a withdrawn invitation cannot be accepted.
+    #[tokio::test]
+    async fn an_admin_who_is_alone_withdraws_open_invitations_when_leaving() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[]).await;
+        let ivan = i1073_outsider(pool).await;
+        let key_hex = i1071_key(&m[0], &group_id).await;
+        let invitation = i1073_invite(pool, &m[0], &group_id, &ivan).await;
+        assert_eq!(i1073_status(pool, &invitation).await.0, "pending");
+
+        i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[0],
+            crate::auth::group_membership::DepartureReason::Left,
+        )
+        .await
+        .expect("nobody else is left");
+
+        assert_eq!(
+            i1073_status(pool, &invitation).await,
+            ("declined".to_owned(), None)
+        );
+        let (private, _) = sharing_keypair::derive_sharing_keypair(
+            &[ivan.fill; kdf::MASTER_KEY_LEN],
+            &ivan.user,
+            1,
+        );
+        let accepted = group_invitations::accept_invitation(
+            pool,
+            &invitation,
+            &ivan.persona,
+            &private,
+            &ivan.groups,
+            &ivan.keys.personal_key_hex().await.unwrap(),
+        )
+        .await;
+        assert!(
+            matches!(accepted, Err(GroupInvitationError::NotPending(_, _))),
+            "{accepted:?}"
+        );
+        let mut conn = group_store::open_group_db(&m[0].persona, &group_id, &key_hex)
+            .await
+            .unwrap();
+        assert!(group_member_store::list_all_rows(&mut conn)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.invitation_id.as_deref() != Some(invitation.as_str())));
+    }
+
+    /// D6. An admin who cannot leave withdraws nothing.
+    #[tokio::test]
+    async fn an_admin_who_cannot_leave_withdraws_nothing() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        let ivan = i1073_outsider(pool).await;
+        let invitation = i1073_invite(pool, &m[0], &group_id, &ivan).await;
+        let refused = i1071_remove(
+            pool,
+            &group_id,
+            &m[0],
+            &m[0],
+            crate::auth::group_membership::DepartureReason::Left,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::auth::group_membership::GroupMembershipError::AdminCannotLeave)
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(i1073_status(pool, &invitation).await.0, "pending");
+    }
+
+    /// D6. Withdrawing answers only the unanswered: an accepted invitation stays.
+    #[tokio::test]
+    async fn withdrawing_open_invitations_leaves_an_accepted_one() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[("Grace", 0x77)]).await;
+        let ivan = i1073_outsider(pool).await;
+        let open = i1073_invite(pool, &m[0], &group_id, &ivan).await;
+        let key_hex = i1071_key(&m[0], &group_id).await;
+        let n =
+            group_invitations::withdraw_open_invitations(pool, &m[0].persona, &group_id, &key_hex)
+                .await
+                .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            i1073_status(pool, &open).await,
+            ("declined".to_owned(), None)
+        );
+        let accepted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pending_group_invitations
+             WHERE group_id = ? AND recipient_persona_id = ? AND status = 'accepted'",
+        )
+        .bind(&group_id)
+        .bind(&m[1].persona)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(accepted, 1);
+        // Again: nothing left to withdraw.
+        assert_eq!(
+            group_invitations::withdraw_open_invitations(pool, &m[0].persona, &group_id, &key_hex)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// T12. The admin closed before Ivan answered (on another install the
+    /// withdrawal cannot reach his invitation). He accepts the open snapshot,
+    /// then reads the closing roster and sees the group closed, his own row
+    /// included.
+    #[tokio::test]
+    async fn an_invitee_who_accepts_after_the_close_sees_it_closed() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (group_id, m) = i1071_group(pool, &[]).await;
+        let ivan = i1073_outsider(pool).await;
+        let invitation = i1073_invite(pool, &m[0], &group_id, &ivan).await;
+        let (roster, sig) = i1073_close(&m[0], &group_id).await;
+
+        let (private, _) = sharing_keypair::derive_sharing_keypair(
+            &[ivan.fill; kdf::MASTER_KEY_LEN],
+            &ivan.user,
+            1,
+        );
+        group_invitations::accept_invitation(
+            pool,
+            &invitation,
+            &ivan.persona,
+            &private,
+            &ivan.groups,
+            &ivan.keys.personal_key_hex().await.unwrap(),
+        )
+        .await
+        .expect("the invitation carried an open roster");
+        let key = i1071_key(&ivan, &group_id).await;
+        let mut conn = group_store::open_group_db(&ivan.persona, &group_id, &key)
+            .await
+            .unwrap();
+        // Before any roster: pinned from the snapshot, open.
+        assert!(group_member_store::roster_state(&mut conn)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(!group_member_store::is_closed(&mut conn).await.unwrap());
+
+        group_member_store::apply_roster(
+            &mut conn,
+            &group_id,
+            &roster,
+            &sig,
+            "2026-12-21T00:00:00+00:00",
+        )
+        .await
+        .unwrap();
+        assert!(group_member_store::is_closed(&mut conn).await.unwrap());
+        assert!(group_member_store::list_members(&mut conn)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.status == group_member_store::MemberStatus::Removed));
+    }
 }
