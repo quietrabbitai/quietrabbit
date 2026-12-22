@@ -57,21 +57,29 @@ import os
 import re
 import sys
 import urllib.request
+from urllib.parse import parse_qs, urlparse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PIN_FILE = REPO / "scripts" / "cef" / "cef-archive-pin.txt"
+# How many posts one read of the feed asks for (items.id=1037 J1, task149 M1). The
+# Desktop Update label also carries Beta, Dev and Early Stable posts, so in a busy
+# stretch 50 posts can cover less than MIN_WINDOW_DAYS, and the check then cannot
+# run and blocks every release with nothing out of date. 150 covers about three
+# times the window at five posts a week (Blogger's own cap per read is not checked
+# here).
+FEED_MAX_RESULTS = 150
 FEED_URL = (
     "https://chromereleases.googleblog.com/feeds/posts/default/-/Desktop%20Update"
-    "?max-results=50"
+    f"?max-results={FEED_MAX_RESULTS}"
 )
 ITW_DAYS = 7
 MAX_LAG_DAYS = 56
 # The feed must reach further back than MAX_LAG_DAYS by one run of the weekly
 # schedule (.github/workflows/cef-currency.yml), or a release that passes the
-# limit between two runs can drop out of the 50 posts before a run sees it.
+# limit between two runs can drop out of the feed's posts before a run sees it.
 SCHEDULE_DAYS = 7
 MIN_WINDOW_DAYS = MAX_LAG_DAYS + SCHEDULE_DAYS
 ATOM = "{http://www.w3.org/2005/Atom}"
@@ -337,7 +345,7 @@ def feed(*entries: tuple[str, str, str]) -> str:
 STABLE = "Stable Channel Update for Desktop"
 EXTENDED = "Extended Stable Updates for Desktop"
 # An old Beta post: it makes a test feed reach back past MIN_WINDOW_DAYS, as the
-# live feed's 50 posts do, without counting as a release.
+# live feed's posts do, without counting as a release.
 OLD_BETA = ("Beta Channel Update for Desktop", "2026-08-01T18:00:00Z", "<p>The Beta channel...</p>")
 
 
@@ -468,6 +476,10 @@ def self_test() -> int:
         sys.stdout = real_stdout
     expect(unreachable == 2, "an empty answer from the feed cannot be checked")
     expect(pinned_chromium(PIN_FILE.read_text())[0] >= 1, "the repository's pin names a Chromium")
+    # items.id=1037 J1 (task149 M1): the feed is asked for enough posts to reach
+    # back MIN_WINDOW_DAYS even when Google posts often.
+    asked = parse_qs(urlparse(FEED_URL).query).get("max-results", ["0"])
+    expect(int(asked[0]) >= 150, f"the feed is asked for at least 150 posts ({asked[0]})")
     print(f"self-test: {failures} failure(s)")
     return 1 if failures else 0
 
