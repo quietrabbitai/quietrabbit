@@ -1,0 +1,17 @@
+# The CEF archive the Windows x86_64 build uses, pinned by SHA-256 (items.id=700).
+#
+# Same rules as cef-archive-pin.txt, the Linux pin, which explains them. All the pin
+# files name one cef-dll-sys, CEF and Chromium version (tests/cef_pin.rs), so a bump
+# rewrites each:
+#     python3 scripts/cef/record_pin.py --pin scripts/cef/cef-archive-pin-windows64.txt \
+#         --work-dir <dir> --write
+
+cef_dll_sys = 158.1.1+158.0.7
+target = x86_64-pc-windows-msvc
+cef_dir = cef_windows_x86_64
+file = cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_windows64_minimal.tar.bz2
+sha1 = 2b5634cb982bdac9463a161e009240fcb2601726
+sha256 = 023833365c59078555fc083642083dfdd047213bc91f2fbf54074089bfc3e9af
+chromium = 158.0.8127.108
+# When CEF built the archive (the CDN index's last_modified).
+built = 2026-12-03

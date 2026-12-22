@@ -4,7 +4,7 @@ mod build_gate;
 // The CEF staging for Linux release packages; tests/cef_stage.rs runs it
 // (items.id=996).
 mod cef_stage;
-// items.id=1037: the CEF archive's SHA-256 pin (scripts/cef/cef-archive-pin.txt).
+// items.id=1037: the CEF archive's SHA-256 pins (scripts/cef/cef-archive-pin*.txt).
 mod cef_pin;
 
 fn main() {
@@ -487,11 +487,14 @@ fn require_pinned_cef() {
         return;
     }
     let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let pin_path = manifest.join(cef_pin::PIN_FILE);
-    println!("cargo:rerun-if-changed={}", pin_path.display());
     let target = std::env::var("TARGET").expect("set by cargo");
-    let checked = std::fs::read_to_string(&pin_path)
-        .map_err(|e| format!("cannot read {}: {e}", pin_path.display()))
+    let checked = cef_pin::pin_file(&target)
+        .and_then(|file| {
+            let pin_path = manifest.join(file);
+            println!("cargo:rerun-if-changed={}", pin_path.display());
+            std::fs::read_to_string(&pin_path)
+                .map_err(|e| format!("cannot read {}: {e}", pin_path.display()))
+        })
         .and_then(|text| cef_pin::parse_pin(&text))
         .and_then(|pin| {
             cef_pin::check_target(&pin, &target)?;

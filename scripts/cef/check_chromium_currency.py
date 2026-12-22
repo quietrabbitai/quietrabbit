@@ -74,8 +74,11 @@ HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
 FIXED_FILE = HERE / "kev-fixed-versions.txt"
 WAIVER_FILE = HERE / "kev-waivers.txt"
-# One pin per shipped platform. items.id=700 adds the Windows and macOS pins.
-PIN_FILES = [PIN_FILE]
+# One pin per shipped platform (items.id=700).
+PIN_FILES = [PIN_FILE] + [
+    PIN_FILE.with_name(f"cef-archive-pin-{name}.txt")
+    for name in ("windows64", "macosarm64", "macosx64")
+]
 
 MAX_LAG_DAYS = 56
 ITW_DAYS = 7

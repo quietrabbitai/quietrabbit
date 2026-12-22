@@ -16,7 +16,8 @@
 # Recorded 2026-12-13 for cef-dll-sys 158.1.1+158.0.7 (items.id=1049 bumped CEF),
 # from two separate downloads made by cef-dll-sys's own build script: both matched
 # the CDN index SHA-1 below and each other's SHA-256.
-# Linux x86_64 only: it is the only target CI and the release workflow build.
+# This is the Linux x86_64 pin. The other platforms (items.id=700) have their own,
+# cef-archive-pin-<platform>.txt; build.rs picks by target (cef_pin.rs PINS).
 #
 # WHAT THE BUILD GATE CHECKS (task120 P7-3). build.rs (src-tauri/cef_pin.rs
 # check_cef_dir) compares the marker file fetch_cef.py leaves in the CEF folder

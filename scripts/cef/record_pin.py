@@ -9,7 +9,9 @@ rewrites the value lines of a pin file, keeping its comments.
 Two equal downloads show the CDN serves one file steadily, not that the file is
 authentic: CEF publishes no signature.
 
-The platform is the one the pin file's `target` line names.
+The platform is the one the pin file's `target` line names; --pin picks the file
+(cef-archive-pin*.txt, one per platform; the default is Linux). After a bump, run
+it once for each.
 
 Run:
     python3 scripts/cef/record_pin.py --work-dir <dir>            (prints)
@@ -173,10 +175,11 @@ def self_test(work: Path) -> int:
     finally:
         digests = real_digests
     expect(differing is not None and "differ" in differing, "two downloads with two SHA-256s are refused")
-    repo = PIN_FILE.read_text()
-    expect(all(len(re.findall(rf"^{k}[ \t]*=", repo, re.MULTILINE)) == 1
-               for k in ("cef_dll_sys", "file", "sha1", "sha256", "chromium", "built")),
-           "the repository's pin has one line for each value")
+    for path in sorted(PIN_FILE.parent.glob("cef-archive-pin*.txt")):
+        repo = path.read_text()
+        expect(all(len(re.findall(rf"^{k}[ \t]*=", repo, re.MULTILINE)) == 1
+                   for k in ("cef_dll_sys", "file", "sha1", "sha256", "chromium", "built")),
+               f"{path.name} has one line for each value")
     print(f"self-test: {failures} failure(s)")
     return 1 if failures else 0
 

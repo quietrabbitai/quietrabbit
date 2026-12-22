@@ -1,7 +1,7 @@
 // src-tauri/cef_pin.rs
 //
-// items.id=1037 (Duet audit M-11): the CEF archive is pinned by SHA-256 in
-// scripts/cef/cef-archive-pin.txt. scripts/cef/fetch_cef.py checks the archive
+// items.id=1037 (Duet audit M-11): the CEF archive is pinned by SHA-256, one pin
+// file per platform (PINS). scripts/cef/fetch_cef.py checks the archive
 // against that pin, unpacks it under CEF_PATH and writes PIN_MARKER into the CEF
 // folder. With QR_REQUIRE_PINNED_CEF=1 (CI and release builds) build.rs refuses
 // a CEF folder whose marker is missing or names another archive, which is what
@@ -11,8 +11,26 @@
 
 use std::path::Path;
 
-/// The pin file, relative to src-tauri/ (CARGO_MANIFEST_DIR).
-pub const PIN_FILE: &str = "../scripts/cef/cef-archive-pin.txt";
+/// The pin file of each target CEF is pinned for, relative to src-tauri/
+/// (CARGO_MANIFEST_DIR). A target not listed has none and is refused (items.id=700).
+pub const PINS: &[(&str, &str)] = &[
+    (
+        "x86_64-unknown-linux-gnu",
+        "../scripts/cef/cef-archive-pin.txt",
+    ),
+    (
+        "x86_64-pc-windows-msvc",
+        "../scripts/cef/cef-archive-pin-windows64.txt",
+    ),
+    (
+        "aarch64-apple-darwin",
+        "../scripts/cef/cef-archive-pin-macosarm64.txt",
+    ),
+    (
+        "x86_64-apple-darwin",
+        "../scripts/cef/cef-archive-pin-macosx64.txt",
+    ),
+];
 /// Written by fetch_cef.py into the CEF folder it unpacked and checked.
 pub const PIN_MARKER: &str = "qr-cef-pin.txt";
 /// The environment variable that makes build.rs insist on a checked CEF folder.
@@ -70,16 +88,27 @@ pub fn locked_version(lock_text: &str, name: &str) -> Option<String> {
     Some(lock_text[start..end].to_owned())
 }
 
-/// Ok when the pin is for `target`. There is one pin, so a build for any other
-/// target has none and is refused (items.id=1037 U3).
+/// The pin file for `target`.
+pub fn pin_file(target: &str) -> Result<&'static str, String> {
+    PINS.iter()
+        .find(|(pinned, _)| *pinned == target)
+        .map(|(_, file)| *file)
+        .ok_or_else(|| {
+            format!(
+                "there is no CEF pin for the target {target}. Pin the archive for this \
+                 target before building with {REQUIRE_ENV}=1 (items.id=700)."
+            )
+        })
+}
+
+/// Ok when the pin names `target`: a pin file copied for another platform and
+/// left unchanged is refused.
 pub fn check_target(pin: &Pin, target: &str) -> Result<(), String> {
     if pin.target == target {
         return Ok(());
     }
     Err(format!(
-        "there is no CEF pin for the target {target}: {PIN_FILE} is for {}. \
-         Pin the archive for this target before building with {REQUIRE_ENV}=1 \
-         (items.id=700).",
+        "the CEF pin for the target {target} names {}.",
         pin.target
     ))
 }
