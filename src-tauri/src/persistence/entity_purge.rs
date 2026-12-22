@@ -1881,11 +1881,7 @@ mod tests {
         ];
         let mut deleters = 0;
         for file in files {
-            let rel = file
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .to_string();
+            let rel = crate::test_support::slashed(file.strip_prefix(&root).unwrap());
             let text = std::fs::read_to_string(&file).unwrap();
             let production = text.split("\n#[cfg(test)]").next().unwrap();
             let own = rel == "persistence/entity_purge.rs";

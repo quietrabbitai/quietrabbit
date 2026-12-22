@@ -825,11 +825,7 @@ fn no_production_code_names_the_unchecked_entity_store() {
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         let production = text.split("\n#[cfg(test)]").next().unwrap();
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let rel = crate::test_support::slashed(file.strip_prefix(&root).unwrap());
         if rel.ends_with("_tests.rs") {
             continue;
         }

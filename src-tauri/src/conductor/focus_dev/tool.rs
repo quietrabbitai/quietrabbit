@@ -153,6 +153,8 @@ pub struct ReseedReport {
 enum Hook {
     None,
     #[cfg(test)]
+    // Only a Linux test can reach a dev root (items.id=700).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     FailAfterWrite,
 }
 

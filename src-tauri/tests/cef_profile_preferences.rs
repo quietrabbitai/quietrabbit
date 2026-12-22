@@ -12,19 +12,23 @@
 // hands any child process to CEF before anything else. The child processes
 // run the app's own helper (qr-cef-helper), as in the app. Headless, no sandbox, no GPU, no
 // background networking; the profile is a temporary directory.
-#![cfg(target_os = "linux")]
-
+#[cfg(target_os = "linux")]
 use cef::*;
+#[cfg(target_os = "linux")]
 use quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::{apply_profile_preferences_to, PrefOutcome};
+#[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "linux")]
 /// None until the check has run; then what it found (None inside: CEF gave
 /// no global request context).
 type Result_ = Arc<Mutex<Option<Option<Vec<(String, PrefOutcome, String)>>>>>;
 
+#[cfg(target_os = "linux")]
 /// How long CEF gets to start and run the check before the test fails.
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 
+#[cfg(target_os = "linux")]
 fn read_back(ctx: &RequestContext, name: &str) -> String {
     match ctx.preference(Some(&CefString::from(name))) {
         None => "<none>".into(),
@@ -36,6 +40,7 @@ fn read_back(ctx: &RequestContext, name: &str) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn run_checks(out: &Result_) {
     let found = request_context_get_global_context().map(|ctx| {
         apply_profile_preferences_to(&ctx)
@@ -46,9 +51,11 @@ fn run_checks(out: &Result_) {
     *out.lock().unwrap() = Some(found);
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct Checks(Result_);
 
+#[cfg(target_os = "linux")]
 wrap_browser_process_handler! {
     struct Handler { checks: Checks, }
     impl BrowserProcessHandler {
@@ -56,6 +63,7 @@ wrap_browser_process_handler! {
     }
 }
 
+#[cfg(target_os = "linux")]
 wrap_app! {
     struct TestApp { checks: Checks, }
     impl App {
@@ -83,6 +91,7 @@ wrap_app! {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn main() {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = args::Args::new();
@@ -172,3 +181,8 @@ fn main() {
     );
     println!("test profile_preferences_are_in_force_on_real_cef ... ok");
 }
+
+// Off Linux this target is empty: CEF's profile preferences are applied by the Linux pane
+// host only, and a `harness = false` target still needs a `main` (items.id=700).
+#[cfg(not(target_os = "linux"))]
+fn main() {}

@@ -772,14 +772,19 @@ mod tests {
         ));
     }
 
+    // Off Linux `ensure_cef_available` answers PLATFORM_UNAVAILABLE_MESSAGE whatever the
+    // state; `pane_availability` above covers that on every platform (items.id=700).
     /// Held by every test that reads `ensure_cef_available`'s message, because
     /// one of them sets the process-wide skip flag.
+    #[cfg(target_os = "linux")]
     static AVAILABILITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[cfg(target_os = "linux")]
     fn availability() -> std::sync::MutexGuard<'static, ()> {
         AVAILABILITY.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_skipped_pane_host_makes_the_panes_unavailable() {
         let _guard = availability();
@@ -806,6 +811,7 @@ mod tests {
         assert_eq!(ensure_cef_available().unwrap_err(), CEF_UNAVAILABLE_MESSAGE);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn cef_is_unavailable_until_initialised() {
         // No test in this binary initialises CEF, so the default must deny.

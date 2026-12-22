@@ -579,7 +579,7 @@ fn only_save_chat_approval_calls_the_persisted_writer() {
     walk(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut |p, text| {
-            let name = p.to_string_lossy().into_owned();
+            let name = crate::test_support::slashed(p);
             if name.ends_with("persistence/plan_approval_store.rs") || name.ends_with("_tests.rs") {
                 return;
             }

@@ -16096,11 +16096,7 @@ steps:
         }
         walk(&root, &mut files);
         for path in files {
-            let rel = path
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = crate::test_support::slashed(path.strip_prefix(&root).unwrap());
             if rel == "conductor/executor.rs" {
                 continue;
             }
@@ -18609,12 +18605,7 @@ steps:
                 continue;
             }
             if prod.contains(".resume_execution()") || prod.contains(".resume_claimed_run()") {
-                callers.push(
-                    f.strip_prefix(&root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+                callers.push(crate::test_support::slashed(f.strip_prefix(&root).unwrap()));
             }
         }
         callers.sort();

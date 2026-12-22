@@ -1171,7 +1171,11 @@ mod tests {
 
     #[test]
     fn a_backend_dir_with_a_nul_byte_is_refused() {
-        let nul = "/opt/qr\0/ggml-backends";
+        let nul = if cfg!(windows) {
+            "C:\\qr\0\\ggml-backends"
+        } else {
+            "/opt/qr\0/ggml-backends"
+        };
         assert_eq!(
             refusal(Some(nul), None),
             Some(BackendDirRefusal::InteriorNul)
@@ -1184,16 +1188,24 @@ mod tests {
 
     #[test]
     fn an_absolute_backend_dir_is_passed_on() {
-        let configured = "/usr/lib/Quiet Rabbit/ggml-backends";
+        // Absolute on the platform under test (items.id=700).
+        let (configured, dev) = if cfg!(windows) {
+            (
+                r"C:\Program Files\Quiet Rabbit\ggml-backends",
+                r"C:\dev\bin",
+            )
+        } else {
+            ("/usr/lib/Quiet Rabbit/ggml-backends", "/dev/bin")
+        };
         let path = std::path::Path::new(configured);
-        let got = backend_dir(Some(path), Some("/dev/bin")).unwrap();
+        let got = backend_dir(Some(path), Some(dev)).unwrap();
         assert_eq!(
             got.as_bytes(),
             configured.as_bytes(),
             "the configured dir wins"
         );
-        let got = backend_dir(None, Some("/dev/bin")).unwrap();
-        assert_eq!(got.as_bytes(), b"/dev/bin");
+        let got = backend_dir(None, Some(dev)).unwrap();
+        assert_eq!(got.as_bytes(), dev.as_bytes());
     }
 
     #[cfg(unix)]

@@ -2608,7 +2608,7 @@ mod tests {
                     walk(&path, out);
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     out.push((
-                        path.to_string_lossy().into_owned(),
+                        crate::test_support::slashed(&path),
                         std::fs::read_to_string(&path).unwrap(),
                     ));
                 }

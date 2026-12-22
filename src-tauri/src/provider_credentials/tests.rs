@@ -890,11 +890,7 @@ fn production_files() -> Vec<(String, String)> {
                 rest.starts_with("mod ") || rest.starts_with("#[path")
             })
             .map_or(src.len(), |(i, _)| i);
-        let rel = f
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = crate::test_support::slashed(f.strip_prefix(&root).unwrap());
         out.push((rel, src[..cut].to_owned()));
     }
     out

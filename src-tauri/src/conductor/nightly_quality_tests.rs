@@ -1213,12 +1213,7 @@ fn nightly_scores_feed_no_routing_and_never_leave_the_device() {
             {
                 let text = std::fs::read_to_string(&p).unwrap();
                 if production(&text).contains("model_quality_scores") {
-                    readers.push(
-                        p.strip_prefix(&dir)
-                            .unwrap()
-                            .to_string_lossy()
-                            .replace('\\', "/"),
-                    );
+                    readers.push(crate::test_support::slashed(p.strip_prefix(&dir).unwrap()));
                 }
             }
         }

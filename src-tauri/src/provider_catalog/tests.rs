@@ -2120,11 +2120,7 @@ fn the_catalog_network_calls_are_made_only_by_the_click_command() {
     let mut fetch_callers = Vec::new();
     let mut check_callers = Vec::new();
     for f in files {
-        let rel = f
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = crate::test_support::slashed(f.strip_prefix(&root).unwrap());
         if rel.ends_with("tests.rs") || rel.contains("/tests/") {
             continue;
         }

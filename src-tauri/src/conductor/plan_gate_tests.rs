@@ -650,7 +650,7 @@ fn the_plan_the_approval_and_the_memory_home_are_read_only_where_reviewed() {
                 walk(path, f);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 f(
-                    &path.to_string_lossy(),
+                    &crate::test_support::slashed(&path),
                     &std::fs::read_to_string(&path).unwrap(),
                 );
             }

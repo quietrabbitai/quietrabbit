@@ -154,9 +154,8 @@ async fn a_non_uuid_name_a_file_and_a_symlink_are_left_alone() {
     let file = docs.join(new_id());
     std::fs::write(&file, b"x").unwrap();
     let target = tempfile::tempdir().unwrap();
-    let link = docs.join(new_id());
     #[cfg(unix)]
-    std::os::unix::fs::symlink(target.path(), &link).unwrap();
+    std::os::unix::fs::symlink(target.path(), docs.join(new_id())).unwrap();
     assert_eq!(sweep_at(PERSONA, later()).await, LeftoverSweep::default());
     assert!(notes.exists() && upper.exists() && file.exists());
     assert!(target.path().exists());

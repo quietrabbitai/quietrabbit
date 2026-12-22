@@ -317,7 +317,7 @@ mod tests {
                 if p.is_dir() {
                     walk(&p, out);
                 } else if p.extension().is_some_and(|x| x == "rs") {
-                    let name = p.to_string_lossy().into_owned();
+                    let name = crate::test_support::slashed(&p);
                     out.push((name, std::fs::read_to_string(&p).unwrap()));
                 }
             }

@@ -807,7 +807,7 @@ fn case_strategies_has_no_update_delete_or_replace_anywhere_in_the_source() {
             if flat.contains(f.as_str()) {
                 offenders.push(format!(
                     "{}: `{f}`",
-                    path.strip_prefix(&src).unwrap().display()
+                    crate::test_support::slashed(path.strip_prefix(&src).unwrap())
                 ));
             }
         }

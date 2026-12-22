@@ -450,7 +450,7 @@ fn step_reviews_have_one_delete_and_the_archive_hook_is_its_only_caller() {
             if code.contains("delete_reviews_of_ended_chat_runs_in_tx(")
                 && !p.ends_with("step_review_store.rs")
             {
-                callers.push(p.strip_prefix(&root).unwrap().display().to_string());
+                callers.push(crate::test_support::slashed(p.strip_prefix(&root).unwrap()));
             }
         }
     }
@@ -485,7 +485,7 @@ fn the_latch_is_removed_only_by_the_archive_hook() {
                 if !stmt.contains("name") {
                     unscoped.push(format!(
                         "{}: {stmt}",
-                        p.strip_prefix(&root).unwrap().display()
+                        crate::test_support::slashed(p.strip_prefix(&root).unwrap())
                     ));
                 }
             }

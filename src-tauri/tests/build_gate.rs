@@ -264,6 +264,10 @@ fn a_missing_or_failing_readelf_fails_the_check() {
     let libraries = [PathBuf::from("/x/libggml.so.0")];
     let missing = check_runpaths(OsStr::new("/nonexistent/qr-readelf"), &libraries);
     assert!(missing.unwrap_err().contains("could not be run"));
+    // `true` and `false` stand in for readelf, so the rest needs a unix (items.id=700).
+    if cfg!(not(unix)) {
+        return;
+    }
     let failing = check_runpaths(OsStr::new("false"), &libraries);
     assert!(failing
         .unwrap_err()
