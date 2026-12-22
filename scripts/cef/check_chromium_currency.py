@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import html
+import io
 import os
 import re
 import sys
@@ -69,7 +70,8 @@ PIN_FILE = REPO / "scripts" / "cef" / "cef-archive-pin.txt"
 # stretch 50 posts can cover less than MIN_WINDOW_DAYS, and the check then cannot
 # run and blocks every release with nothing out of date. 150 covers about three
 # times the window at five posts a week (Blogger's own cap per read is not checked
-# here).
+# here). Every run prints how far back the feed reached, and warns before a
+# shrinking reach blocks a release (REACH_WARN_DAYS).
 FEED_MAX_RESULTS = 150
 FEED_URL = (
     "https://chromereleases.googleblog.com/feeds/posts/default/-/Desktop%20Update"
@@ -82,6 +84,10 @@ MAX_LAG_DAYS = 56
 # limit between two runs can drop out of the feed's posts before a run sees it.
 SCHEDULE_DAYS = 7
 MIN_WINDOW_DAYS = MAX_LAG_DAYS + SCHEDULE_DAYS
+# items.id=1037 L5 (task149): a run that can check still warns when the feed reaches
+# back less than one more weekly run than it needs, so the reach shrinking towards
+# MIN_WINDOW_DAYS shows in a green run before it blocks a release.
+REACH_WARN_DAYS = MIN_WINDOW_DAYS + SCHEDULE_DAYS
 ATOM = "{http://www.w3.org/2005/Atom}"
 VERSION = r"(\d+\.\d+\.\d+\.\d+)"
 # "143.0.7499.40 for Linux", "143.0.7499.40 to Linux", "... for Windows, Mac and
@@ -150,6 +156,8 @@ class FeedWindow:
     releases: list[Release]
     # The oldest post of any kind in the feed, or None when no post has a date.
     oldest: dt.datetime | None
+    # How many posts of any kind the feed holds.
+    posts: int
     # The newest post titled as a stable desktop update, and whether its Linux
     # version could be read.
     newest_stable: dt.datetime | None
@@ -179,7 +187,9 @@ def parse_feed_window(xml_text: str) -> FeedWindow:
     oldest = newest_stable = None
     newest_stable_readable = False
     any_security_wording = False
+    posts = 0
     for entry in root.iter(f"{ATOM}entry"):
+        posts += 1
         title = (entry.findtext(f"{ATOM}title") or "").strip()
         published = parse_published(entry)
         if published is not None and (oldest is None or published < oldest):
@@ -214,6 +224,7 @@ def parse_feed_window(xml_text: str) -> FeedWindow:
     return FeedWindow(
         releases=releases,
         oldest=oldest,
+        posts=posts,
         newest_stable=newest_stable,
         newest_stable_readable=newest_stable_readable,
         any_security_wording=any_security_wording,
@@ -319,6 +330,18 @@ def run(pin_text: str, feed_text: str, now: dt.datetime) -> int:
     report(f"- pinned Chromium: {'.'.join(map(str, pinned))}")
     report(f"- newest stable desktop release in the feed: {newest.version_text} "
            f"({newest.published.date()})")
+    # check_window passed, so the feed has a dated post at least MIN_WINDOW_DAYS old.
+    reach = (now - window.oldest).days
+    report(f"- the feed reaches back to {window.oldest.date()} ({reach} days, "
+           f"{window.posts} posts; the check needs {MIN_WINDOW_DAYS} days)")
+    if reach < REACH_WARN_DAYS:
+        line = (
+            f"the feed reaches back only {reach} days, under {REACH_WARN_DAYS}: below "
+            f"{MIN_WINDOW_DAYS} the check cannot run and blocks a release. Raise "
+            "FEED_MAX_RESULTS."
+        )
+        print(f"::warning title=Chromium security currency::{line}")
+        report(f"- feed reach: {line}")
     for line in warnings:
         print(f"::warning title=Chromium security currency::{line}")
         report(f"- due: {line}")
@@ -449,6 +472,28 @@ def self_test() -> int:
            f"a feed reaching back 62 days, under {MIN_WINDOW_DAYS}, cannot be checked")
     expect(status(feed(recent, (STABLE, "2026-10-10T18:00:00Z", post("158.0.8127.100")))) == 0,
            f"a feed reaching back {MIN_WINDOW_DAYS} days can be checked")
+    # items.id=1037 L5 (task149): every run that can check says how far back the
+    # feed reached, and warns one weekly run before the reach would stop it.
+    def output(feed_text: str) -> tuple[int, str]:
+        captured = io.StringIO()
+        sys.stdout = captured
+        try:
+            return run(pin, feed_text, now), captured.getvalue()
+        finally:
+            sys.stdout = real_stdout
+
+    code, text = output(feed(recent, (STABLE, "2026-10-10T18:00:00Z", post("158.0.8127.100"))))
+    expect(code == 0 and "the feed reaches back to 2026-10-10 (63 days, 2 posts;" in text,
+           "a green run says how far back the feed reached")
+    expect("::warning title=Chromium security currency::the feed reaches back only 63 days" in text,
+           "a reach under one more weekly run than the check needs warns")
+    code, text = output(feed(recent, (STABLE, "2026-09-01T18:00:00Z", post("158.0.8127.100"))))
+    expect(code == 0 and "the feed reaches back to 2026-09-01 (102 days, 2 posts;" in text
+           and "reaches back only" not in text,
+           "a long enough reach is reported without a warning")
+    code, text = output(covered((STABLE, "2026-10-01T18:00:00Z", post("158.0.8127.110"))))
+    expect(code == 1 and "the feed reaches back to 2026-08-01" in text,
+           "a red run also says how far back the feed reached")
     # P7-2: Google rewords the Linux line or the security line.
     reworded = (
         "<p>The Stable channel has been updated to 158.0.8127.140 for all desktop platforms.</p>"
