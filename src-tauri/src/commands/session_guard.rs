@@ -458,11 +458,7 @@ mod tests {
                     }
                 } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    let rel = path
-                        .strip_prefix(src_dir())
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned();
+                    let rel = crate::test_support::slashed(path.strip_prefix(src_dir()).unwrap());
                     out.push((rel, production_text(&text).to_owned()));
                 }
             }

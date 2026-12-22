@@ -171,11 +171,7 @@ mod tests {
                 if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                     continue;
                 }
-                let rel = path
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = crate::test_support::slashed(path.strip_prefix(&root).unwrap());
                 if carriers.contains(&rel.as_str())
                     || rel.starts_with("provider_catalog/")
                     || rel.ends_with("_tests.rs")

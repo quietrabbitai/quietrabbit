@@ -369,7 +369,7 @@ mod tests {
                     walk(path, f);
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     f(
-                        &path.to_string_lossy(),
+                        &crate::test_support::slashed(&path),
                         &std::fs::read_to_string(&path).unwrap(),
                     );
                 }

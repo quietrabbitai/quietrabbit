@@ -2402,11 +2402,7 @@ fn only_the_users_consent_commands_call_the_setter_and_the_audit_store() {
     rust_files(&src_dir, &mut files);
     assert!(files.len() > 50);
     for file in files {
-        let rel = file
-            .strip_prefix(&src_dir)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let rel = crate::test_support::slashed(file.strip_prefix(&src_dir).unwrap());
         // items.id=903 unit D: the one-document raise appends its own audit event
         // (document_ceiling_raised) from the user's confirm command, and nothing else.
         let own = rel == "persistence/focus_settings_store.rs"

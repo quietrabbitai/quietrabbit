@@ -317,11 +317,7 @@ fn only_this_module_builds_a_key_or_rekey_pragma() {
     let mut scanned = 0;
     let mut offenders = Vec::new();
     for path in files {
-        let rel = path
-            .strip_prefix(crate_dir)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = crate::test_support::slashed(path.strip_prefix(crate_dir).unwrap());
         let test_file =
             rel.ends_with("tests.rs") || rel.contains("/tests/") || rel == "src/test_support.rs";
         if test_file || rel == "src/persistence/sqlcipher_guard.rs" {

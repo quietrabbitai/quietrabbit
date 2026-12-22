@@ -1,3 +1,8 @@
+# No line-ending conversion by default: tests read source as text, a signing key and
+# signature fixtures are byte-exact, and vendor/ holds files committed with CRLF. Git
+# for Windows converts otherwise (core.autocrlf). Later lines override this one.
+* -text
+
 # Git Bash on Windows cannot run a script with CRLF line endings, and the
 # recipe runs there (items.id=1046).
 *.sh text eol=lf

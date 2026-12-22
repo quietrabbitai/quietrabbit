@@ -42,7 +42,9 @@ impl Root {
         fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                out.push(path.strip_prefix(base).unwrap().display().to_string());
+                out.push(crate::test_support::slashed(
+                    path.strip_prefix(base).unwrap(),
+                ));
                 if path.is_dir() {
                     walk(base, &path, out);
                 }

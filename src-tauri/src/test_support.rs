@@ -484,3 +484,11 @@ pub async fn add_owned_entity_with_fact(
     .expect("create owned fact");
     id
 }
+
+/// A path as a `/`-separated string. The source scans compare paths as text, and on
+/// Windows an unnormalised path carries backslashes: a scan then fails, or skips and
+/// allows nothing it names (items.id=700).
+#[cfg(test)]
+pub fn slashed(path: impl AsRef<std::path::Path>) -> String {
+    path.as_ref().to_string_lossy().replace('\\', "/")
+}

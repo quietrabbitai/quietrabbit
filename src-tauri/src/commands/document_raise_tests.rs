@@ -532,7 +532,7 @@ fn only_the_raise_commands_write_a_raise_and_nothing_downstream_reads_it() {
     rust_files(&src, &mut files);
     let mut writers = Vec::new();
     for f in &files {
-        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().to_string();
+        let rel = crate::test_support::slashed(f.strip_prefix(&src).unwrap());
         if rel.ends_with("tests.rs") || rel == "persistence/document_session_store.rs" {
             continue;
         }

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::*;
-use crate::conductor::focus_dev::devroot::{self, check_dev_root, mark_dev_root};
+#[cfg(target_os = "linux")]
+use crate::conductor::focus_dev::devroot::check_dev_root;
+use crate::conductor::focus_dev::devroot::{self, mark_dev_root};
 use crate::conductor::focus_dev::drift;
 use crate::conductor::focus_dev::preset::PresetFile;
 use crate::conductor::focus_dev::render::{self, EmitKind};
@@ -263,6 +265,15 @@ fn the_real_directories_are_computed_from_home_and_xdg() {
     assert!(devroot::real_data_dirs(None, None).is_empty());
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn every_dev_root_is_refused_off_linux() {
+    let (_t, dev, reals) = layout();
+    let e = mark_dev_root(&dev, &reals).unwrap_err().to_string();
+    assert!(e.contains("only Linux data directories are known"), "{e}");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn the_guard_refuses_everything_it_cannot_show_is_a_development_copy() {
     let (t, dev, reals) = layout();
@@ -298,6 +309,7 @@ fn the_guard_refuses_everything_it_cannot_show_is_a_development_copy() {
     assert!(check_dev_root(&moved, &reals).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_dev_root_with_an_existing_database_and_users_is_accepted_once_marked() {
     let (_t, dev, reals) = layout();
@@ -309,8 +321,8 @@ fn a_dev_root_with_an_existing_database_and_users_is_accepted_once_marked() {
     assert!(check_dev_root(&dev, &reals).is_ok());
 }
 
-// Unix symlinks and modes; not built on Windows (items.id=798).
-#[cfg(unix)]
+// The dev-root guard accepts Linux data directories only (items.id=700, 701).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_symlinked_instance_directory_or_database_is_refused() {
     use std::os::unix::fs::symlink;
@@ -346,8 +358,8 @@ fn a_symlinked_instance_directory_or_database_is_refused() {
     );
 }
 
-// Unix symlinks and modes; not built on Windows (items.id=798).
-#[cfg(unix)]
+// The dev-root guard accepts Linux data directories only (items.id=700, 701).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_link_swapped_in_after_the_check_stops_reseed_before_the_database_is_opened() {
     use std::os::unix::fs::symlink;
@@ -382,6 +394,7 @@ fn the_scratch_directory_is_owner_only() {
 
 // -- validate and reseed ------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 /// The basic spec plus one more unguarded step.
 fn v2_seed() -> store::FocusSeed {
     let mut s = basic_seed();
@@ -393,10 +406,12 @@ fn v2_seed() -> store::FocusSeed {
     s
 }
 
+#[cfg(target_os = "linux")]
 fn marked(reals: &[PathBuf], dev: &Path) -> DevRoot {
     mark_dev_root(dev, reals).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 async fn actions_in(dev: &DevRoot, focus: &str) -> Vec<String> {
     let pool = open_pool(&dev.shared_db_path().unwrap()).await.unwrap();
     let r = current_actions(&pool, focus).await;
@@ -429,6 +444,7 @@ async fn validate_runs_the_real_loader_and_reports_the_rows() {
     assert!(e.contains("unknown step_type"), "{e}");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_dry_run_changes_nothing_and_apply_replaces_the_focus() {
     let (_t, dev_dir, reals) = layout();
@@ -462,6 +478,7 @@ async fn a_dry_run_changes_nothing_and_apply_replaces_the_focus() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_invalid_spec_never_touches_the_development_database() {
     let (_t, dev_dir, reals) = layout();
@@ -487,6 +504,7 @@ async fn an_invalid_spec_never_touches_the_development_database() {
     p.close().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_failure_after_the_write_rolls_the_transaction_back() {
     let (_t, dev_dir, reals) = layout();
@@ -580,7 +598,7 @@ fn rust_sources() -> Vec<(String, String)> {
                 walk(&p, out);
             } else if p.extension().is_some_and(|x| x == "rs") {
                 out.push((
-                    p.to_string_lossy().into_owned(),
+                    crate::test_support::slashed(&p),
                     std::fs::read_to_string(&p).unwrap(),
                 ));
             }

@@ -966,6 +966,8 @@ pub async fn run_sidecar_with(
 
 /// Whose listening socket holds a port (PROC-6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// macOS has no listener check yet, so it only ever answers `Child` (items.id=700, 701).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 enum Listener {
     /// Every listening socket on the port is the child's.
     Child,
@@ -1909,7 +1911,7 @@ mod tests {
 
     /// A complete bundle around the python stand-in, a manager on two free
     /// ports, and fast timing.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn supervised_fixture(
         root: &DataRoot,
     ) -> (PathBuf, tokio::sync::Mutex<OllamaSidecar>, SupervisePolicy) {

@@ -260,7 +260,7 @@ mod data_root_tests {
                 sources(&path, found);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                found.push((path.display().to_string(), text));
+                found.push((crate::test_support::slashed(&path), text));
             }
         }
     }

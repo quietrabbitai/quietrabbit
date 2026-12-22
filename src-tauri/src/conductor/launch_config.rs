@@ -1331,7 +1331,7 @@ mod tests {
                     walk(&p, out);
                 } else if p.extension().is_some_and(|x| x == "rs") {
                     out.push((
-                        p.to_string_lossy().into_owned(),
+                        crate::test_support::slashed(&p),
                         std::fs::read_to_string(&p).unwrap(),
                     ));
                 }

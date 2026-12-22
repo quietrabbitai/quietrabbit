@@ -224,7 +224,7 @@ mod tests {
                 if norm.contains("rollback to") || norm.contains("rollback transaction to") {
                     offenders.push(format!(
                         "{}:{}",
-                        path.strip_prefix(&src).unwrap().display(),
+                        crate::test_support::slashed(path.strip_prefix(&src).unwrap()),
                         i + 1
                     ));
                 }
@@ -297,11 +297,7 @@ mod tests {
             if path.ends_with("persistence/savepoint.rs") {
                 continue;
             }
-            let rel = path
-                .strip_prefix(&src)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = crate::test_support::slashed(path.strip_prefix(&src).unwrap());
             let text = std::fs::read_to_string(&path).expect("source file must be readable");
             let opens = text.lines().any(opens_savepoint);
             let uses_helper = text.contains("end_savepoint(");
