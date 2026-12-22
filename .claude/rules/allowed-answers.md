@@ -41,11 +41,12 @@ frontend and docs (U4).
 - THE DEVICE SEED (conductor/device_seeding.rs). A pass that names a device name keeps a DeviceSeed on
   StoreTokens: every seeded device's name and catalogued facts at their EFFECTIVE disclosure, the flag and
   the suggestion, and what the external rendering needs. In memory only (Debug prints counts), rebuilt each
-  pass. decisions.id=513 is evaluated per device at seeding (evaluate_object_visibility, Boundary): a device
-  that is not Visible (Sensitive or Private, items.id=952) has its name and every COVERED fact made never,
-  where covered follows the field's SENSITIVITY (device_seeding::covers: every tag but general), not its
-  disclosure; an uncovered (general) fact keeps the catalogue's word (Boundary is invariant: no answer may
-  release a covered value). The seed fingerprint includes each device's level, so any level change refuses
+  pass. decisions.id=513 is evaluated per device at seeding (evaluate_object_visibility, Boundary): a
+  Redacted device (Sensitive, items.id=952) has its name and every COVERED fact made never, where covered
+  follows the field's SENSITIVITY (device_seeding::covers: every tag but general), not its disclosure; an
+  uncovered (general) fact keeps the catalogue's word. A device shown nowhere outside (Suppressed: Private)
+  has EVERY value made never, its general facts included (items.id=952 follow-up J1), so the carry scan
+  removes them all (Boundary is invariant: no answer may release a never value). The seed fingerprint includes each device's level, so any level change refuses
   a parked run's resume.
 - THE EXTERNAL RENDERING (StoreTokens::apply_external_devices, called only by render_prompt_with_disclosure,
   after the seeds; scan). A hosted step that names subject_context or device_library_brief receives the

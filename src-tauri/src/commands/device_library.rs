@@ -209,9 +209,16 @@ fn summary_of(c: &PurgeCounts) -> DevicePurgeSummary {
     }
 }
 
-/// items.id=952: whether `level` keeps a fact of this field out of outside requests.
+/// items.id=952: whether `level` keeps a fact of this field out of outside requests:
+/// at Sensitive the covered fields (device_seeding::covers), at Private every field
+/// (the follow-up J1: every value of a Private device is never, device_seeding's
+/// effective()).
 fn kept_out(level: owned::PrivacyLevel, def: &FieldDef) -> bool {
-    level != owned::PrivacyLevel::Normal && covers(&def.sensitivity)
+    match level {
+        owned::PrivacyLevel::Normal => false,
+        owned::PrivacyLevel::Sensitive => covers(&def.sensitivity),
+        owned::PrivacyLevel::Private => true,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,7 +1774,9 @@ mod tests {
     }
 
     /// T8: the list and the sheet carry the level, and kept_out follows the catalogue's
-    /// sensitivity tag of each field (never a list of the screen's own).
+    /// sensitivity tag of each field (never a list of the screen's own) at Sensitive.
+    /// items.id=952 follow-up J1: at Private every fact is kept out, the general ones
+    /// (the firmware version here) included.
     #[tokio::test]
     async fn the_device_list_and_sheet_carry_the_level_and_kept_out_follows_the_catalogue_tag() {
         let e = env().await;
@@ -1789,12 +1798,12 @@ mod tests {
             assert_eq!(sheet.facts.len(), 3);
             for f in &sheet.facts {
                 let covered = covers(&catalogue.field(&f.field_name).unwrap().sensitivity);
-                assert_eq!(
-                    f.kept_out,
-                    want != DevicePrivacyLevel::Normal && covered,
-                    "{level} {}",
-                    f.field_name
-                );
+                let kept_out = match want {
+                    DevicePrivacyLevel::Normal => false,
+                    DevicePrivacyLevel::Sensitive => covered,
+                    DevicePrivacyLevel::Private => true,
+                };
+                assert_eq!(f.kept_out, kept_out, "{level} {}", f.field_name);
             }
             let fact = set_device_fact_for_session(
                 &e.pool,
