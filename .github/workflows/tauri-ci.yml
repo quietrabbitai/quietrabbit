@@ -160,6 +160,9 @@ jobs:
       - name: Self-test of the Chromium security-release check
         run: python3 scripts/cef/check_chromium_currency.py --self-test
 
+      - name: Self-test of the CEF pin recorder
+        run: python3 scripts/cef/record_pin.py --self-test --work-dir "$RUNNER_TEMP/selftest-record-pin"
+
       - name: AppArmor profile and package scripts
         timeout-minutes: 5
         run: QR_THROWAWAY_HOST=1 .github/scripts/ci-package-scripts.sh

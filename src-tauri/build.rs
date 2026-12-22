@@ -15,6 +15,11 @@ fn main() {
         std::env::var("PROFILE").ok().as_deref(),
     );
 
+    // -- CEF archive pin (items.id=1037) --
+    // Every target, so that one without a pin is refused rather than built
+    // with whatever cef-dll-sys downloaded.
+    require_pinned_cef();
+
     // -- SQLCipher --
     link_sqlcipher();
 
@@ -449,7 +454,6 @@ fn bundled_cef(release: bool) -> Option<&'static str> {
         return None;
     }
     println!("{}", build_gate::cef_rpath_link_arg(&product_name()));
-    require_pinned_cef();
     if !release {
         return Some(cef_stage::RESOURCE_ENTRY);
     }
@@ -471,8 +475,8 @@ fn bundled_cef(release: bool) -> Option<&'static str> {
 }
 
 /// items.id=1037 (Duet audit M-11): with QR_REQUIRE_PINNED_CEF=1 (CI and the
-/// release workflow), the CEF folder cef-dll-sys linked against must be one
-/// scripts/cef/fetch_cef.py checked against the pinned SHA-256 and unpacked
+/// release workflow), the pin must be for this build's target, and the CEF folder
+/// cef-dll-sys linked against must be one scripts/cef/fetch_cef.py checked against the pinned SHA-256 and unpacked
 /// under CEF_PATH. A folder cef-dll-sys downloaded itself (checked only against
 /// the CDN's own SHA-1 index) has no such marker and stops the build. Off by
 /// default, so a developer build still works without the script.
@@ -485,12 +489,17 @@ fn require_pinned_cef() {
     let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let pin_path = manifest.join(cef_pin::PIN_FILE);
     println!("cargo:rerun-if-changed={}", pin_path.display());
-    let cef_dir = std::env::var("DEP_CEF_DLL_WRAPPER_CEF_DIR")
-        .expect("set by cargo from cef-dll-sys, a direct dependency");
+    let target = std::env::var("TARGET").expect("set by cargo");
     let checked = std::fs::read_to_string(&pin_path)
         .map_err(|e| format!("cannot read {}: {e}", pin_path.display()))
         .and_then(|text| cef_pin::parse_pin(&text))
-        .and_then(|pin| cef_pin::check_cef_dir(&pin, std::path::Path::new(&cef_dir)));
+        .and_then(|pin| {
+            cef_pin::check_target(&pin, &target)?;
+            // Read after the target: a target without a pin needs no folder.
+            let cef_dir = std::env::var("DEP_CEF_DLL_WRAPPER_CEF_DIR")
+                .expect("set by cargo from cef-dll-sys, a direct dependency");
+            cef_pin::check_cef_dir(&pin, std::path::Path::new(&cef_dir))
+        });
     if let Err(problem) = checked {
         panic!("{}", cef_pin::blocked_message(&problem));
     }

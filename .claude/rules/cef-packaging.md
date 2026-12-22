@@ -150,8 +150,9 @@ and Cargo.lock, the pin, the file lists above, and the re-checks below. Nothing
 opens the bump by itself.
 
 ### The currency check (items.id=1037)
-scripts/cef/check_chromium_currency.py runs on a schedule (cef-currency.yml) and
-before every release build (linux-release.yml); its module doc states the two
+scripts/cef/check_chromium_currency.py runs daily (cef-currency.yml, with
+--scheduled: an exploited flaw fails at once) and before every release build
+(linux-release.yml, with the 7 days); its module doc states the two
 rules. It reads Google's VersionHistory API, CISA's KEV catalogue and each
 flaw's CVE record, never release-note prose, and exits 2 when it cannot check.
 - **Which line.** CEF builds even milestones only. An ordinary branch gets fixes

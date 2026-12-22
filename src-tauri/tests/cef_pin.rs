@@ -51,7 +51,7 @@ fn marker(dir: &Path, file: &str, sha256: &str) {
 
 fn test_pin() -> cef_pin::Pin {
     cef_pin::parse_pin(&format!(
-        "cef_dll_sys = 1.0.0+1.0.0\nfile = cef_binary_1.0.0+g_linux64_minimal.tar.bz2\nsha256 = {}\n",
+        "cef_dll_sys = 1.0.0+1.0.0\ntarget = x86_64-unknown-linux-gnu\nfile = cef_binary_1.0.0+g_linux64_minimal.tar.bz2\nsha256 = {}\n",
         "ab".repeat(32)
     ))
     .unwrap()
@@ -97,14 +97,52 @@ fn a_cef_folder_checked_against_the_pin_passes() {
 #[test]
 fn a_pin_without_a_full_sha256_is_refused() {
     for bad in [
-        "cef_dll_sys = 1\nfile = f.tar.bz2\nsha256 = abc\n",
-        "cef_dll_sys = 1\nfile = f.tar.bz2\n",
-        &format!("file = f.tar.bz2\nsha256 = {}\n", "ab".repeat(32)),
+        "cef_dll_sys = 1\ntarget = t\nfile = f.tar.bz2\nsha256 = abc\n",
+        "cef_dll_sys = 1\ntarget = t\nfile = f.tar.bz2\n",
+        &format!(
+            "target = t\nfile = f.tar.bz2\nsha256 = {}\n",
+            "ab".repeat(32)
+        ),
         &format!(
             "cef_dll_sys = 1\nfile = f.tar.bz2\nsha256 = {}\n",
+            "ab".repeat(32)
+        ),
+        &format!(
+            "cef_dll_sys = 1\ntarget = t\nfile = f.tar.bz2\nsha256 = {}\n",
             "AB".repeat(32)
         ),
     ] {
         assert!(cef_pin::parse_pin(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_target_without_a_pin_is_refused() {
+    let pin = repo_pin();
+    cef_pin::check_target(&pin, "x86_64-unknown-linux-gnu").unwrap();
+    for target in [
+        "x86_64-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+    ] {
+        let problem = cef_pin::check_target(&pin, target).unwrap_err();
+        assert!(problem.contains(target), "{problem}");
+    }
+}
+
+/// The body of the top-level function `name` in `source`.
+fn body<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source.find(&format!("\nfn {name}(")).expect(name);
+    let end = source[start..].find("\n}\n").expect(name) + start;
+    &source[start..end]
+}
+
+// build.rs cannot be run from a test, so the wiring is read from its source:
+// inside bundled_cef the pin would be checked for Linux builds only.
+#[test]
+fn build_rs_checks_the_pin_for_every_target() {
+    let source = fs::read_to_string(manifest_dir().join("build.rs")).unwrap();
+    assert!(body(&source, "main").contains("\n    require_pinned_cef();"));
+    assert!(!body(&source, "bundled_cef").contains("require_pinned_cef"));
 }
