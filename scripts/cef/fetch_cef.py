@@ -136,10 +136,11 @@ def safe_extract(archive: Path, into: Path) -> None:
             tar.extractall(root)
 
 
-# The layout download-cef 3.0.0 (cef-dll-sys's own downloader) gives the folder
-# on Linux: Release/ becomes the folder, Resources/ is merged into it, and these
-# five entries move into it. cef-dll-sys builds its wrapper and copies the
-# runtime files from that layout.
+# The layout download-cef (cef-dll-sys's own downloader, 3.0.1 in
+# src-tauri/Cargo.lock) gives the folder on Linux: Release/ becomes the folder,
+# Resources/ is merged into it, and these five entries move into it. cef-dll-sys
+# copies the runtime files from that layout (and builds its wrapper from it on
+# Windows and macOS only).
 MOVED_ENTRIES = ("CMakeLists.txt", "cmake", "include", "libcef_dll", "CREDITS.html")
 
 
