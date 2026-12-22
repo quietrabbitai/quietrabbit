@@ -102,6 +102,16 @@ const span = (
   assert.equal(editCarriesOriginalAny(r, 'Dana'), false)
 }
 
+// F5b (items.id=952 follow-up L4): the edit is checked against EVERY occurrence, not
+// only the first. The occurrences' texts do not contain each other, and the edit
+// carries only the second.
+{
+  const none = { release: false, standing_release: false }
+  const [g] = groupByFactKey([span('a', 'k1', 'Dana', 'medium', none), span('c', 'k1', 'D. Smith', 'medium', none)])
+  assert.equal(editCarriesOriginalAny(g, 'my friend d. smith'), true, 'the second occurrence only')
+  assert.equal(editCarriesOriginalAny(g, 'a colleague'), false)
+}
+
 // F5c (items.id=952 follow-up L2, mirrored): the stored form of a device value and its
 // brace-cleaned form are one value, as on the server: an edit carrying either form is
 // caught, with or without the other occurrence in the group.
