@@ -21,6 +21,8 @@ pub const REQUIRE_ENV: &str = "QR_REQUIRE_PINNED_CEF";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
     pub cef_dll_sys: String,
+    /// The cargo target triple the pinned archive is for.
+    pub target: String,
     pub file: String,
     pub sha256: String,
 }
@@ -43,6 +45,7 @@ pub fn parse_pin(text: &str) -> Result<Pin, String> {
     };
     let pin = Pin {
         cef_dll_sys: get("cef_dll_sys")?,
+        target: get("target")?,
         file: get("file")?,
         sha256: get("sha256")?,
     };
@@ -65,6 +68,20 @@ pub fn locked_version(lock_text: &str, name: &str) -> Option<String> {
     let start = lock_text.find(&header)? + header.len();
     let end = lock_text[start..].find('"')? + start;
     Some(lock_text[start..end].to_owned())
+}
+
+/// Ok when the pin is for `target`. There is one pin, so a build for any other
+/// target has none and is refused (items.id=1037 U3).
+pub fn check_target(pin: &Pin, target: &str) -> Result<(), String> {
+    if pin.target == target {
+        return Ok(());
+    }
+    Err(format!(
+        "there is no CEF pin for the target {target}: {PIN_FILE} is for {}. \
+         Pin the archive for this target before building with {REQUIRE_ENV}=1 \
+         (items.id=700).",
+        pin.target
+    ))
 }
 
 /// Ok when `cef_dir` was unpacked and checked against `pin` by fetch_cef.py.
