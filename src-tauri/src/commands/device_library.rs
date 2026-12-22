@@ -143,9 +143,9 @@ pub struct DeviceFact {
     pub value: String,
     pub recorded_at: String,
     /// items.id=952: true when the device's level keeps this fact out of outside
-    /// requests (the level is not Normal and the catalogue's sensitivity tag of the
-    /// field is covered, device_seeding::covers). The screen marks it from this flag
-    /// only, never from a list of its own.
+    /// requests (Sensitive: the catalogue's sensitivity tag of the field is covered,
+    /// device_seeding::covers; Private: every field). The screen marks it from this
+    /// flag only, never from a list of its own.
     pub kept_out: bool,
 }
 

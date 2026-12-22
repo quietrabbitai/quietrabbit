@@ -1018,6 +1018,12 @@ struct RecoverySummary {
     blobs: crate::persistence::output_store::BlobSweep,
     /// Personas whose file sweep returned an error, so nothing was removed.
     blob_personas_unchecked: usize,
+    /// Leftovers of failed or interrupted imports, totalled across personas
+    /// (items.id=823).
+    leftovers: crate::persistence::ingest_leftover_sweep::LeftoverSweep,
+    /// Personas whose leftover sweep returned an error, so nothing more was
+    /// removed, or that were skipped because an import was in progress.
+    leftover_personas_unchecked: usize,
 }
 
 /// Why `recover_interrupted_runs` stops before the next persona, if it does.
@@ -1140,6 +1146,36 @@ async fn recover_interrupted_runs(
             }
             Err(_) => summary.blob_personas_unchecked += 1,
         }
+        // items.id=823: then the leftovers of a failed or interrupted import
+        // (an orphan blob directory, a stray system-ingest run), at least an
+        // hour old and never while the account has an Ingest lease (PLAN_823
+        // D2). Read before each persona, so an import started meanwhile stops
+        // the sweep from touching its files.
+        if !keep_going() {
+            break;
+        }
+        let import_live = crate::auth::writer_gate::counts(user_id).ingests > 0;
+        match crate::persistence::ingest_leftover_sweep::sweep_ingest_leftovers(
+            user_id,
+            persona_id,
+            key_hex,
+            import_live,
+            std::time::SystemTime::now(),
+            keep_going,
+        )
+        .await
+        {
+            Ok(sweep) if sweep.skipped_for_import => summary.leftover_personas_unchecked += 1,
+            Ok(sweep) => {
+                let total = &mut summary.leftovers;
+                total.orphans_removed += sweep.orphans_removed;
+                total.orphans_failed += sweep.orphans_failed;
+                total.orphans_kept += sweep.orphans_kept;
+                total.stray_runs_removed += sweep.stray_runs_removed;
+                total.stray_runs_kept += sweep.stray_runs_kept;
+            }
+            Err(_) => summary.leftover_personas_unchecked += 1,
+        }
     }
     summary
 }
@@ -1147,6 +1183,7 @@ async fn recover_interrupted_runs(
 /// The file sweep's one log line: fixed text and counts, no path, id or name.
 /// Nothing is logged when there was nothing to report.
 fn log_blob_sweep(summary: &RecoverySummary) {
+    log_leftover_sweep(summary);
     let blobs = summary.blobs;
     let unchecked = summary.blob_personas_unchecked;
     if blobs == Default::default() && unchecked == 0 {
@@ -1164,6 +1201,32 @@ fn log_blob_sweep(summary: &RecoverySummary) {
         blobs.removed,
         blobs.failed,
         blobs.left_alone,
+        unchecked
+    );
+}
+
+/// items.id=823: the leftover sweep's one log line, fixed text and counts only
+/// (no path, id or name). Nothing is logged when there was nothing to report.
+fn log_leftover_sweep(summary: &RecoverySummary) {
+    let l = summary.leftovers;
+    let unchecked = summary.leftover_personas_unchecked;
+    if l == Default::default() && unchecked == 0 {
+        return;
+    }
+    let level = if l.orphans_failed > 0 || l.stray_runs_kept > 0 || unchecked > 0 {
+        log::Level::Warn
+    } else {
+        log::Level::Info
+    };
+    log::log!(
+        level,
+        "finish_login: leftovers of failed imports: {} file folders removed, {} failed, {} kept \
+         as recent, {} run records removed, {} kept, {} personas not checked",
+        l.orphans_removed,
+        l.orphans_failed,
+        l.orphans_kept,
+        l.stray_runs_removed,
+        l.stray_runs_kept,
         unchecked
     );
 }

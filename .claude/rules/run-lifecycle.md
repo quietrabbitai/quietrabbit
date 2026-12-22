@@ -250,6 +250,19 @@ deleted before that, and removals that failed or were cut off.
 - LOG. One line per login with counts only (removed, failed, left alone, personas not checked).
 - NOT VERIFIED: the time for thousands of documents, Windows and macOS removal.
 
+## Leftovers of a failed import, swept at login (items.id=823, PLAN_823 D1 to D3 A)
+- WHAT. persistence::ingest_leftover_sweep: an ORPHAN BLOB (a real directory named as a canonical UUID with
+  no outputs row of THIS persona, deleted or not, whose newest entry is at least an hour old) is removed;
+  a STRAY INGEST RUN (a system-ingest focus_runs row no output references, started at least an hour ago)
+  is deleted, one row at a time with the conditions repeated in the DELETE; a foreign key that refuses
+  the delete keeps the row (counted).
+- WHEN. Right after sweep_deleted_blobs, in the same login loop, Sweep lease and stop rule. A persona is
+  skipped (counted as not checked) while the account holds an Ingest lease; the age threshold also covers
+  a slow disk. A listing, open or query error removes nothing more for that persona.
+- LOG. One line with counts only (folders removed, failed, kept as recent, run records removed, kept,
+  personas not checked).
+- NOT IN THIS SWEEP: rider IPC-7 (a failed placeholder save in send_message/start_reply), a step of its own.
+
 ## A sign-out and a run's paid replies (items.id=576, 1030, handoff 9)
 - ORDER (auth/idle_timeout.rs lock_session). The key is cleared BEFORE writer_gate::stop_paid_calls: a
   call that starts after the stop with the key still resident escaped it. A command's session check after

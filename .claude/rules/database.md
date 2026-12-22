@@ -120,8 +120,9 @@ the latter; the every_drop_table_is_fk_off_or_audited test enforces this
 ## Ids that become folder names (items.id=636)
 Build every per-account, Persona, group and share folder with persistence::path_segment (user_dir,
 persona_dir, group_dir, view_share_dir), never by joining an id. The strict rule is
-[A-Za-z0-9_-]{1,64}; output, focus and topic ids get check_loose. migrate_db_file and
-connect_options_encrypted check a finished path again. The refusal never echoes the id.
+[A-Za-z0-9_-]{1,64}; output, focus and topic ids get check_loose, which on every OS also refuses what
+Windows reads as another path or a device (: < > " | ? *, a trailing dot or space, CON, NUL, COM1 and the
+like; items.id=1030 R42-4). migrate_db_file and connect_options_encrypted check a finished path again. The refusal never echoes the id.
 
 ## Group sync files (items.id=657)
 - A file is written fresh to <name>.tmp in rollback-journal mode and renamed over the target.

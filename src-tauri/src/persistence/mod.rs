@@ -29,6 +29,7 @@ pub mod group_store;
 pub mod handles;
 pub mod handoff_draft_store;
 pub mod ingest_blob;
+pub mod ingest_leftover_sweep;
 pub mod ingested_document_store;
 pub mod integration_keys_store;
 pub mod launch_answer_store;

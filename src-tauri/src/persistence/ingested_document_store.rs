@@ -33,7 +33,9 @@ pub(crate) fn content_sha256_hex(bytes: &[u8]) -> String {
 /// a failed save leaves nothing on disk. Safe because `output_id` is new in
 /// this import and no row references it yet; the caller holds the writer lease
 /// across the writes and this cleanup, so a key rotation cannot interleave.
-/// (A focus_run row written before a failing output insert stays, as before.)
+/// (A focus_run row written before a failing output insert stays; the login
+/// sweep removes it an hour later, as it does a blob directory a crash left with
+/// no row: persistence::ingest_leftover_sweep, items.id=823.)
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
 pub(crate) async fn persist_ingested_document(
     user_id: &str,

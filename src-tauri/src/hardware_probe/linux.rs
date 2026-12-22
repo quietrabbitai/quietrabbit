@@ -24,7 +24,9 @@ use std::path::Path;
 
 use super::nvml;
 use super::support_table;
-use super::{AdapterHint, GpuBackend, GpuInfo, GpuVendor, OllamaUsability};
+use super::{
+    AdapterHint, BackendReading, GpuBackend, GpuInfo, GpuReadingGap, GpuVendor, OllamaUsability,
+};
 
 pub struct LinuxBackend;
 
@@ -194,9 +196,11 @@ fn read(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-fn read_drm_cards(drm_dir: &Path) -> Vec<DrmCard> {
+/// None when the folder itself can't be read (items.id=608/609 S1: a gap, not
+/// "no card").
+fn read_drm_cards(drm_dir: &Path) -> Option<Vec<DrmCard>> {
     let Ok(entries) = std::fs::read_dir(drm_dir) else {
-        return Vec::new();
+        return None;
     };
     let mut names: Vec<_> = entries
         .filter_map(|e| e.ok())
@@ -208,7 +212,7 @@ fn read_drm_cards(drm_dir: &Path) -> Vec<DrmCard> {
         })
         .collect();
     names.sort();
-    names
+    let cards = names
         .into_iter()
         .filter_map(|n| {
             let dev = drm_dir.join(&n).join("device");
@@ -219,7 +223,8 @@ fn read_drm_cards(drm_dir: &Path) -> Vec<DrmCard> {
                 gtt_total: read(&dev.join("mem_info_gtt_total")).and_then(|s| parse_u64(&s)),
             })
         })
-        .collect()
+        .collect();
+    Some(cards)
 }
 
 fn read_kfd_nodes(nodes_dir: &Path) -> Vec<KfdNode> {
@@ -238,16 +243,43 @@ fn read_kfd_nodes(nodes_dir: &Path) -> Vec<KfdNode> {
         .collect()
 }
 
-impl GpuBackend for LinuxBackend {
-    fn probe(&self, hints: &[AdapterHint]) -> Vec<GpuInfo> {
-        let cards = read_drm_cards(Path::new(DRM_DIR));
-        let kfd = read_kfd_nodes(Path::new(KFD_NODES_DIR));
-        let mut out = build_amd_gpus(&cards, &kfd, hints);
-        let has_nvidia = cards.iter().any(|c| c.vendor_id == PCI_VENDOR_NVIDIA);
-        if has_nvidia {
-            out.extend(nvidia_gpus(&cards, &nvml::query(nvml::NVML_LIB_LINUX)));
+/// The Linux reading from what the readers returned (pure, fixture-tested).
+/// Gaps: SysfsUnreadable when wgpu saw an adapter but the DRM folder could not
+/// be read; NvmlUnavailable when an NVIDIA card is present and NVML gave
+/// nothing (the row is then an honest Unknown). NVML is asked only when an
+/// NVIDIA card is present.
+fn linux_reading(
+    cards: Option<Vec<DrmCard>>,
+    kfd: &[KfdNode],
+    hints: &[AdapterHint],
+    query_nvml: impl FnOnce() -> Vec<nvml::NvmlDevice>,
+) -> BackendReading {
+    let mut gaps = Vec::new();
+    let cards = cards.unwrap_or_else(|| {
+        if !hints.is_empty() {
+            gaps.push(GpuReadingGap::SysfsUnreadable);
         }
-        out
+        Vec::new()
+    });
+    let mut gpus = build_amd_gpus(&cards, kfd, hints);
+    if cards.iter().any(|c| c.vendor_id == PCI_VENDOR_NVIDIA) {
+        let devices = query_nvml();
+        if devices.is_empty() {
+            gaps.push(GpuReadingGap::NvmlUnavailable);
+        }
+        gpus.extend(nvidia_gpus(&cards, &devices));
+    }
+    BackendReading { gpus, gaps }
+}
+
+impl GpuBackend for LinuxBackend {
+    fn probe(&self, hints: &[AdapterHint]) -> BackendReading {
+        linux_reading(
+            read_drm_cards(Path::new(DRM_DIR)),
+            &read_kfd_nodes(Path::new(KFD_NODES_DIR)),
+            hints,
+            || nvml::query(nvml::NVML_LIB_LINUX),
+        )
     }
 }
 
@@ -377,13 +409,69 @@ mod tests {
         assert_eq!(gpus[0].vram_mb, None);
     }
 
+    fn nvidia_card() -> DrmCard {
+        DrmCard {
+            vendor_id: 0x10de,
+            device_id: 0x2206,
+            vram_total: None,
+            gtt_total: None,
+        }
+    }
+
+    fn any_hint() -> AdapterHint {
+        AdapterHint {
+            vendor_id: 0x10de,
+            device_id: 0x2206,
+            name: "NVIDIA".into(),
+            is_integrated: false,
+        }
+    }
+
+    /// items.id=608/609 S1: an NVIDIA card with no NVML answer is a Partial
+    /// reading's gap, with the honest Unknown row.
+    #[test]
+    fn nvidia_without_nvml_reports_the_nvml_gap() {
+        let r = linux_reading(Some(vec![nvidia_card()]), &[], &[any_hint()], Vec::new);
+        assert_eq!(r.gaps, vec![GpuReadingGap::NvmlUnavailable]);
+        assert_eq!(r.gpus.len(), 1);
+        assert_eq!(r.gpus[0].usable_by_ollama, OllamaUsability::Unknown);
+    }
+
+    #[test]
+    fn an_amd_only_machine_is_read_with_no_gap_and_nvml_is_not_asked() {
+        let r = linux_reading(Some(cards()), &nodes(), &[], || {
+            panic!("NVML must not be asked without an NVIDIA card")
+        });
+        assert!(r.gaps.is_empty());
+        assert_eq!(r.gpus.len(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_drm_folder_is_a_gap_only_when_an_adapter_was_seen() {
+        let seen = linux_reading(None, &[], &[any_hint()], Vec::new);
+        assert_eq!(seen.gaps, vec![GpuReadingGap::SysfsUnreadable]);
+        assert!(seen.gpus.is_empty());
+        let none = linux_reading(None, &[], &[], Vec::new);
+        assert!(
+            none.gaps.is_empty(),
+            "no adapter and no folder: nothing was missed"
+        );
+    }
+
+    #[test]
+    fn a_missing_drm_folder_reads_as_none_not_as_no_card() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_drm_cards(&dir.path().join("absent")), None);
+        assert_eq!(read_drm_cards(dir.path()), Some(Vec::new()));
+    }
+
     /// Reads this machine's real sysfs. Run manually: on the dev AMD box it
     /// expects the 8 GiB gfx1032 dGPU to be Usable.
     #[test]
     #[ignore]
     fn live_probe_prints_this_machine() {
-        let gpus = LinuxBackend.probe(&[]);
-        eprintln!("{gpus:#?}");
-        assert!(!gpus.is_empty());
+        let reading = LinuxBackend.probe(&[]);
+        eprintln!("{reading:#?}");
+        assert!(!reading.gpus.is_empty());
     }
 }
