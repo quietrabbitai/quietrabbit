@@ -1,0 +1,3 @@
+# Waivers of the exploited-flaw rule (items.id=1037 decision 3). One per line:
+#   CVE | decisions.id=N | date added | date it expires (at most 14 days later)
+# Accepted only while no stable CEF build for the pin's platform has the fix.

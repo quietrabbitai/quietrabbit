@@ -32,3 +32,6 @@ file = cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.b
 sha1 = 8254a68ce46a6eff19c76ad964dcab5f5d50b02d
 sha256 = c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085
 chromium = 158.0.8127.108
+# When CEF built the archive (the CDN index's last_modified). The currency check
+# reads exploited-flaw entries from 30 days before it.
+built = 2026-12-03

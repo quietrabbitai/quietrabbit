@@ -1,0 +1,26 @@
+{
+ "CVE-2025-48543": {
+  "cveID": "CVE-2025-48543",
+  "vendorProject": "Android",
+  "product": "Runtime",
+  "vulnerabilityName": "Android Runtime Use-After-Free Vulnerability",
+  "shortDescription": "Android Runtime contains a use-after-free vulnerability potentially allowing a chrome sandbox escape leading to local privilege escalation.",
+  "dateAdded": "2025-09-04"
+ },
+ "CVE-2022-2294": {
+  "cveID": "CVE-2022-2294",
+  "vendorProject": "WebRTC",
+  "product": "WebRTC",
+  "vulnerabilityName": "WebRTC Heap Buffer Overflow Vulnerability",
+  "shortDescription": "WebRTC, an open-source project providing web browsers with real-time communication, contains a heap buffer overflow vulnerability that allows an attacker to perform shellcode execution. This vulnerability impacts web browsers using WebRTC including but not limited to Google Chrome.",
+  "dateAdded": "2022-08-25"
+ },
+ "CVE-2016-1646": {
+  "cveID": "CVE-2016-1646",
+  "vendorProject": "Google",
+  "product": "Chromium V8",
+  "vulnerabilityName": "Google Chromium V8 Out-of-Bounds Read Vulnerability",
+  "shortDescription": "Google Chromium V8 Engine contains an out-of-bounds read vulnerability that allows a remote attacker to cause a denial of service or possibly have another unspecified impact via crafted JavaScript code. This vulnerability could affect multiple web browsers that utilize Chromium, including, but not limited to, Google Chrome, Microsoft Edge, and Opera.",
+  "dateAdded": "2022-06-08"
+ }
+}
