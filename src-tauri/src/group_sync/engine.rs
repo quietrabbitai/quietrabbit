@@ -521,6 +521,17 @@ fn hex_to_key(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// items.id=1073: true when the admin closed this group (as this install's own
+/// group.db has it). A group with no roster, made before items.id=659, is open.
+pub(crate) async fn group_is_closed(
+    persona_id: &str,
+    group_id: &str,
+    key_hex: &str,
+) -> Result<bool, GroupSyncError> {
+    let mut conn = group_store::open_group_db(persona_id, group_id, key_hex).await?;
+    Ok(group_member_store::is_closed(&mut conn).await?)
+}
+
 pub(super) async fn load_signer(
     ctx: &GroupSyncCtx<'_>,
     persona_id: &str,
@@ -534,6 +545,9 @@ pub(super) async fn load_signer(
     if own_persona != persona_id {
         return Err(GroupSyncError::NoIdentity);
     }
+    // items.id=1073: every signed file goes through here, so a closed group
+    // signs nothing, whatever its rows say.
+    group_member_store::ensure_open(&mut conn).await?;
     let own = group_member_store::list_members(&mut conn)
         .await?
         .into_iter()
@@ -1215,6 +1229,12 @@ pub async fn pull_if_newer(
         }
     }
 
+    // items.id=1073: a closed group pulls nothing, files signed before the close
+    // included.
+    if group_is_closed(persona_id, group_id, key_hex).await? {
+        return Ok(PullSummary::default());
+    }
+
     let docs_dir = sync_documents_dir(&settings.folder_path, group_id);
     let mut summary = PullSummary::default();
 
@@ -1520,6 +1540,10 @@ pub async fn pull_permissions_if_newer(
     else {
         return Ok(PullSummary::default());
     };
+
+    if group_is_closed(persona_id, group_id, key_hex).await? {
+        return Ok(PullSummary::default());
+    }
 
     let perms_dir = sync_permissions_dir(&settings.folder_path, group_id);
     let mut summary = PullSummary::default();

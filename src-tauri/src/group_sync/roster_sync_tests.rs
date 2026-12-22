@@ -1117,3 +1117,242 @@ async fn a_failed_re_sign_is_done_on_a_later_sweep() {
     assert_eq!(sweep("alice").await.successors_published, 0);
     assert_eq!(pull("bob").await, 1);
 }
+
+// --- closing the group (items.id=1073) --------------------------------------------
+
+async fn alice_closes() {
+    use sqlx::Connection;
+    let mut c = group_store::open_group_db("alice", G, KEY_HEX)
+        .await
+        .unwrap();
+    group_member_store::close_roster(
+        &mut c,
+        G,
+        &signing_key_for(&CTX, G, "alice", 1),
+        "2026-12-21T00:00:00+00:00",
+    )
+    .await
+    .unwrap();
+    c.close().await.unwrap();
+}
+
+async fn is_closed_for(persona: &str) -> bool {
+    engine::group_is_closed(persona, G, KEY_HEX).await.unwrap()
+}
+
+/// T6. Bob sees the close and then applies nothing, though Carol, who has not
+/// seen it, pushed a document after it.
+#[tokio::test]
+async fn a_closed_group_pushes_and_pulls_nothing() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    sweep("bob").await;
+    sweep("carol").await;
+    alice_closes().await;
+    sweep("alice").await;
+
+    // Carol has not learned of the close: she writes and pushes as before.
+    let id = engine::create_and_push_document(&CTX, "carol", G, KEY_HEX, "carol", "Late", "v1")
+        .await
+        .unwrap();
+    assert!(folder_file(&env, "documents", &id).exists());
+
+    assert!(!is_closed_for("bob").await);
+    assert_eq!(pull("bob").await, 0);
+    assert!(
+        is_closed_for("bob").await,
+        "the pull learned the close first"
+    );
+    assert!(
+        held("bob", &id).await.is_none(),
+        "a file after the close is not applied"
+    );
+    assert_eq!(pull_manifests("bob").await, 0);
+    // Alice's own install pulls nothing either.
+    assert_eq!(pull("alice").await, 0);
+    assert!(held("alice", &id).await.is_none());
+}
+
+/// T7 and T14. The closed admin writes the closing roster again only when the
+/// folder's copy is missing or is another roster, and needs no signer to do it.
+#[tokio::test]
+async fn the_admin_writes_the_closing_roster_again_when_it_is_gone() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let before_close = std::fs::read(roster_path(env.folder(), G)).unwrap();
+    alice_closes().await;
+
+    let s = sweep("alice").await;
+    assert!(s.roster_published, "{s:?}");
+    let closing = std::fs::read(roster_path(env.folder(), G)).unwrap();
+    assert_ne!(closing, before_close);
+    // Not on every sweep.
+    assert_eq!(sweep("alice").await, MembersSummary::default());
+    assert_eq!(
+        std::fs::read(roster_path(env.folder(), G)).unwrap(),
+        closing
+    );
+
+    // The file is gone.
+    std::fs::remove_file(roster_path(env.folder(), G)).unwrap();
+    assert!(sweep("alice").await.roster_published);
+    let (r, _) = read_roster_file(&roster_path(env.folder(), G), KEY_HEX)
+        .await
+        .unwrap();
+    assert!(r.is_closing());
+    assert_eq!(sweep("alice").await, MembersSummary::default());
+
+    // It is replaced by the older roster.
+    std::fs::write(roster_path(env.folder(), G), &before_close).unwrap();
+    assert!(sweep("alice").await.roster_published);
+    let (r, _) = read_roster_file(&roster_path(env.folder(), G), KEY_HEX)
+        .await
+        .unwrap();
+    assert!(r.is_closing());
+    // A member does not write it.
+    sweep("bob").await;
+    assert!(is_closed_for("bob").await);
+    std::fs::remove_file(roster_path(env.folder(), G)).unwrap();
+    assert_eq!(sweep("bob").await, MembersSummary::default());
+    assert!(!roster_path(env.folder(), G).exists());
+}
+
+/// T8. An admin install restored from a backup, still open, learns the close
+/// from the folder.
+#[tokio::test]
+async fn a_restored_admin_install_learns_the_close_from_the_folder() {
+    let env = env().await;
+    admin_published_everything(&env).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let path = group_store::get_group_db_path("alice", G).unwrap();
+    let backup = env.shared.path().join("alice-backup.db");
+    std::fs::copy(&path, &backup).unwrap();
+    alice_closes().await;
+    sweep("alice").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for ext in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+    }
+    std::fs::copy(&backup, &path).unwrap();
+    assert!(!is_closed_for("alice").await, "restored: open again");
+
+    let s = sweep("alice").await;
+    assert!(s.roster_applied, "{s:?}");
+    assert!(is_closed_for("alice").await);
+}
+
+/// T14b. An invitee the admin never listed learns the close and writes no join
+/// statement after it.
+#[tokio::test]
+async fn an_unlisted_invitee_writes_no_join_statement_after_the_close() {
+    let env = env().await;
+    alice_closes().await;
+    sweep("alice").await;
+    let s = sweep("bob").await;
+    assert!(s.roster_applied && !s.join_published, "{s:?}");
+    assert!(is_closed_for("bob").await);
+    assert!(!join_path(env.folder(), G, &member_id_for("bob")).exists());
+    assert_eq!(
+        status_of(&members("bob").await, "bob"),
+        Some(MemberStatus::Removed)
+    );
+}
+
+fn is_closed_error(e: &engine::GroupSyncError) -> bool {
+    use crate::persistence::group_store::GroupStoreError;
+    matches!(
+        e,
+        engine::GroupSyncError::Store(GroupStoreError::Closed)
+            | engine::GroupSyncError::Members(MemberStoreError::Closed)
+    )
+}
+
+/// T9, T10 and T16. A closed group refuses every write, at the store and at the
+/// engine, on the admin's install and a member's, and its local copy stays
+/// readable.
+#[tokio::test]
+async fn writers_refuse_on_a_closed_group_and_the_local_copy_stays_readable() {
+    use crate::persistence::group_store::GroupStoreError;
+    let env = env().await;
+    admin_published_everything(&env).await;
+    let id = alice_pushes_a_document().await;
+    assert_eq!(pull("bob").await, 1);
+    assert_eq!(pull_manifests("bob").await, 1);
+    alice_closes().await;
+    sweep("alice").await;
+    assert_eq!(pull("bob").await, 0);
+    assert!(is_closed_for("bob").await);
+    let file_before = std::fs::read(folder_file(&env, "documents", &id)).unwrap();
+
+    for persona in ["alice", "bob"] {
+        // The engine's writers.
+        let e = engine::create_and_push_document(&CTX, persona, G, KEY_HEX, persona, "New", "v1")
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} create: {e:?}");
+        let e = engine::update_and_push_document(&CTX, persona, G, KEY_HEX, &id, "v2")
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} update: {e:?}");
+        let e = engine::grant_and_push_permission(&CTX, persona, G, KEY_HEX, &id, "carol", "write")
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} grant: {e:?}");
+        let e = engine::revoke_and_push_permission(&CTX, persona, G, KEY_HEX, &id, "bob")
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} revoke: {e:?}");
+        let e =
+            engine::transfer_and_push_owner(&CTX, persona, G, KEY_HEX, &id, &member_id_for("bob"))
+                .await
+                .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} transfer: {e:?}");
+        let e = engine::claim_document_as_admin(&CTX, persona, G, KEY_HEX, &id)
+            .await
+            .unwrap_err();
+        assert!(is_closed_error(&e), "{persona} claim: {e:?}");
+
+        // The store's writers, with no engine in front.
+        assert!(matches!(
+            group_store::create_document(persona, G, KEY_HEX, persona, "N", "c").await,
+            Err(GroupStoreError::Closed)
+        ));
+        assert!(matches!(
+            group_store::update_document(persona, G, KEY_HEX, &id, "x").await,
+            Err(GroupStoreError::Closed)
+        ));
+        assert!(matches!(
+            group_store::grant_permission(persona, G, KEY_HEX, &id, "carol", "write").await,
+            Err(GroupStoreError::Closed)
+        ));
+        assert!(matches!(
+            group_store::revoke_permission(persona, G, KEY_HEX, &id, "bob").await,
+            Err(GroupStoreError::Closed)
+        ));
+        assert!(matches!(
+            group_store::checkout_document(persona, G, KEY_HEX, &id).await,
+            Err(GroupStoreError::Closed)
+        ));
+    }
+    // Nothing was written to the folder.
+    engine::republish_owned_documents(&CTX, "alice", G, KEY_HEX)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(folder_file(&env, "documents", &id)).unwrap(),
+        file_before
+    );
+
+    // The local copy reads, for the admin and for the member.
+    for persona in ["alice", "bob"] {
+        let doc = group_store::get_document(persona, G, KEY_HEX, &id)
+            .await
+            .unwrap();
+        assert_eq!(doc.content, "v1");
+        assert!(group_store::list_documents(persona, G, KEY_HEX)
+            .await
+            .unwrap()
+            .iter()
+            .any(|d| d.id == id));
+    }
+}

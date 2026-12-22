@@ -92,6 +92,23 @@ pub enum GroupStoreError {
     /// under one of the two keys (auth::key_rotation_io::rekey_db_file).
     #[error("Re-keying the group database failed: {0}")]
     Rekey(#[from] crate::auth::key_rotation_io::RekeyError),
+    /// items.id=1073: the admin closed the group, so its local copy is read
+    /// only. PROVISIONAL text (S4), to be confirmed by Chat-BRAND.
+    #[error("This group is closed, so it can't be changed.")]
+    Closed,
+}
+
+/// items.id=1073: every write to a group's documents or permissions starts
+/// here. A closed group refuses it; a group with no roster (made before
+/// items.id=659) is open. Reads do not call it, so the local copy stays readable.
+async fn ensure_open_conn(conn: &mut SqliteConnection) -> Result<(), GroupStoreError> {
+    use crate::persistence::group_member_store::{ensure_open, MemberStoreError};
+    match ensure_open(conn).await {
+        Ok(()) => Ok(()),
+        Err(MemberStoreError::Closed) => Err(GroupStoreError::Closed),
+        Err(MemberStoreError::Database(e)) => Err(GroupStoreError::Database(e)),
+        Err(e) => Err(GroupStoreError::Validation(e.to_string())),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +376,7 @@ async fn create_document_conn(
     title: &str,
     content: &str,
 ) -> Result<String, GroupStoreError> {
+    ensure_open_conn(conn).await?;
     // A member of a signed group names its documents by its own member id, so
     // the id says who created it (items.id=659 step 5). A group.db with no
     // member identity (made before items.id=659) keeps a plain random id and
@@ -536,6 +554,7 @@ async fn update_document_conn(
     persona_id: &str,
     content: &str,
 ) -> Result<(), GroupStoreError> {
+    ensure_open_conn(conn).await?;
     require_write_access_conn(conn, document_id, persona_id).await?;
 
     let now = crate::providers::utils::now();
@@ -587,6 +606,7 @@ async fn apply_synced_document_conn(
     conn: &mut SqliteConnection,
     doc: &SyncedDocumentFields<'_>,
 ) -> Result<(), GroupStoreError> {
+    ensure_open_conn(conn).await?;
     sqlx::query(
         "INSERT INTO documents
             (id, title, content_ref, owner_persona_id, created_at, updated_at,
@@ -752,6 +772,7 @@ pub(crate) async fn transfer_document_owner(
     new_owner_id: &str,
 ) -> Result<(), GroupStoreError> {
     let mut conn = open_group_db(persona_id, group_id, key_hex).await?;
+    ensure_open_conn(&mut conn).await?;
     require_owner_conn(&mut conn, document_id, persona_id).await?;
     let now = crate::providers::utils::now();
     sqlx::query("DELETE FROM document_permissions WHERE document_id = ? AND persona_id = ?")
@@ -781,6 +802,7 @@ pub(crate) async fn claim_document_owner(
     document_id: &str,
 ) -> Result<(), GroupStoreError> {
     let mut conn = open_group_db(persona_id, group_id, key_hex).await?;
+    ensure_open_conn(&mut conn).await?;
     let now = crate::providers::utils::now();
     sqlx::query("DELETE FROM document_permissions WHERE document_id = ? AND persona_id = ?")
         .bind(document_id)
@@ -805,6 +827,7 @@ async fn apply_synced_permissions_conn(
     grants: &[PermissionGrant],
     manifest_version: u64,
 ) -> Result<(), GroupStoreError> {
+    ensure_open_conn(conn).await?;
     // SAVEPOINT: the delete-then-insert full replace below is a logical
     // unit -- a delete that succeeds followed by an insert that fails would
     // leave this persona's local grant set for `document_id` truncated
@@ -928,6 +951,7 @@ async fn grant_permission_conn(
     grantee_persona_id: &str,
     tier: &str,
 ) -> Result<(), GroupStoreError> {
+    ensure_open_conn(conn).await?;
     if !VALID_TIERS.contains(&tier) {
         return Err(GroupStoreError::Validation(format!(
             "Invalid tier '{tier}'. Must be one of: {}",
@@ -994,6 +1018,7 @@ async fn revoke_permission_conn(
     acting_persona_id: &str,
     grantee_persona_id: &str,
 ) -> Result<(), GroupStoreError> {
+    ensure_open_conn(conn).await?;
     require_owner_conn(conn, document_id, acting_persona_id).await?;
 
     sqlx::query("DELETE FROM document_permissions WHERE document_id = ? AND persona_id = ?")
@@ -1030,6 +1055,7 @@ async fn checkout_document_conn(
     document_id: &str,
     persona_id: &str,
 ) -> Result<(), GroupStoreError> {
+    ensure_open_conn(conn).await?;
     // Owner-or-write bar: a read_only holder can't usefully hold an edit
     // lock (they can't call update_document regardless), and letting them
     // claim one anyway could strand real editors without any way to know
@@ -1090,6 +1116,7 @@ async fn force_unlock_document_conn(
     document_id: &str,
     persona_id: &str,
 ) -> Result<(), GroupStoreError> {
+    ensure_open_conn(conn).await?;
     // Same owner-or-write bar as checkout -- a read_only holder can't
     // manipulate a lock they were never eligible to hold in the first
     // place.

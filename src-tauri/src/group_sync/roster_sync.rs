@@ -429,6 +429,88 @@ async fn sync_successors(
     Ok(pinned_other)
 }
 
+// --- a closed group (items.id=1073) ---------------------------------------------
+
+/// The sweep of a closed group. A member does nothing. The admin's install
+/// writes the closing roster to the folder again when the folder's copy is
+/// missing or is not the one it holds (someone with write access to the folder
+/// may have removed or replaced it), and only then, never on every sweep. It
+/// needs no signer: the roster and signature are already signed. It writes only
+/// what verifies against the pinned admin key.
+async fn closed_sweep(
+    conn: &mut sqlx::SqliteConnection,
+    group_id: &str,
+    key_hex: &str,
+    roster_file: &std::path::Path,
+    mut summary: MembersSummary,
+) -> Result<MembersSummary, GroupSyncError> {
+    if !group_member_store::is_admin_self(conn).await? {
+        return Ok(summary);
+    }
+    let held = group_member_store::current_roster(conn, group_id)
+        .await?
+        .ok_or(GroupSyncError::NoIdentity)?;
+    let state = group_member_store::roster_state(conn)
+        .await?
+        .ok_or(GroupSyncError::NoIdentity)?;
+    let in_folder = matches!(
+        read_roster_file(roster_file, key_hex).await,
+        Ok((r, sig)) if r.generation == held.generation && sig == state.signature
+    );
+    if in_folder {
+        return Ok(summary);
+    }
+    // A roster whose rows no longer rebuild the signed bytes is not written.
+    let Some(admin_key) =
+        group_member_store::pinned_key(conn, &state.admin_member_id, state.admin_epoch).await?
+    else {
+        return Ok(summary);
+    };
+    if group_signing::verify_roster(&held, &state.signature, &admin_key).is_err() {
+        return Ok(summary);
+    }
+    write_roster_file(roster_file, key_hex, &held, &state.signature).await?;
+    summary.roster_published = true;
+    Ok(summary)
+}
+
+/// Read the folder's roster, and when it is a CLOSING roster newer than the one
+/// held, apply it (verified against the pinned admin key as every roster is).
+/// True when the group is closed afterwards.
+async fn learn_close(
+    conn: &mut sqlx::SqliteConnection,
+    group_id: &str,
+    key_hex: &str,
+    roster_file: &std::path::Path,
+    summary: &mut MembersSummary,
+) -> Result<bool, GroupSyncError> {
+    let Ok((roster, sig)) = read_roster_file(roster_file, key_hex).await else {
+        return Ok(false);
+    };
+    if !roster.is_closing() {
+        return Ok(false);
+    }
+    match group_member_store::apply_roster(
+        conn,
+        group_id,
+        &roster,
+        &sig,
+        &crate::providers::utils::now(),
+    )
+    .await
+    {
+        Ok(RosterOutcome::Applied) => summary.roster_applied = true,
+        Ok(RosterOutcome::NotNewer) => {}
+        Err(e) => {
+            warn_once(
+                format!("roster/{}/{}", roster_file.display(), roster.generation),
+                &format!("group_sync: roster {} refused: {e}", roster_file.display()),
+            );
+        }
+    }
+    Ok(group_member_store::is_closed(conn).await?)
+}
+
 // --- the sweep -----------------------------------------------------------------
 
 /// One members sweep for one Persona and group: apply the admin's roster (a
@@ -458,6 +540,19 @@ pub async fn sync_members(
     }
     let roster_file = roster_path(&folder, group_id);
     let is_admin = group_member_store::is_admin_self(&mut conn).await?;
+
+    // items.id=1073: a closed group syncs nothing and needs no signer. This
+    // comes before the successors, the signer and the join statement.
+    if group_member_store::is_closed(&mut conn).await? {
+        return closed_sweep(&mut conn, group_id, key_hex, &roster_file, summary).await;
+    }
+
+    // items.id=1073: an admin install whose own roster is behind the folder's
+    // (a restored backup) learns the close from the folder. Only a CLOSING
+    // roster is taken this way: the admin writes every other roster itself.
+    if is_admin && learn_close(&mut conn, group_id, key_hex, &roster_file, &mut summary).await? {
+        return closed_sweep(&mut conn, group_id, key_hex, &roster_file, summary).await;
+    }
 
     // Key successors first, for everyone: a roster signed at a new admin epoch
     // only verifies once that epoch's key is pinned from its statement.
@@ -589,6 +684,8 @@ pub async fn sync_members(
             {
                 Ok(RosterOutcome::Applied) => summary.roster_applied = true,
                 Ok(RosterOutcome::NotNewer) => {}
+                // A close that was applied by an earlier step of this sweep.
+                Err(crate::persistence::group_member_store::MemberStoreError::Closed) => {}
                 Err(e) => {
                     warn_once(
                         format!("roster/{}/{}", roster_file.display(), roster.generation),
@@ -604,6 +701,11 @@ pub async fn sync_members(
                 &format!("group_sync: roster {} not read: {e}", roster_file.display()),
             );
         }
+    }
+
+    // items.id=1073: the roster just applied closed the group: no join statement.
+    if group_member_store::is_closed(&mut conn).await? {
+        return Ok(summary);
     }
 
     // Tell the admin who this member is, until the roster lists it.

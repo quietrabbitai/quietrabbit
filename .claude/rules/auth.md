@@ -139,7 +139,9 @@ the registry, mark the row applied. Which key group.db is under is found by open
   Tests that only need a shared.db invitation row use send_invitation_for_test.
 - remove_group_member takes `acting_persona_id` (checked with require_persona_of);
   group_membership::authorize_departure: "left" only for oneself, "removed" only by the admin, never of oneself.
-  The admin's own "left" is refused while others remain (items.id=1071); `rekey_group` is admin only.
+  The admin's own "left" is refused while others remain (items.id=1071); `rekey_group` is admin only. A CLOSED group
+  (items.id=1073, group-sync.md) refuses both with `GroupClosed`, and so does every signed write, an invitation and a
+  rotation; an admin who is alone withdraws her unanswered invitations when she leaves.
 - NOT built, must land before items.id=407 or any release build: step 5 (join statements, roster and member
   sync paths) and step 6 (the after_sharing_key_rotation successor statement, pass `&run.old_dek`). Until
   then a late joiner's leave is refused by the roster checks that need step 5, and no screen reaches these commands.
@@ -189,5 +191,8 @@ the registry, mark the row applied. Which key group.db is under is found by open
   account, after promotion and before `finish_rotation`, on the fresh and the resume path (items.id=1070 M2). A key so
   replaced signs no new rotation, document, manifest or roster (group-sync.md, items.id=1070 H1). The admin's
   own change re-signs the roster at the new admin epoch. See group-sync.md.
+- Closing a group (items.id=1073): `Roster::is_closing` lets a removed signer entry verify only when EVERY entry is
+  removed; the closed state is derived from the admin's row at the stored admin epoch (`group_member_store::is_closed`),
+  and `apply_roster` checks it before anything else. See group-sync.md.
 - Step 8 (items.id=659): list_group_members and set_group_member_verified (auth/group_member_view.rs). Fingerprint
   check is display only and local. See group-sync.md.

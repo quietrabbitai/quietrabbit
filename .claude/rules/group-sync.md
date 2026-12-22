@@ -153,8 +153,8 @@ others only after it does. Two statements that conflict are never merged.
 - **Re-key** (`rekey_group`, command of the same name, admin only, no screen yet): a new key to every remaining member,
   the admin included. On the wire it is `removed` with no departing member, so nothing is marked.
 - **The admin's departure** is refused while other accepted members remain (`AdminCannotLeave`, text provisional until
-  Chat-BRAND confirms), and a received admin `left` is refused. An admin alone may leave. Closing a group is
-  items.id=1073.
+  Chat-BRAND confirms), and a received admin `left` is refused. An admin alone may leave. The way to end a group for
+  the others is closing it (next section).
 
 Limits, stated not fixed:
 - A member that missed a generation AND the admin's data-key change in the same gap holds the admin's rotation as an
@@ -163,7 +163,58 @@ Limits, stated not fixed:
 - Nobody tells the admin a member is behind.
 - An invitation sent while a rotation is queued carries the old generation, and its invitee is not a recipient.
 - A refused, held or rollback row is retried every poll. There is no rejected status.
-- An admin may leave with an invitation unanswered (items.id=1073).
+- An admin who is alone withdraws the invitations nobody answered when she leaves (items.id=1073, below), so nobody
+  can join a group with no admin. The count of "others" is still accepted members only.
+
+### Closing the group (items.id=1073, decisions.id=1005 point 4)
+
+The admin ends a group for everyone with one signed statement: a final roster at the next generation in which EVERY
+entry, the admin's own included, is removed (`group_member_store::close_roster`, `Roster::is_closing`). No new key, no
+SQL, and the signed bytes are the ones every roster has. `group_signing::admin_entry` accepts a removed signer entry
+ONLY in a closing roster; an open roster with a removed admin entry is still refused.
+
+- **Closed is derived** (`group_member_store::is_closed`, `pub(crate)`): the admin's own row AT THE STORED ADMIN EPOCH is
+  removed. An ordinary roster may mark a REPLACED admin epoch removed, which is not a close. The app must NOT infer
+  "closed" from the admin's entry in `list_group_members`; the authoritative flag and the `close_group` command land
+  together in the items.id=407 UI batch (ipc.rs and bindings.ts are not touched by this item). A group with no roster
+  (made before items.id=659) is open.
+- **GATE-CRITICAL, `apply_roster`:** the closed refusal comes FIRST, before the generation test and the admin-epoch floor,
+  so a "newer" roster never reopens a group. items.id=659 step 10's two attach points sit after those checks: they
+  may override only the per-entry key mismatch and the skipped new epoch for a known member, never the closed
+  refusal, the generation test, the floor, the superseded check or "a removed member made active again".
+- **A closing roster marks EVERY active row removed** (`mark_all_removed`), listed or not: an invitee the admin never
+  listed has an active row on its own install. Rows with no key (invited) stay invited (the CHECK in group_003.sql).
+  A closing roster is not a valid invitation snapshot (`verify_snapshot` needs an active admin entry).
+- **What refuses on a closed group:** `apply_roster`, `apply_join`, `apply_successor` (so `record_own_successor`),
+  `mark_departed`, `mark_invited`, `re_sign_roster`, a second close; every write in group_store (`ensure_open_conn`:
+  create, update, grant, revoke, checkout, force unlock, owner transfer and claim, and applying a synced document or
+  manifest; READS stay, so the local copy stays readable and the group key row is kept); `load_signer` (so every signed
+  file); `remove_member` and `rekey_group` (`GroupClosed`); `send_invitation`. `pull_if_newer` and
+  `pull_permissions_if_newer` stop after the members step. A rotation queued before the close is not applied, stays
+  pending and is said once (`apply_pending_rotations`).
+- **`sync_members` on a closed group** comes before the successors and the signer, and needs no signer. The admin's
+  install writes the stored closing roster again ONLY when the folder's copy is missing or is another roster (not
+  every sweep), and only if it verifies. A member writes nothing and no join statement. An admin install that is behind
+  the folder (a restored backup) applies a CLOSING roster from the folder (`learn_close`), nothing else.
+- **Files in flight (D2):** files signed before the close and not yet applied are never applied by an install that has
+  seen it, and nothing deletes them: the folder is the members' storage.
+- **Withdrawing invitations (D6)** (`group_invitations::withdraw_open_invitations`): every pending invitation of the group
+  becomes `declined` (the table's CHECK has no other status; `responded_at` stays NULL, so a withdrawn one is told from
+  a decline), and the admin's `invited:` row is taken back. Run when an admin who is alone leaves. Closing runs it
+  before signing once the `close_group` function lands with items.id=407; today `close_roster` is built and tested, the
+  composition (withdraw, close, write the roster) is not.
+
+Limits, stated not fixed:
+- RESIDUAL (decisions.id=1005 point 4, ruled by Jason): a stolen admin key of an epoch a receiver still pins (the
+  successor statement withheld from the folder by the same attacker) can sign a close that receiver accepts, and the
+  close is permanent there. There is NO reopen path; the remedy is a new group. The same key can already sign removals.
+- The close reaches other Personas only through the roster file in the sync folder (no rotation envelope carries it), so
+  a group with no folder configured never propagates it, and an install that never reads the folder keeps syncing alone.
+  Whoever can write the folder can hide the roster; the admin's install writes it again when it notices.
+- An install without this item refuses the closing roster (its admin entry is removed) and keeps syncing alone.
+- A rotation row queued for a closed group stays pending forever (said once).
+- A close is not applied by the unanswered invitation's own install: an invitee who accepts after it pins the open
+  snapshot and reads the closed state at its first sync (reproduced in a test).
 
 ### A replaced key signs nothing new (items.id=1070 H1, decisions.id=1005 point 1)
 
