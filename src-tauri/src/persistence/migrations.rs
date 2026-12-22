@@ -1360,7 +1360,8 @@ pub async fn schema_version_exists(db_path: &Path, key_hex: Option<&str>) -> boo
 /// An entry is for the file that passed, not for its path: a file renamed or
 /// moved into its place (restored from a backup, say) is a new file and is
 /// checked again (items.id=1028). A file overwritten IN PLACE (cp onto it,
-/// a write through the same inode) keeps its device, inode and creation time,
+/// a write through the same file) keeps its file_identity (device and inode, or
+/// volume and file ID, and creation time),
 /// so it is not checked again until the next start (items.id=1047, R29-1);
 /// overwriting a database the running app holds open is unsafe anyway, and
 /// the app's own restore clears these entries (forget_migrated_files_of_user).
@@ -1427,8 +1428,8 @@ fn record_integrity_result(path: &Path, ok: bool) {
 
 /// Efficiency 1 Fix A: files this process has already migrated, with the identity
 /// of the file and the key it was migrated under. migrate_db_file skips a file whose
-/// entry still matches: same path, same file on disk (device and inode, and creation
-/// time where the platform has one), same prefix and same key. Never persisted, so a
+/// entry still matches: same path, same file on disk (file_identity), same prefix
+/// and same key. Never persisted, so a
 /// new process migrates (and checks) every file once. A file whose identity cannot be
 /// read is never recorded, so it is always migrated.
 ///
@@ -1448,8 +1449,8 @@ struct MigratedFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileIdentity {
-    #[cfg(unix)]
-    dev_ino: (u64, u64),
+    /// Device and inode on unix; volume serial number and file ID on Windows.
+    id: (u64, u128),
     created: Option<std::time::SystemTime>,
 }
 
@@ -1457,23 +1458,53 @@ fn migrated_files() -> &'static std::sync::Mutex<HashMap<PathBuf, MigratedFile>>
     MIGRATED_FILES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// The identity of the file at `path`, or None when it cannot be read (or the
-/// platform gives neither an inode nor a creation time).
+/// The identity of the file at `path`, or None when it cannot be read: such a file
+/// is never skipped. The creation time alone is not enough (items.id=700): NTFS can
+/// give a file renamed into a deleted one's name that file's creation time.
 fn file_identity(path: &Path) -> Option<FileIdentity> {
     let meta = std::fs::metadata(path).ok()?;
-    let created = meta.created().ok();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(FileIdentity {
-            dev_ino: (meta.dev(), meta.ino()),
-            created,
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        created.map(|c| FileIdentity { created: Some(c) })
-    }
+    Some(FileIdentity {
+        id: file_id(path, &meta)?,
+        created: meta.created().ok(),
+    })
+}
+
+#[cfg(unix)]
+fn file_id(_path: &Path, meta: &std::fs::Metadata) -> Option<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino().into()))
+}
+
+/// None where the file system has no file ID to give.
+#[cfg(windows)]
+fn file_id(path: &Path, _meta: &std::fs::Metadata) -> Option<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    // No access right is asked for: reading the identity needs none, so it cannot
+    // collide with how another handle shares the file.
+    let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+    // SAFETY: FILE_ID_INFO is integers only, so all zeroes is a valid value.
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the whole call, and the buffer is the one
+    // FILE_ID_INFO the information class FileIdInfo writes, with its size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    (ok != 0).then(|| {
+        (
+            info.VolumeSerialNumber,
+            u128::from_le_bytes(info.FileId.Identifier),
+        )
+    })
 }
 
 fn migrated_entry(path: &Path, prefix: &str, key_hex: Option<&str>) -> Option<MigratedFile> {
@@ -5864,6 +5895,19 @@ mod tests {
         // Once it passes, it is skipped like any other checked file.
         record_integrity_result(&fake_path, true);
         assert_eq!(integrity_check_decision(Some(&fake_path), 0), None);
+    }
+
+    #[test]
+    fn a_file_identity_tells_two_files_apart_and_outlives_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.db"), dir.path().join("two.db"));
+        std::fs::write(&one, b"first").unwrap();
+        std::fs::write(&two, b"second").unwrap();
+        let before = file_identity(&one).unwrap();
+        // By the ID alone, whatever the creation times are.
+        assert_ne!(before.id, file_identity(&two).unwrap().id);
+        std::fs::write(&one, b"rewritten in place").unwrap();
+        assert_eq!(file_identity(&one).unwrap(), before);
     }
 
     #[test]

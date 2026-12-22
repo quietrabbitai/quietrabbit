@@ -80,7 +80,7 @@ Order: check, key, cipher_compatibility, journal_mode.
 
 ## Migrating once per process (Efficiency 1 Fix A)
 - migrate_db_file skips a file this process already migrated: same path, same file on disk (device
-  and inode, creation time) and same key (a SHA-256 of the key hex, never the key). A skipped open
+  and inode on unix, volume serial and file ID on Windows, plus creation time; items.id=700) and same key (a SHA-256 of the key hex, never the key). A skipped open
   takes no migration lock, writes nothing and replays no v1 schema. A file that failed its integrity
   check is never skipped. So a table dropped behind the app's back is not recreated until the next
   process start: a test that edits a migrated file calls forget_migrated_for_test first.
