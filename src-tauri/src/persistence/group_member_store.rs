@@ -67,6 +67,10 @@ pub enum MemberStoreError {
     OutOfRange(&'static str),
     #[error("Not applied: {0}")]
     Refused(&'static str),
+    /// items.id=1073: the admin closed the group. PROVISIONAL text (S4), to be
+    /// confirmed by Chat-BRAND.
+    #[error("This group is closed, so it can't be changed.")]
+    Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +405,38 @@ pub async fn is_active(
     Ok(n > 0)
 }
 
+/// True when the admin closed this group (items.id=1073, decisions.id=1005
+/// point 4). DERIVED, never stored: the admin's own row at the STORED admin
+/// epoch is removed. Nothing else sets that row. mark_departed refuses the
+/// admin, record_departure never marks it, and a roster that is not closing
+/// cannot name its signer removed (group_signing::admin_entry). A removed row at
+/// an OLDER admin epoch, which an ordinary roster may mark, does not count. A
+/// group with no roster (made before items.id=659) is open.
+///
+/// GATE-CRITICAL: this is the one test every writer and receiver asks. The
+/// result is for the Rust side only. The app does not infer "closed" from a
+/// removed admin entry in `list_group_members`.
+pub(crate) async fn is_closed(conn: &mut SqliteConnection) -> Result<bool, MemberStoreError> {
+    let closed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_members m
+                          JOIN group_roster_state s
+                            ON m.member_id = s.admin_member_id AND m.key_epoch = s.admin_epoch
+                         WHERE m.is_admin = 1 AND m.status = 'removed')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(closed)
+}
+
+/// Refuse with `Closed` when the group is closed.
+pub(crate) async fn ensure_open(conn: &mut SqliteConnection) -> Result<(), MemberStoreError> {
+    if is_closed(conn).await? {
+        Err(MemberStoreError::Closed)
+    } else {
+        Ok(())
+    }
+}
+
 /// The roster state, if a roster has been seeded or pinned.
 pub async fn roster_state(
     conn: &mut SqliteConnection,
@@ -542,6 +578,7 @@ pub async fn mark_invited(
     invitation_id: &str,
     now: &str,
 ) -> Result<(), MemberStoreError> {
+    ensure_open(conn).await?;
     let open: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM group_members
          WHERE local_persona_id = ? AND status IN ('invited', 'active')",
@@ -718,9 +755,59 @@ pub async fn re_sign_roster(
             "only the group admin signs the roster",
         ));
     }
+    ensure_open(conn).await?;
     let mut tx = conn.begin().await?;
     resign_roster(&mut tx, group_id, admin_key).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Close the group (items.id=1073): the admin signs one final roster at the
+/// next generation in which every entry, its own included, is removed. That
+/// roster is the closed flag. Nothing is deleted: the group key and the
+/// documents stay, so the local copy stays readable. Rows with no key (an
+/// invited member) stay as they are: a removed row needs a key (the CHECK in
+/// group_003.sql), and the caller withdraws the invitations first. Admin only,
+/// once. Returns the roster and its signature, for the caller to publish.
+pub async fn close_roster(
+    conn: &mut SqliteConnection,
+    group_id: &str,
+    admin_key: &SigningKey,
+    now: &str,
+) -> Result<(Roster, [u8; 64]), MemberStoreError> {
+    if !is_admin_self(conn).await? {
+        return Err(MemberStoreError::Refused(
+            "only the group admin closes the group",
+        ));
+    }
+    ensure_open(conn).await?;
+    let state = roster_state(conn).await?.ok_or(MemberStoreError::NoAdmin)?;
+    let mut tx = conn.begin().await?;
+    mark_all_removed(&mut tx, state.generation + 1, now).await?;
+    let signed = resign_roster(&mut tx, group_id, admin_key).await?;
+    tx.commit().await?;
+    Ok(signed)
+}
+
+/// Mark every active row removed, `removed_at` and the generation set only the
+/// first time. Used by a closing roster, on the admin's own install and on a
+/// receiver's: the roster may not list a member that receiver holds (an
+/// invitee the admin never listed).
+async fn mark_all_removed(
+    tx: &mut SqliteConnection,
+    generation: u64,
+    now: &str,
+) -> Result<(), MemberStoreError> {
+    sqlx::query(
+        "UPDATE group_members
+         SET status = 'removed', removed_at = COALESCE(removed_at, ?),
+             removed_at_generation = COALESCE(removed_at_generation, ?)
+         WHERE status = 'active'",
+    )
+    .bind(now)
+    .bind(to_i64(generation, "generation")?)
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
@@ -774,6 +861,7 @@ pub async fn apply_join(
             "only the group admin applies a join",
         ));
     }
+    ensure_open(conn).await?;
     if stmt.group_id != group_id {
         return Err(MemberStoreError::WrongGroup);
     }
@@ -841,6 +929,7 @@ pub async fn mark_departed(
     if member_id == state.admin_member_id {
         return Err(MemberStoreError::Refused("the admin is not removed"));
     }
+    ensure_open(conn).await?;
     let mut tx = conn.begin().await?;
     let at_generation = state.generation + u64::from(admin_key.is_some());
     let changed = sqlx::query(
@@ -897,6 +986,12 @@ pub async fn apply_roster(
     let state = roster_state(conn).await?.ok_or(MemberStoreError::NoAdmin)?;
     if roster.group_id != group_id {
         return Err(MemberStoreError::WrongGroup);
+    }
+    // items.id=1073: a closed group applies nothing, a "newer" roster included,
+    // so nothing reopens it. THIS CHECK COMES BEFORE THE GENERATION TEST and
+    // before every exception items.id=659 step 10 adds below.
+    if is_closed(conn).await? {
+        return Err(MemberStoreError::Closed);
     }
     if roster.generation <= state.generation {
         return Ok(RosterOutcome::NotNewer);
@@ -1028,6 +1123,11 @@ pub async fn apply_roster(
             }
         }
     }
+    // items.id=1073: a closing roster ends every membership this install holds,
+    // listed or not (an invitee the admin never listed has an active row here).
+    if roster.is_closing() {
+        mark_all_removed(&mut tx, roster.generation, now).await?;
+    }
     sqlx::query(
         "UPDATE group_roster_state SET generation = ?, admin_epoch = ?, signature = ? WHERE id = 1",
     )
@@ -1078,6 +1178,7 @@ pub async fn apply_successor(
     if stmt.group_id != group_id {
         return Err(MemberStoreError::WrongGroup);
     }
+    ensure_open(conn).await?;
     if !is_member_id(&stmt.member_id) {
         return Err(MemberStoreError::NotAMemberId);
     }
@@ -1940,5 +2041,320 @@ mod tests {
         apply_roster(&mut c, "g1", &next, &sig, NOW).await.unwrap();
         assert!(pinned_signer(&mut c, CAROL, 1).await.unwrap().is_some());
         assert!(pinned_signer(&mut c, CAROL, 2).await.unwrap().is_some());
+    }
+
+    // --- items.id=1073: closing the group -----------------------------------
+
+    /// The admin's closing roster at the next generation, built by hand from what
+    /// `db` holds, signed with `signer`.
+    async fn closing_from(
+        db: &mut SqliteConnection,
+        admin_epoch: u64,
+        signer: &SigningKey,
+    ) -> (Roster, [u8; 64]) {
+        let mut r = current_roster(db, "g1").await.unwrap().unwrap();
+        r.generation += 1;
+        r.admin_epoch = admin_epoch;
+        for e in &mut r.entries {
+            e.status = RosterStatus::Removed;
+        }
+        let sig = group_signing::sign_roster(&r, signer).unwrap();
+        (r, sig)
+    }
+
+    /// T2. Bob applies Alice's close: the group is closed there, the admin's row
+    /// is removed and the generation moved.
+    #[tokio::test]
+    async fn a_closing_roster_closes_the_group() {
+        let (mut a, mut b) = admin_and_bob().await;
+        assert!(!is_closed(&mut a).await.unwrap());
+        assert!(!is_closed(&mut b).await.unwrap());
+        let (roster, sig) = close_roster(&mut a, "g1", &key("alice", 1), NOW)
+            .await
+            .unwrap();
+        assert!(roster.is_closing() && roster.generation == 2);
+        assert!(is_closed(&mut a).await.unwrap(), "the admin's own install");
+        assert_eq!(
+            apply_roster(&mut b, "g1", &roster, &sig, NOW)
+                .await
+                .unwrap(),
+            RosterOutcome::Applied
+        );
+        assert!(is_closed(&mut b).await.unwrap());
+        assert_eq!(roster_state(&mut b).await.unwrap().unwrap().generation, 2);
+        let alice = list_members(&mut b)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.member_id == ALICE)
+            .unwrap();
+        assert_eq!(alice.status, MemberStatus::Removed);
+        assert!(alice.removed_at.is_some());
+    }
+
+    /// T2b. An ordinary roster may mark a REPLACED admin epoch removed. That is
+    /// not a close: only the admin's row at the stored epoch counts.
+    #[tokio::test]
+    async fn an_old_admin_epoch_marked_removed_by_an_open_roster_is_not_a_close() {
+        let (mut a, mut b) = admin_and_bob().await;
+        record_own_successor(
+            &mut a,
+            "g1",
+            ALICE,
+            1,
+            &key("alice", 1),
+            2,
+            &key("alice", 2),
+            NOW,
+        )
+        .await
+        .unwrap();
+        for st in list_successors(&mut a, "g1").await.unwrap() {
+            apply_successor(&mut b, "g1", &st.statement, &st.signature, NOW)
+                .await
+                .unwrap();
+        }
+        // Alice's roster at her new epoch, naming her old epoch removed.
+        let mut next = current_roster(&mut a, "g1").await.unwrap().unwrap();
+        next.generation += 1;
+        for e in &mut next.entries {
+            if e.member_id == ALICE && e.key_epoch == 1 {
+                e.status = RosterStatus::Removed;
+            }
+        }
+        assert!(!next.is_closing());
+        let sig = group_signing::sign_roster(&next, &key("alice", 2)).unwrap();
+        assert_eq!(
+            apply_roster(&mut b, "g1", &next, &sig, NOW).await.unwrap(),
+            RosterOutcome::Applied
+        );
+        let epoch1 = list_members(&mut b)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.member_id == ALICE && m.key_epoch == 1)
+            .unwrap();
+        assert_eq!(epoch1.status, MemberStatus::Removed);
+        assert!(!is_closed(&mut b).await.unwrap());
+    }
+
+    /// T13. Bob holds himself active, and the admin never listed him: the close
+    /// still ends his membership here.
+    #[tokio::test]
+    async fn a_closing_roster_removes_a_member_it_does_not_list() {
+        let (mut a, mut b) = admin_and_bob().await;
+        let (roster, sig) = close_roster(&mut a, "g1", &key("alice", 1), NOW)
+            .await
+            .unwrap();
+        assert!(!roster.entries.iter().any(|e| e.member_id == BOB));
+        apply_roster(&mut b, "g1", &roster, &sig, NOW)
+            .await
+            .unwrap();
+        let bob = list_members(&mut b)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.member_id == BOB)
+            .unwrap();
+        assert_eq!(bob.status, MemberStatus::Removed);
+        assert!(bob.removed_at.is_some() && bob.removed_at_generation == Some(2));
+    }
+
+    /// T3. After the close nothing applies: a newer honest roster, a successor,
+    /// a join, an invitation, a departure.
+    #[tokio::test]
+    async fn nothing_applies_after_the_close() {
+        let (mut a, mut b) = admin_and_bob().await;
+        let (roster, sig) = close_roster(&mut a, "g1", &key("alice", 1), NOW)
+            .await
+            .unwrap();
+        apply_roster(&mut b, "g1", &roster, &sig, NOW)
+            .await
+            .unwrap();
+
+        // A newer roster that lists Alice active again, signed by her key.
+        for db in [&mut a, &mut b] {
+            let mut again = current_roster(db, "g1").await.unwrap().unwrap();
+            again.generation += 5;
+            for e in &mut again.entries {
+                e.status = RosterStatus::Active;
+            }
+            let sig = group_signing::sign_roster(&again, &key("alice", 1)).unwrap();
+            let out = apply_roster(db, "g1", &again, &sig, NOW).await;
+            assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+        }
+        // The roster it already holds, again: the closed refusal, not a replay.
+        let out = apply_roster(&mut b, "g1", &roster, &sig, NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+
+        // A successor statement of Bob's.
+        let st = successor_of_bob(&key("bob", 2));
+        let st_sig = group_signing::sign_successor(&st, &key("bob", 1)).unwrap();
+        let out = apply_successor(&mut b, "g1", &st, &st_sig, NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+
+        // The admin's own: a join, an invitation, a departure, a re-sign, a close.
+        let join = group_signing::JoinStatement {
+            group_id: "g1".into(),
+            invitation_id: "inv-9".into(),
+            member_id: CAROL.into(),
+            key_epoch: 1,
+            public_key: key("carol", 1).verifying_key().to_bytes(),
+        };
+        let join_sig = group_signing::sign_join(&join, &key("carol", 1)).unwrap();
+        let out = apply_join(&mut a, "g1", &join, &join_sig, &key("alice", 1)).await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+        let out = mark_invited(&mut a, "carol", ALICE, "inv-9", NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+        let out = mark_departed(&mut a, "g1", BOB, NOW, Some(&key("alice", 1))).await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+        let out = re_sign_roster(&mut a, "g1", &key("alice", 1)).await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+        let out = close_roster(&mut a, "g1", &key("alice", 1), NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+        let out = record_own_successor(
+            &mut a,
+            "g1",
+            ALICE,
+            1,
+            &key("alice", 1),
+            2,
+            &key("alice", 2),
+            NOW,
+        )
+        .await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+    }
+
+    /// T4. Before it has seen the close, an install that is sent the roster it
+    /// already holds again gets NotNewer, and a lower one too.
+    #[tokio::test]
+    async fn a_replayed_pre_close_roster_is_not_newer() {
+        let (a, mut b) = admin_and_bob().await;
+        drop(a);
+        let held = current_roster(&mut b, "g1").await.unwrap().unwrap();
+        let held_sig = roster_state(&mut b).await.unwrap().unwrap().signature;
+        assert_eq!(
+            apply_roster(&mut b, "g1", &held, &held_sig, NOW)
+                .await
+                .unwrap(),
+            RosterOutcome::NotNewer
+        );
+        let mut lower = held.clone();
+        lower.generation = 0;
+        let sig = group_signing::sign_roster(&lower, &key("alice", 1)).unwrap();
+        assert_eq!(
+            apply_roster(&mut b, "g1", &lower, &sig, NOW).await.unwrap(),
+            RosterOutcome::NotNewer
+        );
+    }
+
+    /// T5. A close signed by a key Bob does not pin, or by Alice's replaced
+    /// epoch, closes nothing.
+    #[tokio::test]
+    async fn a_forged_close_is_refused() {
+        let (mut a, mut b) = admin_and_bob().await;
+        // 1. Carries Alice's real key, signed by someone else.
+        let (roster, _) = closing_from(&mut b, 1, &key("alice", 1)).await;
+        let forged = group_signing_forge(&roster, &key("eve", 1));
+        let out = apply_roster(&mut b, "g1", &roster, &forged, NOW).await;
+        assert!(
+            matches!(
+                out,
+                Err(MemberStoreError::Signing(SigningError::BadSignature))
+            ),
+            "{out:?}"
+        );
+        // 2. Signed by Alice's epoch 1 after her statement for epoch 2 reached Bob.
+        record_own_successor(
+            &mut a,
+            "g1",
+            ALICE,
+            1,
+            &key("alice", 1),
+            2,
+            &key("alice", 2),
+            NOW,
+        )
+        .await
+        .unwrap();
+        for st in list_successors(&mut a, "g1").await.unwrap() {
+            apply_successor(&mut b, "g1", &st.statement, &st.signature, NOW)
+                .await
+                .unwrap();
+        }
+        assert_eq!(roster_state(&mut b).await.unwrap().unwrap().admin_epoch, 1);
+        let (roster, sig) = closing_from(&mut b, 1, &key("alice", 1)).await;
+        let out = apply_roster(&mut b, "g1", &roster, &sig, NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Refused(_))), "{out:?}");
+        assert!(!is_closed(&mut b).await.unwrap());
+    }
+
+    /// Only the admin closes, and only once.
+    #[tokio::test]
+    async fn only_the_admin_closes_the_group_and_only_once() {
+        let (mut a, mut b) = admin_and_bob().await;
+        let out = close_roster(&mut b, "g1", &key("bob", 1), NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Refused(_))), "{out:?}");
+        assert!(!is_closed(&mut b).await.unwrap());
+        close_roster(&mut a, "g1", &key("alice", 1), NOW)
+            .await
+            .unwrap();
+        let out = close_roster(&mut a, "g1", &key("alice", 1), NOW).await;
+        assert!(matches!(out, Err(MemberStoreError::Closed)), "{out:?}");
+        // The admin alone: a group of one closes the same way.
+        let mut solo = conn().await;
+        seed_creator(&mut solo, "g1", "alice", ALICE, 1, &key("alice", 1), NOW)
+            .await
+            .unwrap();
+        let (roster, sig) = close_roster(&mut solo, "g1", &key("alice", 1), NOW)
+            .await
+            .unwrap();
+        group_signing::verify_roster(&roster, &sig, &key("alice", 1).verifying_key().to_bytes())
+            .unwrap();
+        assert!(is_closed(&mut solo).await.unwrap());
+    }
+
+    /// T17. A group made before items.id=659 has no roster and is open: the
+    /// writers' check does not close it.
+    #[tokio::test]
+    async fn a_group_with_no_roster_is_open() {
+        let mut c = conn().await;
+        assert!(roster_state(&mut c).await.unwrap().is_none());
+        assert!(!is_closed(&mut c).await.unwrap());
+        ensure_open(&mut c).await.unwrap();
+    }
+
+    /// T18. A closing roster is not a snapshot an invitation can carry.
+    #[tokio::test]
+    async fn a_closing_roster_is_refused_as_an_invitation_snapshot() {
+        let (mut a, _) = admin_and_bob().await;
+        let (roster, sig) = close_roster(&mut a, "g1", &key("alice", 1), NOW)
+            .await
+            .unwrap();
+        let out = verify_snapshot("g1", &roster, &sig);
+        assert!(
+            matches!(out, Err(MemberStoreError::NoAdminInSnapshot)),
+            "{out:?}"
+        );
+        let mut fresh = conn().await;
+        let out = pin_snapshot(
+            &mut fresh,
+            "g1",
+            &roster,
+            &sig,
+            "bob",
+            BOB,
+            1,
+            &key("bob", 1).verifying_key().to_bytes(),
+            "inv-1",
+            NOW,
+        )
+        .await;
+        assert!(
+            matches!(out, Err(MemberStoreError::NoAdminInSnapshot)),
+            "{out:?}"
+        );
+        assert!(roster_state(&mut fresh).await.unwrap().is_none());
     }
 }
