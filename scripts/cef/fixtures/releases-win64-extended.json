@@ -1,0 +1,931 @@
+{
+ "releases": [
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.101/releases/1783445886",
+   "version": "150.0.7871.101",
+   "serving": {
+    "startTime": "2026-07-07T17:38:06.878944Z",
+    "endTime": "2026-07-08T22:03:33.016571Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.101/releases/1783548213",
+   "version": "150.0.7871.101",
+   "serving": {
+    "startTime": "2026-07-08T22:03:33.016571Z",
+    "endTime": "2026-07-08T22:28:08.587529Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.101/releases/1783549688",
+   "version": "150.0.7871.101",
+   "serving": {
+    "startTime": "2026-07-08T22:28:08.587529Z",
+    "endTime": "2026-07-13T20:34:47.476167Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.115/releases/1783549688",
+   "version": "150.0.7871.115",
+   "serving": {
+    "startTime": "2026-07-08T22:28:08.587529Z",
+    "endTime": "2026-07-13T20:34:47.476167Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.115/releases/1783974887",
+   "version": "150.0.7871.115",
+   "serving": {
+    "startTime": "2026-07-13T20:34:47.476167Z",
+    "endTime": "2026-07-14T16:22:11.905588Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.115/releases/1784046131",
+   "version": "150.0.7871.115",
+   "serving": {
+    "startTime": "2026-07-14T16:22:11.905588Z",
+    "endTime": "2026-07-16T20:25:43.786301Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.125/releases/1784046131",
+   "version": "150.0.7871.125",
+   "serving": {
+    "startTime": "2026-07-14T16:22:11.905588Z",
+    "endTime": "2026-07-16T20:25:43.786301Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.125/releases/1784233543",
+   "version": "150.0.7871.125",
+   "serving": {
+    "startTime": "2026-07-16T20:25:43.786301Z",
+    "endTime": "2026-07-16T20:53:58.390478Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.125/releases/1784235238",
+   "version": "150.0.7871.125",
+   "serving": {
+    "startTime": "2026-07-16T20:53:58.390478Z",
+    "endTime": "2026-07-20T21:08:52.209198Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.129/releases/1784235238",
+   "version": "150.0.7871.129",
+   "serving": {
+    "startTime": "2026-07-16T20:53:58.390478Z",
+    "endTime": "2026-07-20T21:08:52.209198Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.129/releases/1784581732",
+   "version": "150.0.7871.129",
+   "serving": {
+    "startTime": "2026-07-20T21:08:52.209198Z",
+    "endTime": "2026-07-21T20:42:41.457947Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.129/releases/1784666561",
+   "version": "150.0.7871.129",
+   "serving": {
+    "startTime": "2026-07-21T20:42:41.457947Z",
+    "endTime": "2026-07-23T19:14:54.889063Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.182/releases/1784666561",
+   "version": "150.0.7871.182",
+   "serving": {
+    "startTime": "2026-07-21T20:42:41.457947Z",
+    "endTime": "2026-07-23T19:14:54.889063Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.182/releases/1784834094",
+   "version": "150.0.7871.182",
+   "serving": {
+    "startTime": "2026-07-23T19:14:54.889063Z",
+    "endTime": "2026-07-23T20:23:18.393196Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.182/releases/1784838198",
+   "version": "150.0.7871.182",
+   "serving": {
+    "startTime": "2026-07-23T20:23:18.393196Z",
+    "endTime": "2026-07-27T20:42:13.284233Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.187/releases/1784838198",
+   "version": "150.0.7871.187",
+   "serving": {
+    "startTime": "2026-07-23T20:23:18.393196Z",
+    "endTime": "2026-07-27T20:42:13.284233Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.187/releases/1785184933",
+   "version": "150.0.7871.187",
+   "serving": {
+    "startTime": "2026-07-27T20:42:13.284233Z",
+    "endTime": "2026-07-28T20:20:24.781336Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.187/releases/1785270024",
+   "version": "150.0.7871.187",
+   "serving": {
+    "startTime": "2026-07-28T20:20:24.781336Z",
+    "endTime": "2026-08-03T22:52:00Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.212/releases/1785270024",
+   "version": "150.0.7871.212",
+   "serving": {
+    "startTime": "2026-07-28T20:20:24.781336Z",
+    "endTime": "2026-08-03T22:52:00Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.212/releases/1785797520",
+   "version": "150.0.7871.212",
+   "serving": {
+    "startTime": "2026-08-03T22:52:00Z",
+    "endTime": "2026-08-06T16:08:37.807758Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.212/releases/1786032517",
+   "version": "150.0.7871.212",
+   "serving": {
+    "startTime": "2026-08-06T16:08:37.807758Z",
+    "endTime": "2026-08-11T20:55:15.701008Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.224/releases/1786032517",
+   "version": "150.0.7871.224",
+   "serving": {
+    "startTime": "2026-08-06T16:08:37.807758Z",
+    "endTime": "2026-08-11T20:55:15.701008Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.224/releases/1786481715",
+   "version": "150.0.7871.224",
+   "serving": {
+    "startTime": "2026-08-11T20:55:15.701008Z",
+    "endTime": "2026-08-11T21:24:38.807707Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.224/releases/1786483478",
+   "version": "150.0.7871.224",
+   "serving": {
+    "startTime": "2026-08-11T21:24:38.807707Z",
+    "endTime": "2026-08-13T21:47:34.441148Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.230/releases/1786483478",
+   "version": "150.0.7871.230",
+   "serving": {
+    "startTime": "2026-08-11T21:24:38.807707Z",
+    "endTime": "2026-08-13T21:47:34.441148Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.230/releases/1786657654",
+   "version": "150.0.7871.230",
+   "serving": {
+    "startTime": "2026-08-13T21:47:34.441148Z",
+    "endTime": "2026-08-18T19:16:51.183472Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.230/releases/1787080611",
+   "version": "150.0.7871.230",
+   "serving": {
+    "startTime": "2026-08-18T19:16:51.183472Z",
+    "endTime": "2026-08-20T18:31:17.146750Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.250/releases/1787080611",
+   "version": "150.0.7871.250",
+   "serving": {
+    "startTime": "2026-08-18T19:16:51.183472Z",
+    "endTime": "2026-08-20T18:31:17.146750Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.250/releases/1787250677",
+   "version": "150.0.7871.250",
+   "serving": {
+    "startTime": "2026-08-20T18:31:17.146750Z",
+    "endTime": "2026-08-25T18:32:49.171046Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.250/releases/1787682769",
+   "version": "150.0.7871.250",
+   "serving": {
+    "startTime": "2026-08-25T18:32:49.171046Z",
+    "endTime": "2026-08-27T19:24:31.361707Z"
+   },
+   "fraction": 0.9
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/150.0.7871.250/releases/1787858671",
+   "version": "150.0.7871.250",
+   "serving": {
+    "startTime": "2026-08-27T19:24:31.361707Z",
+    "endTime": "2026-08-31T19:59:51.834040Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.65/releases/1787858671",
+   "version": "152.0.7977.65",
+   "serving": {
+    "startTime": "2026-08-27T19:24:31.361707Z",
+    "endTime": "2026-08-31T19:59:51.834040Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.65/releases/1788206391",
+   "version": "152.0.7977.65",
+   "serving": {
+    "startTime": "2026-08-31T19:59:51.834040Z",
+    "endTime": "2026-09-01T20:50:55.230246Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.65/releases/1788295855",
+   "version": "152.0.7977.65",
+   "serving": {
+    "startTime": "2026-09-01T20:50:55.230246Z",
+    "endTime": "2026-09-03T18:28:34.384969Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.76/releases/1788295855",
+   "version": "152.0.7977.76",
+   "serving": {
+    "startTime": "2026-09-01T20:50:55.230246Z",
+    "endTime": "2026-09-03T18:28:34.384969Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.76/releases/1788460114",
+   "version": "152.0.7977.76",
+   "serving": {
+    "startTime": "2026-09-03T18:28:34.384969Z",
+    "endTime": "2026-09-03T18:49:05.300284Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.76/releases/1788461345",
+   "version": "152.0.7977.76",
+   "serving": {
+    "startTime": "2026-09-03T18:49:05.300284Z",
+    "endTime": "2026-09-08T18:50:04.577186Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.83/releases/1788461345",
+   "version": "152.0.7977.83",
+   "serving": {
+    "startTime": "2026-09-03T18:49:05.300284Z",
+    "endTime": "2026-09-08T18:50:04.577186Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.83/releases/1788893404",
+   "version": "152.0.7977.83",
+   "serving": {
+    "startTime": "2026-09-08T18:50:04.577186Z",
+    "endTime": "2026-09-09T16:52:48.382770Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.120/releases/1788972768",
+   "version": "152.0.7977.120",
+   "serving": {
+    "startTime": "2026-09-09T16:52:48.382770Z",
+    "endTime": "2026-09-14T21:38:46.939745Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.83/releases/1788972768",
+   "version": "152.0.7977.83",
+   "serving": {
+    "startTime": "2026-09-09T16:52:48.382770Z",
+    "endTime": "2026-09-14T21:38:46.939745Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.120/releases/1789421926",
+   "version": "152.0.7977.120",
+   "serving": {
+    "startTime": "2026-09-14T21:38:46.939745Z",
+    "endTime": "2026-09-15T20:20:28.947877Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.120/releases/1789503628",
+   "version": "152.0.7977.120",
+   "serving": {
+    "startTime": "2026-09-15T20:20:28.947877Z",
+    "endTime": "2026-09-17T18:41:00.199782Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.130/releases/1789503628",
+   "version": "152.0.7977.130",
+   "serving": {
+    "startTime": "2026-09-15T20:20:28.947877Z",
+    "endTime": "2026-09-17T18:41:00.199782Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.130/releases/1789670460",
+   "version": "152.0.7977.130",
+   "serving": {
+    "startTime": "2026-09-17T18:41:00.199782Z",
+    "endTime": "2026-09-17T18:52:53.275723Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.130/releases/1789671173",
+   "version": "152.0.7977.130",
+   "serving": {
+    "startTime": "2026-09-17T18:52:53.275723Z",
+    "endTime": "2026-09-21T20:13:55.188508Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.134/releases/1789671173",
+   "version": "152.0.7977.134",
+   "serving": {
+    "startTime": "2026-09-17T18:52:53.275723Z",
+    "endTime": "2026-09-21T20:13:55.188508Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.134/releases/1790021635",
+   "version": "152.0.7977.134",
+   "serving": {
+    "startTime": "2026-09-21T20:13:55.188508Z",
+    "endTime": "2026-09-22T18:09:56.766034Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.134/releases/1790100596",
+   "version": "152.0.7977.134",
+   "serving": {
+    "startTime": "2026-09-22T18:09:56.766034Z",
+    "endTime": "2026-09-24T20:51:56.351540Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.140/releases/1790100596",
+   "version": "152.0.7977.140",
+   "serving": {
+    "startTime": "2026-09-22T18:09:56.766034Z",
+    "endTime": "2026-09-24T20:51:56.351540Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.140/releases/1790283116",
+   "version": "152.0.7977.140",
+   "serving": {
+    "startTime": "2026-09-24T20:51:56.351540Z",
+    "endTime": "2026-09-29T18:30:46.612479Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.140/releases/1790706646",
+   "version": "152.0.7977.140",
+   "serving": {
+    "startTime": "2026-09-29T18:30:46.612479Z",
+    "endTime": "2026-10-01T20:36:17.910984Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.149/releases/1790706646",
+   "version": "152.0.7977.149",
+   "serving": {
+    "startTime": "2026-09-29T18:30:46.612479Z",
+    "endTime": "2026-10-01T20:36:17.910984Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.149/releases/1790886977",
+   "version": "152.0.7977.149",
+   "serving": {
+    "startTime": "2026-10-01T20:36:17.910984Z",
+    "endTime": "2026-10-02T16:29:36.467168Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.149/releases/1790958576",
+   "version": "152.0.7977.149",
+   "serving": {
+    "startTime": "2026-10-02T16:29:36.467168Z",
+    "endTime": "2026-10-05T18:25:55.259309Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.152/releases/1790958576",
+   "version": "152.0.7977.152",
+   "serving": {
+    "startTime": "2026-10-02T16:29:36.467168Z",
+    "endTime": "2026-10-05T18:25:55.259309Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.152/releases/1791224755",
+   "version": "152.0.7977.152",
+   "serving": {
+    "startTime": "2026-10-05T18:25:55.259309Z",
+    "endTime": "2026-10-06T17:06:59.521833Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.152/releases/1791306419",
+   "version": "152.0.7977.152",
+   "serving": {
+    "startTime": "2026-10-06T17:06:59.521833Z",
+    "endTime": "2026-10-12T21:46:12.797607Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.158/releases/1791306419",
+   "version": "152.0.7977.158",
+   "serving": {
+    "startTime": "2026-10-06T17:06:59.521833Z",
+    "endTime": "2026-10-12T21:46:12.797607Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.158/releases/1791841572",
+   "version": "152.0.7977.158",
+   "serving": {
+    "startTime": "2026-10-12T21:46:12.797607Z",
+    "endTime": "2026-10-13T20:35:38.341299Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.158/releases/1791923738",
+   "version": "152.0.7977.158",
+   "serving": {
+    "startTime": "2026-10-13T20:35:38.341299Z",
+    "endTime": "2026-10-15T20:23:09.737190Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.167/releases/1791923738",
+   "version": "152.0.7977.167",
+   "serving": {
+    "startTime": "2026-10-13T20:35:38.341299Z",
+    "endTime": "2026-10-15T20:23:09.737190Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.167/releases/1792095789",
+   "version": "152.0.7977.167",
+   "serving": {
+    "startTime": "2026-10-15T20:23:09.737190Z",
+    "endTime": "2026-10-15T21:19:14.875486Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.167/releases/1792099154",
+   "version": "152.0.7977.167",
+   "serving": {
+    "startTime": "2026-10-15T21:19:14.875486Z",
+    "endTime": "2026-10-19T21:16:32.198523Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.169/releases/1792099154",
+   "version": "152.0.7977.169",
+   "serving": {
+    "startTime": "2026-10-15T21:19:14.875486Z",
+    "endTime": "2026-10-19T21:16:32.198523Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.169/releases/1792444592",
+   "version": "152.0.7977.169",
+   "serving": {
+    "startTime": "2026-10-19T21:16:32.198523Z",
+    "endTime": "2026-10-20T19:56:54.652014Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.169/releases/1792526214",
+   "version": "152.0.7977.169",
+   "serving": {
+    "startTime": "2026-10-20T19:56:54.652014Z",
+    "endTime": "2026-10-22T20:16:37.163276Z"
+   },
+   "fraction": 0.9
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/152.0.7977.169/releases/1792700197",
+   "version": "152.0.7977.169",
+   "serving": {
+    "startTime": "2026-10-22T20:16:37.163276Z",
+    "endTime": "2026-10-26T19:31:15.711480Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.48/releases/1792700197",
+   "version": "156.0.8078.48",
+   "serving": {
+    "startTime": "2026-10-22T20:16:37.163276Z",
+    "endTime": "2026-10-26T19:31:15.711480Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.48/releases/1793043075",
+   "version": "156.0.8078.48",
+   "serving": {
+    "startTime": "2026-10-26T19:31:15.711480Z",
+    "endTime": "2026-10-27T20:23:50.012958Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.48/releases/1793132630",
+   "version": "156.0.8078.48",
+   "serving": {
+    "startTime": "2026-10-27T20:23:50.012958Z",
+    "endTime": "2026-10-29T20:43:24.613702Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.74/releases/1793132630",
+   "version": "156.0.8078.74",
+   "serving": {
+    "startTime": "2026-10-27T20:23:50.012958Z",
+    "endTime": "2026-10-29T20:43:24.613702Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.74/releases/1793306604",
+   "version": "156.0.8078.74",
+   "serving": {
+    "startTime": "2026-10-29T20:43:24.613702Z",
+    "endTime": "2026-10-29T21:25:50.434994Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.74/releases/1793309150",
+   "version": "156.0.8078.74",
+   "serving": {
+    "startTime": "2026-10-29T21:25:50.434994Z",
+    "endTime": "2026-11-02T22:20:43.821347Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.80/releases/1793309150",
+   "version": "156.0.8078.80",
+   "serving": {
+    "startTime": "2026-10-29T21:25:50.434994Z",
+    "endTime": "2026-11-02T22:20:43.821347Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.80/releases/1793658043",
+   "version": "156.0.8078.80",
+   "serving": {
+    "startTime": "2026-11-02T22:20:43.821347Z",
+    "endTime": "2026-11-03T18:43:18.258215Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.80/releases/1793731398",
+   "version": "156.0.8078.80",
+   "serving": {
+    "startTime": "2026-11-03T18:43:18.258215Z",
+    "endTime": "2026-11-05T22:01:10.099707Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.88/releases/1793731398",
+   "version": "156.0.8078.88",
+   "serving": {
+    "startTime": "2026-11-03T18:43:18.258215Z",
+    "endTime": "2026-11-05T22:01:10.099707Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.88/releases/1793916070",
+   "version": "156.0.8078.88",
+   "serving": {
+    "startTime": "2026-11-05T22:01:10.099707Z",
+    "endTime": "2026-11-09T20:38:13.281782Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.88/releases/1794256693",
+   "version": "156.0.8078.88",
+   "serving": {
+    "startTime": "2026-11-09T20:38:13.281782Z",
+    "endTime": "2026-11-11T19:31:34.446260Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.96/releases/1794256693",
+   "version": "156.0.8078.96",
+   "serving": {
+    "startTime": "2026-11-09T20:38:13.281782Z",
+    "endTime": "2026-11-11T19:31:34.446260Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.96/releases/1794425494",
+   "version": "156.0.8078.96",
+   "serving": {
+    "startTime": "2026-11-11T19:31:34.446260Z",
+    "endTime": "2026-11-11T19:52:40.634683Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.100/releases/1794426760",
+   "version": "156.0.8078.100",
+   "serving": {
+    "startTime": "2026-11-11T19:52:40.634683Z",
+    "endTime": "2026-11-16T21:09:03.836652Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.96/releases/1794426760",
+   "version": "156.0.8078.96",
+   "serving": {
+    "startTime": "2026-11-11T19:52:40.634683Z",
+    "endTime": "2026-11-16T21:09:03.836652Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.100/releases/1794863343",
+   "version": "156.0.8078.100",
+   "serving": {
+    "startTime": "2026-11-16T21:09:03.836652Z",
+    "endTime": "2026-11-17T16:43:16.270762Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.100/releases/1794933796",
+   "version": "156.0.8078.100",
+   "serving": {
+    "startTime": "2026-11-17T16:43:16.270762Z",
+    "endTime": "2026-11-19T20:04:46.514362Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.108/releases/1794933796",
+   "version": "156.0.8078.108",
+   "serving": {
+    "startTime": "2026-11-17T16:43:16.270762Z",
+    "endTime": "2026-11-19T20:04:46.514362Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.108/releases/1795118686",
+   "version": "156.0.8078.108",
+   "serving": {
+    "startTime": "2026-11-19T20:04:46.514362Z",
+    "endTime": "2026-11-23T20:46:41.956637Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.108/releases/1795466801",
+   "version": "156.0.8078.108",
+   "serving": {
+    "startTime": "2026-11-23T20:46:41.956637Z",
+    "endTime": "2026-12-01T19:08:52.888255Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.114/releases/1795466801",
+   "version": "156.0.8078.114",
+   "serving": {
+    "startTime": "2026-11-23T20:46:41.956637Z",
+    "endTime": "2026-12-01T19:08:52.888255Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.114/releases/1796152132",
+   "version": "156.0.8078.114",
+   "serving": {
+    "startTime": "2026-12-01T19:08:52.888255Z",
+    "endTime": "2026-12-01T19:43:18.797724Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.114/releases/1796154198",
+   "version": "156.0.8078.114",
+   "serving": {
+    "startTime": "2026-12-01T19:43:18.797724Z",
+    "endTime": "2026-12-03T19:20:51.981654Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.129/releases/1796154198",
+   "version": "156.0.8078.129",
+   "serving": {
+    "startTime": "2026-12-01T19:43:18.797724Z",
+    "endTime": "2026-12-03T19:20:51.981654Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.129/releases/1796325651",
+   "version": "156.0.8078.129",
+   "serving": {
+    "startTime": "2026-12-03T19:20:51.981654Z",
+    "endTime": "2026-12-08T19:47:08.534664Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.129/releases/1796759228",
+   "version": "156.0.8078.129",
+   "serving": {
+    "startTime": "2026-12-08T19:47:08.534664Z",
+    "endTime": "2026-12-10T20:01:34.850555Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.149/releases/1796759228",
+   "version": "156.0.8078.149",
+   "serving": {
+    "startTime": "2026-12-08T19:47:08.534664Z",
+    "endTime": "2026-12-10T20:01:34.850555Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.149/releases/1796932894",
+   "version": "156.0.8078.149",
+   "serving": {
+    "startTime": "2026-12-10T20:01:34.850555Z",
+    "endTime": "2026-12-15T21:45:48.587540Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.149/releases/1797371148",
+   "version": "156.0.8078.149",
+   "serving": {
+    "startTime": "2026-12-15T21:45:48.587540Z",
+    "endTime": "2026-12-17T18:32:15.278474Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.157/releases/1797371148",
+   "version": "156.0.8078.157",
+   "serving": {
+    "startTime": "2026-12-15T21:45:48.587540Z",
+    "endTime": "2026-12-17T18:32:15.278474Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.157/releases/1797532335",
+   "version": "156.0.8078.157",
+   "serving": {
+    "startTime": "2026-12-17T18:32:15.278474Z",
+    "endTime": "2026-12-17T19:39:04.915206Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.157/releases/1797536344",
+   "version": "156.0.8078.157",
+   "serving": {
+    "startTime": "2026-12-17T19:39:04.915206Z",
+    "endTime": "2026-12-21T18:42:35.560018Z"
+   },
+   "fraction": 0.75
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.159/releases/1797536344",
+   "version": "156.0.8078.159",
+   "serving": {
+    "startTime": "2026-12-17T19:39:04.915206Z",
+    "endTime": "2026-12-21T18:42:35.560018Z"
+   },
+   "fraction": 0.25
+  },
+  {
+   "name": "chrome/platforms/win64/channels/extended/versions/156.0.8078.159/releases/1797878555",
+   "version": "156.0.8078.159",
+   "serving": {
+    "startTime": "2026-12-21T18:42:35.560018Z"
+   },
+   "fraction": 1
+  }
+ ],
+ "nextPageToken": ""
+}

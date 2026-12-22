@@ -1,0 +1,4 @@
+# A Chromium flaw whose CVE record names no fixed version (items.id=1037).
+# One per line: CVE | fixed version a.b.c.d | https source URL | date added
+# Chat-PM reviews every line in its verdict. check_chromium_currency.py warns once
+# the CVE record names a version: remove the line then.

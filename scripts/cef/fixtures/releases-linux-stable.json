@@ -1,0 +1,112 @@
+{
+ "releases": [
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/156.0.8078.47/releases/1792526230",
+   "version": "156.0.8078.47",
+   "serving": {
+    "startTime": "2026-10-20T19:57:10.889791Z",
+    "endTime": "2026-10-27T20:23:56.401913Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/156.0.8078.73/releases/1793132636",
+   "version": "156.0.8078.73",
+   "serving": {
+    "startTime": "2026-10-27T20:23:56.401913Z",
+    "endTime": "2026-10-29T21:26:00.079161Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/156.0.8078.79/releases/1793309160",
+   "version": "156.0.8078.79",
+   "serving": {
+    "startTime": "2026-10-29T21:26:00.079161Z",
+    "endTime": "2026-11-03T21:11:56.227067Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/157.0.8103.38/releases/1793740316",
+   "version": "157.0.8103.38",
+   "serving": {
+    "startTime": "2026-11-03T21:11:56.227067Z",
+    "endTime": "2026-11-09T20:47:51.287144Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/157.0.8103.50/releases/1794257271",
+   "version": "157.0.8103.50",
+   "serving": {
+    "startTime": "2026-11-09T20:47:51.287144Z",
+    "endTime": "2026-11-11T21:45:02.774509Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/157.0.8103.78/releases/1794433502",
+   "version": "157.0.8103.78",
+   "serving": {
+    "startTime": "2026-11-11T21:45:02.774509Z",
+    "endTime": "2026-11-17T18:56:40.005685Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/158.0.8127.36/releases/1794941800",
+   "version": "158.0.8127.36",
+   "serving": {
+    "startTime": "2026-11-17T18:56:40.005685Z",
+    "endTime": "2026-11-23T20:45:37.426203Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/158.0.8127.88/releases/1795466737",
+   "version": "158.0.8127.88",
+   "serving": {
+    "startTime": "2026-11-23T20:45:37.426203Z",
+    "endTime": "2026-12-01T19:42:46.722360Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/158.0.8127.107/releases/1796154166",
+   "version": "158.0.8127.107",
+   "serving": {
+    "startTime": "2026-12-01T19:42:46.722360Z",
+    "endTime": "2026-12-08T19:47:09.111927Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/159.0.8154.58/releases/1796759229",
+   "version": "159.0.8154.58",
+   "serving": {
+    "startTime": "2026-12-08T19:47:09.111927Z",
+    "endTime": "2026-12-15T21:45:15.040166Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/159.0.8154.107/releases/1797371115",
+   "version": "159.0.8154.107",
+   "serving": {
+    "startTime": "2026-12-15T21:45:15.040166Z",
+    "endTime": "2026-12-17T19:37:34.705021Z"
+   },
+   "fraction": 1
+  },
+  {
+   "name": "chrome/platforms/linux/channels/stable/versions/159.0.8154.112/releases/1797536254",
+   "version": "159.0.8154.112",
+   "serving": {
+    "startTime": "2026-12-17T19:37:34.705021Z"
+   },
+   "fraction": 1
+  }
+ ],
+ "nextPageToken": ""
+}

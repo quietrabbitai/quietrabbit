@@ -1,0 +1,41 @@
+{
+ "linux64": {
+  "versions": [
+   {
+    "cef_version": "160.1.0+g2ac1e63+chromium-160.0.8195.19",
+    "channel": "beta",
+    "chromium_version": "160.0.8195.19"
+   },
+   {
+    "cef_version": "156.0.35+gee5e2fa+chromium-156.0.8078.149",
+    "channel": "stable",
+    "chromium_version": "156.0.8078.149"
+   },
+   {
+    "cef_version": "156.0.34+g69a489b+chromium-156.0.8078.129",
+    "channel": "stable",
+    "chromium_version": "156.0.8078.129"
+   },
+   {
+    "cef_version": "158.0.7+g8900448+chromium-158.0.8127.108",
+    "channel": "stable",
+    "chromium_version": "158.0.8127.108"
+   },
+   {
+    "cef_version": "156.0.33+g4c04358+chromium-156.0.8078.114",
+    "channel": "stable",
+    "chromium_version": "156.0.8078.114"
+   },
+   {
+    "cef_version": "158.0.6+g23f1736+chromium-158.0.8127.89",
+    "channel": "stable",
+    "chromium_version": "158.0.8127.89"
+   },
+   {
+    "cef_version": "156.0.32+g3d1f4ab+chromium-156.0.8078.109",
+    "channel": "stable",
+    "chromium_version": "156.0.8078.109"
+   }
+  ]
+ }
+}
