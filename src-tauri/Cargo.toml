@@ -130,22 +130,17 @@ base64 = "0.22"
 # password_hash reference exists in that document; salts are generated/
 # stored via getrandom + user_salts.salt_hex directly).
 #
-# "alloc" IS required, corrected this session: hash_password_into() -- the
-# function this codebase actually calls, which derives a fixed-length key
-# into a caller-owned buffer -- is itself gated "Available on crate features
-# alloc and password-hash only" (argon2 0.5.3 docs, verified this session).
-# alloc's own feature definition enables password-hash/alloc as a
-# consequence (verified via the crates.io sparse index), so password-hash
-# compiles in as a side effect of alloc regardless -- confirmed empirically
-# this session (cargo test failed to find hash_password_into without alloc,
-# and the crate's own docs name hash_password_into_with_memory, which
-# requires the caller to manage an explicit argon2::Block buffer, as the
-# only no-alloc alternative). Not switching to that lower-level API: the
-# password-hash crate that comes along with alloc is unused, inert code
-# (its PasswordHash/SaltString types are never referenced anywhere in this
-# codebase), not an active surface -- the meaningful dependency-minimization
-# win (no PHC-string handling, no external password-hash interop) already
-# holds regardless of which of these two argon2 APIs is used.
+# "alloc": hash_password_into() is gated "Available on crate features alloc
+# and password-hash only" (argon2 0.5.3 docs), and alloc's own feature
+# definition enables password-hash/alloc as a consequence, so password-hash
+# compiles in as a side effect (unused, inert code: its PasswordHash/SaltString
+# types are never referenced in this codebase). Since items.id=1057 the
+# production code calls the lower-level hash_password_into_with_memory instead,
+# with a caller-owned argon2::Block buffer (auth/kdf.rs WorkingMemory), so the
+# 64 MiB of blocks can be wiped: hash_password_into drops them unwiped. That
+# call needs no alloc. alloc stays for now: kdf.rs's tests compare the key with
+# the crate's own hash_password_into, and dropping a feature is a Cargo change
+# of its own.
 #
 # "zeroize" (items.id=980, decisions.id=975): argon2 0.5.3 then wipes the
 # initial hash H0 (fill_blocks) and the final block hash (finalize) before
