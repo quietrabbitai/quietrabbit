@@ -9,7 +9,8 @@
 #                                             and requires `check` to fail
 set -euo pipefail
 
-WORKFLOWS=(.github/workflows/tauri-ci.yml .github/workflows/linux-release.yml)
+WORKFLOWS=(.github/workflows/tauri-ci.yml .github/workflows/linux-release.yml
+  .github/workflows/platform-ci.yml)
 
 check() {
   local root=${1:-.} pinned file values value failed=0

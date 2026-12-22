@@ -1,0 +1,139 @@
+# Quiet Rabbit — CI off Linux (items.id=700, decisions.id=871)
+# NOT a required check. It is a file of its own so that a red job here does not
+# turn a Tauri CI run (tauri-ci.yml) red.
+#
+# macOS only for now, and an early gate: build the SQLCipher and OpenSSL prefix,
+# build the library against it and the pinned CEF, run the SQLCipher linkage
+# tests, and check what the test binary links, exports and imports. No clippy,
+# no full test run, no package: those and Windows are the rest of items.id=700.
+# Nothing built here is uploaded.
+#
+# The recipe itself, and the measurement of linker options on its probe, are in
+# macos-sqlcipher.yml.
+
+name: Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# As tauri-ci.yml (items.id=1014): only a pull request's older run is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Must equal rust-toolchain.toml; ci-toolchain-drift.sh compares.
+  CI_RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  macos-gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-26: arm64; macos-26-intel: x64 (as macos-sqlcipher.yml).
+        include:
+          - runner: macos-26
+            cef_pin: scripts/cef/cef-archive-pin-macosarm64.txt
+          - runner: macos-26-intel
+            cef_pin: scripts/cef/cef-archive-pin-macosx64.txt
+    runs-on: ${{ matrix.runner }}
+    # No Rust build cache: every run is a cold build.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    # As tauri-ci.yml's `check` (items.id=865): a smaller target folder.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: This runner
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          cmake --version | head -1
+          printf 'ninja '; ninja --version
+          df -h .
+
+      - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      # The recipe writes absolute paths into build.env, under $HOME here. The
+      # key holds the architecture and every file the recipe reads.
+      - name: Cache the SQLCipher and OpenSSL prefix (static)
+        id: sqlcipher-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/sqlcipher-static
+          key: sqlcipher-static-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/build_sqlcipher.sh', 'scripts/release/openssl-release-key.asc') }}
+
+      - name: Build SQLCipher and OpenSSL (static)
+        if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
+        run: scripts/release/build_sqlcipher.sh --static "$HOME/.cache/sqlcipher-static"
+
+      # SQLCIPHER_*, OPENSSL_* and MACOSX_DEPLOYMENT_TARGET, as the recipe wrote
+      # them. build.rs refuses a macOS build without them.
+      - name: Point the build at the static prefix
+        run: cat "$HOME/.cache/sqlcipher-static/build.env" >> "$GITHUB_ENV"
+
+      # items.id=1037: the archive whose SHA-256 is pinned for this architecture.
+      - name: Cache the pinned CEF archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/qr-cef-archive
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(matrix.cef_pin) }}
+
+      - name: Fetch the pinned CEF and check its SHA-256
+        run: |
+          python3 -I scripts/cef/fetch_cef.py --pin "${{ matrix.cef_pin }}" \
+            --dest "$RUNNER_TEMP/cef" --archive-cache "$HOME/.cache/qr-cef-archive"
+          echo "QR_REQUIRE_PINNED_CEF=1" >> "$GITHUB_ENV"
+
+      - name: Build the library
+        working-directory: src-tauri
+        run: cargo build --locked --lib
+
+      - name: SQLCipher linkage tests
+        working-directory: src-tauri
+        run: cargo test --locked --test sqlcipher_linkage
+
+      - name: Self-test of the linkage check
+        run: python3 -I scripts/release/check_macos_linkage.py --self-test
+
+      # Judged by origin: what the prefix's archives define, the binary may
+      # neither export nor import. No linker option hides anything on macOS yet
+      # (build.rs), so this step shows what the default link does; --report
+      # prints every name found. Last, so that a red here hides no other result.
+      - name: Linkage of the test binary
+        shell: bash
+        working-directory: src-tauri
+        run: |
+          # The binary the step above ran: nothing is compiled again.
+          cargo test --locked --test sqlcipher_linkage --no-run --message-format=json \
+            >"$RUNNER_TEMP/test-build.json"
+          binary=$(python3 -I -c '
+          import json, sys
+          found = [m["executable"] for m in map(json.loads, open(sys.argv[1]))
+                   if m.get("reason") == "compiler-artifact" and m.get("executable")
+                   and m["target"]["name"] == "sqlcipher_linkage"]
+          if len(found) != 1:
+              sys.exit(f"expected one sqlcipher_linkage executable, found {found}")
+          print(found[0])
+          ' "$RUNNER_TEMP/test-build.json")
+          prefix="$HOME/.cache/sqlcipher-static"
+          python3 -I ../scripts/release/check_macos_linkage.py --report \
+            --archive "$prefix/lib/libsqlcipher.a" \
+            --archive "$prefix/openssl/lib/libcrypto.a" \
+            --archive "$prefix/openssl/lib/libssl.a" \
+            "$binary"
