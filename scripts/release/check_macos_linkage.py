@@ -6,14 +6,15 @@ package check is check_crypto_linkage.py; this is its macOS counterpart for the
 CI job, which builds a debug app and a debug cdylib. For each file it prints
 the dylib list and FAILS on:
 
-1. any linked dylib named libsqlite3*, libsqlcipher*, libssl* or libcrypto*:
-   the app links SQLCipher and OpenSSL statically, and a plain SQLite writes
-   plaintext;
-2. any DEFINED external symbol sqlite3_*, sqlcipher_*, SSL_*, EVP_* or
-   OPENSSL_* (nm -gU): WebKit loads the system's SQLite into the same process,
-   and an exported symbol can rebind its calls to the app's copy;
-3. any UNDEFINED symbol with one of those names (nm -gu): the binary would take
-   it from an outside library;
+1. any linked dylib whose name starts with libsqlite3, libsqlcipher, libssl or
+   libcrypto, or whose path holds "sqlcipher", in any letter case: the app links
+   SQLCipher and OpenSSL statically, and a plain SQLite writes plaintext;
+2. any DEFINED external symbol (nm -gU) that one of the --archive files defines,
+   or named sqlite3_*, sqlcipher_*, SSL_*, EVP_* or OPENSSL_*: WebKit loads the
+   system's SQLite into the same process, and an exported symbol can rebind its
+   calls to the app's copy;
+3. any UNDEFINED symbol judged the same way (nm -gu): the binary would take it
+   from an outside library;
 4. a tool that fails or is missing, and output that is empty or cannot be read
    in full. An empty symbol table is a failure, never a pass.
 
@@ -23,14 +24,20 @@ replacement was a guess. Run this on the built files; --report prints every
 forbidden symbol found instead of stopping at the count, so that a build with
 and a build without a candidate option can be compared and the result recorded.
 
+JUDGE BY ORIGIN: pass --archive for libsqlcipher.a and libcrypto.a of the prefix
+the build used. libcrypto defines far more than the five name prefixes (CRYPTO_,
+ERR_, BIO_, RAND_, X509_ and others). Without --archive only the names are
+judged and the output says so: that is not a gate.
+
 SCOPE: Mach-O executables and dynamic libraries. A static library (.a) holds
-every object it was made from and is not meaningful here.
+every object it was made from and is not a file to check.
 
 WHAT IT DOES NOT SHOW: that the app starts, opens an encrypted database or
 completes an HTTPS request. Nothing here runs the binary.
 
 Needs macOS (otool, nm). The parsers and the self-test run anywhere:
-    python3 scripts/release/check_macos_linkage.py <binary>...
+    python3 scripts/release/check_macos_linkage.py \
+        --archive <prefix>/lib/libsqlcipher.a --archive <prefix>/lib/libcrypto.a <binary>...
     python3 scripts/release/check_macos_linkage.py --report <binary>...
     python3 scripts/release/check_macos_linkage.py --self-test
 """
@@ -107,20 +114,40 @@ def parse_symbols(output: str) -> list[str]:
     return names
 
 
-def judge(dylibs: list[str], defined: list[str], undefined: list[str]) -> list[str]:
+def parse_archive(output: str) -> set[str]:
+    """`nm -gU` on a static archive: the same symbol lines, with a line ending in
+    ":" before each member."""
+    body = "\n".join(line for line in output.splitlines() if not line.rstrip().endswith(":"))
+    return set(parse_symbols(body))
+
+
+def archive_symbols(archive: Path) -> set[str]:
+    names = parse_archive(run("nm", ["-gU"], archive))
+    if not names:
+        raise Unreadable(f"nm lists no symbol in {archive}: refusing to judge against nothing")
+    return names
+
+
+def judge(
+    dylibs: list[str],
+    defined: list[str],
+    undefined: list[str],
+    origin: frozenset[str] | set[str] = frozenset(),
+) -> list[str]:
     problems = []
     for path in dylibs:
-        if os.path.basename(path).startswith(FORBIDDEN_DYLIBS):
+        lower = path.lower()
+        if os.path.basename(lower).startswith(FORBIDDEN_DYLIBS) or "sqlcipher" in lower:
             problems.append(f"links the dylib {path}")
     for label, names in (("exports", defined), ("imports", undefined)):
-        bad = sorted({n for n in names if n.startswith(FORBIDDEN_SYMBOLS)})
+        bad = forbidden(names, origin)
         if bad:
             problems.append(f"{label} {len(bad)} forbidden symbol(s): {', '.join(bad[:5])}")
     return problems
 
 
-def forbidden(names: list[str]) -> list[str]:
-    return sorted({n for n in names if n.startswith(FORBIDDEN_SYMBOLS)})
+def forbidden(names: list[str], origin: frozenset[str] | set[str] = frozenset()) -> list[str]:
+    return sorted({n for n in names if n in origin or n.startswith(FORBIDDEN_SYMBOLS)})
 
 
 def inspect(binary: Path) -> tuple[list[str], list[str], list[str]]:
@@ -147,6 +174,16 @@ NM_UNDEF_OK = "_CCRandomGenerateBytes\n_malloc\n_dlopen\ndyld_stub_binder\n"
 NM_UNDEF_BAD = NM_UNDEF_OK + "_OPENSSL_init_ssl\n"
 
 
+NM_ARCHIVE = """
+libcrypto.a(mem.o):
+0000000000000000 T _CRYPTO_malloc
+0000000000000010 S _ossl_table
+
+libcrypto.a(err.o):
+0000000000000000 T _ERR_get_error
+"""
+
+
 def end_to_end(expect) -> None:
     """The whole program, with stand-ins for otool and nm that print the real
     shapes. --report must run to the end: on macOS it once stopped at the first
@@ -163,10 +200,11 @@ def end_to_end(expect) -> None:
             path.write_text("#!/bin/sh\n" + body)
             path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
-        def install(otool: str, defined: str, undefined: str) -> None:
+        def install(otool: str, defined: str, undefined: str, archive: str = NM_ARCHIVE) -> None:
             stub("otool", f"cat <<'END'\n{otool}END\n")
             stub(
                 "nm",
+                f'case "$2" in *.a) cat <<\'END\'\n{archive}END\nexit 0;; esac\n'
                 f'case "$1" in -gU) cat <<\'END\'\n{defined}END\n;; -gu) cat <<\'END\'\n{undefined}END\n;; *) exit 2;; esac\n',
             )
 
@@ -191,6 +229,13 @@ def end_to_end(expect) -> None:
         bad = run("--report")
         expect("end to end, bad: status", bad.returncode, 1)
         expect("end to end, bad: both lists printed", "OPENSSL_init_ssl" in bad.stdout and "sqlite3_open" in bad.stdout, True)
+        # An exported name no prefix covers fails only when judged by origin.
+        with_crypto = NM_DEFINED_OK + "0000000100003000 T _CRYPTO_malloc\n"
+        install(OTOOL_OK, with_crypto, NM_UNDEF_OK)
+        expect("end to end, names only misses it", run().returncode, 0)
+        expect("end to end, origin finds it", run("--archive", "libcrypto.a").returncode, 1)
+        install(OTOOL_OK, NM_DEFINED_OK, NM_UNDEF_OK, archive="")
+        expect("end to end, empty archive: status", run("--archive", "libcrypto.a").returncode, 1)
         install(OTOOL_OK, "", "")
         empty = run()
         expect("end to end, empty table: status", empty.returncode, 1)
@@ -226,6 +271,13 @@ def self_test() -> int:
     expect("exported names both", forbidden(parse_symbols(NM_DEFINED_BAD)), ["EVP_EncryptInit", "sqlite3_open"])
     # A name that only contains a forbidden word is not forbidden.
     expect("substring", judge(ok_libs, ["my_sqlite3_wrapper", "libsqlite3x"], []), [])
+    origin = parse_archive(NM_ARCHIVE)
+    expect("archive members read", sorted(origin), ["CRYPTO_malloc", "ERR_get_error", "ossl_table"])
+    expect("origin export", one(judge(ok_libs, ["ossl_table"], [], origin)), True)
+    expect("origin import", one(judge(ok_libs, [], ["ERR_get_error"], origin)), True)
+    expect("origin, clean", judge(ok_libs, ["main"], ["malloc"], origin), [])
+    for path in ("/usr/local/lib/libSQLite3.dylib", "@rpath/SQLCipher.framework/Versions/A/SQLCipher"):
+        expect(f"dylib in another case: {path}", one(judge([path], [], [])), True)
     # Unreadable input fails, never passes.
     for label, text, parser in (
         ("no header", "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n", parse_dylibs),
@@ -251,11 +303,29 @@ def main() -> int:
     parser.add_argument("binaries", nargs="*", type=Path)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--report", action="store_true", help="print every forbidden symbol")
+    parser.add_argument(
+        "--archive",
+        action="append",
+        default=[],
+        type=Path,
+        help="a static library whose symbols the binary may neither export nor import",
+    )
     args = parser.parse_args()
     if args.self_test:
         return self_test()
     if not args.binaries:
         parser.error("name at least one binary, or --self-test")
+    origin: set[str] = set()
+    try:
+        for archive in args.archive:
+            origin |= archive_symbols(archive)
+    except Unreadable as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    if origin:
+        print(f"judging by origin: {len(origin)} symbol(s) of {len(args.archive)} archive(s), and by name")
+    else:
+        print("JUDGED BY NAME ONLY (no --archive): not a gate")
     status = 0
     for binary in args.binaries:
         try:
@@ -267,9 +337,9 @@ def main() -> int:
         print(f"{binary}: {len(dylibs)} dylib(s): {', '.join(dylibs)}")
         print(f"  defined external symbols: {len(defined)}; undefined: {len(undefined)}")
         if args.report:
-            print(f"  forbidden defined: {forbidden(defined)}")
-            print(f"  forbidden undefined: {forbidden(undefined)}")
-        problems = judge(dylibs, defined, undefined)
+            print(f"  forbidden defined: {forbidden(defined, origin)}")
+            print(f"  forbidden undefined: {forbidden(undefined, origin)}")
+        problems = judge(dylibs, defined, undefined, origin)
         for problem in problems:
             print(f"FAIL {binary}: {problem}", file=sys.stderr)
         status |= bool(problems)
