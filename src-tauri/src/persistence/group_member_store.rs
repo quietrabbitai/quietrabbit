@@ -1193,6 +1193,13 @@ pub async fn apply_successor(
         .signing_public_key
         .ok_or(MemberStoreError::Refused("the old key is not pinned"))?;
     if old.status != MemberStatus::Active {
+        // The statement that moved a retired admin epoch on (task 155 M2) is
+        // read again from the folder on every sweep: it is already applied, not
+        // refused. Any other statement for a removed row is refused, a rival
+        // made with a replaced admin key included.
+        if successor_is_stored(conn, stmt, signature).await? {
+            return Ok(SuccessorOutcome::AlreadyKnown);
+        }
         return Err(MemberStoreError::Refused(
             "a removed member has no successor",
         ));
@@ -1286,6 +1293,28 @@ pub async fn apply_successor(
     Ok(SuccessorOutcome::Pinned)
 }
 
+/// True when this exact statement, signature included, is already stored. It
+/// was verified when it was stored.
+async fn successor_is_stored(
+    conn: &mut SqliteConnection,
+    stmt: &group_signing::SuccessorStatement,
+    signature: &[u8; 64],
+) -> Result<bool, MemberStoreError> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_key_successors
+         WHERE member_id = ? AND old_epoch = ? AND new_epoch = ? AND new_public_key = ?
+           AND signature = ?",
+    )
+    .bind(&stmt.member_id)
+    .bind(to_i64(stmt.old_epoch, "old_epoch")?)
+    .bind(to_i64(stmt.new_epoch, "new_epoch")?)
+    .bind(stmt.new_public_key.to_vec())
+    .bind(signature.to_vec())
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n > 0)
+}
+
 /// Every statement this install holds, with its conflict flag, for a person to
 /// see (step 8) and for publishing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1331,6 +1360,12 @@ pub async fn list_successors(
 /// to the new one and re-sign the roster at the next generation with the NEW
 /// key (so the admin can invite again and members take the new admin key from
 /// the roster once they hold the statement). The old key must be the pinned one.
+///
+/// items.id=659 (task 155 M2): the admin's re-signed roster also marks every
+/// REPLACED admin epoch removed (`retire_replaced_admin_epochs`), so an install
+/// that applies it refuses a rival successor statement made with a replaced
+/// admin key ("a removed member has no successor"). That is not a close: only
+/// the row at the stored admin epoch counts (`is_closed`).
 #[allow(clippy::too_many_arguments)]
 pub async fn record_own_successor(
     conn: &mut SqliteConnection,
@@ -1360,12 +1395,49 @@ pub async fn record_own_successor(
                     .bind(to_i64(new_epoch, "admin_epoch")?)
                     .execute(&mut *tx)
                     .await?;
+                retire_replaced_admin_epochs(
+                    &mut tx,
+                    member_id,
+                    new_epoch,
+                    state.generation + 1,
+                    now,
+                )
+                .await?;
                 resign_roster(&mut tx, group_id, new_key).await?;
             }
         }
     }
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// Mark the admin's rows below `new_epoch` removed, as of the roster
+/// `generation` about to be signed at the new epoch (task 155 M2, option a).
+/// Every replaced epoch, not only the one just left, so an admin that moved
+/// before this rule existed is covered by its next key change. `removed_at` is
+/// set the first time only. Files signed at a replaced epoch are refused as
+/// superseded before their signer's status is looked at, so this changes
+/// nothing for files.
+async fn retire_replaced_admin_epochs(
+    tx: &mut SqliteConnection,
+    admin_member_id: &str,
+    new_epoch: u64,
+    generation: u64,
+    now: &str,
+) -> Result<(), MemberStoreError> {
+    sqlx::query(
+        "UPDATE group_members
+         SET status = 'removed', removed_at = COALESCE(removed_at, ?),
+             removed_at_generation = COALESCE(removed_at_generation, ?)
+         WHERE member_id = ? AND is_admin = 1 AND key_epoch < ? AND status = 'active'",
+    )
+    .bind(now)
+    .bind(to_i64(generation, "generation")?)
+    .bind(admin_member_id)
+    .bind(to_i64(new_epoch, "key_epoch")?)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2356,5 +2428,114 @@ mod tests {
             "{out:?}"
         );
         assert!(roster_state(&mut fresh).await.unwrap().is_none());
+    }
+
+    /// items.id=659, task 155 M2 (its X2 as a test). After the admin replaced its
+    /// key (epoch 1 -> 2), whoever holds the REPLACED key signs a rival successor
+    /// statement for epoch 1. The admin's own install, a member that applied the
+    /// admin's roster at epoch 2, and a newcomer that pinned the admin's snapshot
+    /// all refuse it, nothing is marked conflicted, and the admin's close still
+    /// reaches the member. The admin's genuine statement read again is
+    /// AlreadyKnown, not refused.
+    #[tokio::test]
+    async fn a_rival_successor_made_with_a_replaced_admin_key_is_refused() {
+        let (mut a, mut b) = admin_and_bob().await;
+        record_own_successor(
+            &mut a,
+            "g1",
+            ALICE,
+            1,
+            &key("alice", 1),
+            2,
+            &key("alice", 2),
+            NOW,
+        )
+        .await
+        .unwrap();
+        let genuine = list_successors(&mut a, "g1").await.unwrap();
+        for st in &genuine {
+            apply_successor(&mut b, "g1", &st.statement, &st.signature, NOW)
+                .await
+                .unwrap();
+        }
+        let r = current_roster(&mut a, "g1").await.unwrap().unwrap();
+        let s = roster_state(&mut a).await.unwrap().unwrap();
+        assert_eq!(
+            apply_roster(&mut b, "g1", &r, &s.signature, NOW)
+                .await
+                .unwrap(),
+            RosterOutcome::Applied
+        );
+        // A newcomer invited now pins the roster the admin holds.
+        let mut c = conn().await;
+        pin_snapshot(
+            &mut c,
+            "g1",
+            &r,
+            &s.signature,
+            "carol",
+            "cccccccccccccccccccccccccccccccc",
+            1,
+            &key("carol", 1).verifying_key().to_bytes(),
+            "inv-2",
+            NOW,
+        )
+        .await
+        .unwrap();
+        for (what, db) in [("admin", &mut a), ("member", &mut b), ("newcomer", &mut c)] {
+            let old = list_members(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.member_id == ALICE && m.key_epoch == 1)
+                .unwrap();
+            assert_eq!(old.status, MemberStatus::Removed, "{what}");
+            assert!(!is_closed(db).await.unwrap(), "{what}");
+        }
+
+        let thief = SigningKey::from_bytes(&[9u8; 32]);
+        let rival = group_signing::SuccessorStatement {
+            group_id: "g1".into(),
+            member_id: ALICE.into(),
+            old_epoch: 1,
+            new_epoch: 3,
+            new_public_key: thief.verifying_key().to_bytes(),
+        };
+        let rsig = group_signing::sign_successor(&rival, &key("alice", 1)).unwrap();
+        for (what, db) in [("admin", &mut a), ("member", &mut b), ("newcomer", &mut c)] {
+            let out = apply_successor(db, "g1", &rival, &rsig, NOW).await;
+            assert!(
+                matches!(out, Err(MemberStoreError::Refused(_))),
+                "{what}: {out:?}"
+            );
+            assert!(
+                list_successors(db, "g1")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|s| !s.conflict),
+                "{what}"
+            );
+            assert_eq!(pinned_key(db, ALICE, 3).await.unwrap(), None, "{what}");
+        }
+        for st in &genuine {
+            assert_eq!(
+                apply_successor(&mut b, "g1", &st.statement, &st.signature, NOW)
+                    .await
+                    .unwrap(),
+                SuccessorOutcome::AlreadyKnown
+            );
+        }
+
+        let (closing, csig) = close_roster(&mut a, "g1", &key("alice", 2), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            apply_roster(&mut b, "g1", &closing, &csig, NOW)
+                .await
+                .unwrap(),
+            RosterOutcome::Applied
+        );
+        assert!(is_closed(&mut b).await.unwrap());
     }
 }

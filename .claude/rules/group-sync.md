@@ -121,7 +121,8 @@ active member has a successor.
   key is not the one the old data key derives, or with no member identity (pre-659), is skipped and logged: a group never
   fails the rotation. The statement is applied locally at once (`record_own_successor`).
 - **Applying one** (`group_member_store::apply_successor`): the new key is pinned active at the new epoch, copying the
-  old row's standing (admin flag, local Persona, who added them). The old row stays pinned, superseded.
+  old row's standing (admin flag, local Persona, who added them). The old row stays pinned, superseded (the admin's is
+  also marked removed, below).
 - **Conflict.** A different statement for the same old key, or a new epoch already pinned to another key, marks every
   statement for that old key `conflict` (group_key_successors.conflict). No side is picked, because a stolen old key can
   always sign a rival. `NOT_CONFLICTED` leaves a conflicted key out of `list_members` and `pinned_key`, so its files are
@@ -130,7 +131,12 @@ active member has a successor.
   process. Nothing resolves it: a person removes the member and invites them again under a new member id (step 8 shows
   the fingerprints).
 - **The admin's own change** (`record_own_successor` when the member is the admin at the roster's admin epoch): the
-  roster's `admin_epoch` moves to the new epoch and the roster is re-signed with the NEW key at generation + 1.
+  roster's `admin_epoch` moves to the new epoch, every REPLACED admin epoch is marked removed
+  (`retire_replaced_admin_epochs`, task 155 M2), and the roster is re-signed with the NEW key at generation + 1. An
+  install that applies that roster refuses a rival statement made with a replaced admin key ("a removed member has no
+  successor"), so a stolen replaced admin key can no longer freeze the group or its close there; it is not a close
+  (only the stored admin epoch counts). An install that reads a rival BEFORE that roster still marks a conflict (limit
+  below). The genuine statement read again is `AlreadyKnown`.
   `send_invitation` then passes its pinned-admin-epoch check at the new epoch (and not at the old one), and an invitation
   carries a roster the invitee verifies against the new admin entry. `apply_roster` now carries `admin_epoch` too.
 - **Carriage** (`roster_sync.rs`): statements are `members/successor-<member>-<old>-<new>-<key tag>.qrsync` files. A
@@ -141,6 +147,9 @@ active member has a successor.
 Limits: a member whose group was skipped at rotation (see above), or whose install was down for the whole rotation, has
 no statement and is held until removed and invited again. A key change on an install that never ran the sweep is seen by
 others only after it does. Two statements that conflict are never merged.
+An install that reads a rival admin statement before the admin's roster at the new epoch (both in the folder at once,
+or the roster not yet written) still marks the conflict and then takes no new roster; step 10 excludes the admin
+(task 153 D6), so there the remedy is a new group. A member's replaced epoch is not retired (only the admin's).
 
 ### Rotation generations and the admin's departure (items.id=1071, decisions.id=1005 points 3, 4)
 
