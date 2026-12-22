@@ -131,6 +131,12 @@ platform yet". `PaneCommand` is shared (pane_command.rs).
   Use its own CARGO_TARGET_DIR on a disk. `cargo clippy` takes the same
   arguments plus `-- -D warnings`. Not a build: MSVC, CEF's C++, the
   link and any run are untested.
+- Application manifest (items.id=700): on windows-msvc build.rs turns Tauri's off
+  (new_without_app_manifest) and has the linker embed
+  src-tauri/windows-app-manifest.xml, a copy of Tauri 2.6.2's default (common
+  controls 6), in EVERY executable: Tauri's reaches `[[bin]]` targets only, so
+  test binaries did not start. Re-compare the two on a tauri-build bump. A new
+  entry (DPI, long paths) goes in that file. Not yet linked on Windows.
 - build.rs links SQLCipher and OpenSSL statically in EVERY Windows profile,
   with no opt-out (decisions.id=995): sqlcipher_gate answers Static or a panic.
   windows_static_sqlcipher_problems reads SQLCIPHER_LIB_DIR/sqlcipher.lib and
@@ -144,6 +150,11 @@ platform yet". `PaneCommand` is shared (pane_command.rs).
   SQLCipher and OpenSSL recipe" below.
 - Free space is GetDiskFreeSpaceExW (windows-sys, Windows only). The data root
   is in LocalAppData (database rule file).
+
+Every macOS build also fails unless MACOSX_DEPLOYMENT_TARGET is exactly 14.0
+(items.id=700, decisions.id=1004; build.env sets it): build_gate::MACOS_MIN_VERSION,
+the recipe's MACOS_MIN_VERSION and tauri.macos.conf.json's minimumSystemVersion
+are held together by tests/build_gate.rs.
 
 A Linux release build also fails unless it links SQLCipher and OpenSSL statically (items.id=1001, below); the local opt-out is QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1, never for a shipped artifact, so the local `cargo test --release` runs below need it (or a static prefix) on a development machine.
 

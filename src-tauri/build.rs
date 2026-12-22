@@ -298,7 +298,31 @@ fn main() {
         std::env::set_var("TAURI_CONFIG", config);
     }
 
-    tauri_build::build()
+    run_tauri_build();
+}
+
+/// tauri-build, with QR's own manifest on Windows (build_gate::embeds_own_manifest).
+fn run_tauri_build() {
+    let mut windows = tauri_build::WindowsAttributes::new();
+    if build_gate::embeds_own_manifest(
+        &std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+        &std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default(),
+    ) {
+        windows = tauri_build::WindowsAttributes::new_without_app_manifest();
+        let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("windows-app-manifest.xml");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        for line in build_gate::windows_manifest_link_lines(&manifest.display().to_string()) {
+            println!("{line}");
+        }
+    }
+    // What tauri_build::build() does, with these attributes.
+    if let Err(error) =
+        tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
+    {
+        println!("{error:#}");
+        std::process::exit(1);
+    }
 }
 
 /// SQLCipher and, in a static build, OpenSSL (items.id=1001, decisions.id=983).
@@ -316,6 +340,7 @@ fn link_sqlcipher() {
         "OPENSSL_DIR",
         "OPENSSL_STATIC",
         "SQLCIPHER_NO_PKG_CONFIG",
+        "MACOSX_DEPLOYMENT_TARGET",
         build_gate::SYSTEM_SQLCIPHER_OPT_OUT,
     ] {
         println!("cargo:rerun-if-env-changed={name}");
@@ -360,7 +385,11 @@ fn link_sqlcipher() {
             let problems = if windows {
                 build_gate::windows_static_sqlcipher_problems(env)
             } else if target_os == "macos" {
-                build_gate::macos_static_sqlcipher_problems(env)
+                let mut problems = build_gate::macos_static_sqlcipher_problems(env);
+                problems.extend(build_gate::macos_deployment_target_problem(
+                    var("MACOSX_DEPLOYMENT_TARGET").as_deref(),
+                ));
+                problems
             } else {
                 build_gate::static_sqlcipher_problems(env)
             };
@@ -388,6 +417,11 @@ fn link_sqlcipher() {
                         openssl_dir.as_deref().unwrap_or_default(),
                     ) {
                         println!("{line}");
+                    }
+                    // A prefix rebuilt in place must rerun this script.
+                    let openssl = openssl_dir.as_deref().unwrap_or_default();
+                    for archive in ["libcrypto.a", "libssl.a"] {
+                        println!("cargo:rerun-if-changed={openssl}/lib/{archive}");
                     }
                 }
                 // --exclude-libs is GNU ld's. Apple's linker has no such option,
