@@ -131,6 +131,11 @@ platform yet". `PaneCommand` is shared (pane_command.rs).
   Use its own CARGO_TARGET_DIR on a disk. `cargo clippy` takes the same
   arguments plus `-- -D warnings`. Not a build: MSVC, CEF's C++, the
   link and any run are untested.
+- macOS type check from Linux: the same command with --target aarch64-apple-darwin
+  and clippy's `-- -D warnings`, adding CC_aarch64_apple_darwin=clang,
+  MACOSX_DEPLOYMENT_TARGET=14.0 and three empty archives in W (libsqlcipher.a,
+  lib/libcrypto.a, lib/libssl.a). Delete gen/schemas/macOS-schema.json. Nothing
+  is linked or run (items.id=1074).
 - Application manifest (items.id=700): on windows-msvc build.rs turns Tauri's off
   (new_without_app_manifest) and has the linker embed
   src-tauri/windows-app-manifest.xml, a copy of Tauri 2.6.2's default (common

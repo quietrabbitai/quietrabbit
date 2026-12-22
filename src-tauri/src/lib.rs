@@ -23,6 +23,9 @@ pub mod moving_day;
 // Object on Windows (items.id=1045). Callers name it `ollama_ownership`.
 #[cfg(windows)]
 pub mod ollama_job;
+// macOS: whose socket holds the sidecar's port. Built for tests everywhere.
+#[cfg(any(target_os = "macos", test))]
+mod ollama_mac_ports;
 pub mod ollama_members;
 #[cfg(not(windows))]
 pub mod ollama_ownership;
