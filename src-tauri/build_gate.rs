@@ -442,6 +442,39 @@ pub fn windows_sqlcipher_blocked_message() -> String {
         .to_owned()
 }
 
+/// The oldest macOS Quiet Rabbit runs on (decisions.id=1004). The same value is
+/// in scripts/release/build_sqlcipher.sh (MACOS_MIN_VERSION) and
+/// tauri.macos.conf.json; a test holds the three together.
+pub const MACOS_MIN_VERSION: &str = "14.0";
+
+/// Why `value` (MACOSX_DEPLOYMENT_TARGET) is not the one the static archives were
+/// built for, or None. Unset, rustc picks an older minimum and the linker only
+/// warns about the newer objects (items.id=700).
+pub fn macos_deployment_target_problem(value: Option<&str>) -> Option<String> {
+    (value != Some(MACOS_MIN_VERSION))
+        .then(|| format!("MACOSX_DEPLOYMENT_TARGET is not {MACOS_MIN_VERSION}"))
+}
+
+/// Whether build.rs embeds the application manifest itself and turns Tauri's off.
+/// Only the MSVC linker takes the options below.
+pub fn embeds_own_manifest(target_os: &str, target_env: &str) -> bool {
+    target_os == "windows" && target_env == "msvc"
+}
+
+/// The linker lines that embed `manifest` in every executable of the package:
+/// the app, the CEF helper, the examples and each test binary (items.id=700).
+/// Tauri's own manifest is a resource linked into `[[bin]]` targets only, so a
+/// test binary did not start (no comctl32 version 6). The plain link argument
+/// reaches them all; MANIFESTUAC:NO keeps the linker from adding a trustInfo
+/// block that Tauri's manifest does not have.
+pub fn windows_manifest_link_lines(manifest: &str) -> [String; 3] {
+    [
+        "cargo:rustc-link-arg=/MANIFEST:EMBED".to_owned(),
+        format!("cargo:rustc-link-arg=/MANIFESTINPUT:{manifest}"),
+        "cargo:rustc-link-arg=/MANIFESTUAC:NO".to_owned(),
+    ]
+}
+
 /// The panic text for SqlcipherGate::MacosNeedsStatic.
 pub fn macos_sqlcipher_blocked_message() -> String {
     "refusing to build for macOS without a static SQLCipher (items.id=700, \
@@ -451,8 +484,8 @@ pub fn macos_sqlcipher_blocked_message() -> String {
      neither the system's nor Homebrew's SQLCipher or OpenSSL is ever linked.\n\
      Run scripts/release/build_sqlcipher.sh --static <new directory> on this architecture\n\
      and set every variable in <new directory>/build.env (SQLCIPHER_STATIC=1,\n\
-     SQLCIPHER_LIB_DIR, SQLCIPHER_INCLUDE_DIR, OPENSSL_DIR, OPENSSL_STATIC=1 and\n\
-     SQLCIPHER_NO_PKG_CONFIG=1)."
+     SQLCIPHER_LIB_DIR, SQLCIPHER_INCLUDE_DIR, OPENSSL_DIR, OPENSSL_STATIC=1,\n\
+     SQLCIPHER_NO_PKG_CONFIG=1 and MACOSX_DEPLOYMENT_TARGET=14.0)."
         .to_owned()
 }
 

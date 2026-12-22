@@ -4,7 +4,7 @@ mod build_gate;
 // The CEF staging for Linux release packages; tests/cef_stage.rs runs it
 // (items.id=996).
 mod cef_stage;
-// items.id=1037: the CEF archive's SHA-256 pin (scripts/cef/cef-archive-pin.txt).
+// items.id=1037: the CEF archive's SHA-256 pins (scripts/cef/cef-archive-pin*.txt).
 mod cef_pin;
 
 fn main() {
@@ -298,7 +298,31 @@ fn main() {
         std::env::set_var("TAURI_CONFIG", config);
     }
 
-    tauri_build::build()
+    run_tauri_build();
+}
+
+/// tauri-build, with QR's own manifest on Windows (build_gate::embeds_own_manifest).
+fn run_tauri_build() {
+    let mut windows = tauri_build::WindowsAttributes::new();
+    if build_gate::embeds_own_manifest(
+        &std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+        &std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default(),
+    ) {
+        windows = tauri_build::WindowsAttributes::new_without_app_manifest();
+        let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("windows-app-manifest.xml");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        for line in build_gate::windows_manifest_link_lines(&manifest.display().to_string()) {
+            println!("{line}");
+        }
+    }
+    // What tauri_build::build() does, with these attributes.
+    if let Err(error) =
+        tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
+    {
+        println!("{error:#}");
+        std::process::exit(1);
+    }
 }
 
 /// SQLCipher and, in a static build, OpenSSL (items.id=1001, decisions.id=983).
@@ -316,6 +340,7 @@ fn link_sqlcipher() {
         "OPENSSL_DIR",
         "OPENSSL_STATIC",
         "SQLCIPHER_NO_PKG_CONFIG",
+        "MACOSX_DEPLOYMENT_TARGET",
         build_gate::SYSTEM_SQLCIPHER_OPT_OUT,
     ] {
         println!("cargo:rerun-if-env-changed={name}");
@@ -360,7 +385,11 @@ fn link_sqlcipher() {
             let problems = if windows {
                 build_gate::windows_static_sqlcipher_problems(env)
             } else if target_os == "macos" {
-                build_gate::macos_static_sqlcipher_problems(env)
+                let mut problems = build_gate::macos_static_sqlcipher_problems(env);
+                problems.extend(build_gate::macos_deployment_target_problem(
+                    var("MACOSX_DEPLOYMENT_TARGET").as_deref(),
+                ));
+                problems
             } else {
                 build_gate::static_sqlcipher_problems(env)
             };
@@ -388,6 +417,11 @@ fn link_sqlcipher() {
                         openssl_dir.as_deref().unwrap_or_default(),
                     ) {
                         println!("{line}");
+                    }
+                    // A prefix rebuilt in place must rerun this script.
+                    let openssl = openssl_dir.as_deref().unwrap_or_default();
+                    for archive in ["libcrypto.a", "libssl.a"] {
+                        println!("cargo:rerun-if-changed={openssl}/lib/{archive}");
                     }
                 }
                 // --exclude-libs is GNU ld's. Apple's linker has no such option,
@@ -487,11 +521,14 @@ fn require_pinned_cef() {
         return;
     }
     let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let pin_path = manifest.join(cef_pin::PIN_FILE);
-    println!("cargo:rerun-if-changed={}", pin_path.display());
     let target = std::env::var("TARGET").expect("set by cargo");
-    let checked = std::fs::read_to_string(&pin_path)
-        .map_err(|e| format!("cannot read {}: {e}", pin_path.display()))
+    let checked = cef_pin::pin_file(&target)
+        .and_then(|file| {
+            let pin_path = manifest.join(file);
+            println!("cargo:rerun-if-changed={}", pin_path.display());
+            std::fs::read_to_string(&pin_path)
+                .map_err(|e| format!("cannot read {}: {e}", pin_path.display()))
+        })
         .and_then(|text| cef_pin::parse_pin(&text))
         .and_then(|pin| {
             cef_pin::check_target(&pin, &target)?;

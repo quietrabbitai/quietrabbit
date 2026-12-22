@@ -2769,9 +2769,15 @@ mod tests {
         registry.clear().await;
 
         let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
+        // Every delete must work: Windows refuses one while the file is open, and the
+        // rest of the test would then be judging the old file (items.id=700).
         for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", ik.display()));
+            let path = format!("{}{suffix}", ik.display());
+            if std::path::Path::new(&path).exists() {
+                std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            }
         }
+        assert!(!ik.exists());
 
         let wrong = do_login(&app, "Alice", "wrong-password").await;
         assert_eq!(wrong, Err("invalid credentials".to_owned()));

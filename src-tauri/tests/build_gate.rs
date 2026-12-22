@@ -21,12 +21,14 @@ use build_gate::{
 };
 use build_gate::{cpu_variants_block_build, no_cpu_variants_message};
 use build_gate::{
-    exclude_libs_link_arg, macos_crypto_link_lines, macos_sqlcipher_blocked_message,
+    embeds_own_manifest, exclude_libs_link_arg, macos_crypto_link_lines,
+    macos_deployment_target_problem, macos_sqlcipher_blocked_message,
     macos_static_sqlcipher_problems, sqlcipher_blocked_message, sqlcipher_gate,
     sqlcipher_opt_out_warning, sqlcipher_static_value_message, static_sqlcipher_message,
     static_sqlcipher_problems, unsupported_target_message, windows_crypto_link_lines,
-    windows_sqlcipher_blocked_message, windows_static_sqlcipher_problems, SqlcipherGate,
-    StaticSqlcipherEnv, SYSTEM_SQLCIPHER_OPT_OUT,
+    windows_manifest_link_lines, windows_sqlcipher_blocked_message,
+    windows_static_sqlcipher_problems, SqlcipherGate, StaticSqlcipherEnv, MACOS_MIN_VERSION,
+    SYSTEM_SQLCIPHER_OPT_OUT,
 };
 use build_gate::{no_pane_host_message, require_pane_host};
 use build_gate::{old_ollama_copy_is_fatal, old_ollama_copy_warning, remove_old_ollama_copies};
@@ -1388,4 +1390,60 @@ fn build_rs_removes_old_ollama_copies_through_these_functions() {
             "build.rs no longer has `{needle}`"
         );
     }
+}
+
+// -- items.id=700: the macOS minimum and the Windows manifest -----------------
+
+#[test]
+fn a_macos_build_must_target_the_version_the_archives_were_built_for() {
+    for value in [None, Some(""), Some("13.0"), Some("14"), Some("15.0")] {
+        let problem = macos_deployment_target_problem(value);
+        assert!(problem.is_some_and(|p| p.contains("14.0")), "{value:?}");
+    }
+    assert_eq!(
+        macos_deployment_target_problem(Some(MACOS_MIN_VERSION)),
+        None
+    );
+}
+
+#[test]
+fn the_recipe_and_the_bundle_name_the_same_macos_minimum() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let recipe =
+        std::fs::read_to_string(root.join("../scripts/release/build_sqlcipher.sh")).unwrap();
+    assert!(recipe.contains(&format!("\nMACOS_MIN_VERSION={MACOS_MIN_VERSION}\n")));
+    let conf = std::fs::read_to_string(root.join("tauri.macos.conf.json")).unwrap();
+    let conf: serde_json::Value = serde_json::from_str(&conf).unwrap();
+    assert_eq!(
+        conf["bundle"]["macOS"]["minimumSystemVersion"],
+        MACOS_MIN_VERSION
+    );
+    let build = std::fs::read_to_string(root.join("build.rs")).unwrap();
+    assert!(build.contains("build_gate::macos_deployment_target_problem("));
+}
+
+#[test]
+fn every_windows_executable_gets_the_common_controls_manifest() {
+    assert!(embeds_own_manifest("windows", "msvc"));
+    for (os, env) in [("windows", "gnu"), ("linux", "gnu"), ("macos", "")] {
+        assert!(!embeds_own_manifest(os, env), "{os} {env}");
+    }
+    let lines = windows_manifest_link_lines("C:\\qr\\m.xml");
+    // The plain link argument: -bins and -tests each leave executables out.
+    assert!(lines
+        .iter()
+        .all(|l| l.starts_with("cargo:rustc-link-arg=/")));
+    assert!(lines[1].ends_with("/MANIFESTINPUT:C:\\qr\\m.xml"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = std::fs::read_to_string(root.join("windows-app-manifest.xml")).unwrap();
+    for part in [
+        "Microsoft.Windows.Common-Controls",
+        "version=\"6.0.0.0\"",
+        "publicKeyToken=\"6595b64144ccf1df\"",
+    ] {
+        assert!(manifest.contains(part), "{part}");
+    }
+    let build = std::fs::read_to_string(root.join("build.rs")).unwrap();
+    assert!(build.contains("WindowsAttributes::new_without_app_manifest()"));
+    assert!(!build.contains("tauri_build::build()\n}"));
 }

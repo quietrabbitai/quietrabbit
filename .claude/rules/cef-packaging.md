@@ -132,16 +132,28 @@ adds or drops a runtime file, the release build says which: decide, then change
 the lists in cef_stage.rs, the spelled-out list in tests/cef_stage.rs and the
 one in scripts/cef/check_package.py.
 
-**The archive pin moves with every bump** (items.id=1037):
-scripts/cef/cef-archive-pin.txt holds the archive's SHA-256, its Chromium version
+**The archive pins move with every bump** (items.id=1037). There is one per
+platform (items.id=700): cef-archive-pin.txt is Linux x86_64, and
+cef-archive-pin-windows64.txt, -macosarm64.txt and -macosx64.txt are the others;
+src-tauri/cef_pin.rs PINS maps each target to its file, a target without one is
+refused, and tests/cef_pin.rs fails unless all name one cef-dll-sys, CEF and
+Chromium version. Each holds the archive's SHA-256, its Chromium version
 and the date CEF built it. After the crates are bumped,
-`python3 scripts/cef/record_pin.py --work-dir <dir> --write` rewrites those lines
-(two downloads of the archive). Matching downloads do not show the file is
+`python3 scripts/cef/record_pin.py --pin <file> --work-dir <dir> --write`, once
+per pin file, rewrites those lines (two downloads of each archive: about 1.6 GB
+for the four at 158.0.7; ask first). Matching downloads do not show the file is
 authentic: CEF publishes no signature. fetch_cef.py and tests/cef_pin.rs fail
 while the pin names another cef-dll-sys than Cargo.lock. CI and release builds
 fetch through fetch_cef.py and set QR_REQUIRE_PINNED_CEF=1, so build.rs refuses
 any other CEF folder; a developer build does not set it. The gate reads the
-marker file, not the unpacked bytes. Linux x86_64 only.
+marker file, not the unpacked bytes.
+
+Off Linux (items.id=700), read in the 158.0.7 archives, nothing of them run: the
+Windows one has Release/ and Resources/ like Linux's; the macOS ones have no
+Resources/ at the top, and Release/ holds "Chromium Embedded Framework.framework"
+(no symlinks), which fetch_cef.py leaves as download-cef does. The framework's
+Info.plist has no LSMinimumSystemVersion; its Mach-O header says minos 13.0 on
+both architectures, below QR's 14.0 (decisions.id=1004).
 
 **Bumping, in order** (decisions.id=935): the check's output names the newest
 CEF build and crate; take the newest CEF that has a crate. Using a newer CEF
@@ -175,7 +187,7 @@ flaw's CVE record, never release-note prose, and exits 2 when it cannot check.
   no crate yet.
 - **Fixtures** in scripts/cef/fixtures/ are trimmed real responses; `--self-test`
   builds its cases from them.
-- A new platform's pin is added to PIN_FILES (items.id=700).
+- Each pin is judged (PIN_FILES); a new platform's pin is added there.
 
 **Re-compare the sandbox probe and switch list with the new Chromium tag on
 every bump** (decisions.id=984): cloud_chat_gpu_pane/sandbox.rs copies

@@ -5,10 +5,10 @@ items.id=1037 (Duet audit M-11). cef-dll-sys's build script downloads CEF from
 the CDN and checks it only against the SHA-1 in the CDN's own index, so a
 changed CDN index and archive would be accepted. This script checks the
 archive against the SHA-256 pinned in the repository instead
-(scripts/cef/cef-archive-pin.txt) and unpacks it where cef-dll-sys looks when
-CEF_PATH is set:
+(scripts/cef/cef-archive-pin*.txt, one per platform; --pin names it, the default
+is Linux) and unpacks it where cef-dll-sys looks when CEF_PATH is set:
 
-    $CEF_PATH/<CEF version>/cef_linux_x86_64/   (with archive.json)
+    $CEF_PATH/<CEF version>/<cef_dir of the pin>/   (with archive.json)
 
 so the build finds CEF and never downloads it. It also writes qr-cef-pin.txt
 into that folder; build.rs refuses a CEF folder without a matching one when
@@ -137,21 +137,24 @@ def safe_extract(archive: Path, into: Path) -> None:
 
 
 # The layout download-cef (cef-dll-sys's own downloader, 3.0.1 in
-# src-tauri/Cargo.lock) gives the folder on Linux: Release/ becomes the folder,
-# Resources/ is merged into it, and these five entries move into it. cef-dll-sys
-# copies the runtime files from that layout (and builds its wrapper from it on
-# Windows and macOS only).
+# src-tauri/Cargo.lock) gives the folder: Release/ becomes the folder, on Linux
+# and Windows Resources/ is merged into it, and these five entries move into it.
+# cef-dll-sys copies the runtime files from that layout (and builds its wrapper
+# from it on Windows and macOS only). The macOS archives have no Resources/ of
+# their own: Release/ holds the framework (read in the 158.0.7 archives).
 MOVED_ENTRIES = ("CMakeLists.txt", "cmake", "include", "libcef_dll", "CREDITS.html")
+MAC_FRAMEWORK = "Chromium Embedded Framework.framework"
 
 
-def arrange(top: Path, into: Path) -> None:
+def arrange(top: Path, into: Path, macos: bool) -> None:
     """Move an unpacked archive's files from `top` into the folder `into` (not
     yet existing) the way download-cef does."""
-    for needed in ("Release", "Resources", *MOVED_ENTRIES):
+    own = f"Release/{MAC_FRAMEWORK}" if macos else "Resources"
+    for needed in ("Release", own, *MOVED_ENTRIES):
         if not (top / needed).exists():
             raise Problem(f"the archive has no {needed} in {top.name}/")
     (top / "Release").rename(into)
-    for entry in sorted((top / "Resources").iterdir()):
+    for entry in [] if macos else sorted((top / "Resources").iterdir()):
         target = into / entry.name
         if target.exists():
             raise Problem(f"Resources/{entry.name} would replace Release/{entry.name}")
@@ -184,7 +187,7 @@ def install(pin: dict[str, str], archive: Path, dest: Path) -> Path:
         if not top.is_dir():
             raise Problem(f"{archive.name} does not unpack to {top.name}/")
         arranged = staging / "arranged"
-        arrange(top, arranged)
+        arrange(top, arranged, pin["target"].endswith("-apple-darwin"))
         (arranged / "archive.json").write_text(
             json.dumps({"type": "minimal", "name": pin["file"], "sha1": pin["sha1"]}, indent=2)
         )
@@ -414,12 +417,41 @@ def self_test(work: Path) -> int:
         except Problem:
             expect(True, f"a pin with {what} is refused")
 
-    real = parse_pin(PIN_FILE.read_text())
+    # macOS: the framework stays as Release/ holds it and nothing is merged.
+    mac_top = "cef_binary_9.9.9+gabc+chromium-99.0.1.2_macosarm64_minimal"
+    mac_archive = work / f"{mac_top}.tar.bz2"
+    with tarfile.open(mac_archive, "w:bz2") as tar:
+        for name in (
+            f"Release/{MAC_FRAMEWORK}/Resources/Info.plist",
+            "include/cef_version.h", "CMakeLists.txt", "cmake/cef_variables.cmake",
+            "libcef_dll/wrapper.cc", "CREDITS.html",
+        ):
+            info = tarfile.TarInfo(f"{mac_top}/{name}")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+    mac_sha256, mac_sha1 = digests(mac_archive)
+    mac_pin = dict(
+        pin, target="aarch64-apple-darwin", cef_dir="cef_macos_aarch64",
+        file=mac_archive.name, sha256=mac_sha256, sha1=mac_sha1,
+    )
+    mac_dir = install(mac_pin, mac_archive, work / "cef-mac")
+    expect(
+        (mac_dir / MAC_FRAMEWORK / "Resources" / "Info.plist").is_file()
+        and (mac_dir / "include" / "cef_version.h").is_file(),
+        "a macOS archive, with no Resources/ of its own, unpacks as cef-dll-sys expects",
+    )
     try:
-        check_lock(real, CARGO_LOCK)
-        expect(True, "the repository's pin names the locked cef-dll-sys")
-    except Problem as error:
-        expect(False, f"the repository's pin names the locked cef-dll-sys ({error})")
+        install(dict(pin, target="aarch64-apple-darwin"), archive, work / "cef-not-mac")
+        expect(False, "a macOS pin refuses an archive with no framework")
+    except Problem:
+        expect(True, "a macOS pin refuses an archive with no framework")
+
+    for path in sorted(PIN_FILE.parent.glob("cef-archive-pin*.txt")):
+        try:
+            check_lock(parse_pin(path.read_text()), CARGO_LOCK)
+            expect(True, f"{path.name} names the locked cef-dll-sys")
+        except Problem as error:
+            expect(False, f"{path.name} names the locked cef-dll-sys ({error})")
 
     print(f"self-test: {failures} failure(s); files left in {work}")
     return 1 if failures else 0

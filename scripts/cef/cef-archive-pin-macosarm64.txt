@@ -1,0 +1,17 @@
+# The CEF archive the macOS arm64 build uses, pinned by SHA-256 (items.id=700).
+#
+# Same rules as cef-archive-pin.txt, the Linux pin, which explains them. All the pin
+# files name one cef-dll-sys, CEF and Chromium version (tests/cef_pin.rs), so a bump
+# rewrites each:
+#     python3 scripts/cef/record_pin.py --pin scripts/cef/cef-archive-pin-macosarm64.txt \
+#         --work-dir <dir> --write
+
+cef_dll_sys = 158.1.1+158.0.7
+target = aarch64-apple-darwin
+cef_dir = cef_macos_aarch64
+file = cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_macosarm64_minimal.tar.bz2
+sha1 = 065a3f6ef3b792f634a000043e66904435a40b9f
+sha256 = 45a375d112040bd5b1aa38df1dedb6152b5bc44fd5cf5ee5fca85a3050aa7647
+chromium = 158.0.8127.108
+# When CEF built the archive (the CDN index's last_modified).
+built = 2026-12-03
