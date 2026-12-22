@@ -4,8 +4,9 @@
 #
 # macOS only for now, and an early gate: build the SQLCipher and OpenSSL prefix,
 # build the library against it and the pinned CEF, run the SQLCipher linkage
-# tests, and check what the test binary links, exports and imports. No clippy,
-# no full test run, no package: those and Windows are the rest of items.id=700.
+# tests, check what the test binary links, exports and imports, and run the
+# library's Ollama sidecar tests (items.id=1074). No clippy, no full test run,
+# no package: those and Windows are the rest of items.id=700.
 # Nothing built here is uploaded.
 #
 # The recipe itself, and the measurement of linker options on its probe, are in
@@ -137,3 +138,13 @@ jobs:
             --archive "$prefix/openssl/lib/libcrypto.a" \
             --archive "$prefix/openssl/lib/libssl.a" \
             "$binary"
+
+      # items.id=1074: the macOS port-ownership check has no other place to run.
+      # This compiles and links the whole library test binary and runs the
+      # sidecar modules' tests only. After the linkage check, and run even when
+      # that is red, so neither result hides the other.
+      - name: Ollama sidecar library tests
+        if: ${{ !cancelled() }}
+        working-directory: src-tauri
+        run: |
+          cargo test --locked --lib -- ollama_sidecar:: ollama_mac_ports::
