@@ -204,7 +204,9 @@ ONLY in a closing roster; an open roster with a removed admin entry is still ref
 - **`sync_members` on a closed group** comes before the successors and the signer, and needs no signer. The admin's
   install writes the stored closing roster again ONLY when the folder's copy is missing or is another roster (not
   every sweep), and only if it verifies. A member writes nothing and no join statement. An admin install that is behind
-  the folder (a restored backup) applies a CLOSING roster from the folder (`learn_close`), nothing else.
+  the folder (a restored backup) applies ANY newer roster from the folder that verifies against its own pinned admin
+  key (`learn_close`, task 155 M1), on every sweep before it signs, so a close it then signs is newer than its
+  members' roster. `close_group` (items.id=407, not built) must run it before `close_roster`.
 - **Files in flight (D2):** files signed before the close and not yet applied are never applied by an install that has
   seen it, and nothing deletes them: the folder is the members' storage.
 - **Withdrawing invitations (D6)** (`group_invitations::withdraw_open_invitations`): every pending invitation of the group
