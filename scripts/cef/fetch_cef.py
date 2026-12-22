@@ -120,21 +120,27 @@ def safe_extract(archive: Path, into: Path) -> None:
             if root not in target.parents and target != root:
                 raise Problem(f"archive entry leaves the folder: {member.name}")
             if member.issym() or member.islnk():
-                link = (target.parent / member.linkname).resolve()
+                # A symbolic link is read from its own folder; tar names a hard
+                # link's target from the archive's root (items.id=1037 L3, task149).
+                base = target.parent if member.issym() else root
+                link = (base / member.linkname).resolve()
                 if root not in link.parents:
                     raise Problem(f"archive link leaves the folder: {member.name}")
             elif not (member.isfile() or member.isdir()):
                 raise Problem(f"archive entry is not a file, folder or link: {member.name}")
-        if sys.version_info >= (3, 12):
+        # tarfile's own data filter as a second line wherever this Python has it
+        # (3.12, and 3.11 from 3.11.4); the check above is the line that counts.
+        if hasattr(tarfile, "data_filter"):
             tar.extractall(root, filter="data")
         else:
             tar.extractall(root)
 
 
-# The layout download-cef 3.0.0 (cef-dll-sys's own downloader) gives the folder
-# on Linux: Release/ becomes the folder, Resources/ is merged into it, and these
-# five entries move into it. cef-dll-sys builds its wrapper and copies the
-# runtime files from that layout.
+# The layout download-cef (cef-dll-sys's own downloader, 3.0.1 in
+# src-tauri/Cargo.lock) gives the folder on Linux: Release/ becomes the folder,
+# Resources/ is merged into it, and these five entries move into it. cef-dll-sys
+# copies the runtime files from that layout (and builds its wrapper from it on
+# Windows and macOS only).
 MOVED_ENTRIES = ("CMakeLists.txt", "cmake", "include", "libcef_dll", "CREDITS.html")
 
 
@@ -334,6 +340,60 @@ def self_test(work: Path) -> int:
         expect(False, "an entry that leaves the folder is refused")
     except Problem:
         expect(not (work / "outside").exists(), "an entry that leaves the folder is refused")
+
+    # items.id=1037 L3 (task149): tar names a hard link's target from the archive's
+    # root, so one that climbs out must be refused by the check itself: a Python
+    # without tarfile's data filter (Debian 12's 3.11 in the release legs) has only
+    # the check. A hard link to a member inside the folder still unpacks.
+    hard = work / "hard"
+    (hard / "in").mkdir(parents=True)
+    (hard / "secret.txt").write_text("outside")
+    links = work / "hardlinks.tar.bz2"
+    with tarfile.open(links, "w:bz2") as tar:
+        info = tarfile.TarInfo("a/x")
+        info.size = 1
+        tar.addfile(info, io.BytesIO(b"x"))
+        for name, target in (("a/y", "a/../../secret.txt"), ("a/z", "a/x")):
+            link = tarfile.TarInfo(name)
+            link.type = tarfile.LNKTYPE
+            link.linkname = target
+            tar.addfile(link)
+    try:
+        safe_extract(links, hard / "in")
+        expect(False, "a hard link that leaves the folder is refused")
+    except Problem:
+        expect(not (hard / "in" / "a" / "y").exists(), "a hard link that leaves the folder is refused")
+    except Exception as error:  # tarfile's own filter got there first, not the check
+        expect(False, f"a hard link that leaves the folder is refused by the check ({type(error).__name__})")
+    inside = work / "inside.tar.bz2"
+    with tarfile.open(inside, "w:bz2") as tar:
+        info = tarfile.TarInfo("a/x")
+        info.size = 1
+        tar.addfile(info, io.BytesIO(b"x"))
+        link = tarfile.TarInfo("a/z")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "a/x"
+        tar.addfile(link)
+    safe_extract(inside, work / "inside")
+    expect((work / "inside" / "a" / "z").read_bytes() == b"x", "a hard link inside the folder unpacks")
+    # A symbolic link is still read from its own folder: "a/b/s" -> "../../x" is
+    # root/x (inside), and "a/s" -> "../../x" leaves.
+    for name, what, ok in (("a/b/s", "a symbolic link inside the folder unpacks", True),
+                           ("a/s", "a symbolic link that leaves the folder is refused", False)):
+        sym = work / f"sym-{ok}.tar.bz2"
+        with tarfile.open(sym, "w:bz2") as tar:
+            info = tarfile.TarInfo("x")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+            link = tarfile.TarInfo(name)
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../../x"
+            tar.addfile(link)
+        try:
+            safe_extract(sym, work / f"sym-{ok}")
+            expect(ok and (work / f"sym-{ok}" / name).read_bytes() == b"x", what)
+        except Problem:
+            expect(not ok, what)
 
     lock = work / "Cargo.lock"
     lock.write_text('[[package]]\nname = "cef-dll-sys"\nversion = "99.2.0+9.9.10"\n')
