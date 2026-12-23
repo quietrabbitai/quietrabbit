@@ -686,6 +686,14 @@ TABLE document_forks
   created_at TEXT notnull=1 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
   extra_metadata TEXT notnull=1 pk=0 default=Some("'{}'")
+TABLE document_type_preferences
+  focus_id TEXT notnull=1 pk=1 default=None
+  document_type TEXT notnull=1 pk=2 default=None
+  launch_mode TEXT notnull=0 pk=0 default=None
+  strategy TEXT notnull=0 pk=0 default=None
+  origin TEXT notnull=1 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE entities
   id TEXT notnull=0 pk=1 default=None
   entity_type TEXT notnull=1 pk=0 default=None
@@ -803,6 +811,7 @@ TABLE voice_profiles
   updated_at TEXT notnull=1 pk=0 default=None
   extra_metadata TEXT notnull=1 pk=0 default=Some("'{}'")
   modification_state TEXT notnull=1 pk=0 default=Some("'user_created'")
+  document_type TEXT notnull=0 pk=0 default=None
 === plan_state ===
 TABLE handoff_tokens
   id TEXT notnull=0 pk=1 default=None
