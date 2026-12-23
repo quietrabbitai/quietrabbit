@@ -246,14 +246,80 @@ pub mod procs {
     use std::process::{Child, Command, Stdio};
 
     /// A copy of the system executable `system_exe` under the file name
-    /// `name` in `dir`. A shebang script would show its interpreter as the
-    /// process's exe, so ownership tests that depend on the exe file name
-    /// (`qr-ollama`, `llama-server`, ...) need a real binary under that name.
+    /// `name` in `dir`. Not for `sleep` or `sh`: Apple silicon kills a copy of
+    /// a system binary as it starts (see [`named_sleeper`]).
+    #[cfg(target_os = "linux")]
     pub fn named_copy(dir: &Path, system_exe: &str, name: &str) -> PathBuf {
         let dst = dir.join(name);
         std::fs::copy(system_exe, &dst)
             .unwrap_or_else(|e| panic!("could not copy {system_exe} to {dst:?}: {e}"));
         dst
+    }
+
+    /// Sleeps for the number of seconds in its first argument, or an hour if
+    /// that is not a number, whatever else it is given. With
+    /// `QR_SLEEPER_READY` set it first prints `ready`, see [`spawn_ready`].
+    const SLEEPER_C: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (getenv("QR_SLEEPER_READY")) {
+        puts("ready");
+        fflush(stdout);
+    }
+    unsigned left = argc > 1 ? (unsigned)strtoul(argv[1], 0, 10) : 0;
+    for (left = left ? left : 3600; left;)
+        left = sleep(left);
+    return 0;
+}
+"#;
+
+    /// A long-lived program under the file name `name` in `dir`. A shebang
+    /// script would show its interpreter as the process's exe, so ownership
+    /// tests that depend on the exe file name (`qr-ollama`, `llama-server`,
+    /// ...) need a real binary under that name. It is compiled here, with `cc`,
+    /// because a copy of `/bin/sleep` or `/bin/sh` does not run on Apple
+    /// silicon (items.id=700).
+    pub fn named_sleeper(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        static BINARY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let binary = BINARY.get_or_init(|| {
+            let build = tempfile::tempdir().expect("tempdir for the sleeper");
+            let (source, out) = (build.path().join("sleeper.c"), build.path().join("sleeper"));
+            std::fs::write(&source, SLEEPER_C).expect("write sleeper.c");
+            let status = Command::new("cc")
+                .arg("-o")
+                .arg(&out)
+                .arg(&source)
+                .status()
+                .expect("run `cc`");
+            assert!(status.success(), "cc failed on the sleeper: {status}");
+            std::fs::read(&out).expect("read the sleeper")
+        });
+        let dst = dir.join(name);
+        std::fs::write(&dst, binary).unwrap_or_else(|e| panic!("could not write {dst:?}: {e}"));
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("could not make {dst:?} executable: {e}"));
+        dst
+    }
+
+    /// Spawns a [`named_sleeper`] program and returns once it is running its
+    /// own code: a test must not take a process that was killed at launch for
+    /// one that was spared, or for one the code under test killed.
+    pub fn spawn_ready(cmd: &mut Command) -> Child {
+        use std::io::BufRead;
+        cmd.env("QR_SLEEPER_READY", "1").stdout(Stdio::piped());
+        let mut child = spawn_retry(cmd);
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("piped stdout"))
+            .read_line(&mut line)
+            .expect("read from the test child");
+        if line != "ready\n" {
+            let _ = child.kill();
+            panic!("the test child died at launch: {:?}", child.wait());
+        }
+        child
     }
 
     /// Kills (and reaps) the wrapped child on drop. When the child is a
@@ -328,8 +394,8 @@ pub mod procs {
         cmd.spawn().expect("failed to spawn test child")
     }
 
-    /// A long-lived process whose exe is the copy at `program` (a copy of
-    /// `sleep`, see [`named_copy`]), in process group `group` (`0` starts a
+    /// A running process whose exe is `program` (from [`named_sleeper`]), in
+    /// process group `group` (`0` starts a
     /// new one, a positive pgid joins it). `extra_env` is added to its
     /// environment. One process, no children of its own.
     pub fn spawn_sleep_stub(
@@ -343,7 +409,7 @@ pub mod procs {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let child = spawn_retry(&mut cmd);
+        let child = spawn_ready(&mut cmd);
         if group == 0 {
             ChildGuard::group_leader(child)
         } else {

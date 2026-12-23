@@ -2769,12 +2769,28 @@ mod tests {
         registry.clear().await;
 
         let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
+        // The sign-in drops some connections to this file, and each closes on its
+        // own thread after it has returned; SQLite removes -wal and -shm as the last
+        // one goes. Wait for that, so that nothing holds the file when it is deleted.
+        let sidecars =
+            ["-wal", "-shm"].map(|s| std::path::PathBuf::from(format!("{}{s}", ik.display())));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while sidecars.iter().any(|p| p.exists()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "integration_keys.db is still open after 30 s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ik.exists(), "the sign-in made the file");
         // Every delete must work: Windows refuses one while the file is open, and the
-        // rest of the test would then be judging the old file (items.id=700).
-        for suffix in ["", "-wal", "-shm"] {
-            let path = format!("{}{suffix}", ik.display());
-            if std::path::Path::new(&path).exists() {
-                std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        // rest of the test would then be judging the old file (items.id=700). A file
+        // that is not there counts as deleted.
+        for path in std::iter::once(&ik).chain(&sidecars) {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{}: {e}", path.display()),
             }
         }
         assert!(!ik.exists());

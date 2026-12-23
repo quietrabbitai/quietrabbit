@@ -176,12 +176,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_forced_path_stops_the_sidecar_group_and_its_runner() {
-        use crate::test_support::procs::{is_effectively_dead, named_copy, spawn_sleep_stub};
+        use crate::test_support::procs::{is_effectively_dead, named_sleeper, spawn_sleep_stub};
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let _root = crate::test_support::DataRoot::isolated();
         let dir = tempfile::tempdir().unwrap();
-        let serve = named_copy(dir.path(), "/bin/sleep", "qr-ollama");
-        let runner = named_copy(dir.path(), "/bin/sleep", "llama-server");
+        let serve = named_sleeper(dir.path(), "qr-ollama");
+        let runner = named_sleeper(dir.path(), "llama-server");
         let leader = crate::ollama_spawn_thread::spawn_with_pdeathsig(
             serve.as_os_str(),
             vec!["30".into()],
