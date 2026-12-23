@@ -57,3 +57,20 @@ export function isThisChat(
 ): boolean {
   return event.persona_id === personaId && event.context_key === contextKey
 }
+
+/** How far from its end, in pixels, a transcript still counts as at its end
+ *  (scroll positions are fractional when the page is zoomed). */
+const END_SLACK = 4
+
+/** Whether a transcript that just changed height goes back to its end: only when
+ *  it got shorter (the search card appeared or grew under it) and showed its end
+ *  at the old height. A user who had scrolled up is not moved. */
+export function keepsEnd(
+  now: { scrollTop: number; scrollHeight: number; clientHeight: number },
+  previousHeight: number,
+): boolean {
+  return (
+    now.clientHeight < previousHeight &&
+    now.scrollHeight - now.scrollTop - previousHeight <= END_SLACK
+  )
+}
