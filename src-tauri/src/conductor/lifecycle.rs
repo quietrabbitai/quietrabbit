@@ -1171,6 +1171,18 @@ fn guarded_composition_paths(
         .map_err(|e| LifecycleError::ValidationFailed(format!("Focus '{focus_id}' {e}")))
 }
 
+/// items.id=906: true when a store writer parses this step's reply (brief_put reads the
+/// opening step's JSON): the reply is internal and is not sent to the live view.
+fn output_is_parsed_only(steps: &[ActionDefinition], step: &ActionDefinition) -> bool {
+    step.output_var.as_deref().is_some_and(|out| {
+        steps.iter().any(|s| {
+            s.store_op
+                .as_ref()
+                .is_some_and(|o| o.op == store_op::Op::BriefPut && o.arg_vars().any(|v| v == out))
+        })
+    })
+}
+
 /// guarded_composition_paths() with the analysis error left typed, so the run plan
 /// (items.id=901, conductor::run_plan) can tell a path-cap failure from the others and
 /// fail closed with its own code. The same enumeration LOAD runs, over the same row
@@ -3680,10 +3692,18 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             // before content exists). last_output() is the step just pushed
             // by execute_step() above.
             if !is_block {
+                // items.id=906: a reply a store writer parses (the brief's JSON) is
+                // not for the screen. The step's name is still sent.
                 let step_content = self
                     .task_track
                     .as_ref()
                     .and_then(|tt| tt.last_output())
+                    .filter(|_| {
+                        !self
+                            .focus_def
+                            .as_ref()
+                            .is_some_and(|d| output_is_parsed_only(&d.steps, &step))
+                    })
                     .map(|s| s.to_owned());
                 self.emit_step_complete(&step.display_name, step_content.as_deref());
             }
@@ -12641,6 +12661,47 @@ mod tests {
         assert_eq!(run.user_messages(), ["a note", "to Ana"]);
         run.set_user_messages(vec!["User: kept".to_owned()]);
         assert_eq!(run.user_messages(), ["User: kept"]);
+    }
+
+    /// items.id=906: the reply brief_put parses is not sent to the live view; the
+    /// step's name is. The same row with nothing parsing it sends its reply.
+    #[tokio::test]
+    async fn a_reply_a_store_writer_parses_is_not_sent_to_the_live_view() {
+        use crate::providers::loopback_test_server::{Canned, LoopbackServer};
+        with_temp_data_root(async {
+            let reply = r#"{"response":"{\"task\":\"a note\"}","done":true,"model":"stub"}"#;
+            let server = LoopbackServer::start(vec![Canned::json(200, reply); 2]);
+            let port: u16 = server.base().rsplit(':').next().unwrap().parse().unwrap();
+            crate::ollama_sidecar::force_trust_for_test(true);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+            let mut sent = Vec::new();
+            for parsed in [true, false] {
+                let mut steps = vec![local_step("read", "Read it.", Some("brief_json"))];
+                if parsed {
+                    steps.push(writer_step(
+                        "keep",
+                        "brief_put",
+                        Some("brief_state"),
+                        serde_json::json!({"value": "brief_json"}),
+                        None,
+                    ));
+                }
+                let mut run = writer_run(steps, Some("chat-live"), &[]);
+                // The writer itself may refuse this bare run; the event is sent first.
+                let _ = run.execute().await;
+                let done = run
+                    .emitted_for_test
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rfind(|p| p.step_display_name.as_deref() == Some("read"))
+                    .map(|p| p.step_content.clone());
+                sent.push(done.expect("the step is announced"));
+            }
+            crate::ollama_sidecar::force_trust_for_test(false);
+            assert_eq!(sent, [None, Some(r#"{"task":"a note"}"#.to_owned())]);
+        })
+        .await;
     }
 
     /// Control for the test above: the recorder does see an ordinary step's

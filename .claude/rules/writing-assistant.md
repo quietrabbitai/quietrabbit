@@ -137,6 +137,10 @@ one-document raise are built, audited and read, but can send nothing out until 9
   never the working draft, so a long draft takes none of its window. But the window is the last 10
   messages, and each "next" turn adds two: a correction typed after the brief has left it by about
   the fifth section, and later sections are written from the brief alone.
+- THE LIVE VIEW (items.id=906): execute() sends a model step's reply to the chat's live view. A
+  reply a store writer parses (brief_put's JSON, lifecycle::output_is_parsed_only) is sent as no
+  content; the step's name stays. Block rows (the checks) and store writers send nothing; the
+  brief_show reply, the draft and voice rows and the fixed reply rows are sent.
 - KNOWN: the model can drop facts the user gave.
 - NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), brief adjustment
   (items.id=906), a refine step (nothing consumes voice guidance),
