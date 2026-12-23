@@ -2,12 +2,12 @@
 # NOT a required check. It is a file of its own so that a red job here does not
 # turn a Tauri CI run (tauri-ci.yml) red.
 #
-# macOS only for now, and an early gate: build the SQLCipher and OpenSSL prefix,
-# build the library against it and the pinned CEF, run the SQLCipher linkage
-# tests and the library's Ollama sidecar tests (items.id=1074), and check what
-# the library, the test binaries and the app binaries link, export and import.
-# No clippy, no full test run, no package: those and Windows are the rest of
-# items.id=700.
+# Early gates, one per platform: build the SQLCipher and OpenSSL prefix, build
+# the library against it and the pinned CEF, run the SQLCipher linkage tests and
+# the library's Ollama sidecar tests (items.id=1074, items.id=1075). The macOS
+# job also checks what the library, the test binaries and the app binaries link,
+# export and import. No clippy, no full test run, no package, and on Windows no
+# import check: those are the rest of items.id=700.
 # Nothing built here is uploaded.
 #
 # The recipe itself, and the measurement of linker options on its probe, are in
@@ -213,3 +213,118 @@ jobs:
             --archive "$prefix/openssl/lib/libcrypto.a" \
             --archive "$prefix/openssl/lib/libssl.a" \
             "${files[@]}"
+
+  # items.id=700: the only place the library's tests are compiled and run on
+  # Windows.
+  windows-gate:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: This runner
+        shell: bash
+        run: |
+          cmd //c ver
+          cmake --version | head -1
+          printf 'ninja '; ninja --version
+          df -h .
+
+      - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      # Restored and saved apart, as in macos-gate. No Rust cache.
+      - name: Restore the SQLCipher and OpenSSL prefix (static)
+        id: sqlcipher-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/sqlcipher-static
+          key: sqlcipher-static-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/build_sqlcipher.sh', 'scripts/release/openssl-release-key.asc') }}
+
+      # As windows-sqlcipher.yml: the recipe runs in Git Bash inside MSVC's x64
+      # environment. `~` above is USERPROFILE.
+      - name: Build SQLCipher and OpenSSL (static)
+        if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          "%ProgramFiles%\Git\bin\bash.exe" --noprofile --norc -eo pipefail -c "scripts/release/build_sqlcipher.sh --static \"$(cygpath -u \"$USERPROFILE\")/.cache/sqlcipher-static\""
+
+      - name: Save the SQLCipher and OpenSSL prefix
+        if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/sqlcipher-static
+          key: ${{ steps.sqlcipher-cache.outputs.cache-primary-key }}
+
+      # SQLCIPHER_* and OPENSSL_*, as the recipe wrote them.
+      - name: Point the build at the static prefix
+        shell: bash
+        run: cat "$USERPROFILE/.cache/sqlcipher-static/build.env" >> "$GITHUB_ENV"
+
+      - name: Restore the pinned CEF archive
+        id: cef-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/qr-cef-archive
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cef/cef-archive-pin-windows64.txt') }}
+
+      # fetch_cef.py also writes CEF_PATH to GITHUB_ENV.
+      - name: Fetch the pinned CEF and check its SHA-256
+        shell: bash
+        run: |
+          python -I scripts/cef/fetch_cef.py --pin scripts/cef/cef-archive-pin-windows64.txt \
+            --dest "$RUNNER_TEMP/cef" --archive-cache "$USERPROFILE/.cache/qr-cef-archive"
+          echo "QR_REQUIRE_PINNED_CEF=1" >> "$GITHUB_ENV"
+
+      - name: Save the pinned CEF archive
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/qr-cef-archive
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
+      - name: Self-test of the test-count check
+        shell: bash
+        run: python -I .github/scripts/ci-require-tests.py --self-test
+
+      # Each cargo step loads MSVC's x64 environment for CEF's CMake and Ninja
+      # build. cmd reports the last command only, hence `|| exit /b 1`.
+      - name: Build the library
+        id: library
+        shell: cmd
+        working-directory: src-tauri
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cargo build --locked --lib || exit /b 1
+
+      - name: SQLCipher linkage tests
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        shell: cmd
+        working-directory: src-tauri
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cargo test --locked --test sqlcipher_linkage || exit /b 1
+
+      # ollama_job is Windows' sidecar ownership module (items.id=1045). The
+      # list comes first: a renamed module would otherwise pass with no test.
+      - name: Ollama sidecar library tests
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        shell: cmd
+        working-directory: src-tauri
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cargo test --locked --lib -- --list > "%RUNNER_TEMP%\lib-tests.txt" || exit /b 1
+          python -I ..\.github\scripts\ci-require-tests.py "%RUNNER_TEMP%\lib-tests.txt" ollama_sidecar:: ollama_job:: || exit /b 1
+          cargo test --locked --lib -- ollama_sidecar:: ollama_job:: || exit /b 1
