@@ -622,6 +622,8 @@ pub async fn send_api_chat_message(
         None => chat_registry.register(&user_id, &run_id),
     });
 
+    // items.id=939: a new message cancels any web search detection.
+    crate::conductor::web_search::approval::store().cancel_detection();
     let messages = start_reply(
         run,
         &user_id,
@@ -633,6 +635,7 @@ pub async fn send_api_chat_message(
             model_id: Some(&destination.model_id),
             ..Default::default()
         },
+        None,
     )
     .await?;
 

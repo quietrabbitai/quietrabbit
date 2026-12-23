@@ -5,3 +5,5 @@
 pub mod address;
 pub mod approval;
 pub mod check;
+pub mod detect;
+pub mod intent;

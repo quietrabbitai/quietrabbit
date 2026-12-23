@@ -31,6 +31,7 @@ use crate::commands::execution::{self, SubmitFocusRunRequest};
 use crate::commands::turn_marker;
 use crate::conductor::concurrency::ConductorScheduler;
 use crate::conductor::lifecycle::{FocusRun, LifecycleError, RunResult};
+use crate::conductor::web_search;
 use crate::persistence::{chat_binding_store, chat_store, message_store, output_store};
 
 // ---------------------------------------------------------------------------
@@ -646,6 +647,15 @@ pub async fn send_message(
         confirmed_cross_persona_fact_ids,
     } = request;
 
+    // items.id=939: a new message cancels any web search detection, so it never
+    // delays this reply, and takes down this chat's card.
+    let search_owner = web_search::approval::Owner {
+        user_id: user_id.clone(),
+        persona_id: persona_id.clone(),
+        context_key: context_key.clone(),
+    };
+    let search_epoch = web_search::approval::store().new_message(&search_owner);
+
     // items.id=778 (decisions.id=896): the reply's writer lease, taken before
     // the user's turn is saved, so a key rotation either waits for the whole
     // reply or is not under way yet. It moves into the run and is released
@@ -727,6 +737,19 @@ pub async fn send_message(
     let user_input = build_conversation_prompt(&history);
     let external_input = build_user_turns_prompt(&history);
 
+    // items.id=939: what detection will read after the reply, the user's own turns
+    // only. None on a crisis-flagged turn (decisions.id=1007 addendum (d)) and
+    // outside the QR chat.
+    let detection = (!crisis_detected && focus_id == web_search::detect::FOCUS_ID).then(|| {
+        web_search::detect::DetectionRequest {
+            epoch: search_epoch,
+            owner: search_owner,
+            user_turns: recent_user_turns(&history),
+            key_hex: key_hex_str.clone(),
+            pool: pool.inner().clone(),
+        }
+    });
+
     // 3. Start the real Focus run (LOAD + AUTHORIZE synchronously, same as
     // submit_focus_run), keeping ownership of `run` so step 5 can await its
     // completion.
@@ -787,8 +810,23 @@ pub async fn send_message(
         &key_hex_str,
         &context_key,
         &message_store::MessageProvenance::default(),
+        detection,
     )
     .await
+}
+
+/// The user's newest turns, oldest first, as detection reads them (items.id=939):
+/// never a reply, an error or an empty row.
+pub(crate) fn recent_user_turns(history: &[message_store::MessageRecord]) -> Vec<String> {
+    let mut turns: Vec<String> = history
+        .iter()
+        .rev()
+        .filter(|m| m.sender == "user" && !m.is_error && !m.content.is_empty())
+        .take(web_search::intent::TURNS_READ)
+        .map(|m| m.content.clone())
+        .collect();
+    turns.reverse();
+    turns
 }
 
 /// Steps 4 to 6 of a chat send, shared by send_message and
@@ -804,6 +842,7 @@ pub(crate) async fn start_reply(
     key_hex_str: &str,
     context_key: &str,
     provenance: &message_store::MessageProvenance<'_>,
+    detection: Option<web_search::detect::DetectionRequest>,
 ) -> Result<Vec<MessageInfo>, String> {
     // items.id=778: the spawned task below owns `run`, and with it the run's
     // writer lease, until finalize_chat_reply has finished. A run without one
@@ -863,7 +902,7 @@ pub(crate) async fn start_reply(
         "chat_reply",
         async move {
             let result = run.execute_full().await;
-            finalize_chat_reply(
+            let outcome = finalize_chat_reply(
                 &bg_user_id,
                 &bg_persona_id,
                 &bg_key_hex,
@@ -872,6 +911,22 @@ pub(crate) async fn start_reply(
                 run.app_handle.as_ref(),
             )
             .await;
+            // items.id=939: only after a saved, ordinary reply, in its own task.
+            if let (
+                Some(detection),
+                ReplyOutcome::ChatFiled | ReplyOutcome::RealReplyNoChat,
+                Ok(run_result),
+            ) = (detection, outcome, &result)
+            {
+                if run_result.status == "awaiting_feedback"
+                    && run_result.crisis_resource_block.is_none()
+                {
+                    let app_handle = run.app_handle.clone();
+                    detection.start(web_search::approval::store(), bg_run_id.clone(), move |o| {
+                        crate::commands::web_search::emit_card(app_handle.as_ref(), o)
+                    });
+                }
+            }
             result.map(|_| ())
         },
         move || on_panic.finish(),
@@ -902,6 +957,49 @@ mod tests {
     // of today (execution.rs has zero tests). That path is exercised
     // instead via a real dev-server run against a provisioned key_hex, per
     // this item's verification pass, not skipped.
+
+    // items.id=939: detection reads the user's own turns, never a reply or an error.
+    #[test]
+    fn detection_reads_user_turns_only() {
+        let history = vec![
+            msg("user", "one"),
+            msg("assistant", "reply-text"),
+            msg("user", "two"),
+            error_msg("failed-text"),
+            msg("user", ""),
+            msg("user", "three"),
+            msg("assistant", "another reply"),
+            msg("user", "four"),
+        ];
+        assert_eq!(recent_user_turns(&history), ["two", "three", "four"]);
+    }
+
+    // items.id=939: the wiring the command cannot be driven for here. A new message
+    // cancels detection before anything that can wait; a crisis-flagged turn builds
+    // no detection; other local model work cancels it too.
+    #[test]
+    fn web_search_detection_is_wired_to_cancel_and_to_skip_crisis() {
+        let source = include_str!("messages.rs");
+        let body = &source[source
+            .find("pub async fn send_message(")
+            .expect("send_message")..];
+        let cancel = body.find("store().new_message(").expect("cancel");
+        assert!(cancel < body.find("lease_for_session(").expect("lease"));
+        assert!(body.contains("(!crisis_detected && focus_id == web_search::detect::FOCUS_ID)"));
+        for (file, function) in [
+            (
+                include_str!("execution.rs"),
+                "pub async fn submit_focus_run(",
+            ),
+            (include_str!("execution.rs"), "pub async fn resume_run("),
+        ] {
+            let body = &file[file.find(function).expect(function)..];
+            let body = &body[..body.find("\n}\n").expect("end")];
+            assert!(body.contains("store().cancel_detection()"), "{function}");
+        }
+        assert!(include_str!("api_chat.rs").contains("store().cancel_detection()"));
+        assert!(include_str!("chats.rs").contains("web_search::approval::store().clear_chat("));
+    }
 
     fn msg(sender: &str, content: &str) -> message_store::MessageRecord {
         message_store::MessageRecord {

@@ -155,5 +155,13 @@ pub async fn archive_chat(
     // latched chat, the duplicate-turn marker) goes with it. A chat deletion, when
     // items.id=888 builds one, must make the same call.
     plan_memory.clear_chat(&user_id, &persona_id, &chat_id);
+    // items.id=939: and a web search still waiting in it.
+    crate::conductor::web_search::approval::store().clear_chat(
+        &crate::conductor::web_search::approval::Owner {
+            user_id: user_id.clone(),
+            persona_id: persona_id.clone(),
+            context_key: chat_id.clone(),
+        },
+    );
     Ok(())
 }
