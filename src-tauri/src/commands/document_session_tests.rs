@@ -298,3 +298,207 @@ fn the_command_raises_nothing_and_approves_nothing() {
         assert!(!code.contains(banned), "document_session.rs names {banned}");
     }
 }
+
+// -- items.id=906: the Library sources of a chat's document ------------------
+
+use crate::conductor::library_sources;
+use crate::persistence::pass_artifact_store::{put_artifact, ArtifactKind, ArtifactWrite};
+
+/// An imported document of `persona`, filed under `focus_slug`.
+async fn add_doc(
+    e: &Env,
+    persona: &str,
+    id: &str,
+    focus_slug: &str,
+    sensitivity: &str,
+    content: Option<&str>,
+) {
+    let run = output_store::create_ingest_focus_run(&e.user, persona, &e.key)
+        .await
+        .unwrap();
+    output_store::save_ingested_output(
+        &e.user,
+        persona,
+        &e.key,
+        id,
+        &run,
+        "uploaded_document",
+        sensitivity,
+        focus_slug,
+        None,
+        "/nonexistent",
+        &format!("{id}.txt"),
+        content,
+    )
+    .await
+    .unwrap();
+}
+
+async fn choose(e: &Env, chat: &str, ids: &[&str]) -> Result<DocumentSourcesView, String> {
+    set_document_sources_for_session(
+        &e.pool,
+        &e.user,
+        &e.key,
+        &e.persona,
+        chat,
+        FOCUS,
+        ids.iter().map(|s| (*s).to_owned()).collect(),
+    )
+    .await
+}
+
+async fn protect(e: &Env, focus: &str) {
+    crate::persistence::focus_settings_store::ensure_focus_settings_default(
+        &e.pool,
+        &e.persona,
+        focus,
+        crate::conductor::tokens::ExternalAccess::LocalOnly,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE focus_settings SET focus_profile = 'protected'
+         WHERE persona_id = ? AND focus_id = ?",
+    )
+    .bind(&e.persona)
+    .bind(focus)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+}
+
+async fn record(e: &Env, chat: &str) -> Option<library_sources::SourceRecord> {
+    library_sources::load(&mut conn(e).await, chat, FOCUS)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sources_are_stored_as_ids_with_their_titles_read_back() {
+    let e = env().await;
+    add_doc(&e, &e.persona, "a", FOCUS, "general", Some("alpha text")).await;
+    add_doc(&e, &e.persona, "b", FOCUS, "medical", Some("beta text")).await;
+    let v = choose(&e, CHAT, &["b", "a", "b"]).await.unwrap();
+    let got: Vec<(&str, Option<&str>, bool)> = v
+        .sources
+        .iter()
+        .map(|s| (s.output_id.as_str(), s.title.as_deref(), s.available))
+        .collect();
+    assert_eq!(
+        got,
+        [("b", Some("b.txt"), true), ("a", Some("a.txt"), true)]
+    );
+    assert_eq!(record(&e, CHAT).await.unwrap().severity, 3);
+    let stored: String =
+        sqlx::query_scalar("SELECT content FROM pass_artifacts WHERE kind = 'library_sources'")
+            .fetch_one(&mut conn(&e).await)
+            .await
+            .unwrap();
+    assert!(!stored.contains("text"), "ids and a level only: {stored}");
+    // A lower or empty selection never lowers the level.
+    choose(&e, CHAT, &["a"]).await.unwrap();
+    assert_eq!(record(&e, CHAT).await.unwrap().severity, 3);
+    assert!(choose(&e, CHAT, &[]).await.unwrap().sources.is_empty());
+    assert_eq!(record(&e, CHAT).await.unwrap().severity, 3);
+}
+
+#[tokio::test]
+async fn a_document_that_may_not_be_a_source_refuses_the_whole_call() {
+    let e = env().await;
+    let other = uuid::Uuid::new_v4().to_string();
+    persona_store::create_persona(&e.pool, &other, "Q", "personal", &e.user, &e.key, None)
+        .await
+        .unwrap();
+    add_doc(&e, &e.persona, "good", FOCUS, "general", Some("text")).await;
+    add_doc(&e, &other, "foreign", FOCUS, "general", Some("text")).await;
+    add_doc(&e, &e.persona, "guarded", PLAIN, "general", Some("text")).await;
+    add_doc(&e, &e.persona, "opaque", FOCUS, "general", None).await;
+    add_doc(&e, &e.persona, "blank", FOCUS, "general", Some("  \n")).await;
+    protect(&e, PLAIN).await;
+    for (id, code) in [
+        ("missing", "source_not_found"),
+        ("foreign", "source_not_found"),
+        ("guarded", "source_not_found"),
+        ("opaque", "source_no_text"),
+        ("blank", "source_no_text"),
+    ] {
+        assert_eq!(
+            choose(&e, CHAT, &["good", id]).await.unwrap_err(),
+            code,
+            "{id}"
+        );
+    }
+    assert!(record(&e, CHAT).await.is_none(), "nothing was written");
+}
+
+#[tokio::test]
+async fn at_most_five_documents_are_sources() {
+    let e = env().await;
+    let ids = ["1", "2", "3", "4", "5", "6"];
+    for id in ids {
+        add_doc(&e, &e.persona, id, FOCUS, "general", Some("text")).await;
+    }
+    assert_eq!(
+        choose(&e, CHAT, &ids).await.unwrap_err(),
+        "too_many_sources"
+    );
+    assert_eq!(choose(&e, CHAT, &ids[..5]).await.unwrap().sources.len(), 5);
+}
+
+#[tokio::test]
+async fn a_started_or_one_time_chat_takes_no_sources() {
+    let e = env().await;
+    add_doc(&e, &e.persona, "a", FOCUS, "general", Some("text")).await;
+    let mut c = conn(&e).await;
+    for (chat, kind) in [
+        ("briefed", ArtifactKind::ContentBrief),
+        ("drafted", ArtifactKind::WorkingDraft),
+    ] {
+        put_artifact(
+            &mut c,
+            &ArtifactWrite {
+                context_key: chat,
+                focus_id: FOCUS,
+                kind,
+                content: "x",
+                written_by_run: "r",
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            choose(&e, chat, &["a"]).await.unwrap_err(),
+            "document_started"
+        );
+    }
+    latch_write_suppressed(&mut c, CHAT, FOCUS, "run-1")
+        .await
+        .unwrap();
+    assert_eq!(choose(&e, CHAT, &["a"]).await.unwrap_err(), "one_time_chat");
+}
+
+/// The level outlives both removals of a chat's saved data: the ids go with an
+/// archive, and nothing removes the level.
+#[tokio::test]
+async fn the_source_level_survives_the_sweep_and_the_archive_hook() {
+    let e = env().await;
+    add_doc(&e, &e.persona, "a", FOCUS, "financial", Some("text")).await;
+    choose(&e, CHAT, &["a"]).await.unwrap();
+    let mut c = conn(&e).await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    let swept = crate::persistence::pass_artifact_store::sweep_older_than_in_tx(&mut c, "9999")
+        .await
+        .unwrap();
+    sqlx::query("COMMIT").execute(&mut c).await.unwrap();
+    assert_eq!(swept, 0);
+    crate::persistence::chat_clear::clear_chat_on(&mut c, CHAT)
+        .await
+        .unwrap();
+    let r = record(&e, CHAT).await.unwrap();
+    assert!(r.output_ids.is_empty(), "the ids go with the chat");
+    assert_eq!(r.severity, 4);
+}

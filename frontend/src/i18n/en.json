@@ -900,7 +900,11 @@
       "no_document_type": "This assistant does not write documents.",
       "invalid_output_id": "That document is not part of this chat.",
       "one_time_chat": "This is a one-time session, so the label was not saved.",
-      "document_unavailable": "Couldn't save the document label. Try again in a moment."
+      "document_unavailable": "Couldn't save the document label. Try again in a moment.",
+      "source_not_found": "That document is not in your Library.",
+      "too_many_sources": "Choose up to five documents.",
+      "source_no_text": "QR can't read any text in that document.",
+      "document_started": "This chat already has a document. Start a new chat to choose other sources."
     },
     "raise_error": {
       "persona_not_found": "This persona is not available.",

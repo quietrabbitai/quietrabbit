@@ -110,6 +110,30 @@ impl ArtifactKind {
 }
 
 // ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+/// items.id=906: what a command or a store writer keeps beside the artifacts, in the
+/// same table. NOT an ArtifactKind, on purpose: a record has no bound name, so no
+/// template or guard reads it, and no Focus row can write or clear one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    /// The Library documents the user chose for this chat, and the highest
+    /// sensitivity of any ever chosen (conductor::library_sources). It outlives the
+    /// 30-day sweep and the archive hook, which keeps the level and drops the ids:
+    /// the chat's messages stay, and they can carry what the sources said.
+    LibrarySources,
+}
+
+impl RecordKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecordKind::LibrarySources => "library_sources",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Fingerprint (what a log may say about an artifact)
 // ---------------------------------------------------------------------------
 
@@ -305,9 +329,79 @@ pub async fn get_artifact(
     Ok(get_inner(conn, context_key, focus_id, kind).await?)
 }
 
+/// One record's text, or None when it was never written. A read error is an Err.
+pub async fn get_record(
+    conn: &mut SqliteConnection,
+    context_key: &str,
+    focus_id: &str,
+    record: RecordKind,
+) -> Result<Option<String>, PassArtifactError> {
+    validate_scope(context_key, focus_id)?;
+    Ok(record_text(conn, context_key, focus_id, record).await?)
+}
+
+async fn record_text(
+    conn: &mut SqliteConnection,
+    context_key: &str,
+    focus_id: &str,
+    record: RecordKind,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT content FROM pass_artifacts
+         WHERE context_key = ? AND focus_id = ? AND kind = ?",
+    )
+    .bind(context_key)
+    .bind(focus_id)
+    .bind(record.as_str())
+    .fetch_optional(&mut *conn)
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Writes
 // ---------------------------------------------------------------------------
+
+/// Read a record and write what `make` returns for it, in one write transaction, so
+/// two writers cannot lose each other's change. Refused once the chat is latched.
+/// Returns the text written.
+pub async fn update_record(
+    conn: &mut SqliteConnection,
+    context_key: &str,
+    focus_id: &str,
+    record: RecordKind,
+    written_by: &str,
+    make: impl FnOnce(Option<&str>) -> Result<String, String>,
+) -> Result<String, PassArtifactError> {
+    validate_scope(context_key, focus_id)?;
+    validate_text("written_by_run", written_by, RUN_ID_MAX_CHARS)
+        .map_err(PassArtifactError::Validation)?;
+    begin_write(conn).await?;
+    let result = async {
+        ensure_writable(conn, context_key).await?;
+        let current = record_text(conn, context_key, focus_id, record).await?;
+        let next = make(current.as_deref()).map_err(PassArtifactError::Validation)?;
+        validate_content(&next).map_err(PassArtifactError::Validation)?;
+        let now = crate::providers::utils::now();
+        sqlx::query(&format!(
+            "INSERT INTO pass_artifacts ({COLUMNS}) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+             ON CONFLICT (context_key, focus_id, kind) DO UPDATE SET
+                 content = excluded.content, version = version + 1,
+                 written_by_run = excluded.written_by_run, updated_at = excluded.updated_at"
+        ))
+        .bind(context_key)
+        .bind(focus_id)
+        .bind(record.as_str())
+        .bind(&next)
+        .bind(written_by)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *conn)
+        .await?;
+        Ok(next)
+    }
+    .await;
+    finish_write(conn, result).await
+}
 
 /// Idempotent upsert with version compare-and-set. Refused once the chat is
 /// latched. The rules are those of session_store::put_session_variable:
@@ -415,10 +509,21 @@ pub(crate) async fn clear_chat_in_tx(
     conn: &mut SqliteConnection,
     context_key: &str,
 ) -> Result<u64, PassArtifactError> {
-    let done = sqlx::query("DELETE FROM pass_artifacts WHERE context_key = ?")
+    let done = sqlx::query("DELETE FROM pass_artifacts WHERE context_key = ? AND kind <> ?")
         .bind(context_key)
+        .bind(RecordKind::LibrarySources.as_str())
         .execute(&mut *conn)
         .await?;
+    // items.id=906: the chosen ids go with the chat's saved data; the level stays
+    // (RecordKind::LibrarySources).
+    sqlx::query(
+        "UPDATE pass_artifacts SET content = json_set(content, '$.output_ids', json('[]'))
+         WHERE context_key = ? AND kind = ?",
+    )
+    .bind(context_key)
+    .bind(RecordKind::LibrarySources.as_str())
+    .execute(&mut *conn)
+    .await?;
     Ok(done.rows_affected())
 }
 
@@ -430,8 +535,10 @@ pub(crate) async fn sweep_older_than_in_tx(
     conn: &mut SqliteConnection,
     cutoff: &str,
 ) -> Result<u64, PassArtifactError> {
-    let done = sqlx::query("DELETE FROM pass_artifacts WHERE updated_at < ?")
+    // items.id=906: a chat's source level never expires (RecordKind::LibrarySources).
+    let done = sqlx::query("DELETE FROM pass_artifacts WHERE updated_at < ? AND kind <> ?")
         .bind(cutoff)
+        .bind(RecordKind::LibrarySources.as_str())
         .execute(&mut *conn)
         .await?;
     Ok(done.rows_affected())

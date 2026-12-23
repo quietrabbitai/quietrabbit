@@ -302,6 +302,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // chat's document: the user's own label, stored for the chat and Focus and
         // stamped on a saved output (items.id=903, decisions.id=942 Q14 to Q16)
         commands::document_session::set_document_privacy_flag,
+        // items.id=906: the Library documents the chat's document takes as sources
+        commands::document_session::set_document_sources,
+        commands::document_session::get_document_sources,
         // Group 39 in this list -- The one-document ceiling raise: a challenge with a
         // fixed disclosure, a minimum wait and a single-use token, then the audited
         // confirm (items.id=903, decisions.id=942 Q14 Path B, decisions.id=944)

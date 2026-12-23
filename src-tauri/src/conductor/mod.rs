@@ -29,6 +29,7 @@ pub mod handoff_writer;
 #[cfg(test)]
 mod handoff_writer_tests;
 pub mod launch_config;
+pub mod library_sources;
 pub mod lifecycle;
 pub mod memory_broker;
 pub mod model_block;

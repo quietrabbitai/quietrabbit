@@ -1166,6 +1166,8 @@ export const commands = {
 	getFactPolicies: (personaId: string) => typedError<FactPolicyInfo[], string>(__TAURI_INVOKE("get_fact_policies", { personaId })),
 	setFactPolicy: (personaId: string, fieldName: string, tier: number, policy: string) => typedError<FactPolicyInfo, string>(__TAURI_INVOKE("set_fact_policy", { personaId, fieldName, tier, policy })),
 	setDocumentPrivacyFlag: (personaId: string, contextKey: string, focusId: string, flag: DocumentPrivacyFlag, outputId: string | null) => typedError<DocumentSessionView, string>(__TAURI_INVOKE("set_document_privacy_flag", { personaId, contextKey, focusId, flag, outputId })),
+	setDocumentSources: (personaId: string, contextKey: string, focusId: string, outputIds: string[]) => typedError<DocumentSourcesView, string>(__TAURI_INVOKE("set_document_sources", { personaId, contextKey, focusId, outputIds })),
+	getDocumentSources: (personaId: string, contextKey: string, focusId: string) => typedError<DocumentSourcesView, string>(__TAURI_INVOKE("get_document_sources", { personaId, contextKey, focusId })),
 	requestDocumentCeilingRaise: (personaId: string, contextKey: string, focusId: string, target: ExternalAccess) => typedError<RaiseChallengeView, string>(__TAURI_INVOKE("request_document_ceiling_raise", { personaId, contextKey, focusId, target })),
 	confirmDocumentCeilingRaise: (token: string, acknowledged: boolean) => typedError<DocumentRaiseView, string>(__TAURI_INVOKE("confirm_document_ceiling_raise", { token, acknowledged })),
 	getSharedLogSummary: (personaId: string, window: SharedLogWindow, utcOffsetMinutes: number, focusId: string | null, providerId: string | null) => typedError<SharedLogSummary, string>(__TAURI_INVOKE("get_shared_log_summary", { personaId, window, utcOffsetMinutes, focusId, providerId })),
@@ -1803,6 +1805,20 @@ export type DocumentSettingsView = {
 	chosen: Settings | null,
 	/**  The settings where chosen differs from usual, in ALL order. */
 	changed: DocumentSettingName[],
+};
+
+/**  One chosen source. */
+export type DocumentSourceView = {
+	output_id: string,
+	/**  None when the document is no longer usable. */
+	title: string | null,
+	available: boolean,
+};
+
+/**  The chat's sources, as stored. */
+export type DocumentSourcesView = {
+	focus_id: string,
+	sources: DocumentSourceView[],
 };
 
 /**

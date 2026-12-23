@@ -14,7 +14,8 @@
 //   3. the park reason of every run of the chat (run_park_store::clear_park);
 //   4. the chat's plan approvals (plan_approval_store::delete_chat_in_tx); the memory home
 //      is cleared by the caller (PlanMemory::clear_chat);
-//   5. the chat's pass artifacts (pass_artifact_store::clear_chat_in_tx);
+//   5. the chat's pass artifacts (pass_artifact_store::clear_chat_in_tx; a source record
+//      keeps its sensitivity level and loses its ids, items.id=906);
 //   6. the reviews of the chat's ENDED runs (complete, failed, cancelled, after step 1:
 //      step_review_store::delete_reviews_of_ended_chat_runs_in_tx, its one delete). A run
 //      that has not ended keeps its reviews: review_prompt reuses an earlier one;
