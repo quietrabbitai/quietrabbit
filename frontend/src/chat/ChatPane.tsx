@@ -94,6 +94,9 @@ export interface ChatPaneProps {
    *  modal is open. The caller hides any native provider pane while it is,
    *  because a native pane draws above the webview and would cover the modal. */
   onCopyModalOpenChange?: (open: boolean) => void
+  /** items.id=685: the Persona's name while the account has only this one, else
+   *  null. Named in a second line under the empty transcript's notice. */
+  firstUseName?: string | null
 }
 
 /** Hand-declared, not generated: RunStatusPayload (conductor/lifecycle.rs)
@@ -256,6 +259,7 @@ export function ChatPane({
   collapsed = false,
   onExpand,
   onCopyModalOpenChange,
+  firstUseName = null,
 }: ChatPaneProps) {
   const { t } = useTranslation()
   const [messages, setMessages] = useState<MessageInfo[]>([])
@@ -1729,6 +1733,9 @@ export function ChatPane({
           )}
           {messages.length === 0 && !loadError && (
             <p>{t('navShell.chat.emptyTranscript')}</p>
+          )}
+          {messages.length === 0 && !loadError && firstUseName !== null && (
+            <p>{t('navShell.chat.firstUseLine', { name: firstUseName })}</p>
           )}
           <ul className="chat-pane__message-list" ref={messageListRef} onDragStart={blockTranscriptDrag}>
             {messages.map((m) => {

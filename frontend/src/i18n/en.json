@@ -382,6 +382,7 @@
     },
     "chat": {
       "emptyTranscript": "No messages yet.",
+      "firstUseLine": "You're in your {{name}} space.",
       "loadError": "Could not load messages: {{message}}",
       "sendError": "Could not send: {{message}}",
       "inputLabel": "Message",

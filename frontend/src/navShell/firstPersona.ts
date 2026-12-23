@@ -36,6 +36,12 @@ export function autoSelectStep(
   return { settled: true, select }
 }
 
+/** The name for the empty chat's first-use line: only while the account has the
+ *  one Persona, and it is the selected one. */
+export function firstUseName(personas: PersonaInfo[], selectedId: string | null): string | null {
+  return personas.length === 1 && personas[0].id === selectedId ? personas[0].display_name : null
+}
+
 type Answer<T> = { status: 'ok'; data: T } | { status: 'error'; error: string }
 
 export interface FirstPersonaApi {

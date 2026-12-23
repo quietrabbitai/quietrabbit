@@ -43,7 +43,7 @@ import { commands, type PopupOpenedPayload, type ChatInfo, type PaneRectFraction
 import { ChatPane } from '../chat/ChatPane'
 import { ChatHistoryList } from '../chat/ChatHistoryList'
 import { PersonaBox } from './persona/PersonaBox'
-import { autoSelectStep } from './firstPersona'
+import { autoSelectStep, firstUseName } from './firstPersona'
 import { isBlockingOverlayActive, subscribeBlockingOverlay } from '../auth/blockingOverlay'
 import { requireCurrentUserId, type DominancePairState } from './navShellConfig'
 import { CloudChatCollapsedStrip } from './CloudChatCollapsedStrip'
@@ -793,6 +793,7 @@ export function CloudChatAccessPane({
               collapsed={floor || dominant === 'cloudChat'}
               onExpand={floor ? onFloorExpand : reclaimChatAndPromote}
               onCopyModalOpenChange={setCopyModalOpen}
+              firstUseName={firstUseName(personas, personaId)}
             />
           ) : floor ? (
             // items.id=391 (Jason, 2026-09-02, second pass): "compressed"

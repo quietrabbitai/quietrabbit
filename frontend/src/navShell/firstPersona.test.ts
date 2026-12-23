@@ -13,6 +13,7 @@ import type { PersonaInfo } from '../bindings.ts'
 import {
   autoSelectStep,
   createFirstPersona,
+  firstUseName,
   PERSONAL_PERSONA_NAME,
   showFirstPersonaCard,
   type FirstPersonaApi,
@@ -71,6 +72,12 @@ assert.deepEqual(autoSelectStep(true, one, null, false), { settled: true, select
   assert.deepEqual(selections, ['a'])
 }
 
+// The first-use line: only with one Persona, and only for the selected one.
+assert.equal(firstUseName(one, 'a'), 'a')
+assert.equal(firstUseName(one, null), null)
+assert.equal(firstUseName(two, 'a'), null)
+assert.equal(firstUseName([], null), null)
+
 // The card's action.
 function fakeApi(initial: PersonaInfo[], failCreate = false) {
   const store = [...initial]
@@ -128,6 +135,7 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const read = (file: string) => fs.readFileSync(path.join(here, file), 'utf8')
 const pane = read('CloudChatAccessPane.tsx')
 assert.match(pane, /autoSelectStep\(/)
+assert.match(pane, /firstUseName=\{firstUseName\(personas, personaId\)\}/)
 assert.match(pane, /if \(step\.select\) handleStartNewChat\(step\.select\)/)
 assert.match(read('persona/FirstPersonaCard.tsx'), /commands\.createPersona\(/)
 assert.match(read('NavShell.tsx'), /showFirstPersonaCard\(personas\)/)
