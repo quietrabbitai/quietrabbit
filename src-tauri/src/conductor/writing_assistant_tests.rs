@@ -814,6 +814,18 @@ async fn every_model_step_resolves_on_the_shipped_cells_and_parks_without_them()
     .await;
 }
 
+/// items.id=906 (rider G1-4).
+#[test]
+fn a_blank_entry_does_not_reject_the_whole_brief() {
+    use crate::conductor::store_writer::parse_brief;
+    let b = parse_brief(r#"{"task":"t","recipient":"  ","points":["a","","  "]}"#).unwrap();
+    assert_eq!(b.recipient, None);
+    assert_eq!(b.points, ["a"]);
+    // Nothing left to say, or nothing to say it for, is still refused.
+    assert!(parse_brief(r#"{"task":"t","points":["", " "]}"#).is_none());
+    assert!(parse_brief(r#"{"task":" ","points":["a"]}"#).is_none());
+}
+
 #[test]
 fn a_brief_is_read_out_of_a_fence_and_nothing_else_is_accepted() {
     use crate::conductor::store_writer::parse_brief;

@@ -797,8 +797,9 @@ pub(crate) fn parse_brief(
     if end <= start {
         return None;
     }
-    let brief: crate::conductor::model_block::brief::StructuredBrief =
+    let mut brief: crate::conductor::model_block::brief::StructuredBrief =
         serde_json::from_str(&text[start..=end]).ok()?;
+    brief.drop_blank_entries();
     brief.validate().ok()?;
     Some(brief)
 }
