@@ -414,6 +414,28 @@ pub fn exclude_libs_link_arg() -> &'static str {
     "cargo:rustc-link-arg=-Wl,--exclude-libs,ALL"
 }
 
+/// The linker line of a static build that keeps the archives' symbols out of
+/// what the binaries export, or None where no linker option does it. Linux:
+/// exclude_libs_link_arg. macOS: Apple's ld has no --exclude-libs, so the list
+/// of exported symbols is an empty file, macos-exports.txt in `manifest_dir`.
+/// It is a plain rustc-link-arg, the only kind that also reaches the library's
+/// unit-test binary. rustc passes a list of its own for the cdylib, and ld is
+/// expected to merge the two, so the cdylib keeps what rustc exports. Measured
+/// by the macOS CI job, not by any test here (items.id=700).
+pub fn symbol_hiding_link_arg(target_os: &str, manifest_dir: &str) -> Option<String> {
+    match target_os {
+        "linux" => Some(exclude_libs_link_arg().to_owned()),
+        "macos" => Some(format!(
+            "cargo:rustc-link-arg=-Wl,-exported_symbols_list,{}",
+            Path::new(manifest_dir).join(MACOS_EXPORT_LIST).display()
+        )),
+        _ => None,
+    }
+}
+
+/// The exported-symbols list of a macOS static build: comments only.
+pub const MACOS_EXPORT_LIST: &str = "macos-exports.txt";
+
 /// The panic text for SqlcipherGate::ReleaseBlocked.
 pub fn sqlcipher_blocked_message() -> String {
     format!(

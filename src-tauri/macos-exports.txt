@@ -1,0 +1,3 @@
+# The symbols a macOS static build exports: none (items.id=700). build.rs gives
+# this list to the linker so that no SQLCipher or OpenSSL symbol of the static
+# archives is exported. Keep it to comments.
