@@ -25,7 +25,6 @@ import { cancelRetryWait } from './retryWait'
 import { useRetryWait } from './useRetryWait'
 import {
   finalFailureStore,
-  isFreshReply,
   noticeFor,
   type ResumeBaseline,
 } from './finalFailure'
@@ -46,7 +45,9 @@ import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { StrategyChooser } from '../runPlan/StrategyChooser'
 import { PlanApprovedChip } from '../runPlan/PlanApprovedChip'
 import { RunStopNotice } from '../runPlan/RunStopNotice'
-import { isParkCode, parkEndsWriting, stopActions, type StopAction } from '../runPlan/planStops'
+import { isParkCode, parkEndsWriting, stopActions, stopCodeReplyText, type StopAction } from '../runPlan/planStops'
+import { findParkedRun, isNewReply, parkCandidates, RunMoves } from '../runPlan/parkedRun'
+import { parkReads } from '../runPlan/parkedRunApi'
 import type { CardKind } from '../runPlan/planCards'
 import { simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
 
@@ -263,6 +264,10 @@ export function ChatPane({
   /** items.id=904 (design S6): the run of this chat that parked, with its code. */
   const [runStop, setRunStop] = useState<{ runId: string; code: string } | null>(null)
   const [runStopBusy, setRunStopBusy] = useState(false)
+  /** items.id=1068: finished runs (never asked about again) and what the run events
+   *  said while a parked-run read was under way. */
+  const [settledRuns] = useState(() => new Set<string>())
+  const [runMoves] = useState(() => new RunMoves())
   /** items.id=416: state machine for the native-copy Gate3 review UX --
    *  see the CopyReviewState/COPY_REVIEW_* constants above this component. */
   const [copyReview, setCopyReview] = useState<CopyReviewState>({ phase: 'idle' })
@@ -678,7 +683,7 @@ export function ChatPane({
                   .reverse()
                   .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
               : undefined
-          if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+          if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
             finalize(result)
             return
           }
@@ -700,7 +705,7 @@ export function ChatPane({
                 .reverse()
                 .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
             : undefined
-        if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+        if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
           finalize(result)
           return
         }
@@ -717,7 +722,7 @@ export function ChatPane({
                 .reverse()
                 .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
             : undefined
-        if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+        if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
           // Content arrived in the same tick the timeout fired -- resolve
           // normally, same as the interval poll below would have.
           finalize(result)
@@ -925,10 +930,14 @@ export function ChatPane({
   // still-streaming response shows up here too, not just a finished one.
   const lastAssistantMessage = [...messages].reverse().find((m) => m.sender === 'assistant')
 
+  // items.id=1068: a park code is never printed. The collapsed strip shows no notice,
+  // so there such a row always reads "didn't finish".
   const lastAssistantSnippet = lastAssistantMessage
     ? lastAssistantMessage.id === liveMessageId && liveContent
       ? liveContent
-      : lastAssistantMessage.content
+      : stopCodeReplyText(lastAssistantMessage, null) !== null
+        ? t('navShell.chat.replyDidNotFinish')
+        : lastAssistantMessage.content
     : null
 
   // items.id=416 (decisions.id=766): shows a copy-review outcome, then
@@ -1348,9 +1357,12 @@ export function ChatPane({
     : ''
 
   // The newest final failure's sentence, for the one polite announcement.
-  const finalFailureAnnouncement =
-    [...messages].reverse().find((m) => noticeFor(m, { get: finalFailureOf }) !== undefined)
-      ?.content ?? ''
+  const announced = [...messages].reverse().find((m) => noticeFor(m, { get: finalFailureOf }) !== undefined)
+  const finalFailureAnnouncement = !announced
+    ? ''
+    : stopCodeReplyText(announced, null) !== null
+      ? t('navShell.chat.replyDidNotFinish')
+      : announced.content
 
   // Try again on a final failure: resume the parked run. The run was
   // checkpointed at the step that failed, so it runs that step again from a
@@ -1374,8 +1386,10 @@ export function ChatPane({
     let unlisten: UnlistenFn | undefined
     listen<RunStatusPayload>('run-status-update', (event) => {
       const { focus_run_id: runId, status, park_code: code, crisis_resource_block: crisis } = event.payload
+      if (status !== 'awaiting_user') runMoves.noteMoved(runId)
       if (!chatRunIdsRef.current.has(runId)) return
       if (status === 'awaiting_user' && typeof code === 'string' && code !== '') {
+        runMoves.notePark()
         setRunStop({ runId, code })
         // The parked run writes nothing more until it is resumed, so the pane stops
         // showing it as writing; otherwise the notice's buttons stay disabled behind
@@ -1398,7 +1412,23 @@ export function ChatPane({
       cancelled = true
       unlisten?.()
     }
-  }, [contextKey, personaId])
+  }, [contextKey, personaId, runMoves])
+
+  // items.id=1068: a run that parked with no event for this pane (closed, another chat,
+  // before a restart, or before the run's id was known) is read while the pane is idle:
+  // the newest run of this chat that is awaiting_user.
+  const parkRunIds = parkCandidates(messages, contextKey).join(' ')
+  const idle = activeRunId === null
+  useEffect(() => {
+    if (!idle || parkRunIds === '') return
+    const reads = latestReads()
+    const read = reads.begin()
+    findParkedRun(parkReads(personaId), parkRunIds.split(' '), settledRuns, runMoves, read).then((found) => {
+      if (read.stale || !found) return
+      setRunStop((current) => (current?.runId === found.runId ? current : found))
+    })
+    return () => reads.cancel()
+  }, [personaId, contextKey, parkRunIds, idle, settledRuns, runMoves])
 
   /** resume_run for a parked run (the stop notice's Try again, and after an approval
    *  made from the notice). The run then reports through the normal events. */
@@ -1406,24 +1436,33 @@ export function ChatPane({
     (runId: string) => {
       setRunStopBusy(true)
       setTryAgainError(null)
+      runMoves.noteMoved(runId)
+      // items.id=1068: the parked row already holds text, which the content polls must
+      // not take for the new reply (the same baseline Try again on a failure sets).
+      const row = [...messages].reverse().find((m) => m.sender === 'assistant' && m.focus_run_id === runId)
+      const baseline: ResumeBaseline = { runId, staleContent: row?.content ?? '' }
+      resumingRef.current = baseline
+      setResuming(baseline)
       setActiveRunId(runId)
+      const undo = (message: string) => {
+        resumingRef.current = null
+        setResuming(null)
+        setActiveRunId(null)
+        setTryAgainError({ runId, message })
+      }
       commands
         .resumeRun({ run_id: runId, persona_id: personaId })
         .then((result) => {
           if (result.status === 'ok') {
             setRunStop((current) => (current?.runId === runId ? null : current))
           } else {
-            setActiveRunId(null)
-            setTryAgainError({ runId, message: result.error })
+            undo(result.error)
           }
         })
-        .catch((e: unknown) => {
-          setActiveRunId(null)
-          setTryAgainError({ runId, message: e instanceof Error ? e.message : String(e) })
-        })
+        .catch((e: unknown) => undo(e instanceof Error ? e.message : String(e)))
         .finally(() => setRunStopBusy(false))
     },
-    [personaId],
+    [personaId, messages, runMoves],
   )
 
   const handleStopAction = (action: StopAction) => {
@@ -1531,6 +1570,8 @@ export function ChatPane({
           )}
           <ul className="chat-pane__message-list" ref={messageListRef} onDragStart={blockTranscriptDrag}>
             {messages.map((m) => {
+              const codeRow = stopCodeReplyText(m, runStop?.runId ?? null)
+              const codeText = codeRow === 'didNotFinish' ? t('navShell.chat.replyDidNotFinish') : ''
               return (
                 <li
                   key={m.id}
@@ -1539,7 +1580,7 @@ export function ChatPane({
                 >
                   {noticeFor(m, { get: finalFailureOf }) && resumingNow?.runId !== m.focus_run_id ? (
                     <FinalFailureNotice
-                      sentence={m.content}
+                      sentence={codeRow === null ? m.content : codeText}
                       busy={isGenerating}
                       onTryAgain={() => handleTryAgain(m)}
                     />
@@ -1549,7 +1590,9 @@ export function ChatPane({
                         ? ''
                         : m.id === liveMessageId && liveContent
                           ? liveContent
-                          : emptyReplyNotice(m, deadRunIds) === 'stopped'
+                          : codeRow !== null
+                            ? codeText
+                            : emptyReplyNotice(m, deadRunIds) === 'stopped'
                             ? t('navShell.chat.replyStopped')
                             : emptyReplyNotice(m, deadRunIds) === 'didNotFinish'
                               ? t('navShell.chat.replyDidNotFinish')

@@ -31,6 +31,42 @@ export type ParkCode = (typeof PARK_CODES)[number]
  *  then resume_run); `retry` is resume_run; `choose` opens the plan again. */
 export type StopAction = 'local' | 'retry' | 'choose'
 
+/** The spend gate's block codes (spend/codes.rs). They park a run too, and the notice
+ *  shows them with its generic lines. Kept in sync by planStops.test.ts. */
+export const SPEND_BLOCK_CODES = [
+  'spend_block.consent_required',
+  'spend_block.reconsent_required',
+  'spend_block.price_unknown',
+  'spend_block.cap_required',
+  'spend_block.limit_reached',
+  'spend_block.budget_approval_required',
+  'spend_block.rate_limited_long_wait',
+  'spend_block.ledger_unavailable',
+  'spend_block.model_retired',
+  'spend_block.model_unavailable',
+  'spend_block.model_output_limit_required',
+] as const
+
+const STOP_CODES: ReadonlySet<string> = new Set<string>([...PARK_CODES, ...SPEND_BLOCK_CODES])
+
+/** A reply row that holds only a park or spend code (items.id=1068): the backend saves a
+ *  parked step's failure text into the reply, and that text is the code. It takes an
+ *  error row whose whole content is a known code; a real reply that mentions one, or is
+ *  one, is not an error row and is shown. */
+export function isStopCodeReply(m: { sender: string; is_error: boolean; content: string }): boolean {
+  return m.sender === 'assistant' && m.is_error && STOP_CODES.has(m.content)
+}
+
+/** What stands in for such a row: nothing for the run whose notice is on screen, else
+ *  "That reply didn't finish.". Null: not such a row, show it as it is. */
+export function stopCodeReplyText(
+  m: { sender: string; is_error: boolean; content: string; focus_run_id: string | null },
+  noticedRunId: string | null,
+): 'blank' | 'didNotFinish' | null {
+  if (!isStopCodeReply(m)) return null
+  return noticedRunId !== null && m.focus_run_id === noticedRunId ? 'blank' : 'didNotFinish'
+}
+
 export function isParkCode(code: string | null | undefined): code is ParkCode {
   return typeof code === 'string' && (PARK_CODES as readonly string[]).includes(code)
 }

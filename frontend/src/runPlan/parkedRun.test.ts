@@ -1,0 +1,192 @@
+// Plain-assertion test for the parked-run read (items.id=1068):
+//
+//   node --experimental-strip-types src/runPlan/parkedRun.test.ts
+//
+// (also wired as part of `npm test`.)
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import type { MessageInfo, RunParkView } from '../bindings.ts'
+import { latestReads } from '../lib/reads.ts'
+import { findParkedRun, isNewReply, MAX_PARK_CANDIDATES, parkCandidates, RunMoves, type ParkReads } from './parkedRun.ts'
+import type { PlanResult } from './runPlanFlow.ts'
+
+function reply(runId: string, over: Partial<MessageInfo> = {}): MessageInfo {
+  return {
+    id: `m-${runId}`,
+    context_key: 'chat-1',
+    sender: 'assistant',
+    content: 'done',
+    focus_run_id: runId,
+    created_at: '2026-12-23T00:00:00Z',
+    is_error: false,
+    personal_flagged: false,
+    reply_status: 'complete',
+    provider_id: null,
+    model_id: null,
+    ...over,
+  }
+}
+
+const ok = <T>(data: T): Promise<PlanResult<T>> => Promise.resolve({ status: 'ok', data })
+
+function park(runId: string): RunParkView {
+  return { run_id: runId, action_id: 'draft', code: 'step_review.blocked', params_json: '{}' }
+}
+
+/** A backend holding these statuses; every parked run has a park unless listed. */
+function backend(statuses: Record<string, string>, unparked: string[] = []) {
+  const calls = { status: [] as string[], park: [] as string[] }
+  const api: ParkReads = {
+    getRunStatus: (id) => {
+      calls.status.push(id)
+      return ok(statuses[id] ?? null)
+    },
+    getRunPark: (id) => {
+      calls.park.push(id)
+      return ok(unparked.includes(id) ? null : park(id))
+    },
+  }
+  return { api, calls }
+}
+
+const fresh = () => latestReads().begin()
+const find = (api: ParkReads, ids: string[], moves = new RunMoves(), settled = new Set<string>()) =>
+  findParkedRun(api, ids, settled, moves, fresh())
+
+// T1 a run parked while the pane was closed: the chat's rows alone find its notice.
+{
+  const rows = [reply('run-1', { content: 'step_review.blocked', is_error: true })]
+  const { api, calls } = backend({ 'run-1': 'awaiting_user' })
+  assert.deepEqual(await find(api, parkCandidates(rows, 'chat-1')), { runId: 'run-1', code: 'step_review.blocked' })
+  assert.deepEqual(calls.park, ['run-1'], 'the park is read once')
+}
+
+// T2 candidates: this chat's replies only, newest first, distinct, bounded.
+{
+  const rows = [
+    reply('old'),
+    reply('other-chat', { context_key: 'chat-2' }),
+    reply('user-row', { sender: 'user' }),
+    reply('none', { focus_run_id: null }),
+    reply('new'),
+    reply('new', { id: 'again' }),
+  ]
+  assert.deepEqual(parkCandidates(rows, 'chat-1'), ['new', 'old'])
+  const many = Array.from({ length: 14 }, (_, i) => reply(`run-${i}`))
+  const ids = parkCandidates(many, 'chat-1')
+  assert.equal(ids.length, MAX_PARK_CANDIDATES)
+  assert.equal(MAX_PARK_CANDIDATES, 10)
+  assert.equal(ids[0], 'run-13')
+
+  // The newest awaiting_user run, not the newest reply.
+  const { api, calls } = backend({ new: 'complete', old: 'awaiting_user', older: 'awaiting_user' })
+  assert.equal((await find(api, ['new', 'old', 'older']))?.runId, 'old')
+  assert.deepEqual(calls.park, ['old'])
+}
+
+// T3 no park is read for a run that is not awaiting_user, and finished runs are asked once.
+{
+  const settled = new Set<string>()
+  const { api, calls } = backend({ a: 'running', b: 'complete', c: 'cancelled', d: 'failed', e: 'paused' })
+  assert.equal(await find(api, ['a', 'b', 'c', 'd', 'e', 'f'], new RunMoves(), settled), null)
+  assert.deepEqual(calls.park, [])
+  assert.deepEqual([...settled], ['b', 'c', 'd'])
+  calls.status.length = 0
+  await find(api, ['a', 'b', 'c', 'd'], new RunMoves(), settled)
+  assert.deepEqual(calls.status, ['a'])
+
+  // A parked run with no park row (a hand-off pause) shows nothing, and ends the search.
+  const none = backend({ a: 'awaiting_user', b: 'awaiting_user' }, ['a'])
+  assert.equal(await find(none.api, ['a', 'b']), null)
+  assert.deepEqual(none.calls.park, ['a'])
+
+  // A call that fails or throws shows nothing and does not throw.
+  const broken: ParkReads = {
+    getRunStatus: () => Promise.reject(new Error('gone')),
+    getRunPark: () => ok(null),
+  }
+  assert.equal(await find(broken, ['a']), null)
+}
+
+// T4 a read overtaken by the chat or by an event is dropped.
+{
+  const reads = latestReads()
+  const read = reads.begin()
+  const { api } = backend({ a: 'awaiting_user' })
+  const stale = findParkedRun(api, ['a'], new Set(), new RunMoves(), read)
+  reads.cancel()
+  assert.equal(await stale, null)
+
+  // The chat changes while the park itself is being read.
+  const late = latestReads()
+  const lateRead = late.begin()
+  const switching: ParkReads = {
+    getRunStatus: () => ok('awaiting_user'),
+    getRunPark: (id) => {
+      late.cancel()
+      return ok(park(id))
+    },
+  }
+  assert.equal(await findParkedRun(switching, ['a'], new Set(), new RunMoves(), lateRead), null)
+
+  for (const happens of [(m: RunMoves) => m.noteMoved('a'), (m: RunMoves) => m.notePark()]) {
+    const moves = new RunMoves()
+    const during: ParkReads = {
+      getRunStatus: () => ok('awaiting_user'),
+      getRunPark: (id) => {
+        happens(moves)
+        return ok(park(id))
+      },
+    }
+    assert.equal(await find(during, ['a'], moves), null)
+  }
+  // Another run moving on changes nothing.
+  const moves = new RunMoves()
+  const other: ParkReads = {
+    getRunStatus: () => ok('awaiting_user'),
+    getRunPark: (id) => {
+      moves.noteMoved('b')
+      return ok(park(id))
+    },
+  }
+  assert.equal((await find(other, ['a'], moves))?.runId, 'a')
+}
+
+// Try again on a parked run: the code the park left is not the new reply, even when the
+// pane's copy of the row was still empty (the park event came before any reload).
+{
+  const code = { sender: 'assistant', is_error: true, content: 'step_review.blocked' }
+  const real = { sender: 'assistant', is_error: false, content: 'Here is the draft.' }
+  for (const staleContent of ['', 'step_review.blocked']) {
+    const baseline = { runId: 'a', staleContent }
+    assert.equal(isNewReply(code, 'a', baseline), false, `stale ${staleContent}`)
+    assert.equal(isNewReply(real, 'a', baseline), true)
+  }
+  // Without a resume of this run the row is final: the poll must end on it.
+  assert.equal(isNewReply(code, 'a', null), true)
+  assert.equal(isNewReply(code, 'a', { runId: 'b', staleContent: '' }), true)
+}
+
+// The pane's wiring. No component harness exists, so these are source checks.
+{
+  const src = fs.readFileSync(new URL('../chat/ChatPane.tsx', import.meta.url), 'utf8')
+  assert.equal(src.split('findParkedRun(').length - 1, 1, 'one place reads the parked run')
+  const resume = src.slice(src.indexOf('const resumeParkedRun = useCallback('), src.indexOf('const handleStopAction'))
+  assert.match(resume, /resumingRef\.current = baseline\s+setResuming\(baseline\)\s+setActiveRunId\(runId\)/)
+  assert.equal(src.split('isNewReply(liveRow, activeRunId, resumingRef.current)').length - 1, 3, 'every content poll')
+  assert.doesNotMatch(src, /isFreshReply\(/)
+  assert.match(src, /if \(status !== 'awaiting_user'\) runMoves\.noteMoved\(runId\)\s+if \(!chatRunIdsRef/)
+  assert.match(src, /runMoves\.notePark\(\)\s+setRunStop\(\{ runId, code \}\)/)
+}
+
+console.log('parkedRun.test.ts: ok')
+
+// Every place ChatPane prints a reply's text goes past the code check.
+{
+  const src = fs.readFileSync(new URL('../chat/ChatPane.tsx', import.meta.url), 'utf8')
+  assert.match(src, /stopCodeReplyText\(m, runStop\?\.runId \?\? null\)/, 'the transcript row')
+  assert.match(src, /: codeRow !== null\s+\? codeText/, 'the reply text')
+  assert.match(src, /sentence=\{codeRow === null \? m\.content : codeText\}/, 'the final failure notice')
+  assert.match(src, /: stopCodeReplyText\(lastAssistantMessage, null\) !== null\s+\? t\(/, 'the collapsed strip')
+  assert.match(src, /: stopCodeReplyText\(announced, null\) !== null/, 'the screen reader announcement')
+}
