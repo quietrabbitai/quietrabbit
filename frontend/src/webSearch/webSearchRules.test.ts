@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { enterSends, inputRows, isThisChat, offerSurvives, webSearchErrorText } from './webSearchRules.ts'
+import { enterSends, inputRows, isThisChat, keepsEnd, offerSurvives, webSearchErrorText } from './webSearchRules.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const read = (...p: string[]) => fs.readFileSync(path.join(HERE, ...p), 'utf8')
@@ -63,5 +63,26 @@ assert.ok(!card.includes('dismissWebSearch'))
 const pane = read('..', 'chat', 'ChatPane.tsx')
 assert.ok(pane.includes('commands.dismissWebSearch(personaId, contextKey)'))
 assert.ok(/<textarea[\s\S]{0,200}chat-pane-input-/.test(pane))
+
+// The card shortens the transcript: one that showed its end stays at its end.
+{
+  // 1000px of chat, a 600px pane at its end, then the card takes 200px.
+  const at = (scrollTop: number, clientHeight = 400) => ({ scrollTop, scrollHeight: 1000, clientHeight })
+  assert.equal(keepsEnd(at(400), 600), true)
+  assert.equal(keepsEnd(at(396), 600), true)
+  assert.equal(keepsEnd(at(395), 600), false)
+  // Scrolled up: not moved.
+  assert.equal(keepsEnd(at(100), 600), false)
+  // Nothing to scroll before the card, and the card makes it overflow.
+  assert.equal(keepsEnd({ scrollTop: 0, scrollHeight: 500, clientHeight: 300 }, 500), true)
+  // The card grows again (edit box, two choices).
+  assert.equal(keepsEnd(at(600, 300), 400), true)
+  // Taller or unchanged: left alone.
+  assert.equal(keepsEnd(at(400, 600), 400), false)
+  assert.equal(keepsEnd(at(400, 600), 600), false)
+  assert.equal(keepsEnd(at(597, 403), 400), false)
+  const pane = read('..', 'chat', 'ChatPane.tsx')
+  assert.match(pane, /new ResizeObserver\(\(\) => \{\s*if \(keepsEnd\(el, height\)\) el\.scrollTop = el\.scrollHeight\s*height = el\.clientHeight/)
+}
 
 console.log('webSearchRules.test.ts: all assertions passed')

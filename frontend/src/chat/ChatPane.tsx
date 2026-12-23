@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { SearchCard } from '../webSearch/SearchCard'
-import { enterSends, inputRows } from '../webSearch/webSearchRules'
+import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
@@ -1329,6 +1329,21 @@ export function ChatPane({
     if (!el) return
     el.scrollTop = el.scrollHeight
   }, [collapsed, messages])
+
+  // items.id=939: the web search card under the transcript shortens it, which
+  // would hide the end of the reply. A transcript that was at its end stays there.
+  useEffect(() => {
+    if (collapsed) return
+    const el = transcriptRef.current
+    if (!el) return
+    let height = el.clientHeight
+    const observer = new ResizeObserver(() => {
+      if (keepsEnd(el, height)) el.scrollTop = el.scrollHeight
+      height = el.clientHeight
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [collapsed])
 
   useEffect(() => {
     return () => {

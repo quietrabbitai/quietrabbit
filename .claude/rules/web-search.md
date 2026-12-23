@@ -37,4 +37,6 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
   search_query (personal_015) keeps the approved text: a RECORDED EXCEPTION to the "no raw value in the
   disclosure log" rule, for this column only. A launcher that starts and then fails is not detected, so
   Copy is always shown.
+- THE CARD AND THE TRANSCRIPT. The card shortens the transcript. ChatPane's ResizeObserver keeps a
+  transcript that showed its end at its end (webSearchRules.keepsEnd) and leaves a scrolled-up one.
 - NO LOG carries a search or a message (a scan in open.rs; the measure test checks a marker).
