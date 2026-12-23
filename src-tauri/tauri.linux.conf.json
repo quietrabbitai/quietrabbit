@@ -44,7 +44,9 @@
           "libwebkit2gtk-4.1-0",
           "libjavascriptcoregtk-4.1-0",
           "libsoup-3.0-0",
-          "libvulkan1"
+          "libvulkan1",
+          "libgles2",
+          "libegl1"
         ],
         "recommends": [
           "xdg-utils"
@@ -102,7 +104,9 @@
           "libjavascriptcoregtk-4.1.so.0()(64bit)",
           "libsoup-3.0.so.0()(64bit)",
           "libvulkan.so.1()(64bit)",
-          "libsoftokn3.so()(64bit)"
+          "libsoftokn3.so()(64bit)",
+          "libGLESv2.so.2()(64bit)",
+          "libEGL.so.1()(64bit)"
         ],
         "recommends": [
           "xdg-utils"

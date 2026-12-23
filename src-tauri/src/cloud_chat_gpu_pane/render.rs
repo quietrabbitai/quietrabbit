@@ -49,6 +49,7 @@ use crate::cloud_chat_gpu_pane::cache_gate::GatedCache;
 use crate::cloud_chat_gpu_pane::linux::gl_target::{
     capture_accelerated_paint, DupedAcceleratedPaintInfo,
 };
+use crate::cloud_chat_gpu_pane::mailbox::{mailbox, Dispose, MailReceiver, MailSender};
 use crate::cloud_chat_gpu_pane::nav_hosts::{
     classify, classify_new_window, log_host, BounceGuard, HostSet, NavDecision, NewWindowDecision,
     WindowKind,
@@ -699,6 +700,43 @@ pub enum PopupLifecycleEvent {
     Closed,
 }
 
+wrap_task! {
+    struct CloseBrowserTask {
+        browser: cef::Browser,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(host) = self.browser.host() {
+                host.close_browser(true as _);
+            }
+        }
+    }
+}
+
+/// A browser nobody will hold is closed (mailbox.rs). Forced: there is no page
+/// to ask.
+///
+/// The close is POSTED to CEF's UI thread. A send into a closed mailbox happens
+/// inside `on_after_created`, and closing there frees the browser while CEF is
+/// still creating it: a segfault on CEF 158 (tests/cef_key_input.rs).
+impl Dispose for cef::Browser {
+    fn dispose(self) {
+        let mut task = CloseBrowserTask::new(self);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            log::error!("cloud_chat_gpu_pane::render: could not post a browser close");
+        }
+    }
+}
+
+impl Dispose for PopupLifecycleEvent {
+    fn dispose(self) {
+        if let PopupLifecycleEvent::Ready(browser) = self {
+            browser.dispose();
+        }
+    }
+}
+
 /// One `on_before_popup` request, handed from CEF's UI thread (where that
 /// callback runs -- see `PaneLifeSpanHandler::on_before_popup`'s own doc for
 /// why it cannot touch `PaneManager`/GTK directly) to `pane_host.rs`'s
@@ -706,7 +744,7 @@ pub enum PopupLifecycleEvent {
 /// to `glarea_size` for resolving the popup's actual on-screen rect.
 pub struct PopupRequested {
     pub parent_key: PaneKey,
-    pub events_rx: std::sync::mpsc::Receiver<PopupLifecycleEvent>,
+    pub events_rx: MailReceiver<PopupLifecycleEvent>,
     pub size: Arc<Mutex<LogicalSize>>,
     pub features: PopupFeatureInts,
     /// The popup render handler's generation, retired when the popup closes
@@ -926,7 +964,7 @@ pub struct PopupRenderHandler {
     /// The *parent* pane's key -- which `POPUP_TEXTURES` slot this popup's
     /// paint output belongs to.
     pane_key: PaneKey,
-    events_tx: std::sync::mpsc::Sender<PopupLifecycleEvent>,
+    events_tx: MailSender<PopupLifecycleEvent>,
     /// Guards the dual-capture `Ready` send above (send at most once, on
     /// this handler's first paint callback) -- `Arc<AtomicBool>`, not a
     /// plain `bool` field, since this handler is `Clone` (CEF's own
@@ -944,7 +982,7 @@ impl PopupRenderHandler {
     pub fn new(
         initial_size: LogicalSize,
         pane_key: PaneKey,
-        events_tx: std::sync::mpsc::Sender<PopupLifecycleEvent>,
+        events_tx: MailSender<PopupLifecycleEvent>,
         app_handle: tauri::AppHandle,
     ) -> (Self, Arc<Mutex<LogicalSize>>) {
         let size = Arc::new(Mutex::new(initial_size));
@@ -1172,7 +1210,7 @@ wrap_client! {
 impl ClientBuilder {
     pub(crate) fn build(
         render_handler: PaneRenderHandler,
-        browser_ready_tx: std::sync::mpsc::Sender<cef::Browser>,
+        browser_ready_tx: MailSender<cef::Browser>,
         popup_requested_tx: std::sync::mpsc::Sender<PopupRequested>,
         load_signals: LoadSignals,
         context_menu_tx: std::sync::mpsc::Sender<ContextMenuRequested>,
@@ -1254,7 +1292,7 @@ wrap_client! {
 impl PopupClientBuilder {
     pub(crate) fn build(
         render_handler: PopupRenderHandler,
-        events_tx: std::sync::mpsc::Sender<PopupLifecycleEvent>,
+        events_tx: MailSender<PopupLifecycleEvent>,
         parent_key: PaneKey,
         context_menu_tx: std::sync::mpsc::Sender<ContextMenuRequested>,
         nav: PaneNav,
@@ -1523,7 +1561,7 @@ impl RequestHandlerBuilder {
 /// UI-thread-only methods).
 #[derive(Clone)]
 pub struct PaneLifeSpanHandler {
-    browser_ready_tx: std::sync::mpsc::Sender<cef::Browser>,
+    browser_ready_tx: MailSender<cef::Browser>,
     /// This pane's own key -- identifies which pane an `on_before_popup`
     /// request (items.id=234) belongs to, since `PopupRequested` is
     /// dispatched to `pane_host.rs`'s per-tick drain rather than handled
@@ -1547,7 +1585,7 @@ pub struct PaneLifeSpanHandler {
 
 impl PaneLifeSpanHandler {
     fn new(
-        browser_ready_tx: std::sync::mpsc::Sender<cef::Browser>,
+        browser_ready_tx: MailSender<cef::Browser>,
         pane_key: PaneKey,
         popup_requested_tx: std::sync::mpsc::Sender<PopupRequested>,
         context_menu_tx: std::sync::mpsc::Sender<ContextMenuRequested>,
@@ -1576,10 +1614,14 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut cef::Browser>) {
             let Some(browser) = browser else { return; };
             log::info!("cloud_chat_gpu_pane::render: on_after_created fired, browser constructed");
-            // A closed receiver (pane window already torn down) just means
-            // this browser has nowhere to report to anymore -- not a
-            // condition worth panicking over.
-            let _ = self.handler.browser_ready_tx.send(browser.clone());
+            // items.id=1026 (PANE-3): false means the pane was closed while
+            // this browser was being created; the send closed it.
+            if !self.handler.browser_ready_tx.send(browser.clone()) {
+                log::info!(
+                    "cloud_chat_gpu_pane::render: pane browser created after its pane closed, \
+                     closing it"
+                );
+            }
         }
 
         // items.id=234: intercepts `window.open()`-style OAuth popups.
@@ -1663,7 +1705,7 @@ wrap_life_span_handler! {
                 })
                 .unwrap_or_default();
 
-            let (events_tx, events_rx) = std::sync::mpsc::channel();
+            let (events_tx, events_rx) = mailbox();
             // Initial size is a placeholder -- pane_host.rs's
             // `drain_popup_requests`/`sync_popup_sizes` apply the real
             // resolved size (and push it into this same `size` handle) on
@@ -1719,13 +1761,13 @@ impl LifeSpanHandlerBuilder {
 /// handler's own doc for why both are wired.
 #[derive(Clone)]
 pub struct PopupLifeSpanHandler {
-    events_tx: std::sync::mpsc::Sender<PopupLifecycleEvent>,
+    events_tx: MailSender<PopupLifecycleEvent>,
     /// items.id=873: the parent pane's rule 3.
     nav: PaneNav,
 }
 
 impl PopupLifeSpanHandler {
-    fn new(events_tx: std::sync::mpsc::Sender<PopupLifecycleEvent>, nav: PaneNav) -> Self {
+    fn new(events_tx: MailSender<PopupLifecycleEvent>, nav: PaneNav) -> Self {
         Self { events_tx, nav }
     }
 }
@@ -1739,24 +1781,19 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut cef::Browser>) {
             let Some(browser) = browser else { return; };
             log::info!("cloud_chat_gpu_pane::render: popup on_after_created fired");
-            // items.id=853: a failed send means the pane host already dropped
-            // this popup (the user closed it, its pane closed, or a second
-            // popup replaced it) while it was still being created, so nothing
-            // holds this browser and nothing would ever close it. Close it
-            // here, on CEF's UI thread, instead of leaking a windowless browser.
-            if self
+            // items.id=853: false means the pane host already dropped this
+            // popup (the user closed it, its pane closed, or a second popup
+            // replaced it) while it was still being created; the send closed
+            // the browser.
+            if !self
                 .handler
                 .events_tx
                 .send(PopupLifecycleEvent::Ready(browser.clone()))
-                .is_err()
             {
                 log::info!(
                     "cloud_chat_gpu_pane::render: popup created after its host dropped it, \
                      closing the browser"
                 );
-                if let Some(host) = browser.host() {
-                    host.close_browser(true as _);
-                }
             }
         }
 

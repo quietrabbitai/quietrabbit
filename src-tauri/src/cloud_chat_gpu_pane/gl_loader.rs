@@ -91,45 +91,52 @@ impl GlProcLoader {
     /// called first) -- GTK's own GL/EGL setup is what guarantees
     /// `libGLESv2.so`/`libEGL.so` are already loaded into the process
     /// (dlopen here just resolves a handle to them, does not perform
-    /// first-load initialization). Panics if a library or
-    /// `eglGetProcAddress` is missing.
-    pub fn shared() -> &'static Self {
-        static SHARED: OnceLock<GlProcLoader> = OnceLock::new();
-        SHARED.get_or_init(Self::open)
+    /// first-load initialization).
+    ///
+    /// `Err` names a library or `eglGetProcAddress` that is missing
+    /// (items.id=1026, PANE-1): the caller disables Cloud Chat. This panicked,
+    /// inside a GTK signal handler, which aborted the whole app.
+    pub fn shared() -> Result<&'static Self, &'static str> {
+        static SHARED: OnceLock<Result<GlProcLoader, String>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                Self::open(
+                    &["libGLESv2.so.2", "libGLESv2.so"],
+                    &["libEGL.so.1", "libEGL.so"],
+                )
+            })
+            .as_ref()
+            .map_err(String::as_str)
     }
 
-    fn open() -> Self {
-        let gles = unsafe {
-            libloading::Library::new("libGLESv2.so.2")
-                .or_else(|_| libloading::Library::new("libGLESv2.so"))
-                .expect(
-                    "cloud_chat_gpu_pane::gl_loader: could not dlopen libGLESv2 -- required for GTK GL \
-                     interop on Linux/EGL",
-                )
-        };
-        let egl = unsafe {
-            libloading::Library::new("libEGL.so.1")
-                .or_else(|_| libloading::Library::new("libEGL.so"))
-                .expect(
-                    "cloud_chat_gpu_pane::gl_loader: could not dlopen libEGL -- required for GTK GL \
-                     interop on Linux/EGL",
-                )
-        };
+    /// The first of `names` that opens.
+    fn first_library(names: &[&str]) -> Result<libloading::Library, String> {
+        let mut last = String::new();
+        for name in names {
+            // SAFETY: the system's GL libraries, which GTK has loaded already.
+            match unsafe { libloading::Library::new(*name) } {
+                Ok(library) => return Ok(library),
+                Err(e) => last = e.to_string(),
+            }
+        }
+        Err(format!("could not load {}: {last}", names.join(" or ")))
+    }
+
+    fn open(gles_names: &[&str], egl_names: &[&str]) -> Result<Self, String> {
+        let gles = Self::first_library(gles_names)?;
+        let egl = Self::first_library(egl_names)?;
+        // SAFETY: the signature EGL gives `eglGetProcAddress`.
         let egl_get_proc_address = unsafe {
             *egl.get::<unsafe extern "C" fn(*const std::os::raw::c_char) -> *const c_void>(
                 b"eglGetProcAddress\0",
             )
-            .expect(
-                "cloud_chat_gpu_pane::gl_loader: eglGetProcAddress symbol not found in libEGL -- \
-                 confirmed present via `nm -D` this session, so a missing symbol here means \
-                 a different libEGL than the one checked is being loaded",
-            )
+            .map_err(|e| format!("libEGL has no eglGetProcAddress: {e}"))?
         };
-        Self {
+        Ok(Self {
             gles,
             _egl: egl,
             egl_get_proc_address,
-        }
+        })
     }
 
     pub fn get_proc_address(&self, name: &str) -> *const c_void {
@@ -150,5 +157,19 @@ impl GlProcLoader {
     /// -- both take `impl FnMut(&str) -> *const c_void`.
     pub fn loader_fn(&self) -> impl FnMut(&str) -> *const c_void + '_ {
         move |name: &str| self.get_proc_address(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GlProcLoader;
+
+    #[test]
+    fn a_missing_gl_library_is_an_error_and_not_a_panic() {
+        let missing = ["libqr-no-such-library.so.2", "libqr-no-such-library.so"];
+        let error = GlProcLoader::open(&missing, &["libEGL.so.1"])
+            .err()
+            .expect("no such library");
+        assert!(error.contains("libqr-no-such-library.so.2"), "{error}");
     }
 }

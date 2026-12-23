@@ -104,6 +104,14 @@ impl PaneSurface for GtkSurface {
         });
     }
 
+    fn read_clipboard_text(&self, done: Box<dyn FnOnce(Option<String>)>) {
+        // GTK's own request: it answers from the main loop, or at once when
+        // QR itself owns the clipboard. A blocking read froze the app there
+        // (PANE-2), and `wait_for_text` would nest a main loop.
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD)
+            .request_text(move |_, text| done(text.map(str::to_owned)));
+    }
+
     fn is_command_modifier(&self, modifiers: &PaneEventModifiers) -> bool {
         modifiers.ctrl
     }
@@ -166,7 +174,7 @@ fn handle_glarea_realize(
 ) {
     area.make_current();
     if let Some(err) = area.error() {
-        log::error!("cloud_chat_gpu_pane::pane_host: GLArea realize error: {err}");
+        disable_cloud_chat(area, &format!("GLArea realize error: {err}"));
         return;
     }
     // ROOT CAUSE FOUND (items.id=227, 2026-08-08, confirmed against
@@ -324,14 +332,37 @@ fn handle_glarea_realize(
     }
     let width = area.allocated_width().max(1) as u32;
     let height = area.allocated_height().max(1) as u32;
-    // Both consumers below cache pointers from the process's one loader,
-    // which is never dropped (`GlProcLoader`'s own doc, items.id=1021).
-    let loader = crate::cloud_chat_gpu_pane::gl_loader::GlProcLoader::shared();
-    let state = pollster::block_on(RenderState::new(loader.loader_fn(), (width, height)));
-    *render_state.borrow_mut() = Some(state);
-    let gl = unsafe { glow::Context::from_loader_function(loader.loader_fn()) };
-    *gl_context.borrow_mut() = Some(gl);
-    log::info!("cloud_chat_gpu_pane::pane_host: shared RenderState constructed from GTK's external GL context ({width}x{height})");
+    // items.id=1026 (PANE-1): this runs in a GTK signal handler, where an
+    // unwinding panic aborts the process, so an error or a panic from the GPU
+    // setup turns Cloud Chat off and leaves the app running.
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Both consumers below cache pointers from the process's one loader,
+        // which is never dropped (`GlProcLoader`'s own doc, items.id=1021).
+        let loader = crate::cloud_chat_gpu_pane::gl_loader::GlProcLoader::shared()?;
+        let state = pollster::block_on(RenderState::new(loader.loader_fn(), (width, height)))?;
+        let gl = unsafe { glow::Context::from_loader_function(loader.loader_fn()) };
+        Ok::<_, String>((state, gl))
+    }));
+    match built {
+        Ok(Ok((state, gl))) => {
+            *render_state.borrow_mut() = Some(state);
+            *gl_context.borrow_mut() = Some(gl);
+            log::info!("cloud_chat_gpu_pane::pane_host: shared RenderState constructed from GTK's external GL context ({width}x{height})");
+        }
+        Ok(Err(reason)) => disable_cloud_chat(area, &reason),
+        Err(_) => disable_cloud_chat(area, "the GPU setup panicked"),
+    }
+}
+
+/// Pane opens are refused from here on (`bootstrap::ensure_cef_available`),
+/// and the `GLArea` is taken off the window so it cannot cover QR's own UI.
+fn disable_cloud_chat(area: &gtk::GLArea, reason: &str) {
+    log::error!("cloud_chat_gpu_pane::pane_host: Cloud Chat is unavailable: {reason}");
+    crate::cloud_chat_gpu_pane::bootstrap::mark_pane_host_skipped();
+    area.set_no_show_all(true);
+    let area = area.clone();
+    // Not from inside its own realize handler.
+    glib::idle_add_local_once(move || area.hide());
 }
 
 /// Body of the GLArea's `resize` signal handler: resizes the shared
@@ -522,7 +553,7 @@ pub(crate) fn install(
                 crate::cloud_chat_gpu_pane::pane_scale::current_scale(area.scale_factor()),
             );
 
-            host.tick(&layout, glarea_size, glarea_size_physical);
+            host.tick(&layout, glarea_size_physical);
             host.pump_begin_frames();
             render_and_present(&render_state, &gl_context, &host, &layout, captured_fbo);
 

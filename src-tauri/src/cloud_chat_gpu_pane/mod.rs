@@ -159,7 +159,11 @@ mod diag;
 #[cfg(target_os = "linux")]
 pub mod gl_loader;
 #[cfg(target_os = "linux")]
+pub mod key_input;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub mod mailbox;
 pub mod nav_hosts;
 mod pane_command;
 #[cfg(target_os = "linux")]

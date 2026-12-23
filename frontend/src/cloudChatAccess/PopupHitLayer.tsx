@@ -23,10 +23,11 @@ import { useCallback, useEffect, useRef } from 'react'
 import {
   commands,
   type PaneEventModifiers,
-  type PaneKeyEventType,
   type PaneMouseButton,
   type PaneRectFraction,
 } from '../bindings'
+import { sendInput } from './inputQueue'
+import { keyDownStrokes, keyUpStrokes, type PaneKeyStroke } from './paneKeys'
 import { isPopupCloseKey } from './popupCloseKey'
 
 export interface PopupHitLayerProps {
@@ -66,13 +67,12 @@ function domButton(button: number): PaneMouseButton | null {
 
 const PROVIDER_ID_ATTR = 'data-popup-provider-id'
 
-/** items.id=367: popup counterpart to PaneHitLayer's own `forwardKey` --
- *  see that file's doc for why `windows_key_code`/no-native-code. Missing
- *  entirely until now (see `forward_popup_key`'s own doc,
- *  commands/cloud_chat_pane.rs, for the confirmed symptom this fixes). */
-function forwardKey(providerId: string, e: KeyboardEvent, type: PaneKeyEventType) {
-  const character = e.key.length === 1 ? e.key.charCodeAt(0) : 0
-  void commands.forwardPopupKey(providerId, type, e.keyCode, character, domModifiers(e))
+/** items.id=367: popup counterpart to PaneHitLayer's own `forwardKeys` --
+ *  see that file's doc for why `windows_key_code`/no-native-code. */
+function forwardKeys(providerId: string, strokes: PaneKeyStroke[], modifiers: PaneEventModifiers) {
+  for (const { type, keyCode, character } of strokes) {
+    sendInput(() => commands.forwardPopupKey(providerId, type, keyCode, character, modifiers))
+  }
 }
 
 export function PopupHitLayer({ popups }: PopupHitLayerProps) {
@@ -117,7 +117,7 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
       const entry = { rafId: 0, x, y, leaving, buttons, modifiers }
       entry.rafId = requestAnimationFrame(() => {
         delete pendingMove.current[providerId]
-        void commands.forwardPopupMouseMove(providerId, entry.x, entry.y, entry.leaving, entry.buttons, entry.modifiers)
+        sendInput(() => commands.forwardPopupMouseMove(providerId, entry.x, entry.y, entry.leaving, entry.buttons, entry.modifiers))
       })
       pendingMove.current[providerId] = entry
     },
@@ -129,14 +129,14 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
     if (!pending) return
     cancelAnimationFrame(pending.rafId)
     delete pendingMove.current[providerId]
-    void commands.forwardPopupMouseMove(
+    sendInput(() => commands.forwardPopupMouseMove(
       providerId,
       pending.x,
       pending.y,
       pending.leaving,
       pending.buttons,
       pending.modifiers,
-    )
+    ))
   }, [])
 
   // Same non-passive-listener requirement as PaneHitLayer's own wheel
@@ -149,7 +149,7 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
       if (!providerId) return
       e.preventDefault()
       const { dx, dy } = wheelDeltaPixels(e)
-      void commands.forwardPopupMouseWheel(providerId, e.offsetX, e.offsetY, dx, dy, domModifiers(e))
+      sendInput(() => commands.forwardPopupMouseWheel(providerId, e.offsetX, e.offsetY, dx, dy, domModifiers(e)))
     }
     wrapper.addEventListener('wheel', handler, { passive: false })
     return () => wrapper.removeEventListener('wheel', handler)
@@ -219,7 +219,7 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
             const detail = e.nativeEvent.detail || 1
             flushPendingMove(providerId)
             lastButtonDown.current[providerId] = { button, detail }
-            void commands.forwardPopupMouseClick(
+            sendInput(() => commands.forwardPopupMouseClick(
               providerId,
               e.nativeEvent.offsetX,
               e.nativeEvent.offsetY,
@@ -228,14 +228,14 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
               detail,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            )
+            ))
           }}
           onPointerUp={(e) => {
             const button = domButton(e.nativeEvent.button)
             if (button === null) return
             flushPendingMove(providerId)
             delete lastButtonDown.current[providerId]
-            void commands.forwardPopupMouseClick(
+            sendInput(() => commands.forwardPopupMouseClick(
               providerId,
               e.nativeEvent.offsetX,
               e.nativeEvent.offsetY,
@@ -244,14 +244,14 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
               e.nativeEvent.detail || 1,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            )
+            ))
           }}
           onPointerCancel={(e) => {
             flushPendingMove(providerId)
             const down = lastButtonDown.current[providerId]
             if (!down) return
             delete lastButtonDown.current[providerId]
-            void commands.forwardPopupMouseClick(
+            sendInput(() => commands.forwardPopupMouseClick(
               providerId,
               e.nativeEvent.offsetX,
               e.nativeEvent.offsetY,
@@ -260,7 +260,7 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
               down.detail,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            )
+            ))
           }}
           onPointerMove={(e) => {
             scheduleMove(
@@ -284,14 +284,11 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
           }}
           onKeyDown={(e) => {
             e.preventDefault()
-            forwardKey(providerId, e.nativeEvent, 'RawKeyDown')
-            if (e.key.length === 1) {
-              forwardKey(providerId, e.nativeEvent, 'Char')
-            }
+            forwardKeys(providerId, keyDownStrokes(e.nativeEvent), domModifiers(e))
           }}
           onKeyUp={(e) => {
             e.preventDefault()
-            forwardKey(providerId, e.nativeEvent, 'KeyUp')
+            forwardKeys(providerId, keyUpStrokes(e.nativeEvent), domModifiers(e))
           }}
         />
       ))}

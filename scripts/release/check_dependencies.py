@@ -149,7 +149,10 @@ def render(table: dict) -> dict[str, dict[str, list[str]]]:
     sonames = [s for row in table["libraries"] for s in row["sonames"]]
     return {
         "deb": {
-            "depends": unique([row["deb"] for row in table["libraries"]]),
+            "depends": unique(
+                [row["deb"] for row in table["libraries"]]
+                + [row["requires"] for row in table["deb_by_name"]]
+            ),
             "recommends": [row["deb"] for row in table["recommends"]],
         },
         "rpm": {
@@ -827,6 +830,7 @@ def self_test(work: Path) -> int:
         "libraries": [{"deb": "libc6 (>= 2.36)", "sonames": ["libc.so.6"]}],
         "rpm_floors": ["floor(64bit)"],
         "rpm_by_name": [{"requires": "byname()(64bit)"}],
+        "deb_by_name": [{"requires": "deb-byname"}],
         "recommends": [{"deb": "rec-d", "rpm": "rec-r"}],
         "bundler_injected": {"deb": ["inj-d"], "rpm": ["inj-r"]},
         "loaded_by_parent": [],
@@ -882,14 +886,14 @@ def self_test(work: Path) -> int:
         expect("a truncated ELF file is unreadable", [], None)
 
     control = (
-        "Package: p\nDepends: libc6 (>= 2.36), inj-d\nRecommends: rec-d\nDescription: s\n l\n"
+        "Package: p\nDepends: libc6 (>= 2.36), inj-d, deb-byname\nRecommends: rec-d\nDescription: s\n l\n"
     )
     fields = parse_control(control)
     found = {k: relations(fields[k.capitalize()]) for k in ("depends", "recommends")}
     expect("a deb declaring the table passes", check_declarations(found, table, "deb"), None)
     expect(
         "a missing deb dependency",
-        check_declarations(dict(found, depends={"inj-d"}), table, "deb"),
+        check_declarations(dict(found, depends={"inj-d", "deb-byname"}), table, "deb"),
         "depends: missing 'libc6 (>= 2.36)'",
     )
     expect(
@@ -943,6 +947,9 @@ def self_test(work: Path) -> int:
     short = copy.deepcopy(config)
     short["bundle"]["linux"]["rpm"]["depends"].remove("byname()(64bit)")
     expect("a config short of one entry", check_config(short, table), "missing 'byname()(64bit)'")
+    short = copy.deepcopy(config)
+    short["bundle"]["linux"]["deb"]["depends"].remove("deb-byname")
+    expect("a config short of a by-name .deb entry", check_config(short, table), "missing 'deb-byname'")
     expect(
         "the platform file wins over the base file",
         check_config(merge({"bundle": {"linux": {"deb": {"depends": ["old"]}}}}, config), table),
