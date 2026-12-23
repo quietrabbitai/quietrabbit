@@ -1000,7 +1000,9 @@ mod tests {
             assert!(body.contains("store().cancel_detection()"), "{function}");
         }
         assert!(include_str!("api_chat.rs").contains("store().cancel_detection()"));
-        assert!(include_str!("chats.rs").contains("web_search::approval::store().clear_chat("));
+        let chats = include_str!("chats.rs");
+        assert!(chats.contains("chat_store::context_key_of("));
+        assert!(chats.contains("web_searches.clear_chat("));
         assert!(include_str!("../auth/writer_gate.rs")
             .contains("web_search::approval::store().cancel_detection();"));
     }

@@ -190,6 +190,23 @@ pub async fn list_chats(
 /// topology is the real ownership boundary; this is defense in depth
 /// against a chat_id from a different persona's own row set matching by
 /// accident within the same messages.db).
+/// The context_key of a chat row. None when this Persona has no such chat.
+pub async fn context_key_of(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    chat_id: &str,
+) -> Result<Option<String>, ChatStoreError> {
+    let mut conn = message_store::open_messages_db(user_id, persona_id, key_hex).await?;
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT context_key FROM chats WHERE id = ? AND persona_id = ?")
+            .bind(chat_id)
+            .bind(persona_id)
+            .fetch_optional(&mut conn)
+            .await?;
+    Ok(row.map(|r| r.0))
+}
+
 pub async fn archive_chat(
     user_id: &str,
     persona_id: &str,
@@ -462,6 +479,37 @@ mod tests {
 
         assert_eq!(chats.len(), 1, "must not include the other persona's chat");
         assert_ne!(chats[0].id, "other-chat");
+    }
+
+    // items.id=939: a chat's row id is not its context_key; the archive hook needs both.
+    #[tokio::test]
+    async fn context_key_of_maps_the_row_id_for_its_own_persona_only() {
+        let _env = setup().await;
+        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-ctx-939", None)
+            .await
+            .unwrap();
+        let mut conn = message_store::open_messages_db(USER_ID, PERSONA_ID, KEY_HEX)
+            .await
+            .unwrap();
+        let (id,): (String,) =
+            sqlx::query_as("SELECT id FROM chats WHERE context_key = 'chat-ctx-939'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_ne!(id, "chat-ctx-939");
+        assert_eq!(
+            context_key_of(USER_ID, PERSONA_ID, KEY_HEX, &id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("chat-ctx-939")
+        );
+        assert_eq!(
+            context_key_of(USER_ID, OTHER_PERSONA_ID, KEY_HEX, &id)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

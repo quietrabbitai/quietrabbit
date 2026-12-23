@@ -155,13 +155,18 @@ pub async fn archive_chat(
     // latched chat, the duplicate-turn marker) goes with it. A chat deletion, when
     // items.id=888 builds one, must make the same call.
     plan_memory.clear_chat(&user_id, &persona_id, &chat_id);
-    // items.id=939: and a web search still waiting in it.
-    crate::conductor::web_search::approval::store().clear_chat(
-        &crate::conductor::web_search::approval::Owner {
-            user_id: user_id.clone(),
-            persona_id: persona_id.clone(),
-            context_key: chat_id.clone(),
-        },
-    );
+    // items.id=939: and a web search still waiting in it. The card is held by
+    // context_key, not the row id; if that cannot be read, every card goes.
+    let web_searches = crate::conductor::web_search::approval::store();
+    match chat_store::context_key_of(&user_id, &persona_id, &key_hex_str, &chat_id).await {
+        Ok(Some(context_key)) => {
+            web_searches.clear_chat(&crate::conductor::web_search::approval::Owner {
+                user_id: user_id.clone(),
+                persona_id: persona_id.clone(),
+                context_key,
+            })
+        }
+        _ => web_searches.clear_all(),
+    }
     Ok(())
 }
