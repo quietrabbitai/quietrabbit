@@ -10,7 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { TFunction } from 'i18next'
 import { PLAN_ERROR_CODES, planErrorText } from './planErrors.ts'
-import { PARK_CODES, isParkCode, parkEndsWriting, stopActionLabel, stopActions, stopNoticeText } from './planStops.ts'
+import { PARK_CODES, SPEND_BLOCK_CODES, isParkCode, isStopCodeReply, mayOfferLocal, stopCodeReplyText, parkEndsWriting, stopActionLabel, stopActions, stopNoticeText } from './planStops.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const rust = (rel: string) => fs.readFileSync(path.join(here, '../../../src-tauri/src', rel), 'utf8')
@@ -33,6 +33,41 @@ const keyT = ((key: string) => key) as unknown as TFunction
   const codes = rust('spend/codes.rs')
   const registered = [...codes.matchAll(/Code::\w+ => "((?:resolver|plan|step_review|promotion)\.[a-z_]+)"/g)].map((m) => m[1])
   assert.deepEqual([...new Set(registered)].sort(), [...PARK_CODES].sort(), 'PARK_CODES matches spend/codes.rs')
+}
+
+// items.id=1068: the spend block codes are exactly the ones codes.rs registers.
+{
+  const registered = [...rust('spend/codes.rs').matchAll(/Code::\w+ => "(spend_block\.[a-z_]+)"/g)].map((m) => m[1])
+  assert.deepEqual([...new Set(registered)].sort(), [...SPEND_BLOCK_CODES].sort(), 'SPEND_BLOCK_CODES matches spend/codes.rs')
+}
+
+// items.id=1068: an error row that is nothing but a known code is never printed; any
+// other reply is, even one that contains a code.
+{
+  const row = (content: string, over: { is_error?: boolean; sender?: string } = {}) => ({
+    sender: 'assistant',
+    is_error: true,
+    content,
+    focus_run_id: 'run-1',
+    ...over,
+  })
+  for (const code of [...PARK_CODES, ...SPEND_BLOCK_CODES]) {
+    assert.equal(stopCodeReplyText(row(code), 'run-1'), 'blank', code)
+    assert.equal(stopCodeReplyText(row(code), 'run-2'), 'didNotFinish', code)
+    assert.equal(stopCodeReplyText(row(code), null), 'didNotFinish', code)
+  }
+  for (const shown of [
+    row('plan.exceeded', { is_error: false }),
+    row('The error step_review.blocked means the check did not finish.'),
+    row('step_review.blocked '),
+    row('api_chat.review_blocked'),
+    row('The local AI is not responding.'),
+    row('plan.exceeded', { sender: 'user' }),
+    row(''),
+  ]) {
+    assert.equal(isStopCodeReply(shown), false, shown.content)
+    assert.equal(stopCodeReplyText(shown, 'run-1'), null, shown.content)
+  }
 }
 
 // -- F9 each_park_code_maps_to_one_notice_with_nothing_was_sent_first ----------------------
@@ -61,9 +96,17 @@ const keyT = ((key: string) => key) as unknown as TFunction
   }
   assert.equal(bodies.size, PARK_CODES.length, 'one notice per code')
   // Table C's actions, in its order.
-  assert.deepEqual(stopActions('step_review.privacy_filter_unavailable'), ['local', 'retry'])
-  assert.deepEqual(stopActions('step_review.blocked'), ['retry', 'local'])
-  assert.deepEqual(stopActions('step_review.refused'), ['local'])
+  assert.deepEqual(stopActions('step_review.privacy_filter_unavailable', true), ['local', 'retry'])
+  assert.deepEqual(stopActions('step_review.blocked', true), ['retry', 'local'])
+  assert.deepEqual(stopActions('step_review.refused', true), ['local'])
+  // items.id=1068: not offered unless it can help.
+  assert.deepEqual(stopActions('step_review.privacy_filter_unavailable'), ['retry'])
+  assert.deepEqual(stopActions('step_review.blocked'), ['retry'])
+  assert.deepEqual(stopActions('step_review.refused'), [])
+  assert.deepEqual(
+    PARK_CODES.filter(mayOfferLocal),
+    ['step_review.privacy_filter_unavailable', 'step_review.blocked', 'step_review.refused'],
+  )
   assert.deepEqual(stopActions('plan.exceeded'), ['choose'])
   assert.deepEqual(stopActions('step_review.required'), [], 'the review opens by itself')
   // Table C's wording.

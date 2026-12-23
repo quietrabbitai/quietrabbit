@@ -31,13 +31,60 @@ export type ParkCode = (typeof PARK_CODES)[number]
  *  then resume_run); `retry` is resume_run; `choose` opens the plan again. */
 export type StopAction = 'local' | 'retry' | 'choose'
 
+/** The spend gate's block codes (spend/codes.rs). They park a run too, and the notice
+ *  shows them with its generic lines. Kept in sync by planStops.test.ts. */
+export const SPEND_BLOCK_CODES = [
+  'spend_block.consent_required',
+  'spend_block.reconsent_required',
+  'spend_block.price_unknown',
+  'spend_block.cap_required',
+  'spend_block.limit_reached',
+  'spend_block.budget_approval_required',
+  'spend_block.rate_limited_long_wait',
+  'spend_block.ledger_unavailable',
+  'spend_block.model_retired',
+  'spend_block.model_unavailable',
+  'spend_block.model_output_limit_required',
+] as const
+
+const STOP_CODES: ReadonlySet<string> = new Set<string>([...PARK_CODES, ...SPEND_BLOCK_CODES])
+
+/** A reply row that holds only a park or spend code (items.id=1068): the backend saves a
+ *  parked step's failure text into the reply, and that text is the code. It takes an
+ *  error row whose whole content is a known code; a real reply that mentions one, or is
+ *  one, is not an error row and is shown. */
+export function isStopCodeReply(m: { sender: string; is_error: boolean; content: string }): boolean {
+  return m.sender === 'assistant' && m.is_error && STOP_CODES.has(m.content)
+}
+
+/** What stands in for such a row: nothing for the run whose notice is on screen, else
+ *  "That reply didn't finish.". Null: not such a row, show it as it is. */
+export function stopCodeReplyText(
+  m: { sender: string; is_error: boolean; content: string; focus_run_id: string | null },
+  noticedRunId: string | null,
+): 'blank' | 'didNotFinish' | null {
+  if (!isStopCodeReply(m)) return null
+  return noticedRunId !== null && m.focus_run_id === noticedRunId ? 'blank' : 'didNotFinish'
+}
+
 export function isParkCode(code: string | null | undefined): code is ParkCode {
   return typeof code === 'string' && (PARK_CODES as readonly string[]).includes(code)
 }
 
+/** Whether table C offers writing on this computer for this code. It is shown only
+ *  where it can help (parkedRun.ts localCanHelp). */
+export function mayOfferLocal(code: string): boolean {
+  return tableActions(code).includes('local')
+}
+
 /** The actions of a code, in the order shown (table C; the plan and resolver stops open
- *  the plan again). A code this build does not know offers Try again only. */
-export function stopActions(code: string): StopAction[] {
+ *  the plan again). A code this build does not know offers Try again only. `local` is
+ *  offered only when `localHelps` (items.id=1068): it changes a model-block step only. */
+export function stopActions(code: string, localHelps = false): StopAction[] {
+  return tableActions(code).filter((a) => a !== 'local' || localHelps)
+}
+
+function tableActions(code: string): StopAction[] {
   switch (code) {
     case 'step_review.privacy_filter_unavailable':
       return ['local', 'retry']

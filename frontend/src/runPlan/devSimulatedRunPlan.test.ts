@@ -119,6 +119,7 @@ const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string
   assert.deepEqual(importers.sort(), [
     'runPlan/devSimulatedRunPlan.test.ts',
     'runPlan/devSimulatedRunPlan.ts',
+    'runPlan/parkedRun.test.ts', // a test: it borrows simulatedPlan as a fixture
     'runPlan/runPlanApi.ts',
     'runPlan/runPlanFlow.test.ts', // a test: it borrows simulatedPlan as a fixture
   ])
