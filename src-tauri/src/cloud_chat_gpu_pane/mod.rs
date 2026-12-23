@@ -163,6 +163,8 @@ pub mod key_input;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+pub use linux::keycodes;
+#[cfg(target_os = "linux")]
 pub mod mailbox;
 pub mod nav_hosts;
 mod pane_command;

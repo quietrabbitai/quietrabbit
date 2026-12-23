@@ -1266,13 +1266,10 @@ pub async fn forward_pane_mouse_wheel(
 /// being deprecated, it still follows the long-standing web-platform
 /// convention of matching Windows virtual-key codes across engines, which is
 /// exactly what CEF's `KeyEvent::windows_key_code` expects regardless of
-/// platform. There is no real native/hardware keycode available here (input
-/// arrives over IPC from a DOM event, not a native GTK/X11 event) --
-/// `pane_host.rs`'s dispatch arm mirrors `windows_key_code` into CEF's
-/// `native_key_code` as a documented best-effort stand-in rather than
-/// leaving it zeroed or building a DOM-`code`-to-X11-keycode lookup table,
-/// per items.id=332's scoping: enough to type into a login form, not
-/// accelerator-perfect native-scancode fidelity.
+/// platform. `dom_code` is the DOM `KeyboardEvent.code`; the platform host
+/// turns it into CEF's `native_key_code` (`PaneSurface::native_key_code`,
+/// items.id=1076), from which the page's `event.code` comes. Neither it nor
+/// `character` is ever logged.
 ///
 /// `character` is 0 for non-printable keys (arrows, Enter, Backspace, ...)
 /// and the key's single UTF-16 code unit otherwise -- the frontend sends a
@@ -1283,11 +1280,14 @@ pub async fn forward_pane_mouse_wheel(
 /// Same no-op-on-already-closed-pane contract as `forward_pane_mouse_click`.
 #[tauri::command]
 #[specta::specta]
+// Same rationale as forward_pane_mouse_click's own allow.
+#[allow(clippy::too_many_arguments)]
 pub async fn forward_pane_key(
     key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     event_type: PaneKeyEventType,
     windows_key_code: i32,
+    dom_code: String,
     character: u16,
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
@@ -1301,6 +1301,7 @@ pub async fn forward_pane_key(
                 key: provider_id,
                 event_type,
                 windows_key_code,
+                dom_code,
                 character,
                 modifiers,
             })
@@ -1339,7 +1340,7 @@ pub async fn adjust_pane_zoom(
 }
 
 /// items.id=367: popup counterpart to `forward_pane_key` -- same
-/// windows_key_code/character/RawKeyDown-then-Char contract, see that
+/// windows_key_code/dom_code/character/RawKeyDown-then-Char contract, see that
 /// command's own doc. Missing entirely until now: `PopupHitLayer.tsx` only
 /// ever forwarded mouse click/move/wheel (items.id=234's original scope),
 /// so a popup could be clicked into and focused but never actually typed
@@ -1349,11 +1350,14 @@ pub async fn adjust_pane_zoom(
 /// OS-level focus round-trip).
 #[tauri::command]
 #[specta::specta]
+// Same rationale as forward_pane_mouse_click's own allow.
+#[allow(clippy::too_many_arguments)]
 pub async fn forward_popup_key(
     key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
     provider_id: String,
     event_type: PaneKeyEventType,
     windows_key_code: i32,
+    dom_code: String,
     character: u16,
     modifiers: PaneEventModifiers,
     app_handle: tauri::AppHandle,
@@ -1367,6 +1371,7 @@ pub async fn forward_popup_key(
                 key: provider_id,
                 event_type,
                 windows_key_code,
+                dom_code,
                 character,
                 modifiers,
             })

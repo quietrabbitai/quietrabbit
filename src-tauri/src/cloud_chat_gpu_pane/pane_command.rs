@@ -63,6 +63,8 @@ pub enum PaneCommand {
         key: PaneKey,
         event_type: PaneKeyEventType,
         windows_key_code: i32,
+        /// DOM `KeyboardEvent.code` (items.id=1076).
+        dom_code: String,
         character: u16,
         modifiers: PaneEventModifiers,
     },
@@ -113,6 +115,8 @@ pub enum PaneCommand {
         key: PaneKey,
         event_type: PaneKeyEventType,
         windows_key_code: i32,
+        /// DOM `KeyboardEvent.code` (items.id=1076).
+        dom_code: String,
         character: u16,
         modifiers: PaneEventModifiers,
     },

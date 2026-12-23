@@ -15,8 +15,7 @@
 // in place before keyboard support existed (see onPointerDown), is what
 // gives this div real DOM focus to receive onKeyDown/onKeyUp from -- no
 // separate focus wiring needed. See forward_pane_key's own doc
-// (commands/cloud_chat_pane.rs) for the windows_key_code/native_key_code
-// scoping.
+// (commands/cloud_chat_pane.rs) for what is sent about a key.
 
 import { useCallback, useEffect, useRef } from 'react'
 import {
@@ -77,12 +76,12 @@ const PROVIDER_ID_ATTR = 'data-provider-id'
  *  populated by every engine following the long-standing web-platform
  *  convention of matching Windows virtual-key codes -- exactly what CEF's
  *  `KeyEvent::windows_key_code` expects regardless of platform. See
- *  `forward_pane_key`'s own doc (commands/cloud_chat_pane.rs) for why there's no
- *  real native/hardware code to send alongside it. Which events a key sends is
+ *  `forward_pane_key`'s own doc (commands/cloud_chat_pane.rs); the physical key
+ *  goes along as DOM `code` (items.id=1076). Which events a key sends is
  *  paneKeys.ts. */
 function forwardKeys(providerId: string, strokes: PaneKeyStroke[], modifiers: PaneEventModifiers) {
-  for (const { type, keyCode, character } of strokes) {
-    sendInput(() => commands.forwardPaneKey(providerId, type, keyCode, character, modifiers))
+  for (const { type, keyCode, code, character } of strokes) {
+    sendInput(() => commands.forwardPaneKey(providerId, type, keyCode, code, character, modifiers))
   }
 }
 
