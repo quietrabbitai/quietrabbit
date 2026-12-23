@@ -3832,7 +3832,9 @@ fn has_word_boundary_match_ci(haystack: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs_pos + 1;
+        // items.id=1059 (G2-1): past the whole first character of this match,
+        // never into it.
+        start = abs_pos + h[abs_pos..].chars().next().map_or(1, char::len_utf8);
         if start >= h.len() {
             break;
         }
@@ -4051,6 +4053,32 @@ mod tests {
             "tone: conversational",
             "Portland"
         ));
+    }
+
+    /// items.id=1059 (G2-1): a match that fails the boundary check, on a needle
+    /// whose first character is multibyte, used to resume inside that character
+    /// and panic.
+    #[test]
+    fn word_boundary_failed_match_on_a_multibyte_first_letter() {
+        for (haystack, needle) in [
+            ("like the Überlingens", "Überlingen"),
+            ("Ärzten", "Ärzte"),
+            ("xÄrzte", "Ärzte"),
+            ("prefixÉva", "Éva"),
+            ("Évas", "éva"),
+            ("a😀b", "😀"),
+        ] {
+            assert!(
+                !has_word_boundary_match_ci(haystack, needle),
+                "{haystack:?} {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn word_boundary_finds_a_clean_match_after_a_failed_multibyte_one() {
+        assert!(has_word_boundary_match_ci("Ärzten, Ärzte", "Ärzte"));
+        assert!(has_word_boundary_match_ci("a😀b 😀", "😀"));
     }
 
     #[test]
