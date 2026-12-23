@@ -22,6 +22,11 @@
 //! (another user's, or one that has just exited) is skipped, for the reason
 //! above.
 //!
+//! A scan is not a snapshot: a descriptor closed between the list and its read
+//! leaves the child only partly read. The sidecar opens and closes sockets
+//! while it starts, so a scan that is not whole is made again, up to
+//! [`SCAN_ATTEMPTS`] times. Only a whole scan is ever judged.
+//!
 //! The structs and the verdict build on every system so their tests run on
 //! Linux; only the libproc calls are macOS.
 
@@ -207,6 +212,16 @@ fn judge(child: u32, listeners: Option<&[Listening]>) -> Listener {
     }
 }
 
+/// How often a scan is made before its port counts as unreadable.
+const SCAN_ATTEMPTS: u32 = 3;
+
+/// [`judge`]s the first whole scan of at most [`SCAN_ATTEMPTS`]; `Unknown` if
+/// none is. A whole scan is final, whatever it says.
+fn verdict(child: u32, mut scan: impl FnMut() -> Option<Vec<Listening>>) -> Listener {
+    let whole = (0..SCAN_ATTEMPTS).find_map(|_| scan());
+    judge(child, whole.as_deref())
+}
+
 /// What one socket record says, if it is a TCP listener on `port`.
 fn listening_on(info: &SocketInfo, pid: u32, port: u16) -> Option<Listening> {
     if info.soi_kind != SOCKINFO_TCP || info.soi_proto.tcp.tcpsi_state != TSI_S_LISTEN {
@@ -279,7 +294,7 @@ fn read_whole<T: Clone>(
 /// Whose listening socket holds `port`, with `child` the sidecar's pid.
 #[cfg(target_os = "macos")]
 pub(crate) fn listener_owner(port: u16, child: u32) -> Listener {
-    judge(child, scan(port, child).as_deref())
+    verdict(child, || scan(port, child))
 }
 
 /// Every listener on `port` that can be seen. `None` if the scan is not whole.
@@ -416,6 +431,31 @@ mod tests {
         // A handle of 0 identifies nothing.
         let unnamed = [held(CHILD, 0, true), held(OTHER, 0, false)];
         assert_eq!(judge(CHILD, Some(&unnamed)), Listener::Foreign);
+    }
+
+    /// The verdict over scans that come out as `results` in turn, and how many
+    /// were made.
+    fn over(results: &[Option<Vec<Listening>>]) -> (Listener, usize) {
+        let mut made = 0;
+        let answer = verdict(CHILD, || {
+            made += 1;
+            results[made - 1].clone()
+        });
+        (answer, made)
+    }
+
+    #[test]
+    fn a_scan_that_is_not_whole_is_made_again_a_bounded_number_of_times() {
+        let exact = Some(vec![held(CHILD, 1, true)]);
+        let foreign = Some(vec![held(OTHER, 2, false)]);
+        assert_eq!(over(&[None, None, exact.clone()]), (Listener::Child, 3));
+        assert_eq!(over(&[None, foreign]), (Listener::Foreign, 2));
+        // One more would have succeeded, and is not made.
+        let late = [None, None, None, exact.clone()];
+        assert_eq!(over(&late), (Listener::Unknown, 3));
+        // A whole scan is not asked again for a better answer.
+        let nothing = Some(Vec::new());
+        assert_eq!(over(&[nothing, exact]), (Listener::Unknown, 1));
     }
 
     fn listener_record(port: u16, address: [u8; 4], vflag: u8) -> SocketFdInfo {

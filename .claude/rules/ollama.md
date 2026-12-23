@@ -176,7 +176,8 @@ read, so the proof is positive: the child holds a LISTEN socket on exactly IPv4 
 takes connections over any wildcard, and a second exact bind needs SO_REUSEPORT on both. A visible
 listener on the port that is not one of the child's sockets (matched by soi_so) is Foreign. Anything
 not read in full is Unknown: a list that never fits, a socket record of another length, an unreadable
-child. Another process that cannot be read is skipped. The verdict is a pure function tested on every
+child. Another process that cannot be read is skipped. A descriptor closed mid-scan makes the scan
+not whole, so it is made again, up to SCAN_ATTEMPTS (3); only a whole scan is judged. The verdict is a pure function tested on every
 system; the libproc calls and XNU rules run only in the macOS job (platform-ci.yml, sidecar lib tests
 only). Real hardware and the signed app: items.id=701. Ownership is checked at readiness only, on all
 three systems (items.id=1075).
