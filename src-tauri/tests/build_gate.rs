@@ -1256,8 +1256,8 @@ fn an_unset_macos_environment_names_every_variable() {
     }
 }
 
-/// Apple's linker has no --exclude-libs: build.rs emits it for Linux only, and
-/// emits nothing in its place for macOS until a measurement says what is needed.
+/// Apple's linker has no --exclude-libs: build.rs passes it on Linux only, and
+/// on macOS passes an exported-symbols list that names nothing instead.
 #[test]
 fn each_os_hides_the_archives_symbols_with_its_own_linker_option() {
     assert_eq!(
