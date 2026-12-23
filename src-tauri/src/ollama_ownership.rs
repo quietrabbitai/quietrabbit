@@ -671,11 +671,26 @@ mod tests {
     }
 
     // -- leader_environ_matches ----------------------------------------------
+    //
+    // Each asks about a program of the test's own: macOS hides a system
+    // binary's environment, `sh` included, and nothing would ever match there.
+
+    /// Whether `pid`'s environment can be read at all, without which "no
+    /// match" proves nothing. [`spawn_ready`] sets the variable looked for.
+    fn environ_is_readable(pid: u32, sys: &System) -> bool {
+        sys.process(Pid::from_u32(pid))
+            .is_some_and(|p| p.environ().iter().any(|e| e == "QR_SLEEPER_READY=1"))
+    }
 
     #[test]
     fn leader_environ_matches_true_via_environ() {
         let models_dir = Path::new("/tmp/quietrabbit-ownership-test-models");
-        let child = spawn_sleep(&[("OLLAMA_MODELS", models_dir.to_str().unwrap())], &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn_sleeper_as(
+            &named_sleeper(dir.path(), "qr-ollama"),
+            &[("OLLAMA_MODELS", models_dir.to_str().unwrap())],
+            &[],
+        );
         let sys = fresh_sys();
         assert!(leader_environ_matches(
             Pid::from_u32(child.id()),
@@ -690,8 +705,14 @@ mod tests {
     fn an_argument_under_models_dir_is_not_proof() {
         let models_dir = Path::new("/tmp/quietrabbit-ownership-test-models");
         let model_path = models_dir.join("blobs/sha256-fake");
-        let child = spawn_sleep(&[], &[model_path.to_str().unwrap()]);
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn_sleeper_as(
+            &named_sleeper(dir.path(), "qr-ollama"),
+            &[],
+            &[model_path.to_str().unwrap()],
+        );
         let sys = fresh_sys();
+        assert!(environ_is_readable(child.id(), &sys));
         assert!(!leader_environ_matches(
             Pid::from_u32(child.id()),
             models_dir,
@@ -702,8 +723,10 @@ mod tests {
     #[test]
     fn leader_environ_matches_false_when_neither_matches() {
         let models_dir = Path::new("/tmp/quietrabbit-ownership-test-models");
-        let child = spawn_sleep(&[], &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn_sleeper_as(&named_sleeper(dir.path(), "qr-ollama"), &[], &[]);
         let sys = fresh_sys();
+        assert!(environ_is_readable(child.id(), &sys));
         assert!(!leader_environ_matches(
             Pid::from_u32(child.id()),
             models_dir,
@@ -1100,6 +1123,7 @@ mod tests {
             owner_start_time: 1,
         };
         write_records(std::slice::from_ref(&record));
+        assert!(environ_is_readable(leader.id(), &fresh_sys()));
 
         assert!(!reclaim_orphans(&dir.path().join("ollama_models"), Path::new(NOT_QR_EXE)).await);
 
@@ -1127,6 +1151,12 @@ mod tests {
             owner_start_time: 1,
         }]);
 
+        // Readable and matching, so that the parent is what spares it.
+        assert!(leader_environ_matches(
+            Pid::from_u32(leader.id()),
+            &models_dir,
+            &fresh_sys()
+        ));
         // This test process stands in for "QR": it is the leader's parent.
         let qr_exe = std::env::current_exe().unwrap();
         assert!(!reclaim_orphans(&models_dir, &qr_exe).await);
