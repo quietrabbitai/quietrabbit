@@ -1499,6 +1499,34 @@ pub async fn close_cloud_chat_popup(
         .map_err(|e| e.to_string())
 }
 
+/// items.id=1026 (PANE-10): the popups open now, for a view that mounts after
+/// their `cloud-chat-popup-opened` events. Empty where Cloud Chat is
+/// unavailable.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_pane_popups(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<PopupOpenedPayload>, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    if ensure_cef_available().is_err() {
+        return Ok(Vec::new());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app_handle
+        .run_on_main_thread(move || {
+            // A send error means this command is gone: nothing to tell.
+            let _ = tx.send(pane_host::popups());
+        })
+        .map_err(|e| e.to_string())?;
+    let popups = rx.await.map_err(|e| e.to_string())?;
+    Ok(popups
+        .into_iter()
+        .map(|(provider_id, rect)| PopupOpenedPayload { provider_id, rect })
+        .collect())
+}
+
 #[cfg(test)]
 mod rail_summary_tests {
     use super::*;

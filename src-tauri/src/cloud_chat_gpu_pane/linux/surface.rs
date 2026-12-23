@@ -553,7 +553,7 @@ pub(crate) fn install(
                 crate::cloud_chat_gpu_pane::pane_scale::current_scale(area.scale_factor()),
             );
 
-            host.tick(&layout, glarea_size, glarea_size_physical);
+            host.tick(&layout, glarea_size_physical);
             host.pump_begin_frames();
             render_and_present(&render_state, &gl_context, &host, &layout, captured_fbo);
 

@@ -88,6 +88,7 @@ use cef::{
 };
 
 use crate::cloud_chat_gpu_pane::key_input::{self, Chord, Fallback, KeyInput, PendingPastes};
+use crate::cloud_chat_gpu_pane::mailbox::{mailbox, MailReceiver};
 use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
 pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
 use crate::cloud_chat_gpu_pane::pane_scale::{
@@ -324,7 +325,7 @@ pub(super) struct PaneState {
     /// creation is async under multi_threaded_message_loop. Drained on every
     /// render tick (`PaneHost::tick`), same role as the old
     /// design's per-tick `pump()`.
-    browser_ready_rx: Option<std::sync::mpsc::Receiver<cef::Browser>>,
+    browser_ready_rx: Option<MailReceiver<cef::Browser>>,
     /// The physical pixel size (whole window content area x this pane's own
     /// `PaneRectFraction`) last applied to `browser_size`/CEF's
     /// `was_resized()`. Compared against the freshly-computed size on every
@@ -383,7 +384,7 @@ pub(super) struct PopupState {
     /// as `PaneState.browser_ready_rx` -- see `PopupLifecycleEvent`'s own
     /// doc (render.rs) for why this needs two variants where a pane's
     /// channel only ever needed one.
-    events_rx: std::sync::mpsc::Receiver<PopupLifecycleEvent>,
+    events_rx: MailReceiver<PopupLifecycleEvent>,
     /// Shared with `PopupRenderHandler`'s `view_rect` (CEF's UI thread) --
     /// same `Arc<Mutex<>>` reasoning as `PaneState.browser_size`.
     size: Arc<Mutex<LogicalSize>>,
@@ -610,7 +611,7 @@ impl PaneManager {
         ) {
             browser_lifecycle.hold_first_load();
         }
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mailbox();
         browser_lifecycle.start_creation();
         let created = cef::browser_host_create_browser(
             Some(&window_info),
@@ -695,7 +696,15 @@ impl PaneManager {
         // Forced close (no unload-confirmation dance) -- a user-initiated
         // pane close (items.id=223's whole trigger), not a navigation-away
         // the page itself might want to intercept.
-        if let Some(host) = pane.browser_lifecycle.browser().and_then(|b| b.host()) {
+        // items.id=1026 (PANE-3): a browser delivered but not yet picked up
+        // is closed like any other, the last pane's site-data clear included.
+        // One still being created is closed as it arrives (mailbox.rs).
+        let browser = pane.browser_lifecycle.browser().cloned().or_else(|| {
+            pane.browser_ready_rx
+                .as_ref()
+                .and_then(MailReceiver::try_recv)
+        });
+        if let Some(host) = browser.and_then(|b| b.host()) {
             // items.id=313: release CEF's own focus state before the
             // browser goes away, if this pane was the one holding it.
             if self.last_focus == Some(FocusTarget::Pane(key.clone())) {
@@ -909,7 +918,7 @@ impl PaneManager {
     fn drain_ready_browsers(&mut self) {
         for pane in self.panes.values_mut() {
             if let Some(rx) = pane.browser_ready_rx.as_ref() {
-                if let Ok(browser) = rx.try_recv() {
+                if let Some(browser) = rx.try_recv() {
                     log::info!(
                         "cloud_chat_gpu_pane::pane_host: browser delivered via on_after_created"
                     );
@@ -1105,6 +1114,9 @@ impl PaneManager {
         while let Ok(req) = self.popup_requested_rx.try_recv() {
             requests.push(req);
         }
+        // items.id=1026 (PANE-4): a popup asked for by a pane closed since is
+        // not shown; dropping its request closes its browser.
+        requests.retain(|req| self.panes.contains_key(&req.parent_key));
 
         let mut notifications = Vec::new();
         for req in requests {
@@ -1148,7 +1160,7 @@ impl PaneManager {
         let mut ready_keys = Vec::new();
         let mut closed_keys = Vec::new();
         for (key, popup) in self.popups.iter_mut() {
-            let Ok(event) = popup.events_rx.try_recv() else {
+            let Some(event) = popup.events_rx.try_recv() else {
                 continue;
             };
             match event {
@@ -1786,22 +1798,17 @@ impl PaneHost {
 
     /// One frame's work before drawing, in this order: new browsers and sizes,
     /// page zoom, popup events, context menus. `view_size` is the content area
-    /// in view pixels. `popup_area` is the size a new popup is placed in; the
-    /// Linux host passes logical pixels, which differ from `view_size` above a
-    /// GTK scale of 1.
-    pub(super) fn tick(
-        &self,
-        layout: &HashMap<PaneKey, PaneRectFraction>,
-        popup_area: (u32, u32),
-        view_size: (u32, u32),
-    ) {
+    /// in view pixels, and new popups are placed in it too (items.id=1026,
+    /// PANE-8: the Linux host passed logical pixels for that, so popups were
+    /// oversized at a GTK scale of 2).
+    pub(super) fn tick(&self, layout: &HashMap<PaneKey, PaneRectFraction>, view_size: (u32, u32)) {
         sync_frame_sizes(&self.manager, view_size, layout);
         // items.id=1006: after the sizes, which also deliver newly created
         // browsers.
         let k = self.surface.pane_scale();
         self.manager.borrow_mut().sync_zoom(k);
         let app_handle = self.manager.borrow().app_handle.clone();
-        drain_and_emit_popup_notifications(&self.manager, &app_handle, popup_area, layout);
+        drain_and_emit_popup_notifications(&self.manager, &app_handle, view_size, layout);
         drain_and_show_context_menus(self, &app_handle, view_size, layout);
     }
 
@@ -2350,6 +2357,17 @@ impl PaneHost {
         }
     }
 
+    /// Every popup the host tracks, hidden ones included, with the rect its
+    /// opened event carried (items.id=1026, PANE-10).
+    fn popups(&self) -> Vec<(PaneKey, PaneRectFraction)> {
+        self.manager
+            .borrow()
+            .popups
+            .iter()
+            .map(|(key, popup)| (key.clone(), popup.rect))
+            .collect()
+    }
+
     /// Every currently-open pane's key, in open order.
     pub fn pane_keys(&self) -> Vec<PaneKey> {
         self.manager.borrow().panes.keys().cloned().collect()
@@ -2414,6 +2432,16 @@ pub fn open(key: PaneKey, url: String, login_hosts: Arc<HostSet>) -> Result<(), 
     HOST.with(|h| match h.borrow().as_ref() {
         Some(host) => host.open(key, url, login_hosts),
         None => Err(OPEN_FAILED_MESSAGE.to_string()),
+    })
+}
+
+/// The process-wide host's popups. Main thread only, like `dispatch`.
+pub fn popups() -> Vec<(PaneKey, PaneRectFraction)> {
+    HOST.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(PaneHost::popups)
+            .unwrap_or_default()
     })
 }
 
@@ -2733,7 +2761,7 @@ mod boundary_tests {
     }
 
     fn test_popup_state(generation: u64) -> PopupState {
-        let (_tx, events_rx) = std::sync::mpsc::channel();
+        let (_tx, events_rx) = mailbox();
         PopupState {
             lifecycle: PopupLifecycleState::Creating,
             events_rx,

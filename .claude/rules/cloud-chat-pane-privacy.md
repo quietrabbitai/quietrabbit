@@ -8,6 +8,10 @@ paths:
 - A paint or selection CEF delivers after a pane or popup closes is dropped: the caches are gated by a
   per-handler generation (cache_gate.rs). Every close path calls render::forget_pane or forget_popup,
   a popup closing itself included.
+- A browser travels from CEF to the pane host only through mailbox.rs: closing the pane or popup
+  drops the receiver, which closes a browser already queued and one that arrives later (items.id=1026;
+  a pane closed during creation left a hidden signed-in browser). Never a plain channel: a test scans
+  for it. A popup asked for by a pane closed since is dropped.
 - Log lines carry a page's host only (log_host), never its path or query. A source scan in
   nav_hosts.rs enforces it.
 - Every frame of a pane or popup lists its origin before it loads (on_before_browse -> site_data::
