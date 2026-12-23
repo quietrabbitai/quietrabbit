@@ -71,9 +71,20 @@ export function isParkCode(code: string | null | undefined): code is ParkCode {
   return typeof code === 'string' && (PARK_CODES as readonly string[]).includes(code)
 }
 
+/** Whether table C offers writing on this computer for this code. It is shown only
+ *  where it can help (parkedRun.ts localCanHelp). */
+export function mayOfferLocal(code: string): boolean {
+  return tableActions(code).includes('local')
+}
+
 /** The actions of a code, in the order shown (table C; the plan and resolver stops open
- *  the plan again). A code this build does not know offers Try again only. */
-export function stopActions(code: string): StopAction[] {
+ *  the plan again). A code this build does not know offers Try again only. `local` is
+ *  offered only when `localHelps` (items.id=1068): it changes a model-block step only. */
+export function stopActions(code: string, localHelps = false): StopAction[] {
+  return tableActions(code).filter((a) => a !== 'local' || localHelps)
+}
+
+function tableActions(code: string): StopAction[] {
   switch (code) {
     case 'step_review.privacy_filter_unavailable':
       return ['local', 'retry']

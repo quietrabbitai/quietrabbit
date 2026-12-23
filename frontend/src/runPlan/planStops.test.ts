@@ -10,7 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { TFunction } from 'i18next'
 import { PLAN_ERROR_CODES, planErrorText } from './planErrors.ts'
-import { PARK_CODES, SPEND_BLOCK_CODES, isParkCode, isStopCodeReply, stopCodeReplyText, parkEndsWriting, stopActionLabel, stopActions, stopNoticeText } from './planStops.ts'
+import { PARK_CODES, SPEND_BLOCK_CODES, isParkCode, isStopCodeReply, mayOfferLocal, stopCodeReplyText, parkEndsWriting, stopActionLabel, stopActions, stopNoticeText } from './planStops.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const rust = (rel: string) => fs.readFileSync(path.join(here, '../../../src-tauri/src', rel), 'utf8')
@@ -96,9 +96,17 @@ const keyT = ((key: string) => key) as unknown as TFunction
   }
   assert.equal(bodies.size, PARK_CODES.length, 'one notice per code')
   // Table C's actions, in its order.
-  assert.deepEqual(stopActions('step_review.privacy_filter_unavailable'), ['local', 'retry'])
-  assert.deepEqual(stopActions('step_review.blocked'), ['retry', 'local'])
-  assert.deepEqual(stopActions('step_review.refused'), ['local'])
+  assert.deepEqual(stopActions('step_review.privacy_filter_unavailable', true), ['local', 'retry'])
+  assert.deepEqual(stopActions('step_review.blocked', true), ['retry', 'local'])
+  assert.deepEqual(stopActions('step_review.refused', true), ['local'])
+  // items.id=1068: not offered unless it can help.
+  assert.deepEqual(stopActions('step_review.privacy_filter_unavailable'), ['retry'])
+  assert.deepEqual(stopActions('step_review.blocked'), ['retry'])
+  assert.deepEqual(stopActions('step_review.refused'), [])
+  assert.deepEqual(
+    PARK_CODES.filter(mayOfferLocal),
+    ['step_review.privacy_filter_unavailable', 'step_review.blocked', 'step_review.refused'],
+  )
   assert.deepEqual(stopActions('plan.exceeded'), ['choose'])
   assert.deepEqual(stopActions('step_review.required'), [], 'the review opens by itself')
   // Table C's wording.

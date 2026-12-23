@@ -1,9 +1,10 @@
 // The parked run of a chat, read when the pane has no event for it (items.id=1068): the
 // run parked while the pane was closed, in another chat, before a restart, or before the
 // pane knew the run's id. No React: covered by parkedRun.test.ts.
-import type { MessageInfo, RunParkView } from '../bindings.ts'
+import type { MessageInfo, RunParkView, RunPlanView } from '../bindings.ts'
 import { isFreshReply, type ResumeBaseline } from '../chat/finalFailure.ts'
 import type { ReadToken } from '../lib/reads.ts'
+import { planCards } from './planCards.ts'
 import { isStopCodeReply } from './planStops.ts'
 import type { PlanResult } from './runPlanFlow.ts'
 
@@ -90,6 +91,22 @@ export async function findParkedRun(
     return park ? { runId, code: park.code } : null
   }
   return null
+}
+
+export interface LocalReads {
+  getRunPark: ParkReads['getRunPark']
+  getRunPlan: () => Promise<PlanResult<RunPlanView>>
+}
+
+/** Whether "Write it on this computer" can help this parked run: the parked step is one
+ *  the run plan holds (a model-block step; an ordinary step would only park again) and
+ *  the local card can be chosen. Anything that cannot be read is no. */
+export async function localCanHelp(api: LocalReads, runId: string): Promise<boolean> {
+  const park = await dataOf(() => api.getRunPark(runId))
+  if (!park) return false
+  const plan = await dataOf(api.getRunPlan)
+  if (!plan || !plan.steps.some((s) => s.action_id === park.action_id)) return false
+  return planCards(plan).cards.some((c) => c.kind === 'local' && c.choosable)
 }
 
 /** Whether a reply row holds the new reply of the run being tracked. While a parked run

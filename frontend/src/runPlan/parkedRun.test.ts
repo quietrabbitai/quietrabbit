@@ -7,7 +7,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import type { MessageInfo, RunParkView } from '../bindings.ts'
 import { latestReads } from '../lib/reads.ts'
-import { findParkedRun, isNewReply, MAX_PARK_CANDIDATES, parkCandidates, RunMoves, type ParkReads } from './parkedRun.ts'
+import { simulatedPlan } from './devSimulatedRunPlan.ts'
+import { findParkedRun, isNewReply, localCanHelp, MAX_PARK_CANDIDATES, parkCandidates, RunMoves, type ParkReads } from './parkedRun.ts'
 import type { PlanResult } from './runPlanFlow.ts'
 
 function reply(runId: string, over: Partial<MessageInfo> = {}): MessageInfo {
@@ -167,6 +168,29 @@ const find = (api: ParkReads, ids: string[], moves = new RunMoves(), settled = n
   assert.equal(isNewReply(code, 'a', { runId: 'b', staleContent: '' }), true)
 }
 
+// T5 local is offered only for a plan step whose local card can be chosen.
+{
+  const reads = (actionId: string | null, plan: () => ReturnType<typeof getPlan>) => ({
+    getRunPark: (id: string) => ok(actionId === null ? null : { ...park(id), action_id: actionId }),
+    getRunPlan: plan,
+  })
+  function getPlan(mode: 'local' | 'too_weak') {
+    return ok(simulatedPlan(mode, 'writing-assistant'))
+  }
+  assert.equal(await localCanHelp(reads('draft', () => getPlan('local')), 'a'), true)
+  assert.equal(await localCanHelp(reads('other-step', () => getPlan('local')), 'a'), false, 'not a model-block step')
+  assert.equal(await localCanHelp(reads('draft', () => getPlan('too_weak')), 'a'), false, 'local is below the bar')
+  const noPlan = () => Promise.resolve({ status: 'error' as const, error: 'no_plan' })
+  assert.equal(await localCanHelp(reads('draft', noPlan), 'a'), false)
+  assert.equal(await localCanHelp(reads('draft', () => Promise.reject(new Error('gone'))), 'a'), false)
+  let asked = false
+  assert.equal(
+    await localCanHelp(reads(null, () => ((asked = true), getPlan('local'))), 'a'),
+    false,
+  )
+  assert.equal(asked, false, 'no park, no plan read')
+}
+
 // The pane's wiring. No component harness exists, so these are source checks.
 {
   const src = fs.readFileSync(new URL('../chat/ChatPane.tsx', import.meta.url), 'utf8')
@@ -179,7 +203,6 @@ const find = (api: ParkReads, ids: string[], moves = new RunMoves(), settled = n
   assert.match(src, /runMoves\.notePark\(\)\s+setRunStop\(\{ runId, code \}\)/)
 }
 
-console.log('parkedRun.test.ts: ok')
 
 // Every place ChatPane prints a reply's text goes past the code check.
 {
@@ -190,3 +213,14 @@ console.log('parkedRun.test.ts: ok')
   assert.match(src, /: stopCodeReplyText\(lastAssistantMessage, null\) !== null\s+\? t\(/, 'the collapsed strip')
   assert.match(src, /: stopCodeReplyText\(announced, null\) !== null/, 'the screen reader announcement')
 }
+
+// The offer and the alignment rider.
+{
+  const src = fs.readFileSync(new URL('../chat/ChatPane.tsx', import.meta.url), 'utf8')
+  assert.match(src, /actions=\{stopActions\(runStop\.code, localHelpsFor === runStop\)\}/)
+  assert.match(src, /if \(!read\.stale && helps\) setLocalHelpsFor\(runStop\)/)
+  const css = fs.readFileSync(new URL('./runPlan.css', import.meta.url), 'utf8')
+  assert.match(css, /\.run-plan,\n\.run-stop \{\n {2}text-align: left;/)
+}
+
+console.log('parkedRun.test.ts: ok')

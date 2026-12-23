@@ -179,6 +179,18 @@ generic Focus screen (items.id=902), a revoke control, a view of an existing app
   The plan read and the approval are React-free steps in runPlanFlow.ts (useRunPlan puts what
   they return into state): a call that rejects ends the step as `plan_unavailable`, so the
   chooser never stays loading or busy.
+- THE NOTICE WITH NO EVENT (items.id=1068). While idle, ChatPane reads the park of the newest of
+  this chat's last 10 runs that is awaiting_user (runPlan/parkedRun.ts findParkedRun; status first,
+  the park once), so a run that parked while the pane was closed, in another chat or before a
+  restart shows its notice. A read overtaken by a run event or a chat change is dropped. "Write it
+  on this computer" is offered only where localCanHelp says so: the parked step is in get_run_plan's
+  steps and the local card can be chosen (never for an ordinary step, so nowhere in the app until a
+  chat pane runs a model-block Focus with hosted blocks on, items.id=913). A parked reply row is
+  saved as the bare code; the pane never prints an error row that is exactly a park or spend code
+  (planStops.ts stopCodeReplyText). A resume from the notice does not take that code for the new
+  reply. Dev switch: localStorage qr.devSimulateParkedRun = a park code
+  (devSimulatedParkedRun.ts). Not covered: purge_device cancels parked runs with no event, so an
+  open pane can keep a stale notice.
 - PENDING POINTERS:
   - items.id=888: BUILT (see "Resume state, archive hook and store sweeps").
   - items.id=904: BUILT (see "The chooser screen"). items.id=902 (the generic Focus screen) still

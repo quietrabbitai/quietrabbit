@@ -45,11 +45,11 @@ import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { StrategyChooser } from '../runPlan/StrategyChooser'
 import { PlanApprovedChip } from '../runPlan/PlanApprovedChip'
 import { RunStopNotice } from '../runPlan/RunStopNotice'
-import { isParkCode, parkEndsWriting, stopActions, stopCodeReplyText, type StopAction } from '../runPlan/planStops'
-import { findParkedRun, isNewReply, parkCandidates, RunMoves } from '../runPlan/parkedRun'
-import { parkReads } from '../runPlan/parkedRunApi'
+import { parkEndsWriting, mayOfferLocal, stopActions, stopCodeReplyText, type StopAction } from '../runPlan/planStops'
+import { findParkedRun, isNewReply, localCanHelp, parkCandidates, RunMoves } from '../runPlan/parkedRun'
+import * as chatApi from '../runPlan/parkedRunApi'
 import type { CardKind } from '../runPlan/planCards'
-import { simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
+import { getRunPlan, simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
 
 export interface ChatPaneProps {
   /** Matches MiddleZone's own contextKey prop verbatim -- the caller-owned
@@ -402,7 +402,7 @@ export function ChatPane({
     const mountRecheckTimeoutIds: number[] = []
 
     setLoadError(null)
-    commands.listMessages(personaId, contextKey).then(
+    chatApi.listMessages(personaId, contextKey).then(
       (result) => {
         if (read.stale) return
         if (result.status === 'ok') {
@@ -428,7 +428,7 @@ export function ChatPane({
           if (inFlight?.focus_run_id) {
             const runId = inFlight.focus_run_id
             const inFlightId = inFlight.id
-            commands.getRunStatus(runId,personaId).then((statusResult) => {
+            chatApi.getRunStatus(runId,personaId).then((statusResult) => {
               if (read.stale) return
               const status = statusResult.status === 'ok' ? statusResult.data : null
               const runClass = classifyRunStatus(status)
@@ -459,7 +459,7 @@ export function ChatPane({
               let attempt = 0
               const tryContent = () => {
                 if (read.stale) return
-                commands.listMessages(personaId, contextKey).then((recheck) => {
+                chatApi.listMessages(personaId, contextKey).then((recheck) => {
                   if (read.stale) return
                   if (recheck.status === 'ok') {
                     const freshRow = recheck.data.find((m) => m.id === inFlightId)
@@ -621,7 +621,7 @@ export function ChatPane({
 
     listen<MessageContentReadyPayload>('message-content-ready', (event) => {
       if (event.payload.focus_run_id !== activeRunId) return
-      commands.listMessages(personaId, contextKey).then(finalize)
+      chatApi.listMessages(personaId, contextKey).then(finalize)
     }).then((fn) => {
       if (cancelled) {
         fn()
@@ -664,7 +664,7 @@ export function ChatPane({
     // and let the existing poll/listener keep going untouched.
     const DEAD_STREAK_LIMIT = 2
     const checkStatusAndMaybeStop = (onActive?: () => void) => {
-      commands.getRunStatus(activeRunId,personaId).then((statusResult) => {
+      chatApi.getRunStatus(activeRunId,personaId).then((statusResult) => {
         if (cancelled || settled) return
         const status = statusResult.status === 'ok' ? statusResult.data : null
         const runClass = classifyRunStatus(status)
@@ -675,7 +675,7 @@ export function ChatPane({
         }
         if (runClass === 'inactive') return
         // runClass === 'dead' from here down.
-        commands.listMessages(personaId, contextKey).then((result) => {
+        chatApi.listMessages(personaId, contextKey).then((result) => {
           if (cancelled || settled) return
           const liveRow =
             result.status === 'ok'
@@ -697,7 +697,7 @@ export function ChatPane({
     // being lost outright (app restart mid-run, IPC hiccup, the backend's
     // own bounded DB-write timeout), not just late.
     pollIntervalId = window.setInterval(() => {
-      commands.listMessages(personaId, contextKey).then((result) => {
+      chatApi.listMessages(personaId, contextKey).then((result) => {
         if (cancelled || settled) return
         const liveRow =
           result.status === 'ok'
@@ -714,7 +714,7 @@ export function ChatPane({
     }, CONTENT_POLL_INTERVAL_MS)
 
     pollTimeoutId = window.setTimeout(() => {
-      commands.listMessages(personaId, contextKey).then((result) => {
+      chatApi.listMessages(personaId, contextKey).then((result) => {
         if (cancelled || settled) return
         const liveRow =
           result.status === 'ok'
@@ -1423,12 +1423,29 @@ export function ChatPane({
     if (!idle || parkRunIds === '') return
     const reads = latestReads()
     const read = reads.begin()
-    findParkedRun(parkReads(personaId), parkRunIds.split(' '), settledRuns, runMoves, read).then((found) => {
+    findParkedRun(chatApi.parkReads(personaId), parkRunIds.split(' '), settledRuns, runMoves, read).then((found) => {
       if (read.stale || !found) return
       setRunStop((current) => (current?.runId === found.runId ? current : found))
     })
     return () => reads.cancel()
   }, [personaId, contextKey, parkRunIds, idle, settledRuns, runMoves])
+
+  // items.id=1068: "Write it on this computer" is offered only where it can help. The
+  // answer is held for the very notice it was asked for.
+  const [localHelpsFor, setLocalHelpsFor] = useState<object | null>(null)
+  useEffect(() => {
+    if (!runStop || !mayOfferLocal(runStop.code)) return
+    const reads = latestReads()
+    const read = reads.begin()
+    const api = {
+      getRunPark: chatApi.parkReads(personaId).getRunPark,
+      getRunPlan: () => getRunPlan(personaId, contextKey, focusId),
+    }
+    localCanHelp(api, runStop.runId).then((helps) => {
+      if (!read.stale && helps) setLocalHelpsFor(runStop)
+    })
+    return () => reads.cancel()
+  }, [runStop, personaId, contextKey, focusId])
 
   /** resume_run for a parked run (the stop notice's Try again, and after an approval
    *  made from the notice). The run then reports through the normal events. */
@@ -1450,8 +1467,8 @@ export function ChatPane({
         setActiveRunId(null)
         setTryAgainError({ runId, message })
       }
-      commands
-        .resumeRun({ run_id: runId, persona_id: personaId })
+      chatApi
+        .resumeRun(runId, personaId)
         .then((result) => {
           if (result.status === 'ok') {
             setRunStop((current) => (current?.runId === runId ? null : current))
@@ -1593,10 +1610,10 @@ export function ChatPane({
                           : codeRow !== null
                             ? codeText
                             : emptyReplyNotice(m, deadRunIds) === 'stopped'
-                            ? t('navShell.chat.replyStopped')
-                            : emptyReplyNotice(m, deadRunIds) === 'didNotFinish'
-                              ? t('navShell.chat.replyDidNotFinish')
-                              : m.content}
+                              ? t('navShell.chat.replyStopped')
+                              : emptyReplyNotice(m, deadRunIds) === 'didNotFinish'
+                                ? t('navShell.chat.replyDidNotFinish')
+                                : m.content}
                     </span>
                   )}
                   {isIncompleteReply(m) && m.id !== liveMessageId && (
@@ -1693,7 +1710,7 @@ export function ChatPane({
               code={runStop.code}
               // "Choose again" and "Write it on this computer" open the plan; Try again
               // resumes. A code this build does not know offers Try again only.
-              actions={isParkCode(runStop.code) ? stopActions(runStop.code) : stopActions('')}
+              actions={stopActions(runStop.code, localHelpsFor === runStop)}
               busy={runStopBusy || activeRunId !== null || planRequest !== null}
               onAction={handleStopAction}
             />
