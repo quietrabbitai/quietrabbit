@@ -135,12 +135,17 @@ one-document raise are built, audited and read, but can send nothing out until 9
   phrases.draft.conversation_section_label, which keeps a section to its own point; section_check
   takes it as allowed text. section_draft's prompt holds the brief, the point and the messages,
   never the working draft, so a long draft takes none of its window. But the window is the last 10
-  messages, and each "next" turn adds two: a correction typed after the brief has left it by about
-  the fifth section, and later sections are written from the brief alone.
+  messages, and each "next" turn adds two: a correction typed after the brief has left it from
+  the sixth section on, and those sections are written from the brief alone.
 - THE LIVE VIEW (items.id=906): execute() sends a model step's reply to the chat's live view. A
   reply a store writer parses (brief_put's JSON, lifecycle::output_is_parsed_only) is sent as no
   content; the step's name stays. Block rows (the checks) and store writers send nothing; the
   brief_show reply, the draft and voice rows and the fixed reply rows are sent.
+- MEASURED, NOT FIXED (2026-12-23, local models): 12 of 48 medium drafts and 4 of 10 high drafts
+  were signed "[User]" although no prompt held a speaker label (7 of 48 with the earlier labelled
+  rows; the cause is not established). A high-mode "## " heading is the brief's point verbatim,
+  written by code, so a corrected or left-out value stays in the headings (old value in 10 of 10
+  shown drafts, 2 of 10 bodies), and most sections come out as whole letters.
 - KNOWN: the model can drop facts the user gave.
 - NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), brief adjustment
   (items.id=906), a refine step (nothing consumes voice guidance),
