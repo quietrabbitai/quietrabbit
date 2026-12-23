@@ -18,13 +18,10 @@ Migration: personal_002.sql (complete, entities + entity_facts). D6-459 addition
 (source_registry, deduplication, modification_state, soft-delete tombstone) also
 complete -- see personal_002.sql. CORRECTED 2026-09-12 (items.id=477's
 schema-shape golden-snapshot test build surfaced this while iterating
-SCHEMA_FILES): the personal_*.sql sequence was NOT consolidated to 2 files --
-personal_005.sql through personal_008.sql are real, embedded in SCHEMA_FILES,
-and exercised (an existing migrations.rs test asserts personal.db applies all
-8 real versions on first open). The prior "consolidated from 7 planned files
-to 2, do not search for those files" note here was accurate as of 2026-08-01
-but has since gone stale as personal_005-008.sql were actually built. Current
-count: 8 files, personal_001.sql through personal_008.sql, all live.
+SCHEMA_FILES): the personal_*.sql sequence was NOT consolidated to 2 files.
+Every file is embedded in SCHEMA_FILES and applied on first open; the list
+there is the current count (migrations.rs tests pin it). items.id=633 folds
+them into one baseline.
 
 Key facts:
 - entities: self-referential (parent_entity_id — PENDING DROP, not yet scheduled),
