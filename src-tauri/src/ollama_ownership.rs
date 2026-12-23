@@ -585,7 +585,7 @@ pub async fn reclaim_orphans(models_dir: &Path, qr_exe_path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::procs::{
-        dead_pid, is_effectively_dead, named_copy, spawn_retry, spawn_sleep_stub,
+        dead_pid, is_effectively_dead, named_sleeper, spawn_ready, spawn_retry, spawn_sleep_stub,
         start_time_of as start_time, ChildGuard,
     };
     use crate::test_support::DataRoot;
@@ -607,7 +607,8 @@ mod tests {
     /// observe. Plain `sleep 5 <extra_arg>` doesn't work for this either
     /// way: `sleep` parses every argument as another time interval.
     ///
-    /// `program` is `sh` or a copy of it under another file name.
+    /// `program` is `sh`; [`spawn_sleeper_as`] is for a program of the test's
+    /// own name.
     fn spawn_sleep_as(
         program: &Path,
         extra_env: &[(&str, &str)],
@@ -622,6 +623,19 @@ mod tests {
             cmd.env(k, v);
         }
         ChildGuard::new(spawn_retry(&mut cmd))
+    }
+
+    fn spawn_sleeper_as(
+        program: &Path,
+        extra_env: &[(&str, &str)],
+        extra_args: &[&str],
+    ) -> ChildGuard {
+        let mut cmd = Command::new(program);
+        cmd.args(extra_args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        ChildGuard::new(spawn_ready(&mut cmd))
     }
 
     fn spawn_sleep(extra_env: &[(&str, &str)], extra_args: &[&str]) -> ChildGuard {
@@ -738,8 +752,8 @@ mod tests {
         // sidecar group. Both are provable, so the group-kill path (not the
         // mixed-group fallback) is what's under test here.
         let dir = tempfile::tempdir().unwrap();
-        let serve = named_copy(dir.path(), "/bin/sleep", "qr-ollama");
-        let runner = named_copy(dir.path(), "/bin/sleep", "llama-server");
+        let serve = named_sleeper(dir.path(), "qr-ollama");
+        let runner = named_sleeper(dir.path(), "llama-server");
         let mut leader = spawn_sleep_stub(&serve, 0, &[]);
         let pgid = leader.id() as libc::pid_t;
         let member = spawn_sleep_stub(&runner, pgid, &[]);
@@ -791,8 +805,8 @@ mod tests {
     #[tokio::test]
     async fn group_kill_spares_an_unrelated_process_sharing_the_group() {
         let dir = tempfile::tempdir().unwrap();
-        let unrelated = named_copy(dir.path(), "/bin/sleep", "some-shell");
-        let runner = named_copy(dir.path(), "/bin/sleep", "llama-server");
+        let unrelated = named_sleeper(dir.path(), "some-shell");
+        let runner = named_sleeper(dir.path(), "llama-server");
 
         // The group LEADER is the "shell" -- unrelated -- matching the real
         // pre-fix shape where the launching shell/cargo-tauri was the leader
@@ -818,8 +832,8 @@ mod tests {
     #[tokio::test]
     async fn group_with_no_provable_member_is_left_entirely_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let a = named_copy(dir.path(), "/bin/sleep", "some-shell");
-        let b = named_copy(dir.path(), "/bin/sleep", "an-editor");
+        let a = named_sleeper(dir.path(), "some-shell");
+        let b = named_sleeper(dir.path(), "an-editor");
         let leader = spawn_sleep_stub(&a, 0, &[]);
         let pgid = leader.id() as libc::pid_t;
         let member = spawn_sleep_stub(&b, pgid, &[]);
@@ -890,8 +904,8 @@ mod tests {
         let (serve_dir, runner_dir) = (dir.join("serve"), dir.join("runner"));
         std::fs::create_dir_all(&serve_dir).unwrap();
         std::fs::create_dir_all(&runner_dir).unwrap();
-        let serve = named_copy(&serve_dir, "/bin/sleep", "qr-ollama");
-        let runner = named_copy(&runner_dir, "/bin/sleep", runner_name);
+        let serve = named_sleeper(&serve_dir, "qr-ollama");
+        let runner = named_sleeper(&runner_dir, runner_name);
         let mut leader = spawn_sleep_stub(&serve, 0, &[]);
         let pgid = leader.id() as libc::pid_t;
         let runner = spawn_sleep_stub(&runner, pgid, &[]);
@@ -935,8 +949,8 @@ mod tests {
         let models = models_dir.to_str().unwrap();
         let blob = models_dir.join("blobs/sha256-fake");
 
-        let sh_as_ollama = named_copy(dir.path(), "/bin/sh", "ollama");
-        let user_ollama = spawn_sleep_as(
+        let sh_as_ollama = named_sleeper(dir.path(), "ollama");
+        let user_ollama = spawn_sleeper_as(
             &sh_as_ollama,
             &[("OLLAMA_MODELS", models)],
             &[blob.to_str().unwrap()],
@@ -970,8 +984,8 @@ mod tests {
         let _root = DataRoot::isolated();
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("ollama_models");
-        let orphan_like = named_copy(dir.path(), "/bin/sh", "qr-ollama");
-        let lookalike = spawn_sleep_as(
+        let orphan_like = named_sleeper(dir.path(), "qr-ollama");
+        let lookalike = spawn_sleeper_as(
             &orphan_like,
             &[("OLLAMA_MODELS", models_dir.to_str().unwrap())],
             &[models_dir.join("blobs/x").to_str().unwrap()],
@@ -987,7 +1001,7 @@ mod tests {
         let _root = DataRoot::isolated();
         let dir = tempfile::tempdir().unwrap();
         let g = headless_group(dir.path(), "llama-server");
-        let stranger = named_copy(dir.path(), "/bin/sleep", "some-shell");
+        let stranger = named_sleeper(dir.path(), "some-shell");
         let stranger = spawn_sleep_stub(&stranger, g.record.pgid, &[]);
         write_records(std::slice::from_ref(&g.record));
 
@@ -1003,7 +1017,7 @@ mod tests {
         let _root = DataRoot::isolated();
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("ollama_models");
-        let serve = named_copy(dir.path(), "/bin/sleep", "qr-ollama");
+        let serve = named_sleeper(dir.path(), "qr-ollama");
         // A live, otherwise provable leader (right exe, right OLLAMA_MODELS,
         // orphaned from the "QR" below) -- only its start_time is wrong, the
         // "pid reused since the record was written" case.
@@ -1047,8 +1061,8 @@ mod tests {
         let _root = DataRoot::isolated();
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("ollama_models");
-        let serve = named_copy(dir.path(), "/bin/sleep", "qr-ollama");
-        let runner = named_copy(dir.path(), "/bin/sleep", "llama-server");
+        let serve = named_sleeper(dir.path(), "qr-ollama");
+        let runner = named_sleeper(dir.path(), "llama-server");
         let leader = spawn_sleep_stub(
             &serve,
             0,
@@ -1076,7 +1090,7 @@ mod tests {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let _root = DataRoot::isolated();
         let dir = tempfile::tempdir().unwrap();
-        let serve = named_copy(dir.path(), "/bin/sleep", "qr-ollama");
+        let serve = named_sleeper(dir.path(), "qr-ollama");
         let leader = spawn_sleep_stub(&serve, 0, &[]);
         let record = PidfileRecord {
             pid: leader.id(),
@@ -1099,7 +1113,7 @@ mod tests {
         let _root = DataRoot::isolated();
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("ollama_models");
-        let serve = named_copy(dir.path(), "/bin/sleep", "qr-ollama");
+        let serve = named_sleeper(dir.path(), "qr-ollama");
         let leader = spawn_sleep_stub(
             &serve,
             0,
@@ -1127,7 +1141,7 @@ mod tests {
         let _root = DataRoot::isolated();
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("ollama_models");
-        let serve = named_copy(dir.path(), "/bin/sleep", "qr-ollama");
+        let serve = named_sleeper(dir.path(), "qr-ollama");
         let leader = spawn_sleep_stub(
             &serve,
             0,

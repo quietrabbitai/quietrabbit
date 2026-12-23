@@ -424,7 +424,7 @@ mod tests {
         // `qr-ollama`) so the group-kill path actually fires here, rather
         // than falling back to "nothing provably ours in this group".
         let dir = tempfile::tempdir().unwrap();
-        let stub = crate::test_support::procs::named_copy(dir.path(), "/bin/sleep", "qr-ollama");
+        let stub = crate::test_support::procs::named_sleeper(dir.path(), "qr-ollama");
         let long_lived = spawn_with_pdeathsig(stub.as_os_str(), vec!["30".into()], vec![])
             .await
             .expect("spawn via dedicated thread should succeed");

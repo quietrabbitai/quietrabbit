@@ -1232,7 +1232,7 @@ fn is_executable_file(path: &Path) -> bool {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use crate::test_support::procs::{is_effectively_dead, named_copy, spawn_sleep_stub};
+    use crate::test_support::procs::{is_effectively_dead, named_sleeper, spawn_sleep_stub};
     use crate::test_support::DataRoot;
     #[cfg(unix)]
     use crate::test_support::KillGroupOnDrop;
@@ -1559,7 +1559,7 @@ mod tests {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let root = DataRoot::isolated();
         let _withdraw = WithdrawOnDrop;
-        let runner_prog = named_copy(root.path(), "/bin/sleep", "llama-server");
+        let runner_prog = named_sleeper(root.path(), "llama-server");
 
         // The `serve` stand-in: a group leader that exits on its own.
         let serve = crate::ollama_spawn_thread::spawn_with_pdeathsig(
@@ -1637,11 +1637,15 @@ mod tests {
         let launches = root.path().join("launches");
         let script = root.path().join("qr-ollama");
         write_silent_stub(&script, &launches);
-        let bystander_prog = named_copy(root.path(), "/bin/sleep", "llama-server");
+        let bystander_prog = named_sleeper(root.path(), "llama-server");
         let bystander = spawn_sleep_stub(&bystander_prog, 0, &[]);
         let ports = vec![free_port(), free_port(), free_port()];
         let mut sidecar = OllamaSidecar::with_ports(ports.clone()).with_ready_probes(1);
 
+        assert!(
+            !is_effectively_dead(bystander.id()),
+            "dead before the start"
+        );
         let started = std::time::Instant::now();
         let got = sidecar
             .start_binary(&script, &root.path().join("ollama_models"))
@@ -2235,7 +2239,8 @@ mod tests {
         let working = write_stub_server(root.path());
         let bin = root.path().join("interpreter");
         std::fs::create_dir_all(&bin).unwrap();
-        let interpreter = named_copy(&bin, "/usr/bin/python3", "qr-ollama");
+        let interpreter =
+            crate::test_support::procs::named_copy(&bin, "/usr/bin/python3", "qr-ollama");
         let script = std::fs::read_to_string(&working).unwrap();
         std::fs::write(
             &working,
@@ -2368,12 +2373,16 @@ server.serve_forever()
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let root = DataRoot::isolated();
         let stub = write_stub_server(root.path());
-        let bystander_prog = named_copy(root.path(), "/bin/sleep", "llama-server");
+        let bystander_prog = named_sleeper(root.path(), "llama-server");
         let bystander = spawn_sleep_stub(&bystander_prog, 0, &[]);
         let (_h1, p1) = hold_port();
         let (_h2, p2) = hold_port();
         let (_h3, p3) = hold_port();
         let mut sidecar = OllamaSidecar::with_ports(vec![p1, p2, p3]);
+        assert!(
+            !is_effectively_dead(bystander.id()),
+            "dead before the start"
+        );
 
         let got = sidecar
             .start_binary(&stub, &root.path().join("ollama_models"))
