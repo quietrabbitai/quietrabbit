@@ -45,7 +45,6 @@ jobs:
           - runner: macos-26-intel
             cef_pin: scripts/cef/cef-archive-pin-macosx64.txt
     runs-on: ${{ matrix.runner }}
-    # No Rust build cache: every run is a cold build.
     timeout-minutes: 90
     permissions:
       contents: read
@@ -70,11 +69,16 @@ jobs:
           toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
+      # Caches are restored and saved in separate steps, so that a later red
+      # step, or a runner lost later, does not throw away what was already built
+      # and verified. Each save follows the step that verifies its content and
+      # runs only when that step succeeded.
+      #
       # The recipe writes absolute paths into build.env, under $HOME here. The
       # key holds the architecture and every file the recipe reads.
-      - name: Cache the SQLCipher and OpenSSL prefix (static)
+      - name: Restore the SQLCipher and OpenSSL prefix (static)
         id: sqlcipher-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/sqlcipher-static
           key: sqlcipher-static-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/build_sqlcipher.sh', 'scripts/release/openssl-release-key.asc') }}
@@ -83,14 +87,24 @@ jobs:
         if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
         run: scripts/release/build_sqlcipher.sh --static "$HOME/.cache/sqlcipher-static"
 
+      # The recipe fails on a bad hash or signature, a wrong architecture or a
+      # probe that is not the pinned SQLCipher, so only a checked prefix is saved.
+      - name: Save the SQLCipher and OpenSSL prefix
+        if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/sqlcipher-static
+          key: ${{ steps.sqlcipher-cache.outputs.cache-primary-key }}
+
       # SQLCIPHER_*, OPENSSL_* and MACOSX_DEPLOYMENT_TARGET, as the recipe wrote
       # them. build.rs refuses a macOS build without them.
       - name: Point the build at the static prefix
         run: cat "$HOME/.cache/sqlcipher-static/build.env" >> "$GITHUB_ENV"
 
       # items.id=1037: the archive whose SHA-256 is pinned for this architecture.
-      - name: Cache the pinned CEF archive
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - name: Restore the pinned CEF archive
+        id: cef-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/qr-cef-archive
           key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(matrix.cef_pin) }}
@@ -100,6 +114,29 @@ jobs:
           python3 -I scripts/cef/fetch_cef.py --pin "${{ matrix.cef_pin }}" \
             --dest "$RUNNER_TEMP/cef" --archive-cache "$HOME/.cache/qr-cef-archive"
           echo "QR_REQUIRE_PINNED_CEF=1" >> "$GITHUB_ENV"
+
+      # fetch_cef.py gives the archive its name only after the SHA-256 matches,
+      # and hashes a restored one again.
+      - name: Save the pinned CEF archive
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/qr-cef-archive
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
+      # Dependencies only, saved from main only; a pull request restores main's.
+      # Saved from a red job too: a partial cache is slower, never wrong.
+      # libsqlite3-sys's cached rlib holds libsqlcipher.a, and a recipe change
+      # at the same prefix path would not by itself rebuild it: hence the key.
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ hashFiles('scripts/release/build_sqlcipher.sh', 'scripts/release/openssl-release-key.asc', matrix.cef_pin) }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the library
         working-directory: src-tauri
