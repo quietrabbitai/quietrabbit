@@ -327,9 +327,12 @@ pub async fn provision_sync_relationship(
         // the same "provisioning runs immediately after materialization,
         // before the recipient could plausibly race it" accepted window the
         // entities UPDATE above already documents and relies on.
+        // A row for one document type is never part of a share (items.id=1059),
+        // so sync never claims one.
         sqlx::query(
             "UPDATE voice_profiles SET modification_state = 'pristine'
-             WHERE persona_id = ? AND modification_state = 'user_created'",
+             WHERE persona_id = ? AND modification_state = 'user_created'
+             AND document_type IS NULL",
         )
         .bind(persona_id)
         .execute(&mut conn)
@@ -1145,7 +1148,8 @@ async fn apply_update(
         let local_synced_voice_profile_ids: Vec<String> = {
             let rows = sqlx::query(
                 "SELECT id FROM voice_profiles
-                 WHERE persona_id = ? AND modification_state != 'user_created'",
+                 WHERE persona_id = ? AND modification_state != 'user_created'
+                 AND document_type IS NULL",
             )
             .bind(persona_id)
             .fetch_all(&mut conn)
@@ -2216,6 +2220,7 @@ mod tests {
             4,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2274,6 +2279,7 @@ mod tests {
             4,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2286,6 +2292,7 @@ mod tests {
             "formality",
             "owner's new value",
             4,
+            None,
             None,
             None,
         )
@@ -2975,6 +2982,7 @@ mod tests {
             4,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3052,6 +3060,7 @@ mod tests {
             "formality",
             4,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3110,6 +3119,7 @@ mod tests {
             "formality",
             "casual",
             4,
+            None,
             None,
             None,
         )
@@ -3192,6 +3202,7 @@ mod tests {
             4,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3203,6 +3214,7 @@ mod tests {
             &owner_key,
             "formality",
             4,
+            None,
             None,
         )
         .await
@@ -3322,6 +3334,7 @@ mod tests {
             4,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3361,6 +3374,141 @@ mod tests {
             "a user_created voice profile entry this sync relationship never wrote \
              must never be touched by absence retirement"
         );
+    }
+
+    /// items.id=1059: a recipient's row for one document type survives an empty
+    /// payload. It is saved as 'user_created', and even one marked 'pristine' is
+    /// no retirement candidate. Provisioning run again does not claim it either.
+    #[tokio::test]
+    async fn a_typed_voice_row_is_never_claimed_or_retired_by_sync() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x1b).await;
+        let (recipient_id, _, recipient_key, recipient_priv) =
+            make_user_with_persona(pool, "Bob", 0x2b).await;
+
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::Synced,
+        )
+        .await
+        .unwrap();
+        let persona_id = accept_and_provision_sync(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key,
+            &recipient_priv,
+        )
+        .await
+        .unwrap();
+
+        let shared_folder = tempfile::tempdir().unwrap();
+        let folder_path = shared_folder.path().to_str().unwrap();
+        for (user, key, persona, role) in [
+            (
+                &owner_id,
+                &owner_key,
+                &owner_persona,
+                settings_store::SyncRole::Owner,
+            ),
+            (
+                &recipient_id,
+                &recipient_key,
+                &persona_id,
+                settings_store::SyncRole::Recipient,
+            ),
+        ] {
+            settings_store::set_persona_share_sync_folder(
+                user,
+                key,
+                persona,
+                &share_id,
+                role,
+                folder_path,
+            )
+            .await
+            .unwrap();
+        }
+
+        let save = |attribute: &'static str| {
+            personal_store::save_voice_profile_entry(
+                &recipient_id,
+                &persona_id,
+                &recipient_key,
+                attribute,
+                "warm",
+                4,
+                None,
+                Some("cover_letter"),
+                None,
+            )
+        };
+        let saved = save("tone").await.unwrap();
+        let marked = save("formality").await.unwrap();
+
+        // Provisioning again (the documented retry) claims neither.
+        provision_sync_relationship(&recipient_id, &persona_id, &recipient_key, &share_id)
+            .await
+            .unwrap();
+        let state = |id: String| {
+            let (user, persona, key) = (&recipient_id, &persona_id, &recipient_key);
+            async move {
+                let mut conn = personal_store::open_personal_db(user, persona, key)
+                    .await
+                    .unwrap();
+                sqlx::query_scalar::<_, String>(
+                    "SELECT modification_state FROM voice_profiles WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(state(saved.clone()).await.as_deref(), Some("user_created"));
+        assert_eq!(state(marked.clone()).await.as_deref(), Some("user_created"));
+
+        // Forced to 'pristine', which nothing does today: still not retired.
+        {
+            let mut conn =
+                personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
+                    .await
+                    .unwrap();
+            sqlx::query("UPDATE voice_profiles SET modification_state = 'pristine' WHERE id = ?")
+                .bind(&marked)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        push_if_changed(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &share_id,
+            &recipient_id,
+        )
+        .await
+        .unwrap();
+        assert!(pull_if_newer(
+            &recipient_id,
+            &persona_id,
+            &recipient_key,
+            &share_id,
+            &recipient_priv,
+        )
+        .await
+        .unwrap());
+
+        assert_eq!(state(saved).await.as_deref(), Some("user_created"));
+        assert_eq!(state(marked).await.as_deref(), Some("pristine"));
     }
 
     /// items.id=891: an owner's Focus-owned entity (and its facts) is never

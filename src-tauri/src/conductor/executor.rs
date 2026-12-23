@@ -1655,8 +1655,12 @@ async fn scan_voice_profile<L: DisclosureLogger>(
 
     let mut cleaned: HashMap<String, String> = HashMap::new();
 
+    // items.id=1059: the profile of the run's document type. Only the values
+    // chosen here are scanned, and only they reach the prompt.
+    let profile = personal_track.voice_profile_for(run_document_type(ctx));
+
     for attr in ALLOWED_VOICE_ATTRIBUTES {
-        let value = match personal_track.voice_profile().get(*attr) {
+        let value = match profile.get(*attr) {
             Some(v) => v.clone(),
             None => continue,
         };
@@ -1994,15 +1998,21 @@ pub(crate) fn fixed_tokens_of_step(step: &ActionDefinition, focus_id: &str) -> u
     crate::providers::ollama_client::estimate_token_count(&fixed, &step.task_type)
 }
 
+/// The run's selected document type, read ONLY from the pass's seeds under the
+/// bound name. The resolver's profile and the voice profile read the same value.
+fn run_document_type(ctx: &StepContext) -> Option<&str> {
+    ctx.store_tokens
+        .seeds
+        .get(crate::conductor::model_resolver_input::DOCUMENT_TYPE_NAME)
+        .map(String::as_str)
+}
+
 /// The run's shipped document profile: the selected document type, read ONLY from
 /// the pass's seeds under the bound name, mapped to its shipped profile. Absent,
 /// unknown or unmappable means no profile (items.id=896 ruling: the block's own
 /// configuration is never consulted).
 fn run_profile(ctx: &StepContext) -> Option<String> {
-    let selected = ctx
-        .store_tokens
-        .seeds
-        .get(crate::conductor::model_resolver_input::DOCUMENT_TYPE_NAME)?;
+    let selected = run_document_type(ctx)?;
     let shipped = crate::conductor::model_block::document_type::registry().ok()?;
     crate::conductor::model_resolver::profile_for_document_type(selected, shipped, &[])
 }
@@ -3832,7 +3842,9 @@ fn has_word_boundary_match_ci(haystack: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs_pos + 1;
+        // items.id=1059 (G2-1): past the whole first character of this match,
+        // never into it.
+        start = abs_pos + h[abs_pos..].chars().next().map_or(1, char::len_utf8);
         if start >= h.len() {
             break;
         }
@@ -4051,6 +4063,32 @@ mod tests {
             "tone: conversational",
             "Portland"
         ));
+    }
+
+    /// items.id=1059 (G2-1): a match that fails the boundary check, on a needle
+    /// whose first character is multibyte, used to resume inside that character
+    /// and panic.
+    #[test]
+    fn word_boundary_failed_match_on_a_multibyte_first_letter() {
+        for (haystack, needle) in [
+            ("like the Überlingens", "Überlingen"),
+            ("Ärzten", "Ärzte"),
+            ("xÄrzte", "Ärzte"),
+            ("prefixÉva", "Éva"),
+            ("Évas", "éva"),
+            ("a😀b", "😀"),
+        ] {
+            assert!(
+                !has_word_boundary_match_ci(haystack, needle),
+                "{haystack:?} {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn word_boundary_finds_a_clean_match_after_a_failed_multibyte_one() {
+        assert!(has_word_boundary_match_ci("Ärzten, Ärzte", "Ärzte"));
+        assert!(has_word_boundary_match_ci("a😀b 😀", "😀"));
     }
 
     #[test]
@@ -11782,6 +11820,85 @@ mod tests {
                 "the voice attribute that repeats a bridged value is stripped and logged"
             );
             assert_eq!(track.steps()[0].sensitivity_severity, 2);
+        })
+        .await;
+    }
+
+    /// items.id=1059: the step's voice is the run's document type's, chosen before
+    /// the render, and the contamination scan runs on the chosen values.
+    #[tokio::test]
+    async fn the_voice_profile_follows_the_runs_document_type() {
+        with_temp_shared_db(|pool| async move {
+            install_local_models(&pool).await;
+            let stub = LocalModelStub::start(3);
+            let row =
+                |document_type: Option<&str>, value: &str| crate::conductor::types::VoiceRow {
+                    precedence: 4,
+                    document_type: document_type.map(str::to_owned),
+                    attribute: "tone".to_owned(),
+                    value: value.to_owned(),
+                };
+            let mut personal = PersonalTrack::new();
+            personal
+                .set_voice_rows(vec![
+                    row(None, "UNTYPEDTONE"),
+                    row(Some("rma_letter"), "LETTERTONE"),
+                    row(Some("cover_letter"), "someone@example.com"),
+                ])
+                .unwrap();
+
+            for (i, (document_type, expected)) in [
+                (Some("rma_letter"), Some("LETTERTONE")),
+                (Some("essay_section"), Some("UNTYPEDTONE")),
+                // The typed value holds an address: stripped from a local step.
+                (Some("cover_letter"), None),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ctx = resolved_ctx(
+                    Some(requirement(
+                        QualityBar::Basic,
+                        &[Destination::Local],
+                        ExternalAccess::LocalOnly,
+                    )),
+                    ExternalAccess::LocalOnly,
+                    document_type,
+                    "Write it. {voice_profile}",
+                );
+                let (out, _, gateway) = run_once_with(&ctx, &pool, &personal).await;
+                assert!(out.unwrap().is_none(), "{document_type:?}");
+                let sent = format!("{:?}", stub.server.captured()[i]);
+                for tone in ["UNTYPEDTONE", "LETTERTONE", "someone@example.com"] {
+                    assert_eq!(
+                        sent.contains(tone),
+                        expected == Some(tone),
+                        "{document_type:?} {tone}: {sent}"
+                    );
+                }
+                let stripped = gateway
+                    .logger
+                    .entries()
+                    .iter()
+                    .filter(|e| e.event_type == "voice_profile_contamination")
+                    .count();
+                assert_eq!(stripped, usize::from(expected.is_none()));
+            }
+
+            // A hosted step halts on the same typed value.
+            let mut ctx = resolved_ctx(
+                None,
+                ExternalAccess::AnonymousPreferred,
+                Some("cover_letter"),
+                "Write it. {voice_profile}",
+            );
+            ctx.key_hex = hosted_pick_rig(&pool).await;
+            ctx.qr_hosted_provider_preference = Some("fixture-host-a".to_owned());
+            let (out, _, _) = run_once_with(&ctx, &pool, &personal).await;
+            assert!(
+                matches!(out, Err(ConductorError::VoiceProfileContamination { .. })),
+                "{out:?}"
+            );
         })
         .await;
     }
