@@ -437,7 +437,7 @@ impl Phrases {
             ("brief.recipient_label", &b.recipient_label, none),
             ("brief.points_label", &b.points_label, none),
             ("elicit.lead", &e.lead, form),
-            ("elicit.shape", &e.shape, none),
+            ("elicit.shape", &e.shape, form),
             ("elicit.only_supplied", &e.only_supplied, none),
             ("elicit.output_only", &e.output_only, none),
             ("elicit.request_label", &e.request_label, none),

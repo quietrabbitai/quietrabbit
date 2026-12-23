@@ -96,7 +96,7 @@ pub(crate) fn expand(
     let p = &reg.phrases.elicit;
     let mut lines = vec![
         crate::conductor::model_block::document_type::fill(&p.lead, &[("form", &t.form)]),
-        p.shape.clone(),
+        crate::conductor::model_block::document_type::fill(&p.shape, &[("form", &t.form)]),
         p.only_supplied.clone(),
         p.output_only.clone(),
         String::new(),
