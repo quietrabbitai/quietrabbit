@@ -2146,9 +2146,9 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         self.plan.as_deref()
     }
 
-    /// items.id=387: hand the run the raw text of the chat turn it answers. Called
-    /// by commands::messages::send_message with the turn as typed or pasted. See
-    /// the field's doc: it is used by handoff_ingest alone and never persisted.
+    /// items.id=906: hand the run the user's messages of the window, as the sender of
+    /// the turn read them from the stored chat. Called by commands::messages::
+    /// send_message. Never persisted.
     pub fn set_user_messages(&mut self, messages: Vec<String>) {
         self.user_messages = Some(messages);
     }
@@ -2162,6 +2162,9 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         }
     }
 
+    /// items.id=387: hand the run the raw text of the chat turn it answers. Called
+    /// by commands::messages::send_message with the turn as typed or pasted. See
+    /// the field's doc: it is used by handoff_ingest alone and never persisted.
     pub fn set_current_turn(&mut self, text: String) {
         self.current_turn = Some(crate::conductor::handoff_writer::CurrentTurn::new(text));
     }
