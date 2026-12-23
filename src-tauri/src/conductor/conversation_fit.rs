@@ -1,47 +1,52 @@
-// items.id=906: the conversation a draft step reads after its brief, cut so that the
-// prompt and the reply budget fit the chosen model's window (one byte counted as one
-// token, as for Library sources). Pure.
+// items.id=906: the user's own messages a draft step reads after its brief: no speaker
+// labels and no assistant turns, cut so that the prompt and the reply budget fit the
+// chosen model's window (one byte counted as one token, as for Library sources). Pure.
 //
-// The conversation is extra to the brief, so fitting it never fails a step:
-//   1. the assistant's turns go first (they are not facts);
-//   2. then the user's turns, oldest first;
-//   3. the newest user turn is the last to go: it is cut at its end to the room left,
-//      and left out only when there is no room at all.
+// The messages are extra to the brief, so fitting them never fails a step:
+//   1. the oldest messages go first;
+//   2. the newest is the last to go: it is cut at its end to the room left, and left out
+//      only when there is no room at all.
 
 use crate::conductor::library_sources::TEMPLATE_MARGIN_TOKENS;
 
-/// The turns of a folded conversation (commands/messages.rs fold_window): a turn starts
-/// at a line beginning with `User: ` or `Assistant: ` and keeps its newlines. Text with
-/// no label is one user turn.
-fn turns(conversation: &str) -> Vec<&str> {
-    let mut starts = vec![0];
-    let mut at = 0;
-    for line in conversation.split_inclusive('\n') {
-        if at > 0 && (line.starts_with("User: ") || line.starts_with("Assistant: ")) {
-            starts.push(at);
-        }
-        at += line.len();
-    }
-    starts.push(conversation.len());
-    starts
-        .windows(2)
-        .map(|w| &conversation[w[0]..w[1]])
-        .collect()
+/// Between two messages in a prompt.
+const BETWEEN: &str = "\n\n";
+
+/// The messages as one prompt block. The renderer trims the whole prompt and the block
+/// ends it, so it is trimmed here too.
+pub fn joined(messages: &[String]) -> String {
+    messages.join(BETWEEN).trim().to_owned()
 }
 
-/// `conversation` in at most `room` bytes.
-fn cut(conversation: &str, room: usize) -> String {
-    if conversation.len() <= room {
-        return conversation.to_owned();
+/// The user's messages read back from a user-turns-only fold (`User: ...` lines,
+/// commands::messages), for a run that was not handed them: a resumed run, whose row
+/// stores only that text. LIMIT: a line of a message that itself begins `User: ` is
+/// read as the start of a message and loses that prefix. No text is otherwise lost.
+/// Text with no label at all is one message.
+pub fn from_fold(fold: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in fold.split_inclusive('\n') {
+        match (line.strip_prefix("User: "), out.last_mut()) {
+            (Some(start), _) => out.push(start.to_owned()),
+            (None, Some(last)) => last.push_str(line),
+            (None, None) => out.push(line.to_owned()),
+        }
     }
-    let mut kept: Vec<&str> = turns(conversation)
-        .into_iter()
-        .filter(|t| !t.starts_with("Assistant: "))
-        .collect();
-    while kept.len() > 1 && kept.iter().map(|t| t.len()).sum::<usize>() > room {
-        kept.remove(0);
+    for m in &mut out {
+        if m.ends_with('\n') {
+            m.pop();
+        }
     }
-    let mut out = kept.concat();
+    out
+}
+
+/// `messages` as one block of at most `room` bytes.
+fn cut(messages: &[String], room: usize) -> String {
+    let mut first = 0;
+    while first + 1 < messages.len() && joined(&messages[first..]).len() > room {
+        first += 1;
+    }
+    let mut out = joined(&messages[first..]);
     let mut end = room.min(out.len());
     while !out.is_char_boundary(end) {
         end -= 1;
@@ -50,29 +55,28 @@ fn cut(conversation: &str, room: usize) -> String {
     out
 }
 
-/// `prompt` with the conversation in it cut so that the prompt and `reply_tokens` fit
-/// `window`. Unchanged when it already fits or does not hold `conversation`.
-pub fn fitting(prompt: String, conversation: &str, window: u32, reply_tokens: u64) -> String {
-    // The renderer trims the whole prompt, so the conversation's last newline is gone.
-    let conversation = conversation.trim_end();
-    if conversation.is_empty() {
+/// `prompt` with the messages in it cut so that the prompt and `reply_tokens` fit
+/// `window`. Unchanged when it already fits or does not hold them.
+pub fn fitting(prompt: String, messages: &[String], window: u32, reply_tokens: u64) -> String {
+    let block = joined(messages);
+    if block.is_empty() {
         return prompt;
     }
     let reply = usize::try_from(reply_tokens).unwrap_or(usize::MAX);
     let limit = (window as usize)
         .saturating_sub(reply)
         .saturating_sub(TEMPLATE_MARGIN_TOKENS);
-    // The last occurrence: the conversation is the template's last block, and an
-    // earlier value may repeat it.
-    let Some(at) = prompt.rfind(conversation) else {
+    // The last occurrence: the block is the template's last, and an earlier value may
+    // repeat it.
+    let Some(at) = prompt.rfind(&block) else {
         return prompt;
     };
     if prompt.len() <= limit {
         return prompt;
     }
-    let room = limit.saturating_sub(prompt.len() - conversation.len());
+    let room = limit.saturating_sub(prompt.len() - block.len());
     let mut out = prompt;
-    out.replace_range(at..at + conversation.len(), &cut(conversation, room));
+    out.replace_range(at..at + block.len(), &cut(messages, room));
     out
 }
 
@@ -80,41 +84,46 @@ pub fn fitting(prompt: String, conversation: &str, window: u32, reply_tokens: u6
 mod tests {
     use super::*;
 
-    const CHAT: &str = "User: a note to Ana\nabout Friday\nAssistant: Who is it for, and what?\n\
-                        User: Ana\nAssistant: Here is the list.\nUser: it was Saturday\n";
-
-    #[test]
-    fn a_turn_keeps_its_own_lines() {
-        assert_eq!(turns(CHAT).len(), 5);
-        assert_eq!(turns(CHAT)[0], "User: a note to Ana\nabout Friday\n");
-        assert_eq!(turns("plain text"), vec!["plain text"]);
+    fn owned(m: &[&str]) -> Vec<String> {
+        m.iter().map(|x| (*x).to_owned()).collect()
     }
 
     #[test]
-    fn the_assistant_goes_first_then_the_oldest_and_the_newest_last() {
-        assert_eq!(cut(CHAT, CHAT.len()), CHAT);
-        let no_assistant = cut(CHAT, CHAT.len() - 1);
-        assert!(!no_assistant.contains("Assistant:"), "{no_assistant}");
-        assert!(no_assistant.starts_with("User: a note"), "{no_assistant}");
-        assert_eq!(cut(CHAT, 40), "User: Ana\nUser: it was Saturday\n");
-        assert_eq!(cut(CHAT, 30), "User: it was Saturday\n");
-        assert_eq!(cut(CHAT, 10), "User: it w");
-        assert_eq!(cut(CHAT, 0), "");
+    fn a_fold_is_read_back_without_labels() {
+        assert_eq!(
+            from_fold("User: a note\nabout Friday\nUser: it was Saturday\n"),
+            owned(&["a note\nabout Friday", "it was Saturday"])
+        );
+        assert_eq!(from_fold("plain text"), owned(&["plain text"]));
+        assert_eq!(from_fold(""), Vec::<String>::new());
+        // The stated limit: an inner line that begins with the label starts a message.
+        assert_eq!(
+            from_fold("User: he wrote\nUser: hello\n"),
+            owned(&["he wrote", "hello"])
+        );
+    }
+
+    #[test]
+    fn the_oldest_goes_first_and_the_newest_last() {
+        let m = owned(&["a note to Ana", "Ana", "it was Saturday"]);
+        assert_eq!(cut(&m, 100), "a note to Ana\n\nAna\n\nit was Saturday");
+        assert_eq!(cut(&m, 25), "Ana\n\nit was Saturday");
+        assert_eq!(cut(&m, 19), "it was Saturday");
+        assert_eq!(cut(&m, 6), "it was");
+        assert_eq!(cut(&m, 0), "");
     }
 
     #[test]
     fn a_fitted_prompt_never_passes_the_window() {
-        let long: String = (0..400)
-            .map(|i| format!("User: fact number {i} é\nAssistant: noted {i}\n"))
-            .collect();
+        let long: Vec<String> = (0..400).map(|i| format!("fact number {i} é")).collect();
         for (window, reply) in [(4096u32, 900u64), (8192, 1000), (8192, 2000)] {
-            let prompt = format!("Instructions.\nThe conversation:\n{}", long.trim_end());
+            let prompt = format!("Instructions.\nThe messages:\n{}", joined(&long));
             let out = fitting(prompt, &long, window, reply);
             assert!(out.len() + reply as usize + TEMPLATE_MARGIN_TOKENS <= window as usize);
             assert!(out.contains("fact number 399"), "{window}");
             assert!(out.starts_with("Instructions."));
         }
-        let short = "p\nUser: x".to_owned();
-        assert_eq!(fitting(short.clone(), "User: x\n", 4096, 900), short);
+        let short = "p\nx".to_owned();
+        assert_eq!(fitting(short.clone(), &owned(&["x"]), 4096, 900), short);
     }
 }

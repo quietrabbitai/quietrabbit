@@ -109,6 +109,7 @@ fn ctx(
         focus_run_id: "canary-run".to_owned(),
         user_input: user_input.to_owned(),
         external_input: user_input.to_owned(),
+        user_messages: Vec::new(),
         persona_context: String::new(),
         focus_external_access: ExternalAccess::LocalOnly,
         effective_access: ExternalAccess::LocalOnly,

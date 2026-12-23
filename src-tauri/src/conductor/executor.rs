@@ -222,6 +222,9 @@ pub struct StepContext {
     /// {user_input}: the user's own turns only, never a model turn. `user_input` (the
     /// full blended window) is read by the local render alone. See FocusRun.external_input.
     pub external_input: String,
+    /// items.id=906: the user's own messages in the window, one string each and without
+    /// speaker labels, for the drafts that read them after their brief.
+    pub user_messages: Vec<String>,
     pub persona_context: String, // rendered MemoryBroker output (Phase 3)
     /// items.id=406: identity fields PG_GATE_3 needs to open outputs.db/
     /// personal.db for the fact-identity persistence cascade (prior-decision
@@ -930,15 +933,15 @@ impl StepExecutor {
             None => prompt,
         };
 
-        // items.id=906: a draft that reads the conversation after its brief has it cut
-        // to fit the chosen model's window (conductor::conversation_fit). Only a
-        // template that puts it under the draft's own label.
-        // The local window: never read on a hosted path.
+        // items.id=906: a draft that reads the user's messages after its brief has them
+        // cut to fit the chosen model's window (conductor::conversation_fit). Only a
+        // template that puts them under one of the drafts' own labels, and a local pick
+        // only: a hosted render never holds this block.
         let prompt =
             if !treatment.hosted && conversation_read_after_brief(&ctx.step.prompt_template) {
                 crate::conductor::conversation_fit::fitting(
                     prompt,
-                    &ctx.user_input,
+                    &ctx.user_messages,
                     effective_ctx,
                     options_raw
                         .get("num_predict")
@@ -1590,7 +1593,12 @@ pub(crate) fn render_prompt(
         .collect();
     insert_projected_fields(&mut tokens, disclosure);
     // SYSTEM_TOKENS (later wins — override output_vars with same key)
-    tokens.insert("user_input".to_owned(), ctx.user_input.clone());
+    let user_input = if conversation_read_after_brief(&ctx.step.prompt_template) {
+        crate::conductor::conversation_fit::joined(&ctx.user_messages)
+    } else {
+        ctx.user_input.clone()
+    };
+    tokens.insert("user_input".to_owned(), user_input);
     tokens.insert("previous_output".to_owned(), previous_output.to_owned());
     tokens.insert("focus_context".to_owned(), ctx.focus_id.clone());
     tokens.insert("persona_context".to_owned(), ctx.persona_context.clone());
@@ -3350,8 +3358,9 @@ async fn resolve_hosted_inputs(
     })
 }
 
-/// items.id=906: true for a draft template that ends with the conversation under its
-/// shipped label (model_block::draft with conversation_var).
+/// items.id=906: true for a draft template that ends with {user_input} under the
+/// draft's shipped label (model_block::draft with conversation_var). Such a row's
+/// {user_input} is the user's messages alone, without speaker labels.
 pub(crate) fn conversation_read_after_brief(template: &str) -> bool {
     crate::conductor::model_block::document_type::registry().is_ok_and(|r| {
         template.ends_with(&format!(
@@ -5431,6 +5440,7 @@ mod tests {
             focus_run_id: "fr".to_owned(),
             user_input: "".to_owned(),
             external_input: "".to_owned(),
+            user_messages: Vec::new(),
             persona_context: "".to_owned(),
             focus_external_access: ExternalAccess::AnonymousRequired,
             effective_access: ExternalAccess::AnonymousRequired,
@@ -5506,6 +5516,7 @@ mod tests {
             focus_run_id: "fr".to_owned(),
             user_input: "".to_owned(),
             external_input: "".to_owned(),
+            user_messages: Vec::new(),
             persona_context: "".to_owned(),
             focus_external_access: ExternalAccess::LocalOnly,
             effective_access: ExternalAccess::LocalOnly,
@@ -5567,6 +5578,7 @@ mod tests {
             focus_run_id: "fr".to_owned(),
             user_input: "".to_owned(),
             external_input: "".to_owned(),
+            user_messages: Vec::new(),
             persona_context: "".to_owned(),
             focus_external_access: ExternalAccess::LocalOnly,
             effective_access: ExternalAccess::LocalOnly,
@@ -5640,6 +5652,7 @@ mod tests {
             focus_run_id: "run-1".to_owned(),
             user_input: String::new(),
             external_input: String::new(),
+            user_messages: Vec::new(),
             persona_context: String::new(),
             focus_external_access: ExternalAccess::AnonymousRequired,
             effective_access: ExternalAccess::AnonymousRequired,
@@ -10820,10 +10833,8 @@ mod tests {
         assert!(body.contains("render_template("), "whole function: {body}");
         assert!(!body.contains("ctx.user_input"), "{body}");
         assert!(body.contains("ctx.external_input.clone()"), "{body}");
-        // The local render does read the window, so the scan is not vacuous. items.id=906
-        // added the second read: the local-only fit of a draft's conversation.
-        assert_eq!(live.matches("ctx.user_input").count(), 2);
-        assert!(live.contains("!treatment.hosted && conversation_read_after_brief("));
+        // The local render does read the window, so the scan is not vacuous.
+        assert_eq!(live.matches("ctx.user_input").count(), 1);
         assert_eq!(live.matches("ctx.external_input").count(), 1);
     }
 
@@ -13091,6 +13102,25 @@ mod tests {
             declare_field(&mut ctx, n);
         }
         ctx
+    }
+
+    /// items.id=906: a draft row that ends with the user's messages under its label is
+    /// rendered with them, unlabelled; any other row keeps the whole window.
+    #[test]
+    fn a_draft_row_renders_the_users_messages_and_any_other_row_the_window() {
+        let phrases = &crate::conductor::model_block::document_type::registry()
+            .unwrap()
+            .phrases
+            .draft;
+        let label = &phrases.conversation_label;
+        let mut ctx = local_field_ctx(&format!("Brief.\n{label}\n{{user_input}}"), &[]);
+        ctx.user_input = "User: a note\nAssistant: Who for?\nUser: Ana\n".to_owned();
+        ctx.user_messages = vec!["a note".to_owned(), "Ana".to_owned()];
+        let out = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
+        assert_eq!(out, format!("Brief.\n{label}\na note\n\nAna"));
+        ctx.step.prompt_template = "Request:\n{user_input}".to_owned();
+        let out = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
+        assert!(out.contains("Assistant: Who for?"), "{out}");
     }
 
     /// F4 of the 2026-11-20 privacy surface review, THE RED TEST. A local step that

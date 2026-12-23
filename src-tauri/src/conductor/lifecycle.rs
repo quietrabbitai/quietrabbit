@@ -1962,6 +1962,10 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// handoff_ingest fails closed. Debug redacts it and only conductor::
     /// handoff_writer can read it (the compiler and a source scan hold that).
     current_turn: Option<crate::conductor::handoff_writer::CurrentTurn>,
+    /// items.id=906: the user's messages of the window, as the sender of the turn read
+    /// them from the stored chat. Never persisted. None on a run that was not handed
+    /// them (a resumed run): user_messages() reads the stored user turns back.
+    user_messages: Option<Vec<String>>,
     /// items.id=886: the seeds read at the start of the current pass and the
     /// names a step sees only when its own template names them. Empty until
     /// execute() seeds it.
@@ -2094,6 +2098,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             chat_binding: None,
             context_key: None,
             current_turn: None,
+            user_messages: None,
             store_tokens: crate::conductor::taint::StoreTokens::default(),
             store_vars: HashMap::new(),
             launch: crate::conductor::run_settings::LaunchResolution::default(),
@@ -2132,6 +2137,19 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// items.id=387: hand the run the raw text of the chat turn it answers. Called
     /// by commands::messages::send_message with the turn as typed or pasted. See
     /// the field's doc: it is used by handoff_ingest alone and never persisted.
+    pub fn set_user_messages(&mut self, messages: Vec<String>) {
+        self.user_messages = Some(messages);
+    }
+
+    /// items.id=906: the user's own messages, without speaker labels and without any
+    /// model turn.
+    fn user_messages(&self) -> Vec<String> {
+        match &self.user_messages {
+            Some(m) => m.clone(),
+            None => crate::conductor::conversation_fit::from_fold(&self.external_input),
+        }
+    }
+
     pub fn set_current_turn(&mut self, text: String) {
         self.current_turn = Some(crate::conductor::handoff_writer::CurrentTurn::new(text));
     }
@@ -4139,6 +4157,18 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 step.action_id
             ))
         })?;
+        // items.id=903 (decisions.id=963 ruling 3): the handler sees the seeds of the
+        // names its row DECLARES and nothing else, read-only.
+        let mut seeds = declared_seeds(step, &self.store_tokens.seeds);
+        // items.id=906: a row that declares user_input (draft_check's sources: a number
+        // the user corrected is not unsupported) reads the same text the draft does, the
+        // user's messages alone. A model turn is never support.
+        if step.declared_inputs.iter().any(|n| n == "user_input") {
+            seeds.insert(
+                "user_input".to_owned(),
+                crate::conductor::conversation_fit::joined(&self.user_messages()),
+            );
+        }
         let task_track = self.task_track.as_mut().ok_or_else(|| {
             LifecycleError::ValidationFailed(format!(
                 "step '{}': block step run without a task track",
@@ -4146,15 +4176,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             ))
         })?;
 
-        // items.id=903 (decisions.id=963 ruling 3): the handler sees the seeds of the
-        // names its row DECLARES and nothing else, read-only.
-        let mut seeds = declared_seeds(step, &self.store_tokens.seeds);
-        // items.id=906: a row that declares the conversation reads it (draft_check's
-        // sources: a number the user corrected is not unsupported). Local only, like
-        // every block step.
-        if step.declared_inputs.iter().any(|n| n == "user_input") {
-            seeds.insert("user_input".to_owned(), self.user_input.clone());
-        }
         let inputs = crate::conductor::block_dispatch::BlockInputs {
             track: task_track,
             seeds: &seeds,
@@ -4309,6 +4330,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         let focus_run_id = self.focus_run_id.clone().unwrap_or_default();
         let user_input = self.user_input.clone();
         let external_input = self.external_input.clone();
+        let user_messages = self.user_messages();
         let persona_context = self._persona_context_rendered.clone();
         let focus_external_access = self._focus_external_access;
         let user_id = self.user_id.clone();
@@ -4403,6 +4425,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             focus_run_id,
             user_input,
             external_input,
+            user_messages,
             persona_context,
             focus_external_access,
             effective_access,
@@ -12569,6 +12592,57 @@ mod tests {
         .await;
     }
 
+    /// items.id=906: the draft check's {user_input} source in a run is the user's
+    /// messages alone. A number only the assistant said is not support.
+    #[tokio::test]
+    async fn a_block_row_reads_the_users_messages_and_no_assistant_turn() {
+        with_temp_data_root(async {
+            let mut counts = Vec::new();
+            for said_by_user in ["we met", "14 people came"] {
+                let mut run = tier3_ready_run(false);
+                run.user_input = format!("User: {said_by_user}\nAssistant: 14 people came\n");
+                run.set_user_messages(vec![said_by_user.to_owned()]);
+                let mut step = hand_built_cb06_step();
+                step.declared_inputs = vec!["user_input".to_owned()];
+                let mut config: serde_json::Value =
+                    serde_json::from_str(&good_cb06_json()).unwrap();
+                config["criteria"] = serde_json::json!([]);
+                config["draft_check"] = serde_json::json!({
+                    "document_type": "essay_section", "emit": "report", "attempt": 1,
+                    "sources": [{"var": "user_input", "weight": 0.0}]
+                });
+                step.block_customization = Some(config);
+                let mut def = single_tier3_step_focus_def();
+                def.steps = vec![step];
+                run.focus_def = Some(def);
+                run.task_track
+                    .as_mut()
+                    .unwrap()
+                    .add_step(draft_step("There were 14 people."));
+                assert!(run.execute().await.unwrap().is_none());
+                let report = run
+                    .task_track
+                    .as_ref()
+                    .unwrap()
+                    .get_output("quality_verdict");
+                counts.push(report.unwrap().contains("unsupported"));
+            }
+            assert_eq!(counts, [true, false]);
+        })
+        .await;
+    }
+
+    /// items.id=906: a run that was not handed the messages (a resumed one) reads them
+    /// back from the stored user turns.
+    #[test]
+    fn a_resumed_run_reads_the_messages_from_the_stored_user_turns() {
+        let mut run = tier3_ready_run(false);
+        run.external_input = "User: a note\nUser: to Ana\n".to_owned();
+        assert_eq!(run.user_messages(), ["a note", "to Ana"]);
+        run.set_user_messages(vec!["User: kept".to_owned()]);
+        assert_eq!(run.user_messages(), ["User: kept"]);
+    }
+
     /// Control for the test above: the recorder does see an ordinary step's
     /// boundary event, so an empty record for a block step is meaningful.
     #[tokio::test]
@@ -12698,7 +12772,7 @@ mod tests {
 
     /// items.id=903 constraints 5 to 7: every Writing Assistant step is local, no step
     /// names {persona_context}, every recorded variable is token-shaped, the only rows
-    /// that read {user_input} are the local brief, quick-draft and revise rows, no
+    /// that read {user_input} are the local brief, draft, quick-draft and revise rows, no
     /// launch name reaches any template, and the old external draft step is gone.
     #[tokio::test]
     async fn writing_assistant_is_local_and_reads_the_request_only_where_planned() {

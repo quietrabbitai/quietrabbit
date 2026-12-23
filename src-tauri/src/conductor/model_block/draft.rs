@@ -44,9 +44,10 @@ pub struct DraftSpec {
     /// (library_sources_text), appended after the rest; empty when none are chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources_var: Option<String>,
-    /// items.id=906: `user_input`, the conversation, read after the brief so that what
-    /// the user said since (a correction) reaches the draft. Last in the prompt, and
-    /// cut to the model's window (conductor::conversation_fit).
+    /// items.id=906: `user_input`, read after the brief so that what the user said since
+    /// (a correction) reaches the draft. Here it is the user's messages alone, without
+    /// speaker labels, last in the prompt and cut to the model's window
+    /// (conductor::conversation_fit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_var: Option<String>,
 }

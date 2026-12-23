@@ -241,6 +241,18 @@ fn build_user_turns_prompt(history: &[message_store::MessageRecord]) -> String {
     fold_window(history, false)
 }
 
+/// items.id=906: the user's messages of the same window, one string each, verbatim and
+/// without a label: what a first draft reads beside its brief. Taken from the rows, not
+/// from a fold, so a message holding `User: ` or `Assistant: ` lines is left whole.
+fn build_user_messages(history: &[message_store::MessageRecord]) -> Vec<String> {
+    let start = history.len().saturating_sub(HISTORY_WINDOW);
+    history[start..]
+        .iter()
+        .filter(|m| m.sender == "user" && !m.is_error && !m.content.is_empty())
+        .map(|m| m.content.clone())
+        .collect()
+}
+
 /// The one fold behind both forms. `with_assistant` false drops every row that is not
 /// a user turn (a model reply, a placeholder, a failure message).
 fn fold_window(history: &[message_store::MessageRecord], with_assistant: bool) -> String {
@@ -726,6 +738,7 @@ pub async fn send_message(
         .map_err(|e| e.to_string())?;
     let user_input = build_conversation_prompt(&history);
     let external_input = build_user_turns_prompt(&history);
+    let user_messages = build_user_messages(&history);
 
     // 3. Start the real Focus run (LOAD + AUTHORIZE synchronously, same as
     // submit_focus_run), keeping ownership of `run` so step 5 can await its
@@ -777,6 +790,7 @@ pub async fn send_message(
     // items.id=387: the raw turn, for the hand-off return writer alone (never
     // persisted or logged; see conductor::handoff_writer).
     run.set_current_turn(content);
+    run.set_user_messages(user_messages);
 
     // 4-6. Reserve the placeholder, finish the run in the background, return
     // the transcript.
@@ -943,6 +957,19 @@ mod tests {
         ];
         let prompt = build_conversation_prompt(&history);
         assert_eq!(prompt, "User: hi\nUser: still there?\n");
+    }
+
+    #[test]
+    fn user_messages_are_whole_unlabelled_and_the_users_only() {
+        let history = vec![
+            msg("user", "he wrote:\nAssistant: no\nUser: yes"),
+            msg("assistant", "Who is it for?"),
+            msg("user", "Ana"),
+        ];
+        assert_eq!(
+            build_user_messages(&history),
+            vec!["he wrote:\nAssistant: no\nUser: yes", "Ana"]
+        );
     }
 
     #[test]

@@ -120,12 +120,18 @@ one-document raise are built, audited and read, but can send nothing out until 9
   reply, so the user is shown what was stored. It reads only (not consent-gated) and fails the pass
   when there is no brief. shown_close promises a correction reaches the draft, which is not true in
   high mode (section_draft reads the brief alone).
-- THE CONVERSATION IN THE FIRST DRAFT (items.id=906): draft and draft_again end with the
-  conversation (cb-12 conversation_var, user_input or absent) under phrases.draft.conversation_label,
-  so a correction typed after the brief reaches the draft; the three draft checks take it as allowed
-  text at weight 0 (assistant lines count as support too). The executor cuts it to the window on a
-  local pick only (conductor/conversation_fit.rs: assistant turns first, then the oldest user turns,
-  the newest cut last; it never fails a step). High mode's section_draft does not read it.
+- THE USER'S MESSAGES IN THE FIRST DRAFT (items.id=906): draft and draft_again end with the
+  user's own messages of the window (cb-12 conversation_var, user_input or absent) under
+  phrases.draft.conversation_label, so a correction typed after the brief reaches the draft. In
+  such a row {user_input} is NOT the folded history: it is those messages alone, verbatim, one
+  blank line apart, with no speaker label and no assistant turn ("[User]" was signed on drafts when
+  the labels were there). send_message takes them from the stored rows (build_user_messages,
+  FocusRun::set_user_messages, never persisted). A RESUMED run reads them back from the stored
+  external_input (conversation_fit::from_fold); limit: a line of a message that begins `User: ` is
+  then read as a new message and loses that prefix. The draft checks' user_input source is the
+  same text, so an assistant line is no longer support. The executor cuts it to the window on a
+  local pick only (conductor/conversation_fit.rs: oldest messages first, the newest cut last; it
+  never fails a step). High mode's section_draft does not read it.
 - KNOWN: the model can drop facts the user gave.
 - NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), brief adjustment
   (items.id=906), a refine step (nothing consumes voice guidance),

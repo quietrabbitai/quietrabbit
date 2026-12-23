@@ -227,7 +227,7 @@ async fn run_pass_with(
             let handler = block_handler(id).expect("a pure block");
             let mut seeds = declared_seeds(step, &tokens.seeds);
             if step.declared_inputs.iter().any(|n| n == "user_input") {
-                seeds.insert("user_input".to_owned(), user_input.to_owned());
+                seeds.insert("user_input".to_owned(), users_of(user_input));
             }
             let out = (handler.run)(
                 step.block_customization.as_ref().unwrap(),
@@ -243,7 +243,13 @@ async fn run_pass_with(
         // An ordinary or model row: the scripted model sees the values its template
         // names (the user's request included).
         let mut named = vars.clone();
-        named.insert("user_input".to_owned(), user_input.to_owned());
+        let read =
+            if crate::conductor::executor::conversation_read_after_brief(&step.prompt_template) {
+                users_of(user_input)
+            } else {
+                user_input.to_owned()
+            };
+        named.insert("user_input".to_owned(), read);
         let text = script(&step.action_id, &named);
         let (text, cut) = if honour_limits {
             cut_to(step, text, output_budget(step, &named))
@@ -257,6 +263,30 @@ async fn run_pass_with(
         track,
         published,
     }
+}
+
+/// items.id=906: the user's messages of a scripted conversation, as the app hands them
+/// to a run: no label, no assistant turn.
+fn users_of(conversation: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut user = false;
+    for line in conversation.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("User: ") {
+            user = true;
+            out.push(rest.trim_end().to_owned());
+        } else if line.starts_with("Assistant: ") {
+            user = false;
+        } else if user {
+            if let Some(last) = out.last_mut() {
+                last.push('\n');
+                last.push_str(line.trim_end());
+            }
+        }
+    }
+    if out.is_empty() && !conversation.contains("Assistant: ") {
+        return conversation.trim().to_owned();
+    }
+    crate::conductor::conversation_fit::joined(&out)
 }
 
 fn record(
@@ -621,10 +651,16 @@ async fn a_correction_after_the_brief_reaches_the_first_draft() {
             .phrases
             .draft
             .conversation_label;
+        // The user's messages alone: no label, nothing the assistant said.
         assert!(
-            prompt.ends_with(&format!("\n{label}\n{}", conversation.trim_end())),
+            prompt.ends_with(&format!(
+                "\n{label}\nThank Ana\n\nit was on Saturday, not Friday, and 14 people came"
+            )),
             "{prompt}"
         );
+        for absent in ["User:", "Assistant:", "The list."] {
+            assert!(!prompt.contains(absent), "{absent}: {prompt}");
+        }
         assert!(
             prompt.contains("Friday"),
             "the brief is still there: {prompt}"
@@ -665,8 +701,7 @@ async fn the_restated_brief_is_the_stored_brief() {
     .await;
 }
 
-/// items.id=906: the executor cuts the conversation of exactly the rows that end with
-/// it under the draft's label.
+/// items.id=906: exactly the first-draft rows read the user's messages after the brief.
 #[tokio::test]
 async fn only_the_first_draft_rows_read_the_conversation_after_the_brief() {
     sandbox(async {

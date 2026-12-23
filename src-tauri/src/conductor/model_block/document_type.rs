@@ -291,7 +291,7 @@ pub struct DraftPhrases {
     /// Slots: %min_words%, %max_words%.
     pub length: String,
     pub brief_label: String,
-    /// items.id=906: the line before the conversation in a draft prompt.
+    /// items.id=906: the line before the user's messages in a draft prompt.
     pub conversation_label: String,
     pub sender_label: String,
     pub context_label: String,
