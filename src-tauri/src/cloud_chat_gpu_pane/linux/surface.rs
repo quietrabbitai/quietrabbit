@@ -104,6 +104,14 @@ impl PaneSurface for GtkSurface {
         });
     }
 
+    fn read_clipboard_text(&self, done: Box<dyn FnOnce(Option<String>)>) {
+        // GTK's own request: it answers from the main loop, or at once when
+        // QR itself owns the clipboard. A blocking read froze the app there
+        // (PANE-2), and `wait_for_text` would nest a main loop.
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD)
+            .request_text(move |_, text| done(text.map(str::to_owned)));
+    }
+
     fn is_command_modifier(&self, modifiers: &PaneEventModifiers) -> bool {
         modifiers.ctrl
     }

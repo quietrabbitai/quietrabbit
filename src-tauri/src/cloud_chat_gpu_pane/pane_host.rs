@@ -83,10 +83,11 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 #[cfg(debug_assertions)]
 use crate::cloud_chat_gpu_pane::diag;
 use cef::{
-    ImplBrowser, ImplBrowserHost, ImplFrame, ImplRunContextMenuCallback, KeyEvent, KeyEventType,
-    MenuId, MouseButtonType, MouseEvent,
+    ImplBrowser, ImplBrowserHost, ImplFrame, ImplRunContextMenuCallback, MenuId, MouseButtonType,
+    MouseEvent,
 };
 
+use crate::cloud_chat_gpu_pane::key_input::{self, Chord, Fallback, KeyInput, PendingPastes};
 use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
 pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
 use crate::cloud_chat_gpu_pane::pane_scale::{
@@ -280,6 +281,9 @@ fn apply_action(browser: &cef::Browser, action: &PendingAction) -> Result<(), St
     }
 }
 
+/// items.id=1026: how long a paste waits for the clipboard's owner.
+const PASTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// items.id=364: see `PaneManager::adjust_zoom`'s own doc for why 0.5.
 const ZOOM_LEVEL_STEP: f64 = 0.5;
 /// `1.2^-6 ~= 33%` -- far enough out to be clearly a deliberate floor, not a
@@ -471,6 +475,8 @@ pub(super) struct PaneManager {
     /// `PaneCommand::ReassertOsFocus` (to know which single browser to
     /// reassert on OS-level window refocus).
     pub(super) last_focus: Option<FocusTarget>,
+    /// items.id=1026: pastes waiting for the clipboard (key_input.rs).
+    pastes: PendingPastes<FocusTarget>,
     /// items.id=234: one active popup per pane (Judgment call 6.1 -- OAuth
     /// login is inherently single-popup; opening a second for the same
     /// pane replaces the first, see `drain_popup_requests`), keyed by the
@@ -1168,6 +1174,49 @@ impl PaneManager {
         finish_self_closed_popups(&mut self.popups, closed_keys)
     }
 
+    /// The browser a pane or popup has now, with its render handler's
+    /// generation, which tells it from an earlier or later one of the same key.
+    fn target_browser(&self, target: &FocusTarget) -> Option<(cef::Browser, u64)> {
+        match target {
+            FocusTarget::Pane(key) => {
+                let pane = self.panes.get(key)?;
+                Some((pane.browser_lifecycle.browser()?.clone(), pane.generation))
+            }
+            FocusTarget::Popup(key) => {
+                let popup = self.popups.get(key)?;
+                Some((popup.lifecycle.browser()?.clone(), popup.generation))
+            }
+        }
+    }
+
+    fn target_host(&self, target: &FocusTarget) -> Option<(cef::BrowserHost, u64)> {
+        let (browser, generation) = self.target_browser(target)?;
+        Some((browser.host()?, generation))
+    }
+
+    /// items.id=369: CEF cannot write the platform clipboard from this
+    /// off-screen browser under Wayland, so QR writes its cached selection.
+    fn copy_selection(&self, target: &FocusTarget) {
+        let (key, selected) = match target {
+            FocusTarget::Pane(key) => (
+                key,
+                crate::cloud_chat_gpu_pane::render::pane_selected_text(key),
+            ),
+            FocusTarget::Popup(key) => (
+                key,
+                crate::cloud_chat_gpu_pane::render::popup_selected_text(key),
+            ),
+        };
+        let Some(text) = selected.filter(|t| !t.is_empty()) else {
+            return;
+        };
+        if let Err(e) = self.app_handle.clipboard().write_text(text) {
+            log::warn!(
+                "cloud_chat_gpu_pane::pane_host: items.id=369 clipboard write failed, pane={key}: {e}"
+            );
+        }
+    }
+
     /// items.id=234: drains `PaneLoadHandler::on_load_start`'s navigate-away
     /// close requests (render.rs) -- see that handler's own doc for the
     /// parent-vs-popup disambiguation this relies on.
@@ -1438,6 +1487,7 @@ fn build_pane_manager(
         first_load_clear: None,
         open_pane_count: Arc::new(AtomicUsize::new(0)),
         last_focus: None,
+        pastes: PendingPastes::default(),
         popups: HashMap::new(),
         popup_requested_tx,
         popup_requested_rx,
@@ -1552,6 +1602,7 @@ fn context_menu_items(is_editable: bool, has_selection: bool) -> Vec<(&'static s
 /// request cancelled, if there is nothing to offer.
 fn build_context_menu(
     app_handle: &tauri::AppHandle,
+    paste: Box<dyn Fn()>,
     resolved: ResolvedContextMenuRequest,
 ) -> Option<NativeMenu> {
     let ResolvedContextMenuRequest {
@@ -1583,6 +1634,12 @@ fn build_context_menu(
             callback.cancel();
             return;
         };
+        if action == MenuId::PASTE {
+            // items.id=1026: not CEF's own command (menu_paste).
+            callback.cancel();
+            paste();
+            return;
+        }
         if matches!(action, MenuId::COPY | MenuId::CUT) {
             // items.id=369: CEF's own Wayland clipboard *write* path is
             // structurally broken for this OSR embedding -- write through
@@ -1622,49 +1679,35 @@ fn build_context_menu(
 /// platform show a menu for each. `view_size`, not logical pixels -- the menu
 /// position adds the pane's offset in it to CEF's own view coordinates.
 fn drain_and_show_context_menus(
-    manager: &Rc<RefCell<PaneManager>>,
+    pane_host: &PaneHost,
     app_handle: &tauri::AppHandle,
-    surface: &dyn PaneSurface,
     view_size: (u32, u32),
     layout: &HashMap<PaneKey, PaneRectFraction>,
 ) {
     let context_menu_requests = {
-        let mut mgr = manager.borrow_mut();
+        let mut mgr = pane_host.manager.borrow_mut();
         mgr.drain_context_menu_requests(view_size, layout)
     };
     for resolved in context_menu_requests {
-        if let Some(menu) = build_context_menu(app_handle, resolved) {
-            surface.present_context_menu(menu);
+        let target = match &resolved.request.surface {
+            ContextMenuSurface::Pane(key) => FocusTarget::Pane(key.clone()),
+            ContextMenuSurface::Popup(key) => FocusTarget::Popup(key.clone()),
+        };
+        // The browser the menu is for; a Paste chosen later goes to no other.
+        let generation = pane_host
+            .manager
+            .borrow()
+            .target_browser(&target)
+            .map(|(_, g)| g);
+        let host = pane_host.clone();
+        let paste = Box::new(move || {
+            if let Some(generation) = generation {
+                host.menu_paste(target.clone(), generation);
+            }
+        });
+        if let Some(menu) = build_context_menu(app_handle, paste, resolved) {
+            pane_host.surface.present_context_menu(menu);
         }
-    }
-}
-
-/// What a forwarded key does to the OS clipboard, beyond reaching CEF.
-#[derive(Debug, PartialEq, Eq)]
-enum ClipboardChord {
-    /// Command+C or Command+X: write the cached selection (items.id=369).
-    CopySelection,
-    /// Command+V: insert the clipboard's text (items.id=547).
-    Paste,
-}
-
-/// Only the key-down of a command chord does anything; `command` is the
-/// platform's command key (`PaneSurface::is_command_modifier`).
-fn clipboard_chord(
-    event_type: PaneKeyEventType,
-    command: bool,
-    windows_key_code: i32,
-) -> Option<ClipboardChord> {
-    const VK_C: i32 = 0x43;
-    const VK_V: i32 = 0x56;
-    const VK_X: i32 = 0x58;
-    if !command || !matches!(event_type, PaneKeyEventType::RawKeyDown) {
-        return None;
-    }
-    match windows_key_code {
-        VK_C | VK_X => Some(ClipboardChord::CopySelection),
-        VK_V => Some(ClipboardChord::Paste),
-        _ => None,
     }
 }
 
@@ -1763,13 +1806,7 @@ impl PaneHost {
         self.manager.borrow_mut().sync_zoom(k);
         let app_handle = self.manager.borrow().app_handle.clone();
         drain_and_emit_popup_notifications(&self.manager, &app_handle, popup_area, layout);
-        drain_and_show_context_menus(
-            &self.manager,
-            &app_handle,
-            &*self.surface,
-            view_size,
-            layout,
-        );
+        drain_and_show_context_menus(self, &app_handle, view_size, layout);
     }
 
     pub(super) fn pump_begin_frames(&self) {
@@ -1932,137 +1969,23 @@ impl PaneHost {
                 character,
                 modifiers,
             } => {
-                let mut mgr = self.manager.borrow_mut();
-                mgr.last_focus = Some(FocusTarget::Pane(key.clone()));
                 // items.id=365 (deferred): see MouseClick's comment above.
                 #[cfg(debug_assertions)]
                 diag::input_dropped(
                     "KeyEvent",
                     matches!(event_type, PaneKeyEventType::RawKeyDown),
                     &key,
-                    || pane_input_probe(&mgr, &key),
+                    || pane_input_probe(&self.manager.borrow(), &key),
                 );
-                let browser_opt = mgr
-                    .panes
-                    .get(&key)
-                    .and_then(|p| p.browser_lifecycle.browser());
-                if let Some(host) = browser_opt.as_ref().and_then(|b| b.host()) {
-                    let cef_type = match event_type {
-                        PaneKeyEventType::RawKeyDown => KeyEventType::RAWKEYDOWN,
-                        PaneKeyEventType::Char => KeyEventType::CHAR,
-                        PaneKeyEventType::KeyUp => KeyEventType::KEYUP,
-                    };
-                    let ev = KeyEvent {
-                        size: std::mem::size_of::<KeyEvent>(),
-                        type_: cef_type,
-                        modifiers: cef_modifiers_from_dom(
-                            modifiers.shift,
-                            modifiers.ctrl,
-                            modifiers.alt,
-                            modifiers.meta,
-                            0,
-                        ),
-                        windows_key_code,
-                        native_key_code: self.surface.native_key_code(windows_key_code),
-                        is_system_key: 0,
-                        character,
-                        unmodified_character: character,
-                        focus_on_editable_field: 0,
-                    };
-                    host.send_key_event(Some(&ev));
-
-                    // items.id=369: bridge CEF's own selected-text cache
-                    // (fed by `on_text_selection_changed`, render.rs) onto
-                    // the OS clipboard via QR's own already-working native
-                    // clipboard write -- see `PANE_SELECTED_TEXT`'s own doc
-                    // for why this pane can't reach the platform clipboard
-                    // on its own under Wayland. RawKeyDown only (matches
-                    // the dropped-key check above): CEF still gets Char/KeyUp for
-                    // this same physical keypress as usual, this is purely
-                    // additive. Ctrl+X (Cut) is included -- CEF's own
-                    // in-page removal of the selection proceeds
-                    // independently of this write, same as Ctrl+C leaves
-                    // the in-page selection untouched.
-                    let chord = clipboard_chord(
+                self.key_event(
+                    FocusTarget::Pane(key),
+                    KeyInput {
                         event_type,
-                        self.surface.is_command_modifier(&modifiers),
                         windows_key_code,
-                    );
-                    if chord == Some(ClipboardChord::CopySelection) {
-                        if let Some(text) =
-                            crate::cloud_chat_gpu_pane::render::pane_selected_text(&key)
-                        {
-                            if !text.is_empty() {
-                                if let Err(e) = mgr.app_handle.clipboard().write_text(text) {
-                                    log::warn!(
-                                        "cloud_chat_gpu_pane::pane_host: items.id=369 clipboard write failed, pane={key}: {e}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    // items.id=547: `host.send_key_event` above delivers
-                    // Ctrl+V's RawKeyDown/Char/KeyUp to CEF exactly like any
-                    // other key (confirmed live: no DIAG items.id=365 drop
-                    // warning fires for it, and plain typing into this same
-                    // pane works correctly, so CEF-side focus/input routing
-                    // itself was never the gap) -- but nothing pasted.
-                    // `Frame::paste()` (CEF's own "Paste" editing command)
-                    // reached the correct, focused main frame with no error
-                    // and still had no effect, live-confirmed via temporary
-                    // DIAG logging -- consistent with items.id=369's
-                    // "CEF's clipboard write path is broken under Wayland"
-                    // finding extending to the read direction too (paste's
-                    // internal ExecuteEditCommand reads through the same
-                    // platform clipboard service that write goes through),
-                    // even though that item's own doc only ever confirmed
-                    // write. Reads the OS clipboard on QR's own
-                    // already-working native path instead and inserts it
-                    // directly via `ime_commit_text` -- CEF's IME
-                    // text-insertion API, which never touches CEF's own
-                    // clipboard. The `replacement_range: None` on the first
-                    // attempt also silently no-op'd; explicitly passing
-                    // CEF's `{u32::MAX, u32::MAX}` sentinel (documented as
-                    // "no replacement, insert at cursor") fixed that.
-                    // Confirmed the Rust binding itself is not the cause --
-                    // the generated binding (cef 151.1.0+151.3.12,
-                    // x86_64_unknown_linux_gnu.rs; not re-read on 156) marshals
-                    // `replacement_range: Option<&Range>` via
-                    // `.map(...).unwrap_or(std::ptr::null())`, so `None`
-                    // correctly crosses the FFI boundary as a true null
-                    // pointer, not a zero-initialized struct. Why CEF/
-                    // Chromium's own native handling of a null
-                    // `replacement_range` no-ops for this specific
-                    // ime_commit_text path on this CEF build is unconfirmed
-                    // -- flagging as an open question rather than asserting
-                    // a mechanism, not worth chasing further given the
-                    // explicit sentinel is simpler and live-confirmed
-                    // working end to end regardless. RawKeyDown only, same
-                    // reasoning as the copy/cut bridge: purely additive,
-                    // CEF's own (currently inert) attempt via the
-                    // already-forwarded key event proceeds independently.
-                    if chord == Some(ClipboardChord::Paste) {
-                        match mgr.app_handle.clipboard().read_text() {
-                            Ok(text) if !text.is_empty() => {
-                                host.ime_commit_text(
-                                    Some(&cef::CefString::from(text.as_str())),
-                                    Some(&cef::Range {
-                                        from: u32::MAX,
-                                        to: u32::MAX,
-                                    }),
-                                    0,
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                log::warn!(
-                                    "cloud_chat_gpu_pane::pane_host: items.id=547 clipboard read failed, pane={key}: {e}"
-                                );
-                            }
-                        }
-                    }
-                }
+                        character,
+                        modifiers,
+                    },
+                );
             }
             PaneCommand::MouseMove {
                 key,
@@ -2263,45 +2186,15 @@ impl PaneHost {
                 windows_key_code,
                 character,
                 modifiers,
-            } => {
-                let mut mgr = self.manager.borrow_mut();
-                // items.id=368: was entirely missing before -- PopupKeyEvent
-                // never wrote last_focus (or its old focused_pane
-                // predecessor), so typing into an already-open popup without
-                // a fresh click first left last_focus stale/wrong. Matches
-                // KeyEvent's own unconditional-per-event pattern above.
-                mgr.last_focus = Some(FocusTarget::Popup(key.clone()));
-                if let Some(host) = mgr
-                    .popups
-                    .get(&key)
-                    .and_then(|p| p.lifecycle.browser())
-                    .and_then(|b| b.host())
-                {
-                    let cef_type = match event_type {
-                        PaneKeyEventType::RawKeyDown => KeyEventType::RAWKEYDOWN,
-                        PaneKeyEventType::Char => KeyEventType::CHAR,
-                        PaneKeyEventType::KeyUp => KeyEventType::KEYUP,
-                    };
-                    let ev = KeyEvent {
-                        size: std::mem::size_of::<KeyEvent>(),
-                        type_: cef_type,
-                        modifiers: cef_modifiers_from_dom(
-                            modifiers.shift,
-                            modifiers.ctrl,
-                            modifiers.alt,
-                            modifiers.meta,
-                            0,
-                        ),
-                        windows_key_code,
-                        native_key_code: self.surface.native_key_code(windows_key_code),
-                        is_system_key: 0,
-                        character,
-                        unmodified_character: character,
-                        focus_on_editable_field: 0,
-                    };
-                    host.send_key_event(Some(&ev));
-                }
-            }
+            } => self.key_event(
+                FocusTarget::Popup(key),
+                KeyInput {
+                    event_type,
+                    windows_key_code,
+                    character,
+                    modifiers,
+                },
+            ),
             PaneCommand::ClosePopup { key } => {
                 // A send error means the receiver is gone (app teardown):
                 // nothing left to close.
@@ -2348,6 +2241,124 @@ impl PaneHost {
                     host.set_focus(true as _);
                 }
             }
+        }
+    }
+
+    /// A key forwarded to a pane or popup. items.id=368: it is also the last
+    /// thing interacted with, popup or pane (FocusTarget's own doc).
+    fn key_event(&self, target: FocusTarget, input: KeyInput) {
+        self.manager.borrow_mut().last_focus = Some(target.clone());
+        self.route_key(target, input);
+    }
+
+    fn route_key(&self, target: FocusTarget, input: KeyInput) {
+        let ticket = {
+            let mut mgr = self.manager.borrow_mut();
+            let Some((host, generation)) = mgr.target_host(&target) else {
+                return;
+            };
+            let Some(input) = mgr.pastes.hold(&target, generation, input) else {
+                return;
+            };
+            let command = self.surface.is_command_modifier(&input.modifiers);
+            let chord = key_input::chord(input.event_type, command, input.windows_key_code);
+            match chord {
+                Chord::PasteChar => return,
+                Chord::Paste => mgr.pastes.begin(target, generation, Fallback::Key(input)),
+                Chord::Plain | Chord::CopySelection => {
+                    self.send_key(&host, &input);
+                    if chord == Chord::CopySelection {
+                        mgr.copy_selection(&target);
+                    }
+                    return;
+                }
+            }
+        };
+        self.request_paste(ticket);
+    }
+
+    fn send_key(&self, host: &cef::BrowserHost, input: &KeyInput) {
+        let native = self.surface.native_key_code(input.windows_key_code);
+        host.send_key_event(Some(&key_input::cef_key_event(input, native)));
+    }
+
+    /// The context menu's Paste, for the browser the menu was opened on. It
+    /// takes the same path as the key, so it works where CEF cannot read the
+    /// clipboard itself (PANE-12).
+    fn menu_paste(&self, target: FocusTarget, generation: u64) {
+        let ticket = {
+            let mut mgr = self.manager.borrow_mut();
+            let current = mgr.target_host(&target).map(|(_, g)| g);
+            if current != Some(generation) || mgr.pastes.is_pending(&target, generation) {
+                return;
+            }
+            mgr.pastes.begin(target, generation, Fallback::Menu)
+        };
+        self.request_paste(ticket);
+    }
+
+    /// Call with the manager not borrowed (`read_clipboard_text`).
+    fn request_paste(&self, ticket: u64) {
+        // A clipboard owner that never answers must not hold the keyboard.
+        let manager = self.manager.clone();
+        self.surface.run_on_main_every(
+            PASTE_WAIT,
+            Box::new(move || {
+                if manager.borrow_mut().pastes.expire(ticket) {
+                    log::warn!(
+                        "cloud_chat_gpu_pane::pane_host: the clipboard did not answer; \
+                         the paste and the keys behind it are dropped"
+                    );
+                }
+                false
+            }),
+        );
+        let host = self.clone();
+        self.surface
+            .read_clipboard_text(Box::new(move |text| host.paste_arrived(ticket, text)));
+    }
+
+    fn paste_arrived(&self, ticket: u64, text: Option<String>) {
+        let (target, held) = {
+            let mut mgr = self.manager.borrow_mut();
+            let Some(target) = mgr.pastes.target_of(ticket) else {
+                return;
+            };
+            let browser = mgr.target_browser(&target);
+            let current = browser.as_ref().map(|(_, g)| *g);
+            let Some((fallback, held)) = mgr.pastes.finish(ticket, current) else {
+                return;
+            };
+            let Some((browser, _)) = browser else {
+                return;
+            };
+            let Some(host) = browser.host() else {
+                return;
+            };
+            match text.filter(|t| !t.is_empty()) {
+                // `{u32::MAX, u32::MAX}` is CEF's "insert at the cursor"; a
+                // null range silently did nothing (items.id=547).
+                Some(text) => host.ime_commit_text(
+                    Some(&cef::CefString::from(text.as_str())),
+                    Some(&cef::Range {
+                        from: u32::MAX,
+                        to: u32::MAX,
+                    }),
+                    0,
+                ),
+                None => match fallback {
+                    Fallback::Key(input) => self.send_key(&host, &input),
+                    Fallback::Menu => {
+                        if let Some(frame) = browser.focused_frame() {
+                            frame.paste();
+                        }
+                    }
+                },
+            }
+            (target, held)
+        };
+        for input in held {
+            self.route_key(target.clone(), input);
         }
     }
 
@@ -2701,22 +2712,6 @@ mod boundary_tests {
             commands == [MenuId::COPY, MenuId::CUT, MenuId::PASTE, MenuId::SELECT_ALL],
             "a label is wired to another command"
         );
-    }
-
-    #[test]
-    fn only_a_command_key_down_touches_the_clipboard() {
-        use ClipboardChord::{CopySelection, Paste};
-        use PaneKeyEventType::{Char, KeyUp, RawKeyDown};
-        assert_eq!(clipboard_chord(RawKeyDown, true, 0x43), Some(CopySelection));
-        assert_eq!(clipboard_chord(RawKeyDown, true, 0x58), Some(CopySelection));
-        assert_eq!(clipboard_chord(RawKeyDown, true, 0x56), Some(Paste));
-        // Without the command key, on another event, or on another key.
-        for code in [0x43, 0x56, 0x58] {
-            assert_eq!(clipboard_chord(RawKeyDown, false, code), None);
-            assert_eq!(clipboard_chord(Char, true, code), None);
-            assert_eq!(clipboard_chord(KeyUp, true, code), None);
-        }
-        assert_eq!(clipboard_chord(RawKeyDown, true, 0x41), None);
     }
 
     #[test]
