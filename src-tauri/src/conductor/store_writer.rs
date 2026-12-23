@@ -202,6 +202,8 @@ pub struct Done {
     pub outcome: Outcome,
     /// (pass variable, id) when the row published one. Never set for a refusal.
     pub published: Option<(String, String)>,
+    /// items.id=906: brief_show's text, which the lifecycle records as the pass's reply.
+    pub reply: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -321,6 +323,7 @@ pub(crate) fn refused() -> Done {
     Done {
         outcome: Outcome::RefusedOneTime,
         published: None,
+        reply: None,
     }
 }
 
@@ -328,6 +331,7 @@ fn refused_no_consent() -> Done {
     Done {
         outcome: Outcome::RefusedNoConsent,
         published: None,
+        reply: None,
     }
 }
 
@@ -335,6 +339,7 @@ pub(crate) fn done(outcome: Outcome) -> Done {
     Done {
         outcome,
         published: None,
+        reply: None,
     }
 }
 
@@ -424,6 +429,27 @@ async fn run_inner(
             };
             log_artifact_write(kind, outcome, &pass_artifact_store::fingerprint(&text));
             Ok(published(outcome, state, BRIEF_STORED))
+        }
+
+        // items.id=906: what the user is shown as stored is the stored text itself,
+        // between two shipped sentences. A brief that is not there fails the pass
+        // rather than leave the model's JSON as the reply.
+        Op::BriefShow => {
+            let kind = ArtifactKind::ContentBrief;
+            let brief = pass_artifact_store::get_artifact(conn, key, ctx.focus_id, kind)
+                .await?
+                .ok_or_else(|| StoreWriteError::InvalidArtifactValue("content_brief".to_owned()))?;
+            let labels = &crate::conductor::model_block::document_type::registry()
+                .map_err(|_| StoreWriteError::InvalidArtifactValue("content_brief".to_owned()))?
+                .phrases
+                .brief;
+            Ok(Done {
+                reply: Some(format!(
+                    "{}\n\n{}\n\n{}",
+                    labels.shown_lead, brief.content, labels.shown_close
+                )),
+                ..done(Outcome::Applied)
+            })
         }
 
         // items.id=903: one section of a section pass, appended to working_draft under
@@ -805,6 +831,7 @@ fn published(outcome: Outcome, var: &str, word: &str) -> Done {
     Done {
         outcome,
         published: Some((var.to_owned(), word.to_owned())),
+        reply: None,
     }
 }
 

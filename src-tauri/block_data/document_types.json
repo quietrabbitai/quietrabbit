@@ -39,7 +39,9 @@
     "brief": {
       "task_label": "Task:",
       "recipient_label": "Recipient:",
-      "points_label": "Points and facts to cover:"
+      "points_label": "Points and facts to cover:",
+      "shown_lead": "This is what your document will be written from:",
+      "shown_close": "Your next message starts the draft. If something here is wrong or missing, say so in that message."
     },
     "elicit": {
       "lead": "Read the conversation below, and any source documents given with it, and set out what the %form% written from them must contain.",

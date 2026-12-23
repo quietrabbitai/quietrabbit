@@ -91,19 +91,6 @@
     },
     {
       "action_id": "brief_reply",
-      "config": {
-        "display_name": "Showing your brief...",
-        "guide_id": "writing-voice",
-        "task_type": "quick_response",
-        "routing_tier": 1,
-        "step_type": "generate",
-        "output_var": "brief_reply",
-        "prompt_template": "Below is a brief prepared from the user's request, as JSON. Restate it for the user as a short plain list: what the document is for, who it is for, and the points it will cover. Then say in one sentence that their next message will start the draft. Do not write the document.\n\nBrief: {brief_json}",
-        "options_override": {
-          "temperature": 0.2,
-          "num_predict": 400
-        }
-      },
       "guard": {
         "var": "brief_state",
         "op": "eq",
@@ -119,7 +106,11 @@
           "op": "ne",
           "value": "quick"
         }
-      ]
+      ],
+      "store": {
+        "op": "brief_show",
+        "target": null
+      }
     },
     {
       "action_id": "brief_ask_purpose",

@@ -362,6 +362,9 @@ pub struct BriefPhrases {
     pub task_label: String,
     pub recipient_label: String,
     pub points_label: String,
+    /// items.id=906: the sentences before and after the stored brief when it is shown.
+    pub shown_lead: String,
+    pub shown_close: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +442,8 @@ impl Phrases {
             ("brief.task_label", &b.task_label, none),
             ("brief.recipient_label", &b.recipient_label, none),
             ("brief.points_label", &b.points_label, none),
+            ("brief.shown_lead", &b.shown_lead, none),
+            ("brief.shown_close", &b.shown_close, none),
             ("elicit.lead", &e.lead, form),
             ("elicit.shape", &e.shape, form),
             ("elicit.only_supplied", &e.only_supplied, none),

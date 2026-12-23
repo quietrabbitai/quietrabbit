@@ -3999,6 +3999,23 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         if let Some((var, id)) = done.published {
             self.store_vars.insert(var, id);
         }
+        // items.id=906: brief_show's text is the pass's reply. No model wrote it.
+        if let Some(text) = done.reply {
+            if let Some(track) = self.task_track.as_mut() {
+                track.add_step(TaskStep {
+                    action_id: step.action_id.clone(),
+                    output_var: None,
+                    content: text.clone(),
+                    sensitivity_severity: 1,
+                    routing_tier_used: 1,
+                    personal_flagged: false,
+                    audit_unavailable: false,
+                    truncated: false,
+                    producer: None,
+                });
+                self.emit_step_complete(&step.display_name, Some(&text));
+            }
+        }
         Ok(())
     }
 

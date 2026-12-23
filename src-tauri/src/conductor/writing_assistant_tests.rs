@@ -218,6 +218,9 @@ async fn run_pass_with(
             if let Some((k, v)) = done.published {
                 published.insert(k, v);
             }
+            if let Some(text) = done.reply {
+                record(&mut track, step, None, text, false);
+            }
             continue;
         }
         if let Some(id) = &step.block_stable_id {
@@ -290,7 +293,6 @@ const BRIEF_JSON: &str = r#"Here it is: {"task": "Thank Ana for hosting", "recip
 fn clean_model(id: &str, v: &HashMap<String, String>) -> String {
     match id {
         "brief" => BRIEF_JSON.to_owned(),
-        "brief_reply" => "You want to thank Ana. Next message starts the draft.".to_owned(),
         "brief_retry" => "Tell me what it is for and who it is to.".to_owned(),
         "draft" | "draft_again" | "quick_draft" | "once_draft" => {
             "Dear Ana,\n\nThanks for the dinner on Friday. The lemon tart was the best part.\n\nWarmly"
@@ -338,7 +340,7 @@ async fn medium_mode_brief_then_draft_then_revise() {
         .await;
         assert_eq!(one.ran, ["brief", "brief_store", "brief_reply"]);
         assert_eq!(one.published["brief_state"], "stored");
-        assert!(one.reply().contains("thank Ana"));
+        assert!(one.reply().contains("Thank Ana"));
         let brief = artifact(chat, ArtifactKind::ContentBrief).await.unwrap();
         assert!(
             brief.contains("- The lemon tart was the best part"),
@@ -630,6 +632,35 @@ async fn a_correction_after_the_brief_reaches_the_first_draft() {
         assert_eq!(two.track.get_output("check_verdict"), Some("accept"));
         let report = two.track.get_output("check_report").unwrap_or_default();
         assert!(!report.contains("unsupported"), "{report}");
+    })
+    .await;
+}
+
+/// items.id=906: what the user is shown is what was stored, written by code: nothing of
+/// the model's JSON that the brief does not hold (its `missing` list, a blank recipient).
+#[tokio::test]
+async fn the_restated_brief_is_the_stored_brief() {
+    sandbox(async {
+        let p = pool().await;
+        let (def, launch) = wa_for(&p, "medium", "personal_note").await;
+        let chat = "chat-shown";
+        let model = |id: &str, _: &HashMap<String, String>| -> String {
+            assert_eq!(id, "brief", "no model writes the list");
+            r#"{"task": "Thank Ana", "recipient": null, "points": ["The tart"], "missing": ["recipient"], "proceed": false}"#
+                .to_owned()
+        };
+        let one = run_pass(&def, &launch, chat, "r1", "Go ahead.", &model).await;
+        assert_eq!(one.ran, ["brief", "brief_store", "brief_reply"]);
+        let stored = artifact(chat, ArtifactKind::ContentBrief).await.unwrap();
+        let labels = &crate::conductor::model_block::document_type::registry()
+            .unwrap()
+            .phrases
+            .brief;
+        assert_eq!(
+            one.reply(),
+            format!("{}\n\n{stored}\n\n{}", labels.shown_lead, labels.shown_close)
+        );
+        assert!(!one.reply().contains(&labels.recipient_label), "{}", one.reply());
     })
     .await;
 }

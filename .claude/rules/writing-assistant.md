@@ -115,6 +115,11 @@ one-document raise are built, audited and read, but can send nothing out until 9
   point; neither: `invalid`, the retry row). brief_state's fallback row is brief_ask_both, which is
   why MAX_GUARD_CLAUSES is 5. Its need is task_type structured_output with its own cells
   (llama3.2:3b below_basic, llama3.1:8b standard, qwen2.5:7b none).
+- THE RESTATED BRIEF (items.id=906): brief_reply is a store row, brief_show: no model call. It
+  records the stored content_brief between phrases.brief.shown_lead and shown_close as the pass's
+  reply, so the user is shown what was stored. It reads only (not consent-gated) and fails the pass
+  when there is no brief. shown_close promises a correction reaches the draft, which is not true in
+  high mode (section_draft reads the brief alone).
 - THE CONVERSATION IN THE FIRST DRAFT (items.id=906): draft and draft_again end with the
   conversation (cb-12 conversation_var, user_input or absent) under phrases.draft.conversation_label,
   so a correction typed after the brief reaches the draft; the three draft checks take it as allowed
