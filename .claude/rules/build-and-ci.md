@@ -116,7 +116,12 @@ platform yet". `PaneCommand` is shared (pane_command.rs).
 ### Windows (items.id=798)
 - What compiles: the whole crate, all targets, type check and clippy -D warnings
   (items.id=1045, which added Windows Ollama ownership; ollama rule file). No
-  CI job runs either; items.id=700 owns the Windows jobs.
+  CI job runs clippy there; items.id=700 owns the Windows jobs.
+- CI (items.id=700): platform-ci.yml's `windows-gate` (windows-2025, not
+  required) builds the static prefix and the library against the pinned CEF,
+  then runs sqlcipher_linkage and the lib tests of ollama_sidecar:: and
+  ollama_job::. ci-require-tests.py fails it when either filter names no test.
+  No Rust cache.
 - Type check from Linux (no CI job runs it): `cargo check --locked --offline
   --target x86_64-pc-windows-msvc --features cef/dox --all-targets
   --keep-going` from src-tauri/, with SQLCIPHER_STATIC=1, SQLCIPHER_LIB_DIR=W,
