@@ -26,12 +26,16 @@ use crate::conductor::model_block::{
 };
 use crate::conductor::tokens::{ActionDefinition, StepType};
 
-/// How the block elicits. One round only until items.id=906.
+/// How the block elicits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rounds {
     /// The user's one request becomes the brief.
     Single,
+    /// items.id=906: each pass reads the whole conversation again, and brief_put asks
+    /// for what is blank until nothing is, the user says to go ahead, or the chat
+    /// has had its questions. The expanded step is the same as for `single`.
+    UntilComplete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +46,10 @@ pub struct ElicitSpec {
     pub rounds: Rounds,
     /// The declared input holding the user's request.
     pub input_var: String,
+    /// items.id=906: the declared input holding the chosen Library sources, placed
+    /// before the request; empty when none are chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources_var: Option<String>,
 }
 
 /// A low temperature: the brief restates the request, it invents nothing. Author
@@ -61,6 +69,9 @@ const ELICIT_LENGTH: WordRange = WordRange {
 pub(crate) fn parse(value: &Value, external_allowed: bool) -> Result<ParsedModelBlock, String> {
     let (common, spec): (_, ElicitSpec) = parse_row("pc-03", value, external_allowed)?;
     check_var("pc-03", "input_var", &spec.input_var)?;
+    if let Some(v) = &spec.sources_var {
+        check_var("pc-03", "sources_var", v)?;
+    }
     if registry()?.document_type(&spec.document_type).is_none() {
         return Err(format!(
             "pc-03: unknown document_type '{}'",
@@ -83,16 +94,20 @@ pub(crate) fn expand(
     let reg = registry()?;
     let (t, _settings) = resolve_type(&spec.document_type, input, reg)?;
     let p = &reg.phrases.elicit;
-    let lines = [
+    let mut lines = vec![
         crate::conductor::model_block::document_type::fill(&p.lead, &[("form", &t.form)]),
-        p.shape.clone(),
+        crate::conductor::model_block::document_type::fill(&p.shape, &[("form", &t.form)]),
         p.only_supplied.clone(),
         p.output_only.clone(),
         String::new(),
-        p.request_label.clone(),
-        format!("{{{}}}", spec.input_var),
     ];
-    let Rounds::Single = spec.rounds;
+    if let Some(v) = &spec.sources_var {
+        lines.extend([format!("{{{v}}}"), String::new()]);
+    }
+    lines.extend([p.request_label.clone(), format!("{{{}}}", spec.input_var)]);
+    match spec.rounds {
+        Rounds::Single | Rounds::UntilComplete => {}
+    }
     finish(
         "pc-03",
         parsed,
@@ -171,10 +186,9 @@ mod tests {
     fn the_configuration_is_closed() {
         let mut v = example();
         v["spec"]["rounds"] = json!("until_complete");
-        assert!(
-            parse(&v, false).is_err(),
-            "only single exists until items.id=906"
-        );
+        assert!(parse(&v, false).is_ok());
+        v["spec"]["rounds"] = json!("forever");
+        assert!(parse(&v, false).is_err());
         let mut v = example();
         v["spec"]["sources"] = json!([]);
         assert!(parse(&v, false).is_err());

@@ -32,6 +32,20 @@ pub struct StructuredBrief {
 }
 
 impl StructuredBrief {
+    /// items.id=906 (rider G1-4): one blank entry must not reject the whole brief.
+    /// Blank points are dropped and a blank recipient is no recipient. validate()
+    /// is unchanged: a blank task, or no point left, is still refused.
+    pub fn drop_blank_entries(&mut self) {
+        self.points.retain(|p| !p.trim().is_empty());
+        if self
+            .recipient
+            .as_deref()
+            .is_some_and(|r| r.trim().is_empty())
+        {
+            self.recipient = None;
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let check = |what: &str, s: &str| -> Result<(), String> {
             if s.trim().is_empty() {

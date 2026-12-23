@@ -95,10 +95,12 @@ use crate::conductor::bound_spec::{self, Literals, Presence};
 use crate::conductor::types::TaskTrack;
 
 /// Most clauses one row may carry in total: the single guard (when set) plus the
-/// guard_clauses list (items.id=889). Four covers the Tech Support draft (an
-/// intent, a ticket state, the write mode and one result variable) and keeps the
-/// path enumeration, which multiplies over every variable a clause reads, small.
-pub const MAX_GUARD_CLAUSES: usize = 4;
+/// guard_clauses list (items.id=889). Four covered the Tech Support draft (an
+/// intent, a ticket state, the write mode and one result variable). Five since
+/// items.id=906: a router's fallback row excludes each other word with `ne`, and
+/// the Writing Assistant's brief_state has five others. The path enumeration
+/// multiplies over every VARIABLE a clause reads, not over clauses.
+pub const MAX_GUARD_CLAUSES: usize = 5;
 
 /// Most paths LOAD will enumerate for one Focus. An authoring guard only: there
 /// is no runtime turn cap (decisions.id=938, decisions.id=519 stands).
@@ -1711,26 +1713,27 @@ mod tests {
 
     #[test]
     fn the_clause_cap_counts_the_single_guard() {
-        let four = cl(r#"[
+        let five = cl(r#"[
             {"var":"a","op":"present"},{"var":"b","op":"present"},
-            {"var":"c","op":"present"},{"var":"d","op":"present"}
+            {"var":"c","op":"present"},{"var":"d","op":"present"},
+            {"var":"f","op":"present"}
         ]"#)
         .unwrap();
-        assert_eq!(four.len(), MAX_GUARD_CLAUSES);
-        assert_eq!(check_clause_total(None, &four), Ok(()));
+        assert_eq!(five.len(), MAX_GUARD_CLAUSES);
+        assert_eq!(check_clause_total(None, &five), Ok(()));
         let single = g("e", "present", None);
         assert_eq!(
-            check_clause_total(Some(&single), &four),
-            Err(GuardError::TooManyClauses(5))
+            check_clause_total(Some(&single), &five),
+            Err(GuardError::TooManyClauses(6))
         );
         assert_eq!(
-            check_clause_total(Some(&single), &four[..3]),
+            check_clause_total(Some(&single), &five[..4]),
             Ok(()),
-            "single + three is exactly the cap"
+            "single + four is exactly the cap"
         );
         // The single guard repeated in the list is a duplicate.
         assert_eq!(
-            check_clause_total(Some(&four[0]), &four[..3]),
+            check_clause_total(Some(&five[0]), &five[..4]),
             Err(GuardError::DuplicateClause { index: 0 })
         );
     }

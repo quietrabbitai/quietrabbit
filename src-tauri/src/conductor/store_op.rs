@@ -179,13 +179,16 @@ pub enum Op {
     HandoffIngest,
     /// items.id=903: validate a StructuredBrief JSON, render it, store content_brief.
     BriefPut,
+    /// items.id=906: record the stored content_brief as this pass's reply. Reads only:
+    /// no model writes what the user is told was stored.
+    BriefShow,
     /// items.id=903: append one headed section to working_draft.
     ArtifactAppend,
 }
 
 impl Op {
     /// The closed set, in documentation order.
-    pub const ALL: [Op; 19] = [
+    pub const ALL: [Op; 20] = [
         Op::Latch,
         Op::SessionPut,
         Op::CaseOpen,
@@ -204,6 +207,7 @@ impl Op {
         Op::ArtifactClear,
         Op::HandoffIngest,
         Op::BriefPut,
+        Op::BriefShow,
         Op::ArtifactAppend,
     ];
 
@@ -227,6 +231,7 @@ impl Op {
             Op::ArtifactClear => "artifact_clear",
             Op::HandoffIngest => "handoff_ingest",
             Op::BriefPut => "brief_put",
+            Op::BriefShow => "brief_show",
             Op::ArtifactAppend => "artifact_append",
         }
     }
@@ -253,6 +258,7 @@ impl Op {
             | Op::ArtifactClear
             | Op::HandoffIngest
             | Op::BriefPut
+            | Op::BriefShow
             | Op::ArtifactAppend => false,
         }
     }
@@ -281,6 +287,7 @@ impl Op {
             | Op::ArtifactClear
             | Op::HandoffIngest
             | Op::BriefPut
+            | Op::BriefShow
             | Op::ArtifactAppend => false,
         }
     }
@@ -307,7 +314,7 @@ impl Op {
     /// items.id=387: handoff_ingest saves the user's pasted text and is gated.
     pub fn requires_collection_consent(self) -> bool {
         match self {
-            Op::Latch | Op::SessionClear | Op::ArtifactClear => false,
+            Op::Latch | Op::SessionClear | Op::ArtifactClear | Op::BriefShow => false,
             Op::SessionPut
             | Op::CaseOpen
             | Op::CaseUpdate
@@ -574,6 +581,14 @@ pub const OP_SPECS: &[OpSpec] = &[
         op: Op::BriefPut,
         target: TargetRule::PublishIdRequired,
         required: &[Slot::Value],
+        optional: &[],
+        needs_an_optional: false,
+    },
+    // items.id=906: no target and no slot. What it reads is fixed (content_brief).
+    OpSpec {
+        op: Op::BriefShow,
+        target: TargetRule::None,
+        required: &[],
         optional: &[],
         needs_an_optional: false,
     },
@@ -1808,7 +1823,7 @@ mod tests {
         assert!(!Op::HandoffIngest.takes_entity_ids());
         assert!(!Op::HandoffIngest.writes_case());
         assert!(Op::HandoffIngest.requires_collection_consent());
-        assert_eq!(Op::ALL.len(), 19);
+        assert_eq!(Op::ALL.len(), 20);
         assert_eq!(Op::ALL.len(), OP_SPECS.len());
     }
 

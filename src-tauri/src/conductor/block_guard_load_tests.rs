@@ -287,12 +287,13 @@ async fn the_block_clause_counts_toward_the_clause_cap() {
             {"var": "handoff_pending", "op": "absent"},
             {"var": "handoff_received", "op": "absent"},
             {"var": "voice_guidance", "op": "absent"},
-            {"var": "run_change", "op": "absent"}
+            {"var": "run_change", "op": "absent"},
+            {"var": "launch_mode", "op": "present"}
         ]));
         seed(&p, "bg-d", vec![r, tail()]).await;
         let m = load(&p, "bg-d").await.unwrap_err();
         assert!(m.contains("required-input guard"), "{m}");
-        assert!(m.contains("at most 4"), "{m}");
+        assert!(m.contains("at most 5"), "{m}");
     })
     .await;
 }

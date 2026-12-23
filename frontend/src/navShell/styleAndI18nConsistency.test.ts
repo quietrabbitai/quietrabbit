@@ -83,6 +83,10 @@ const PRE_EXISTING_ORPHAN_KEYS: string[] = [
   'document.error.invalid_output_id', // same
   'document.error.one_time_chat', // same: the data hook for "a one-time session saves no label"
   'document.error.document_unavailable', // same
+  'document.error.source_not_found', // items.id=906: the codes of set_document_sources; the picker is items.id=912
+  'document.error.too_many_sources', // same
+  'document.error.source_no_text', // same
+  'document.error.document_started', // same
   'document.raise_error.persona_not_found', // items.id=903: the codes of the one-document ceiling raise commands; the screen that shows them is items.id=912
   'document.raise_error.invalid_focus_id', // same
   'document.raise_error.invalid_context_key', // same

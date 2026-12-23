@@ -19,11 +19,12 @@
           "display_name": "Reading your request...",
           "output_var": "brief_json",
           "need": {
-            "task_type": "quick_response",
+            "task_type": "structured_output",
             "difficulty": "low",
             "output_size": "short"
           },
           "declared_inputs": [
+            "library_sources_text",
             "user_input"
           ],
           "range": {
@@ -40,8 +41,9 @@
         },
         "spec": {
           "document_type": "essay_section",
-          "rounds": "single",
-          "input_var": "user_input"
+          "rounds": "until_complete",
+          "input_var": "user_input",
+          "sources_var": "library_sources_text"
         }
       },
       "guard": {
@@ -53,6 +55,11 @@
           "var": "launch_mode",
           "op": "ne",
           "value": "quick"
+        },
+        {
+          "var": "write_mode",
+          "op": "eq",
+          "value": "open"
         }
       ]
     },
@@ -67,6 +74,11 @@
           "var": "launch_mode",
           "op": "ne",
           "value": "quick"
+        },
+        {
+          "var": "write_mode",
+          "op": "eq",
+          "value": "open"
         }
       ],
       "store": {
@@ -79,19 +91,6 @@
     },
     {
       "action_id": "brief_reply",
-      "config": {
-        "display_name": "Showing your brief...",
-        "guide_id": "writing-voice",
-        "task_type": "quick_response",
-        "routing_tier": 1,
-        "step_type": "generate",
-        "output_var": "brief_reply",
-        "prompt_template": "Below is a brief prepared from the user's request, as JSON. Restate it for the user as a short plain list: what the document is for, who it is for, and the points it will cover. Then say in one sentence that their next message will start the draft. Do not write the document.\n\nBrief: {brief_json}",
-        "options_override": {
-          "temperature": 0.2,
-          "num_predict": 400
-        }
-      },
       "guard": {
         "var": "brief_state",
         "op": "eq",
@@ -106,6 +105,116 @@
           "var": "launch_mode",
           "op": "ne",
           "value": "quick"
+        }
+      ],
+      "store": {
+        "op": "brief_show",
+        "target": null
+      }
+    },
+    {
+      "action_id": "brief_ask_purpose",
+      "config": {
+        "display_name": "Asking for the details...",
+        "guide_id": "writing-voice",
+        "task_type": "quick_response",
+        "routing_tier": 1,
+        "step_type": "generate",
+        "output_var": "brief_ask_purpose",
+        "prompt_template": "Ask the user, in one or two plain sentences, what their document is for. Say that they can also tell you to go ahead with what they have given. Ask nothing else and do not write the document.",
+        "options_override": {
+          "temperature": 0.2,
+          "num_predict": 400
+        }
+      },
+      "guard": {
+        "var": "brief_state",
+        "op": "eq",
+        "value": "need_purpose"
+      }
+    },
+    {
+      "action_id": "brief_ask_recipient",
+      "config": {
+        "display_name": "Asking for the details...",
+        "guide_id": "writing-voice",
+        "task_type": "quick_response",
+        "routing_tier": 1,
+        "step_type": "generate",
+        "output_var": "brief_ask_recipient",
+        "prompt_template": "Ask the user, in one or two plain sentences, who their document is for. Say that they can also tell you to go ahead with what they have given. Ask nothing else and do not write the document.",
+        "options_override": {
+          "temperature": 0.2,
+          "num_predict": 400
+        }
+      },
+      "guard": {
+        "var": "brief_state",
+        "op": "eq",
+        "value": "need_recipient"
+      }
+    },
+    {
+      "action_id": "brief_ask_points",
+      "config": {
+        "display_name": "Asking for the details...",
+        "guide_id": "writing-voice",
+        "task_type": "quick_response",
+        "routing_tier": 1,
+        "step_type": "generate",
+        "output_var": "brief_ask_points",
+        "prompt_template": "Ask the user, in one or two plain sentences, which points or facts their document must cover. Say that they can also tell you to go ahead with what they have given. Ask nothing else and do not write the document.",
+        "options_override": {
+          "temperature": 0.2,
+          "num_predict": 400
+        }
+      },
+      "guard": {
+        "var": "brief_state",
+        "op": "eq",
+        "value": "need_points"
+      }
+    },
+    {
+      "action_id": "brief_ask_both",
+      "config": {
+        "display_name": "Asking for the details...",
+        "guide_id": "writing-voice",
+        "task_type": "quick_response",
+        "routing_tier": 1,
+        "step_type": "generate",
+        "output_var": "brief_ask_both",
+        "prompt_template": "Ask the user, in one or two plain sentences, who their document is for, and which points or facts it must cover. Say that they can also tell you to go ahead with what they have given. Ask nothing else and do not write the document.",
+        "options_override": {
+          "temperature": 0.2,
+          "num_predict": 400
+        }
+      },
+      "guard": {
+        "var": "brief_state",
+        "op": "ne",
+        "value": "stored"
+      },
+      "guard_clauses": [
+        {
+          "var": "brief_state",
+          "op": "ne",
+          "value": "invalid"
+        },
+        {
+          "var": "brief_state",
+          "op": "ne",
+          "value": "need_purpose"
+        },
+        {
+          "var": "brief_state",
+          "op": "ne",
+          "value": "need_recipient"
+        },
+        {
+          "var": "brief_state",
+          "op": "ne",
+          "value": "need_points"
         }
       ]
     },
@@ -126,8 +235,8 @@
       },
       "guard": {
         "var": "brief_state",
-        "op": "ne",
-        "value": "stored"
+        "op": "eq",
+        "value": "invalid"
       },
       "guard_clauses": [
         {
@@ -154,6 +263,7 @@
             "output_size": "medium"
           },
           "declared_inputs": [
+            "library_sources_text",
             "user_input"
           ],
           "range": {
@@ -172,7 +282,8 @@
           "document_type": "essay_section",
           "brief_var": "user_input",
           "sender_var": null,
-          "context_var": null
+          "context_var": null,
+          "sources_var": "library_sources_text"
         }
       },
       "guard": {
@@ -286,6 +397,110 @@
       }
     },
     {
+      "action_id": "once_draft",
+      "block": "cb-12",
+      "config": {
+        "common": {
+          "display_name": "Writing your document...",
+          "output_var": "once_text",
+          "need": {
+            "task_type": "creative_writing",
+            "difficulty": "medium",
+            "output_size": "medium"
+          },
+          "declared_inputs": [
+            "library_sources_text",
+            "user_input"
+          ],
+          "range": {
+            "quality_floor": {
+              "min": "basic",
+              "max": "high"
+            },
+            "highest_tier": "local_only",
+            "destinations": [
+              "local"
+            ]
+          },
+          "class_preference": null
+        },
+        "spec": {
+          "document_type": "essay_section",
+          "brief_var": "user_input",
+          "sender_var": null,
+          "context_var": null,
+          "sources_var": "library_sources_text"
+        }
+      },
+      "guard": {
+        "var": "write_mode",
+        "op": "eq",
+        "value": "suppressed"
+      },
+      "guard_clauses": [
+        {
+          "var": "launch_mode",
+          "op": "ne",
+          "value": "quick"
+        },
+        {
+          "var": "working_draft",
+          "op": "absent"
+        }
+      ]
+    },
+    {
+      "action_id": "once_voice",
+      "block": "cb-13",
+      "config": {
+        "common": {
+          "display_name": "Putting it in your voice...",
+          "output_var": "final_text",
+          "need": {
+            "task_type": "quick_response",
+            "difficulty": "low",
+            "output_size": "medium"
+          },
+          "declared_inputs": [
+            "voice_profile",
+            "once_text"
+          ],
+          "range": {
+            "quality_floor": {
+              "min": "basic",
+              "max": "high"
+            },
+            "highest_tier": "local_only",
+            "destinations": [
+              "local"
+            ]
+          },
+          "class_preference": null
+        },
+        "spec": {
+          "document_type": "essay_section",
+          "mode": "apply",
+          "input_var": "once_text"
+        }
+      },
+      "guard": {
+        "var": "write_mode",
+        "op": "eq",
+        "value": "suppressed"
+      },
+      "guard_clauses": [
+        {
+          "var": "launch_mode",
+          "op": "ne",
+          "value": "quick"
+        },
+        {
+          "var": "working_draft",
+          "op": "absent"
+        }
+      ]
+    },
+    {
       "action_id": "draft",
       "block": "cb-12",
       "config": {
@@ -298,7 +513,8 @@
             "output_size": "medium"
           },
           "declared_inputs": [
-            "content_brief"
+            "content_brief",
+            "user_input"
           ],
           "range": {
             "quality_floor": {
@@ -316,7 +532,8 @@
           "document_type": "essay_section",
           "brief_var": "content_brief",
           "sender_var": null,
-          "context_var": null
+          "context_var": null,
+          "conversation_var": "user_input"
         }
       },
       "guard": {
@@ -351,6 +568,10 @@
           "sources": [
             {
               "var": "content_brief"
+            },
+            {
+              "var": "user_input",
+              "weight": 0.0
             }
           ]
         }
@@ -389,7 +610,8 @@
             "output_size": "medium"
           },
           "declared_inputs": [
-            "content_brief"
+            "content_brief",
+            "user_input"
           ],
           "range": {
             "quality_floor": {
@@ -407,7 +629,8 @@
           "document_type": "essay_section",
           "brief_var": "content_brief",
           "sender_var": null,
-          "context_var": null
+          "context_var": null,
+          "conversation_var": "user_input"
         }
       },
       "guard": {
@@ -442,6 +665,10 @@
           "sources": [
             {
               "var": "content_brief"
+            },
+            {
+              "var": "user_input",
+              "weight": 0.0
             }
           ]
         }
@@ -478,6 +705,10 @@
           "sources": [
             {
               "var": "content_brief"
+            },
+            {
+              "var": "user_input",
+              "weight": 0.0
             }
           ]
         }
@@ -771,7 +1002,8 @@
             "output_size": "medium"
           },
           "declared_inputs": [
-            "next_section"
+            "next_section",
+            "user_input"
           ],
           "range": {
             "quality_floor": {
@@ -789,7 +1021,8 @@
           "document_type": "essay_section",
           "brief_var": "next_section",
           "sender_var": null,
-          "context_var": null
+          "context_var": null,
+          "conversation_var": "user_input"
         }
       },
       "guard": {
@@ -820,6 +1053,10 @@
           "sources": [
             {
               "var": "content_brief",
+              "weight": 0.0
+            },
+            {
+              "var": "user_input",
               "weight": 0.0
             }
           ],

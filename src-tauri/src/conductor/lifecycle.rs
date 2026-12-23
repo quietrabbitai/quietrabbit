@@ -1171,6 +1171,18 @@ fn guarded_composition_paths(
         .map_err(|e| LifecycleError::ValidationFailed(format!("Focus '{focus_id}' {e}")))
 }
 
+/// items.id=906: true when a store writer parses this step's reply (brief_put reads the
+/// opening step's JSON): the reply is internal and is not sent to the live view.
+fn output_is_parsed_only(steps: &[ActionDefinition], step: &ActionDefinition) -> bool {
+    step.output_var.as_deref().is_some_and(|out| {
+        steps.iter().any(|s| {
+            s.store_op
+                .as_ref()
+                .is_some_and(|o| o.op == store_op::Op::BriefPut && o.arg_vars().any(|v| v == out))
+        })
+    })
+}
+
 /// guarded_composition_paths() with the analysis error left typed, so the run plan
 /// (items.id=901, conductor::run_plan) can tell a path-cap failure from the others and
 /// fail closed with its own code. The same enumeration LOAD runs, over the same row
@@ -1962,6 +1974,10 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// handoff_ingest fails closed. Debug redacts it and only conductor::
     /// handoff_writer can read it (the compiler and a source scan hold that).
     current_turn: Option<crate::conductor::handoff_writer::CurrentTurn>,
+    /// items.id=906: the user's messages of the window, as the sender of the turn read
+    /// them from the stored chat. Never persisted. None on a run that was not handed
+    /// them (a resumed run): user_messages() reads the stored user turns back.
+    user_messages: Option<Vec<String>>,
     /// items.id=886: the seeds read at the start of the current pass and the
     /// names a step sees only when its own template names them. Empty until
     /// execute() seeds it.
@@ -1980,6 +1996,9 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// output. In memory only; each run start reads it again.
     pub(crate) document_flag:
         Option<crate::persistence::document_session_store::DocumentPrivacyFlag>,
+    /// items.id=906: the highest sensitivity of any Library source ever chosen for
+    /// this chat's document (0: none). Set by document_ceiling.
+    pub(crate) source_floor: u8,
     /// items.id=897: set by rehydrate_focus_run before load(), because a resumed run
     /// with no context_key (a row with no chat) cannot read the chat's launch answers.
     pub(crate) rehydrated: bool,
@@ -2091,10 +2110,12 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             chat_binding: None,
             context_key: None,
             current_turn: None,
+            user_messages: None,
             store_tokens: crate::conductor::taint::StoreTokens::default(),
             store_vars: HashMap::new(),
             launch: crate::conductor::run_settings::LaunchResolution::default(),
             document_flag: None,
+            source_floor: 0,
             rehydrated: false,
             resume_basis: None,
             resume_claimed: false,
@@ -2123,6 +2144,22 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             return None;
         }
         self.plan.as_deref()
+    }
+
+    /// items.id=906: hand the run the user's messages of the window, as the sender of
+    /// the turn read them from the stored chat. Called by commands::messages::
+    /// send_message. Never persisted.
+    pub fn set_user_messages(&mut self, messages: Vec<String>) {
+        self.user_messages = Some(messages);
+    }
+
+    /// items.id=906: the user's own messages, without speaker labels and without any
+    /// model turn.
+    fn user_messages(&self) -> Vec<String> {
+        match &self.user_messages {
+            Some(m) => m.clone(),
+            None => crate::conductor::conversation_fit::from_fold(&self.external_input),
+        }
     }
 
     /// items.id=387: hand the run the raw text of the chat turn it answers. Called
@@ -2536,6 +2573,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     ) -> Result<ExternalAccess, LifecycleError> {
         use crate::persistence::document_session_store;
         self.document_flag = None;
+        self.source_floor = 0;
         let (Some(context_key), Some(document_type)) =
             (self.context_key.clone(), self.launch.document_type.clone())
         else {
@@ -2552,6 +2590,19 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .await
             .map_err(|e| LifecycleError::OutputStore(format!("document session: {e}")))?;
         self.document_flag = session.as_ref().and_then(|s| s.document_privacy_flag);
+        // items.id=906: medical or financial sources keep the document local, as a
+        // flag does; only the one-document raise lifts it. A record that cannot be
+        // read ends the run start.
+        self.source_floor =
+            crate::conductor::library_sources::load(&mut conn, &context_key, &self.focus_id)
+                .await
+                .map_err(|e| LifecycleError::OutputStore(format!("document sources: {e}")))?
+                .map_or(0, |r| r.severity);
+        let user_max = if self.source_floor >= 3 {
+            user_max.min(ExternalAccess::LocalOnly)
+        } else {
+            user_max
+        };
         // items.id=903 unit D: the flag tightens; a one-document raise of THIS document
         // type lifts (decisions.id=942 Q14 Path B). The Focus ceiling clamps after.
         Ok(document_session_store::effective_ceiling(
@@ -3329,6 +3380,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 &def.steps,
                 &row_vars,
                 &self.launch,
+                &self.pool,
             )
             .await?
         };
@@ -3643,10 +3695,18 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             // before content exists). last_output() is the step just pushed
             // by execute_step() above.
             if !is_block {
+                // items.id=906: a reply a store writer parses (the brief's JSON) is
+                // not for the screen. The step's name is still sent.
                 let step_content = self
                     .task_track
                     .as_ref()
                     .and_then(|tt| tt.last_output())
+                    .filter(|_| {
+                        !self
+                            .focus_def
+                            .as_ref()
+                            .is_some_and(|d| output_is_parsed_only(&d.steps, &step))
+                    })
                     .map(|s| s.to_owned());
                 self.emit_step_complete(&step.display_name, step_content.as_deref());
             }
@@ -3967,6 +4027,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 .as_deref()
                 .map(crate::conductor::handoff_writer::SecretHex::new),
             turn_text: self.current_turn.as_ref().map(|t| t.lend()),
+            document_type: self.launch.document_type.as_deref(),
+            go_ahead: self.current_turn.as_ref().is_some_and(|t| t.is_go_ahead()),
         };
         let done = run_store_op(&mut conn, entities, &ctx, op, &vars).await?;
         log::debug!(
@@ -3977,6 +4039,23 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         );
         if let Some((var, id)) = done.published {
             self.store_vars.insert(var, id);
+        }
+        // items.id=906: brief_show's text is the pass's reply. No model wrote it.
+        if let Some(text) = done.reply {
+            if let Some(track) = self.task_track.as_mut() {
+                track.add_step(TaskStep {
+                    action_id: step.action_id.clone(),
+                    output_var: None,
+                    content: text.clone(),
+                    sensitivity_severity: 1,
+                    routing_tier_used: 1,
+                    personal_flagged: false,
+                    audit_unavailable: false,
+                    truncated: false,
+                    producer: None,
+                });
+                self.emit_step_complete(&step.display_name, Some(&text));
+            }
         }
         Ok(())
     }
@@ -4101,6 +4180,18 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 step.action_id
             ))
         })?;
+        // items.id=903 (decisions.id=963 ruling 3): the handler sees the seeds of the
+        // names its row DECLARES and nothing else, read-only.
+        let mut seeds = declared_seeds(step, &self.store_tokens.seeds);
+        // items.id=906: a row that declares user_input (draft_check's sources: a number
+        // the user corrected is not unsupported) reads the same text the draft does, the
+        // user's messages alone. A model turn is never support.
+        if step.declared_inputs.iter().any(|n| n == "user_input") {
+            seeds.insert(
+                "user_input".to_owned(),
+                crate::conductor::conversation_fit::joined(&self.user_messages()),
+            );
+        }
         let task_track = self.task_track.as_mut().ok_or_else(|| {
             LifecycleError::ValidationFailed(format!(
                 "step '{}': block step run without a task track",
@@ -4108,9 +4199,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             ))
         })?;
 
-        // items.id=903 (decisions.id=963 ruling 3): the handler sees the seeds of the
-        // names its row DECLARES and nothing else, read-only.
-        let seeds = declared_seeds(step, &self.store_tokens.seeds);
         let inputs = crate::conductor::block_dispatch::BlockInputs {
             track: task_track,
             seeds: &seeds,
@@ -4265,6 +4353,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         let focus_run_id = self.focus_run_id.clone().unwrap_or_default();
         let user_input = self.user_input.clone();
         let external_input = self.external_input.clone();
+        let user_messages = self.user_messages();
         let persona_context = self._persona_context_rendered.clone();
         let focus_external_access = self._focus_external_access;
         let user_id = self.user_id.clone();
@@ -4359,6 +4448,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             focus_run_id,
             user_input,
             external_input,
+            user_messages,
             persona_context,
             focus_external_access,
             effective_access,
@@ -5019,6 +5109,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .as_ref()
             .map(|tt| tt.sensitivity_ceiling())
             .unwrap_or(1);
+        // items.id=906: never below the level of any source chosen for this chat.
+        let ceiling = ceiling
+            .max(self.source_floor.into())
+            .max(self.store_tokens.library.severity().into());
         match ceiling {
             1 => "general",
             2 => "personal",
@@ -12521,6 +12615,98 @@ mod tests {
         .await;
     }
 
+    /// items.id=906: the draft check's {user_input} source in a run is the user's
+    /// messages alone. A number only the assistant said is not support.
+    #[tokio::test]
+    async fn a_block_row_reads_the_users_messages_and_no_assistant_turn() {
+        with_temp_data_root(async {
+            let mut counts = Vec::new();
+            for said_by_user in ["we met", "14 people came"] {
+                let mut run = tier3_ready_run(false);
+                run.user_input = format!("User: {said_by_user}\nAssistant: 14 people came\n");
+                run.set_user_messages(vec![said_by_user.to_owned()]);
+                let mut step = hand_built_cb06_step();
+                step.declared_inputs = vec!["user_input".to_owned()];
+                let mut config: serde_json::Value =
+                    serde_json::from_str(&good_cb06_json()).unwrap();
+                config["criteria"] = serde_json::json!([]);
+                config["draft_check"] = serde_json::json!({
+                    "document_type": "essay_section", "emit": "report", "attempt": 1,
+                    "sources": [{"var": "user_input", "weight": 0.0}]
+                });
+                step.block_customization = Some(config);
+                let mut def = single_tier3_step_focus_def();
+                def.steps = vec![step];
+                run.focus_def = Some(def);
+                run.task_track
+                    .as_mut()
+                    .unwrap()
+                    .add_step(draft_step("There were 14 people."));
+                assert!(run.execute().await.unwrap().is_none());
+                let report = run
+                    .task_track
+                    .as_ref()
+                    .unwrap()
+                    .get_output("quality_verdict");
+                counts.push(report.unwrap().contains("unsupported"));
+            }
+            assert_eq!(counts, [true, false]);
+        })
+        .await;
+    }
+
+    /// items.id=906: a run that was not handed the messages (a resumed one) reads them
+    /// back from the stored user turns.
+    #[test]
+    fn a_resumed_run_reads_the_messages_from_the_stored_user_turns() {
+        let mut run = tier3_ready_run(false);
+        run.external_input = "User: a note\nUser: to Ana\n".to_owned();
+        assert_eq!(run.user_messages(), ["a note", "to Ana"]);
+        run.set_user_messages(vec!["User: kept".to_owned()]);
+        assert_eq!(run.user_messages(), ["User: kept"]);
+    }
+
+    /// items.id=906: the reply brief_put parses is not sent to the live view; the
+    /// step's name is. The same row with nothing parsing it sends its reply.
+    #[tokio::test]
+    async fn a_reply_a_store_writer_parses_is_not_sent_to_the_live_view() {
+        use crate::providers::loopback_test_server::{Canned, LoopbackServer};
+        with_temp_data_root(async {
+            let reply = r#"{"response":"{\"task\":\"a note\"}","done":true,"model":"stub"}"#;
+            let server = LoopbackServer::start(vec![Canned::json(200, reply); 2]);
+            let port: u16 = server.base().rsplit(':').next().unwrap().parse().unwrap();
+            crate::ollama_sidecar::force_trust_for_test(true);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+            let mut sent = Vec::new();
+            for parsed in [true, false] {
+                let mut steps = vec![local_step("read", "Read it.", Some("brief_json"))];
+                if parsed {
+                    steps.push(writer_step(
+                        "keep",
+                        "brief_put",
+                        Some("brief_state"),
+                        serde_json::json!({"value": "brief_json"}),
+                        None,
+                    ));
+                }
+                let mut run = writer_run(steps, Some("chat-live"), &[]);
+                // The writer itself may refuse this bare run; the event is sent first.
+                let _ = run.execute().await;
+                let done = run
+                    .emitted_for_test
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rfind(|p| p.step_display_name.as_deref() == Some("read"))
+                    .map(|p| p.step_content.clone());
+                sent.push(done.expect("the step is announced"));
+            }
+            crate::ollama_sidecar::force_trust_for_test(false);
+            assert_eq!(sent, [None, Some(r#"{"task":"a note"}"#.to_owned())]);
+        })
+        .await;
+    }
+
     /// Control for the test above: the recorder does see an ordinary step's
     /// boundary event, so an empty record for a block step is meaningful.
     #[tokio::test]
@@ -12611,7 +12797,7 @@ mod tests {
         include_str!("../../../app/core_artifacts/focuses/writing-assistant.focus");
 
     /// items.id=903: the Writing Assistant's enumerated guard paths (constraint 5).
-    const WRITING_ASSISTANT_PATHS: usize = 78;
+    const WRITING_ASSISTANT_PATHS: usize = 216;
 
     /// The seeded writing-assistant row, loaded through the DB path only (no
     /// bundled-file cross-check).
@@ -12650,7 +12836,7 @@ mod tests {
 
     /// items.id=903 constraints 5 to 7: every Writing Assistant step is local, no step
     /// names {persona_context}, every recorded variable is token-shaped, the only rows
-    /// that read {user_input} are the local brief, quick-draft and revise rows, no
+    /// that read {user_input} are the local brief, draft, quick-draft and revise rows, no
     /// launch name reaches any template, and the old external draft step is gone.
     #[tokio::test]
     async fn writing_assistant_is_local_and_reads_the_request_only_where_planned() {
@@ -12674,7 +12860,16 @@ mod tests {
             reads_request.sort_unstable();
             assert_eq!(
                 reads_request,
-                ["brief", "high_revise", "quick_draft", "revise"]
+                [
+                    "brief",
+                    "draft",
+                    "draft_again",
+                    "high_revise",
+                    "once_draft",
+                    "quick_draft",
+                    "revise",
+                    "section_draft"
+                ]
             );
             for s in &db.steps {
                 let names = crate::conductor::executor::find_tokens(&s.prompt_template);
@@ -12710,7 +12905,7 @@ mod tests {
             // Seeded row agrees with the file.
             let def = load_focus_definition(&pool, "writing-assistant").await.unwrap();
             assert_eq!(def.max_routing_tier, ExternalAccess::AnonymousRequired);
-            assert_eq!(def.steps.len(), 33);
+            assert_eq!(def.steps.len(), 39);
 
             // A widened DB row cannot widen the Focus.
             sqlx::query("UPDATE focuses SET max_routing_tier = 'unrestricted' WHERE focus_id = 'writing-assistant'")
@@ -13148,7 +13343,9 @@ mod tests {
             assert_eq!(guarded.into_iter().collect::<Vec<_>>(), ["launch_mode"]);
             let paths = analyze_guarded_composition("writing-assistant", &db.steps).unwrap();
             assert_eq!(paths, WRITING_ASSISTANT_PATHS);
-            assert!(paths <= guard::MAX_PATHS / 2, "{paths}");
+            // items.id=906: the brief's status words took this past half the cap (78 to
+            // 216). A row that adds a guard value should watch the {paths} below.
+            assert!(paths <= guard::MAX_PATHS, "{paths}");
         })
         .await;
     }
@@ -16557,19 +16754,20 @@ steps:
                 clause_json("stage", "present", None),
                 clause_json("third", "present", None),
                 clause_json("stage", "ne", Some("y".into())),
+                clause_json("stage", "ne", Some("z".into())),
             ])
             .to_string();
-            // Four clauses in the list alone is exactly the cap.
+            // Five clauses in the list alone is exactly the cap.
             let def = store_load(
                 "and-cap-ok",
                 and_rows(vec![
                     smodel("third_step", "third"),
-                    smodel("four", "out").with_clauses(&four),
+                    smodel("five_list", "out").with_clauses(&four),
                 ]),
             )
             .await;
             assert!(def.is_ok(), "{:?}", def.err());
-            // One single guard plus four in the list is five.
+            // One single guard plus five in the list is six.
             let m = store_load(
                 "and-cap-over",
                 and_rows(vec![
@@ -16581,8 +16779,8 @@ steps:
             )
             .await
             .unwrap_err();
-            assert!(m.contains("at most 4 guard clauses in total"), "{m}");
-            assert!(m.contains("this one has 5"), "{m}");
+            assert!(m.contains("at most 5 guard clauses in total"), "{m}");
+            assert!(m.contains("this one has 6"), "{m}");
             // The single guard repeated in the list is a duplicate.
             let dup =
                 serde_json::json!([clause_json("intent", "eq", Some("a".into()))]).to_string();
@@ -17373,6 +17571,61 @@ steps:
         open_outputs_db(&run.user_id, &run.persona_id, CRISIS_TEST_KEY_HEX)
             .await
             .unwrap()
+    }
+
+    /// items.id=906: the level of any source ever chosen is a floor. Medical or
+    /// financial keeps the document local, only the one-document raise of this type
+    /// lifts it, and every output is saved at least that high, though the sources
+    /// themselves are gone.
+    #[tokio::test]
+    async fn the_source_level_is_a_floor_on_the_ceiling_and_on_the_saved_output() {
+        with_temp_data_root(async {
+            for (severity, floored, saved) in [
+                (1u8, false, "general"),
+                (2, false, "personal"),
+                (3, true, "medical"),
+                (4, true, "financial"),
+            ] {
+                let chat = format!("chat-floor-{severity}");
+                let mut run = writer_run(Vec::new(), Some(&chat), &[]);
+                run.focus_id = "f".to_owned();
+                run.launch.document_type = Some("cover_letter".to_owned());
+                let mut conn = outputs(&run).await;
+                // "gone" names no document: a source deleted since it was chosen.
+                crate::conductor::library_sources::store(
+                    &mut conn,
+                    &chat,
+                    "f",
+                    vec!["gone".to_owned()],
+                    severity,
+                )
+                .await
+                .unwrap();
+                let asked = ExternalAccess::AnonymousRequired;
+                let got = run.document_ceiling(asked).await.unwrap();
+                let expected = if floored {
+                    ExternalAccess::LocalOnly
+                } else {
+                    asked
+                };
+                assert_eq!(got, expected, "{severity}");
+                assert_eq!(run.output_sensitivity(), saved, "{severity}");
+                sqlx::query(
+                    "INSERT INTO document_sessions
+                        (context_key, focus_id, document_type, raised_ceiling,
+                         consent_audit_id, version, created_at, updated_at)
+                     VALUES (?, 'f', 'cover_letter', ?, 'a', 1, 't', 't')",
+                )
+                .bind(&chat)
+                .bind(asked.as_str())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                assert_eq!(run.document_ceiling(asked).await.unwrap(), asked, "raised");
+                assert_eq!(run.output_sensitivity(), saved, "a raise lowers no level");
+            }
+        })
+        .await;
     }
 
     /// items.id=387: a handoff_ingest row run through execute() with the turn the

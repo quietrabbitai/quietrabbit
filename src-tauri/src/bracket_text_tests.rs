@@ -37,8 +37,9 @@ fn label_re() -> Regex {
     .unwrap()
 }
 
-/// Bracket text that is not a button: a placeholder the draft check looks for.
-const NOT_A_LABEL: &[&str] = &["[Your Name]"];
+/// Bracket text that is not a button: a placeholder the draft check looks for, and the
+/// one code puts in place of a speaker label in a draft (conductor/signoff.rs).
+const NOT_A_LABEL: &[&str] = &["[Your Name]", "[Your name]"];
 
 fn hits_in(rel: &str, text: &str, comments: bool, out: &mut Vec<String>) {
     let re = label_re();
