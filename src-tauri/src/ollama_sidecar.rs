@@ -2314,6 +2314,7 @@ mod tests {
             &script,
             r#"#!/usr/bin/env python3
 import os, sys
+import socketserver
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 host, port = os.environ["OLLAMA_HOST"].rsplit(":", 1)
@@ -2330,8 +2331,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+class Server(HTTPServer):
+    # HTTPServer.server_bind looks the address's name up (socket.getfqdn)
+    # between bind and listen. On the macOS CI runner that outlasted the whole
+    # readiness window, so the name is taken from the address instead.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 try:
-    server = HTTPServer((host, int(port)), Handler)
+    server = Server((host, int(port)), Handler)
 except OSError as e:
     print("Error: listen tcp %s:%s: %s" % (host, port, e), file=sys.stderr)
     sys.exit(1)
