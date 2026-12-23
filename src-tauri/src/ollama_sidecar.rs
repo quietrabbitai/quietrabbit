@@ -80,7 +80,10 @@
 //! default, set true only once this module has itself verified the
 //! sidecar came up, and set false again the moment the held child exits
 //! (`liveness_tick`) -- never left stuck true against a port some
-//! unidentified later process happens to be answering on.
+//! unidentified later process happens to be answering on. The tick can be
+//! late by its poll interval, so the gate is not the only guard: each
+//! connection a client opens is proven to end in the sidecar's process before
+//! anything is written to it ([`conn_proof`], items.id=1075).
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -91,9 +94,7 @@ use std::sync::atomic::AtomicU16;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-// Unit 3 (items.id=1075) calls it.
-#[allow(dead_code)]
-mod conn_proof;
+pub(crate) mod conn_proof;
 
 use crate::ollama_ownership;
 use crate::ollama_spawn_thread::{self, SpawnedChild};

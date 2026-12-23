@@ -35,6 +35,9 @@
 //! process-wide flag `ollama_sidecar.rs` owns, fail-closed by default, set
 //! true only once that module has itself confirmed the sidecar it started
 //! is ready, and false again the moment it observes that sidecar has died.
+//! That observation can be late, so each new connection is also proven to end
+//! in the sidecar's process before anything is written to it, and none is
+//! reused (items.id=1075, `sidecar_client_builder`).
 //! Without this, `OllamaClient` would otherwise independently re-probe
 //! the sidecar port (`ollama_sidecar::port()`) on every call with no
 //! knowledge of whether QR started what's answering there -- confirmed concretely this session
@@ -58,6 +61,7 @@ use serde_json::Value;
 use crate::auth::registry::KeyRegistry;
 use crate::auth::writer_gate;
 use crate::conductor::failure::ConductorError;
+use crate::ollama_sidecar::conn_proof::{refused_connection, ProveSidecarConnection};
 use crate::providers::types::{
     ChatMessage, ContextWindowStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest,
     GenerateResponse, ModelfileVersion, ProviderHealth, ProviderStatus, RecommendedAction,
@@ -150,6 +154,18 @@ pub(crate) fn loopback_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+}
+
+/// The one way to build a client that sends QR's requests to its sidecar
+/// (items.id=1075): a [`loopback_client_builder`] whose every new connection
+/// is proven to end in the sidecar's process before a byte is written to it
+/// (`ollama_sidecar::conn_proof`). No connection is kept for reuse: a kept one
+/// could outlive the sidecar that was proven. Pinned by
+/// `sidecar_clients_are_all_built_with_the_connection_check`.
+fn sidecar_client_builder() -> reqwest::ClientBuilder {
+    loopback_client_builder()
+        .connector_layer(ProveSidecarConnection)
+        .pool_max_idle_per_host(0)
 }
 
 fn context_warning_threshold() -> f64 {
@@ -346,20 +362,30 @@ impl Default for OllamaClient {
 impl OllamaClient {
     pub fn new() -> Self {
         Self {
-            client: loopback_client_builder()
+            client: sidecar_client_builder()
                 .connect_timeout(Duration::from_secs(OLLAMA_CONNECT_TIMEOUT_SECS))
                 .build()
                 .expect("reqwest client build should never fail"),
-            health_client: loopback_client_builder()
+            health_client: sidecar_client_builder()
                 .timeout(Duration::from_secs(OLLAMA_CONNECT_TIMEOUT_SECS))
                 .build()
                 .expect("reqwest health client build should never fail"),
-            pull_client: loopback_client_builder()
+            pull_client: sidecar_client_builder()
                 .build()
                 .expect("reqwest pull client build should never fail"),
             first_output_wait: FIRST_OUTPUT_WAIT,
             stall_wait: STALL_WAIT,
         }
+    }
+
+    /// Test-only: the three reqwest clients, by field name.
+    #[cfg(test)]
+    pub(crate) fn http_clients(&self) -> [(&'static str, &Client); 3] {
+        [
+            ("client", &self.client),
+            ("health_client", &self.health_client),
+            ("pull_client", &self.pull_client),
+        ]
     }
 
     /// Test-only: shorter stall limits.
@@ -857,7 +883,8 @@ impl OllamaClient {
             .post(&url)
             .json(&serde_json::json!({ "model": tag }))
             .send()
-            .await?;
+            .await
+            .map_err(send_failure)?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1022,7 +1049,8 @@ impl OllamaClient {
             .delete(&url)
             .json(&serde_json::json!({ "model": tag }))
             .send()
-            .await?;
+            .await
+            .map_err(send_failure)?;
 
         match resp.status() {
             s if s.is_success() => Ok(()),
@@ -1188,6 +1216,17 @@ pub enum OllamaModelError {
     /// refuses the model until its digest matches.
     #[error("The local AI isn't responding. Please try again.")]
     ModelListUnreadable,
+}
+
+/// A pull or delete whose connection was refused because it did not end in the
+/// sidecar (items.id=1075) is the sidecar not being trusted, the error already
+/// shown for that.
+fn send_failure(e: reqwest::Error) -> OllamaModelError {
+    if refused_connection(&e) {
+        OllamaModelError::SidecarUntrusted
+    } else {
+        OllamaModelError::Http(e)
+    }
 }
 
 /// The plain-language messages of one inference call's errors.
@@ -2662,6 +2701,8 @@ mod tests {
             EnvVarGuard::unset("no_proxy"),
         ];
 
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(target_port);
+        crate::ollama_sidecar::force_trust_for_test(true);
         let ollama = OllamaClient::new();
         let probe = loopback_client_builder()
             .timeout(Duration::from_secs(2))
@@ -2685,6 +2726,7 @@ mod tests {
             0,
             "a loopback request went to the system proxy"
         );
+        crate::ollama_sidecar::force_trust_for_test(false);
         assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 
@@ -2704,6 +2746,8 @@ mod tests {
         let (redirect_port, _) = answering_listener(redirect);
         let url = format!("http://127.0.0.1:{redirect_port}/api/tags");
 
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(redirect_port);
+        crate::ollama_sidecar::force_trust_for_test(true);
         let ollama = OllamaClient::new();
         let probe = loopback_client_builder().build().unwrap();
         for (name, client) in [
@@ -2716,6 +2760,7 @@ mod tests {
             assert_eq!(resp.status().as_u16(), 302, "{name} followed the redirect");
         }
         assert_eq!(elsewhere_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        crate::ollama_sidecar::force_trust_for_test(false);
     }
 
     /// Audit M-4: every reqwest client aimed at the sidecar goes through
@@ -2756,6 +2801,40 @@ mod tests {
             helper.contains("redirect(reqwest::redirect::Policy::none())"),
             "the helper must refuse redirects"
         );
+    }
+
+    /// items.id=1075: every client of [`OllamaClient`] is built with the
+    /// connection check. Textual, like the scan above.
+    #[test]
+    fn sidecar_clients_are_all_built_with_the_connection_check() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let src = std::fs::read_to_string(root.join("providers/ollama_client.rs")).unwrap();
+        let code: String = src
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let helper = code
+            .split("\nfn sidecar_client_builder()")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the helper");
+        assert!(helper.contains(".connector_layer(ProveSidecarConnection)"));
+        assert!(helper.contains(".pool_max_idle_per_host(0)"));
+        // The loopback builder is named where it is defined and in the helper,
+        // nowhere else; the helper builds the struct's three clients.
+        assert_eq!(code.matches("loopback_client_builder()").count(), 2);
+        assert_eq!(code.matches(": sidecar_client_builder()").count(), 3);
+        // Nothing outside this file makes a client for a trusted sidecar.
+        let sidecar = std::fs::read_to_string(root.join("ollama_sidecar.rs")).unwrap();
+        assert!(!sidecar
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap()
+            .contains("trusted_base_url"));
     }
 
     // -- Efficiency 5: unload models when the key leaves ----------------------

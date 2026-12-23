@@ -35,7 +35,7 @@ where "Windows ownership" below says so):
   OLLAMA_HOST=127.0.0.1:{port} and polls /api/tags only while its own child is
   alive; a child that exits means the port is not ours, so the next is tried,
   and a 2xx that arrives after the child died is rejected. A 2xx also counts
-  only when the child's process group holds every listener on the port
+  only when the child's own process holds every listener on the port
   (/proc/net/tcp and /proc/<pid>/fd, Linux; PROC-6; macOS differs, below); a
   listener that is someone else's means the next port. A child still alive
   after the 5 s window without answering (a slow start, e.g. GPU discovery) is stopped (provable members only), tried once
@@ -141,8 +141,9 @@ possible in principle and was not seen. Windows and macOS are unverified
 (items.id=700, 701). deny.toml ignores RUSTSEC-2026-0370/0371/0372 (zbus 5 pin).
 
 ## Windows ownership (items.id=1045, decisions.id=999)
-Type-checked and linted from Linux (build-and-ci rule file). NOT yet linked or run
-on Windows: nothing here is proven there.
+Type-checked and linted from Linux (build-and-ci rule file). Linked and run on a
+Windows 11 machine on 2026-12-13 (QUIET_RABBIT_ARCHITECTURE.md). The connection
+check below (items.id=1075) has not been run there.
 - ollama_job.rs takes ollama_ownership.rs's place: lib.rs gives it that name on
   Windows, so callers are the same. Both hand out a SidecarGroup (unix: the pgid;
   Windows: the job) with kill_process_group, record_spawn, remove_record,
@@ -179,8 +180,30 @@ not read in full is Unknown: a list that never fits, a socket record of another 
 child. Another process that cannot be read is skipped. A descriptor closed mid-scan makes the scan
 not whole, so it is made again, up to SCAN_ATTEMPTS (3); only a whole scan is judged. The verdict is a pure function tested on every
 system; the libproc calls and XNU rules run only in the macOS job (platform-ci.yml, sidecar lib tests
-only). Real hardware and the signed app: items.id=701. Ownership is checked at readiness only, on all
-three systems (items.id=1075).
+only). Real hardware and the signed app: items.id=701. Listener ownership is checked at readiness;
+each later connection is checked on its own (below).
+
+## Connection check (items.id=1075)
+A port the sidecar lets go of (it died, or closed its listener) can be taken before the liveness tick
+withdraws trust, so trust alone never lets a byte out. All three OllamaClient reqwest clients come from
+ollama_client::sidecar_client_builder(): a connector_layer (ollama_sidecar/conn_proof.rs) that, on each
+new connection and before anything is written, requires the server end with local
+127.0.0.1:<trusted port> and peer = this connection's local address to be held by the sidecar's pid.
+- Linux: the row in /proc/net/tcp and its inode among /proc/<pid>/fd. Windows: the owning pid in
+  GetExtendedTcpTable's connection table. macOS: the child's socket records (ollama_mac_ports).
+- No addresses, another holder, or not seen after 50 tries 10 ms apart (an unaccepted connection has
+  no holder yet): the connection is refused. Trust is not withdrawn by a refusal.
+- pool_max_idle_per_host(0): no connection is reused, so none outlives the sidecar it was proven for.
+- A refusal shows as the existing unavailable errors: OllamaUnavailable from generate and chat,
+  SidecarUntrusted from pull and delete.
+- SIDECAR_STATE holds port, trust flag and pid in one AtomicU64.
+- Not covered: the readiness probe (wait_for_ready) sends no user data and runs before trust exists.
+  What `serve` and its runner say to each other is Ollama's.
+- Never give a client that reaches a trusted sidecar loopback_client_builder() directly. A source test
+  holds OllamaClient to the helper. Tests with a mock listener use force_trust_for_test, which names
+  the test process as the sidecar.
+- Run on Linux (with the pinned Ollama) and the macOS job's `ollama_sidecar::` filter once pushed; no
+  CI job runs it on Windows.
 
 ## The pinned bundle (items.id=984, decisions.id=977)
 - Pin: scripts/ollama/pin.json (version, and per platform the asset, size and
@@ -251,7 +274,8 @@ draft guard reads it (writing-assistant rules).
 ## Loopback clients (items.id=1029, audit M-4)
 Every reqwest client aimed at the sidecar is built by ollama_client::loopback_client_builder()
 (no_proxy, no redirects): reqwest applies HTTP_PROXY and the system proxy to 127.0.0.1 too. A scan
-test allows no other Client::builder() in ollama_client.rs or ollama_sidecar.rs.
+test allows no other Client::builder() in ollama_client.rs or ollama_sidecar.rs. OllamaClient's own
+clients add the connection check (above).
 
 ## Inference calls (items.id=1034, NET-3, decisions.id=997)
 generate() and chat() ask for a streamed reply and return it whole. There is no
