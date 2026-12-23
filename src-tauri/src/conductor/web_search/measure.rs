@@ -148,7 +148,11 @@ async fn calibration_and_timing_on_the_bundled_sidecar() {
 
     // No log line holds a message or a search.
     let marker = "qrmarker7731";
-    let (answer, _) = ask(&model, &[format!("Look up the {marker} museum opening hours")]).await;
+    let (answer, _) = ask(
+        &model,
+        &[format!("Look up the {marker} museum opening hours")],
+    )
+    .await;
     println!(
         "marker in the answer: {}",
         answer.unwrap_or_default().contains(marker)
@@ -182,11 +186,12 @@ async fn a_long_paste_in_the_window_on_the_bundled_sidecar() {
     crate::persistence::migrations::migrate_shared_db()
         .await
         .expect("shared.db");
-    let pool = sqlx::SqlitePool::connect_with(crate::providers::utils::connect_options_unencrypted(
-        &crate::providers::utils::db_path_shared(),
-    ))
-    .await
-    .expect("pool");
+    let pool =
+        sqlx::SqlitePool::connect_with(crate::providers::utils::connect_options_unencrypted(
+            &crate::providers::utils::db_path_shared(),
+        ))
+        .await
+        .expect("pool");
     let key = crate::auth::registry::key_hex_plain(&[7u8; 32]);
     let user = uuid::Uuid::new_v4().to_string();
     crate::auth::user_store::create_user(
