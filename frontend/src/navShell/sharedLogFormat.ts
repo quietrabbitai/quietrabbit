@@ -82,6 +82,12 @@ export function sentenceKey(key: string): string {
       return 'navShell.shared.sentence.choiceChecked'
     case 'choice.outputChecked':
       return 'navShell.shared.sentence.choiceOutputChecked'
+    case 'sent.webSearch':
+      return 'navShell.shared.sentence.sentWebSearch'
+    case 'sent.webSearchPrivate':
+      return 'navShell.shared.sentence.sentWebSearchPrivate'
+    case 'choice.webSearchCancelled':
+      return 'navShell.shared.sentence.choiceWebSearchCancelled'
     default:
       return 'navShell.shared.sentence.bgUnknown'
   }

@@ -1021,6 +1021,27 @@ pub async fn load_entity_facts_for_context(
     Ok(facts)
 }
 
+/// Every current fact value of this Persona (items.id=939): what a web search is
+/// matched against before it is offered. Device facts included.
+pub async fn list_active_fact_values(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<String>, PersonalStoreError> {
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    let rows = sqlx::query(
+        "SELECT CAST(field_value AS TEXT) AS field_value FROM entity_facts
+         WHERE valid_until IS NULL",
+    )
+    .fetch_all(&mut conn)
+    .await?;
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        values.push(row.try_get("field_value")?);
+    }
+    Ok(values)
+}
+
 // ---------------------------------------------------------------------------
 // items.id=406 (decisions.id=756) -- Privacy Guardian Persona-scoped
 // standing preference ("remember this for [Persona]", opt-in, off by

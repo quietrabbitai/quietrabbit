@@ -1,0 +1,77 @@
+/* items.id=939: the web search card under a reply. */
+.web-search {
+  margin: 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  max-height: 45vh;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.web-search p {
+  margin: 6px 0;
+}
+
+.web-search__title {
+  margin: 0;
+  font-size: 1em;
+}
+
+.web-search__query {
+  margin: 6px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.web-search__versions dd {
+  margin: 0;
+}
+
+.web-search__edit {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.web-search__note {
+  font-size: 0.9em;
+}
+
+.web-search__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.web-search__button {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.web-search__button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.web-search__status {
+  display: block;
+  margin: 6px 0;
+}

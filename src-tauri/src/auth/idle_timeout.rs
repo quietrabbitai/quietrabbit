@@ -207,6 +207,8 @@ pub async fn lock_session(
     // dialog's session and any clipboard text held for an unconfirmed key end
     // with the unlocked account.
     connect_sessions.clear();
+    // items.id=939: waiting web searches and any detection end with the session.
+    crate::conductor::web_search::approval::store().clear_all();
 
     let Some(user_id) = user_id else {
         return Ok(());
@@ -1189,6 +1191,37 @@ mod tests {
         .await
         .unwrap();
         assert!(sessions.is_empty());
+    }
+
+    // items.id=939: a lock or sign-out ends a waiting web search.
+    #[tokio::test]
+    async fn lock_session_ends_a_waiting_web_search() {
+        use crate::conductor::web_search::approval::{store, Card, Notice, Owner, Pending};
+        let env = setup().await;
+        let app = mock_app_with_registry(env.pool.clone());
+        let owner = Owner {
+            user_id: "web-search-lock-test".to_owned(),
+            persona_id: "p".to_owned(),
+            context_key: "chat-lock-test".to_owned(),
+        };
+        store().replace(
+            owner.clone(),
+            Pending {
+                run_id: "r".to_owned(),
+                card: Card::Notice(Notice::LocalOnly),
+            },
+        );
+        lock_session(
+            &app.state::<sqlx::SqlitePool>(),
+            &app.state::<KeyRegistry>(),
+            &app.state::<GroupKeyRegistry>(),
+            &ConnectSessions::default(),
+            None,
+            LockReason::LoggedOut,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store().get(&owner), None);
     }
 
     /// The token commands::api_chat makes an API Chat stream a child of

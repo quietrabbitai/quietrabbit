@@ -230,6 +230,13 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
               {detailsOpen ? t('navShell.shared.hideDetails') : t('navShell.shared.details')}
             </button>
           </div>
+          {/* items.id=939: the approved text of a web search, the one stored
+              value this view shows. */}
+          {item.search !== null && (
+            <p className="shared-log__search">
+              {t('navShell.shared.detailSearch')} <q>{item.search}</q>
+            </p>
+          )}
           {detailsOpen && (
             <dl className="shared-log__grid">
               <dt>{t('navShell.shared.detailWhen')}</dt>

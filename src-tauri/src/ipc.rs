@@ -323,6 +323,12 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::my_facts::stop_using_section,
         commands::my_facts::use_again_fact,
         commands::my_facts::use_again_section,
+        // Group 43 -- Web Search: the card under a QR chat reply, the user's answer
+        // to it, and nothing that takes an address (items.id=939, decisions.id=1007)
+        commands::web_search::get_web_search_card,
+        commands::web_search::answer_web_search,
+        commands::web_search::edit_web_search,
+        commands::web_search::dismiss_web_search,
     ])
 }
 
