@@ -2904,11 +2904,14 @@ mod tests {
         let listed = persona_store::list_personas_for_user(&h.pool(), &user_id, &key)
             .await
             .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "persona-1");
-        assert_eq!(listed[0].display_name, "Unnamed persona");
-        // It was protected. Losing the label must not permit more.
-        assert_eq!(listed[0].persona_type, "protected");
+        // The account's first-run Persona (items.id=685) and the one added above.
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|p| p.id == "persona-1"));
+        for persona in &listed {
+            assert_eq!(persona.display_name, "Unnamed persona");
+            // Losing the label must not permit more.
+            assert_eq!(persona.persona_type, "protected");
+        }
         assert!(
             persona_store::get_persona_for_user(&h.pool(), &user_id, &key, "persona-1")
                 .await

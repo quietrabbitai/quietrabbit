@@ -373,8 +373,16 @@
       "chatPlaceholder": "Chat -- not yet wired for this screen.",
       "cloudChatUnavailable": "Choose a Persona to start chatting."
     },
+    "firstPersona": {
+      "title": "Create your first space",
+      "body": "Your chats and documents are kept in a Persona. Create one called Personal to get started.",
+      "create": "Create Personal",
+      "creating": "Creating...",
+      "error": "Couldn't create it: {{message}}"
+    },
     "chat": {
       "emptyTranscript": "No messages yet.",
+      "firstUseLine": "You're in your {{name}} space.",
       "loadError": "Could not load messages: {{message}}",
       "sendError": "Could not send: {{message}}",
       "inputLabel": "Message",
