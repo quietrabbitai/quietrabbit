@@ -1,6 +1,28 @@
 {
   "capabilities": [
     {
+      "attained_bar": "below_basic",
+      "measured_at": "2026-12-23",
+      "model_class": "small",
+      "model_id": "llama3.2:3b",
+      "note": "Reading a request into a brief: found 11 and 20 percent of the gaps.",
+      "provenance": "harness_local",
+      "sample_count": 88,
+      "subject": "local",
+      "task_type": "structured_output"
+    },
+    {
+      "attained_bar": "standard",
+      "measured_at": "2026-12-23",
+      "model_class": "medium",
+      "model_id": "llama3.1:8b",
+      "note": "Reading a request into a brief, held-out set: found 44 of 48 gaps, none asked in error, none unreadable, 1 invented point.",
+      "provenance": "harness_local",
+      "sample_count": 136,
+      "subject": "local",
+      "task_type": "structured_output"
+    },
+    {
       "attained_bar": "high",
       "measured_at": "2026-11-17",
       "model_class": "medium",

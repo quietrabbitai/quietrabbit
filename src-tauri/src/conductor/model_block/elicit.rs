@@ -26,12 +26,16 @@ use crate::conductor::model_block::{
 };
 use crate::conductor::tokens::{ActionDefinition, StepType};
 
-/// How the block elicits. One round only until items.id=906.
+/// How the block elicits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rounds {
     /// The user's one request becomes the brief.
     Single,
+    /// items.id=906: each pass reads the whole conversation again, and brief_put asks
+    /// for what is blank until nothing is, the user says to go ahead, or the chat
+    /// has had its questions. The expanded step is the same as for `single`.
+    UntilComplete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +105,9 @@ pub(crate) fn expand(
         lines.extend([format!("{{{v}}}"), String::new()]);
     }
     lines.extend([p.request_label.clone(), format!("{{{}}}", spec.input_var)]);
-    let Rounds::Single = spec.rounds;
+    match spec.rounds {
+        Rounds::Single | Rounds::UntilComplete => {}
+    }
     finish(
         "pc-03",
         parsed,
@@ -180,10 +186,9 @@ mod tests {
     fn the_configuration_is_closed() {
         let mut v = example();
         v["spec"]["rounds"] = json!("until_complete");
-        assert!(
-            parse(&v, false).is_err(),
-            "only single exists until items.id=906"
-        );
+        assert!(parse(&v, false).is_ok());
+        v["spec"]["rounds"] = json!("forever");
+        assert!(parse(&v, false).is_err());
         let mut v = example();
         v["spec"]["sources"] = json!([]);
         assert!(parse(&v, false).is_err());

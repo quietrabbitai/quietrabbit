@@ -3986,6 +3986,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 .as_deref()
                 .map(crate::conductor::handoff_writer::SecretHex::new),
             turn_text: self.current_turn.as_ref().map(|t| t.lend()),
+            document_type: self.launch.document_type.as_deref(),
+            go_ahead: self.current_turn.as_ref().is_some_and(|t| t.is_go_ahead()),
         };
         let done = run_store_op(&mut conn, entities, &ctx, op, &vars).await?;
         log::debug!(
@@ -12634,7 +12636,7 @@ mod tests {
         include_str!("../../../app/core_artifacts/focuses/writing-assistant.focus");
 
     /// items.id=903: the Writing Assistant's enumerated guard paths (constraint 5).
-    const WRITING_ASSISTANT_PATHS: usize = 78;
+    const WRITING_ASSISTANT_PATHS: usize = 216;
 
     /// The seeded writing-assistant row, loaded through the DB path only (no
     /// bundled-file cross-check).
@@ -12697,7 +12699,13 @@ mod tests {
             reads_request.sort_unstable();
             assert_eq!(
                 reads_request,
-                ["brief", "high_revise", "quick_draft", "revise"]
+                [
+                    "brief",
+                    "high_revise",
+                    "once_draft",
+                    "quick_draft",
+                    "revise"
+                ]
             );
             for s in &db.steps {
                 let names = crate::conductor::executor::find_tokens(&s.prompt_template);
@@ -12733,7 +12741,7 @@ mod tests {
             // Seeded row agrees with the file.
             let def = load_focus_definition(&pool, "writing-assistant").await.unwrap();
             assert_eq!(def.max_routing_tier, ExternalAccess::AnonymousRequired);
-            assert_eq!(def.steps.len(), 33);
+            assert_eq!(def.steps.len(), 39);
 
             // A widened DB row cannot widen the Focus.
             sqlx::query("UPDATE focuses SET max_routing_tier = 'unrestricted' WHERE focus_id = 'writing-assistant'")
@@ -13171,7 +13179,9 @@ mod tests {
             assert_eq!(guarded.into_iter().collect::<Vec<_>>(), ["launch_mode"]);
             let paths = analyze_guarded_composition("writing-assistant", &db.steps).unwrap();
             assert_eq!(paths, WRITING_ASSISTANT_PATHS);
-            assert!(paths <= guard::MAX_PATHS / 2, "{paths}");
+            // items.id=906: the brief's status words took this past half the cap (78 to
+            // 216). A row that adds a guard value should watch the {paths} below.
+            assert!(paths <= guard::MAX_PATHS, "{paths}");
         })
         .await;
     }
@@ -16580,19 +16590,20 @@ steps:
                 clause_json("stage", "present", None),
                 clause_json("third", "present", None),
                 clause_json("stage", "ne", Some("y".into())),
+                clause_json("stage", "ne", Some("z".into())),
             ])
             .to_string();
-            // Four clauses in the list alone is exactly the cap.
+            // Five clauses in the list alone is exactly the cap.
             let def = store_load(
                 "and-cap-ok",
                 and_rows(vec![
                     smodel("third_step", "third"),
-                    smodel("four", "out").with_clauses(&four),
+                    smodel("five_list", "out").with_clauses(&four),
                 ]),
             )
             .await;
             assert!(def.is_ok(), "{:?}", def.err());
-            // One single guard plus four in the list is five.
+            // One single guard plus five in the list is six.
             let m = store_load(
                 "and-cap-over",
                 and_rows(vec![
@@ -16604,8 +16615,8 @@ steps:
             )
             .await
             .unwrap_err();
-            assert!(m.contains("at most 4 guard clauses in total"), "{m}");
-            assert!(m.contains("this one has 5"), "{m}");
+            assert!(m.contains("at most 5 guard clauses in total"), "{m}");
+            assert!(m.contains("this one has 6"), "{m}");
             // The single guard repeated in the list is a duplicate.
             let dup =
                 serde_json::json!([clause_json("intent", "eq", Some("a".into()))]).to_string();

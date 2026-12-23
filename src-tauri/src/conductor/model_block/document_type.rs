@@ -574,6 +574,10 @@ pub struct DocumentType {
     /// flag is checked) and is tighten-only against `based_on` like the flag.
     #[serde(default)]
     pub citation_markers: CitationMarkers,
+    /// items.id=906: a brief for this type is incomplete without someone it is for,
+    /// so the opening step asks.
+    #[serde(default)]
+    pub needs_recipient: bool,
     /// Custom types only: the shipped type this one was made from.
     pub based_on: Option<String>,
 }

@@ -98,6 +98,7 @@
   "types": [
     {
       "id": "rma_letter",
+      "needs_recipient": true,
       "name": "Return or warranty letter",
       "form": "letter",
       "format_note": "A short business letter with the sender's address and the date at the top.",
@@ -115,6 +116,7 @@
     },
     {
       "id": "complaint_email",
+      "needs_recipient": true,
       "name": "Complaint email",
       "form": "email",
       "format_note": "An email with a subject line, a greeting and a sign-off.",
@@ -132,6 +134,7 @@
     },
     {
       "id": "personal_note",
+      "needs_recipient": true,
       "name": "Personal note",
       "form": "note",
       "format_note": "A short personal note in the first person with a greeting and a sign-off.",
@@ -149,6 +152,7 @@
     },
     {
       "id": "cover_letter",
+      "needs_recipient": true,
       "name": "Cover letter",
       "form": "cover letter",
       "format_note": "A one-page cover letter addressed to the person who will read the application.",

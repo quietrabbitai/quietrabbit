@@ -118,7 +118,7 @@ use crate::persistence::handles::{self, HandleError};
 use crate::persistence::handoff_draft_store::DraftError;
 use crate::persistence::owned_entity_store::OwnedEntityError;
 use crate::persistence::pass_artifact_store::{
-    self, ArtifactKind, ArtifactWrite, ClearOutcome, Fingerprint, PassArtifactError,
+    self, ArtifactKind, ArtifactWrite, ClearOutcome, Fingerprint, PassArtifactError, RecordKind,
 };
 use crate::persistence::session_store::{
     self, LatchError, LatchOutcome, PutOutcome, SessionStoreError, SessionWrite, WriteMode,
@@ -177,6 +177,11 @@ pub struct WriterContext<'a> {
     /// handoff_ingest ALONE. Debug redacts it and only conductor::handoff_writer
     /// can read it: a source scan pins that no other file reads this field.
     pub turn_text: Option<TurnText<'a>>,
+    /// items.id=906: the run's document type, for brief_put (whether a brief needs
+    /// someone it is for).
+    pub document_type: Option<&'a str>,
+    /// items.id=906: the turn says to go ahead (conductor::go_ahead), for brief_put.
+    pub go_ahead: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,7 +382,17 @@ async fn run_inner(
             // the latch's, never an input refusal.
             latch_first(conn, key).await?;
             let value = a.required(Slot::Value)?;
-            let Some(brief) = parse_brief(value) else {
+            let Some(reply) = parse_brief(value) else {
+                return Ok(published(Outcome::RefusedInput, state, BRIEF_INVALID));
+            };
+            if !ctx.go_ahead {
+                if let Some(word) = reply.question(ctx.document_type) {
+                    if count_question(conn, key, ctx).await? {
+                        return Ok(published(Outcome::RefusedInput, state, word));
+                    }
+                }
+            }
+            let Some(brief) = reply.complete() else {
                 return Ok(published(Outcome::RefusedInput, state, BRIEF_INVALID));
             };
             let labels = &crate::conductor::model_block::document_type::registry()
@@ -760,6 +775,14 @@ async fn run_inner(
 /// items.id=903: the words brief_put and artifact_append publish under their target.
 pub const BRIEF_STORED: &str = "stored";
 pub const BRIEF_INVALID: &str = "invalid";
+/// items.id=906: the brief lacks something and a question is due. Purpose first: with
+/// no purpose, only that is asked, whatever else is blank.
+pub const BRIEF_NEED_PURPOSE: &str = "need_purpose";
+pub const BRIEF_NEED_RECIPIENT: &str = "need_recipient";
+pub const BRIEF_NEED_POINTS: &str = "need_points";
+pub const BRIEF_NEED_BOTH: &str = "need_both";
+/// Most questions the opening step asks in one chat.
+pub const MAX_BRIEF_QUESTIONS: u32 = 3;
 pub const APPENDED: &str = "appended";
 pub const APPEND_TOO_LONG: &str = "too_long";
 pub const APPEND_NO_SECTION: &str = "no_section";
@@ -785,23 +808,107 @@ fn published(outcome: Outcome, var: &str, word: &str) -> Done {
     }
 }
 
-/// items.id=903: the one JSON object a pc-03 step wrote, read as a StructuredBrief.
-/// The object is taken from the first `{` to the last `}` (a model may still wrap it in
-/// a code fence or a sentence); it must parse with no unknown key and validate. Never
-/// logged.
-pub(crate) fn parse_brief(
-    text: &str,
-) -> Option<crate::conductor::model_block::brief::StructuredBrief> {
+/// items.id=906: what the opening step wrote, before code judges it. `missing` and
+/// `proceed` are accepted and NOT read: code decides both.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ElicitReply {
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    recipient: Option<String>,
+    points: Vec<String>,
+    #[serde(default, rename = "missing")]
+    _missing: Option<serde_json::Value>,
+    #[serde(default, rename = "proceed")]
+    _proceed: Option<serde_json::Value>,
+}
+
+/// The text, or None when it is blank or a model's word for nothing.
+fn given(text: Option<&str>) -> Option<&str> {
+    let t = text?.trim();
+    let nothing = t.is_empty() || t.eq_ignore_ascii_case("null") || t.eq_ignore_ascii_case("none");
+    (!nothing).then_some(t)
+}
+
+impl ElicitReply {
+    /// The word for the question this reply calls for, or None when nothing that the
+    /// document type needs is blank.
+    pub(crate) fn question(&self, document_type: Option<&str>) -> Option<&'static str> {
+        let needs_recipient = document_type.is_some_and(|id| {
+            crate::conductor::model_block::document_type::registry()
+                .is_ok_and(|r| r.document_type(id).is_some_and(|t| t.needs_recipient))
+        });
+        if given(self.task.as_deref()).is_none() {
+            return Some(BRIEF_NEED_PURPOSE);
+        }
+        let recipient = needs_recipient && given(self.recipient.as_deref()).is_none();
+        let points = !self.points.iter().any(|p| given(Some(p)).is_some());
+        match (recipient, points) {
+            (true, true) => Some(BRIEF_NEED_BOTH),
+            (true, false) => Some(BRIEF_NEED_RECIPIENT),
+            (false, true) => Some(BRIEF_NEED_POINTS),
+            (false, false) => None,
+        }
+    }
+
+    /// The brief made from what was given: with no points the purpose is the one
+    /// point, with no purpose the first point is. None when there is neither, or when
+    /// the result is not a valid brief.
+    pub(crate) fn complete(&self) -> Option<crate::conductor::model_block::brief::StructuredBrief> {
+        let mut points: Vec<String> = self
+            .points
+            .iter()
+            .filter_map(|p| given(Some(p)).map(str::to_owned))
+            .collect();
+        let task = match given(self.task.as_deref()) {
+            Some(t) => t.to_owned(),
+            None => points.first()?.clone(),
+        };
+        if points.is_empty() {
+            points.push(task.clone());
+        }
+        let brief = crate::conductor::model_block::brief::StructuredBrief {
+            task,
+            recipient: given(self.recipient.as_deref()).map(str::to_owned),
+            points,
+        };
+        brief.validate().ok()?;
+        Some(brief)
+    }
+}
+
+/// items.id=903: the one JSON object a pc-03 step wrote. The object is taken from the
+/// first `{` to the last `}` (a model may still wrap it in a code fence or a
+/// sentence); it must parse with no unknown key. Never logged.
+pub(crate) fn parse_brief(text: &str) -> Option<ElicitReply> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     if end <= start {
         return None;
     }
-    let mut brief: crate::conductor::model_block::brief::StructuredBrief =
-        serde_json::from_str(&text[start..=end]).ok()?;
-    brief.drop_blank_entries();
-    brief.validate().ok()?;
-    Some(brief)
+    serde_json::from_str(&text[start..=end]).ok()
+}
+
+/// items.id=906: count one more question for this chat, or false when the chat has
+/// had its MAX_BRIEF_QUESTIONS.
+async fn count_question(
+    conn: &mut SqliteConnection,
+    key: &str,
+    ctx: &WriterContext<'_>,
+) -> Result<bool, StoreWriteError> {
+    let record = RecordKind::BriefQuestions;
+    let asked = pass_artifact_store::get_record(conn, key, ctx.focus_id, record)
+        .await?
+        .and_then(|t| t.parse::<u32>().ok())
+        .unwrap_or(0);
+    if asked >= MAX_BRIEF_QUESTIONS {
+        return Ok(false);
+    }
+    let next = (asked + 1).to_string();
+    pass_artifact_store::update_record(conn, key, ctx.focus_id, record, ctx.run_id, |_| Ok(next))
+        .await?;
+    Ok(true)
 }
 
 fn artifact_kind(name: &str) -> Result<ArtifactKind, StoreWriteError> {

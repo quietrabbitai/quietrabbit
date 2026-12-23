@@ -123,12 +123,17 @@ pub enum RecordKind {
     /// 30-day sweep and the archive hook, which keeps the level and drops the ids:
     /// the chat's messages stay, and they can carry what the sources said.
     LibrarySources,
+    /// items.id=906: how many questions the opening step has asked in this chat, as
+    /// a number (conductor::store_writer). Removed by the archive hook and the sweep
+    /// like an artifact.
+    BriefQuestions,
 }
 
 impl RecordKind {
     pub fn as_str(self) -> &'static str {
         match self {
             RecordKind::LibrarySources => "library_sources",
+            RecordKind::BriefQuestions => "brief_questions",
         }
     }
 }

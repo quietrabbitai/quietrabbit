@@ -97,6 +97,7 @@ const PINNED_KEYS: &[&str] = &[
     "mode",
     "name",
     "need",
+    "needs_recipient",
     "output_size",
     "output_var",
     "pacing",

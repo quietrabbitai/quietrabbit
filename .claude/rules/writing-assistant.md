@@ -5,6 +5,8 @@ paths:
   - "src-tauri/schema/outputs_020.sql"
   - "src-tauri/schema/shared_056.sql"
   - "src-tauri/src/conductor/seeding.rs"
+  - "src-tauri/src/conductor/go_ahead.rs"
+  - "src-tauri/src/conductor/store_writer.rs"
   - "app/core_artifacts/focuses/writing-assistant.focus"
   - "src-tauri/src/conductor/sections.rs"
   - "src-tauri/src/conductor/check_block.rs"
@@ -22,13 +24,15 @@ An end-stage Focus made only of blocks and configuration. Every step is LOCAL in
 EXTERNAL_MODEL_BLOCKS_ALLOWED is false (items.id=913), so the document privacy flag and the
 one-document raise are built, audited and read, but can send nothing out until 913.
 - SOURCE OF TRUTH: src-tauri/focus_specs/writing-assistant.json, validated through the real
-  loader and emitted by focus_dev as schema/shared_048.sql (data only, DELETE then INSERT; it removed
+  loader and emitted by focus_dev as schema/shared_056.sql (data only, DELETE then INSERT, with hand-appended capability cells at its
+  end). The earlier shared_048.sql removed
   the shared_038 rows, the external draft_writing step that named {user_input} among them). Edit the
   spec and emit again; the drift test checks the header hash. The .focus file is display metadata
   plus ONE local step (the fallback, and the stricter-tier cross-check keeps its max_routing_tier 2).
-- PASSES (each user message is one pass; 33 rows, 78 guard paths pinned, cap 256):
-  new document (content_brief absent, not quick): pc-03 brief, brief_put, a reply guarded on the
-  published word (stored, invalid); quick (launch_mode quick, no draft yet): cb-12 from the request,
+- PASSES (each user message is one pass; 39 rows, 216 guard paths pinned, cap 256):
+  new document (content_brief absent, not quick, chat not one-time): pc-03 brief, brief_put, a reply
+  guarded on the published word (see THE OPENING STEP); one-time chat, not quick (write_mode
+  suppressed): cb-12 from the request and cb-13 apply, nothing stored, no brief shown; quick (launch_mode quick, no draft yet): cb-12 from the request,
   the plain advisory cb-06, cb-13 apply, artifact_put working_draft; draft (brief present, no draft,
   not quick or high): cb-12 from content_brief, cb-06 verdict, a second cb-12 and a second check
   (attempt 1) only on `regenerate` and only in medium, the content-free report (artifact_put
@@ -45,8 +49,8 @@ one-document raise are built, audited and read, but can send nothing out until 9
 - CONSTRAINTS PINNED (writing_assistant_tests.rs, lifecycle tests): every step local; {user_input}
   is read only by brief, quick_draft, revise and high_revise (the window byte cap stays deferred);
   no step names {persona_context} or a launch name; no row is guarded on model text; every model
-  step resolves on the shipped capability cells in every mode and type, and the brief and voice
-  steps park TooWeak without their quick_response cells. The pass harness runs the real composition,
+  step resolves on the shipped capability cells in every mode and type, the voice steps park TooWeak
+  without their quick_response cells and the brief step without llama3.1:8b. The pass harness runs the real composition,
   seeding, guards, cb-06 and store writers over an encrypted outputs.db with SCRIPTED model outputs:
   no prompt, gate, resolver or provider runs there.
 - DOCUMENT LIMIT (ruling 6): working_draft is a pass artifact, capped at 16384 bytes (schema CHECK,
@@ -102,7 +106,18 @@ one-document raise are built, audited and read, but can send nothing out until 9
   bytes/4 undercounts digits by nearly half). FLOOR: the chat's stored level caps the run at
   local_only from medical up (only the one-document raise lifts it) and every output is saved at
   least at that level, though the source is later gone.
-- NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), multi-round
-  elicitation and brief adjustment (items.id=906), a refine step (nothing consumes voice guidance),
+- THE OPENING STEP (items.id=906): pc-03 writes JSON, store_writer brief_put judges it in CODE. The
+  model's `missing` and `proceed` are not read. Blank is empty, "null" or "none". No purpose: publish
+  need_purpose and ask only that. Else need_recipient (types with needs_recipient), need_points or
+  need_both, one fixed question row each. At most 3 questions per chat (RecordKind::BriefQuestions).
+  A go-ahead in the latest message (conductor/go_ahead.rs, whole sentences, never a question) or
+  the cap: the brief is made from what there is (no points: the purpose; no purpose: the first
+  point; neither: `invalid`, the retry row). brief_state's fallback row is brief_ask_both, which is
+  why MAX_GUARD_CLAUSES is 5. Its need is task_type structured_output with its own cells
+  (llama3.2:3b below_basic, llama3.1:8b standard, qwen2.5:7b none).
+- KNOWN: a correction the user types after seeing the brief does NOT reach the first draft (the draft
+  row reads content_brief only; pinned by a test). The model can also drop facts the user gave.
+- NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), brief adjustment
+  (items.id=906), a refine step (nothing consumes voice guidance),
   sender details and writer background (B7a), the screens (items.id=902, 912), a full executor run
   with real models (by hand), Windows and macOS.

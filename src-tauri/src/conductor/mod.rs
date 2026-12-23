@@ -23,6 +23,7 @@ pub mod extract;
 pub mod failure;
 pub mod focus_dev;
 pub mod focus_display;
+pub mod go_ahead;
 pub mod guard;
 pub mod handoff_render;
 pub mod handoff_writer;

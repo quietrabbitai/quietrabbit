@@ -209,6 +209,8 @@ async fn run_pass_with(
                 user_id: USER,
                 data_key: None,
                 turn_text: None,
+                document_type: launch.document_type.as_deref(),
+                go_ahead: crate::conductor::go_ahead::is_go_ahead(user_input),
             };
             let done = run_store_op(&mut conn, Entities::NotNeeded, &ctx, op, &vars)
                 .await
@@ -287,12 +289,12 @@ fn clean_model(id: &str, v: &HashMap<String, String>) -> String {
         "brief" => BRIEF_JSON.to_owned(),
         "brief_reply" => "You want to thank Ana. Next message starts the draft.".to_owned(),
         "brief_retry" => "Tell me what it is for and who it is to.".to_owned(),
-        "draft" | "draft_again" | "quick_draft" => {
+        "draft" | "draft_again" | "quick_draft" | "once_draft" => {
             "Dear Ana,\n\nThanks for the dinner on Friday. The lemon tart was the best part.\n\nWarmly"
                 .to_owned()
         }
-        "draft_voice" | "quick_voice" | "revise_voice" | "high_revise_voice" => {
-            let src = ["draft_text", "quick_text", "revised_text", "high_revised_text"]
+        "draft_voice" | "quick_voice" | "once_voice" | "revise_voice" | "high_revise_voice" => {
+            let src = ["draft_text", "quick_text", "once_text", "revised_text", "high_revised_text"]
                 .iter()
                 .find_map(|k| v.get(*k))
                 .cloned()
@@ -451,10 +453,10 @@ async fn an_invalid_brief_stores_nothing_and_asks_again() {
         assert_eq!(one.ran, ["brief", "brief_store", "brief_retry"]);
         assert_eq!(one.published["brief_state"], "invalid");
         assert!(artifact(chat, ArtifactKind::ContentBrief).await.is_none());
-        // A brief with an unknown key or no points is refused the same way.
+        // A brief with an unknown key or a wrong shape is refused the same way.
         for bad in [
             r#"{"task": "x", "recipient": null, "points": [], "tone": "warm"}"#,
-            r#"{"task": "x", "recipient": null, "points": []}"#,
+            r#"{"task": "x", "recipient": null, "points": "a"}"#,
         ] {
             let b = move |id: &str, v: &HashMap<String, String>| -> String {
                 if id == "brief" {
@@ -469,6 +471,147 @@ async fn an_invalid_brief_stores_nothing_and_asks_again() {
         // The next pass starts over with the brief.
         let two = run_pass(&def, &launch, chat, "r3", "Thank Ana", &clean_model).await;
         assert_eq!(two.ran, ["brief", "brief_store", "brief_reply"]);
+    })
+    .await;
+}
+
+/// A model whose brief reply is `brief`, and clean otherwise.
+fn briefs(brief: &'static str) -> impl Fn(&str, &HashMap<String, String>) -> String {
+    move |id, v| {
+        if id == "brief" {
+            brief.to_owned()
+        } else {
+            clean_model(id, v)
+        }
+    }
+}
+
+const NOTHING: &str = r#"{"task":"","recipient":null,"points":[]}"#;
+const PURPOSE_ONLY: &str = r#"{"task":"A cover letter","recipient":null,"points":[]}"#;
+
+/// items.id=906 U4: the purpose is asked first, then every blank item in one
+/// question, never more than three questions in a chat, and the brief is then made
+/// from what there is.
+#[tokio::test]
+async fn the_opening_step_asks_purpose_first_and_at_most_three_times() {
+    sandbox(async {
+        let p = pool().await;
+        let (def, launch) = wa_for(&p, "medium", "cover_letter").await;
+        let chat = "chat-ask";
+        let one = run_pass(&def, &launch, chat, "r1", "hello", &briefs(NOTHING)).await;
+        assert_eq!(one.ran, ["brief", "brief_store", "brief_ask_purpose"]);
+        for (run, id) in [("r2", "brief_ask_both"), ("r3", "brief_ask_both")] {
+            let pass = run_pass(&def, &launch, chat, run, "hm", &briefs(PURPOSE_ONLY)).await;
+            assert_eq!(pass.ran, ["brief", "brief_store", id], "{run}");
+            assert!(artifact(chat, ArtifactKind::ContentBrief).await.is_none());
+        }
+        // The fourth pass asks nothing: the purpose is the one point.
+        let four = run_pass(&def, &launch, chat, "r4", "hm", &briefs(PURPOSE_ONLY)).await;
+        assert_eq!(four.ran, ["brief", "brief_store", "brief_reply"]);
+        let stored = artifact(chat, ArtifactKind::ContentBrief).await.unwrap();
+        assert!(stored.contains("- A cover letter"), "{stored}");
+        assert!(!stored.contains("Recipient"), "{stored}");
+        // The other two questions.
+        let no_one = briefs(r#"{"task":"t","recipient":"","points":["a"]}"#);
+        let r = run_pass(&def, &launch, "chat-r", "r1", "x", &no_one).await;
+        assert!(r.ran("brief_ask_recipient"), "{:?}", r.ran);
+        let no_points = briefs(r#"{"task":"t","recipient":"Ana","points":[]}"#);
+        let r = run_pass(&def, &launch, "chat-p", "r1", "x", &no_points).await;
+        assert!(r.ran("brief_ask_points"), "{:?}", r.ran);
+    })
+    .await;
+}
+
+/// items.id=906 U4: a go-ahead in the user's message ends the questions; a message
+/// that only looks like one does not.
+#[tokio::test]
+async fn a_go_ahead_stores_what_there_is_and_a_look_alike_does_not() {
+    sandbox(async {
+        let p = pool().await;
+        let (def, launch) = wa_for(&p, "medium", "cover_letter").await;
+        let model = briefs(PURPOSE_ONLY);
+        let look = "They told me to go ahead and apply.";
+        let asked = run_pass(&def, &launch, "chat-look", "r1", look, &model).await;
+        assert!(asked.ran("brief_ask_both"), "{:?}", asked.ran);
+        let go = "Leave those out and carry on.";
+        let done = run_pass(&def, &launch, "chat-look", "r2", go, &model).await;
+        assert_eq!(done.ran, ["brief", "brief_store", "brief_reply"]);
+        // With nothing at all to go on, the user is told what is needed.
+        let none = run_pass(&def, &launch, "chat-none", "r1", go, &briefs(NOTHING)).await;
+        assert_eq!(none.ran, ["brief", "brief_store", "brief_retry"]);
+    })
+    .await;
+}
+
+/// items.id=906: a one-time chat that is not quick writes the draft directly, shows
+/// no brief and stores nothing, on every turn.
+#[tokio::test]
+async fn a_one_time_chat_writes_the_draft_directly_and_stores_nothing() {
+    sandbox(async {
+        let p = pool().await;
+        for mode in ["low", "medium", "high"] {
+            let (def, launch) = wa_for(&p, mode, "personal_note").await;
+            let chat = format!("chat-once-{mode}");
+            {
+                let mut conn = open_outputs_db(USER, PERSONA, KEY).await.unwrap();
+                crate::persistence::session_store::latch_write_suppressed(
+                    &mut conn, &chat, FOCUS, "r0",
+                )
+                .await
+                .unwrap();
+            }
+            for run in ["r1", "r2"] {
+                let pass = run_pass(&def, &launch, &chat, run, "Thank Ana", &clean_model).await;
+                for id in &pass.ran {
+                    assert!(!id.starts_with("brief"), "{mode}: {:?}", pass.ran);
+                }
+                assert!(pass.ran("once_draft") && pass.ran("once_voice"), "{mode}");
+                assert!(
+                    pass.reply().contains("Dear Ana"),
+                    "{mode}: {}",
+                    pass.reply()
+                );
+                assert!(!pass.reply().contains('{'), "{mode}");
+                for kind in [ArtifactKind::ContentBrief, ArtifactKind::WorkingDraft] {
+                    assert!(artifact(&chat, kind).await.is_none(), "{mode}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// items.id=906, REPORTED AND NOT FIXED: a correction the user makes after seeing
+/// the restated brief does not reach the first draft. The draft row reads
+/// content_brief only, and the opening step does not run again.
+#[tokio::test]
+async fn a_correction_after_the_brief_does_not_reach_the_first_draft() {
+    sandbox(async {
+        let p = pool().await;
+        let (def, launch) = wa_for(&p, "medium", "personal_note").await;
+        let chat = "chat-correct";
+        run_pass(&def, &launch, chat, "r1", "Thank Ana", &clean_model).await;
+        let correction = "User: it was on Saturday, not Friday";
+        let seen = std::cell::RefCell::new(Vec::new());
+        let model = |id: &str, v: &HashMap<String, String>| -> String {
+            if id == "draft" {
+                let template = &def.steps.iter().find(|s| s.action_id == id).unwrap();
+                seen.borrow_mut().push((
+                    template.prompt_template.clone(),
+                    v.get("content_brief").cloned().unwrap_or_default(),
+                ));
+            }
+            clean_model(id, v)
+        };
+        let two = run_pass(&def, &launch, chat, "r2", correction, &model).await;
+        assert!(!two.ran("brief") && two.ran("draft"), "{:?}", two.ran);
+        let seen = seen.borrow();
+        let (template, brief) = &seen[0];
+        assert!(!template.contains("{user_input}"), "{template}");
+        assert!(
+            brief.contains("Friday") && !brief.contains("Saturday"),
+            "{brief}"
+        );
     })
     .await;
 }
@@ -774,6 +917,13 @@ async fn every_model_step_resolves_on_the_shipped_cells_and_parks_without_them()
             .filter(|c| c.task_type != ModelTaskType::QuickResponse)
             .cloned()
             .collect();
+        // items.id=906: without llama3.1:8b the opening step has no model that
+        // reaches its bar.
+        let without_8b: Vec<Candidate> = candidates
+            .iter()
+            .filter(|c| c.model_id != "llama3.1:8b")
+            .cloned()
+            .collect();
         let doc_types: Vec<String> = registry()
             .unwrap()
             .types
@@ -801,6 +951,21 @@ async fn every_model_step_resolves_on_the_shipped_cells_and_parks_without_them()
                         s.action_id,
                         run(&cells)
                     );
+                    if s.action_id == "brief" {
+                        assert_eq!(req.need.task_type, ModelTaskType::StructuredOutput);
+                        let out = pick(&ResolveInput {
+                            requirement: req,
+                            profile: Some(doc.as_str()),
+                            ceiling: ExternalAccess::AnonymousRequired,
+                            min_context_tokens: 0,
+                            candidates: &without_8b,
+                            capabilities: &cells,
+                        });
+                        assert!(
+                            matches!(out, Resolution::TooWeak { .. }),
+                            "{mode} {doc}: {out:?}"
+                        );
+                    }
                     if req.need.task_type == ModelTaskType::QuickResponse {
                         assert!(
                             matches!(run(&without_voice), Resolution::TooWeak { .. }),
@@ -819,27 +984,70 @@ async fn every_model_step_resolves_on_the_shipped_cells_and_parks_without_them()
 #[test]
 fn a_blank_entry_does_not_reject_the_whole_brief() {
     use crate::conductor::store_writer::parse_brief;
-    let b = parse_brief(r#"{"task":"t","recipient":"  ","points":["a","","  "]}"#).unwrap();
+    let b = parse_brief(r#"{"task":"t","recipient":"  ","points":["a","","  ","null"]}"#)
+        .unwrap()
+        .complete()
+        .unwrap();
     assert_eq!(b.recipient, None);
     assert_eq!(b.points, ["a"]);
-    // Nothing left to say, or nothing to say it for, is still refused.
-    assert!(parse_brief(r#"{"task":"t","points":["", " "]}"#).is_none());
-    assert!(parse_brief(r#"{"task":" ","points":["a"]}"#).is_none());
+    // With no purpose the first point is it, with no points the purpose is the one.
+    let complete = |t: &str| parse_brief(t).unwrap().complete();
+    assert_eq!(
+        complete(r#"{"task":" ","points":["a"]}"#).unwrap().task,
+        "a"
+    );
+    assert_eq!(
+        complete(r#"{"task":"t","points":["", " "]}"#)
+            .unwrap()
+            .points,
+        ["t"]
+    );
+    // Neither is still refused.
+    assert!(complete(r#"{"task":"none","recipient":"Ana","points":[]}"#).is_none());
 }
 
 #[test]
 fn a_brief_is_read_out_of_a_fence_and_nothing_else_is_accepted() {
     use crate::conductor::store_writer::parse_brief;
-    let fenced = "```json\n{\"task\": \"A note\", \"recipient\": null, \"points\": [\"one\"]}\n```";
-    assert_eq!(parse_brief(fenced).unwrap().points, ["one"]);
+    let fenced = "```json\n{\"task\": \"A note\", \"recipient\": null, \"points\": [\"one\"], \"missing\": [\"recipient\"], \"proceed\": false}\n```";
+    assert_eq!(
+        parse_brief(fenced).unwrap().complete().unwrap().points,
+        ["one"]
+    );
     for bad in [
         "no object here",
         "} backwards {",
         r#"{"task": "A note", "points": ["one"], "extra": 1}"#,
-        r#"{"task": "", "recipient": null, "points": ["one"]}"#,
-        r#"{"task": "A note", "recipient": null, "points": []}"#,
+        r#"{"task": "A note", "recipient": null}"#,
+        r#"{"task": "A note", "points": "one"}"#,
     ] {
         assert!(parse_brief(bad).is_none(), "{bad}");
+    }
+}
+
+/// items.id=906: code decides what is blank. With no purpose only the purpose is
+/// asked; a recipient counts only for a type that needs one; the model's own
+/// `missing` is not read.
+#[test]
+fn the_question_is_decided_by_code_and_asks_the_purpose_first() {
+    use crate::conductor::store_writer::parse_brief;
+    let ask = |json: &str, doc: &str| parse_brief(json).unwrap().question(Some(doc));
+    let nothing = r#"{"task":"","recipient":null,"points":[],"missing":[]}"#;
+    assert_eq!(ask(nothing, "cover_letter"), Some("need_purpose"));
+    let task_only = r#"{"task":"t","recipient":"null","points":[" "]}"#;
+    assert_eq!(ask(task_only, "cover_letter"), Some("need_both"));
+    assert_eq!(ask(task_only, "essay_section"), Some("need_points"));
+    let no_one = r#"{"task":"t","recipient":"None","points":["a"],"missing":["points"]}"#;
+    for doc in [
+        "rma_letter",
+        "complaint_email",
+        "cover_letter",
+        "personal_note",
+    ] {
+        assert_eq!(ask(no_one, doc), Some("need_recipient"), "{doc}");
+    }
+    for doc in ["creative_story", "essay_section"] {
+        assert_eq!(ask(no_one, doc), None, "{doc}");
     }
 }
 
@@ -872,6 +1080,8 @@ async fn an_append_with_no_section_due_writes_nothing() {
             user_id: USER,
             data_key: None,
             turn_text: None,
+            document_type: None,
+            go_ahead: false,
         };
         // No brief at all.
         let done = run_store_op(
