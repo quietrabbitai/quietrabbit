@@ -11,6 +11,7 @@ import type { MessageInfo } from '../bindings.ts'
 import {
   DEV_SIMULATE_PARKED_RUN_KEY,
   devSimulatedParkedRun,
+  installAnswerReview,
   RESUME_MS,
   SimulatedParkedRun,
 } from './devSimulatedParkedRun.ts'
@@ -73,6 +74,20 @@ import {
   now = RESUME_MS
   assert.equal(sim.status('a'), null)
   assert.equal(sim.messages([row('a', 'second')])[0].content, 'second')
+}
+
+// "Answering the review" from the console resumes the waiting run and announces it.
+{
+  const sim = new SimulatedParkedRun('step_review.required', () => 0)
+  const announced: string[] = []
+  const target: { qrDevAnswerReview?: () => string } = {}
+  installAnswerReview(sim, (id) => announced.push(id), target)
+  assert.equal(target.qrDevAnswerReview?.(), 'no parked run')
+  sim.messages([{ id: 'a', sender: 'assistant', focus_run_id: 'a', content: 'x', is_error: false } as MessageInfo])
+  assert.equal(target.qrDevAnswerReview?.(), 'resumed')
+  assert.equal(sim.status('a'), 'running')
+  assert.equal(target.qrDevAnswerReview?.(), 'no parked run')
+  assert.deepEqual(announced, ['a'])
 }
 
 console.log('devSimulatedParkedRun.test.ts: ok')

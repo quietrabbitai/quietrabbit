@@ -5,7 +5,7 @@ import type { MessageInfo, RunParkView, RunPlanView } from '../bindings.ts'
 import { isFreshReply, type ResumeBaseline } from '../chat/finalFailure.ts'
 import type { ReadToken } from '../lib/reads.ts'
 import { planCards } from './planCards.ts'
-import { isStopCodeReply } from './planStops.ts'
+import { isStopCodeReply, stopCodeReplyText } from './planStops.ts'
 import type { PlanResult } from './runPlanFlow.ts'
 
 /** The newest runs of a chat that are looked at. */
@@ -119,4 +119,69 @@ export function isNewReply(
 ): boolean {
   if (baseline !== null && baseline.runId === runId && isStopCodeReply(row)) return false
   return isFreshReply(row.content, runId, baseline)
+}
+
+// A parked run resumed from outside the pane (items.id=1068 U3): the outbound review's
+// dialog calls resume_run itself, so the pane has to notice and follow the run.
+
+const ACTIVE = ['running', 'initializing']
+
+type ChatRow = Pick<MessageInfo, 'sender' | 'context_key' | 'focus_run_id' | 'content' | 'is_error'>
+
+/** The run's reply row in this chat, or undefined. */
+export function replyRow<T extends ChatRow>(rows: T[], runId: string, contextKey: string): T | undefined {
+  return [...rows]
+    .reverse()
+    .find((m) => m.sender === 'assistant' && m.focus_run_id === runId && m.context_key === contextKey)
+}
+
+/** Whether a status event says a parked run of THIS chat started again. `seenParked` is
+ *  for the park whose code the pane's copy of the row does not hold yet. */
+export function startedAgain(
+  status: string,
+  runId: string,
+  rows: ChatRow[],
+  contextKey: string,
+  seenParked: boolean,
+): boolean {
+  if (status !== 'running') return false
+  const row = replyRow(rows, runId, contextKey)
+  return row !== undefined && (seenParked || isStopCodeReply(row))
+}
+
+/** What to do about a run that started again, once the pane is idle, from the row and
+ *  status read at that moment: nothing (its reply is there, it parked again, or it was
+ *  cancelled), or follow it, `staleContent` being what the row holds meanwhile. */
+export function followPlan(row: ChatRow | undefined, status: string | null): { staleContent: string } | null {
+  if (!row) return null
+  if (row.content !== '' && !isStopCodeReply(row)) return null
+  if (status === 'awaiting_user' || status === 'cancelled') return null
+  return { staleContent: row.content }
+}
+
+/** The runs of this chat whose reply row holds a park code. */
+export function codeRowRunIds(messages: MessageInfo[], contextKey: string): string[] {
+  const ids = messages
+    .filter((m) => m.context_key === contextKey && m.focus_run_id && isStopCodeReply(m))
+    .map((m) => m.focus_run_id as string)
+  return [...new Set(ids)]
+}
+
+export function isActiveStatus(status: string | undefined): boolean {
+  return status !== undefined && ACTIVE.includes(status)
+}
+
+/** How a park-code row reads. "Didn't finish" only for a run known not to be working and
+ *  not waiting for its review; until its status is known the row is blank. */
+export function codeRowText(
+  m: { sender: string; is_error: boolean; content: string; focus_run_id: string | null },
+  noticedRunId: string | null,
+  status: string | undefined,
+  working: boolean,
+): 'blank' | 'didNotFinish' | null {
+  const text = stopCodeReplyText(m, noticedRunId)
+  if (text !== 'didNotFinish') return text
+  if (working || status === undefined || isActiveStatus(status)) return 'blank'
+  if (m.content === 'step_review.required' && status === 'awaiting_user') return 'blank'
+  return 'didNotFinish'
 }

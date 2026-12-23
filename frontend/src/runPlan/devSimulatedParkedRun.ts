@@ -70,12 +70,36 @@ export class SimulatedParkedRun {
     return { run_id: runId, action_id: 'draft', code: this.code, params_json: '{}' }
   }
 
+  /** The faked run that is waiting, for the hand check's "resumed from elsewhere". */
+  waiting(): string | null {
+    return [...this.parked].reverse().find((id) => this.status(id) === 'awaiting_user') ?? null
+  }
+
   /** Takes the resume of a faked run; false when the run is not one. */
   resume(runId: string): boolean {
     if (!this.holds(runId)) return false
     this.resumedAt.set(runId, this.now())
     return true
   }
+}
+
+/** The console call that stands for answering the review dialog: it resumes the faked
+ *  run outside the pane and announces it, as the backend does. */
+export const DEV_ANSWER_REVIEW = 'qrDevAnswerReview'
+
+export function installAnswerReview(
+  sim: SimulatedParkedRun,
+  announce: (runId: string) => void,
+  target: object = globalThis,
+): void {
+  Object.assign(target, {
+    [DEV_ANSWER_REVIEW]: () => {
+      const runId = sim.waiting()
+      if (runId === null || !sim.resume(runId)) return 'no parked run'
+      announce(runId)
+      return 'resumed'
+    },
+  })
 }
 
 let instance: SimulatedParkedRun | null = null

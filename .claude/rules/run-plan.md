@@ -191,6 +191,15 @@ generic Focus screen (items.id=902), a revoke control, a view of an existing app
   reply. Dev switch: localStorage qr.devSimulateParkedRun = a park code
   (devSimulatedParkedRun.ts). Not covered: purge_device cancels parked runs with no event, so an
   open pane can keep a stale notice.
+- A PARKED RUN RESUMED OUTSIDE THE PANE (items.id=1068 U3). The review dialog (StepReviewHost)
+  calls resume_run itself. On a "running" status for a parked run of this chat (parkedRun.ts
+  startedAgain), or on opening a chat whose code row's run is already working, the pane follows it
+  once idle: it reads row and status (followPlan) and attaches through followRun, the same code as
+  its own resume, which also reads the row once on attaching. A code row reads "That reply didn't
+  finish." only for a run known not to be working and not waiting for its review (codeRowText);
+  until the status is known it is blank. cancel_run emits no event, so a declined review is told
+  to the pane by stepReview/declined.ts. Hand check: with the switch on step_review.required,
+  call qrDevAnswerReview() in the console.
 - PENDING POINTERS:
   - items.id=888: BUILT (see "Resume state, archive hook and store sweeps").
   - items.id=904: BUILT (see "The chooser screen"). items.id=902 (the generic Focus screen) still

@@ -2,15 +2,21 @@
 // command or, in a dev build with the simulation switch on, by the in-memory fake
 // (devSimulatedParkedRun.ts). The `import.meta.env.DEV` literal lets a production bundle
 // drop the fake entirely.
+import { emit } from '@tauri-apps/api/event'
 import { commands } from '../bindings'
-import { devSimulatedParkedRun } from './devSimulatedParkedRun'
+import { devSimulatedParkedRun, installAnswerReview } from './devSimulatedParkedRun'
 import type { ParkReads } from './parkedRun'
 
 export function listMessages(personaId: string, contextKey: string): ReturnType<typeof commands.listMessages> {
   const listed = commands.listMessages(personaId, contextKey)
   if (import.meta.env.DEV) {
     const sim = devSimulatedParkedRun()
-    if (sim) return listed.then((r) => (r.status === 'ok' ? { ...r, data: sim.messages(r.data) } : r))
+    if (sim) {
+      installAnswerReview(sim, (runId) => {
+        void emit('run-status-update', { focus_run_id: runId, status: 'running', step_display_name: null })
+      })
+      return listed.then((r) => (r.status === 'ok' ? { ...r, data: sim.messages(r.data) } : r))
+    }
   }
   return listed
 }
