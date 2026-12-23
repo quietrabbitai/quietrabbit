@@ -74,6 +74,7 @@ mod tech_support_draft;
 pub mod tier_manifest;
 pub mod tokens;
 pub mod types;
+pub mod web_search;
 pub mod visibility;
 #[cfg(test)]
 mod writing_assistant_tests;
