@@ -44,6 +44,7 @@ use crate::ollama_sidecar::Listener;
 const PROC_PIDFDSOCKETINFO: i32 = 3;
 const SOCKINFO_TCP: i32 = 2;
 const TSI_S_LISTEN: i32 = 1;
+const TSI_S_ESTABLISHED: i32 = 4;
 const INI_IPV4: u8 = 0x1;
 
 #[repr(C)]
@@ -169,7 +170,9 @@ const _: () = {
     assert!(offset_of!(SocketInfo, soi_so) == 136);
     assert!(offset_of!(SocketInfo, soi_kind) == 232);
     assert!(offset_of!(SocketInfo, soi_proto) == 240);
+    assert!(offset_of!(InSockInfo, insi_fport) == 0);
     assert!(offset_of!(InSockInfo, insi_lport) == 4);
+    assert!(offset_of!(InSockInfo, insi_faddr) == 32);
     assert!(offset_of!(InSockInfo, insi_vflag) == 24);
     assert!(offset_of!(InSockInfo, insi_laddr) == 48);
     assert!(offset_of!(TcpSockInfo, tcpsi_state) == 80);
@@ -237,6 +240,22 @@ fn listening_on(info: &SocketInfo, pid: u32, port: u16) -> Option<Listening> {
         socket: info.soi_so,
         loopback_v4: inet.insi_vflag == INI_IPV4 && address == [127, 0, 0, 1],
     })
+}
+
+/// Whether a socket record is the server end of one IPv4 loopback connection:
+/// established, local `127.0.0.1:server_port`, peer `127.0.0.1:client_port`
+/// (items.id=1075).
+fn server_end_of(info: &SocketInfo, server_port: u16, client_port: u16) -> bool {
+    if info.soi_kind != SOCKINFO_TCP || info.soi_proto.tcp.tcpsi_state != TSI_S_ESTABLISHED {
+        return false;
+    }
+    let inet = &info.soi_proto.tcp.tcpsi_ini;
+    let loopback = [127, 0, 0, 1];
+    inet.insi_vflag == INI_IPV4
+        && u16::from_be(inet.insi_lport as u16) == server_port
+        && u16::from_be(inet.insi_fport as u16) == client_port
+        && inet.insi_laddr[3].to_ne_bytes() == loopback
+        && inet.insi_faddr[3].to_ne_bytes() == loopback
 }
 
 /// What `proc_pidfdinfo` gave back.
@@ -322,20 +341,15 @@ fn scan(port: u16, child: u32) -> Option<Vec<Listening>> {
     Some(found)
 }
 
-/// Adds the listeners on `port` that `pid` holds. `None` makes the whole scan
-/// unknown; with `required` not set, a process that cannot be read adds nothing.
+/// The descriptors `c_pid` holds. `Ok(None)` if the list never fits.
 #[cfg(target_os = "macos")]
-fn add_listeners(pid: u32, port: u16, required: bool, found: &mut Vec<Listening>) -> Option<()> {
-    let skipped = if required { None } else { Some(()) };
-    let Ok(c_pid) = libc::c_int::try_from(pid) else {
-        return skipped;
-    };
+fn descriptor_list(c_pid: libc::c_int) -> io::Result<Option<Vec<libc::proc_fdinfo>>> {
     let empty = libc::proc_fdinfo {
         proc_fd: 0,
         proc_fdtype: 0,
     };
     let entry = size_of::<libc::proc_fdinfo>();
-    let descriptors = read_whole(empty, 256, |buffer| {
+    read_whole(empty, 256, |buffer| {
         let bytes = i32::try_from(std::mem::size_of_val(buffer)).unwrap_or(i32::MAX);
         // SAFETY: the buffer is `bytes` long; the call returns bytes written.
         let written = unsafe {
@@ -352,8 +366,66 @@ fn add_listeners(pid: u32, port: u16, required: bool, found: &mut Vec<Listening>
             .filter(|&n| n > 0)
             .map(|n| n / entry)
             .ok_or_else(io::Error::last_os_error)
-    });
-    let descriptors = match descriptors {
+    })
+}
+
+/// One socket descriptor's record: what the call wrote, its `errno`, and the
+/// record itself.
+#[cfg(target_os = "macos")]
+fn socket_record(c_pid: libc::c_int, fd: i32) -> (i32, Option<i32>, SocketFdInfo) {
+    // SAFETY: plain integers and byte arrays; all zeroes is a valid value.
+    let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
+    let bytes = size_of::<SocketFdInfo>() as libc::c_int;
+    // SAFETY: `info` is `bytes` long.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            c_pid,
+            fd,
+            PROC_PIDFDSOCKETINFO,
+            std::ptr::addr_of_mut!(info).cast(),
+            bytes,
+        )
+    };
+    (written, io::Error::last_os_error().raw_os_error(), info)
+}
+
+/// Whether `child` holds the server end of this loopback connection
+/// (items.id=1075). Finding it is the whole proof, so a descriptor that closed
+/// mid-scan is passed over, unlike in [`scan`]. Anything else is `Unknown`:
+/// only the child is read, so a holder elsewhere is not named.
+#[cfg(target_os = "macos")]
+pub(crate) fn connection_owner(server_port: u16, client_port: u16, child: u32) -> Listener {
+    let Ok(c_pid) = libc::c_int::try_from(child) else {
+        return Listener::Unknown;
+    };
+    let Ok(Some(descriptors)) = descriptor_list(c_pid) else {
+        return Listener::Unknown;
+    };
+    for fd in descriptors {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        let (written, errno, info) = socket_record(c_pid, fd.proc_fd);
+        match record(written, errno) {
+            Record::Whole if server_end_of(&info.psi, server_port, client_port) => {
+                return Listener::Child;
+            }
+            Record::Whole | Record::Unreadable => {}
+            Record::Wrong => return Listener::Unknown,
+        }
+    }
+    Listener::Unknown
+}
+
+/// Adds the listeners on `port` that `pid` holds. `None` makes the whole scan
+/// unknown; with `required` not set, a process that cannot be read adds nothing.
+#[cfg(target_os = "macos")]
+fn add_listeners(pid: u32, port: u16, required: bool, found: &mut Vec<Listening>) -> Option<()> {
+    let skipped = if required { None } else { Some(()) };
+    let Ok(c_pid) = libc::c_int::try_from(pid) else {
+        return skipped;
+    };
+    let descriptors = match descriptor_list(c_pid) {
         Ok(Some(list)) => list,
         // Cut short: never skipped.
         Ok(None) => return None,
@@ -364,20 +436,7 @@ fn add_listeners(pid: u32, port: u16, required: bool, found: &mut Vec<Listening>
         if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
             continue;
         }
-        // SAFETY: plain integers and byte arrays; all zeroes is a valid value.
-        let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
-        let bytes = size_of::<SocketFdInfo>() as libc::c_int;
-        // SAFETY: `info` is `bytes` long.
-        let written = unsafe {
-            libc::proc_pidfdinfo(
-                c_pid,
-                fd.proc_fd,
-                PROC_PIDFDSOCKETINFO,
-                std::ptr::addr_of_mut!(info).cast(),
-                bytes,
-            )
-        };
-        let errno = io::Error::last_os_error().raw_os_error();
+        let (written, errno, info) = socket_record(c_pid, fd.proc_fd);
         match record(written, errno) {
             Record::Whole => found.extend(listening_on(&info.psi, pid, port)),
             Record::Unreadable if !required => {}
@@ -456,6 +515,22 @@ mod tests {
         // A whole scan is not asked again for a better answer.
         let nothing = Some(Vec::new());
         assert_eq!(over(&[nothing, exact]), (Listener::Unknown, 1));
+    }
+
+    #[test]
+    fn only_the_server_end_of_this_very_connection_matches() {
+        let mut good = listener_record(21434, [127, 0, 0, 1], INI_IPV4);
+        good.psi.soi_proto.tcp.tcpsi_state = TSI_S_ESTABLISHED;
+        let inet = &mut good.psi.soi_proto.tcp.tcpsi_ini;
+        inet.insi_fport = i32::from(50000u16.to_be());
+        inet.insi_faddr[3] = u32::from_ne_bytes([127, 0, 0, 1]);
+        assert!(server_end_of(&good.psi, 21434, 50000));
+        assert!(!server_end_of(&good.psi, 21434, 50001));
+        assert!(!server_end_of(&good.psi, 21435, 50000));
+        // The client's own end of the same connection.
+        assert!(!server_end_of(&good.psi, 50000, 21434));
+        good.psi.soi_proto.tcp.tcpsi_state = TSI_S_LISTEN;
+        assert!(!server_end_of(&good.psi, 21434, 50000));
     }
 
     fn listener_record(port: u16, address: [u8; 4], vflag: u8) -> SocketFdInfo {

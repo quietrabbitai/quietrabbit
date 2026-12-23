@@ -40,7 +40,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -379,9 +380,9 @@ pub fn recorded_groups_for_test() -> Vec<(u32, u32)> {
 // Who holds a port (PROC-6)
 // ---------------------------------------------------------------------------
 
-/// The owner-pid table of TCP listeners for one address family, as the bytes
+/// The owner-pid table of `class` for one address family, as the bytes
 /// Windows filled (a u32 buffer: the rows are all u32 aligned).
-fn listener_table(family: u16) -> Option<Vec<u32>> {
+fn owner_table(family: u16, class: TCP_TABLE_CLASS) -> Option<Vec<u32>> {
     let mut bytes = 16 * 1024u32;
     // The table can grow between the size answer and the next call.
     for _ in 0..5 {
@@ -393,7 +394,7 @@ fn listener_table(family: u16) -> Option<Vec<u32>> {
                 &mut bytes,
                 0,
                 u32::from(family),
-                TCP_TABLE_OWNER_PID_LISTENER,
+                class,
                 0,
             )
         };
@@ -414,8 +415,8 @@ fn row_port(local_port: u32) -> u16 {
 /// The processes listening on `port`, on any address, IPv4 and IPv6 (a
 /// wildcard listener also takes 127.0.0.1). `None` if Windows did not answer.
 pub(crate) fn listening_pids(port: u16) -> Option<Vec<u32>> {
-    let v4 = listener_table(AF_INET)?;
-    let v6 = listener_table(AF_INET6)?;
+    let v4 = owner_table(AF_INET, TCP_TABLE_OWNER_PID_LISTENER)?;
+    let v6 = owner_table(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER)?;
     let mut pids = Vec::new();
     let table = v4.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
     // SAFETY: Windows filled the header and `dwNumEntries` rows after it.
@@ -444,6 +445,33 @@ pub(crate) fn listening_pids(port: u16) -> Option<Vec<u32>> {
             .map(|row| row.dwOwningPid),
     );
     Some(pids)
+}
+
+/// The owner of the server end of one IPv4 loopback connection: the socket
+/// whose local side is `127.0.0.1:server_port` and whose peer is
+/// `127.0.0.1:client_port`, established (items.id=1075). `None` if Windows did
+/// not answer or holds no such connection.
+pub(crate) fn connection_pid(server_port: u16, client_port: u16) -> Option<u32> {
+    let table = owner_table(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+    let table = table.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+    // SAFETY: Windows filled the header and `dwNumEntries` rows after it.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).table).cast::<MIB_TCPROW_OWNER_PID>(),
+            (*table).dwNumEntries as usize,
+        )
+    };
+    // Addresses are in network byte order, as their bytes lie in memory.
+    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+    rows.iter()
+        .find(|row| {
+            row.dwState == MIB_TCP_STATE_ESTAB as u32
+                && row.dwLocalAddr == loopback
+                && row.dwRemoteAddr == loopback
+                && row_port(row.dwLocalPort) == server_port
+                && row_port(row.dwRemotePort) == client_port
+        })
+        .map(|row| row.dwOwningPid)
 }
 
 /// The Windows behaviour, run on Windows only. A "child" here is this test

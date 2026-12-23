@@ -88,8 +88,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::atomic::AtomicU16;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+// Unit 3 (items.id=1075) calls it.
+#[allow(dead_code)]
+mod conn_proof;
 
 use crate::ollama_ownership;
 use crate::ollama_spawn_thread::{self, SpawnedChild};
@@ -109,15 +113,17 @@ pub const PORT_CANDIDATES: [u16; 10] = [
     21434, 21435, 21436, 21437, 21438, 21439, 21440, 21441, 21442, 21443,
 ];
 
-/// The sidecar's port and whether it is trusted, in ONE atomic so a reader
-/// can never see trust from one moment and a port from another (NET-7).
-/// Low 16 bits: the port the sidecar that came up is bound to, 0 until one
-/// has. [`TRUSTED_BIT`]: QR's own sidecar is confirmed running on that port.
+/// The sidecar's port, pid and whether it is trusted, in ONE atomic so a
+/// reader can never see trust from one moment and a port or a process from
+/// another (NET-7, items.id=1075). Low 16 bits: the port the sidecar that came
+/// up is bound to, 0 until one has. [`TRUSTED_BIT`]: QR's own sidecar is
+/// confirmed running on that port. From [`PID_SHIFT`] up: its pid.
 /// Written only by [`publish_ready`] and [`withdraw_trust`] (and the
 /// test-only trust override).
-static SIDECAR_STATE: AtomicU32 = AtomicU32::new(0);
-const TRUSTED_BIT: u32 = 1 << 16;
-const PORT_MASK: u32 = 0xFFFF;
+static SIDECAR_STATE: AtomicU64 = AtomicU64::new(0);
+const TRUSTED_BIT: u64 = 1 << 16;
+const PORT_MASK: u64 = 0xFFFF;
+const PID_SHIFT: u32 = 32;
 
 /// The port `OllamaClient` must contact: the one QR's own sidecar is bound
 /// to. The client takes its port from here and never names a literal.
@@ -128,7 +134,7 @@ pub fn port() -> u16 {
     port_from(SIDECAR_STATE.load(Ordering::Acquire))
 }
 
-fn port_from(state: u32) -> u16 {
+fn port_from(state: u64) -> u16 {
     #[cfg(test)]
     {
         let forced = TEST_PORT_OVERRIDE.load(Ordering::Relaxed);
@@ -145,8 +151,14 @@ fn port_from(state: u32) -> u16 {
 /// The port to contact if, and only if, QR's own sidecar is trusted right
 /// now, from a single read of the shared state (NET-7).
 pub fn trusted_port() -> Option<u16> {
+    trusted_target().map(|(port, _)| port)
+}
+
+/// [`trusted_port`] and the sidecar's pid, from the same single read: what a
+/// new connection is checked against before it is written to (`conn_proof`).
+fn trusted_target() -> Option<(u16, u32)> {
     let state = SIDECAR_STATE.load(Ordering::Acquire);
-    (state & TRUSTED_BIT != 0).then(|| port_from(state))
+    (state & TRUSTED_BIT != 0).then(|| (port_from(state), (state >> PID_SHIFT) as u32))
 }
 
 /// 0 = no override. Test-only seam so a mock listener on an ephemeral port
@@ -296,12 +308,13 @@ pub fn is_trusted() -> bool {
     SIDECAR_STATE.load(Ordering::Acquire) & TRUSTED_BIT != 0
 }
 
-/// The port and the trust flag in one store.
-fn publish_ready(port: u16) {
-    SIDECAR_STATE.store(TRUSTED_BIT | u32::from(port), Ordering::Release);
+/// The port, the pid and the trust flag in one store.
+fn publish_ready(port: u16, pid: u32) {
+    let state = u64::from(pid) << PID_SHIFT | TRUSTED_BIT | u64::from(port);
+    SIDECAR_STATE.store(state, Ordering::Release);
 }
 
-/// Trust and the port cleared in one store.
+/// Trust, the port and the pid cleared in one store.
 fn withdraw_trust() {
     SIDECAR_STATE.store(0, Ordering::Release);
 }
@@ -317,10 +330,20 @@ fn withdraw_trust() {
 #[cfg(test)]
 pub fn force_trust_for_test(value: bool) {
     if value {
-        SIDECAR_STATE.fetch_or(TRUSTED_BIT, Ordering::AcqRel);
+        // The mock listeners these tests aim at are in this process.
+        force_sidecar_pid_for_test(std::process::id());
     } else {
         SIDECAR_STATE.fetch_and(!TRUSTED_BIT, Ordering::AcqRel);
     }
+}
+
+/// Test-only: trusted, with `pid` as the sidecar's process. As
+/// [`force_trust_for_test`].
+#[cfg(test)]
+pub(crate) fn force_sidecar_pid_for_test(pid: u32) {
+    let port_only = SIDECAR_STATE.load(Ordering::Acquire) & PORT_MASK;
+    let state = u64::from(pid) << PID_SHIFT | TRUSTED_BIT | port_only;
+    SIDECAR_STATE.store(state, Ordering::Release);
 }
 
 /// Lifecycle manager for the bundled Ollama sidecar.
@@ -454,7 +477,8 @@ impl OllamaSidecar {
         let source = match started {
             Ok(port) => {
                 log::info!("ollama_sidecar: sidecar ready at 127.0.0.1:{port}");
-                publish_ready(port);
+                // A start that came up holds its child; 0 matches no process.
+                publish_ready(port, self.child.as_ref().map_or(0, |child| child.pid));
                 OllamaSource::Sidecar
             }
             Err(StartFailure::PortsExhausted { tried }) => {
@@ -1362,7 +1386,7 @@ mod tests {
         assert!(!is_trusted());
         assert_eq!(port(), PORT_CANDIDATES[0], "no sidecar yet: preferred port");
 
-        publish_ready(PORT_CANDIDATES[3]);
+        publish_ready(PORT_CANDIDATES[3], std::process::id());
         assert!(is_trusted());
         assert_eq!(port(), PORT_CANDIDATES[3]);
 
@@ -1386,7 +1410,7 @@ mod tests {
             let stop = stop.clone();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    publish_ready(target);
+                    publish_ready(target, std::process::id());
                     withdraw_trust();
                 }
             })
@@ -1520,7 +1544,7 @@ mod tests {
         let _kill = KillGroupOnDrop(spawned.group);
         let mut sidecar = OllamaSidecar::with_ports(vec![]);
         sidecar.child = Some(spawned);
-        publish_ready(free_port());
+        publish_ready(free_port(), std::process::id());
 
         assert!(
             sidecar.liveness_tick().await,
@@ -1547,7 +1571,7 @@ mod tests {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let _withdraw = WithdrawOnDrop;
         let mut sidecar = OllamaSidecar::new();
-        publish_ready(free_port());
+        publish_ready(free_port(), std::process::id());
 
         assert!(!sidecar.liveness_tick().await);
         assert!(!is_trusted());
@@ -1581,7 +1605,7 @@ mod tests {
 
         let mut sidecar = OllamaSidecar::with_ports(vec![]);
         sidecar.child = Some(serve);
-        publish_ready(free_port());
+        publish_ready(free_port(), std::process::id());
         assert!(sidecar.liveness_tick().await);
         assert!(!is_effectively_dead(runner.id()));
 
