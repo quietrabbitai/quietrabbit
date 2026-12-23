@@ -12,6 +12,7 @@ paths:
   - "src-tauri/src/persistence/document_session_store.rs"
   - "src-tauri/src/commands/document_session.rs"
   - "src-tauri/src/commands/document_raise.rs"
+  - "src-tauri/src/conductor/library_sources.rs"
 ---
 
 ## Writing Assistant (items.id=903, decisions.id=941 point 1, 942, 944, 947, 963)
@@ -84,6 +85,14 @@ one-document raise are built, audited and read, but can send nothing out until 9
   approves no hosted or metered step: the run plan, spend gate, resolver and outbound review do not
   name it (scan). Wording (document.raise_error.*) is placeholder for Chat-BRAND; no screen
   (items.id=912).
+- LIBRARY SOURCES (items.id=906, conductor/library_sources.rs): set_document_sources and
+  get_document_sources store up to five output ids per chat plus the highest sensitivity of any
+  source ever chosen there; no text. A source is an undeleted output of this Persona, not a
+  protected Focus's, with outputs.content (the encrypted blob is never read). Refused once the chat
+  has a brief or a draft, or is one-time. The record is a pass_artifact_store::RecordKind, not an
+  ArtifactKind (no bound name, no Focus row writes it). It outlives the 30-day sweep and chat
+  archive (archive drops the ids, the level stays). NOTHING READS IT IN A PASS YET: the source text
+  and the level as a floor are not built.
 - NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), multi-round
   elicitation and brief adjustment (items.id=906), a refine step (nothing consumes voice guidance),
   sender details and writer background (B7a), the screens (items.id=902, 912), a full executor run
