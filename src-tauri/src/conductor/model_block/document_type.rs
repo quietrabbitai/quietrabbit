@@ -340,6 +340,19 @@ pub struct ElicitPhrases {
     pub request_label: String,
 }
 
+/// items.id=906: the lines around the chosen Library sources in a prompt
+/// (conductor::library_sources).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePhrases {
+    pub heading: String,
+    /// Holds %n% and %title%.
+    pub item: String,
+    pub cut: String,
+    pub unavailable: String,
+    pub left_out: String,
+}
+
 /// The labels a structured brief is rendered with (brief.rs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -357,6 +370,7 @@ pub struct Phrases {
     pub revise: RevisePhrases,
     pub brief: BriefPhrases,
     pub elicit: ElicitPhrases,
+    pub sources: SourcePhrases,
 }
 
 impl DraftPhrases {

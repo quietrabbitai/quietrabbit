@@ -3,6 +3,8 @@ paths:
   - "src-tauri/focus_specs/writing-assistant.json"
   - "src-tauri/schema/shared_048.sql"
   - "src-tauri/schema/outputs_020.sql"
+  - "src-tauri/schema/shared_056.sql"
+  - "src-tauri/src/conductor/seeding.rs"
   - "app/core_artifacts/focuses/writing-assistant.focus"
   - "src-tauri/src/conductor/sections.rs"
   - "src-tauri/src/conductor/check_block.rs"
@@ -91,8 +93,15 @@ one-document raise are built, audited and read, but can send nothing out until 9
   protected Focus's, with outputs.content (the encrypted blob is never read). Refused once the chat
   has a brief or a draft, or is one-time. The record is a pass_artifact_store::RecordKind, not an
   ArtifactKind (no bound name, no Focus row writes it). It outlives the 30-day sweep and chat
-  archive (archive drops the ids, the level stays). NOTHING READS IT IN A PASS YET: the source text
-  and the level as a floor are not built.
+  archive (archive drops the ids, the level stays).
+- SOURCES IN A PASS: seed_pass re-reads each chosen document (deleted or protected: left out and said
+  so) and seeds the derived name library_sources_text (at most 6000 bytes, split evenly), read by the
+  brief and quick_draft rows. RAW_SOURCE_NAMES_NEVER_EXTERNAL refuses it, and anything derived from
+  it, in an external step or a hand-off starter. SIZE: the executor cuts the block so that prompt
+  bytes plus num_predict plus 128 fit the chosen model's window (one byte counted as one token, since
+  bytes/4 undercounts digits by nearly half). FLOOR: the chat's stored level caps the run at
+  local_only from medical up (only the one-document raise lifts it) and every output is saved at
+  least at that level, though the source is later gone.
 - NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), multi-round
   elicitation and brief adjustment (items.id=906), a refine step (nothing consumes voice guidance),
   sender details and writer background (B7a), the screens (items.id=902, 912), a full executor run

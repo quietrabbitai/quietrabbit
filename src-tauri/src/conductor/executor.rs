@@ -911,6 +911,25 @@ impl StepExecutor {
             },
         };
 
+        // items.id=906: a prompt carrying Library text is cut to fit the chosen
+        // model's window, one byte counted as one token (PassSources::fitting).
+        let prompt = match ctx
+            .store_tokens
+            .seeds
+            .get(crate::conductor::bound_spec::LIBRARY_SOURCES_TEXT)
+        {
+            Some(sources) => ctx.store_tokens.library.fitting(
+                prompt,
+                sources,
+                effective_ctx,
+                options_raw
+                    .get("num_predict")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1024),
+            ),
+            None => prompt,
+        };
+
         let mut ctx_status = check_context_window(&prompt, &ctx.step.task_type, effective_ctx);
 
         // items.id=896: a resolved step that does not fit its model's window may
@@ -4971,6 +4990,7 @@ mod tests {
         let vars: Vec<Option<String>> = steps.iter().map(|s| s.output_var.clone()).collect();
         let (restricted, user_input_backed) = crate::conductor::seeding::store_state(steps, &vars);
         crate::conductor::taint::StoreTokens {
+            library: Default::default(),
             seeds: Default::default(),
             restricted,
             user_input_backed,

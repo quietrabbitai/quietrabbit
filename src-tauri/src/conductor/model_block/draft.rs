@@ -40,6 +40,10 @@ pub struct DraftSpec {
     /// The declared input holding the personal background. Required exactly when
     /// the document type declares context fields.
     pub context_var: Option<String>,
+    /// items.id=906: the declared input holding the chosen Library sources
+    /// (library_sources_text), appended after the rest; empty when none are chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources_var: Option<String>,
 }
 
 pub(crate) fn parse(value: &Value, external_allowed: bool) -> Result<ParsedModelBlock, String> {
@@ -48,6 +52,7 @@ pub(crate) fn parse(value: &Value, external_allowed: bool) -> Result<ParsedModel
     for (what, v) in [
         ("sender_var", &spec.sender_var),
         ("context_var", &spec.context_var),
+        ("sources_var", &spec.sources_var),
     ] {
         if let Some(v) = v {
             check_var("cb-12", what, v)?;
@@ -129,6 +134,9 @@ pub(crate) fn expand(
     }
     if let Some(v) = &spec.context_var {
         lines.extend([String::new(), p.context_label.clone(), format!("{{{v}}}")]);
+    }
+    if let Some(v) = &spec.sources_var {
+        lines.extend([String::new(), format!("{{{v}}}")]);
     }
 
     finish(

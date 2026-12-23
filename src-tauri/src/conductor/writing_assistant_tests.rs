@@ -177,6 +177,7 @@ async fn run_pass_with(
         &def.steps,
         &row_vars,
         launch,
+        &pool().await,
     )
     .await
     .expect("seeding");

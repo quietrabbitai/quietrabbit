@@ -46,6 +46,13 @@
       "only_supplied": "Use only what the request says. Do not add any fact, number, name, place or date, and do not write a placeholder.",
       "output_only": "Output only the JSON object, with no opening or closing remarks and no code fence.",
       "request_label": "The request:"
+    },
+    "sources": {
+      "heading": "Source documents the user chose:",
+      "item": "Source %n%: %title%",
+      "cut": "(Only the first part of this document was used.)",
+      "unavailable": "One chosen document is no longer available and was left out.",
+      "left_out": "The chosen source documents did not fit and were left out."
     }
   },
   "check": {

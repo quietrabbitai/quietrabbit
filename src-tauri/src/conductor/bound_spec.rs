@@ -158,6 +158,11 @@ pub const NEXT_SECTION: &str = "next_section";
 pub const SECTION_HEADING: &str = "section_heading";
 pub const SECTIONS_STATE: &str = "sections_state";
 
+/// items.id=906: the Library documents chosen for this chat, as one block of text
+/// (conductor::library_sources), empty when none. Raw document text: a LOCAL step
+/// reads it, never an external step or a hand-off starter.
+pub const LIBRARY_SOURCES_TEXT: &str = "library_sources_text";
+
 /// items.id=387: the two session names of a manual hand-off. handoff_pending holds
 /// the opaque id of a hand-off whose starter was rendered and whose reply has not
 /// come back (`h_` and 12 lowercase hex characters). handoff_received holds the H-
@@ -201,6 +206,7 @@ pub const NAMES: &[&str] = &[
     NEXT_SECTION,
     SECTION_HEADING,
     SECTIONS_STATE,
+    LIBRARY_SOURCES_TEXT,
     CONTENT_BRIEF,
     VOICE_GUIDANCE,
     VALIDATION_REPORT,
@@ -302,6 +308,13 @@ pub const SPECS: &[BoundSpec] = &[
         presence: Presence::Always,
         literals: Literals::Closed(crate::conductor::sections::SECTIONS_STATE_VALUES),
         validate: valid_sections_state,
+    },
+    BoundSpec {
+        name: LIBRARY_SOURCES_TEXT,
+        source: Source::Derived,
+        presence: Presence::Always,
+        literals: Literals::Authored,
+        validate: valid_text,
     },
     // items.id=895: the artifacts. Optional (absent until written, so a guard on
     // a name is false and its token renders as nothing) and Authored (open text).

@@ -502,3 +502,37 @@ async fn the_source_level_survives_the_sweep_and_the_archive_hook() {
     assert!(r.output_ids.is_empty(), "the ids go with the chat");
     assert_eq!(r.severity, 4);
 }
+
+/// A source deleted or protected after the choice is left out of the pass, and the
+/// level it set stays.
+#[tokio::test]
+async fn a_source_later_deleted_or_protected_is_left_out_and_the_level_stays() {
+    let e = env().await;
+    add_doc(&e, &e.persona, "med", FOCUS, "medical", Some("scan result")).await;
+    add_doc(
+        &e,
+        &e.persona,
+        "fin",
+        PLAIN,
+        "financial",
+        Some("bank balance"),
+    )
+    .await;
+    add_doc(&e, &e.persona, "ok", FOCUS, "general", Some("kept text")).await;
+    choose(&e, CHAT, &["med", "fin", "ok"]).await.unwrap();
+    let mut c = conn(&e).await;
+    sqlx::query("UPDATE outputs SET deleted_at = 'now' WHERE id = 'med'")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    protect(&e, PLAIN).await;
+    let got =
+        library_sources::read_for_pass(&mut c, &e.pool, &e.user, &e.persona, &e.key, CHAT, FOCUS)
+            .await
+            .unwrap();
+    assert_eq!(got.severity(), 4);
+    let text = got.render(6000);
+    assert!(text.contains("kept text"));
+    assert!(!text.contains("scan result") && !text.contains("bank balance"));
+    assert_eq!(text.matches("no longer available").count(), 2, "{text}");
+}

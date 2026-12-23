@@ -1980,6 +1980,9 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     /// output. In memory only; each run start reads it again.
     pub(crate) document_flag:
         Option<crate::persistence::document_session_store::DocumentPrivacyFlag>,
+    /// items.id=906: the highest sensitivity of any Library source ever chosen for
+    /// this chat's document (0: none). Set by document_ceiling.
+    pub(crate) source_floor: u8,
     /// items.id=897: set by rehydrate_focus_run before load(), because a resumed run
     /// with no context_key (a row with no chat) cannot read the chat's launch answers.
     pub(crate) rehydrated: bool,
@@ -2095,6 +2098,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             store_vars: HashMap::new(),
             launch: crate::conductor::run_settings::LaunchResolution::default(),
             document_flag: None,
+            source_floor: 0,
             rehydrated: false,
             resume_basis: None,
             resume_claimed: false,
@@ -2536,6 +2540,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     ) -> Result<ExternalAccess, LifecycleError> {
         use crate::persistence::document_session_store;
         self.document_flag = None;
+        self.source_floor = 0;
         let (Some(context_key), Some(document_type)) =
             (self.context_key.clone(), self.launch.document_type.clone())
         else {
@@ -2552,6 +2557,19 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .await
             .map_err(|e| LifecycleError::OutputStore(format!("document session: {e}")))?;
         self.document_flag = session.as_ref().and_then(|s| s.document_privacy_flag);
+        // items.id=906: medical or financial sources keep the document local, as a
+        // flag does; only the one-document raise lifts it. A record that cannot be
+        // read ends the run start.
+        self.source_floor =
+            crate::conductor::library_sources::load(&mut conn, &context_key, &self.focus_id)
+                .await
+                .map_err(|e| LifecycleError::OutputStore(format!("document sources: {e}")))?
+                .map_or(0, |r| r.severity);
+        let user_max = if self.source_floor >= 3 {
+            user_max.min(ExternalAccess::LocalOnly)
+        } else {
+            user_max
+        };
         // items.id=903 unit D: the flag tightens; a one-document raise of THIS document
         // type lifts (decisions.id=942 Q14 Path B). The Focus ceiling clamps after.
         Ok(document_session_store::effective_ceiling(
@@ -3329,6 +3347,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 &def.steps,
                 &row_vars,
                 &self.launch,
+                &self.pool,
             )
             .await?
         };
@@ -5019,6 +5038,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .as_ref()
             .map(|tt| tt.sensitivity_ceiling())
             .unwrap_or(1);
+        // items.id=906: never below the level of any source chosen for this chat.
+        let ceiling = ceiling
+            .max(self.source_floor.into())
+            .max(self.store_tokens.library.severity().into());
         match ceiling {
             1 => "general",
             2 => "personal",
@@ -17373,6 +17396,61 @@ steps:
         open_outputs_db(&run.user_id, &run.persona_id, CRISIS_TEST_KEY_HEX)
             .await
             .unwrap()
+    }
+
+    /// items.id=906: the level of any source ever chosen is a floor. Medical or
+    /// financial keeps the document local, only the one-document raise of this type
+    /// lifts it, and every output is saved at least that high, though the sources
+    /// themselves are gone.
+    #[tokio::test]
+    async fn the_source_level_is_a_floor_on_the_ceiling_and_on_the_saved_output() {
+        with_temp_data_root(async {
+            for (severity, floored, saved) in [
+                (1u8, false, "general"),
+                (2, false, "personal"),
+                (3, true, "medical"),
+                (4, true, "financial"),
+            ] {
+                let chat = format!("chat-floor-{severity}");
+                let mut run = writer_run(Vec::new(), Some(&chat), &[]);
+                run.focus_id = "f".to_owned();
+                run.launch.document_type = Some("cover_letter".to_owned());
+                let mut conn = outputs(&run).await;
+                // "gone" names no document: a source deleted since it was chosen.
+                crate::conductor::library_sources::store(
+                    &mut conn,
+                    &chat,
+                    "f",
+                    vec!["gone".to_owned()],
+                    severity,
+                )
+                .await
+                .unwrap();
+                let asked = ExternalAccess::AnonymousRequired;
+                let got = run.document_ceiling(asked).await.unwrap();
+                let expected = if floored {
+                    ExternalAccess::LocalOnly
+                } else {
+                    asked
+                };
+                assert_eq!(got, expected, "{severity}");
+                assert_eq!(run.output_sensitivity(), saved, "{severity}");
+                sqlx::query(
+                    "INSERT INTO document_sessions
+                        (context_key, focus_id, document_type, raised_ceiling,
+                         consent_audit_id, version, created_at, updated_at)
+                     VALUES (?, 'f', 'cover_letter', ?, 'a', 1, 't', 't')",
+                )
+                .bind(&chat)
+                .bind(asked.as_str())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                assert_eq!(run.document_ceiling(asked).await.unwrap(), asked, "raised");
+                assert_eq!(run.output_sensitivity(), saved, "a raise lowers no level");
+            }
+        })
+        .await;
     }
 
     /// items.id=387: a handoff_ingest row run through execute() with the turn the

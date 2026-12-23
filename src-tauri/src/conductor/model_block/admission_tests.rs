@@ -1791,6 +1791,7 @@ async fn the_answers_change_the_expansion_the_mode_profile_and_the_seeds() {
         &def.steps,
         &row_vars,
         &run.launch,
+        &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
     )
     .await
     .unwrap();
@@ -2057,6 +2058,7 @@ async fn a_caller_that_supplies_no_resolution_still_fails_closed() {
         &def.steps,
         &row_vars,
         &LaunchResolution::default(),
+        &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
     )
     .await
     .unwrap_err();
@@ -2074,6 +2076,7 @@ async fn a_caller_that_supplies_no_resolution_still_fails_closed() {
         &def.steps,
         &row_vars,
         &run.launch,
+        &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
     )
     .await
     .unwrap();

@@ -24,6 +24,7 @@
             "output_size": "short"
           },
           "declared_inputs": [
+            "library_sources_text",
             "user_input"
           ],
           "range": {
@@ -41,7 +42,8 @@
         "spec": {
           "document_type": "essay_section",
           "rounds": "single",
-          "input_var": "user_input"
+          "input_var": "user_input",
+          "sources_var": "library_sources_text"
         }
       },
       "guard": {
@@ -154,6 +156,7 @@
             "output_size": "medium"
           },
           "declared_inputs": [
+            "library_sources_text",
             "user_input"
           ],
           "range": {
@@ -172,7 +175,8 @@
           "document_type": "essay_section",
           "brief_var": "user_input",
           "sender_var": null,
-          "context_var": null
+          "context_var": null,
+          "sources_var": "library_sources_text"
         }
       },
       "guard": {
