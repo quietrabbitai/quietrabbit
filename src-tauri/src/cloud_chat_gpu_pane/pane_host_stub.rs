@@ -11,11 +11,17 @@
 
 use std::sync::Arc;
 
+use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
 use crate::cloud_chat_gpu_pane::site_data::Tracker;
+use crate::cloud_chat_gpu_pane::PaneKey;
 
 pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
 
 pub fn dispatch(_command: PaneCommand) {}
+
+pub fn open(_key: PaneKey, _url: String, _login_hosts: Arc<HostSet>) -> Result<(), String> {
+    Ok(())
+}
 
 pub fn report_webview_scale(_device_pixel_ratio: f64) {}
 

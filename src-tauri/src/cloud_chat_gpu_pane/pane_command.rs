@@ -2,15 +2,13 @@
 //! Platform-neutral (items.id=706): the Linux host and the stub for other
 //! platforms both re-export it as `pane_host::PaneCommand`.
 
-use std::sync::Arc;
-
-use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
 use crate::cloud_chat_gpu_pane::PaneKey;
 use crate::commands::cloud_chat_pane::{
     PaneEventModifiers, PaneKeyEventType, PaneMouseButton, ZoomDirection,
 };
 
-/// The two operations `PaneHost::open_pane`/`close_pane` perform, dispatched
+/// What `PaneHost::dispatch` runs (a pane is opened by `pane_host::open`,
+/// which reports back), dispatched
 /// via `AppHandle::run_on_main_thread` from `commands::cloud_chat_pane`'s async
 /// IPC handlers -- kept as a named enum (rather than inlining two separate
 /// methods at each call site) purely for the same call-site clarity/logging
@@ -18,14 +16,6 @@ use crate::commands::cloud_chat_pane::{
 /// to dispatch through anymore.
 #[derive(Debug, Clone)]
 pub enum PaneCommand {
-    Open {
-        key: PaneKey,
-        url: String,
-        /// items.id=873: the row's login hosts, built by
-        /// `commands::cloud_chat_pane::open_cloud_chat_panes` (a snapshot: a change
-        /// takes effect the next time the pane is opened).
-        login_hosts: Arc<HostSet>,
-    },
     Close {
         key: PaneKey,
     },

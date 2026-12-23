@@ -117,7 +117,6 @@ enum BrowserLifecycleState {
     Ready(cef::Browser),
     Closing,
     Closed,
-    Failed(String),
 }
 
 /// Deferred until the browser is `Ready`; applied immediately if it already
@@ -214,10 +213,6 @@ impl BrowserLifecycle {
         }
     }
 
-    fn fail(&mut self, reason: impl Into<String>) {
-        self.state = BrowserLifecycleState::Failed(reason.into());
-    }
-
     /// Called once this pane's `browser_ready_rx` yields a `Browser` --
     /// transitions to `Ready` and drains anything queued while
     /// `Uninitialized`/`Creating`.
@@ -280,6 +275,8 @@ fn apply_action(browser: &cef::Browser, action: &PendingAction) -> Result<(), St
         }
     }
 }
+
+const OPEN_FAILED_MESSAGE: &str = "Cloud Chat could not open this provider. Check the log.";
 
 /// items.id=1026: how long a paste waits for the clipboard's owner.
 const PASTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -546,12 +543,12 @@ impl PaneManager {
         url: String,
         login_hosts: Arc<HostSet>,
         initial_logical_size: LogicalSize,
-    ) {
+    ) -> Result<(), String> {
         if self.panes.contains_key(&key) {
             log::warn!(
                 "cloud_chat_gpu_pane::pane_host: open requested for already-open pane {key:?} -- ignoring"
             );
-            return;
+            return Ok(());
         }
 
         // accelerated_osr is always enabled for the `cef` dependency (see
@@ -637,26 +634,24 @@ impl PaneManager {
         log::info!(
             "cloud_chat_gpu_pane::pane_host: browser_host_create_browser (async, pane={key}) dispatched -> {created}"
         );
-        if created != 0 {
-            browser_lifecycle.enqueue(PendingAction::Navigate(url));
-            // items.id=359 piece 4: a newly-opened pane starts deactivated
-            // by default -- the caller (commands::cloud_chat_pane::open_cloud_chat_gpu_panes)
-            // always follows Open with an explicit set_active_pane call for
-            // the "idle row -> load and activate in one step" case, but
-            // defaulting to hidden here (rather than assuming the caller's
-            // next call arrives before this pane's first paint) means there
-            // is no window where a pane composites before this item's rail
-            // model has actually decided it should. Queued the same way
-            // Navigate is -- applied immediately if the browser is already
-            // Ready, deferred otherwise.
-            browser_lifecycle.enqueue(PendingAction::SetHidden(true));
-            // items.id=1006: no zoom here. Chromium drops a level set before
-            // a page has committed; the load handlers ask for it instead.
-        } else {
-            browser_lifecycle.fail(
-                "browser_host_create_browser returned false (async creation dispatch failed)",
-            );
+        if created == 0 {
+            crate::cloud_chat_gpu_pane::render::forget_pane(&key, generation);
+            return Err(OPEN_FAILED_MESSAGE.to_string());
         }
+        browser_lifecycle.enqueue(PendingAction::Navigate(url));
+        // items.id=359 piece 4: a newly-opened pane starts deactivated
+        // by default -- the caller (commands::cloud_chat_pane::open_cloud_chat_gpu_panes)
+        // always follows Open with an explicit set_active_pane call for
+        // the "idle row -> load and activate in one step" case, but
+        // defaulting to hidden here (rather than assuming the caller's
+        // next call arrives before this pane's first paint) means there
+        // is no window where a pane composites before this item's rail
+        // model has actually decided it should. Queued the same way
+        // Navigate is -- applied immediately if the browser is already
+        // Ready, deferred otherwise.
+        browser_lifecycle.enqueue(PendingAction::SetHidden(true));
+        // items.id=1006: no zoom here. Chromium drops a level set before
+        // a page has committed; the load handlers ask for it instead.
 
         self.panes.insert(
             key,
@@ -670,6 +665,7 @@ impl PaneManager {
             },
         );
         self.open_pane_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn close_pane(&mut self, key: &PaneKey) {
@@ -1851,6 +1847,25 @@ impl PaneHost {
         css_to_view(x, y, self.surface.pane_scale())
     }
 
+    /// Opens a pane. `Err` is for the person: the pane is not open
+    /// (items.id=1026, PANE-11; a failure used to leave it shown as open).
+    fn open(&self, key: PaneKey, url: String, login_hosts: Arc<HostSet>) -> Result<(), String> {
+        let Some(size) = self.surface.view_size_for_open() else {
+            log::warn!(
+                "cloud_chat_gpu_pane::pane_host: open requested before shared RenderState \
+                 was ready (GLArea not realized yet) -- pane={key} not opened"
+            );
+            return Err(OPEN_FAILED_MESSAGE.to_string());
+        };
+        // `open_pane`'s own already-open guard handles a caller re-opening an
+        // already-open pane, which the frontend does routinely.
+        self.manager
+            .borrow_mut()
+            .open_pane(key, url, login_hosts, size)?;
+        self.queue_draw();
+        Ok(())
+    }
+
     /// Dispatches one `PaneCommand` -- called from `commands::cloud_chat_pane`'s
     /// async IPC handlers via `AppHandle::run_on_main_thread`, which is the
     /// real cross-thread mechanism now (previously a fire-and-forget
@@ -1862,33 +1877,6 @@ impl PaneHost {
     /// analogous wake-timing gap here.
     pub fn dispatch(&self, command: PaneCommand) {
         match command {
-            PaneCommand::Open {
-                key,
-                url,
-                login_hosts,
-            } => {
-                let size = match self.surface.view_size_for_open() {
-                    Some(size) => size,
-                    None => {
-                        log::warn!(
-                            "cloud_chat_gpu_pane::pane_host: open requested before shared RenderState \
-                             was ready (GLArea not realized yet) -- pane={key} not opened"
-                        );
-                        return;
-                    }
-                };
-                // `open_pane`'s own already-open guard (below) handles a
-                // caller re-`Open`ing an already-open pane -- the frontend
-                // does this routinely, confirmed by hand this session, a
-                // normal, existing occurrence. No pre-check needed here
-                // anymore: unlike the superseded sibling-widget design,
-                // nothing is built or added to any widget tree before
-                // `open_pane` runs, so there's nothing left to orphan.
-                self.manager
-                    .borrow_mut()
-                    .open_pane(key, url, login_hosts, size);
-                self.queue_draw();
-            }
             PaneCommand::Close { key } => {
                 self.manager.borrow_mut().close_pane(&key);
                 self.queue_draw();
@@ -2419,6 +2407,14 @@ pub fn install(
     let count = host.open_pane_count();
     HOST.with(|h| *h.borrow_mut() = Some(host));
     Some(count)
+}
+
+/// Opens a pane on the process-wide host. Main thread only, like `dispatch`.
+pub fn open(key: PaneKey, url: String, login_hosts: Arc<HostSet>) -> Result<(), String> {
+    HOST.with(|h| match h.borrow().as_ref() {
+        Some(host) => host.open(key, url, login_hosts),
+        None => Err(OPEN_FAILED_MESSAGE.to_string()),
+    })
 }
 
 /// Runs `command` against the process-wide pane host. Must be called from

@@ -23,7 +23,7 @@
 // carries several fields (documentation_gate, review bookkeeping) this
 // screen has no use for.
 //
-// open_cloud_chat_panes/close_cloud_chat_pane dispatch PaneCommand::Open/Close via
+// open_cloud_chat_panes/close_cloud_chat_pane call pane_host::open and dispatch PaneCommand::Close via
 // AppHandle::run_on_main_thread (items.id=202 real positioning fix,
 // 2026-08-07 -- replaces the old EventLoopProxy<PaneCommand>, dropped along
 // with the rest of winit; see cloud_chat_gpu_pane::pane_host's module docs).
@@ -42,7 +42,7 @@
 // module is the actual lifecycle hook for per-provider persistence across
 // app restarts: open_cloud_chat_panes restores a provider's stored cookies into
 // that shared jar (via CookieManager::set_cookie, awaited) *before*
-// dispatching PaneCommand::Open, so they're already in place before the
+// opening the pane, so they're already in place before the
 // pane's first navigation; close_cloud_chat_pane reads the jar back (via
 // CookieManager::visit_url_cookies, awaited with a bounded timeout -- see
 // that function's own doc on why a timeout is required, not optional) and
@@ -913,15 +913,21 @@ pub(crate) async fn open_cloud_chat_panes_unguarded(
         // items.id=622: remembered for the periodic cookie snapshot and for
         // clearing this provider's site data when the pane goes.
         session_hygiene::note_open(&provider_id);
+        // items.id=1026 (PANE-11): the open reports back, so a pane that did
+        // not open is not shown as open.
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+        let key = provider_id.clone();
         app_handle
             .run_on_main_thread(move || {
-                pane_host::dispatch(PaneCommand::Open {
-                    key: provider_id,
-                    url: launch_url,
-                    login_hosts,
-                })
+                // A send error means this command is gone: nothing to tell.
+                let _ = opened_tx.send(pane_host::open(key, launch_url, login_hosts));
             })
             .map_err(|e| e.to_string())?;
+        let opened = opened_rx.await.map_err(|e| e.to_string()).and_then(|r| r);
+        if let Err(e) = opened {
+            session_hygiene::note_closed(&provider_id);
+            return Err(e);
+        }
     }
     Ok(())
 }
