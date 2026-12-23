@@ -32,6 +32,8 @@ import { AccountSecurityScreen } from '../auth/AccountSecurityScreen'
 import type { SignOutNotice } from '../auth/rotationErrors'
 import { StepReviewHost } from '../stepReview/StepReviewHost'
 import { WorkspaceShell } from './WorkspaceShell'
+import { showFirstPersonaCard } from './firstPersona'
+import { FirstPersonaCard } from './persona/FirstPersonaCard'
 import { showPrivacyCheckBanner, showPrivacyRetry } from './privacyCheckBanner'
 import {
   effectOfProgress,
@@ -63,7 +65,8 @@ export function NavShell({ onSignOut }: NavShellProps) {
   const { t } = useTranslation()
   const [accountSecurityOpen, setAccountSecurityOpen] = useState(false)
   const [navState, setNavState] = useState<NavState>(DEFAULT_NAV_STATE)
-  const [personas, setPersonas] = useState<PersonaInfo[]>([])
+  // null until the list has loaded (items.id=685: an empty list shows the card).
+  const [personas, setPersonas] = useState<PersonaInfo[] | null>(null)
   const [personaError, setPersonaError] = useState<string | null>(null)
   // items.id=618, 678: a read on mount, then live updates from the model setup
   // task's "task-progress" events (see privacyModelProgress.ts). A failed
@@ -178,18 +181,22 @@ export function NavShell({ onSignOut }: NavShellProps) {
         </output>
       )}
       <div className="nav-shell__content">
-        <WorkspaceShell
-          userId={requireCurrentUserId()}
-          activePersonaId={navState.activePersonaId}
-          onActivePersonaIdChange={handleSetActivePersonaId}
-          personas={personas}
-          dominantRail={navState.workspace.dominantRail}
-          onDominantRailChange={handleSetDominantRail}
-          boardDensity={navState.workspace.boardDensity}
-          onBoardDensityChange={handleSetBoardDensity}
-          pair={navState.workspace.pair}
-          onUpdatePair={handleUpdatePair}
-        />
+        {showFirstPersonaCard(personas) ? (
+          <FirstPersonaCard onReady={setPersonas} />
+        ) : (
+          <WorkspaceShell
+            userId={requireCurrentUserId()}
+            activePersonaId={navState.activePersonaId}
+            onActivePersonaIdChange={handleSetActivePersonaId}
+            personas={personas ?? []}
+            dominantRail={navState.workspace.dominantRail}
+            onDominantRailChange={handleSetDominantRail}
+            boardDensity={navState.workspace.boardDensity}
+            onBoardDensityChange={handleSetBoardDensity}
+            pair={navState.workspace.pair}
+            onUpdatePair={handleUpdatePair}
+          />
+        )}
       </div>
       {/* items.id=769: Account security entry point -- a corner button, not a
           fifth dock rail (decisions in the item's approved plan, Q1). */}

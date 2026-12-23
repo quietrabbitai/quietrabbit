@@ -43,6 +43,7 @@ import { commands, type PopupOpenedPayload, type ChatInfo, type PaneRectFraction
 import { ChatPane } from '../chat/ChatPane'
 import { ChatHistoryList } from '../chat/ChatHistoryList'
 import { PersonaBox } from './persona/PersonaBox'
+import { autoSelectStep } from './firstPersona'
 import { isBlockingOverlayActive, subscribeBlockingOverlay } from '../auth/blockingOverlay'
 import { requireCurrentUserId, type DominancePairState } from './navShellConfig'
 import { CloudChatCollapsedStrip } from './CloudChatCollapsedStrip'
@@ -568,6 +569,21 @@ export function CloudChatAccessPane({
     },
     [personaId, onPersonaChange],
   )
+
+  // items.id=685: the only Persona of an account is selected once per load, with
+  // a new chat, exactly as picking it would (never the flat tier3-access
+  // thread). A choice already made is never overridden.
+  const autoSelectSettledRef = useRef(false)
+  useEffect(() => {
+    const step = autoSelectStep(
+      autoSelectSettledRef.current,
+      personas,
+      personaId,
+      pendingChatSelection !== null,
+    )
+    autoSelectSettledRef.current = step.settled
+    if (step.select) handleStartNewChat(step.select)
+  }, [personas, personaId, pendingChatSelection, handleStartNewChat])
 
   /** ChatHistoryList's own action -- switch to viewing a past chat.
    *  Persona-scoped already (list_chats is called with the current
