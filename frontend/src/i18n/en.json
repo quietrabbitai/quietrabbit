@@ -716,7 +716,7 @@
     },
     "webSearch": {
       "title": "Search the web?",
-      "plain": "QR can open this search in DuckDuckGo in your browser. Nothing has been sent yet.",
+      "plain": "Quiet Rabbit can open this search in DuckDuckGo in your browser. Nothing has been sent yet.",
       "sensitive": "This search may include private details. Choose which one to send, or edit it.",
       "labelCleaned": "Without private details",
       "labelAsWritten": "As written",
@@ -736,9 +736,9 @@
       "openFailed": "Your browser could not be opened. Copy the search and paste it into your browser.",
       "localOnly": "Web search is off because this chat is set to stay on this device.",
       "checkNotReady": "Web search is not available until the privacy check is ready. Nothing was sent.",
-      "checkFailed": "QR could not check this search for private details, so it was not sent.",
+      "checkFailed": "Quiet Rabbit could not check this search for private details, so it was not sent.",
       "errorNotWaiting": "This search is no longer waiting. Nothing was sent. Ask again to search.",
-      "errorRecordFailed": "QR could not record this search, so it was not sent.",
+      "errorRecordFailed": "Quiet Rabbit could not record this search, so it was not sent.",
       "errorTooLong": "This search is too long. Shorten it to 500 characters or fewer.",
       "errorEmpty": "Type something to search for."
     },
