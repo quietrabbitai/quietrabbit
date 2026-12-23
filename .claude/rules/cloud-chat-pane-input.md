@@ -1,0 +1,47 @@
+---
+paths:
+  - "src-tauri/src/cloud_chat_gpu_pane/key_input.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/pane_host.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/gl_loader.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/linux/**"
+  - "frontend/src/cloudChatAccess/paneKeys.ts"
+  - "frontend/src/cloudChatAccess/inputQueue.ts"
+  - "frontend/src/cloudChatAccess/popupSync.ts"
+  - "frontend/src/cloudChatAccess/*HitLayer.tsx"
+---
+
+## Cloud Chat pane input and failures (items.id=1026, Linux host)
+
+### Paste
+- CEF runs its own Paste for a forwarded Ctrl+V RawKeyDown. It used to run as
+  well as the items.id=547 `ime_commit_text` bridge, so text went in twice.
+- key_input.rs names the chord. A paste chord is NOT forwarded at once: QR reads
+  the system clipboard and inserts the text as plain text. With no text (an
+  image) the held key or `paste()` goes to CEF, which is how image paste works.
+  With no answer in 2 s the paste and the keys behind it are dropped.
+- Right-click Paste takes the same path (the menu command is cancelled).
+- A pending paste belongs to one target and that browser's generation. It is
+  dropped if the target closes or is replaced, and never goes elsewhere. Keys
+  typed while it waits are held and replayed after it.
+- Clipboard text is never logged; a source scan in key_input.rs checks it.
+
+### Keys
+- paneKeys.ts turns a DOM key into strokes. Enter needs a `Char` with code 13,
+  or there is no line break and no form submit. A character outside the BMP is
+  one `Char` per UTF-16 unit. A composing key sends nothing: dead keys, IME and
+  CJK are items.id=1076.
+- Every forwarded input goes through inputQueue.ts's `sendInput`, one at a time,
+  or two invokes can arrive out of order.
+
+### Failures
+- A missing libGLESv2 or libEGL, or a wgpu setup error or panic, in the GLArea's
+  realize handler turns Cloud Chat off (`mark_pane_host_skipped`) and hides the
+  GLArea. A panic there aborted the app.
+- A pane is opened by `pane_host::open`, which reports back; a failed open is an
+  error to the frontend.
+- The panes outlive the pane view, so a new view asks `list_pane_popups`
+  (popupSync.ts).
+
+### Closing a browser nobody holds
+- The close is posted to CEF's UI thread (`Dispose for cef::Browser`, render.rs). Closing inside
+  `on_after_created` segfaults CEF 158: the browser is freed while it is still being created.

@@ -39,10 +39,11 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { commands, type ChatInfo, type PaneRectFraction, type PersonaInfo } from '../bindings'
+import { commands, type PopupOpenedPayload, type ChatInfo, type PaneRectFraction, type PersonaInfo } from '../bindings'
 import { ChatPane } from '../chat/ChatPane'
 import { ChatHistoryList } from '../chat/ChatHistoryList'
 import { PersonaBox } from './persona/PersonaBox'
+import { autoSelectStep, firstUseName } from './firstPersona'
 import { isBlockingOverlayActive, subscribeBlockingOverlay } from '../auth/blockingOverlay'
 import { requireCurrentUserId, type DominancePairState } from './navShellConfig'
 import { CloudChatCollapsedStrip } from './CloudChatCollapsedStrip'
@@ -63,16 +64,13 @@ import {
   type Provider,
 } from '../cloudChatAccess/cloudChatAccessConfig'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
+import { mergeListedPopups } from '../cloudChatAccess/popupSync'
 
-// items.id=234 -- host-owned popup subsystem. Hand-declared, not generated:
-// event payloads, not command args, same convention as
-// PrivacyGuardianModal.tsx's own ConsentRequestPayload -- see
-// commands/cloud_chat_pane.rs's PopupOpenedPayload/PopupClosedPayload for the
-// Rust side these mirror.
-interface PopupOpenedPayload {
-  provider_id: string
-  rect: PaneRectFraction
-}
+// items.id=234 -- host-owned popup subsystem. PopupClosedPayload is
+// hand-declared, not generated: an event payload, not a command type, same
+// convention as PrivacyGuardianModal.tsx's own ConsentRequestPayload -- see
+// commands/cloud_chat_pane.rs for the Rust side. PopupOpenedPayload is also
+// what list_pane_popups returns, so it comes from bindings.ts.
 interface PopupClosedPayload {
   provider_id: string
 }
@@ -454,6 +452,10 @@ export function CloudChatAccessPane({
     }
   }, [])
 
+  // items.id=1026: providers whose popup state is newer than a list being
+  // fetched (popupSync.ts).
+  const popupChanged = useRef(new Set<string>())
+
   const handleClose = useCallback(
     (providerId: string) => {
       close(providerId, () => {
@@ -463,6 +465,7 @@ export function CloudChatAccessPane({
         // navigate-away) -- see PopupClosedPayload's own doc. Clear
         // proactively here rather than waiting for an event that never
         // comes for this specific path.
+        popupChanged.current.add(providerId)
         setPopupRects((rects) => {
           if (!(providerId in rects)) return rects
           const next = { ...rects }
@@ -484,8 +487,12 @@ export function CloudChatAccessPane({
     let unlistenClosed: UnlistenFn | undefined
     let cancelled = false
 
-    listen<PopupOpenedPayload>('cloud-chat-popup-opened', (event) => {
+    const changed = popupChanged.current
+    changed.clear()
+
+    const opened = listen<PopupOpenedPayload>('cloud-chat-popup-opened', (event) => {
       const { provider_id, rect } = event.payload
+      changed.add(provider_id)
       setPopupRects((rects) => ({ ...rects, [provider_id]: rect }))
     }).then((fn) => {
       if (cancelled) {
@@ -495,8 +502,9 @@ export function CloudChatAccessPane({
       }
     })
 
-    listen<PopupClosedPayload>('cloud-chat-popup-closed', (event) => {
+    const closed = listen<PopupClosedPayload>('cloud-chat-popup-closed', (event) => {
       const { provider_id } = event.payload
+      changed.add(provider_id)
       setPopupRects((rects) => {
         if (!(provider_id in rects)) return rects
         const next = { ...rects }
@@ -509,6 +517,14 @@ export function CloudChatAccessPane({
       } else {
         unlistenClosed = fn
       }
+    })
+
+    // items.id=1026 (PANE-10): popups opened while this view was not mounted.
+    Promise.all([opened, closed]).then(async () => {
+      const result = await commands.listPanePopups()
+      // A refusal (signed out) leaves nothing to show.
+      if (cancelled || result.status !== 'ok') return
+      setPopupRects((rects) => mergeListedPopups(rects, result.data, changed))
     })
 
     return () => {
@@ -553,6 +569,21 @@ export function CloudChatAccessPane({
     },
     [personaId, onPersonaChange],
   )
+
+  // items.id=685: the only Persona of an account is selected once per load, with
+  // a new chat, exactly as picking it would (never the flat tier3-access
+  // thread). A choice already made is never overridden.
+  const autoSelectSettledRef = useRef(false)
+  useEffect(() => {
+    const step = autoSelectStep(
+      autoSelectSettledRef.current,
+      personas,
+      personaId,
+      pendingChatSelection !== null,
+    )
+    autoSelectSettledRef.current = step.settled
+    if (step.select) handleStartNewChat(step.select)
+  }, [personas, personaId, pendingChatSelection, handleStartNewChat])
 
   /** ChatHistoryList's own action -- switch to viewing a past chat.
    *  Persona-scoped already (list_chats is called with the current
@@ -762,6 +793,7 @@ export function CloudChatAccessPane({
               collapsed={floor || dominant === 'cloudChat'}
               onExpand={floor ? onFloorExpand : reclaimChatAndPromote}
               onCopyModalOpenChange={setCopyModalOpen}
+              firstUseName={firstUseName(personas, personaId)}
             />
           ) : floor ? (
             // items.id=391 (Jason, 2026-09-02, second pass): "compressed"

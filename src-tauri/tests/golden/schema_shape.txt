@@ -676,6 +676,7 @@ TABLE disclosure_log
   abstraction_tier INTEGER notnull=0 pk=0 default=None
   category TEXT notnull=0 pk=0 default=None
   fact_key TEXT notnull=0 pk=0 default=None
+  search_query TEXT notnull=0 pk=0 default=None
 TABLE document_forks
   id TEXT notnull=1 pk=1 default=None
   title TEXT notnull=1 pk=0 default=None

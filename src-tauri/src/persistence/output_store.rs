@@ -687,6 +687,30 @@ pub async fn get_output_for_run(
     }
 }
 
+/// The model and provider that wrote a run's newest output (items.id=939): the
+/// `producing_*` keys of extra_metadata. None when the run has no output.
+pub async fn get_producer_for_run(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+) -> Result<Option<(Option<String>, Option<String>)>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let row = sqlx::query(
+        "SELECT json_extract(extra_metadata, '$.producing_model_id') AS model_id,
+                json_extract(extra_metadata, '$.producing_provider_id') AS provider_id
+         FROM outputs WHERE focus_run_id = ? AND deleted_at IS NULL
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(focus_run_id)
+    .fetch_optional(&mut conn)
+    .await?;
+    match row {
+        None => Ok(None),
+        Some(r) => Ok(Some((r.try_get("model_id")?, r.try_get("provider_id")?))),
+    }
+}
+
 /// Fetch the current status of a focus run.
 /// Returns status string or None if focus_run_id not found.
 /// Used by UI polling endpoint.

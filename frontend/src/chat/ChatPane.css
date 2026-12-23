@@ -316,4 +316,7 @@
   background: var(--surface);
   color: var(--text);
   font: inherit;
+  /* items.id=939: a multi-line box that grows with its text (rows). */
+  resize: none;
+  line-height: 1.4;
 }

@@ -83,10 +83,12 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 #[cfg(debug_assertions)]
 use crate::cloud_chat_gpu_pane::diag;
 use cef::{
-    ImplBrowser, ImplBrowserHost, ImplFrame, ImplRunContextMenuCallback, KeyEvent, KeyEventType,
-    MenuId, MouseButtonType, MouseEvent,
+    ImplBrowser, ImplBrowserHost, ImplFrame, ImplRunContextMenuCallback, MenuId, MouseButtonType,
+    MouseEvent,
 };
 
+use crate::cloud_chat_gpu_pane::key_input::{self, Chord, Fallback, KeyInput, PendingPastes};
+use crate::cloud_chat_gpu_pane::mailbox::{mailbox, MailReceiver};
 use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
 pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
 use crate::cloud_chat_gpu_pane::pane_scale::{
@@ -116,7 +118,6 @@ enum BrowserLifecycleState {
     Ready(cef::Browser),
     Closing,
     Closed,
-    Failed(String),
 }
 
 /// Deferred until the browser is `Ready`; applied immediately if it already
@@ -213,10 +214,6 @@ impl BrowserLifecycle {
         }
     }
 
-    fn fail(&mut self, reason: impl Into<String>) {
-        self.state = BrowserLifecycleState::Failed(reason.into());
-    }
-
     /// Called once this pane's `browser_ready_rx` yields a `Browser` --
     /// transitions to `Ready` and drains anything queued while
     /// `Uninitialized`/`Creating`.
@@ -280,6 +277,11 @@ fn apply_action(browser: &cef::Browser, action: &PendingAction) -> Result<(), St
     }
 }
 
+const OPEN_FAILED_MESSAGE: &str = "Cloud Chat could not open this provider. Check the log.";
+
+/// items.id=1026: how long a paste waits for the clipboard's owner.
+const PASTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// items.id=364: see `PaneManager::adjust_zoom`'s own doc for why 0.5.
 const ZOOM_LEVEL_STEP: f64 = 0.5;
 /// `1.2^-6 ~= 33%` -- far enough out to be clearly a deliberate floor, not a
@@ -323,7 +325,7 @@ pub(super) struct PaneState {
     /// creation is async under multi_threaded_message_loop. Drained on every
     /// render tick (`PaneHost::tick`), same role as the old
     /// design's per-tick `pump()`.
-    browser_ready_rx: Option<std::sync::mpsc::Receiver<cef::Browser>>,
+    browser_ready_rx: Option<MailReceiver<cef::Browser>>,
     /// The physical pixel size (whole window content area x this pane's own
     /// `PaneRectFraction`) last applied to `browser_size`/CEF's
     /// `was_resized()`. Compared against the freshly-computed size on every
@@ -382,7 +384,7 @@ pub(super) struct PopupState {
     /// as `PaneState.browser_ready_rx` -- see `PopupLifecycleEvent`'s own
     /// doc (render.rs) for why this needs two variants where a pane's
     /// channel only ever needed one.
-    events_rx: std::sync::mpsc::Receiver<PopupLifecycleEvent>,
+    events_rx: MailReceiver<PopupLifecycleEvent>,
     /// Shared with `PopupRenderHandler`'s `view_rect` (CEF's UI thread) --
     /// same `Arc<Mutex<>>` reasoning as `PaneState.browser_size`.
     size: Arc<Mutex<LogicalSize>>,
@@ -471,6 +473,8 @@ pub(super) struct PaneManager {
     /// `PaneCommand::ReassertOsFocus` (to know which single browser to
     /// reassert on OS-level window refocus).
     pub(super) last_focus: Option<FocusTarget>,
+    /// items.id=1026: pastes waiting for the clipboard (key_input.rs).
+    pastes: PendingPastes<FocusTarget>,
     /// items.id=234: one active popup per pane (Judgment call 6.1 -- OAuth
     /// login is inherently single-popup; opening a second for the same
     /// pane replaces the first, see `drain_popup_requests`), keyed by the
@@ -540,12 +544,12 @@ impl PaneManager {
         url: String,
         login_hosts: Arc<HostSet>,
         initial_logical_size: LogicalSize,
-    ) {
+    ) -> Result<(), String> {
         if self.panes.contains_key(&key) {
             log::warn!(
                 "cloud_chat_gpu_pane::pane_host: open requested for already-open pane {key:?} -- ignoring"
             );
-            return;
+            return Ok(());
         }
 
         // accelerated_osr is always enabled for the `cef` dependency (see
@@ -607,7 +611,7 @@ impl PaneManager {
         ) {
             browser_lifecycle.hold_first_load();
         }
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mailbox();
         browser_lifecycle.start_creation();
         let created = cef::browser_host_create_browser(
             Some(&window_info),
@@ -631,26 +635,24 @@ impl PaneManager {
         log::info!(
             "cloud_chat_gpu_pane::pane_host: browser_host_create_browser (async, pane={key}) dispatched -> {created}"
         );
-        if created != 0 {
-            browser_lifecycle.enqueue(PendingAction::Navigate(url));
-            // items.id=359 piece 4: a newly-opened pane starts deactivated
-            // by default -- the caller (commands::cloud_chat_pane::open_cloud_chat_gpu_panes)
-            // always follows Open with an explicit set_active_pane call for
-            // the "idle row -> load and activate in one step" case, but
-            // defaulting to hidden here (rather than assuming the caller's
-            // next call arrives before this pane's first paint) means there
-            // is no window where a pane composites before this item's rail
-            // model has actually decided it should. Queued the same way
-            // Navigate is -- applied immediately if the browser is already
-            // Ready, deferred otherwise.
-            browser_lifecycle.enqueue(PendingAction::SetHidden(true));
-            // items.id=1006: no zoom here. Chromium drops a level set before
-            // a page has committed; the load handlers ask for it instead.
-        } else {
-            browser_lifecycle.fail(
-                "browser_host_create_browser returned false (async creation dispatch failed)",
-            );
+        if created == 0 {
+            crate::cloud_chat_gpu_pane::render::forget_pane(&key, generation);
+            return Err(OPEN_FAILED_MESSAGE.to_string());
         }
+        browser_lifecycle.enqueue(PendingAction::Navigate(url));
+        // items.id=359 piece 4: a newly-opened pane starts deactivated
+        // by default -- the caller (commands::cloud_chat_pane::open_cloud_chat_gpu_panes)
+        // always follows Open with an explicit set_active_pane call for
+        // the "idle row -> load and activate in one step" case, but
+        // defaulting to hidden here (rather than assuming the caller's
+        // next call arrives before this pane's first paint) means there
+        // is no window where a pane composites before this item's rail
+        // model has actually decided it should. Queued the same way
+        // Navigate is -- applied immediately if the browser is already
+        // Ready, deferred otherwise.
+        browser_lifecycle.enqueue(PendingAction::SetHidden(true));
+        // items.id=1006: no zoom here. Chromium drops a level set before
+        // a page has committed; the load handlers ask for it instead.
 
         self.panes.insert(
             key,
@@ -664,6 +666,7 @@ impl PaneManager {
             },
         );
         self.open_pane_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn close_pane(&mut self, key: &PaneKey) {
@@ -693,7 +696,15 @@ impl PaneManager {
         // Forced close (no unload-confirmation dance) -- a user-initiated
         // pane close (items.id=223's whole trigger), not a navigation-away
         // the page itself might want to intercept.
-        if let Some(host) = pane.browser_lifecycle.browser().and_then(|b| b.host()) {
+        // items.id=1026 (PANE-3): a browser delivered but not yet picked up
+        // is closed like any other, the last pane's site-data clear included.
+        // One still being created is closed as it arrives (mailbox.rs).
+        let browser = pane.browser_lifecycle.browser().cloned().or_else(|| {
+            pane.browser_ready_rx
+                .as_ref()
+                .and_then(MailReceiver::try_recv)
+        });
+        if let Some(host) = browser.and_then(|b| b.host()) {
             // items.id=313: release CEF's own focus state before the
             // browser goes away, if this pane was the one holding it.
             if self.last_focus == Some(FocusTarget::Pane(key.clone())) {
@@ -907,7 +918,7 @@ impl PaneManager {
     fn drain_ready_browsers(&mut self) {
         for pane in self.panes.values_mut() {
             if let Some(rx) = pane.browser_ready_rx.as_ref() {
-                if let Ok(browser) = rx.try_recv() {
+                if let Some(browser) = rx.try_recv() {
                     log::info!(
                         "cloud_chat_gpu_pane::pane_host: browser delivered via on_after_created"
                     );
@@ -1103,6 +1114,9 @@ impl PaneManager {
         while let Ok(req) = self.popup_requested_rx.try_recv() {
             requests.push(req);
         }
+        // items.id=1026 (PANE-4): a popup asked for by a pane closed since is
+        // not shown; dropping its request closes its browser.
+        requests.retain(|req| self.panes.contains_key(&req.parent_key));
 
         let mut notifications = Vec::new();
         for req in requests {
@@ -1146,7 +1160,7 @@ impl PaneManager {
         let mut ready_keys = Vec::new();
         let mut closed_keys = Vec::new();
         for (key, popup) in self.popups.iter_mut() {
-            let Ok(event) = popup.events_rx.try_recv() else {
+            let Some(event) = popup.events_rx.try_recv() else {
                 continue;
             };
             match event {
@@ -1166,6 +1180,49 @@ impl PaneManager {
         }
 
         finish_self_closed_popups(&mut self.popups, closed_keys)
+    }
+
+    /// The browser a pane or popup has now, with its render handler's
+    /// generation, which tells it from an earlier or later one of the same key.
+    fn target_browser(&self, target: &FocusTarget) -> Option<(cef::Browser, u64)> {
+        match target {
+            FocusTarget::Pane(key) => {
+                let pane = self.panes.get(key)?;
+                Some((pane.browser_lifecycle.browser()?.clone(), pane.generation))
+            }
+            FocusTarget::Popup(key) => {
+                let popup = self.popups.get(key)?;
+                Some((popup.lifecycle.browser()?.clone(), popup.generation))
+            }
+        }
+    }
+
+    fn target_host(&self, target: &FocusTarget) -> Option<(cef::BrowserHost, u64)> {
+        let (browser, generation) = self.target_browser(target)?;
+        Some((browser.host()?, generation))
+    }
+
+    /// items.id=369: CEF cannot write the platform clipboard from this
+    /// off-screen browser under Wayland, so QR writes its cached selection.
+    fn copy_selection(&self, target: &FocusTarget) {
+        let (key, selected) = match target {
+            FocusTarget::Pane(key) => (
+                key,
+                crate::cloud_chat_gpu_pane::render::pane_selected_text(key),
+            ),
+            FocusTarget::Popup(key) => (
+                key,
+                crate::cloud_chat_gpu_pane::render::popup_selected_text(key),
+            ),
+        };
+        let Some(text) = selected.filter(|t| !t.is_empty()) else {
+            return;
+        };
+        if let Err(e) = self.app_handle.clipboard().write_text(text) {
+            log::warn!(
+                "cloud_chat_gpu_pane::pane_host: items.id=369 clipboard write failed, pane={key}: {e}"
+            );
+        }
     }
 
     /// items.id=234: drains `PaneLoadHandler::on_load_start`'s navigate-away
@@ -1438,6 +1495,7 @@ fn build_pane_manager(
         first_load_clear: None,
         open_pane_count: Arc::new(AtomicUsize::new(0)),
         last_focus: None,
+        pastes: PendingPastes::default(),
         popups: HashMap::new(),
         popup_requested_tx,
         popup_requested_rx,
@@ -1552,6 +1610,7 @@ fn context_menu_items(is_editable: bool, has_selection: bool) -> Vec<(&'static s
 /// request cancelled, if there is nothing to offer.
 fn build_context_menu(
     app_handle: &tauri::AppHandle,
+    paste: Box<dyn Fn()>,
     resolved: ResolvedContextMenuRequest,
 ) -> Option<NativeMenu> {
     let ResolvedContextMenuRequest {
@@ -1583,6 +1642,12 @@ fn build_context_menu(
             callback.cancel();
             return;
         };
+        if action == MenuId::PASTE {
+            // items.id=1026: not CEF's own command (menu_paste).
+            callback.cancel();
+            paste();
+            return;
+        }
         if matches!(action, MenuId::COPY | MenuId::CUT) {
             // items.id=369: CEF's own Wayland clipboard *write* path is
             // structurally broken for this OSR embedding -- write through
@@ -1622,49 +1687,35 @@ fn build_context_menu(
 /// platform show a menu for each. `view_size`, not logical pixels -- the menu
 /// position adds the pane's offset in it to CEF's own view coordinates.
 fn drain_and_show_context_menus(
-    manager: &Rc<RefCell<PaneManager>>,
+    pane_host: &PaneHost,
     app_handle: &tauri::AppHandle,
-    surface: &dyn PaneSurface,
     view_size: (u32, u32),
     layout: &HashMap<PaneKey, PaneRectFraction>,
 ) {
     let context_menu_requests = {
-        let mut mgr = manager.borrow_mut();
+        let mut mgr = pane_host.manager.borrow_mut();
         mgr.drain_context_menu_requests(view_size, layout)
     };
     for resolved in context_menu_requests {
-        if let Some(menu) = build_context_menu(app_handle, resolved) {
-            surface.present_context_menu(menu);
+        let target = match &resolved.request.surface {
+            ContextMenuSurface::Pane(key) => FocusTarget::Pane(key.clone()),
+            ContextMenuSurface::Popup(key) => FocusTarget::Popup(key.clone()),
+        };
+        // The browser the menu is for; a Paste chosen later goes to no other.
+        let generation = pane_host
+            .manager
+            .borrow()
+            .target_browser(&target)
+            .map(|(_, g)| g);
+        let host = pane_host.clone();
+        let paste = Box::new(move || {
+            if let Some(generation) = generation {
+                host.menu_paste(target.clone(), generation);
+            }
+        });
+        if let Some(menu) = build_context_menu(app_handle, paste, resolved) {
+            pane_host.surface.present_context_menu(menu);
         }
-    }
-}
-
-/// What a forwarded key does to the OS clipboard, beyond reaching CEF.
-#[derive(Debug, PartialEq, Eq)]
-enum ClipboardChord {
-    /// Command+C or Command+X: write the cached selection (items.id=369).
-    CopySelection,
-    /// Command+V: insert the clipboard's text (items.id=547).
-    Paste,
-}
-
-/// Only the key-down of a command chord does anything; `command` is the
-/// platform's command key (`PaneSurface::is_command_modifier`).
-fn clipboard_chord(
-    event_type: PaneKeyEventType,
-    command: bool,
-    windows_key_code: i32,
-) -> Option<ClipboardChord> {
-    const VK_C: i32 = 0x43;
-    const VK_V: i32 = 0x56;
-    const VK_X: i32 = 0x58;
-    if !command || !matches!(event_type, PaneKeyEventType::RawKeyDown) {
-        return None;
-    }
-    match windows_key_code {
-        VK_C | VK_X => Some(ClipboardChord::CopySelection),
-        VK_V => Some(ClipboardChord::Paste),
-        _ => None,
     }
 }
 
@@ -1747,29 +1798,18 @@ impl PaneHost {
 
     /// One frame's work before drawing, in this order: new browsers and sizes,
     /// page zoom, popup events, context menus. `view_size` is the content area
-    /// in view pixels. `popup_area` is the size a new popup is placed in; the
-    /// Linux host passes logical pixels, which differ from `view_size` above a
-    /// GTK scale of 1.
-    pub(super) fn tick(
-        &self,
-        layout: &HashMap<PaneKey, PaneRectFraction>,
-        popup_area: (u32, u32),
-        view_size: (u32, u32),
-    ) {
+    /// in view pixels, and new popups are placed in it too (items.id=1026,
+    /// PANE-8: the Linux host passed logical pixels for that, so popups were
+    /// oversized at a GTK scale of 2).
+    pub(super) fn tick(&self, layout: &HashMap<PaneKey, PaneRectFraction>, view_size: (u32, u32)) {
         sync_frame_sizes(&self.manager, view_size, layout);
         // items.id=1006: after the sizes, which also deliver newly created
         // browsers.
         let k = self.surface.pane_scale();
         self.manager.borrow_mut().sync_zoom(k);
         let app_handle = self.manager.borrow().app_handle.clone();
-        drain_and_emit_popup_notifications(&self.manager, &app_handle, popup_area, layout);
-        drain_and_show_context_menus(
-            &self.manager,
-            &app_handle,
-            &*self.surface,
-            view_size,
-            layout,
-        );
+        drain_and_emit_popup_notifications(&self.manager, &app_handle, view_size, layout);
+        drain_and_show_context_menus(self, &app_handle, view_size, layout);
     }
 
     pub(super) fn pump_begin_frames(&self) {
@@ -1814,6 +1854,25 @@ impl PaneHost {
         css_to_view(x, y, self.surface.pane_scale())
     }
 
+    /// Opens a pane. `Err` is for the person: the pane is not open
+    /// (items.id=1026, PANE-11; a failure used to leave it shown as open).
+    fn open(&self, key: PaneKey, url: String, login_hosts: Arc<HostSet>) -> Result<(), String> {
+        let Some(size) = self.surface.view_size_for_open() else {
+            log::warn!(
+                "cloud_chat_gpu_pane::pane_host: open requested before shared RenderState \
+                 was ready (GLArea not realized yet) -- pane={key} not opened"
+            );
+            return Err(OPEN_FAILED_MESSAGE.to_string());
+        };
+        // `open_pane`'s own already-open guard handles a caller re-opening an
+        // already-open pane, which the frontend does routinely.
+        self.manager
+            .borrow_mut()
+            .open_pane(key, url, login_hosts, size)?;
+        self.queue_draw();
+        Ok(())
+    }
+
     /// Dispatches one `PaneCommand` -- called from `commands::cloud_chat_pane`'s
     /// async IPC handlers via `AppHandle::run_on_main_thread`, which is the
     /// real cross-thread mechanism now (previously a fire-and-forget
@@ -1825,33 +1884,6 @@ impl PaneHost {
     /// analogous wake-timing gap here.
     pub fn dispatch(&self, command: PaneCommand) {
         match command {
-            PaneCommand::Open {
-                key,
-                url,
-                login_hosts,
-            } => {
-                let size = match self.surface.view_size_for_open() {
-                    Some(size) => size,
-                    None => {
-                        log::warn!(
-                            "cloud_chat_gpu_pane::pane_host: open requested before shared RenderState \
-                             was ready (GLArea not realized yet) -- pane={key} not opened"
-                        );
-                        return;
-                    }
-                };
-                // `open_pane`'s own already-open guard (below) handles a
-                // caller re-`Open`ing an already-open pane -- the frontend
-                // does this routinely, confirmed by hand this session, a
-                // normal, existing occurrence. No pre-check needed here
-                // anymore: unlike the superseded sibling-widget design,
-                // nothing is built or added to any widget tree before
-                // `open_pane` runs, so there's nothing left to orphan.
-                self.manager
-                    .borrow_mut()
-                    .open_pane(key, url, login_hosts, size);
-                self.queue_draw();
-            }
             PaneCommand::Close { key } => {
                 self.manager.borrow_mut().close_pane(&key);
                 self.queue_draw();
@@ -1932,137 +1964,23 @@ impl PaneHost {
                 character,
                 modifiers,
             } => {
-                let mut mgr = self.manager.borrow_mut();
-                mgr.last_focus = Some(FocusTarget::Pane(key.clone()));
                 // items.id=365 (deferred): see MouseClick's comment above.
                 #[cfg(debug_assertions)]
                 diag::input_dropped(
                     "KeyEvent",
                     matches!(event_type, PaneKeyEventType::RawKeyDown),
                     &key,
-                    || pane_input_probe(&mgr, &key),
+                    || pane_input_probe(&self.manager.borrow(), &key),
                 );
-                let browser_opt = mgr
-                    .panes
-                    .get(&key)
-                    .and_then(|p| p.browser_lifecycle.browser());
-                if let Some(host) = browser_opt.as_ref().and_then(|b| b.host()) {
-                    let cef_type = match event_type {
-                        PaneKeyEventType::RawKeyDown => KeyEventType::RAWKEYDOWN,
-                        PaneKeyEventType::Char => KeyEventType::CHAR,
-                        PaneKeyEventType::KeyUp => KeyEventType::KEYUP,
-                    };
-                    let ev = KeyEvent {
-                        size: std::mem::size_of::<KeyEvent>(),
-                        type_: cef_type,
-                        modifiers: cef_modifiers_from_dom(
-                            modifiers.shift,
-                            modifiers.ctrl,
-                            modifiers.alt,
-                            modifiers.meta,
-                            0,
-                        ),
-                        windows_key_code,
-                        native_key_code: self.surface.native_key_code(windows_key_code),
-                        is_system_key: 0,
-                        character,
-                        unmodified_character: character,
-                        focus_on_editable_field: 0,
-                    };
-                    host.send_key_event(Some(&ev));
-
-                    // items.id=369: bridge CEF's own selected-text cache
-                    // (fed by `on_text_selection_changed`, render.rs) onto
-                    // the OS clipboard via QR's own already-working native
-                    // clipboard write -- see `PANE_SELECTED_TEXT`'s own doc
-                    // for why this pane can't reach the platform clipboard
-                    // on its own under Wayland. RawKeyDown only (matches
-                    // the dropped-key check above): CEF still gets Char/KeyUp for
-                    // this same physical keypress as usual, this is purely
-                    // additive. Ctrl+X (Cut) is included -- CEF's own
-                    // in-page removal of the selection proceeds
-                    // independently of this write, same as Ctrl+C leaves
-                    // the in-page selection untouched.
-                    let chord = clipboard_chord(
+                self.key_event(
+                    FocusTarget::Pane(key),
+                    KeyInput {
                         event_type,
-                        self.surface.is_command_modifier(&modifiers),
                         windows_key_code,
-                    );
-                    if chord == Some(ClipboardChord::CopySelection) {
-                        if let Some(text) =
-                            crate::cloud_chat_gpu_pane::render::pane_selected_text(&key)
-                        {
-                            if !text.is_empty() {
-                                if let Err(e) = mgr.app_handle.clipboard().write_text(text) {
-                                    log::warn!(
-                                        "cloud_chat_gpu_pane::pane_host: items.id=369 clipboard write failed, pane={key}: {e}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    // items.id=547: `host.send_key_event` above delivers
-                    // Ctrl+V's RawKeyDown/Char/KeyUp to CEF exactly like any
-                    // other key (confirmed live: no DIAG items.id=365 drop
-                    // warning fires for it, and plain typing into this same
-                    // pane works correctly, so CEF-side focus/input routing
-                    // itself was never the gap) -- but nothing pasted.
-                    // `Frame::paste()` (CEF's own "Paste" editing command)
-                    // reached the correct, focused main frame with no error
-                    // and still had no effect, live-confirmed via temporary
-                    // DIAG logging -- consistent with items.id=369's
-                    // "CEF's clipboard write path is broken under Wayland"
-                    // finding extending to the read direction too (paste's
-                    // internal ExecuteEditCommand reads through the same
-                    // platform clipboard service that write goes through),
-                    // even though that item's own doc only ever confirmed
-                    // write. Reads the OS clipboard on QR's own
-                    // already-working native path instead and inserts it
-                    // directly via `ime_commit_text` -- CEF's IME
-                    // text-insertion API, which never touches CEF's own
-                    // clipboard. The `replacement_range: None` on the first
-                    // attempt also silently no-op'd; explicitly passing
-                    // CEF's `{u32::MAX, u32::MAX}` sentinel (documented as
-                    // "no replacement, insert at cursor") fixed that.
-                    // Confirmed the Rust binding itself is not the cause --
-                    // the generated binding (cef 151.1.0+151.3.12,
-                    // x86_64_unknown_linux_gnu.rs; not re-read on 156) marshals
-                    // `replacement_range: Option<&Range>` via
-                    // `.map(...).unwrap_or(std::ptr::null())`, so `None`
-                    // correctly crosses the FFI boundary as a true null
-                    // pointer, not a zero-initialized struct. Why CEF/
-                    // Chromium's own native handling of a null
-                    // `replacement_range` no-ops for this specific
-                    // ime_commit_text path on this CEF build is unconfirmed
-                    // -- flagging as an open question rather than asserting
-                    // a mechanism, not worth chasing further given the
-                    // explicit sentinel is simpler and live-confirmed
-                    // working end to end regardless. RawKeyDown only, same
-                    // reasoning as the copy/cut bridge: purely additive,
-                    // CEF's own (currently inert) attempt via the
-                    // already-forwarded key event proceeds independently.
-                    if chord == Some(ClipboardChord::Paste) {
-                        match mgr.app_handle.clipboard().read_text() {
-                            Ok(text) if !text.is_empty() => {
-                                host.ime_commit_text(
-                                    Some(&cef::CefString::from(text.as_str())),
-                                    Some(&cef::Range {
-                                        from: u32::MAX,
-                                        to: u32::MAX,
-                                    }),
-                                    0,
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                log::warn!(
-                                    "cloud_chat_gpu_pane::pane_host: items.id=547 clipboard read failed, pane={key}: {e}"
-                                );
-                            }
-                        }
-                    }
-                }
+                        character,
+                        modifiers,
+                    },
+                );
             }
             PaneCommand::MouseMove {
                 key,
@@ -2263,45 +2181,15 @@ impl PaneHost {
                 windows_key_code,
                 character,
                 modifiers,
-            } => {
-                let mut mgr = self.manager.borrow_mut();
-                // items.id=368: was entirely missing before -- PopupKeyEvent
-                // never wrote last_focus (or its old focused_pane
-                // predecessor), so typing into an already-open popup without
-                // a fresh click first left last_focus stale/wrong. Matches
-                // KeyEvent's own unconditional-per-event pattern above.
-                mgr.last_focus = Some(FocusTarget::Popup(key.clone()));
-                if let Some(host) = mgr
-                    .popups
-                    .get(&key)
-                    .and_then(|p| p.lifecycle.browser())
-                    .and_then(|b| b.host())
-                {
-                    let cef_type = match event_type {
-                        PaneKeyEventType::RawKeyDown => KeyEventType::RAWKEYDOWN,
-                        PaneKeyEventType::Char => KeyEventType::CHAR,
-                        PaneKeyEventType::KeyUp => KeyEventType::KEYUP,
-                    };
-                    let ev = KeyEvent {
-                        size: std::mem::size_of::<KeyEvent>(),
-                        type_: cef_type,
-                        modifiers: cef_modifiers_from_dom(
-                            modifiers.shift,
-                            modifiers.ctrl,
-                            modifiers.alt,
-                            modifiers.meta,
-                            0,
-                        ),
-                        windows_key_code,
-                        native_key_code: self.surface.native_key_code(windows_key_code),
-                        is_system_key: 0,
-                        character,
-                        unmodified_character: character,
-                        focus_on_editable_field: 0,
-                    };
-                    host.send_key_event(Some(&ev));
-                }
-            }
+            } => self.key_event(
+                FocusTarget::Popup(key),
+                KeyInput {
+                    event_type,
+                    windows_key_code,
+                    character,
+                    modifiers,
+                },
+            ),
             PaneCommand::ClosePopup { key } => {
                 // A send error means the receiver is gone (app teardown):
                 // nothing left to close.
@@ -2349,6 +2237,135 @@ impl PaneHost {
                 }
             }
         }
+    }
+
+    /// A key forwarded to a pane or popup. items.id=368: it is also the last
+    /// thing interacted with, popup or pane (FocusTarget's own doc).
+    fn key_event(&self, target: FocusTarget, input: KeyInput) {
+        self.manager.borrow_mut().last_focus = Some(target.clone());
+        self.route_key(target, input);
+    }
+
+    fn route_key(&self, target: FocusTarget, input: KeyInput) {
+        let ticket = {
+            let mut mgr = self.manager.borrow_mut();
+            let Some((host, generation)) = mgr.target_host(&target) else {
+                return;
+            };
+            let Some(input) = mgr.pastes.hold(&target, generation, input) else {
+                return;
+            };
+            let command = self.surface.is_command_modifier(&input.modifiers);
+            let chord = key_input::chord(input.event_type, command, input.windows_key_code);
+            match chord {
+                Chord::PasteChar => return,
+                Chord::Paste => mgr.pastes.begin(target, generation, Fallback::Key(input)),
+                Chord::Plain | Chord::CopySelection => {
+                    self.send_key(&host, &input);
+                    if chord == Chord::CopySelection {
+                        mgr.copy_selection(&target);
+                    }
+                    return;
+                }
+            }
+        };
+        self.request_paste(ticket);
+    }
+
+    fn send_key(&self, host: &cef::BrowserHost, input: &KeyInput) {
+        let native = self.surface.native_key_code(input.windows_key_code);
+        host.send_key_event(Some(&key_input::cef_key_event(input, native)));
+    }
+
+    /// The context menu's Paste, for the browser the menu was opened on. It
+    /// takes the same path as the key, so it works where CEF cannot read the
+    /// clipboard itself (PANE-12).
+    fn menu_paste(&self, target: FocusTarget, generation: u64) {
+        let ticket = {
+            let mut mgr = self.manager.borrow_mut();
+            let current = mgr.target_host(&target).map(|(_, g)| g);
+            if current != Some(generation) || mgr.pastes.is_pending(&target, generation) {
+                return;
+            }
+            mgr.pastes.begin(target, generation, Fallback::Menu)
+        };
+        self.request_paste(ticket);
+    }
+
+    /// Call with the manager not borrowed (`read_clipboard_text`).
+    fn request_paste(&self, ticket: u64) {
+        // A clipboard owner that never answers must not hold the keyboard.
+        let manager = self.manager.clone();
+        self.surface.run_on_main_every(
+            PASTE_WAIT,
+            Box::new(move || {
+                if manager.borrow_mut().pastes.expire(ticket) {
+                    log::warn!(
+                        "cloud_chat_gpu_pane::pane_host: the clipboard did not answer; \
+                         the paste and the keys behind it are dropped"
+                    );
+                }
+                false
+            }),
+        );
+        let host = self.clone();
+        self.surface
+            .read_clipboard_text(Box::new(move |text| host.paste_arrived(ticket, text)));
+    }
+
+    fn paste_arrived(&self, ticket: u64, text: Option<String>) {
+        let (target, held) = {
+            let mut mgr = self.manager.borrow_mut();
+            let Some(target) = mgr.pastes.target_of(ticket) else {
+                return;
+            };
+            let browser = mgr.target_browser(&target);
+            let current = browser.as_ref().map(|(_, g)| *g);
+            let Some((fallback, held)) = mgr.pastes.finish(ticket, current) else {
+                return;
+            };
+            let Some((browser, _)) = browser else {
+                return;
+            };
+            let Some(host) = browser.host() else {
+                return;
+            };
+            match text.filter(|t| !t.is_empty()) {
+                // `{u32::MAX, u32::MAX}` is CEF's "insert at the cursor"; a
+                // null range silently did nothing (items.id=547).
+                Some(text) => host.ime_commit_text(
+                    Some(&cef::CefString::from(text.as_str())),
+                    Some(&cef::Range {
+                        from: u32::MAX,
+                        to: u32::MAX,
+                    }),
+                    0,
+                ),
+                None => match fallback {
+                    Fallback::Key(input) => self.send_key(&host, &input),
+                    Fallback::Menu => {
+                        if let Some(frame) = browser.focused_frame() {
+                            frame.paste();
+                        }
+                    }
+                },
+            }
+            (target, held)
+        };
+        for input in held {
+            self.route_key(target.clone(), input);
+        }
+    }
+
+    /// Every popup the host tracks, hidden ones included, with the rect its
+    /// opened event carried (items.id=1026, PANE-10).
+    fn popups(&self) -> Vec<(PaneKey, PaneRectFraction)> {
+        self.manager
+            .borrow()
+            .popups
+            .iter()
+            .map(|(key, popup)| (key.clone(), popup.rect))
+            .collect()
     }
 
     /// Every currently-open pane's key, in open order.
@@ -2408,6 +2425,24 @@ pub fn install(
     let count = host.open_pane_count();
     HOST.with(|h| *h.borrow_mut() = Some(host));
     Some(count)
+}
+
+/// Opens a pane on the process-wide host. Main thread only, like `dispatch`.
+pub fn open(key: PaneKey, url: String, login_hosts: Arc<HostSet>) -> Result<(), String> {
+    HOST.with(|h| match h.borrow().as_ref() {
+        Some(host) => host.open(key, url, login_hosts),
+        None => Err(OPEN_FAILED_MESSAGE.to_string()),
+    })
+}
+
+/// The process-wide host's popups. Main thread only, like `dispatch`.
+pub fn popups() -> Vec<(PaneKey, PaneRectFraction)> {
+    HOST.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(PaneHost::popups)
+            .unwrap_or_default()
+    })
 }
 
 /// Runs `command` against the process-wide pane host. Must be called from
@@ -2704,22 +2739,6 @@ mod boundary_tests {
     }
 
     #[test]
-    fn only_a_command_key_down_touches_the_clipboard() {
-        use ClipboardChord::{CopySelection, Paste};
-        use PaneKeyEventType::{Char, KeyUp, RawKeyDown};
-        assert_eq!(clipboard_chord(RawKeyDown, true, 0x43), Some(CopySelection));
-        assert_eq!(clipboard_chord(RawKeyDown, true, 0x58), Some(CopySelection));
-        assert_eq!(clipboard_chord(RawKeyDown, true, 0x56), Some(Paste));
-        // Without the command key, on another event, or on another key.
-        for code in [0x43, 0x56, 0x58] {
-            assert_eq!(clipboard_chord(RawKeyDown, false, code), None);
-            assert_eq!(clipboard_chord(Char, true, code), None);
-            assert_eq!(clipboard_chord(KeyUp, true, code), None);
-        }
-        assert_eq!(clipboard_chord(RawKeyDown, true, 0x41), None);
-    }
-
-    #[test]
     fn only_the_active_panes_popup_is_drawn() {
         let rect = PaneRectFraction {
             x: 0.1,
@@ -2742,7 +2761,7 @@ mod boundary_tests {
     }
 
     fn test_popup_state(generation: u64) -> PopupState {
-        let (_tx, events_rx) = std::sync::mpsc::channel();
+        let (_tx, events_rx) = mailbox();
         PopupState {
             lifecycle: PopupLifecycleState::Creating,
             events_rx,

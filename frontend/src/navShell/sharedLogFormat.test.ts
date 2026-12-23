@@ -114,6 +114,7 @@ const sent: SharedLogItem = {
   kept_back: [{ kind: 'other', text: null }],
   document_type: null,
   summary: null,
+  search: null,
 }
 assert.equal(
   itemSentence(sent, t),

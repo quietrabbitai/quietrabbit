@@ -13,6 +13,8 @@ mod lex;
 use lex::{has_word, lex};
 
 const SHARED: &[&str] = &[
+    "key_input.rs",
+    "mailbox.rs",
     "pane_command.rs",
     "pane_host.rs",
     "pane_scale.rs",

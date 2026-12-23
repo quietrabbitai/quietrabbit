@@ -9,6 +9,8 @@ paths:
 
 - Account creation order (items.id=614, 630): an account row is written only after its first per-account databases (integration_keys.db, cloud_chat_cookies.db) exist, and a failed first-run bootstrap removes users/<user_id>/ and leaves no row. A later login recreates a missing first database under the same data key.
 
+- First-run Persona (items.id=685, decisions.id=867): finish_login creates "Personal" (standard) only when called with first_run (the bootstrap), when the account has none, under its writer lease and after install_session. One attempt; a failure is logged and never fails the sign-in. Never at a later sign-in: the frontend's empty-state card (navShell/persona/FirstPersonaCard.tsx) covers an account with none, and navShell/firstPersona.ts holds the once-per-load selection of an only Persona (through handleStartNewChat, never by setting the Persona alone). The seeded Focus set is provisional: compare with SEEDED_FOCUS_IDS.
+
 - Recovery key: BIP39 mnemonic of 256-bit recovery entropy, independent of the data key. The app stores only the derived recovery public key and the data key sealed to it; every password change, restore and new recovery phrase rotates the data key. See AUTH_MULTIUSER_ARCHITECTURE.md Sections 4.0 and 5.1.
 
 ## Account lockout (items.id=632, decisions.id=856 and 975)

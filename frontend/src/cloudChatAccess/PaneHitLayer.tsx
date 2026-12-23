@@ -22,10 +22,11 @@ import { useCallback, useEffect, useRef } from 'react'
 import {
   commands,
   type PaneEventModifiers,
-  type PaneKeyEventType,
   type PaneMouseButton,
   type ZoomDirection,
 } from '../bindings'
+import { sendInput } from './inputQueue'
+import { keyDownStrokes, keyUpStrokes, type PaneKeyStroke } from './paneKeys'
 import type { PanePixelRect } from './paneLayout'
 
 export interface PaneHitLayerProps {
@@ -77,10 +78,12 @@ const PROVIDER_ID_ATTR = 'data-provider-id'
  *  convention of matching Windows virtual-key codes -- exactly what CEF's
  *  `KeyEvent::windows_key_code` expects regardless of platform. See
  *  `forward_pane_key`'s own doc (commands/cloud_chat_pane.rs) for why there's no
- *  real native/hardware code to send alongside it. */
-function forwardKey(providerId: string, e: KeyboardEvent, type: PaneKeyEventType) {
-  const character = e.key.length === 1 ? e.key.charCodeAt(0) : 0
-  void commands.forwardPaneKey(providerId, type, e.keyCode, character, domModifiers(e))
+ *  real native/hardware code to send alongside it. Which events a key sends is
+ *  paneKeys.ts. */
+function forwardKeys(providerId: string, strokes: PaneKeyStroke[], modifiers: PaneEventModifiers) {
+  for (const { type, keyCode, character } of strokes) {
+    sendInput(() => commands.forwardPaneKey(providerId, type, keyCode, character, modifiers))
+  }
 }
 
 /** items.id=364: Ctrl+=/Ctrl+-/Ctrl+0 are intercepted here rather than
@@ -166,7 +169,7 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
       const entry = { rafId: 0, x, y, leaving, buttons, modifiers }
       entry.rafId = requestAnimationFrame(() => {
         delete pendingMove.current[providerId]
-        void commands.forwardPaneMouseMove(providerId, entry.x, entry.y, entry.leaving, entry.buttons, entry.modifiers)
+        sendInput(() => commands.forwardPaneMouseMove(providerId, entry.x, entry.y, entry.leaving, entry.buttons, entry.modifiers))
       })
       pendingMove.current[providerId] = entry
     },
@@ -181,14 +184,14 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
     if (!pending) return
     cancelAnimationFrame(pending.rafId)
     delete pendingMove.current[providerId]
-    void commands.forwardPaneMouseMove(
+    sendInput(() => commands.forwardPaneMouseMove(
       providerId,
       pending.x,
       pending.y,
       pending.leaving,
       pending.buttons,
       pending.modifiers,
-    )
+    ))
   }, [])
 
   // Wheel needs a real (non-passive) native listener, not React's onWheel:
@@ -208,7 +211,7 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
       if (!providerId) return
       e.preventDefault()
       const { dx, dy } = wheelDeltaPixels(e)
-      void commands.forwardPaneMouseWheel(providerId, e.offsetX, e.offsetY, dx, dy, domModifiers(e))
+      sendInput(() => commands.forwardPaneMouseWheel(providerId, e.offsetX, e.offsetY, dx, dy, domModifiers(e)))
     }
     wrapper.addEventListener('wheel', handler, { passive: false })
     return () => wrapper.removeEventListener('wheel', handler)
@@ -242,7 +245,7 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
             const detail = e.nativeEvent.detail || 1
             flushPendingMove(providerId)
             lastButtonDown.current[providerId] = { button, detail }
-            void commands.forwardPaneMouseClick(
+            sendInput(() => commands.forwardPaneMouseClick(
               providerId,
               e.nativeEvent.offsetX,
               e.nativeEvent.offsetY,
@@ -251,7 +254,7 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
               detail,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            )
+            ))
           }}
           onContextMenu={(e) => {
             // items.id=379: without this, a right-click still reaches CEF
@@ -272,7 +275,7 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
             if (button === null) return
             flushPendingMove(providerId)
             delete lastButtonDown.current[providerId]
-            void commands.forwardPaneMouseClick(
+            sendInput(() => commands.forwardPaneMouseClick(
               providerId,
               e.nativeEvent.offsetX,
               e.nativeEvent.offsetY,
@@ -281,14 +284,14 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
               e.nativeEvent.detail || 1,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            )
+            ))
           }}
           onPointerCancel={(e) => {
             flushPendingMove(providerId)
             const down = lastButtonDown.current[providerId]
             if (!down) return
             delete lastButtonDown.current[providerId]
-            void commands.forwardPaneMouseClick(
+            sendInput(() => commands.forwardPaneMouseClick(
               providerId,
               e.nativeEvent.offsetX,
               e.nativeEvent.offsetY,
@@ -297,7 +300,7 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
               down.detail,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            )
+            ))
           }}
           onPointerMove={(e) => {
             scheduleMove(
@@ -326,14 +329,11 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
               void commands.adjustPaneZoom(providerId, zoomDirection)
               return
             }
-            forwardKey(providerId, e.nativeEvent, 'RawKeyDown')
-            if (e.key.length === 1) {
-              forwardKey(providerId, e.nativeEvent, 'Char')
-            }
+            forwardKeys(providerId, keyDownStrokes(e.nativeEvent), domModifiers(e))
           }}
           onKeyUp={(e) => {
             e.preventDefault()
-            forwardKey(providerId, e.nativeEvent, 'KeyUp')
+            forwardKeys(providerId, keyUpStrokes(e.nativeEvent), domModifiers(e))
           }}
         />
       ))}

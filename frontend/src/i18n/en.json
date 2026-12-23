@@ -373,8 +373,16 @@
       "chatPlaceholder": "Chat -- not yet wired for this screen.",
       "cloudChatUnavailable": "Choose a Persona to start chatting."
     },
+    "firstPersona": {
+      "title": "Create your first space",
+      "body": "Your chats and documents are kept in a Persona. Create one called Personal to get started.",
+      "create": "Create Personal",
+      "creating": "Creating...",
+      "error": "Couldn't create it: {{message}}"
+    },
     "chat": {
       "emptyTranscript": "No messages yet.",
+      "firstUseLine": "You're in your {{name}} space.",
       "loadError": "Could not load messages: {{message}}",
       "sendError": "Could not send: {{message}}",
       "inputLabel": "Message",
@@ -590,7 +598,7 @@
     "shared": {
       "button": "What QR shared",
       "title": "What QR shared from {{persona}}",
-      "purpose": "What left this computer, what was kept back, and the choices you made. Only summaries are shown, never the content itself.",
+      "purpose": "What left this computer, what was kept back, and the choices you made. Only summaries are shown, never the content itself, apart from the web searches you approved.",
       "loading": "Loading…",
       "loadError": "Could not load this view: {{message}}",
       "itemsError": "Could not load the details of this group.",
@@ -614,6 +622,7 @@
       "hideDetails": "Hide details",
       "showBackground": "Show background checks ({{count}})",
       "hideBackground": "Hide background checks",
+      "detailSearch": "Search:",
       "detailWhen": "When",
       "detailWhat": "What happened",
       "detailRecorded": "Recorded",
@@ -707,8 +716,39 @@
         "choiceSensitiveOverride": "You chose to send something that was marked sensitive.",
         "choiceGenerated": "{{provider}} wrote a draft after you approved it.",
         "choiceChecked": "{{provider}} checked a draft after you approved it.",
-        "choiceOutputChecked": "A finished draft was checked for private details before it was shown."
+        "choiceOutputChecked": "A finished draft was checked for private details before it was shown.",
+        "sentWebSearch": "You opened a web search in DuckDuckGo.",
+        "sentWebSearchPrivate": "You opened a web search in DuckDuckGo that included private details.",
+        "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent."
       }
+    },
+    "webSearch": {
+      "title": "Search the web?",
+      "plain": "Quiet Rabbit can open this search in DuckDuckGo in your browser. Nothing has been sent yet.",
+      "sensitive": "This search may include private details. Choose which one to send, or edit it.",
+      "labelCleaned": "Without private details",
+      "labelAsWritten": "As written",
+      "search": "Search",
+      "edit": "Edit",
+      "cancel": "Cancel",
+      "searchCleaned": "Search without private details",
+      "searchAsWritten": "Search as written",
+      "check": "Check this search",
+      "copy": "Copy search",
+      "history": "Your browser will keep this search in its history, like any search you type yourself.",
+      "editedPrivate": "Your changes include private details. Choose which one to send, or edit again.",
+      "opened": "Search opened in your browser. If nothing opened, copy the search and paste it into your browser.",
+      "pasteHint": "For help with what you find, paste it into this chat.",
+      "copied": "Copied.",
+      "cancelled": "Search cancelled. Nothing was sent.",
+      "openFailed": "Your browser could not be opened. Copy the search and paste it into your browser.",
+      "localOnly": "Web search is off because this chat is set to stay on this device.",
+      "checkNotReady": "Web search is not available until the privacy check is ready. Nothing was sent.",
+      "checkFailed": "Quiet Rabbit could not check this search for private details, so it was not sent.",
+      "errorNotWaiting": "This search is no longer waiting. Nothing was sent. Ask again to search.",
+      "errorRecordFailed": "Quiet Rabbit could not record this search, so it was not sent.",
+      "errorTooLong": "This search is too long. Shorten it to 500 characters or fewer.",
+      "errorEmpty": "Type something to search for."
     },
     "activeBoardPane": {
       "loadError": "Could not load the board: {{message}}",

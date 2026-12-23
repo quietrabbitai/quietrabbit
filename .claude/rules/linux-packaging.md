@@ -45,7 +45,14 @@ path. `/usr/lib/Quiet Rabbit/` holds resources only.
   xdg-utils is Recommends (opening links). The name was checked on 2026-11-30
   in the file lists on packages.debian.org (bookworm, trixie) and
   packages.ubuntu.com (noble) and in Fedora 45's mdapi.fedoraproject.org.
-- Other libraries that CEF names for loading at run time (libEGL, libGL,
+- Also by hand (items.id=1026): libGLESv2.so.2 and libEGL.so.1, which the
+  Cloud Chat pane host loads by name; without them the app runs with Cloud Chat
+  off. .deb: the table's `deb_by_name` (libgles2, libegl1). .rpm: two
+  `rpm_by_name` sonames. Checked on 2026-12-22 in the file lists on
+  packages.debian.org (bookworm, trixie), Ubuntu noble (libegl1 on
+  packages.ubuntu.com, both in archive.ubuntu.com's Contents) and Fedora
+  rawhide's mdapi.fedoraproject.org (libglvnd-gles, libglvnd-egl).
+- Other libraries that CEF names for loading at run time (libGL,
   libpulse, libpipewire, libpci and more) are NOT declared and were not
   examined one by one.
 - tauri-cli appends libwebkit2gtk-4.1-0 and libgtk-3-0 (.rpm: the two sonames)

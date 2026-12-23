@@ -592,6 +592,9 @@ pub fn begin_drain(user_id: &str) -> Result<DrainGuard, GateError> {
         }
         u.phase = Some(Phase::Draining);
     }
+    // items.id=939: web search detection holds no lease (it writes nothing and
+    // must not make a rotation wait), so it is stopped here instead.
+    crate::conductor::web_search::approval::store().cancel_detection();
     CHANGED.notify_waiters();
     Ok(DrainGuard {
         user_id: user_id.to_owned(),
@@ -1397,6 +1400,10 @@ mod tests {
     /// take a lease, each with the reason it is safe (or required) to skip.
     const COMMAND_EXEMPT: &[(&str, &str)] = &[
         (
+            "cloud_chat_pane::list_pane_popups",
+            "takes KeyRegistry only for the session guard: reads the pane host's popup rects, writes nothing",
+        ),
+        (
             "group::list_group_members",
             "read-only (items.id=659 step 8): reads the Persona's own group.db and the Persona names, writes nothing, so a rotation cannot lose a write of it",
         ),
@@ -1718,6 +1725,13 @@ mod tests {
     /// Spawn sites that sit in a function with no lease in sight, each with why
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
+        (
+            "conductor/web_search/approval.rs::spawn_detection",
+            "items.id=939: web search detection. It reads the focus setting, the saved values \
+             and the reply's model, and writes nothing: its card is memory-only. It holds no \
+             lease so a key rotation never waits for it. begin_drain aborts it, and so do a \
+             new message and every lock.",
+        ),
         (
             "appimage_mount.rs::a_tool_still_open_for_writing_is_run_once_it_is_closed",
             "items.id=1054: a test. The thread only drops the test's own write handle on a \

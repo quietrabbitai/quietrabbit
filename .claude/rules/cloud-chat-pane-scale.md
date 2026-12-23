@@ -21,6 +21,9 @@ paths:
   rects and context-menu positions use them.
 - `k`, the pane scale, is view pixels per CSS pixel of QR's own webview. Page
   zoom, input and popup size follow it. Never use `scale_factor()` for those.
+- A new popup is placed and sized inside the view size too (items.id=1026). It
+  was given the GLArea's logical size, so at `scale_factor()` 2 the rect was a
+  fraction of half the area and the popup came out twice too large.
 
 ### What does not work (measured on CEF 156.0.15, Chromium 156.0.8078.80)
 - **GetScreenInfo's device scale factor has no effect** on this off-screen

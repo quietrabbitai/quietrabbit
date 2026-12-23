@@ -5,6 +5,8 @@
 // only behavioral difference, along with the per-reply review it fed).
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { SearchCard } from '../webSearch/SearchCard'
+import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
@@ -25,7 +27,6 @@ import { cancelRetryWait } from './retryWait'
 import { useRetryWait } from './useRetryWait'
 import {
   finalFailureStore,
-  isFreshReply,
   noticeFor,
   type ResumeBaseline,
 } from './finalFailure'
@@ -46,9 +47,24 @@ import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { StrategyChooser } from '../runPlan/StrategyChooser'
 import { PlanApprovedChip } from '../runPlan/PlanApprovedChip'
 import { RunStopNotice } from '../runPlan/RunStopNotice'
-import { isParkCode, parkEndsWriting, stopActions, type StopAction } from '../runPlan/planStops'
+import { parkEndsWriting, mayOfferLocal, stopActions, type StopAction } from '../runPlan/planStops'
+import {
+  codeRowRunIds,
+  codeRowText,
+  findParkedRun,
+  followPlan,
+  isActiveStatus,
+  isNewReply,
+  localCanHelp,
+  parkCandidates,
+  replyRow,
+  RunMoves,
+  startedAgain,
+} from '../runPlan/parkedRun'
+import { onReviewDeclined } from '../stepReview/declined'
+import * as chatApi from '../runPlan/parkedRunApi'
 import type { CardKind } from '../runPlan/planCards'
-import { simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
+import { getRunPlan, simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
 
 export interface ChatPaneProps {
   /** Matches MiddleZone's own contextKey prop verbatim -- the caller-owned
@@ -78,6 +94,9 @@ export interface ChatPaneProps {
    *  modal is open. The caller hides any native provider pane while it is,
    *  because a native pane draws above the webview and would cover the modal. */
   onCopyModalOpenChange?: (open: boolean) => void
+  /** items.id=685: the Persona's name while the account has only this one, else
+   *  null. Named in a second line under the empty transcript's notice. */
+  firstUseName?: string | null
 }
 
 /** Hand-declared, not generated: RunStatusPayload (conductor/lifecycle.rs)
@@ -240,11 +259,13 @@ export function ChatPane({
   collapsed = false,
   onExpand,
   onCopyModalOpenChange,
+  firstUseName = null,
 }: ChatPaneProps) {
   const { t } = useTranslation()
   const [messages, setMessages] = useState<MessageInfo[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
+  const [searchRound, setSearchRound] = useState(0)
   const [sendError, setSendError] = useState<string | null>(null)
   /** items.id=904 (PLAN_904 D3 A): the run plan chooser, open for a send that answered
    *  plan_required (the turn is re-sent once approved) or for a parked run's stop notice
@@ -263,6 +284,15 @@ export function ChatPane({
   /** items.id=904 (design S6): the run of this chat that parked, with its code. */
   const [runStop, setRunStop] = useState<{ runId: string; code: string } | null>(null)
   const [runStopBusy, setRunStopBusy] = useState(false)
+  /** items.id=1068: finished runs (never asked about again) and what the run events
+   *  said while a parked-run read was under way. */
+  const [settledRuns] = useState(() => new Set<string>())
+  const [runMoves] = useState(() => new RunMoves())
+  /** items.id=1068: the run statuses this chat knows (events, one read per parked-code
+   *  row), the parks seen, and a run that started again and is still to be followed. */
+  const [runStatuses, setRunStatuses] = useState<Record<string, string>>({})
+  const [seenParkedRuns] = useState(() => new Set<string>())
+  const [followRunId, setFollowRunId] = useState<string | null>(null)
   /** items.id=416: state machine for the native-copy Gate3 review UX --
    *  see the CopyReviewState/COPY_REVIEW_* constants above this component. */
   const [copyReview, setCopyReview] = useState<CopyReviewState>({ phase: 'idle' })
@@ -371,6 +401,14 @@ export function ChatPane({
     onGenerating?.(isGenerating)
   }, [isGenerating, onGenerating])
 
+  // items.id=939: leaving a chat ends its web search card and any detection.
+  useEffect(
+    () => () => {
+      if (focusId === 'quick-ask') void commands.dismissWebSearch(personaId, contextKey)
+    },
+    [personaId, contextKey, focusId],
+  )
+
   // Re-fetch on mount / contextKey change -- MiddleZone won't remount this
   // component for a contextKey change on its own (see this component's own
   // header comment), so re-fetching on identity change is this component's
@@ -380,6 +418,8 @@ export function ChatPane({
     setPlanRequest(null)
     setPlanApproved(null)
     setRunStop(null)
+    setRunStatuses({})
+    setFollowRunId(null)
     setCrossPersonaCheckError(null)
     setActiveRunId(null)
     setLiveContent('')
@@ -397,7 +437,7 @@ export function ChatPane({
     const mountRecheckTimeoutIds: number[] = []
 
     setLoadError(null)
-    commands.listMessages(personaId, contextKey).then(
+    chatApi.listMessages(personaId, contextKey).then(
       (result) => {
         if (read.stale) return
         if (result.status === 'ok') {
@@ -423,7 +463,7 @@ export function ChatPane({
           if (inFlight?.focus_run_id) {
             const runId = inFlight.focus_run_id
             const inFlightId = inFlight.id
-            commands.getRunStatus(runId,personaId).then((statusResult) => {
+            chatApi.getRunStatus(runId,personaId).then((statusResult) => {
               if (read.stale) return
               const status = statusResult.status === 'ok' ? statusResult.data : null
               const runClass = classifyRunStatus(status)
@@ -454,7 +494,7 @@ export function ChatPane({
               let attempt = 0
               const tryContent = () => {
                 if (read.stale) return
-                commands.listMessages(personaId, contextKey).then((recheck) => {
+                chatApi.listMessages(personaId, contextKey).then((recheck) => {
                   if (read.stale) return
                   if (recheck.status === 'ok') {
                     const freshRow = recheck.data.find((m) => m.id === inFlightId)
@@ -616,7 +656,7 @@ export function ChatPane({
 
     listen<MessageContentReadyPayload>('message-content-ready', (event) => {
       if (event.payload.focus_run_id !== activeRunId) return
-      commands.listMessages(personaId, contextKey).then(finalize)
+      chatApi.listMessages(personaId, contextKey).then(finalize)
     }).then((fn) => {
       if (cancelled) {
         fn()
@@ -659,7 +699,7 @@ export function ChatPane({
     // and let the existing poll/listener keep going untouched.
     const DEAD_STREAK_LIMIT = 2
     const checkStatusAndMaybeStop = (onActive?: () => void) => {
-      commands.getRunStatus(activeRunId,personaId).then((statusResult) => {
+      chatApi.getRunStatus(activeRunId,personaId).then((statusResult) => {
         if (cancelled || settled) return
         const status = statusResult.status === 'ok' ? statusResult.data : null
         const runClass = classifyRunStatus(status)
@@ -670,7 +710,7 @@ export function ChatPane({
         }
         if (runClass === 'inactive') return
         // runClass === 'dead' from here down.
-        commands.listMessages(personaId, contextKey).then((result) => {
+        chatApi.listMessages(personaId, contextKey).then((result) => {
           if (cancelled || settled) return
           const liveRow =
             result.status === 'ok'
@@ -678,7 +718,7 @@ export function ChatPane({
                   .reverse()
                   .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
               : undefined
-          if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+          if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
             finalize(result)
             return
           }
@@ -688,11 +728,21 @@ export function ChatPane({
       })
     }
 
+    // items.id=1068: a resumed run's reply may have been saved before these listeners
+    // were attached, so the row is read once now.
+    if (resumingRef.current?.runId === activeRunId) {
+      chatApi.listMessages(personaId, contextKey).then((result) => {
+        if (cancelled || settled || result.status !== 'ok') return
+        const row = replyRow(result.data, activeRunId, contextKey)
+        if (row && isNewReply(row, activeRunId, resumingRef.current)) finalize(result)
+      })
+    }
+
     // Fallback safety net (items.id=320): protects against the event above
     // being lost outright (app restart mid-run, IPC hiccup, the backend's
     // own bounded DB-write timeout), not just late.
     pollIntervalId = window.setInterval(() => {
-      commands.listMessages(personaId, contextKey).then((result) => {
+      chatApi.listMessages(personaId, contextKey).then((result) => {
         if (cancelled || settled) return
         const liveRow =
           result.status === 'ok'
@@ -700,7 +750,7 @@ export function ChatPane({
                 .reverse()
                 .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
             : undefined
-        if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+        if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
           finalize(result)
           return
         }
@@ -709,7 +759,7 @@ export function ChatPane({
     }, CONTENT_POLL_INTERVAL_MS)
 
     pollTimeoutId = window.setTimeout(() => {
-      commands.listMessages(personaId, contextKey).then((result) => {
+      chatApi.listMessages(personaId, contextKey).then((result) => {
         if (cancelled || settled) return
         const liveRow =
           result.status === 'ok'
@@ -717,7 +767,7 @@ export function ChatPane({
                 .reverse()
                 .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
             : undefined
-        if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+        if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
           // Content arrived in the same tick the timeout fired -- resolve
           // normally, same as the interval poll below would have.
           finalize(result)
@@ -866,6 +916,7 @@ export function ChatPane({
         // holds this turn, so text typed meanwhile is kept.
         setDraft((current) => (current.trim() === text ? '' : current))
         setProvenanceOmitted(false)
+        setSearchRound((round) => round + 1)
         // items.id=904 step 8: the dev simulation answers the first send of a chat with
         // plan_required, so the chooser can be seen with no model-block Focus.
         if (import.meta.env.DEV && simulatedSendNeedsPlan(contextKey)) {
@@ -925,10 +976,24 @@ export function ChatPane({
   // still-streaming response shows up here too, not just a finished one.
   const lastAssistantMessage = [...messages].reverse().find((m) => m.sender === 'assistant')
 
+  // items.id=1068: a park code is never printed. The collapsed strip shows no notice,
+  // so there such a row always reads "didn't finish".
+  const codeRowOf = (m: (typeof messages)[number], noticedRunId: string | null) =>
+    codeRowText(
+      m,
+      noticedRunId,
+      runStatuses[m.focus_run_id ?? ''],
+      m.focus_run_id !== null && (m.focus_run_id === activeRunId || m.focus_run_id === followRunId),
+    )
+  const snippetCodeRow = lastAssistantMessage ? codeRowOf(lastAssistantMessage, null) : null
   const lastAssistantSnippet = lastAssistantMessage
     ? lastAssistantMessage.id === liveMessageId && liveContent
       ? liveContent
-      : lastAssistantMessage.content
+      : snippetCodeRow === null
+        ? lastAssistantMessage.content
+        : snippetCodeRow === 'didNotFinish'
+          ? t('navShell.chat.replyDidNotFinish')
+          : null
     : null
 
   // items.id=416 (decisions.id=766): shows a copy-review outcome, then
@@ -1269,6 +1334,21 @@ export function ChatPane({
     el.scrollTop = el.scrollHeight
   }, [collapsed, messages])
 
+  // items.id=939: the web search card under the transcript shortens it, which
+  // would hide the end of the reply. A transcript that was at its end stays there.
+  useEffect(() => {
+    if (collapsed) return
+    const el = transcriptRef.current
+    if (!el) return
+    let height = el.clientHeight
+    const observer = new ResizeObserver(() => {
+      if (keepsEnd(el, height)) el.scrollTop = el.scrollHeight
+      height = el.clientHeight
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [collapsed])
+
   useEffect(() => {
     return () => {
       if (copyReviewClearRef.current !== null) {
@@ -1348,9 +1428,15 @@ export function ChatPane({
     : ''
 
   // The newest final failure's sentence, for the one polite announcement.
-  const finalFailureAnnouncement =
-    [...messages].reverse().find((m) => noticeFor(m, { get: finalFailureOf }) !== undefined)
-      ?.content ?? ''
+  const announced = [...messages].reverse().find((m) => noticeFor(m, { get: finalFailureOf }) !== undefined)
+  const announcedCodeRow = announced ? codeRowOf(announced, null) : null
+  const finalFailureAnnouncement = !announced
+    ? ''
+    : announcedCodeRow === null
+      ? announced.content
+      : announcedCodeRow === 'didNotFinish'
+        ? t('navShell.chat.replyDidNotFinish')
+        : ''
 
   // Try again on a final failure: resume the parked run. The run was
   // checkpointed at the step that failed, so it runs that step again from a
@@ -1362,7 +1448,9 @@ export function ChatPane({
   // this chat counts: one of its replies, or the run being shown.
   const chatRunIdsRef = useRef<Set<string>>(new Set())
   const shownRunIdRef = useRef<string | null>(null)
+  const messagesRef = useRef<typeof messages>([])
   useEffect(() => {
+    messagesRef.current = messages
     const ids = new Set<string>()
     for (const m of messages) if (m.focus_run_id) ids.add(m.focus_run_id)
     if (activeRunId) ids.add(activeRunId)
@@ -1374,8 +1462,15 @@ export function ChatPane({
     let unlisten: UnlistenFn | undefined
     listen<RunStatusPayload>('run-status-update', (event) => {
       const { focus_run_id: runId, status, park_code: code, crisis_resource_block: crisis } = event.payload
+      if (status !== 'awaiting_user') runMoves.noteMoved(runId)
       if (!chatRunIdsRef.current.has(runId)) return
+      setRunStatuses((known) => (known[runId] === status ? known : { ...known, [runId]: status }))
+      if (startedAgain(status, runId, messagesRef.current, contextKey, seenParkedRuns.has(runId))) {
+        setFollowRunId(runId)
+      }
       if (status === 'awaiting_user' && typeof code === 'string' && code !== '') {
+        seenParkedRuns.add(runId)
+        runMoves.notePark()
         setRunStop({ runId, code })
         // The parked run writes nothing more until it is resumed, so the pane stops
         // showing it as writing; otherwise the notice's buttons stay disabled behind
@@ -1398,7 +1493,113 @@ export function ChatPane({
       cancelled = true
       unlisten?.()
     }
-  }, [contextKey, personaId])
+  }, [contextKey, personaId, runMoves, seenParkedRuns])
+
+  // items.id=1068: the dialog refused the review and the run is cancelled.
+  useEffect(
+    () =>
+      onReviewDeclined((runId) => {
+        if (!chatRunIdsRef.current.has(runId)) return
+        runMoves.noteMoved(runId)
+        setRunStatuses((known) => ({ ...known, [runId]: 'cancelled' }))
+        setRunStop((current) => (current?.runId === runId ? null : current))
+        setActiveRunId((current) => (current === runId ? null : current))
+        setFollowRunId((current) => (current === runId ? null : current))
+      }),
+    [runMoves],
+  )
+
+  // items.id=1068: the status of each parked-code row, read once. One that is already
+  // working again (resumed while this chat was not shown) is followed.
+  const unknownCodeRuns = codeRowRunIds(messages, contextKey)
+    .filter((id) => !(id in runStatuses))
+    .join(' ')
+  useEffect(() => {
+    if (unknownCodeRuns === '') return
+    let cancelled = false
+    for (const runId of unknownCodeRuns.split(' ')) {
+      chatApi.getRunStatus(runId, personaId).then((result) => {
+        if (cancelled || result.status !== 'ok') return
+        // No status: a run the backend no longer knows. It is not working.
+        const status = result.data ?? ''
+        // An event that arrived meanwhile is newer than this read.
+        setRunStatuses((known) => (runId in known ? known : { ...known, [runId]: status }))
+        if (isActiveStatus(status)) {
+          seenParkedRuns.add(runId)
+          setFollowRunId(runId)
+        }
+      })
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [unknownCodeRuns, personaId, seenParkedRuns])
+
+  // items.id=1068: a run that parked with no event for this pane (closed, another chat,
+  // before a restart, or before the run's id was known) is read while the pane is idle:
+  // the newest run of this chat that is awaiting_user.
+  const parkRunIds = parkCandidates(messages, contextKey).join(' ')
+  const idle = activeRunId === null
+  useEffect(() => {
+    if (!idle || parkRunIds === '') return
+    const reads = latestReads()
+    const read = reads.begin()
+    findParkedRun(chatApi.parkReads(personaId), parkRunIds.split(' '), settledRuns, runMoves, read).then((found) => {
+      if (read.stale || !found) return
+      seenParkedRuns.add(found.runId)
+      setRunStop((current) => (current?.runId === found.runId ? current : found))
+    })
+    return () => reads.cancel()
+  }, [personaId, contextKey, parkRunIds, idle, settledRuns, seenParkedRuns, runMoves])
+
+  // items.id=1068: "Write it on this computer" is offered only where it can help. The
+  // answer is held for the very notice it was asked for.
+  const [localHelpsFor, setLocalHelpsFor] = useState<object | null>(null)
+  useEffect(() => {
+    if (!runStop || !mayOfferLocal(runStop.code)) return
+    const reads = latestReads()
+    const read = reads.begin()
+    const api = {
+      getRunPark: chatApi.parkReads(personaId).getRunPark,
+      getRunPlan: () => getRunPlan(personaId, contextKey, focusId),
+    }
+    localCanHelp(api, runStop.runId).then((helps) => {
+      if (!read.stale && helps) setLocalHelpsFor(runStop)
+    })
+    return () => reads.cancel()
+  }, [runStop, personaId, contextKey, focusId])
+
+  /** Shows a parked run as writing again, whoever resumed it. The content polls must not
+   *  take what the parked row holds for the new reply (the same baseline Try again on a
+   *  failure sets). */
+  const followRun = useCallback((runId: string, staleContent: string) => {
+    const baseline: ResumeBaseline = { runId, staleContent }
+    resumingRef.current = baseline
+    setResuming(baseline)
+    setActiveRunId(runId)
+  }, [])
+
+  // items.id=1068: a run resumed outside this pane (the review dialog) is followed once
+  // the pane is idle; while it still tracks the run's park, this waits.
+  useEffect(() => {
+    if (followRunId === null || !idle) return
+    const reads = latestReads()
+    const read = reads.begin()
+    Promise.all([
+      chatApi.listMessages(personaId, contextKey),
+      chatApi.getRunStatus(followRunId, personaId),
+    ]).then(([listed, status]) => {
+      if (read.stale || listed.status !== 'ok') return
+      setMessages(listed.data)
+      setFollowRunId(null)
+      const plan = followPlan(
+        replyRow(listed.data, followRunId, contextKey),
+        status.status === 'ok' ? status.data : null,
+      )
+      if (plan) followRun(followRunId, plan.staleContent)
+    })
+    return () => reads.cancel()
+  }, [followRunId, idle, personaId, contextKey, followRun])
 
   /** resume_run for a parked run (the stop notice's Try again, and after an approval
    *  made from the notice). The run then reports through the normal events. */
@@ -1406,24 +1607,28 @@ export function ChatPane({
     (runId: string) => {
       setRunStopBusy(true)
       setTryAgainError(null)
-      setActiveRunId(runId)
-      commands
-        .resumeRun({ run_id: runId, persona_id: personaId })
+      runMoves.noteMoved(runId)
+      const row = [...messages].reverse().find((m) => m.sender === 'assistant' && m.focus_run_id === runId)
+      followRun(runId, row?.content ?? '')
+      const undo = (message: string) => {
+        resumingRef.current = null
+        setResuming(null)
+        setActiveRunId(null)
+        setTryAgainError({ runId, message })
+      }
+      chatApi
+        .resumeRun(runId, personaId)
         .then((result) => {
           if (result.status === 'ok') {
             setRunStop((current) => (current?.runId === runId ? null : current))
           } else {
-            setActiveRunId(null)
-            setTryAgainError({ runId, message: result.error })
+            undo(result.error)
           }
         })
-        .catch((e: unknown) => {
-          setActiveRunId(null)
-          setTryAgainError({ runId, message: e instanceof Error ? e.message : String(e) })
-        })
+        .catch((e: unknown) => undo(e instanceof Error ? e.message : String(e)))
         .finally(() => setRunStopBusy(false))
     },
-    [personaId],
+    [personaId, messages, runMoves, followRun],
   )
 
   const handleStopAction = (action: StopAction) => {
@@ -1529,8 +1734,13 @@ export function ChatPane({
           {messages.length === 0 && !loadError && (
             <p>{t('navShell.chat.emptyTranscript')}</p>
           )}
+          {messages.length === 0 && !loadError && firstUseName !== null && (
+            <p>{t('navShell.chat.firstUseLine', { name: firstUseName })}</p>
+          )}
           <ul className="chat-pane__message-list" ref={messageListRef} onDragStart={blockTranscriptDrag}>
             {messages.map((m) => {
+              const codeRow = codeRowOf(m, runStop?.runId ?? null)
+              const codeText = codeRow === 'didNotFinish' ? t('navShell.chat.replyDidNotFinish') : ''
               return (
                 <li
                   key={m.id}
@@ -1539,7 +1749,7 @@ export function ChatPane({
                 >
                   {noticeFor(m, { get: finalFailureOf }) && resumingNow?.runId !== m.focus_run_id ? (
                     <FinalFailureNotice
-                      sentence={m.content}
+                      sentence={codeRow === null ? m.content : codeText}
                       busy={isGenerating}
                       onTryAgain={() => handleTryAgain(m)}
                     />
@@ -1549,11 +1759,13 @@ export function ChatPane({
                         ? ''
                         : m.id === liveMessageId && liveContent
                           ? liveContent
-                          : emptyReplyNotice(m, deadRunIds) === 'stopped'
-                            ? t('navShell.chat.replyStopped')
-                            : emptyReplyNotice(m, deadRunIds) === 'didNotFinish'
-                              ? t('navShell.chat.replyDidNotFinish')
-                              : m.content}
+                          : codeRow !== null
+                            ? codeText
+                            : emptyReplyNotice(m, deadRunIds) === 'stopped'
+                              ? t('navShell.chat.replyStopped')
+                              : emptyReplyNotice(m, deadRunIds) === 'didNotFinish'
+                                ? t('navShell.chat.replyDidNotFinish')
+                                : m.content}
                     </span>
                   )}
                   {isIncompleteReply(m) && m.id !== liveMessageId && (
@@ -1650,7 +1862,7 @@ export function ChatPane({
               code={runStop.code}
               // "Choose again" and "Write it on this computer" open the plan; Try again
               // resumes. A code this build does not know offers Try again only.
-              actions={isParkCode(runStop.code) ? stopActions(runStop.code) : stopActions('')}
+              actions={stopActions(runStop.code, localHelpsFor === runStop)}
               busy={runStopBusy || activeRunId !== null || planRequest !== null}
               onAction={handleStopAction}
             />
@@ -1714,6 +1926,15 @@ export function ChatPane({
           onClose={() => setPlanRequest(null)}
         />
       )}
+      {/* items.id=939: web search, the QR chat only. Its key drops the card
+          when the chat changes or a message is sent. */}
+      {focusId === 'quick-ask' && !collapsed && (
+        <SearchCard
+          key={`${personaId}:${contextKey}:${searchRound}`}
+          personaId={personaId}
+          contextKey={contextKey}
+        />
+      )}
       <form
         className="chat-pane__input-row"
         onSubmit={(e) => {
@@ -1724,13 +1945,25 @@ export function ChatPane({
         <label className="chat-pane__input-label" htmlFor={`chat-pane-input-${contextKey}`}>
           {t('navShell.chat.inputLabel')}
         </label>
-        <input
+        <textarea
           id={`chat-pane-input-${contextKey}`}
-          type="text"
           className="chat-pane__input"
+          rows={inputRows(draft)}
           value={draft}
           placeholder={t('navShell.chat.inputPlaceholder')}
           onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            // items.id=939: Enter sends, Shift+Enter is a new line.
+            const sends = enterSends({
+              key: e.key,
+              shiftKey: e.shiftKey,
+              isComposing: e.nativeEvent.isComposing,
+            })
+            if (sends) {
+              e.preventDefault()
+              handleSend()
+            }
+          }}
           onFocus={() => {
             if (collapsed) onExpand?.()
           }}

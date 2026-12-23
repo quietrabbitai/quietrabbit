@@ -383,6 +383,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
     },
     SchemaFile {
         prefix: "personal",
+        version: 15,
+        sql: include_str!("../../schema/personal_015.sql"),
+    },
+    SchemaFile {
+        prefix: "personal",
         version: 16,
         sql: include_str!("../../schema/personal_016.sql"),
     },
@@ -5164,6 +5169,7 @@ mod tests {
             .await
             .unwrap();
         drop_personal_016(&mut conn).await;
+        drop_personal_015(&mut conn).await;
         drop_personal_014(&mut conn).await;
         drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
@@ -5281,6 +5287,7 @@ mod tests {
             .await
             .unwrap();
         drop_personal_016(&mut conn).await;
+        drop_personal_015(&mut conn).await;
         drop_personal_014(&mut conn).await;
         drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
@@ -5328,6 +5335,7 @@ mod tests {
             16
         );
         drop_personal_016(&mut conn).await;
+        drop_personal_015(&mut conn).await;
         drop_personal_014(&mut conn).await;
         drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
@@ -5376,6 +5384,7 @@ mod tests {
             16
         );
         drop_personal_016(&mut conn).await;
+        drop_personal_015(&mut conn).await;
         drop_personal_014(&mut conn).await;
         drop_personal_013(&mut conn).await;
         sqlx::query("DELETE FROM schema_version WHERE version IN (13, 14, 15, 16)")
@@ -5436,12 +5445,13 @@ mod tests {
         out
     }
 
-    /// items.id=1059: personal_016.sql reaches an empty file, a version-13 one and
-    /// a version-14 one. Rows written before it keep every value and come out with
-    /// no document type, and the preference table starts empty.
+    /// items.id=1059: personal_016.sql reaches an empty file, a version-13 one, a
+    /// version-14 one and a version-15 one (items.id=939's). Rows written before it
+    /// keep every value and come out with no document type, and the preference
+    /// table starts empty.
     #[tokio::test]
-    async fn personal_016_applies_to_an_empty_a_013_and_a_014_database_keeping_rows() {
-        for (from, applied) in [(0u32, 16u32), (13, 3), (14, 2)] {
+    async fn personal_016_applies_to_an_empty_a_013_a_014_and_a_015_database_keeping_rows() {
+        for (from, applied) in [(0u32, 16u32), (13, 3), (14, 2), (15, 1)] {
             let mut conn = make_test_conn().await;
             let mut columns: Vec<(String, String)> = Vec::new();
             let mut before = Vec::new();
@@ -5469,9 +5479,20 @@ mod tests {
                          VALUES ('v2', NULL, 's1', 3, 'formality', 'casual', 't3', 't4')",
                         "INSERT INTO group_keys (group_id, group_key_hex, created_at)
                          VALUES ('g-1', 'aa', 't5')",
+                        "INSERT INTO disclosure_log
+                           (id, user_id, persona_id, focus_run_id, action_id,
+                            routing_tier, created_at)
+                         VALUES ('d-1', 'u1', 'p1', 'r1', 'a1', 2, 't6')",
                     ],
                 )
                 .await;
+                if from >= 15 {
+                    exec_all(
+                        &mut conn,
+                        &["UPDATE disclosure_log SET search_query = 'weather leeds'"],
+                    )
+                    .await;
+                }
                 let tables: Vec<String> = sqlx::query_scalar(
                     "SELECT name FROM sqlite_master WHERE type = 'table'
                      AND name NOT IN ('schema_version', 'migration_lock') ORDER BY name",
@@ -5490,7 +5511,7 @@ mod tests {
                     columns.push((table, list.join(" || ',' || ")));
                 }
                 before = personal_rows(&mut conn, &columns).await;
-                assert!(before.len() >= 3, "the seeded rows are read back");
+                assert!(before.len() >= 4, "the seeded rows are read back");
             }
 
             assert_eq!(
@@ -5511,6 +5532,19 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(typed, 0, "from {from}");
+            for (table, column) in [
+                ("disclosure_log", "search_query"),
+                ("voice_profiles", "document_type"),
+            ] {
+                let found: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                        .bind(table)
+                        .bind(column)
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
+                assert_eq!(found, 1, "from {from}: {table}.{column}");
+            }
             assert_eq!(row_count(&mut conn, "document_type_preferences").await, 0);
             assert_eq!(
                 run_migrations(&mut conn, "personal", None).await.unwrap(),
@@ -5553,6 +5587,15 @@ mod tests {
         ] {
             assert!(sqlx::query(bad).execute(&mut conn).await.is_err(), "{bad}");
         }
+    }
+
+    /// Undo personal_015.sql's column, so a test can rebuild a database as it
+    /// stood at 014.
+    async fn drop_personal_015(conn: &mut SqliteConnection) {
+        sqlx::query("ALTER TABLE disclosure_log DROP COLUMN search_query")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 
     /// Undo personal_014.sql's two columns, so a test can rebuild a database as
@@ -5608,6 +5651,7 @@ mod tests {
             16
         );
         drop_personal_016(&mut conn).await;
+        drop_personal_015(&mut conn).await;
         drop_personal_014(&mut conn).await;
         drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;

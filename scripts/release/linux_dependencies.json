@@ -70,6 +70,24 @@
     {
       "requires": "libsoftokn3.so()(64bit)",
       "why": "NSS loads its software token module by name, so nothing NEEDs it. Debian and Ubuntu ship it inside libnss3; Fedora's provider is nss-softokn."
+    },
+    {
+      "requires": "libGLESv2.so.2()(64bit)",
+      "why": "The Cloud Chat pane host loads it by name; without it Cloud Chat is off (items.id=1026). Fedora's provider is libglvnd-gles."
+    },
+    {
+      "requires": "libEGL.so.1()(64bit)",
+      "why": "The Cloud Chat pane host loads it by name. Fedora's provider is libglvnd-egl."
+    }
+  ],
+  "deb_by_name": [
+    {
+      "requires": "libgles2",
+      "why": "The Cloud Chat pane host loads libGLESv2.so.2 by name, so nothing NEEDs it; without it Cloud Chat is off (items.id=1026)."
+    },
+    {
+      "requires": "libegl1",
+      "why": "The Cloud Chat pane host loads libEGL.so.1 by name."
     }
   ],
   "recommends": [

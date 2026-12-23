@@ -790,6 +790,12 @@ export const commands = {
 	 *  sign-in. The pane itself is untouched.
 	 */
 	closeCloudChatPopup: (providerId: string) => typedError<null, string>(__TAURI_INVOKE("close_cloud_chat_popup", { providerId })),
+	/**
+	 *  items.id=1026 (PANE-10): the popups open now, for a view that mounts after
+	 *  their `cloud-chat-popup-opened` events. Empty where Cloud Chat is
+	 *  unavailable.
+	 */
+	listPanePopups: () => typedError<PopupOpenedPayload[], string>(__TAURI_INVOKE("list_pane_popups")),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
 	/**
@@ -1183,6 +1189,16 @@ export const commands = {
 	useAgainFact: (personaId: string, factId: string) => typedError<null, string>(__TAURI_INVOKE("use_again_fact", { personaId, factId })),
 	/**  Use a stopped section again. Returns how many facts came back. */
 	useAgainSection: (personaId: string, sectionId: string) => typedError<number, string>(__TAURI_INVOKE("use_again_section", { personaId, sectionId })),
+	/**  The card waiting in this chat, if any. */
+	getWebSearchCard: (personaId: string, contextKey: string) => typedError<
+/**  Nothing private was found. */
+{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "check_not_ready" } | { kind: "check_failed" } | null, string>(__TAURI_INVOKE("get_web_search_card", { personaId, contextKey })),
+	/**  Answer an offer. A search opens in DuckDuckGo in the system browser. */
+	answerWebSearch: (personaId: string, contextKey: string, searchId: string, choice: WebSearchChoice) => typedError<WebSearchResult, string>(__TAURI_INVOKE("answer_web_search", { personaId, contextKey, searchId, choice })),
+	/**  The user's own wording of an offered search: checked again and offered anew. */
+	editWebSearch: (personaId: string, contextKey: string, searchId: string, text: string) => typedError<WebSearchCard, string>(__TAURI_INVOKE("edit_web_search", { personaId, contextKey, searchId, text })),
+	/**  The chat was closed: its card and any detection end. */
+	dismissWebSearch: (personaId: string, contextKey: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_web_search", { personaId, contextKey })),
 };
 
 /* Types */
@@ -2872,6 +2888,19 @@ export type PlanStepView = {
 	offers: OfferView[],
 };
 
+/**
+ *  items.id=234: `cloud-chat-popup-opened` event payload -- emitted the moment
+ *  `pane_host.rs`'s `drain_popup_requests` resolves and inserts a new
+ *  `PopupState` (immediately, not gated on the popup's first paint, so the
+ *  frontend can show the overlay promptly). Hand-declared here rather than
+ *  added to `collect_commands!` -- it's an event payload, not a command
+ *  argument, same convention as consent.rs's `ConsentRequestPayload`.
+ */
+export type PopupOpenedPayload = {
+	provider_id: string,
+	rect: PaneRectFraction,
+};
+
 export type PriceInput = {
 	/**  USD per million tokens as exact decimal text (at most six decimals). */
 	input_per_mtok: string,
@@ -3622,6 +3651,11 @@ export type SharedLogItem = {
 	document_type: string | null,
 	/**  A consent record's fixed description, shown under Details only. */
 	summary: string | null,
+	/**
+	 *  The text of an approved web search (items.id=939), the one stored value
+	 *  this view shows.
+	 */
+	search: string | null,
 };
 
 export type SharedLogLabel = {
@@ -3923,6 +3957,20 @@ export type WarningDto = {
 
 /**  How loudly a warning should be presented. Ordered: None < Notice < Strong. */
 export type WarningTier = "none" | "notice" | "strong";
+
+/**
+ *  What the card shows. The frontend answers with `id` and a button, never with
+ *  a text or an address.
+ */
+export type WebSearchCard = 
+/**  Nothing private was found. */
+{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "check_not_ready" } | { kind: "check_failed" };
+
+/**  The button pressed. */
+export type WebSearchChoice = "search" | "cleaned" | "as_written" | "cancel";
+
+/**  What happened. `query` is for the card's Copy button. */
+export type WebSearchResult = { kind: "opened"; query: string } | { kind: "open_failed"; query: string } | { kind: "cancelled" };
 
 /**  One re-entered word. */
 export type WordAnswer = {
