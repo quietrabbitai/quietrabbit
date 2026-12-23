@@ -1002,7 +1002,8 @@
             "output_size": "medium"
           },
           "declared_inputs": [
-            "next_section"
+            "next_section",
+            "user_input"
           ],
           "range": {
             "quality_floor": {
@@ -1020,7 +1021,8 @@
           "document_type": "essay_section",
           "brief_var": "next_section",
           "sender_var": null,
-          "context_var": null
+          "context_var": null,
+          "conversation_var": "user_input"
         }
       },
       "guard": {
@@ -1051,6 +1053,10 @@
           "sources": [
             {
               "var": "content_brief",
+              "weight": 0.0
+            },
+            {
+              "var": "user_input",
               "weight": 0.0
             }
           ],

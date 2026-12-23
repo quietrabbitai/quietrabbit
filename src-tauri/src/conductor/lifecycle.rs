@@ -12803,7 +12803,8 @@ mod tests {
                     "high_revise",
                     "once_draft",
                     "quick_draft",
-                    "revise"
+                    "revise",
+                    "section_draft"
                 ]
             );
             for s in &db.steps {

@@ -701,7 +701,8 @@ async fn the_restated_brief_is_the_stored_brief() {
     .await;
 }
 
-/// items.id=906: exactly the first-draft rows read the user's messages after the brief.
+/// items.id=906: the rows that read the user's messages after the brief are the first
+/// drafts and high mode's section draft, and no other.
 #[tokio::test]
 async fn only_the_first_draft_rows_read_the_conversation_after_the_brief() {
     sandbox(async {
@@ -715,7 +716,50 @@ async fn only_the_first_draft_rows_read_the_conversation_after_the_brief() {
             })
             .map(|s| s.action_id.as_str())
             .collect();
-        assert_eq!(found, ["draft", "draft_again"]);
+        assert_eq!(found, ["draft", "draft_again", "section_draft"]);
+    })
+    .await;
+}
+
+/// items.id=906: in high mode each section draft reads the user's messages too, under
+/// a label that keeps it to its own point, and its check takes them as allowed text.
+#[tokio::test]
+async fn a_correction_reaches_each_section_of_a_high_mode_draft() {
+    sandbox(async {
+        let p = pool().await;
+        let (def, launch) = wa_for(&p, "high", "personal_note").await;
+        let chat = "chat-high-correct";
+        run_pass(&def, &launch, chat, "r1", "Thank Ana", &clean_model).await;
+        let conversation = "User: Thank Ana\nAssistant: The list.\nUser: 14 people came\n";
+        let seen = std::cell::RefCell::new(Vec::new());
+        let model = |id: &str, v: &HashMap<String, String>| -> String {
+            if id == "section_draft" {
+                let step = def.steps.iter().find(|s| s.action_id == id).unwrap();
+                seen.borrow_mut()
+                    .push(crate::conductor::executor::render_template(
+                        &step.prompt_template,
+                        v,
+                        id,
+                        FOCUS,
+                    ));
+                return "There were 14 people.".to_owned();
+            }
+            clean_model(id, v)
+        };
+        let two = run_pass(&def, &launch, chat, "r2", conversation, &model).await;
+        let prompt = &seen.borrow()[0];
+        let label = &crate::conductor::model_block::document_type::registry()
+            .unwrap()
+            .phrases
+            .draft
+            .conversation_section_label;
+        assert!(
+            prompt.ends_with(&format!("\n{label}\nThank Ana\n\n14 people came")),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Assistant:"), "{prompt}");
+        let report = two.track.get_output("section_report").unwrap_or_default();
+        assert!(!report.contains("unsupported"), "{report}");
     })
     .await;
 }

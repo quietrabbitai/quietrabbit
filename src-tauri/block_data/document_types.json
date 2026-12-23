@@ -10,6 +10,7 @@
       "length": "Aim for between %min_words% and %max_words% words.",
       "brief_label": "The brief:",
       "conversation_label": "The user's own messages, in order. Where they differ from the brief, or ask for something to be changed or left out, follow the messages.",
+      "conversation_section_label": "The user's own messages, in order. Use them only to correct or leave out something in the point this section covers. Do not write about their other points.",
       "sender_label": "Sender details (use only where the format or a point calls for them):",
       "context_label": "Background about the writer (use only where a point calls for it):",
       "section_label": "Write only the section of the document that covers this point, without a heading:"

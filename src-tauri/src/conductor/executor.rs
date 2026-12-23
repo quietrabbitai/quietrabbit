@@ -3358,15 +3358,15 @@ async fn resolve_hosted_inputs(
     })
 }
 
-/// items.id=906: true for a draft template that ends with {user_input} under the
-/// draft's shipped label (model_block::draft with conversation_var). Such a row's
+/// items.id=906: true for a draft template that ends with {user_input} under one of the
+/// drafts' shipped labels (model_block::draft with conversation_var). Such a row's
 /// {user_input} is the user's messages alone, without speaker labels.
 pub(crate) fn conversation_read_after_brief(template: &str) -> bool {
     crate::conductor::model_block::document_type::registry().is_ok_and(|r| {
-        template.ends_with(&format!(
-            "\n{}\n{{user_input}}",
-            r.phrases.draft.conversation_label
-        ))
+        let p = &r.phrases.draft;
+        [&p.conversation_label, &p.conversation_section_label]
+            .iter()
+            .any(|label| template.ends_with(&format!("\n{label}\n{{user_input}}")))
     })
 }
 
@@ -13112,15 +13112,19 @@ mod tests {
             .unwrap()
             .phrases
             .draft;
-        let label = &phrases.conversation_label;
-        let mut ctx = local_field_ctx(&format!("Brief.\n{label}\n{{user_input}}"), &[]);
-        ctx.user_input = "User: a note\nAssistant: Who for?\nUser: Ana\n".to_owned();
-        ctx.user_messages = vec!["a note".to_owned(), "Ana".to_owned()];
-        let out = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
-        assert_eq!(out, format!("Brief.\n{label}\na note\n\nAna"));
-        ctx.step.prompt_template = "Request:\n{user_input}".to_owned();
-        let out = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
-        assert!(out.contains("Assistant: Who for?"), "{out}");
+        for label in [
+            &phrases.conversation_label,
+            &phrases.conversation_section_label,
+        ] {
+            let mut ctx = local_field_ctx(&format!("Brief.\n{label}\n{{user_input}}"), &[]);
+            ctx.user_input = "User: a note\nAssistant: Who for?\nUser: Ana\n".to_owned();
+            ctx.user_messages = vec!["a note".to_owned(), "Ana".to_owned()];
+            let out = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
+            assert_eq!(out, format!("Brief.\n{label}\na note\n\nAna"));
+            ctx.step.prompt_template = "Request:\n{user_input}".to_owned();
+            let out = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
+            assert!(out.contains("Assistant: Who for?"), "{out}");
+        }
     }
 
     /// F4 of the 2026-11-20 privacy surface review, THE RED TEST. A local step that

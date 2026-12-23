@@ -118,8 +118,8 @@ one-document raise are built, audited and read, but can send nothing out until 9
 - THE RESTATED BRIEF (items.id=906): brief_reply is a store row, brief_show: no model call. It
   records the stored content_brief between phrases.brief.shown_lead and shown_close as the pass's
   reply, so the user is shown what was stored. It reads only (not consent-gated) and fails the pass
-  when there is no brief. shown_close promises a correction reaches the draft, which is not true in
-  high mode (section_draft reads the brief alone).
+  when there is no brief. shown_close promises a correction reaches the draft: the rows below are
+  what keeps that true, within the history window.
 - THE USER'S MESSAGES IN THE FIRST DRAFT (items.id=906): draft and draft_again end with the
   user's own messages of the window (cb-12 conversation_var, user_input or absent) under
   phrases.draft.conversation_label, so a correction typed after the brief reaches the draft. In
@@ -131,7 +131,12 @@ one-document raise are built, audited and read, but can send nothing out until 9
   then read as a new message and loses that prefix. The draft checks' user_input source is the
   same text, so an assistant line is no longer support. The executor cuts it to the window on a
   local pick only (conductor/conversation_fit.rs: oldest messages first, the newest cut last; it
-  never fails a step). High mode's section_draft does not read it.
+  never fails a step). High mode's section_draft reads it too, under
+  phrases.draft.conversation_section_label, which keeps a section to its own point; section_check
+  takes it as allowed text. section_draft's prompt holds the brief, the point and the messages,
+  never the working draft, so a long draft takes none of its window. But the window is the last 10
+  messages, and each "next" turn adds two: a correction typed after the brief has left it by about
+  the fifth section, and later sections are written from the brief alone.
 - KNOWN: the model can drop facts the user gave.
 - NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), brief adjustment
   (items.id=906), a refine step (nothing consumes voice guidance),

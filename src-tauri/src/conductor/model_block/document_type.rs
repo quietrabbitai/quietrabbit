@@ -291,8 +291,10 @@ pub struct DraftPhrases {
     /// Slots: %min_words%, %max_words%.
     pub length: String,
     pub brief_label: String,
-    /// items.id=906: the line before the user's messages in a draft prompt.
+    /// items.id=906: the line before the user's messages in a draft prompt, and the one
+    /// in a section draft's.
     pub conversation_label: String,
+    pub conversation_section_label: String,
     pub sender_label: String,
     pub context_label: String,
     /// items.id=903: the sentence after the brief in a section pass's next_section
@@ -418,6 +420,11 @@ impl Phrases {
             ("draft.length", &d.length, words),
             ("draft.brief_label", &d.brief_label, none),
             ("draft.conversation_label", &d.conversation_label, none),
+            (
+                "draft.conversation_section_label",
+                &d.conversation_section_label,
+                none,
+            ),
             ("draft.sender_label", &d.sender_label, none),
             ("draft.context_label", &d.context_label, none),
             ("draft.section_label", &d.section_label, none),

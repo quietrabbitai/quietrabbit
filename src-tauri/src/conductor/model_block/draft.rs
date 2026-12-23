@@ -153,11 +153,13 @@ pub(crate) fn expand(
         lines.extend([String::new(), format!("{{{v}}}")]);
     }
     if let Some(v) = &spec.conversation_var {
-        lines.extend([
-            String::new(),
-            p.conversation_label.clone(),
-            format!("{{{v}}}"),
-        ]);
+        // A section draft writes one point, so its label says what the messages are for.
+        let label = if spec.brief_var == "next_section" {
+            &p.conversation_section_label
+        } else {
+            &p.conversation_label
+        };
+        lines.extend([String::new(), label.clone(), format!("{{{v}}}")]);
     }
 
     finish(
