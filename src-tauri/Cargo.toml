@@ -216,6 +216,14 @@ ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zer
 # parsing Ollama's /api/pull NDJSON response, instead of buffering the
 # whole body like ollama_client.rs's existing apply_modelfile() does.
 reqwest = { version = "0.12", features = ["json", "stream"] }
+# items.id=1075: the check every sidecar connection passes before it is written
+# to (reqwest's connector_layer is a tower layer; hyper-util gives the
+# connection's two addresses, as http extensions). All four are what reqwest
+# 0.12 already brings, so the lock gains no package. MIT, or MIT OR Apache-2.0.
+http = "1"
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy"] }
+tower-layer = "0.3"
+tower-service = "0.3"
 # items.id=713: verifies the detached minisign signature on the provider
 # catalog manifest (decisions.id=875 point 6). Verify-only, zero dependencies,
 # MIT. Chosen over ed25519-dalek 3.0.0 at the time because that was believed
