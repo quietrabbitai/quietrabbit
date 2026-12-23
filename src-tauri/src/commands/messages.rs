@@ -980,6 +980,8 @@ mod tests {
     #[test]
     fn web_search_detection_is_wired_to_cancel_and_to_skip_crisis() {
         let source = include_str!("messages.rs");
+        // Production text only: this test's own literals must not satisfy it.
+        let source = &source[..source.find("#[cfg(test)]").expect("tests")];
         let body = &source[source
             .find("pub async fn send_message(")
             .expect("send_message")..];
