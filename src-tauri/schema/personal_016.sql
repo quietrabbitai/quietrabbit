@@ -1,9 +1,9 @@
--- personal_015.sql
+-- personal_016.sql
 --
 -- items.id=1059 (decisions.id=942 Q13 and Q18): VOICE PER DOCUMENT TYPE and the
 -- usual launch mode and strategy per document type. Numbers before the
--- items.id=633 cutover are provisional, and items.id=939 also has a
--- personal_015.sql on its own branch: whichever lands second is renumbered.
+-- items.id=633 cutover are provisional. 015 is items.id=939's
+-- (disclosure_log.search_query), which landed first.
 --
 -- voice_profiles.document_type: the document type this row speaks for. NULL
 -- means every type, which is every row written before this file. At one
@@ -33,5 +33,5 @@ CREATE TABLE IF NOT EXISTS document_type_preferences (
 );
 
 INSERT OR IGNORE INTO schema_version (version, applied_at, description)
-VALUES (15, datetime('now'),
+VALUES (16, datetime('now'),
     'items.id=1059: voice_profiles.document_type and document_type_preferences');

@@ -2,7 +2,7 @@
 //
 // What the user usually picks for one Focus and document type: the launch mode
 // and the strategy (items.id=1059, decisions.id=942 Q13). personal.db, table
-// document_type_preferences (personal_015.sql), one row per (focus_id,
+// document_type_preferences (personal_016.sql), one row per (focus_id,
 // document_type) and Persona.
 //
 // NOTHING READS THIS YET. items.id=909 learns and shows these. A remembered

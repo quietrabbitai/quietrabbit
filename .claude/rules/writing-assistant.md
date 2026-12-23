@@ -84,7 +84,7 @@ one-document raise are built, audited and read, but can send nothing out until 9
   approves no hosted or metered step: the run plan, spend gate, resolver and outbound review do not
   name it (scan). Wording (document.raise_error.*) is placeholder for Chat-BRAND; no screen
   (items.id=912).
-- VOICE BY DOCUMENT TYPE (items.id=1059, personal_015.sql): voice_profiles.document_type, NULL = every
+- VOICE BY DOCUMENT TYPE (items.id=1059, personal_016.sql): voice_profiles.document_type, NULL = every
   type. types::resolve_voice_rows is the one ordering rule: precedence first, and at one precedence a
   typed row beats an untyped one. The run's type is the `document_type` seed (executor
   run_document_type), never the cb-13 spec's fixed type. The PII scan runs on the chosen values.
