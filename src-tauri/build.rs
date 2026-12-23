@@ -424,12 +424,13 @@ fn link_sqlcipher() {
                         println!("cargo:rerun-if-changed={openssl}/lib/{archive}");
                     }
                 }
-                // --exclude-libs is GNU ld's. Apple's linker has no such option,
-                // and nothing is guessed in its place: whether a macOS binary
-                // exports a sqlite3_* or OpenSSL symbol is measured with
-                // scripts/release/check_macos_linkage.py (items.id=700).
-                if target_os == "linux" {
-                    println!("{}", build_gate::exclude_libs_link_arg());
+                // Whether a macOS binary exports or imports an archive symbol is
+                // measured with scripts/release/check_macos_linkage.py
+                // (items.id=700).
+                let manifest_dir = var("CARGO_MANIFEST_DIR").unwrap_or_default();
+                if let Some(line) = build_gate::symbol_hiding_link_arg(&target_os, &manifest_dir) {
+                    println!("cargo:rerun-if-changed={}", build_gate::MACOS_EXPORT_LIST);
+                    println!("{line}");
                 }
             }
         }

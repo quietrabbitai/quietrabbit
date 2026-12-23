@@ -32,6 +32,7 @@ use build_gate::{
 };
 use build_gate::{no_pane_host_message, require_pane_host};
 use build_gate::{old_ollama_copy_is_fatal, old_ollama_copy_warning, remove_old_ollama_copies};
+use build_gate::{symbol_hiding_link_arg, MACOS_EXPORT_LIST};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -1121,7 +1122,7 @@ fn build_rs_gates_sqlcipher_through_these_functions() {
         "build_gate::windows_crypto_link_lines(&openssl_dir)",
         "build_gate::static_sqlcipher_problems(",
         "panic!(\"{}\", build_gate::static_sqlcipher_message(&problems))",
-        "build_gate::exclude_libs_link_arg()",
+        "build_gate::symbol_hiding_link_arg(&target_os, &manifest_dir)",
         "cargo:rerun-if-env-changed={name}",
         "\"SQLCIPHER_STATIC\",",
         "\"SQLCIPHER_LIB_DIR\",",
@@ -1137,7 +1138,7 @@ fn build_rs_gates_sqlcipher_through_these_functions() {
     assert_eq!(build_rs.matches(".probe(\"sqlcipher\")").count(), 1);
     let static_arm = body.find("SqlcipherGate::Static => {").unwrap();
     let system_arm = body.find("gate @ (SqlcipherGate::System").unwrap();
-    let hide = body.find("build_gate::exclude_libs_link_arg()").unwrap();
+    let hide = body.find("build_gate::symbol_hiding_link_arg(").unwrap();
     let probe = body.find(".probe(\"sqlcipher\")").unwrap();
     assert!(static_arm < hide && hide < system_arm && system_arm < probe);
 }
@@ -1258,24 +1259,43 @@ fn an_unset_macos_environment_names_every_variable() {
 /// Apple's linker has no --exclude-libs: build.rs emits it for Linux only, and
 /// emits nothing in its place for macOS until a measurement says what is needed.
 #[test]
-fn build_rs_hides_symbols_with_gnu_ld_on_linux_only() {
+fn each_os_hides_the_archives_symbols_with_its_own_linker_option() {
+    assert_eq!(
+        symbol_hiding_link_arg("linux", "/repo/src-tauri").as_deref(),
+        Some(exclude_libs_link_arg())
+    );
+    // Apple's ld has no --exclude-libs, and the plain link argument is the only
+    // kind that reaches the library's unit-test binary.
+    assert_eq!(
+        symbol_hiding_link_arg("macos", "/repo/src-tauri").as_deref(),
+        Some("cargo:rustc-link-arg=-Wl,-exported_symbols_list,/repo/src-tauri/macos-exports.txt")
+    );
+    for target_os in ["windows", "freebsd", ""] {
+        assert_eq!(symbol_hiding_link_arg(target_os, "/repo"), None);
+    }
+}
+
+#[test]
+fn the_macos_export_list_names_no_symbol() {
+    let list =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(MACOS_EXPORT_LIST))
+            .unwrap();
+    for line in list.lines() {
+        assert!(line.is_empty() || line.starts_with('#'), "{line:?}");
+    }
+}
+
+#[test]
+fn build_rs_takes_the_symbol_hiding_line_from_the_gate() {
     let build_rs =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")).unwrap();
-    let hide = build_rs
-        .find("println!(\"{}\", build_gate::exclude_libs_link_arg());")
-        .unwrap();
-    let guard = build_rs[..hide]
-        .rfind("if target_os == \"linux\" {")
-        .unwrap();
-    assert!(
-        hide - guard < 80,
-        "the argument must sit directly in the Linux guard"
-    );
+    assert_eq!(build_rs.matches("symbol_hiding_link_arg(").count(), 1);
+    assert!(build_rs
+        .contains("println!(\"cargo:rerun-if-changed={}\", build_gate::MACOS_EXPORT_LIST);"));
     assert!(
         !build_rs.contains("load_hidden"),
         "a guess, not a measurement"
     );
-    assert_eq!(build_rs.matches("exclude_libs_link_arg()").count(), 1);
 }
 
 // -- items.id=706: no release without a Cloud Chat pane host ----------------
