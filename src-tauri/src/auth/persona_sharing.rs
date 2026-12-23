@@ -299,6 +299,8 @@ pub(crate) async fn load_shared_entity_facts(
     Ok(facts)
 }
 
+/// Rows for one document type stay on this device (items.id=1059 D3): the wire
+/// struct has no document type, so sending one would make it speak for every type.
 pub(crate) async fn load_shared_voice_profile_entries(
     conn: &mut SqliteConnection,
     source_persona_id: &str,
@@ -306,7 +308,7 @@ pub(crate) async fn load_shared_voice_profile_entries(
     let rows = sqlx::query(
         "SELECT id, source_id, precedence, attribute, value, created_at,
          updated_at, extra_metadata
-         FROM voice_profiles WHERE persona_id = ?
+         FROM voice_profiles WHERE persona_id = ? AND document_type IS NULL
          ORDER BY precedence, attribute",
     )
     .bind(source_persona_id)
@@ -1013,6 +1015,45 @@ mod tests {
         // items.id=661: the sender Persona's name and type travel inside it.
         assert_eq!(payload.source_persona_display_name, "Shared Persona");
         assert_eq!(payload.source_persona_type, "personal");
+    }
+
+    /// items.id=1059 D3: a row for one document type is in no share or sync
+    /// payload, and adding one leaves the entries (and so their hash) as before.
+    #[tokio::test]
+    async fn a_typed_voice_row_is_not_shared() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let (owner_id, owner_persona, owner_key_hex, _) =
+            make_user_with_persona(pool, "Alice", 0x11).await;
+        let save = |value: &'static str, document_type: Option<&'static str>| {
+            personal_store::save_voice_profile_entry(
+                &owner_id,
+                &owner_persona,
+                &owner_key_hex,
+                "tone",
+                value,
+                4,
+                None,
+                document_type,
+                None,
+            )
+        };
+        save("plain", None).await.unwrap();
+        let load = || async {
+            let mut conn =
+                personal_store::open_personal_db(&owner_id, &owner_persona, &owner_key_hex)
+                    .await
+                    .unwrap();
+            load_shared_voice_profile_entries(&mut conn, &owner_persona)
+                .await
+                .unwrap()
+        };
+        let before = load().await;
+        save("formal", Some("cover_letter")).await.unwrap();
+        let after = load().await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].value, "plain");
+        assert_eq!(before, after);
     }
 
     /// items.id=661: no plaintext column carries the Persona's name or type,
