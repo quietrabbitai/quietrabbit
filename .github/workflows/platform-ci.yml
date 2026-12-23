@@ -4,9 +4,10 @@
 #
 # macOS only for now, and an early gate: build the SQLCipher and OpenSSL prefix,
 # build the library against it and the pinned CEF, run the SQLCipher linkage
-# tests, check what the test binary links, exports and imports, and run the
-# library's Ollama sidecar tests (items.id=1074). No clippy, no full test run,
-# no package: those and Windows are the rest of items.id=700.
+# tests and the library's Ollama sidecar tests (items.id=1074), and check what
+# the library, the test binaries and the app binaries link, export and import.
+# No clippy, no full test run, no package: those and Windows are the rest of
+# items.id=700.
 # Nothing built here is uploaded.
 #
 # The recipe itself, and the measurement of linker options on its probe, are in
@@ -45,7 +46,6 @@ jobs:
           - runner: macos-26-intel
             cef_pin: scripts/cef/cef-archive-pin-macosx64.txt
     runs-on: ${{ matrix.runner }}
-    # No Rust build cache: every run is a cold build.
     timeout-minutes: 90
     permissions:
       contents: read
@@ -70,11 +70,16 @@ jobs:
           toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
+      # Caches are restored and saved in separate steps, so that a later red
+      # step, or a runner lost later, does not throw away what was already built
+      # and verified. Each save follows the step that verifies its content and
+      # runs only when that step succeeded.
+      #
       # The recipe writes absolute paths into build.env, under $HOME here. The
       # key holds the architecture and every file the recipe reads.
-      - name: Cache the SQLCipher and OpenSSL prefix (static)
+      - name: Restore the SQLCipher and OpenSSL prefix (static)
         id: sqlcipher-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/sqlcipher-static
           key: sqlcipher-static-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/build_sqlcipher.sh', 'scripts/release/openssl-release-key.asc') }}
@@ -83,14 +88,24 @@ jobs:
         if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
         run: scripts/release/build_sqlcipher.sh --static "$HOME/.cache/sqlcipher-static"
 
+      # The recipe fails on a bad hash or signature, a wrong architecture or a
+      # probe that is not the pinned SQLCipher, so only a checked prefix is saved.
+      - name: Save the SQLCipher and OpenSSL prefix
+        if: steps.sqlcipher-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/sqlcipher-static
+          key: ${{ steps.sqlcipher-cache.outputs.cache-primary-key }}
+
       # SQLCIPHER_*, OPENSSL_* and MACOSX_DEPLOYMENT_TARGET, as the recipe wrote
       # them. build.rs refuses a macOS build without them.
       - name: Point the build at the static prefix
         run: cat "$HOME/.cache/sqlcipher-static/build.env" >> "$GITHUB_ENV"
 
       # items.id=1037: the archive whose SHA-256 is pinned for this architecture.
-      - name: Cache the pinned CEF archive
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - name: Restore the pinned CEF archive
+        id: cef-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/qr-cef-archive
           key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(matrix.cef_pin) }}
@@ -101,50 +116,100 @@ jobs:
             --dest "$RUNNER_TEMP/cef" --archive-cache "$HOME/.cache/qr-cef-archive"
           echo "QR_REQUIRE_PINNED_CEF=1" >> "$GITHUB_ENV"
 
+      # fetch_cef.py gives the archive its name only after the SHA-256 matches,
+      # and hashes a restored one again.
+      - name: Save the pinned CEF archive
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/qr-cef-archive
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
+      # Dependencies only, saved from main only; a pull request restores main's.
+      # Saved from a red job too: a partial cache is slower, never wrong.
+      # libsqlite3-sys's cached rlib holds libsqlcipher.a, and a recipe change
+      # at the same prefix path would not by itself rebuild it: hence the key.
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ hashFiles('scripts/release/build_sqlcipher.sh', 'scripts/release/openssl-release-key.asc', matrix.cef_pin) }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Build the library
+        id: library
         working-directory: src-tauri
         run: cargo build --locked --lib
 
+      # From here each step runs when the library built, whatever an earlier
+      # one found, so that no red hides another result.
       - name: SQLCipher linkage tests
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         working-directory: src-tauri
         run: cargo test --locked --test sqlcipher_linkage
 
+      # items.id=1074: the macOS port-ownership check has no other place to run.
+      # This compiles and links the whole library test binary and runs the
+      # sidecar modules' tests only.
+      - name: Ollama sidecar library tests
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        working-directory: src-tauri
+        run: |
+          cargo test --locked --lib -- ollama_sidecar:: ollama_mac_ports::
+
       - name: Self-test of the linkage check
+        if: ${{ !cancelled() }}
         run: python3 -I scripts/release/check_macos_linkage.py --self-test
 
-      # Judged by origin: what the prefix's archives define, the binary may
-      # neither export nor import. No linker option hides anything on macOS yet
-      # (build.rs), so this step shows what the default link does; --report
-      # prints every name found. Last, so that a red here hides no other result.
-      - name: Linkage of the test binary
+      # Judged by origin: what the prefix's archives define, a linked file may
+      # neither export nor import. --report prints every name found. The test
+      # binaries are the ones the steps above ran; the cdylib is built again
+      # after them, because a test build writes the same file name.
+      - name: Linkage of the library and the test binaries
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         shell: bash
         working-directory: src-tauri
         run: |
-          # The binary the step above ran: nothing is compiled again.
-          cargo test --locked --test sqlcipher_linkage --no-run --message-format=json \
-            >"$RUNNER_TEMP/test-build.json"
-          binary=$(python3 -I -c '
-          import json, sys
-          found = [m["executable"] for m in map(json.loads, open(sys.argv[1]))
-                   if m.get("reason") == "compiler-artifact" and m.get("executable")
-                   and m["target"]["name"] == "sqlcipher_linkage"]
-          if len(found) != 1:
-              sys.exit(f"expected one sqlcipher_linkage executable, found {found}")
-          print(found[0])
-          ' "$RUNNER_TEMP/test-build.json")
+          cargo test --locked --test sqlcipher_linkage --lib --no-run \
+            --message-format=json >"$RUNNER_TEMP/test-build.json"
+          cargo build --locked --lib --message-format=json >"$RUNNER_TEMP/lib-build.json"
+          # Each from its own build: the test build lists a cdylib of its own.
+          {
+            python3 -I ../.github/scripts/ci-cargo-artifacts.py \
+              "$RUNNER_TEMP/lib-build.json" -- cdylib:quietrabbit_lib
+            python3 -I ../.github/scripts/ci-cargo-artifacts.py \
+              "$RUNNER_TEMP/test-build.json" -- \
+              test:sqlcipher_linkage lib-test:quietrabbit_lib
+          } >"$RUNNER_TEMP/linked.txt"
+          files=()
+          while IFS= read -r file; do files+=("$file"); done <"$RUNNER_TEMP/linked.txt"
           prefix="$HOME/.cache/sqlcipher-static"
           python3 -I ../scripts/release/check_macos_linkage.py --report \
             --archive "$prefix/lib/libsqlcipher.a" \
             --archive "$prefix/openssl/lib/libcrypto.a" \
             --archive "$prefix/openssl/lib/libssl.a" \
-            "$binary"
+            "${files[@]}"
 
-      # items.id=1074: the macOS port-ownership check has no other place to run.
-      # This compiles and links the whole library test binary and runs the
-      # sidecar modules' tests only. After the linkage check, and run even when
-      # that is red, so neither result hides the other.
-      - name: Ollama sidecar library tests
-        if: ${{ !cancelled() }}
+      # The app and its CEF helper as `cargo build` links them, without the
+      # test-only features. Last: a failure to compile them is the full build
+      # job's to fix (items.id=700).
+      - name: Linkage of the app binaries
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        shell: bash
         working-directory: src-tauri
         run: |
-          cargo test --locked --lib -- ollama_sidecar:: ollama_mac_ports::
+          cargo build --locked --bins --message-format=json >"$RUNNER_TEMP/bin-build.json"
+          python3 -I ../.github/scripts/ci-cargo-artifacts.py \
+            "$RUNNER_TEMP/bin-build.json" -- bin:quietrabbit bin:qr-cef-helper \
+            >"$RUNNER_TEMP/linked-bins.txt"
+          files=()
+          while IFS= read -r file; do files+=("$file"); done <"$RUNNER_TEMP/linked-bins.txt"
+          prefix="$HOME/.cache/sqlcipher-static"
+          python3 -I ../scripts/release/check_macos_linkage.py --report \
+            --archive "$prefix/lib/libsqlcipher.a" \
+            --archive "$prefix/openssl/lib/libcrypto.a" \
+            --archive "$prefix/openssl/lib/libssl.a" \
+            "${files[@]}"
