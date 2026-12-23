@@ -78,6 +78,11 @@ pub struct Persona {
     pub focus_count: i64,
 }
 
+/// The stored name of the Persona a new account starts with, and that the
+/// empty-state card creates (items.id=685, decisions.id=867). Stored data, not a
+/// translated string.
+pub(crate) const PERSONAL_PERSONA_NAME: &str = "Personal";
+
 /// Focuses provisioned with default focus_settings for every persona at
 /// creation time (create_persona below). Mirrors shared_001.sql's original
 /// three-Focus seed (research-and-buy, quick-ask, writing-assistant), which

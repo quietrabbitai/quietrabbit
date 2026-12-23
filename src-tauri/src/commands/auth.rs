@@ -21,13 +21,11 @@
 // this is a real IPC contract change from the original stub, not a
 // transparent one.
 //
-// SCOPE SEAM for future onboarding (Jason's direction, 2026-08-01): the
-// bootstrap branch below creates a user account ONLY -- no persona is
-// created. A logged-in fresh account has no usable persona/Focus/data
-// store until onboarding (a separate, later, larger piece of work) runs.
-// The exact point a future persona-creation call would go is marked
-// explicitly below, so that addition is a small, additive change to this
-// branch, not a rewrite.
+// FIRST-RUN PERSONA (items.id=685, decisions.id=867): the bootstrap branch ends
+// with one Persona ("Personal"), created by finish_login (first_run) after the
+// session is installed. A failure there never fails the sign-in; the frontend's
+// empty-state card creates the Persona later. Onboarding (items.id=180) is
+// still unbuilt.
 //
 // LOCKOUT (items.id=632, decisions.id=856; the policy is auth::lockout): a wrong
 // password is recorded, and enough of them lock the typed name. login() checks
@@ -279,16 +277,6 @@ pub async fn login(
         // epoch) and the recovery phrase below is not yet pending.
         create_account_atomically(&pool, &user_id, &display_name, &salt, &material).await?;
 
-        // <<< SEAM: if future onboarding design decides the first-run
-        // flow should also create a default persona, that call goes here
-        // -- e.g. persona_store::create_persona(&user_id, ...). Not built
-        // now: no onboarding design exists yet to specify what persona
-        // type/name/Focus set that would be (Jason's direction,
-        // 2026-08-01). A fresh account past this point can log in
-        // successfully but has no usable persona/data store until
-        // onboarding runs -- a real, named, deliberate intermediate
-        // state, not an oversight. >>>
-
         // Held only until get_recovery_key_display takes it (one time).
         key_registry
             .set_pending_recovery(material.recovery_entropy.clone())
@@ -301,6 +289,7 @@ pub async fn login(
             &key_registry,
             &group_key_registry,
             &pool,
+            true,
         )
         .await
     } else {
@@ -443,6 +432,7 @@ pub async fn login(
                     &key_registry,
                     &group_key_registry,
                     &pool,
+                    false,
                 )
                 .await?;
                 Ok(())
@@ -544,6 +534,7 @@ async fn login_with_pending_rotation(
                         key_registry,
                         group_key_registry,
                         pool,
+                        false,
                     )
                     .await?;
                     Ok(())
@@ -717,6 +708,7 @@ pub(crate) async fn finish_login(
     key_registry: &State<'_, KeyRegistry>,
     group_key_registry: &State<'_, GroupKeyRegistry>,
     pool: &sqlx::SqlitePool,
+    first_run: bool,
 ) -> Result<(), String> {
     // items.id=778: everything below touches the account's data (interrupted-run
     // recovery, share pulls, group-key rehydration), so it holds a lease. A
@@ -789,6 +781,13 @@ pub(crate) async fn finish_login(
         return Err(e);
     }
 
+    // items.id=685 (decisions.id=867): a new account starts with one Persona.
+    // Under this function's lease, and after install_session, so its share pulls
+    // and background recovery never open the new Persona's databases.
+    if first_run {
+        create_first_persona(pool, user_id, &data_key).await;
+    }
+
     // items.id=678 (decisions.id=864): the Privacy Filter model is a required
     // component, checked at EVERY login so a failed attempt is retried. This
     // only claims the single flight and spawns; it never waits, takes no
@@ -823,6 +822,39 @@ pub(crate) async fn finish_login(
     }
 
     Ok(())
+}
+
+/// Create the account's first Persona, when it has none. One attempt, and a
+/// failure never fails the sign-in: it is logged (the store's errors carry ids,
+/// never a name or a key), and the empty-state card creates the Persona later.
+async fn create_first_persona(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    data_key: &[u8; kdf::MASTER_KEY_LEN],
+) {
+    let created: Result<(), persona_store::PersonaStoreError> = async {
+        if !persona_store::list_persona_ids_for_user(pool, user_id)
+            .await?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        persona_store::create_persona(
+            pool,
+            &uuid::Uuid::new_v4().to_string(),
+            persona_store::PERSONAL_PERSONA_NAME,
+            "standard",
+            user_id,
+            &key_hex(data_key),
+            None,
+        )
+        .await
+        .map(drop)
+    }
+    .await;
+    if let Err(e) = created {
+        log::warn!("finish_login: couldn't create the first Persona for user={user_id}: {e}");
+    }
 }
 
 /// Everything `finish_login` does once the session row exists: install the key,
@@ -1424,7 +1456,7 @@ pub async fn get_session(
 mod tests {
     use super::*;
     use crate::auth::registry::UnlockedGroupKey;
-    use crate::persistence::group_key_store;
+    use crate::persistence::{group_key_store, persona_registry_store};
     use tauri::Manager;
 
     // Shared across every test module that mutates QR_DATA_ROOT (items.id=
@@ -3439,6 +3471,99 @@ mod tests {
             crate::auth::registry::unwiped_copy(&registry.personal_key_hex().await.unwrap()),
             epoch,
         )
+    }
+
+    // -- the first-run Persona (items.id=685) --------------------------------
+
+    async fn persona_count(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM personas")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn registry_entries(
+        user_id: &str,
+        key_hex: &str,
+    ) -> Vec<persona_registry_store::PersonaRegistryEntry> {
+        let mut keys = persona_registry_store::open(user_id, key_hex)
+            .await
+            .unwrap();
+        persona_registry_store::all_conn(&mut keys)
+            .await
+            .unwrap()
+            .into_values()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_new_account_has_one_standard_persona_named_personal() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let (user_id, key_hex, _) = first_login(&app).await;
+
+        let personas = persona_store::list_personas_for_user(&_env.pool, &user_id, &key_hex)
+            .await
+            .unwrap();
+        assert_eq!(personas.len(), 1);
+        assert_eq!(personas[0].display_name, "Personal");
+        assert_eq!(personas[0].persona_type, "standard");
+        assert_eq!(personas[0].color, None);
+
+        let seeded: Vec<String> = sqlx::query_scalar(
+            "SELECT focus_id FROM focus_settings WHERE persona_id = ? ORDER BY focus_id",
+        )
+        .bind(&personas[0].id)
+        .fetch_all(&_env.pool)
+        .await
+        .unwrap();
+        let mut expected = persona_store::SEEDED_FOCUS_IDS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(seeded, expected);
+    }
+
+    #[tokio::test]
+    async fn a_failed_persona_creation_still_signs_in_and_only_a_first_run_creates() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        sqlx::query(
+            "CREATE TRIGGER no_personas BEFORE INSERT ON personas
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+        )
+        .execute(&_env.pool)
+        .await
+        .unwrap();
+
+        let (user_id, key_hex, _) = first_login(&app).await;
+
+        assert!(registry.is_occupied().await);
+        assert_eq!(persona_count(&_env.pool).await, 0);
+        assert!(
+            registry_entries(&user_id, &key_hex).await.is_empty(),
+            "no registry entry is left behind"
+        );
+
+        // Creation would work now, and a later sign-in still does not do it.
+        sqlx::query("DROP TRIGGER no_personas")
+            .execute(&_env.pool)
+            .await
+            .unwrap();
+        registry.clear().await;
+        do_login(&app, "Alice", "password123").await.unwrap();
+        assert_eq!(persona_count(&_env.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_sign_in_creates_no_second_persona() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        first_login(&app).await;
+        app.state::<KeyRegistry>().clear().await;
+
+        do_login(&app, "Alice", "password123").await.unwrap();
+
+        assert_eq!(persona_count(&_env.pool).await, 1);
     }
 
     /// items.id=779: several personas -- every group key is rehydrated before
