@@ -36,9 +36,9 @@ where "Windows ownership" below says so):
   alive; a child that exits means the port is not ours, so the next is tried,
   and a 2xx that arrives after the child died is rejected. A 2xx also counts
   only when the child's process group holds every listener on the port
-  (/proc/net/tcp and /proc/<pid>/fd, Linux; PROC-6); otherwise the next port is
-  tried. A child still alive after the 5 s window without answering (a slow
-  start, e.g. GPU discovery) is stopped (provable members only), tried once
+  (/proc/net/tcp and /proc/<pid>/fd, Linux; PROC-6; macOS differs, below); a
+  listener that is someone else's means the next port. A child still alive
+  after the 5 s window without answering (a slow start, e.g. GPU discovery) is stopped (provable members only), tried once
   more on the same port with a 30 s window, and no other port is tried.
   A child that is alive but not provably QR's is never waited on indefinitely:
   it is left alone and its record is kept. All ten ports failing gives
@@ -168,6 +168,19 @@ on Windows: nothing here is proven there.
   <exe dir>\..\lib\ollama (ml/path.go, llm/llama_binary.go; read, not run).
 - examples/ollama_probe.rs starts the sidecar with no window or account, for a
   check on a real machine.
+
+## macOS port ownership (items.id=1074, PROC-6)
+ollama_mac_ports.rs, through libproc (libc calls; the socket structs are copied from XNU
+sys/proc_info.h, sizes asserted at compile time). Without root another user's descriptors cannot be
+read, so the proof is positive: the child holds a LISTEN socket on exactly IPv4 127.0.0.1:port, which
+takes connections over any wildcard, and a second exact bind needs SO_REUSEPORT on both. A visible
+listener on the port that is not one of the child's sockets (matched by soi_so) is Foreign. Anything
+not read in full is Unknown: a list that never fits, a socket record of another length, an unreadable
+child. Another process that cannot be read is skipped. A descriptor closed mid-scan makes the scan
+not whole, so it is made again, up to SCAN_ATTEMPTS (3); only a whole scan is judged. The verdict is a pure function tested on every
+system; the libproc calls and XNU rules run only in the macOS job (platform-ci.yml, sidecar lib tests
+only). Real hardware and the signed app: items.id=701. Ownership is checked at readiness only, on all
+three systems (items.id=1075).
 
 ## The pinned bundle (items.id=984, decisions.id=977)
 - Pin: scripts/ollama/pin.json (version, and per platform the asset, size and

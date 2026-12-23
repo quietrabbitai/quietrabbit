@@ -760,10 +760,10 @@ impl OllamaSidecar {
     /// A 2xx only counts if the child is still running when it arrives
     /// (items.id=616): if our child lost the bind to something already on
     /// the port and exited, the answer came from that other process, and
-    /// reporting ready would make `OllamaClient` trust it. On Linux and Windows it
-    /// also counts only if the listening socket on the port is the child's own
-    /// (PROC-6, [`listener_owner`]): a child still starting is alive while
-    /// a foreign listener answers.
+    /// reporting ready would make `OllamaClient` trust it. It also counts only
+    /// if the listening socket on the port is the child's own (PROC-6,
+    /// [`listener_owner`]): a child still starting is alive while a foreign
+    /// listener answers.
     async fn wait_for_ready(child: &mut SpawnedChild, port: u16, probes: u32) -> ReadyOutcome {
         const TICKS_PER_PROBE: u32 = 5;
 
@@ -966,9 +966,7 @@ pub async fn run_sidecar_with(
 
 /// Whose listening socket holds a port (PROC-6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// macOS has no listener check yet, so it only ever answers `Child` (items.id=700, 701).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-enum Listener {
+pub(crate) enum Listener {
     /// Every listening socket on the port is the child's.
     Child,
     /// A listening socket on the port is not the child's.
@@ -1023,11 +1021,17 @@ fn listener_owner(port: u16, pid: u32) -> Listener {
     }
 }
 
-/// Not available on macOS: the earlier check (the child is still alive) is all
-/// there is.
-#[cfg(not(any(target_os = "linux", windows)))]
+/// macOS: the listeners on `port` that can be seen, through libproc. The child
+/// must hold `127.0.0.1:port` itself; see [`crate::ollama_mac_ports`].
+#[cfg(target_os = "macos")]
+fn listener_owner(port: u16, pid: u32) -> Listener {
+    crate::ollama_mac_ports::listener_owner(port, pid)
+}
+
+/// No check on any other system, so nothing is proven there.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn listener_owner(_port: u16, _pid: u32) -> Listener {
-    Listener::Child
+    Listener::Unknown
 }
 
 /// The inodes of the sockets in LISTEN state (`0A`) on `port`, from the text
@@ -1772,7 +1776,7 @@ mod tests {
 
     // -- wait_for_ready re-check (items.id=616) ------------------------------
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     /// Serves exactly one HTTP request on a fresh loopback port: reads it,
     /// runs `before_reply`, then answers `200 {}`. Returns the port.
     fn one_shot_ok_server(before_reply: impl FnOnce() + Send + 'static) -> u16 {
@@ -1795,7 +1799,7 @@ mod tests {
     /// PROC-6: something other than our child answers on the port while our
     /// child is still alive (still starting, not yet at its bind). The answer
     /// is not our sidecar's, so it must not make the port trusted.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn wait_for_ready_rejects_a_2xx_from_a_listener_that_is_not_the_child() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -1825,7 +1829,7 @@ mod tests {
     /// `waitid(WNOWAIT)` until it has exited (leaving it for `try_wait` to
     /// reap), and only then replies, so the reply always arrives after the
     /// exit. `wait_for_ready` must say not ready.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn wait_for_ready_rejects_a_2xx_that_arrives_after_the_child_exited() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -1885,7 +1889,7 @@ mod tests {
 
     /// PROC-6, the other side: our own stand-in `serve` binds the port and
     /// answers, and that is ready.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn wait_for_ready_accepts_the_child_s_own_listener() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -2310,6 +2314,7 @@ mod tests {
             &script,
             r#"#!/usr/bin/env python3
 import os, sys
+import socketserver
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 host, port = os.environ["OLLAMA_HOST"].rsplit(":", 1)
@@ -2326,8 +2331,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+class Server(HTTPServer):
+    # HTTPServer.server_bind looks the address's name up (socket.getfqdn)
+    # between bind and listen. On the macOS CI runner that outlasted the whole
+    # readiness window, so the name is taken from the address instead.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 try:
-    server = HTTPServer((host, int(port)), Handler)
+    server = Server((host, int(port)), Handler)
 except OSError as e:
     print("Error: listen tcp %s:%s: %s" % (host, port, e), file=sys.stderr)
     sys.exit(1)
