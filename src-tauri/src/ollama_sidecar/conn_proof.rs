@@ -25,6 +25,11 @@ use super::Listener;
 /// looked for again: the server may not have accepted it yet.
 const ATTEMPTS: u32 = 50;
 const RETRY_WAIT: Duration = Duration::from_millis(10);
+/// How many looks in a row must find another holder before that is final. On
+/// Linux, accept() gives the socket its inode before it puts the descriptor in
+/// the server's table, so for that long the sidecar's own connection looks
+/// held by another. The other systems' lookups have no such gap.
+const FOREIGN_LOOKS: u32 = if cfg!(target_os = "linux") { 10 } else { 1 };
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -99,7 +104,7 @@ async fn prove(ends: Option<(SocketAddr, SocketAddr)>) -> Result<(), Refused> {
     if *server.ip() != loopback || *client.ip() != loopback {
         return Err(Refused("it is not on 127.0.0.1"));
     }
-    for _ in 0..ATTEMPTS {
+    wait_for_holder(|| {
         // Read again each time: trust may be withdrawn while this waits.
         let Some((port, pid)) = super::trusted_target() else {
             return Err(Refused("the sidecar is not trusted"));
@@ -107,11 +112,28 @@ async fn prove(ends: Option<(SocketAddr, SocketAddr)>) -> Result<(), Refused> {
         if server.port() != port {
             return Err(Refused("it is not to the sidecar's port"));
         }
-        match connection_owner(port, client.port(), pid) {
+        Ok(connection_owner(port, client.port(), pid))
+    })
+    .await
+}
+
+/// Looks until the far end is seen in the sidecar's hands, which alone passes.
+/// Refuses on [`FOREIGN_LOOKS`] in a row finding another holder, and after
+/// [`ATTEMPTS`] looks in all.
+async fn wait_for_holder(
+    mut look: impl FnMut() -> Result<Listener, Refused>,
+) -> Result<(), Refused> {
+    let mut foreign_in_a_row = 0;
+    for _ in 0..ATTEMPTS {
+        match look()? {
             Listener::Child => return Ok(()),
-            Listener::Foreign => return Err(Refused("another process holds the far end")),
-            Listener::Unknown => tokio::time::sleep(RETRY_WAIT).await,
+            Listener::Foreign => foreign_in_a_row += 1,
+            Listener::Unknown => foreign_in_a_row = 0,
         }
+        if foreign_in_a_row == FOREIGN_LOOKS {
+            return Err(Refused("another process holds the far end"));
+        }
+        tokio::time::sleep(RETRY_WAIT).await;
     }
     Err(Refused("the sidecar was not seen to hold the far end"))
 }
@@ -137,6 +159,7 @@ fn server_end_inode(table: &str, server_port: u16, client_port: u16) -> Option<u
 
 /// Linux: that socket's inode must be among `pid`'s open files. `Unknown` when
 /// it cannot be told yet (not accepted, or a table that could not be read).
+/// `Foreign` can be momentary ([`FOREIGN_LOOKS`]).
 #[cfg(target_os = "linux")]
 fn connection_owner(server_port: u16, client_port: u16, pid: u32) -> Listener {
     let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
@@ -340,6 +363,60 @@ mod tests {
             .map(|_| ())
     }
 
+    /// [`wait_for_holder`] over `seen`, its last entry repeating, and how many
+    /// looks it made.
+    async fn settle(seen: &[Listener]) -> (Result<(), &'static str>, usize) {
+        let mut looks = 0;
+        let result = wait_for_holder(|| {
+            looks += 1;
+            Ok(seen[(looks - 1).min(seen.len() - 1)])
+        })
+        .await;
+        (result.map_err(|refused| refused.0), looks)
+    }
+
+    const ANOTHER_HOLDS: &str = "another process holds the far end";
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn not_held_and_then_held_passes() {
+        use Listener::{Child, Foreign, Unknown};
+        assert_eq!(settle(&[Foreign, Child]).await, (Ok(()), 2));
+        let mut seen = vec![Foreign; FOREIGN_LOOKS as usize - 1];
+        seen.push(Child);
+        assert_eq!(settle(&seen).await, (Ok(()), seen.len()));
+        // Only looks in a row count.
+        seen.pop();
+        seen.push(Unknown);
+        seen.extend_from_within(..);
+        seen.push(Child);
+        assert_eq!(settle(&seen).await, (Ok(()), seen.len()));
+    }
+
+    #[tokio::test]
+    async fn a_steady_other_holder_is_refused_without_using_every_attempt() {
+        let looks = FOREIGN_LOOKS as usize;
+        assert!(looks < ATTEMPTS as usize);
+        assert_eq!(
+            settle(&[Listener::Foreign]).await,
+            (Err(ANOTHER_HOLDS), looks)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_holder_that_never_settles_is_refused_at_the_total_limit() {
+        let mut seen = [Listener::Foreign, Listener::Unknown].repeat(ATTEMPTS as usize);
+        // Past the limit, so it must never be reached.
+        seen.push(Listener::Child);
+        let (result, looks) = settle(&seen).await;
+        if cfg!(target_os = "linux") {
+            assert!(result.is_err());
+            assert_eq!(looks, ATTEMPTS as usize);
+        } else {
+            assert_eq!((result, looks), (Err(ANOTHER_HOLDS), 1));
+        }
+    }
+
     /// Each of the three clients: nothing reaches a listener that is not the
     /// sidecar's, and the same request goes through to one that is.
     #[tokio::test]
@@ -350,8 +427,10 @@ mod tests {
         for (name, client) in ollama.http_clients() {
             let mock = Mock::start(Duration::ZERO);
             let _trust = Trust::on(mock.port, bystander.0.id());
+            let asked = std::time::Instant::now();
             let error = post(client, &mock.url()).await.expect_err(name);
             assert!(refused_connection(&error), "{name}: {error:?}");
+            assert!(asked.elapsed() < Duration::from_secs(3), "{name}");
             assert_eq!(mock.received().await, 0, "{name}");
 
             force_sidecar_pid_for_test(std::process::id());

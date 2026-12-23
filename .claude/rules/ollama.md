@@ -193,6 +193,11 @@ new connection and before anything is written, requires the server end with loca
   GetExtendedTcpTable's connection table. macOS: the child's socket records (ollama_mac_ports).
 - No addresses, another holder, or not seen after 50 tries 10 ms apart (an unaccepted connection has
   no holder yet): the connection is refused. Trust is not withdrawn by a refusal.
+- Another holder is final at once on Windows, but on Linux only after 10 looks in a row (about 90 ms).
+  inet_accept gives the socket its inode (sock_graft) inside do_accept, and the descriptor is installed
+  only after that returns (net/socket.c), so the sidecar's own connection can show an inode its fd list
+  does not have. Reproduced on 7.4 by stalling accept4 on the peer-address copy. macOS never answers
+  "another holder" here: only the child is read.
 - pool_max_idle_per_host(0): no connection is reused, so none outlives the sidecar it was proven for.
 - A refusal shows as the existing unavailable errors: OllamaUnavailable from generate and chat,
   SidecarUntrusted from pull and delete.
