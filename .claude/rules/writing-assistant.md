@@ -115,8 +115,13 @@ one-document raise are built, audited and read, but can send nothing out until 9
   point; neither: `invalid`, the retry row). brief_state's fallback row is brief_ask_both, which is
   why MAX_GUARD_CLAUSES is 5. Its need is task_type structured_output with its own cells
   (llama3.2:3b below_basic, llama3.1:8b standard, qwen2.5:7b none).
-- KNOWN: a correction the user types after seeing the brief does NOT reach the first draft (the draft
-  row reads content_brief only; pinned by a test). The model can also drop facts the user gave.
+- THE CONVERSATION IN THE FIRST DRAFT (items.id=906): draft and draft_again end with the
+  conversation (cb-12 conversation_var, user_input or absent) under phrases.draft.conversation_label,
+  so a correction typed after the brief reaches the draft; the three draft checks take it as allowed
+  text at weight 0 (assistant lines count as support too). The executor cuts it to the window on a
+  local pick only (conductor/conversation_fit.rs: assistant turns first, then the oldest user turns,
+  the newest cut last; it never fails a step). High mode's section_draft does not read it.
+- KNOWN: the model can drop facts the user gave.
 - NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), brief adjustment
   (items.id=906), a refine step (nothing consumes voice guidance),
   sender details and writer background (B7a), the screens (items.id=902, 912), a full executor run

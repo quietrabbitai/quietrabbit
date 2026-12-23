@@ -930,6 +930,25 @@ impl StepExecutor {
             None => prompt,
         };
 
+        // items.id=906: a draft that reads the conversation after its brief has it cut
+        // to fit the chosen model's window (conductor::conversation_fit). Only a
+        // template that puts it under the draft's own label.
+        // The local window: never read on a hosted path.
+        let prompt =
+            if !treatment.hosted && conversation_read_after_brief(&ctx.step.prompt_template) {
+                crate::conductor::conversation_fit::fitting(
+                    prompt,
+                    &ctx.user_input,
+                    effective_ctx,
+                    options_raw
+                        .get("num_predict")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1024),
+                )
+            } else {
+                prompt
+            };
+
         let mut ctx_status = check_context_window(&prompt, &ctx.step.task_type, effective_ctx);
 
         // items.id=896: a resolved step that does not fit its model's window may
@@ -3328,6 +3347,17 @@ async fn resolve_hosted_inputs(
         route,
         provider,
         key,
+    })
+}
+
+/// items.id=906: true for a draft template that ends with the conversation under its
+/// shipped label (model_block::draft with conversation_var).
+pub(crate) fn conversation_read_after_brief(template: &str) -> bool {
+    crate::conductor::model_block::document_type::registry().is_ok_and(|r| {
+        template.ends_with(&format!(
+            "\n{}\n{{user_input}}",
+            r.phrases.draft.conversation_label
+        ))
     })
 }
 
@@ -10790,8 +10820,10 @@ mod tests {
         assert!(body.contains("render_template("), "whole function: {body}");
         assert!(!body.contains("ctx.user_input"), "{body}");
         assert!(body.contains("ctx.external_input.clone()"), "{body}");
-        // The local render does read the window, so the scan is not vacuous.
-        assert_eq!(live.matches("ctx.user_input").count(), 1);
+        // The local render does read the window, so the scan is not vacuous. items.id=906
+        // added the second read: the local-only fit of a draft's conversation.
+        assert_eq!(live.matches("ctx.user_input").count(), 2);
+        assert!(live.contains("!treatment.hosted && conversation_read_after_brief("));
         assert_eq!(live.matches("ctx.external_input").count(), 1);
     }
 

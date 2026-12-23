@@ -522,7 +522,8 @@
             "output_size": "medium"
           },
           "declared_inputs": [
-            "content_brief"
+            "content_brief",
+            "user_input"
           ],
           "range": {
             "quality_floor": {
@@ -540,7 +541,8 @@
           "document_type": "essay_section",
           "brief_var": "content_brief",
           "sender_var": null,
-          "context_var": null
+          "context_var": null,
+          "conversation_var": "user_input"
         }
       },
       "guard": {
@@ -575,6 +577,10 @@
           "sources": [
             {
               "var": "content_brief"
+            },
+            {
+              "var": "user_input",
+              "weight": 0.0
             }
           ]
         }
@@ -613,7 +619,8 @@
             "output_size": "medium"
           },
           "declared_inputs": [
-            "content_brief"
+            "content_brief",
+            "user_input"
           ],
           "range": {
             "quality_floor": {
@@ -631,7 +638,8 @@
           "document_type": "essay_section",
           "brief_var": "content_brief",
           "sender_var": null,
-          "context_var": null
+          "context_var": null,
+          "conversation_var": "user_input"
         }
       },
       "guard": {
@@ -666,6 +674,10 @@
           "sources": [
             {
               "var": "content_brief"
+            },
+            {
+              "var": "user_input",
+              "weight": 0.0
             }
           ]
         }
@@ -702,6 +714,10 @@
           "sources": [
             {
               "var": "content_brief"
+            },
+            {
+              "var": "user_input",
+              "weight": 0.0
             }
           ]
         }

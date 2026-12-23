@@ -151,7 +151,7 @@ pub async fn resolve_source(
 const TITLE_MAX_CHARS: usize = 120;
 
 /// Tokens kept free for the chat template around the prompt.
-pub const TEMPLATE_MARGIN_TOKENS: usize = 128;
+pub(crate) const TEMPLATE_MARGIN_TOKENS: usize = 128;
 
 /// The sources of one pass, as read at its start. Debug shows counts only.
 #[derive(Clone, Default)]

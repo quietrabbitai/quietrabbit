@@ -9,6 +9,7 @@
       "format_label": "Format:",
       "length": "Aim for between %min_words% and %max_words% words.",
       "brief_label": "The brief:",
+      "conversation_label": "The conversation so far. Where the user's own words differ from the brief, or ask for something to be changed or left out, the user's words win. The assistant's lines are not facts.",
       "sender_label": "Sender details (use only where the format or a point calls for them):",
       "context_label": "Background about the writer (use only where a point calls for it):",
       "section_label": "Write only the section of the document that covers this point, without a heading:"

@@ -44,6 +44,11 @@ pub struct DraftSpec {
     /// (library_sources_text), appended after the rest; empty when none are chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources_var: Option<String>,
+    /// items.id=906: `user_input`, the conversation, read after the brief so that what
+    /// the user said since (a correction) reaches the draft. Last in the prompt, and
+    /// cut to the model's window (conductor::conversation_fit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_var: Option<String>,
 }
 
 pub(crate) fn parse(value: &Value, external_allowed: bool) -> Result<ParsedModelBlock, String> {
@@ -53,10 +58,18 @@ pub(crate) fn parse(value: &Value, external_allowed: bool) -> Result<ParsedModel
         ("sender_var", &spec.sender_var),
         ("context_var", &spec.context_var),
         ("sources_var", &spec.sources_var),
+        ("conversation_var", &spec.conversation_var),
     ] {
         if let Some(v) = v {
             check_var("cb-12", what, v)?;
         }
+    }
+    if spec
+        .conversation_var
+        .as_deref()
+        .is_some_and(|v| v != "user_input")
+    {
+        return Err("cb-12: conversation_var is user_input or absent".to_owned());
     }
     let t = registry()?
         .document_type(&spec.document_type)
@@ -137,6 +150,13 @@ pub(crate) fn expand(
     }
     if let Some(v) = &spec.sources_var {
         lines.extend([String::new(), format!("{{{v}}}")]);
+    }
+    if let Some(v) = &spec.conversation_var {
+        lines.extend([
+            String::new(),
+            p.conversation_label.clone(),
+            format!("{{{v}}}"),
+        ]);
     }
 
     finish(

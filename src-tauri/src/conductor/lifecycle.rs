@@ -4131,7 +4131,13 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
 
         // items.id=903 (decisions.id=963 ruling 3): the handler sees the seeds of the
         // names its row DECLARES and nothing else, read-only.
-        let seeds = declared_seeds(step, &self.store_tokens.seeds);
+        let mut seeds = declared_seeds(step, &self.store_tokens.seeds);
+        // items.id=906: a row that declares the conversation reads it (draft_check's
+        // sources: a number the user corrected is not unsupported). Local only, like
+        // every block step.
+        if step.declared_inputs.iter().any(|n| n == "user_input") {
+            seeds.insert("user_input".to_owned(), self.user_input.clone());
+        }
         let inputs = crate::conductor::block_dispatch::BlockInputs {
             track: task_track,
             seeds: &seeds,
@@ -12701,6 +12707,8 @@ mod tests {
                 reads_request,
                 [
                     "brief",
+                    "draft",
+                    "draft_again",
                     "high_revise",
                     "once_draft",
                     "quick_draft",

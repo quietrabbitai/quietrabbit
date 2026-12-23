@@ -222,7 +222,10 @@ async fn run_pass_with(
         }
         if let Some(id) = &step.block_stable_id {
             let handler = block_handler(id).expect("a pure block");
-            let seeds = declared_seeds(step, &tokens.seeds);
+            let mut seeds = declared_seeds(step, &tokens.seeds);
+            if step.declared_inputs.iter().any(|n| n == "user_input") {
+                seeds.insert("user_input".to_owned(), user_input.to_owned());
+            }
             let out = (handler.run)(
                 step.block_customization.as_ref().unwrap(),
                 &BlockInputs {
@@ -581,37 +584,72 @@ async fn a_one_time_chat_writes_the_draft_directly_and_stores_nothing() {
     .await;
 }
 
-/// items.id=906, REPORTED AND NOT FIXED: a correction the user makes after seeing
-/// the restated brief does not reach the first draft. The draft row reads
-/// content_brief only, and the opening step does not run again.
+/// items.id=906: what the user says after seeing the brief reaches the first draft,
+/// whose prompt ends with the conversation, and the check does not flag it.
 #[tokio::test]
-async fn a_correction_after_the_brief_does_not_reach_the_first_draft() {
+async fn a_correction_after_the_brief_reaches_the_first_draft() {
     sandbox(async {
         let p = pool().await;
         let (def, launch) = wa_for(&p, "medium", "personal_note").await;
         let chat = "chat-correct";
         run_pass(&def, &launch, chat, "r1", "Thank Ana", &clean_model).await;
-        let correction = "User: it was on Saturday, not Friday";
+        let conversation = "User: Thank Ana\nAssistant: The list.\nUser: it was on Saturday, \
+                            not Friday, and 14 people came\n";
         let seen = std::cell::RefCell::new(Vec::new());
         let model = |id: &str, v: &HashMap<String, String>| -> String {
             if id == "draft" {
-                let template = &def.steps.iter().find(|s| s.action_id == id).unwrap();
-                seen.borrow_mut().push((
-                    template.prompt_template.clone(),
-                    v.get("content_brief").cloned().unwrap_or_default(),
-                ));
+                let step = def.steps.iter().find(|s| s.action_id == id).unwrap();
+                seen.borrow_mut()
+                    .push(crate::conductor::executor::render_template(
+                        &step.prompt_template,
+                        v,
+                        id,
+                        FOCUS,
+                    ));
+                return "Dear Ana,\n\nThank you for Saturday, with 14 people there.\n\nWarmly"
+                    .to_owned();
             }
             clean_model(id, v)
         };
-        let two = run_pass(&def, &launch, chat, "r2", correction, &model).await;
+        let two = run_pass(&def, &launch, chat, "r2", conversation, &model).await;
         assert!(!two.ran("brief") && two.ran("draft"), "{:?}", two.ran);
-        let seen = seen.borrow();
-        let (template, brief) = &seen[0];
-        assert!(!template.contains("{user_input}"), "{template}");
+        let prompt = &seen.borrow()[0];
+        let label = &crate::conductor::model_block::document_type::registry()
+            .unwrap()
+            .phrases
+            .draft
+            .conversation_label;
         assert!(
-            brief.contains("Friday") && !brief.contains("Saturday"),
-            "{brief}"
+            prompt.ends_with(&format!("\n{label}\n{}", conversation.trim_end())),
+            "{prompt}"
         );
+        assert!(
+            prompt.contains("Friday"),
+            "the brief is still there: {prompt}"
+        );
+        assert_eq!(two.track.get_output("check_verdict"), Some("accept"));
+        let report = two.track.get_output("check_report").unwrap_or_default();
+        assert!(!report.contains("unsupported"), "{report}");
+    })
+    .await;
+}
+
+/// items.id=906: the executor cuts the conversation of exactly the rows that end with
+/// it under the draft's label.
+#[tokio::test]
+async fn only_the_first_draft_rows_read_the_conversation_after_the_brief() {
+    sandbox(async {
+        let p = pool().await;
+        let (def, _) = wa_for(&p, "medium", "cover_letter").await;
+        let found: Vec<&str> = def
+            .steps
+            .iter()
+            .filter(|s| {
+                crate::conductor::executor::conversation_read_after_brief(&s.prompt_template)
+            })
+            .map(|s| s.action_id.as_str())
+            .collect();
+        assert_eq!(found, ["draft", "draft_again"]);
     })
     .await;
 }

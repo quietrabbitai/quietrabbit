@@ -9,6 +9,7 @@ pub mod check_block;
 pub mod checkin;
 pub mod collection_consent_text;
 pub mod concurrency;
+pub mod conversation_fit;
 pub mod crisis;
 pub mod declared_inputs;
 pub mod device_fields;
