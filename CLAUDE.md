@@ -116,6 +116,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [cloud-chat-pane-privacy](.claude/rules/cloud-chat-pane-privacy.md) — Cloud Chat pane: gated caches, host-only logs, origin clearing, console and Chromium log, topics and WebRTC
 - [group-sync](.claude/rules/group-sync.md) — Group sync: signed documents and manifests, versions, owner changes, removal point, limits
 - [transcript-selection](.claude/rules/transcript-selection.md) — Transcript text and the Linux PRIMARY selection: release command, ownership check, limits
+- [web-search](.claude/rules/web-search.md) — Web search card: detection model and cancellation, private-detail check, approval, address, disclosure row
 - [nightly-quality](.claude/rules/nightly-quality.md) — Nightly quality pass: run conditions, limits, local judge, stored scores, no routing
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses

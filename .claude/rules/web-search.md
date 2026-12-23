@@ -1,0 +1,40 @@
+---
+paths:
+  - "src-tauri/src/conductor/web_search/**"
+  - "src-tauri/src/commands/web_search.rs"
+  - "src-tauri/tests/fixtures/web_search_calibration.json"
+  - "frontend/src/webSearch/**"
+---
+
+## Web Search (items.id=939, decisions.id=1007 and its two addenda)
+QR drafts a search, the user sees the exact text and approves, edits or cancels, and QR opens it in
+DuckDuckGo in the system browser. QR reads and stores no results. No key, account or cost. QR chat
+(Focus quick-ask) only.
+- PATH. send_message cancels any detection, then after a saved ordinary reply (status awaiting_feedback,
+  no crisis flag on the turn) detect.rs runs in its own task: intent call, ceiling, private-detail check,
+  card. web-search-card (persona_id, context_key, no text) tells the webview to fetch it.
+- DETECTION MODEL. The model that wrote the reply, and only if it is in intent::CALIBRATED_MODELS
+  (llama3.1:8b) with no provider id. Any other or unknown model: nothing, silently. Never load a second
+  model. Same num_ctx as the reply, or Ollama reloads. Adding a model or changing PROMPT needs the
+  60-case calibration again (at least 80% found, at most 10% false cards; web_search/measure.rs).
+  llama3.2:3b failed it (29 and 18 false cards of 30).
+- INPUT. The user's own last three turns; a latest message over 1,000 characters skips; earlier ones are
+  cut to 1,000. Output is one line, NONE or "SEARCH: text"; anything else is no card.
+- CANCEL (approval::WebSearchStore, one process-global store). The detection holds no writer lease (it
+  writes nothing). It is aborted by a new message (send_message, send_api_chat_message, submit_focus_run,
+  resume_run), a left or archived chat, every lock (idle_timeout::lock_session) and writer_gate::begin_drain.
+  An epoch counter stops a late detection from starting or publishing. A new lock or clear path must call it.
+- CHECK (check.rs). Privacy Filter spans plus every current entity_facts value. Fails closed in debug
+  builds too: no filter, a failure or unreadable values give a one-line notice and nothing to send. Only
+  the filter's types and saved values are caught (a health topic with no name is not).
+- CEILING. focus_settings(persona, quick-ask).max_permitted_tier. local_only or unreadable: one line, no
+  search; checked again at open. The .focus max_routing_tier is not read here (it would forbid all).
+- APPROVAL. Memory only, single use, per user, Persona, chat and run. No command takes an address, and
+  answer_web_search takes an id and a button, not text. An edit is checked again and becomes a new offer.
+- ADDRESS. address::search_address is the only producer: https://duckduckgo.com/?q= only (no t= tag).
+  Opening goes through provider_credentials::opener (a scan pins that only it asks the OS).
+- RECORD. The disclosure row is written before the browser opens; no row, no open. disclosure_log.
+  search_query (personal_015) keeps the approved text: a RECORDED EXCEPTION to the "no raw value in the
+  disclosure log" rule, for this column only. A launcher that starts and then fails is not detected, so
+  Copy is always shown.
+- NO LOG carries a search or a message (a scan in open.rs; the measure test checks a marker).
