@@ -172,6 +172,9 @@ pub struct SharedLogItem {
     pub document_type: Option<String>,
     /// A consent record's fixed description, shown under Details only.
     pub summary: Option<String>,
+    /// The text of an approved web search (items.id=939), the one stored value
+    /// this view shows.
+    pub search: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +197,14 @@ impl Lookups {
     }
 
     fn provider(&self, id: &str) -> SharedLogProvider {
+        // items.id=939: DuckDuckGo has no providers row.
+        if id == crate::conductor::web_search::open::PROVIDER_ID {
+            return SharedLogProvider {
+                id: id.to_owned(),
+                name: Some(crate::conductor::web_search::open::PROVIDER_NAME.to_owned()),
+                mode: SharedLogMode::Web,
+            };
+        }
         match self.providers.get(id) {
             Some(p) => SharedLogProvider {
                 id: id.to_owned(),
@@ -274,14 +285,18 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
         if SEND_EVENTS.contains(&a.event_type.as_str()) {
             continue;
         }
-        let Classified::Item { tag, key: _ } =
-            classify_disclosure(&a.event_type, a.override_declined)
+        let Classified::Item { tag, key } = classify_disclosure(&a.event_type, a.override_declined)
         else {
             continue;
         };
-        // A provider filter keeps only sends to that provider; no event row is one.
-        if f.provider_id.is_some() {
-            continue;
+        // items.id=939: an approved web search is a send of its own row. No other
+        // row outside the actions counts as one.
+        let direct_send = tag == Tag::Sent && deck::counts_as_send(key);
+        // A provider filter keeps only sends to that provider.
+        if let Some(want) = f.provider_id {
+            if !direct_send || a.provider.as_deref() != Some(want) {
+                continue;
+            }
         }
         let acc = map.entry((a.day.clone(), focus.to_owned())).or_default();
         if !a.focus_run_id.is_empty() {
@@ -291,8 +306,17 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
         match tag {
             Tag::KeptBack => acc.kept_back += n,
             Tag::Hidden => acc.background += n,
+            // The user saw and approved the exact text.
+            Tag::Sent if direct_send => {
+                acc.sends += n;
+                acc.reviewed += n;
+                if let Some(p) = &a.provider {
+                    acc.providers.insert(p.clone());
+                }
+            }
             // A reapplied choice is shown as an item and is not a send.
-            Tag::Sent | Tag::Choice => {}
+            Tag::Sent => {}
+            Tag::Choice => acc.choices += n,
         }
     }
     // One send per (run, action): the counting rule is deck::action_outcome.
@@ -531,6 +555,7 @@ pub(crate) fn build_items(
             kept_back: labels(&d.withheld),
             document_type: None,
             summary: None,
+            search: d.search_query.clone(),
         });
     }
     // The sends: group the rows of each (run, action), oldest first.
@@ -600,6 +625,7 @@ pub(crate) fn build_items(
             kept_back: labels(&shown.withheld),
             document_type: None,
             summary: None,
+            search: None,
         });
     }
     if provider_id.is_none() {
@@ -620,6 +646,7 @@ pub(crate) fn build_items(
                     .and_then(deck::document_type_name),
                 // A fixed description by decision (434, 944), never content.
                 summary: (tag == Tag::Choice).then(|| c.content_summary.clone()),
+                search: None,
             });
         }
     }
@@ -1488,6 +1515,7 @@ mod tests {
         withheld: &[&str],
     ) -> read::DisclosureDetailRow {
         read::DisclosureDetailRow {
+            search_query: None,
             focus_run_id: run.into(),
             action_id: action.into(),
             day: day.into(),
@@ -1814,6 +1842,7 @@ mod tests {
             include_str!("../../schema/personal_001.sql"),
             include_str!("../../schema/personal_008.sql"),
             include_str!("../../schema/personal_010.sql"),
+            include_str!("../../schema/personal_015.sql"),
         ] {
             for stmt in parse_statements(sql) {
                 sqlx::query(&stmt).execute(&mut conn).await.unwrap();
@@ -1893,6 +1922,7 @@ mod tests {
     fn items_carry_sentence_keys_labels_and_a_fixed_consent_summary() {
         let det = vec![
             read::DisclosureDetailRow {
+                search_query: None,
                 focus_run_id: "r1".into(),
                 action_id: "a".into(),
                 day: "2026-11-20".into(),
@@ -1904,6 +1934,7 @@ mod tests {
                 withheld: vec!["draft".into()],
             },
             read::DisclosureDetailRow {
+                search_query: None,
                 focus_run_id: "r1".into(),
                 action_id: "a".into(),
                 day: "2026-11-20".into(),
@@ -2647,5 +2678,110 @@ mod tests {
         // Two plain sends (one per run), the unseeded stub's approval row is no item, and
         // the answered stub's pending consent is a background item of the same group.
         assert_eq!(chat_keys, ["bg.reviewRaised", "sent.plain", "sent.plain"]);
+    }
+
+    // items.id=939: what the app's own sources read for a new Persona: the QR
+    // chat's ceiling, and every current saved value.
+    #[tokio::test]
+    async fn web_search_sources_read_the_ceiling_and_the_saved_values() {
+        use crate::conductor::web_search::detect::{DbSources, Sources};
+        let e = env().await;
+        let mut c =
+            crate::persistence::personal_store::open_personal_db(&e.user, &e.persona, &e.key)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO entity_facts
+             (id, field_name, field_value, sensitivity, source_persona_id)
+             VALUES ('f1', 'city', 'Quillford', 'personal', ?)",
+        )
+        .bind(&e.persona)
+        .execute(&mut c)
+        .await
+        .unwrap();
+        let sources = DbSources {
+            pool: e.pool.clone(),
+            user_id: e.user.clone(),
+            persona_id: e.persona.clone(),
+            key_hex: zeroize::Zeroizing::new(e.key.clone()),
+        };
+        assert_eq!(
+            sources.saved_values().await,
+            Some(vec!["Quillford".to_owned()])
+        );
+        assert_eq!(
+            sources.ceiling().await,
+            Some(crate::conductor::tokens::ExternalAccess::AnonymousRequired)
+        );
+    }
+
+    // items.id=939: the rows the app's own log writes, read back through the view:
+    // the approved text (the recorded exception), the count, the name and the filter.
+    #[tokio::test]
+    async fn web_search_rows_show_the_approved_text_and_count_as_sends() {
+        use crate::conductor::web_search::open::{
+            DbSearchLog, SearchLog, EVENT_CANCELLED, EVENT_OPENED, EVENT_OPENED_PRIVATE,
+        };
+        let e = env().await;
+        let log = DbSearchLog {
+            user_id: &e.user,
+            persona_id: &e.persona,
+            key_hex: &e.key,
+        };
+        log.record("run-w", EVENT_OPENED, Some("gold price today"))
+            .await
+            .unwrap();
+        log.record("run-w", EVENT_OPENED_PRIVATE, Some("clinic for Dana Reyes"))
+            .await
+            .unwrap();
+        log.record("run-w", EVENT_CANCELLED, None).await.unwrap();
+
+        let all = summary_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            SharedLogWindow::Everything,
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(all.groups.len(), 1);
+        let group = &all.groups[0];
+        assert_eq!((group.sends, group.choices, group.kept_back), (2, 1, 0));
+        assert!(group.all_reviewed);
+        assert_eq!(group.providers[0].name.as_deref(), Some("DuckDuckGo"));
+        assert_eq!(all.providers.len(), 1);
+
+        let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        for (filter, count) in [(None, 3), (Some("duckduckgo"), 2)] {
+            let items = items_for_session(
+                &e.pool,
+                &e.user,
+                &e.key,
+                &e.persona,
+                &day,
+                &group.focus.id,
+                0,
+                filter,
+            )
+            .await
+            .unwrap();
+            assert_eq!(items.len(), count, "{filter:?}");
+            let shown: Vec<_> = items
+                .iter()
+                .map(|i| (i.sentence.as_str(), i.search.as_deref()))
+                .collect();
+            assert_eq!(shown[0], ("sent.webSearch", Some("gold price today")));
+            assert_eq!(
+                shown[1],
+                ("sent.webSearchPrivate", Some("clinic for Dana Reyes"))
+            );
+            if count == 3 {
+                assert_eq!(shown[2], ("choice.webSearchCancelled", None));
+            }
+        }
     }
 }

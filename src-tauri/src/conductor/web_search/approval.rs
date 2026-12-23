@@ -207,6 +207,20 @@ impl WebSearchStore {
         self.lock().pending.insert(owner, pending);
     }
 
+    /// Replace the offer `id` with `pending`. False, and nothing changes, when
+    /// that offer is no longer the one waiting.
+    pub fn swap(&self, owner: &Owner, id: &str, pending: Pending) -> bool {
+        let mut inner = self.lock();
+        let waiting = matches!(
+            inner.pending.get(owner),
+            Some(Pending { card: Card::Offer { id: w, .. }, .. }) if w == id
+        );
+        if waiting {
+            inner.pending.insert(owner.clone(), pending);
+        }
+        waiting
+    }
+
     pub fn get(&self, owner: &Owner) -> Option<Pending> {
         self.lock().pending.get(owner).cloned()
     }

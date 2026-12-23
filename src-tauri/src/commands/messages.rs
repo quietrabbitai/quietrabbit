@@ -227,7 +227,7 @@ fn derive_chat_title(content: &str) -> Option<String> {
 ///
 /// items.id=883: this is the LOCAL form (model turns included). An external step and the
 /// cb-15 starter receive build_user_turns_prompt instead.
-fn build_conversation_prompt(history: &[message_store::MessageRecord]) -> String {
+pub(crate) fn build_conversation_prompt(history: &[message_store::MessageRecord]) -> String {
     fold_window(history, true)
 }
 
@@ -1001,6 +1001,8 @@ mod tests {
         }
         assert!(include_str!("api_chat.rs").contains("store().cancel_detection()"));
         assert!(include_str!("chats.rs").contains("web_search::approval::store().clear_chat("));
+        assert!(include_str!("../auth/writer_gate.rs")
+            .contains("web_search::approval::store().cancel_detection();"));
     }
 
     fn msg(sender: &str, content: &str) -> message_store::MessageRecord {

@@ -55,7 +55,7 @@ pub const EXCLUDED_BY_TIER: [&str; 1] = ["provenance_cross_persona_omitted"];
 
 /// Every disclosure_log event_type a writer emits (read from the writers and pinned
 /// by a source scan: gate1, gate2, gate3, executor, output_scan, lifecycle).
-pub const DISCLOSURE_EVENTS: [&str; 25] = [
+pub const DISCLOSURE_EVENTS: [&str; 28] = [
     "gate1_pass",
     "gate2_contamination_detected",
     "gate3_tier_ceiling_block",
@@ -81,6 +81,9 @@ pub const DISCLOSURE_EVENTS: [&str; 25] = [
     "output_scan_pf_error",
     "output_scan_pf_unavailable",
     "output_scan_too_long",
+    "websearch_opened",
+    "websearch_opened_private",
+    "websearch_cancelled",
 ];
 
 /// The sentence of an unknown or empty event type.
@@ -95,6 +98,10 @@ pub fn classify_disclosure(event_type: &str, override_declined: bool) -> Classif
         "gate3_promotion_approved" => item(Sent, "sent.reviewed"),
         "gate3_pf_no_spans" => item(Sent, "sent.noReview"),
         "gate3_fact_reapplied" => item(Sent, "sent.reapplied"),
+        // items.id=939: a web search the user approved, or cancelled.
+        "websearch_opened" => item(Sent, "sent.webSearch"),
+        "websearch_opened_private" => item(Sent, "sent.webSearchPrivate"),
+        "websearch_cancelled" => item(Choice, "choice.webSearchCancelled"),
         // Kept back
         "gate3_tier_ceiling_block" => item(KeptBack, "held.tierCeiling"),
         "gate3_sensitivity_block" => item(KeptBack, "held.sensitivity"),
@@ -126,7 +133,14 @@ pub fn classify_disclosure(event_type: &str, override_declined: bool) -> Classif
 /// True for the keys that count as "a send" in a group's summary line. A reapplied
 /// choice is shown as a Sent item but is not itself a send.
 pub fn counts_as_send(key: &str) -> bool {
-    matches!(key, "sent.plain" | "sent.reviewed" | "sent.noReview")
+    matches!(
+        key,
+        "sent.plain"
+            | "sent.reviewed"
+            | "sent.noReview"
+            | "sent.webSearch"
+            | "sent.webSearchPrivate"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +388,12 @@ mod tests {
                             }
                         }
                         // A type chosen by an if/else is a bare literal on its own line.
+                        // items.id=939: the web search events are constants.
+                        if let Some(rest) = t.split("&str = \"websearch_").nth(1) {
+                            if let Some(end) = rest.find('"') {
+                                found.insert(format!("websearch_{}", &rest[..end]));
+                            }
+                        }
                         if let Some(rest) = t.strip_prefix("\"gate3_") {
                             if let Some(end) = rest.find('"') {
                                 found.insert(format!("gate3_{}", &rest[..end]));
