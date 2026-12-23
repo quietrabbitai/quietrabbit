@@ -61,6 +61,7 @@ pub mod scheduled_sweep;
 mod scheduled_sweep_tests;
 pub mod sections;
 pub mod seeding;
+pub mod signoff;
 pub mod step_review;
 #[cfg(test)]
 mod step_review_provider_tests;

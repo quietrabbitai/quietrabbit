@@ -1287,6 +1287,18 @@ impl StepExecutor {
         // later in the pass does not replace the draft with it
         // (lifecycle::cut_reply_keeps_the_draft).
         step.truncated = response.completion_status == CompletionStatus::Truncated;
+        // items.id=906: a draft signed with a speaker label (conductor::signoff). Here,
+        // before the record, so the check, the stored draft, the saved message and the
+        // shown text are all the same.
+        if ctx
+            .step
+            .requirement
+            .as_ref()
+            .is_some_and(|r| crate::conductor::signoff::writes_a_draft(&r.block_stable_id))
+        {
+            step.content =
+                crate::conductor::signoff::replace_label_lines(&step.content, &ctx.user_messages);
+        }
         // items.id=592: the model and task type that produced this reply travel with
         // it, so the run's saved output can name them (outputs.extra_metadata).
         step.producer = Some(StepProducer {
@@ -8987,6 +8999,45 @@ mod tests {
             )
             .await;
         (out, track, gateway)
+    }
+
+    /// items.id=906: the reply of a writing block is recorded with its label line
+    /// replaced; the user's own line, and a row that writes no draft, are left alone.
+    #[tokio::test]
+    async fn a_writing_blocks_reply_is_recorded_without_a_speaker_label() {
+        with_temp_shared_db(|pool| async move {
+            install_local_models(&pool).await;
+            crate::ollama_sidecar::force_trust_for_test(true);
+            let reply = r#"{"response":"Thanks,\n[User]","done":true,"model":"stub"}"#;
+            let server = LoopbackServer::start(vec![Canned::json(200, reply); 3]);
+            let port: u16 = server.base().rsplit(':').next().unwrap().parse().unwrap();
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+            let mut recorded = Vec::new();
+            for (block, typed) in [
+                ("cb-13", "a note"),
+                ("cb-13", "[User]"),
+                ("cb-06", "a note"),
+            ] {
+                let mut req = local_req();
+                req.block_stable_id = block.to_owned();
+                let mut ctx = resolved_ctx(
+                    Some(req),
+                    ExternalAccess::LocalOnly,
+                    Some("personal_note"),
+                    "Write it.",
+                );
+                ctx.user_messages = vec![typed.to_owned()];
+                let (out, track, _) = run_once(&ctx, &pool).await;
+                assert!(out.unwrap().is_none(), "the step completed");
+                recorded.push(track.steps()[0].content.clone());
+            }
+            crate::ollama_sidecar::force_trust_for_test(false);
+            assert_eq!(
+                recorded,
+                ["Thanks,\n[Your name]", "Thanks,\n[User]", "Thanks,\n[User]"]
+            );
+        })
+        .await;
     }
 
     fn parked_code(r: &FailureResult) -> String {

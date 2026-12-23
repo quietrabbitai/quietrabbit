@@ -141,11 +141,21 @@ one-document raise are built, audited and read, but can send nothing out until 9
   reply a store writer parses (brief_put's JSON, lifecycle::output_is_parsed_only) is sent as no
   content; the step's name stays. Block rows (the checks) and store writers send nothing; the
   brief_show reply, the draft and voice rows and the fixed reply rows are sent.
-- MEASURED, NOT FIXED (2026-12-23, local models): 12 of 48 medium drafts and 4 of 10 high drafts
-  were signed "[User]" although no prompt held a speaker label (7 of 48 with the earlier labelled
-  rows; the cause is not established). A high-mode "## " heading is the brief's point verbatim,
-  written by code, so a corrected or left-out value stays in the headings (old value in 10 of 10
-  shown drafts, 2 of 10 bodies), and most sections come out as whole letters.
+- THE SIGN-OFF, IN CODE (items.id=906, conductor/signoff.rs): a whole line of a model reply that
+  is only User or Assistant, or one bracketed form beginning with one of them, becomes
+  "[Your name]" (any case, spaces around it kept). Applied in execute_once before the reply is
+  recorded, for cb-12, cb-13 and cb-14 rows only, so the draft check, a fallback to the unvoiced
+  draft, the stored working draft, the saved message and the shown text are all the same. A line
+  that is one of the lines of the user's messages in the window (trimmed, any case) stays. Not a
+  prompt rule; a store writer (handoff_ingest included) is never changed. CANNOT DECIDE: a line
+  the user typed before the 10-message window (a revision of an older draft), a line from a chosen
+  Library document, a resumed run's line that began `User: `, and a sign-off asked for in a
+  sentence ("sign it User") are replaced. NOT MATCHED: "Sincerely, User" on one line, "**[User]**".
+- MEASURED, NOT FIXED (2026-12-23, local models): 12 of 48 medium and 4 of 10 high drafts were
+  signed with a label although no prompt held one (the cause is not established; the rule above
+  replaces all of them in those saved drafts). A high-mode "## " heading is the brief's point
+  verbatim, written by code, so a corrected or left-out value stays in the headings (old value in
+  10 of 10 shown drafts, 2 of 10 bodies), and most sections come out as whole letters.
 - KNOWN: the model can drop facts the user gave.
 - NOT BUILT: hand-off rows (no selector without a second guarded slot or the run plan), brief adjustment
   (items.id=906), a refine step (nothing consumes voice guidance),
