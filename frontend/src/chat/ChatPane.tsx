@@ -5,6 +5,8 @@
 // only behavioral difference, along with the per-reply review it fed).
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { SearchCard } from '../webSearch/SearchCard'
+import { enterSends, inputRows } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
@@ -245,6 +247,7 @@ export function ChatPane({
   const [messages, setMessages] = useState<MessageInfo[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
+  const [searchRound, setSearchRound] = useState(0)
   const [sendError, setSendError] = useState<string | null>(null)
   /** items.id=904 (PLAN_904 D3 A): the run plan chooser, open for a send that answered
    *  plan_required (the turn is re-sent once approved) or for a parked run's stop notice
@@ -370,6 +373,14 @@ export function ChatPane({
   useEffect(() => {
     onGenerating?.(isGenerating)
   }, [isGenerating, onGenerating])
+
+  // items.id=939: leaving a chat ends its web search card and any detection.
+  useEffect(
+    () => () => {
+      if (focusId === 'quick-ask') void commands.dismissWebSearch(personaId, contextKey)
+    },
+    [personaId, contextKey, focusId],
+  )
 
   // Re-fetch on mount / contextKey change -- MiddleZone won't remount this
   // component for a contextKey change on its own (see this component's own
@@ -866,6 +877,7 @@ export function ChatPane({
         // holds this turn, so text typed meanwhile is kept.
         setDraft((current) => (current.trim() === text ? '' : current))
         setProvenanceOmitted(false)
+        setSearchRound((round) => round + 1)
         // items.id=904 step 8: the dev simulation answers the first send of a chat with
         // plan_required, so the chooser can be seen with no model-block Focus.
         if (import.meta.env.DEV && simulatedSendNeedsPlan(contextKey)) {
@@ -1714,6 +1726,15 @@ export function ChatPane({
           onClose={() => setPlanRequest(null)}
         />
       )}
+      {/* items.id=939: web search, the QR chat only. Its key drops the card
+          when the chat changes or a message is sent. */}
+      {focusId === 'quick-ask' && !collapsed && (
+        <SearchCard
+          key={`${personaId}:${contextKey}:${searchRound}`}
+          personaId={personaId}
+          contextKey={contextKey}
+        />
+      )}
       <form
         className="chat-pane__input-row"
         onSubmit={(e) => {
@@ -1724,13 +1745,25 @@ export function ChatPane({
         <label className="chat-pane__input-label" htmlFor={`chat-pane-input-${contextKey}`}>
           {t('navShell.chat.inputLabel')}
         </label>
-        <input
+        <textarea
           id={`chat-pane-input-${contextKey}`}
-          type="text"
           className="chat-pane__input"
+          rows={inputRows(draft)}
           value={draft}
           placeholder={t('navShell.chat.inputPlaceholder')}
           onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            // items.id=939: Enter sends, Shift+Enter is a new line.
+            const sends = enterSends({
+              key: e.key,
+              shiftKey: e.shiftKey,
+              isComposing: e.nativeEvent.isComposing,
+            })
+            if (sends) {
+              e.preventDefault()
+              handleSend()
+            }
+          }}
           onFocus={() => {
             if (collapsed) onExpand?.()
           }}
