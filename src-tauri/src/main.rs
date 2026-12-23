@@ -1171,7 +1171,7 @@ async fn async_main() {
     // sync_tx/sync_rx) or the freeze-bug heartbeat below it. Zero panes
     // exist yet -- installing the host creates nothing but the GLArea
     // widget itself; panes are created on demand via
-    // pane_host::dispatch(PaneCommand::Open) in response to a real Cloud Chat
+    // pane_host::open in response to a real Cloud Chat
     // selection (commands::cloud_chat_pane).
     //
     // FOUND THE HARD WAY (2026-08-07, manual verification): installing

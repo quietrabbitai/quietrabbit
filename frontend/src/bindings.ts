@@ -790,6 +790,12 @@ export const commands = {
 	 *  sign-in. The pane itself is untouched.
 	 */
 	closeCloudChatPopup: (providerId: string) => typedError<null, string>(__TAURI_INVOKE("close_cloud_chat_popup", { providerId })),
+	/**
+	 *  items.id=1026 (PANE-10): the popups open now, for a view that mounts after
+	 *  their `cloud-chat-popup-opened` events. Empty where Cloud Chat is
+	 *  unavailable.
+	 */
+	listPanePopups: () => typedError<PopupOpenedPayload[], string>(__TAURI_INVOKE("list_pane_popups")),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
 	/**
@@ -2870,6 +2876,19 @@ export type PlanStepView = {
 	hosted_possible: boolean,
 	answer: ResolverAnswerView,
 	offers: OfferView[],
+};
+
+/**
+ *  items.id=234: `cloud-chat-popup-opened` event payload -- emitted the moment
+ *  `pane_host.rs`'s `drain_popup_requests` resolves and inserts a new
+ *  `PopupState` (immediately, not gated on the popup's first paint, so the
+ *  frontend can show the overlay promptly). Hand-declared here rather than
+ *  added to `collect_commands!` -- it's an event payload, not a command
+ *  argument, same convention as consent.rs's `ConsentRequestPayload`.
+ */
+export type PopupOpenedPayload = {
+	provider_id: string,
+	rect: PaneRectFraction,
 };
 
 export type PriceInput = {

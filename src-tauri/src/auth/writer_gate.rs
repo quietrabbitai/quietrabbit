@@ -1397,6 +1397,10 @@ mod tests {
     /// take a lease, each with the reason it is safe (or required) to skip.
     const COMMAND_EXEMPT: &[(&str, &str)] = &[
         (
+            "cloud_chat_pane::list_pane_popups",
+            "takes KeyRegistry only for the session guard: reads the pane host's popup rects, writes nothing",
+        ),
+        (
             "group::list_group_members",
             "read-only (items.id=659 step 8): reads the Persona's own group.db and the Persona names, writes nothing, so a rotation cannot lose a write of it",
         ),

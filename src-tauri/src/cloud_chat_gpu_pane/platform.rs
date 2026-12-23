@@ -76,6 +76,11 @@ pub(super) trait PaneSurface {
     /// Runs `tick` on the main loop every `interval` until it returns `false`.
     fn run_on_main_every(&self, interval: Duration, tick: Box<dyn FnMut() -> bool>);
 
+    /// Reads the clipboard's text without blocking the main loop: `done` gets
+    /// `None` when it holds none. `done` may run before this returns, so call
+    /// it with nothing of the shared host borrowed (items.id=1026).
+    fn read_clipboard_text(&self, done: Box<dyn FnOnce(Option<String>)>);
+
     /// Whether the platform's command key (Ctrl on Linux) is held, for the
     /// copy and paste bridge.
     fn is_command_modifier(&self, modifiers: &PaneEventModifiers) -> bool;

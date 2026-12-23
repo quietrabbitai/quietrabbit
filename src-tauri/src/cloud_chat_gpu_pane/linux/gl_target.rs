@@ -38,13 +38,11 @@ impl RenderState {
     pub async fn new(
         loader: impl FnMut(&str) -> *const std::ffi::c_void,
         initial_size: (u32, u32),
-    ) -> Self {
+    ) -> Result<Self, String> {
         let exposed = unsafe {
             wgpu_hal::gles::Adapter::new_external(loader, wgpu_types::GlBackendOptions::default())
         }
-        .expect(
-            "cloud_chat_gpu_pane::render: failed to create wgpu-hal GLES adapter from GTK's external GL context",
-        );
+        .ok_or("no wgpu-hal GLES adapter from GTK's external GL context")?;
 
         let required_limits = wgpu_types::Limits {
             max_non_sampler_bindings: 2048,
@@ -55,7 +53,7 @@ impl RenderState {
                 .adapter
                 .open(exposed.features, &required_limits, &Default::default())
         }
-        .expect("cloud_chat_gpu_pane::render: failed to open wgpu-hal GLES device");
+        .map_err(|e| format!("could not open the wgpu-hal GLES device: {e}"))?;
 
         // `flags` deliberately overridden to `empty()` instead of taking
         // `new_without_display_handle()`'s own default --
@@ -87,9 +85,7 @@ impl RenderState {
                 },
             )
         }
-        .expect(
-            "cloud_chat_gpu_pane::render: failed to create wgpu Device/Queue from external GLES adapter",
-        );
+        .map_err(|e| format!("no wgpu device from the external GLES adapter: {e}"))?;
 
         // GL's own default framebuffer is natively RGBA (unlike Vulkan/D3D/
         // Metal swapchains, which commonly prefer BGRA) -- Bgra8Unorm was
@@ -97,11 +93,11 @@ impl RenderState {
         // apply here.
         let surface_format = wgpu::TextureFormat::Rgba8Unorm;
 
-        Self {
+        Ok(Self {
             compositor: Compositor::new(device, queue, surface_format),
             surface_format,
             size: initial_size,
-        }
+        })
     }
 
     /// Called from the GLArea's own `resize` signal (fires when GTK's
