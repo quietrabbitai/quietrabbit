@@ -156,6 +156,23 @@ Every macOS build also fails unless MACOSX_DEPLOYMENT_TARGET is exactly 14.0
 the recipe's MACOS_MIN_VERSION and tauri.macos.conf.json's minimumSystemVersion
 are held together by tests/build_gate.rs.
 
+### macOS job (.github/workflows/platform-ci.yml, items.id=700)
+Not required. One job per chip: macos-26 (arm64), macos-26-intel (x64). It builds
+the library, runs the SQLCipher linkage tests and the Ollama sidecar lib tests,
+then checks with check_macos_linkage.py what the cdylib, both test binaries, the
+app and qr-cef-helper link, export and import. No clippy, full test run or package.
+- Read the result per job, never by the run's colour. arm64 often gets no runner
+  ("not acquired by Runner", after about 15 minutes): re-run that job once by
+  hand (`gh run rerun <run> --failed`), then report "arm64 NOT VERIFIED". It is
+  never a pass, and arm64 is not made a required check while this lasts.
+- Caches: the SQLCipher prefix and the CEF archive use actions/cache/restore and
+  /save, each saved right after the step that verifies it, so a red job or a
+  runner lost later keeps them. The Rust cache (dependencies only) is saved from
+  main only, also from a red job; its key holds the recipe, the OpenSSL key file
+  and the CEF pin, because libsqlite3-sys's cached rlib holds libsqlcipher.a.
+- The repository's cache limit is GitHub's free 10 GB; macOS sizes are not yet
+  measured. If it is too much, drop the arm64 Rust cache first.
+
 A Linux release build also fails unless it links SQLCipher and OpenSSL statically (items.id=1001, below); the local opt-out is QR_ALLOW_RELEASE_WITH_SYSTEM_SQLCIPHER=1, never for a shipped artifact, so the local `cargo test --release` runs below need it (or a static prefix) on a development machine.
 
 A Linux release that links the Privacy Filter also fails unless the ggml libraries were built with only `$ORIGIN` search paths (binutils `readelf` needed; the privacy-filter-build rule file, items.id=998).
@@ -171,8 +188,9 @@ closed under items.id=586: a
 `double_must_use` lint against `#[async_trait]`-generated methods, new
 or tightened on a newer stable, failed CI on pre-existing code the same
 day a local `cargo clippy -- -D warnings` run passed clean). The version is
-in three places: rust-toolchain.toml, tauri-ci.yml and linux-release.yml.
-.github/scripts/ci-toolchain-drift.sh compares all three in `lint` (items.id=645;
+in four places: rust-toolchain.toml, tauri-ci.yml, linux-release.yml and
+platform-ci.yml.
+.github/scripts/ci-toolchain-drift.sh compares all four in `lint` (items.id=645;
 its self-test runs in `package-scripts`), and the release guards compare the last
 two on a tag. Bump them together, deliberately, and re-run the full local gate
 above (including clippy -D warnings) before pushing a bump.
@@ -379,8 +397,15 @@ block and linux-release.yml call it, and the CI cache keys hash the file.
     named in PKG_CONFIG, and fails if it cannot.
 
 ### Static link and symbol hiding (items.id=1001, decisions.id=983)
-GATE-CRITICAL. Linux here; Windows is in "Windows (items.id=798)" above; macOS
-is built as before (items.id=700).
+GATE-CRITICAL. Linux here; Windows is in "Windows (items.id=798)" above.
+- macOS (items.id=700): Apple's ld has no --exclude-libs, so a static build
+  passes `-Wl,-exported_symbols_list` with src-tauri/macos-exports.txt, which
+  names nothing (build_gate::symbol_hiding_link_arg, which also gives Linux its
+  flag). Without it the test binary exported 4108 (arm64) and 4123 (x64) archive
+  symbols. It is a plain rustc-link-arg, the only kind that reaches the lib
+  unit-test binary. rustc passes its own list for the cdylib, so what rustc
+  exports there stays exported. Whether this holds through cargo is what the
+  macOS job measures; before it, only a C probe had been measured.
 - build.rs link_sqlcipher(), decisions in build_gate.rs (tests/build_gate.rs).
   SQLCIPHER_STATIC may only be unset or "1": libsqlite3-sys links statically
   for anything but "0", pkg-config for any value at all. A Linux RELEASE

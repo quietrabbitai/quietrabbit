@@ -3,7 +3,7 @@
 
 items.id=700, decisions.id=995 and 983 point 4, for Mach-O files. The Linux
 package check is check_crypto_linkage.py; this is its macOS counterpart for the
-CI job, which builds a debug app and a debug cdylib. For each file it prints
+CI job, which builds debug binaries and a debug cdylib. For each file it prints
 the dylib list and FAILS on:
 
 1. any linked dylib whose name starts with libsqlite3, libsqlcipher, libssl or
@@ -18,11 +18,11 @@ the dylib list and FAILS on:
 4. a tool that fails or is missing, and output that is empty or cannot be read
    in full. An empty symbol table is a failure, never a pass.
 
-WHAT THIS IS FOR: nothing here chooses a linker option. Build.rs emits no symbol
-hiding option for macOS, because Apple's linker has no --exclude-libs and the
-replacement was a guess. Run this on the built files; --report prints every
+WHAT THIS IS FOR: nothing here chooses a linker option. Apple's linker has no
+--exclude-libs; what build.rs passes instead is build_gate::symbol_hiding_link_arg,
+and this shows whether it works. Run it on the built files; --report prints every
 forbidden symbol found instead of stopping at the count, so that a build with
-and a build without a candidate option can be compared and the result recorded.
+and a build without an option can be compared and the result recorded.
 
 JUDGE BY ORIGIN: pass --archive for libsqlcipher.a and libcrypto.a of the prefix
 the build used. libcrypto defines far more than the five name prefixes (CRYPTO_,
