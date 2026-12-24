@@ -1186,3 +1186,7 @@ pub fn check_fact(label: &str, value: &str) -> Findings {
 #[cfg(test)]
 #[path = "high_risk_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "high_risk_prose_tests.rs"]
+mod prose_tests;
