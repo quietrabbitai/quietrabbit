@@ -10990,8 +10990,7 @@ mod tests {
         let measured = format!(
             "{}\nContinue this conversation as the assistant. Reply to the last User message.\
              \n\n{fold}",
-            // core, write, lookup_write, by their places in the data file.
-            [0, 2, 3].map(|i| piece_texts()[i].clone()).join("\n")
+            piece_texts().join("\n")
         );
         assert_eq!(local, measured.trim_end());
     }

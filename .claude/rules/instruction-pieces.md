@@ -23,9 +23,6 @@ messages give the same pieces.
   pasted material: over 1,000 characters (web search's MAX_TURN_CHARS) or holding
   http://, https:// or www. write when the latest holds a writing word; in a message over
   1,000 characters only where the word starts in the first or ends in the last 300.
-  Where lookup AND write are both picked, core, write, lookup_write are sent, in that
-  order, and lookup is not. Do not replace lookup_write's "never a value" with "write the
-  text anyway": a tested variant without it stated invented opening hours as fact.
   Nothing marks pasted search results, so the paste rule stands in for "an approved search
   result is in the chat" (Jason's ruling). Limits: a short paste with no address still
   gets lookup; one shared link turns lookup off until it leaves the window.
@@ -41,6 +38,10 @@ messages give the same pieces.
 - LETTERS are judged by whether they are complete, not by their length.
 - ACCEPTED (2026-12-23): llama3.2:3b often answers a web-address chat, or a lookup plus
   writing request, with a bare refusal. Plain chat never selects it.
+- TRIED AND REVERTED (2026-12-23): a write version 2 ("write what is missing in square
+  brackets") with a lookup_write piece replacing lookup beside write. It got letters written
+  for lookup-plus-writing requests, but llama3.1:8b then asked for an email address instead
+  of writing the rail refund email (3 of 6). Do not ship it again without a measurement.
 - THE HIDDEN-DETAILS PIECE is not shipped (parked until something makes numbered markers).
 - MEASUREMENT: conductor/instruction_pieces_measure.rs (ignored; its header has the
   command) on the bundled sidecar, on ports 21460-21463, over
