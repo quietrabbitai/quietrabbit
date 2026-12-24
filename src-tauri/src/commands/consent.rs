@@ -894,7 +894,10 @@ pub async fn request_chat_copy_gate3_review(
             &request.user_id,
             &request.persona_id,
             &key_hex_str,
-            crate::conductor::privacy::gate3::KeptPrivate::StopsContent,
+            // items.id=498 (decisions.id=1011): the copy goes through with the
+            // kept-private details removed; the screen says so, and copies
+            // nothing when nothing else is left.
+            crate::conductor::privacy::gate3::KeptPrivate::RemovesSpans,
             &[],
             // No provider: the copy goes to the user's own clipboard and a Cloud Chat
             // pane, so there is no provider to name (items.id=958).

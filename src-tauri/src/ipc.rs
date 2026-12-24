@@ -89,7 +89,6 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::library::list_outputs,
         commands::library::get_output,
         commands::library::delete_output,
-        commands::library::copy_output_to_clipboard,
         commands::library::export_output,
         commands::library::archive_output,
         commands::library::restore_output,
