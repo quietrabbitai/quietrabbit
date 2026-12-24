@@ -58,7 +58,7 @@
 // this module's async Tokio context, no need to route through the
 // main-thread-only pane host at all.
 
-use crate::cloud_chat_gpu_pane::key_input::TextInput;
+use crate::cloud_chat_gpu_pane::text_input::TextInput;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -187,6 +187,7 @@ pub mod session_hygiene;
 #[cfg(target_os = "linux")]
 mod signal_removal;
 pub mod site_data;
+pub mod text_input;
 
 pub use bootstrap::dispatch_cef_subprocess;
 
