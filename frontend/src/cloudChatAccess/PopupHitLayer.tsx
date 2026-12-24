@@ -19,7 +19,7 @@
 // coordinate-exclusion math needed. The parent pane's own hit-div stays
 // live outside the popup's rect (see this item's plan, Judgment call 6.3).
 
-import { useCallback, useEffect, useRef } from 'react'
+import { Fragment, useCallback, useEffect, useRef } from 'react'
 import {
   commands,
   type PaneEventModifiers,
@@ -27,11 +27,13 @@ import {
   type PaneRectFraction,
 } from '../bindings'
 import { sendInput } from './inputQueue'
-import { keyDownStrokes, keyUpStrokes, type PaneKeyStroke } from './paneKeys'
+import { PaneTextTarget, type PaneTextHandle } from './PaneTextTarget'
 import { isPopupCloseKey } from './popupCloseKey'
 
 export interface PopupHitLayerProps {
   popups: Record<string, PaneRectFraction>
+  /** Provider names, for the text field's accessible name. */
+  labels: Record<string, string>
 }
 
 /** Matches PaneHitLayer's own constant/doc -- see that file. */
@@ -67,15 +69,7 @@ function domButton(button: number): PaneMouseButton | null {
 
 const PROVIDER_ID_ATTR = 'data-popup-provider-id'
 
-/** items.id=367: popup counterpart to PaneHitLayer's own `forwardKeys` --
- *  see that file's doc for what is sent about a key. */
-function forwardKeys(providerId: string, strokes: PaneKeyStroke[], modifiers: PaneEventModifiers) {
-  for (const { type, keyCode, code, character } of strokes) {
-    sendInput(() => commands.forwardPopupKey(providerId, type, keyCode, code, character, modifiers))
-  }
-}
-
-export function PopupHitLayer({ popups }: PopupHitLayerProps) {
+export function PopupHitLayer({ popups, labels }: PopupHitLayerProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null)
 
   // Same coalesced-move/flush-on-click-or-cancel scheme as PaneHitLayer --
@@ -94,6 +88,7 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
     >
   >({})
 
+  const textTargets = useRef<Record<string, PaneTextHandle | null>>({})
   const lastButtonDown = useRef<Record<string, { button: PaneMouseButton; detail: number }>>({})
 
   const scheduleMove = useCallback(
@@ -179,14 +174,13 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
   return (
     <div ref={wrapperRef} style={{ position: 'fixed', inset: 0, pointerEvents: 'none' }}>
       {Object.entries(popups).map(([providerId, rect]) => (
+        <Fragment key={providerId}>
         <div
-          key={providerId}
           // Invisible input-forwarding surface, not a UI control -- the
           // role only satisfies jsx-a11y/no-static-element-interactions
           // (items.id=588) and has no effect on event dispatch.
           role="presentation"
           {...{ [PROVIDER_ID_ATTR]: providerId }}
-          tabIndex={-1}
           style={{
             // bindings.ts types PaneRectFraction's fields `number | null`
             // (specta's f64 mapping) even though pane_host.rs always
@@ -211,11 +205,14 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
             // same symptom as the parent-pane case this was first found on.
             e.preventDefault()
           }}
+          onMouseDown={(e) => e.preventDefault()}
           onPointerDown={(e) => {
             const button = domButton(e.nativeEvent.button)
             if (button === null) return
             e.currentTarget.setPointerCapture(e.pointerId)
-            e.currentTarget.focus()
+            // items.id=1076: the textarea takes the keyboard, and ends any
+            // composition BEFORE the click goes.
+            textTargets.current[providerId]?.pointerDown(e.nativeEvent.offsetX, e.nativeEvent.offsetY)
             const detail = e.nativeEvent.detail || 1
             flushPendingMove(providerId)
             lastButtonDown.current[providerId] = { button, detail }
@@ -282,15 +279,18 @@ export function PopupHitLayer({ popups }: PopupHitLayerProps) {
               domModifiers(e.nativeEvent),
             )
           }}
-          onKeyDown={(e) => {
-            e.preventDefault()
-            forwardKeys(providerId, keyDownStrokes(e.nativeEvent), domModifiers(e))
-          }}
-          onKeyUp={(e) => {
-            e.preventDefault()
-            forwardKeys(providerId, keyUpStrokes(e.nativeEvent), domModifiers(e))
-          }}
         />
+        <PaneTextTarget
+          ref={(handle) => {
+            textTargets.current[providerId] = handle
+          }}
+          providerId={providerId}
+          popup
+          label={labels[providerId] ?? providerId}
+          left={`${(rect.x ?? 0) * 100}%`}
+          top={`${(rect.y ?? 0) * 100}%`}
+        />
+        </Fragment>
       ))}
     </div>
   )

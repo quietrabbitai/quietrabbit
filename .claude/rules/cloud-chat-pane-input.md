@@ -4,6 +4,8 @@ paths:
   - "src-tauri/src/cloud_chat_gpu_pane/pane_host.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/render.rs"
   - "src-tauri/tests/cef_popup_frames.rs"
+  - "frontend/src/cloudChatAccess/PaneTextTarget.tsx"
+  - "frontend/src/cloudChatAccess/paneText.ts"
   - "src-tauri/src/cloud_chat_gpu_pane/gl_loader.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/linux/**"
   - "frontend/src/cloudChatAccess/paneKeys.ts"
@@ -36,18 +38,32 @@ paths:
   or two invokes can arrive out of order.
 
 ### Composed text (items.id=1076)
+- Each pane and popup is typed into through a hidden textarea
+  (`PaneTextTarget`), so an input method has a real field. A pointer-down on
+  the hit layer focuses it; `onMouseDown` there is prevented, or the webview
+  takes the focus back. What its events send is `paneText.ts`.
+- Recorded order, WebKitGTK with Fcitx 5 (paneText.test.ts): the text is on
+  `compositionend`; GTK's own dead keys end empty and then `insertText`; some
+  punctuation is `insertText` with no composition. A click commits before
+  `pointerdown`. `blur()` does not end a composition. Never empty the textarea
+  mid-composition: the input method stops composing.
+- A key-up goes to CEF only for a key-down that did, so the Enter or Escape
+  that ends a composition never reaches the page.
+- A pointer-down, a blur or a popup opening over a pane sends Finish for a
+  composition still open, then ignores what the input method reports for it.
 - `forward_pane_text`/`forward_popup_text` carry `key_input::TextInput` to
-  CEF's IME calls (`send_text`), held behind a pending paste like keys. No
-  frontend sends it yet (U3).
+  CEF's IME calls (`send_text`), held behind a pending paste like keys.
 - Every send goes through `Compositions::admit`: Chromium takes an empty
   composition, or a cancel, with none live to mean "delete the selection".
   tests/cef_key_input.rs shows it.
 - Menu Paste cancels a live composition; a new popup finishes the pane's.
-- The page can end a composition by itself (a click in it), which QR does
-  not learn: the frontend must send Finish before forwarding a click.
 - Composed text is `Composed`, whose `Debug` prints none of it.
 - `cloud-chat-caret` carries the last composed character's box in view pixels
-  (provider id, popup flag, numbers).
+  (provider id, popup flag, numbers); the textarea goes to its right edge
+  divided by `devicePixelRatio`, and the input method's candidate window
+  follows the textarea.
+- xdotool in a nested Xwayland loses held modifiers (a focused div too): it
+  cannot test chords.
 
 ### Frame pacing and popups inside popups (items.id=1076)
 - A popup is paced by CEF (`render::configure_popup`), a pane by QR
