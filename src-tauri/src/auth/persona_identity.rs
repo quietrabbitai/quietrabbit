@@ -263,19 +263,21 @@ pub async fn enter_code(
 
 /// Both accounts sign in and each types the other's code.
 #[cfg(test)]
-#[allow(dead_code)]
-pub(crate) async fn trust_for_test(
+pub(crate) async fn check_each_other_for_test(
     pool: &sqlx::SqlitePool,
-    a: (&str, &str, &x25519_dalek::StaticSecret),
-    b: (&str, &str, &x25519_dalek::StaticSecret),
+    a_id: &str,
+    a_key: &str,
+    b_id: &str,
+    b_key: &str,
 ) {
-    for (user, key, secret) in [a, b] {
-        let public = x25519_dalek::PublicKey::from(secret);
-        publish(pool, user, key, public.as_bytes(), 1)
+    for (user, key) in [(a_id, a_key), (b_id, b_key)] {
+        let public = crate::auth::sharing_keypair::get_public_key(pool, user)
             .await
-            .expect("publish");
+            .expect("sharing key")
+            .expect("account");
+        publish(pool, user, key, &public, 1).await.expect("publish");
     }
-    for ((user, key, _), (peer, peer_key, _)) in [(a, b), (b, a)] {
+    for (user, key, peer, peer_key) in [(a_id, a_key, b_id, b_key), (b_id, b_key, a_id, a_key)] {
         let theirs = ensure_identity(pool, peer, peer_key)
             .await
             .expect("identity");
@@ -284,6 +286,37 @@ pub(crate) async fn trust_for_test(
             .expect("enter_code");
         assert!(matches!(state, ContactState::Trusted { .. }), "{state:?}");
     }
+}
+
+/// Why nothing may be sent to a person in this state; None when it may.
+pub fn refusal(state: &ContactState, name: String) -> Option<IdentityError> {
+    match state {
+        ContactState::Trusted { .. } => None,
+        ContactState::Unchecked => Some(IdentityError::EnterCodeFirst(name)),
+        ContactState::Waiting => Some(IdentityError::NotSetUp(name)),
+        ContactState::Mismatch => Some(IdentityError::CodeMismatch(name)),
+        ContactState::Changed => Some(IdentityError::CodeChanged(name)),
+        ContactState::KeyNotSigned => Some(IdentityError::KeyNotSigned(name)),
+    }
+}
+
+/// The other account's identity and sharing key, or why nothing may be sent.
+pub async fn require_trusted(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    peer_user_id: &str,
+) -> Result<([u8; 32], [u8; 32]), IdentityError> {
+    let state = contact_state(pool, user_id, key_hex, peer_user_id).await?;
+    if let ContactState::Trusted {
+        identity,
+        sharing_key,
+    } = state
+    {
+        return Ok((identity, sharing_key));
+    }
+    let name = identity_store::account_name(pool, peer_user_id).await;
+    Err(refusal(&state, name).unwrap_or(IdentityError::IncompleteCode))
 }
 
 #[cfg(test)]

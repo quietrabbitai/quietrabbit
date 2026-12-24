@@ -947,6 +947,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1007,6 +1015,14 @@ mod tests {
         let (recipient_id, recipient_key, recipient_priv) =
             make_recipient_user(pool, "Bob", 0x41).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1067,6 +1083,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1168,8 +1192,16 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key, _) =
             make_user_with_persona(pool, "Alice", 0x33).await;
-        let (recipient_id, _, _) = make_recipient_user(pool, "Bob", 0x43).await;
+        let (recipient_id, recipient_key, _) = make_recipient_user(pool, "Bob", 0x43).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1243,6 +1275,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1353,9 +1393,17 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key, _) =
             make_user_with_persona(pool, "Alice", 0x35).await;
-        let (recipient_id, _, _) = make_recipient_user(pool, "Bob", 0x45).await;
+        let (recipient_id, recipient_key, _) = make_recipient_user(pool, "Bob", 0x45).await;
         let (other_id, _, _, _) = make_user_with_persona(pool, "Eve", 0x36).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1377,8 +1425,16 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key, _) =
             make_user_with_persona(pool, "Alice", 0x37).await;
-        let (recipient_id, _, _) = make_recipient_user(pool, "Bob", 0x47).await;
+        let (recipient_id, recipient_key, _) = make_recipient_user(pool, "Bob", 0x47).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1415,6 +1471,14 @@ mod tests {
         let (recipient_id, recipient_key, recipient_priv) =
             make_recipient_user(pool, "Bob", 0x44).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1527,6 +1591,14 @@ mod tests {
             make_user_with_persona(pool, "Alice", 0x51).await;
         let (recipient_id, recipient_key, recipient_priv) =
             make_recipient_user(pool, "Bob", 0x61).await;
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1615,6 +1687,14 @@ mod tests {
             make_user_with_persona(pool, "Alice", 0x52).await;
         let (recipient_id, recipient_key, recipient_priv) =
             make_recipient_user(pool, "Bob", 0x62).await;
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,

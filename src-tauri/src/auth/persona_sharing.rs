@@ -68,6 +68,7 @@ use sqlx::SqliteConnection;
 use thiserror::Error;
 use x25519_dalek::StaticSecret;
 
+use crate::auth::persona_identity;
 use crate::auth::sharing_keypair::{self, SharingKeypairError};
 use crate::persistence::entity_store::{Entity, EntityFilter, OwnerFilter, ParentFilter};
 use crate::persistence::persona_registry_store::{self, PersonaRegistryEntry};
@@ -129,8 +130,8 @@ pub enum PersonaSharingError {
     Serialization(#[from] serde_json::Error),
     #[error("Persona '{0}' is not owned by user '{1}'")]
     PersonaNotOwnedByUser(String, String),
-    #[error("Recipient user '{0}' has no registered sharing public key")]
-    RecipientHasNoSharingKey(String),
+    #[error(transparent)]
+    Identity(#[from] persona_identity::IdentityError),
     #[error("Persona share '{0}' not found")]
     NotFound(String),
     #[error("Persona share '{0}' is not pending (status: {1})")]
@@ -415,11 +416,11 @@ pub async fn send_persona_share(
     };
     let plaintext = serde_json::to_vec(&payload)?;
 
-    let recipient_public_key = sharing_keypair::get_public_key(pool, recipient_user_id)
-        .await?
-        .ok_or_else(|| {
-            PersonaSharingError::RecipientHasNoSharingKey(recipient_user_id.to_owned())
-        })?;
+    // Only to a key the recipient's checked identity signed (items.id=1038):
+    // shared.db can be edited without a password.
+    let (_, recipient_public_key) =
+        persona_identity::require_trusted(pool, owner_user_id, owner_key_hex, recipient_user_id)
+            .await?;
     let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &plaintext)?;
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -875,6 +876,7 @@ mod tests {
         owner_persona: &str,
         owner_key_hex: &str,
         recipient_id: &str,
+        recipient_key_hex: &str,
     ) -> (String, String) {
         let entity_id = entity_store::create_entity(
             owner_id,
@@ -917,6 +919,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            owner_id,
+            owner_key_hex,
+            recipient_id,
+            recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             owner_id,
@@ -937,7 +947,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x11).await;
-        let (recipient_id, _recipient_persona, _, recipient_private_key) =
+        let (recipient_id, _recipient_persona, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x22).await;
 
         let entity_id = entity_store::create_entity(
@@ -981,6 +991,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1069,8 +1087,17 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x37).await;
-        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0x38).await;
+        let (recipient_id, _, recipient_key_hex, _) =
+            make_user_with_persona(pool, "Bob", 0x38).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1111,7 +1138,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x33).await;
-        let (recipient_id, _, _, recipient_private_key) =
+        let (recipient_id, _, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x44).await;
 
         let entity_id = entity_store::create_entity(
@@ -1156,6 +1183,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1190,7 +1225,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x55).await;
-        let (recipient_id, _, _, recipient_private_key) =
+        let (recipient_id, _, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x66).await;
 
         let mut conn = personal_store::open_personal_db(&owner_id, &owner_persona, &owner_key_hex)
@@ -1212,6 +1247,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1241,7 +1284,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x77).await;
-        let (recipient_id, _, _, recipient_private_key) =
+        let (recipient_id, _, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x88).await;
 
         let mut conn = personal_store::open_personal_db(&owner_id, &owner_persona, &owner_key_hex)
@@ -1259,6 +1302,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1288,8 +1339,17 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, _, owner_key_hex, _) = make_user_with_persona(pool, "Alice", 0x99).await;
         let (_other_owner, other_persona, _, _) = make_user_with_persona(pool, "Carol", 0xAA).await;
-        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0xBB).await;
+        let (recipient_id, _, recipient_key_hex, _) =
+            make_user_with_persona(pool, "Bob", 0xBB).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let result = send_persona_share(
             pool,
             &owner_id,
@@ -1325,7 +1385,9 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(PersonaSharingError::RecipientHasNoSharingKey(_))
+            Err(PersonaSharingError::Identity(
+                persona_identity::IdentityError::EnterCodeFirst(_)
+            ))
         ));
     }
 
@@ -1344,6 +1406,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1418,6 +1481,14 @@ mod tests {
             make_user_with_persona(pool, "Alice", 0x71).await;
         let (recipient_id, _, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x72).await;
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1473,6 +1544,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1582,6 +1654,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1637,6 +1717,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1691,6 +1772,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1763,6 +1845,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1832,6 +1922,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1863,7 +1954,8 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x91).await;
-        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0x92).await;
+        let (recipient_id, _, recipient_key_hex, _) =
+            make_user_with_persona(pool, "Bob", 0x92).await;
         let (other_id, _, other_key_hex, other_private_key) =
             make_user_with_persona(pool, "Carol", 0x93).await;
 
@@ -1873,6 +1965,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1903,6 +1996,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1964,7 +2058,8 @@ mod tests {
         let pool = &env.pool;
         let (owner_id, owner_persona, owner_key, _) =
             make_user_with_persona(pool, "Alice", 0x71).await;
-        let (recipient_id, _, _, recipient_priv) = make_user_with_persona(pool, "Bob", 0x72).await;
+        let (recipient_id, _, recipient_key, recipient_priv) =
+            make_user_with_persona(pool, "Bob", 0x72).await;
 
         entity_store::create_entity(
             &owner_id,
@@ -1989,6 +2084,14 @@ mod tests {
         )
         .await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2023,5 +2126,49 @@ mod tests {
                     && f.field_value != "SN-OWNED-1"),
             "the owned entity's facts are not shared either"
         );
+    }
+
+    /// items.id=1038: nothing is sealed or written for an account whose code
+    /// the sender has not entered.
+    #[tokio::test]
+    async fn send_is_refused_until_the_recipients_code_is_entered() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key_hex, _) =
+            make_user_with_persona(pool, "Alice", 0xD1).await;
+        let (recipient_id, _, recipient_key_hex, _) =
+            make_user_with_persona(pool, "Bob", 0xD2).await;
+        let send = || {
+            send_persona_share(
+                pool,
+                &owner_id,
+                &owner_persona,
+                &owner_key_hex,
+                &recipient_id,
+                ShareType::Synced,
+            )
+        };
+        // Bob has signed in; Alice has not typed the code.
+        let public = sharing_keypair::get_public_key(pool, &recipient_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bob = persona_identity::publish(pool, &recipient_id, &recipient_key_hex, &public, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            send().await.unwrap_err().to_string(),
+            "Enter Bob's code before sharing with them."
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_persona_shares")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        persona_identity::enter_code(pool, &owner_id, &owner_key_hex, &recipient_id, &bob.code())
+            .await
+            .unwrap();
+        send().await.unwrap();
     }
 }

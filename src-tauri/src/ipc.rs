@@ -179,6 +179,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 23 -- History screen's Group row (items.id=404)
         commands::group::list_persona_group_ids,
         // Group 19 -- Persona share folder sync (items.id=303, decisions.id=722)
+        commands::persona_identity::get_my_sharing_code,
+        commands::persona_identity::get_contact_code_state,
+        commands::persona_identity::enter_contact_code,
         commands::persona_sync::set_persona_share_sync_folder,
         commands::persona_sync::get_persona_share_sync_folder,
         // Group 20 -- VIEW-ONLY persona share folder sync (items.id=304,
