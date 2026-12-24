@@ -28,7 +28,8 @@ use crate::persistence::entity_store::{
 };
 use crate::persistence::personal_store::open_personal_db;
 use crate::persistence::source_registry_store::{
-    get_source, import_record, list_sources, register_source, set_source_status,
+    apply_source_update, get_source, import_record, list_record_ids_for_source, list_sources,
+    mark_source_imported, register_source, set_source_status, RefreshVerdict,
 };
 
 const USER: &str = "store-214-user";
@@ -518,4 +519,95 @@ async fn an_update_that_cannot_mark_the_record_edited_changes_nothing() {
     let edited = get_entity(USER, PERSONA, KEY, &id).await.unwrap().unwrap();
     assert_eq!(edited.display_name, "My Loaf");
     assert_eq!(edited.modification_state, "user_modified");
+}
+
+// import_record creates the entity and then stamps its source edge.
+#[tokio::test]
+async fn an_import_that_cannot_stamp_its_source_leaves_no_record() {
+    let _root = DataRoot::new().await;
+    let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
+        .await
+        .unwrap();
+    exec(
+        "CREATE TRIGGER t214 BEFORE UPDATE OF source_registry_id ON entities
+         BEGIN SELECT RAISE(ABORT, 't214'); END",
+    )
+    .await;
+    let import = || {
+        import_record(
+            USER,
+            PERSONA,
+            KEY,
+            &source,
+            "recipe",
+            "Imported Loaf",
+            &[],
+            None,
+            None,
+        )
+    };
+
+    let failed = import().await.unwrap_err().to_string();
+    assert!(failed.contains("t214"), "{failed}");
+    assert!(column("SELECT id FROM entities").await.is_empty());
+
+    exec("DROP TRIGGER t214").await;
+    let id = import().await.unwrap();
+    assert_eq!(column("SELECT id FROM entities").await, [id]);
+}
+
+// The in-memory suite cannot make a user's edit the way the app does: the flip to
+// user_modified is in the public update_entity, which opens its own file.
+#[tokio::test]
+async fn a_refresh_after_the_users_edit_does_not_overwrite_it() {
+    let _root = DataRoot::new().await;
+    let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
+        .await
+        .unwrap();
+    let id = import_record(
+        USER,
+        PERSONA,
+        KEY,
+        &source,
+        "recipe",
+        "Source Loaf",
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let rename = |name: &str| EntityUpdate {
+        display_name: Some(name.to_owned()),
+        ..Default::default()
+    };
+
+    let first = apply_source_update(USER, PERSONA, KEY, &id, &rename("Source Loaf 2"))
+        .await
+        .unwrap();
+    assert_eq!(first, RefreshVerdict::AutoAccept);
+    update_entity(USER, PERSONA, KEY, &id, &rename("My Loaf"))
+        .await
+        .unwrap();
+    let second = apply_source_update(USER, PERSONA, KEY, &id, &rename("Source Loaf 3"))
+        .await
+        .unwrap();
+    assert_eq!(second, RefreshVerdict::Conflict);
+    let kept = get_entity(USER, PERSONA, KEY, &id).await.unwrap().unwrap();
+    assert_eq!(kept.display_name, "My Loaf");
+
+    mark_source_imported(USER, PERSONA, KEY, &source)
+        .await
+        .unwrap();
+    let stamped = get_source(USER, PERSONA, KEY, &source)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stamped.last_imported_at.is_some());
+    assert_eq!(
+        list_record_ids_for_source(USER, PERSONA, KEY, &source)
+            .await
+            .unwrap(),
+        [id]
+    );
 }
