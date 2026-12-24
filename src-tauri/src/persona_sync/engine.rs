@@ -418,7 +418,9 @@ async fn find_source_registry_id(
 // ---------------------------------------------------------------------------
 
 /// (share_id, source_persona_id, recipient_user_id) for every accepted
-/// SYNCED share owned by a persona `user_id` owns.
+/// SYNCED share owned by a persona `user_id` owns. View-only shares are
+/// persona_view_sync's: both modules write the same file and settings row, so
+/// this one must never touch them (items.id=1038).
 async fn list_outbound_shares(
     pool: &sqlx::SqlitePool,
     user_id: &str,
@@ -428,7 +430,7 @@ async fn list_outbound_shares(
         "SELECT pps.id, pps.source_persona_id, pps.recipient_user_id
          FROM pending_persona_shares pps
          JOIN user_personas up ON up.persona_id = pps.source_persona_id
-         WHERE up.user_id = ? AND pps.status = 'accepted'",
+         WHERE up.user_id = ? AND pps.status = 'accepted' AND pps.share_type = 'synced'",
     )
     .bind(user_id)
     .fetch_all(&mut *conn)
@@ -458,7 +460,7 @@ async fn list_inbound_shares(
     let mut conn = pool.acquire().await?;
     let rows = sqlx::query(
         "SELECT id, materialized_persona_id FROM pending_persona_shares
-         WHERE recipient_user_id = ? AND status = 'accepted'
+         WHERE recipient_user_id = ? AND status = 'accepted' AND share_type = 'synced'
          AND materialized_persona_id IS NOT NULL",
     )
     .bind(recipient_user_id)
@@ -1438,6 +1440,46 @@ mod tests {
         .expect("create_persona must succeed");
 
         (user_id, persona_id, key_hex, sharing_private_key)
+    }
+
+    /// items.id=1038: neither sweep query of this module takes a view-only
+    /// share, whatever columns shared.db fills in.
+    #[tokio::test]
+    async fn the_synced_sweep_lists_no_view_only_share() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x71).await;
+        let (recipient_id, recipient_persona, _, _) =
+            make_user_with_persona(pool, "Bob", 0x72).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::ViewOnly,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE pending_persona_shares SET status = 'accepted', materialized_persona_id = ?
+             WHERE id = ?",
+        )
+        .bind(&recipient_persona)
+        .bind(&share_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        assert!(list_outbound_shares(pool, &owner_id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(list_inbound_shares(pool, &recipient_id)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     async fn entity_row(user_id: &str, persona_id: &str, key_hex: &str, entity_id: &str) -> Entity {

@@ -1523,4 +1523,95 @@ mod tests {
         .unwrap();
         assert_eq!(leaked, 0);
     }
+
+    /// items.id=1038: with both sweeps run in main.rs's order, a view-only
+    /// update reaches the recipient, and after a revoke the SYNCED sweep
+    /// writes nothing into the folder.
+    #[tokio::test]
+    async fn the_synced_sweep_leaves_a_view_only_share_alone() {
+        use tauri::Manager;
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x51).await;
+        let (recipient_id, recipient_key, recipient_priv) =
+            make_recipient_user(pool, "Bob", 0x61).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::ViewOnly,
+        )
+        .await
+        .unwrap();
+        accept_persona_view_share(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key,
+            &recipient_priv,
+        )
+        .await
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let folder_path = folder.path().to_str().unwrap();
+        owner_settings_store::set_persona_share_sync_folder(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+            owner_settings_store::SyncRole::Owner,
+            folder_path,
+        )
+        .await
+        .unwrap();
+        settings_store::set_persona_view_share_sync_folder(
+            &recipient_id,
+            &recipient_key,
+            &share_id,
+            folder_path,
+        )
+        .await
+        .unwrap();
+        entity_store::create_entity(
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            "person",
+            "Contact",
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let app = crate::test_support::mock_app_with_registry(pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        crate::test_support::populate_registry(&registry, &owner_id, [0x51; kdf::MASTER_KEY_LEN])
+            .await;
+        let file = sync_file_path(folder_path, &share_id);
+
+        crate::persona_sync::engine::run_periodic_sweep(pool, &registry).await;
+        run_periodic_sweep(pool, &registry).await;
+        assert!(
+            pull_if_newer_view(&recipient_id, &recipient_key, &share_id, &recipient_priv)
+                .await
+                .expect("the view-only update must be readable")
+        );
+
+        revoke_persona_view_share(pool, &owner_id, &share_id)
+            .await
+            .unwrap();
+        run_periodic_sweep(pool, &registry).await;
+        let revoked = std::fs::read(&file).unwrap();
+        crate::persona_sync::engine::run_periodic_sweep(pool, &registry).await;
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            revoked,
+            "nothing may replace the revoke marker"
+        );
+    }
 }

@@ -139,6 +139,9 @@ pub enum PersonaSharingError {
     CorruptStoredEnvelope(String),
     #[error("Persona share '{0}' decrypted to a payload that failed to deserialize: {1}")]
     CorruptPayload(String, serde_json::Error),
+    /// items.id=1038: a view-only grant is never turned into a Persona.
+    #[error("This share is view only, so it can't be added as a Persona.")]
+    ViewOnlyShare,
     #[error("Unknown pending_persona_shares.share_type '{0}'. Must be synced or view_only.")]
     UnknownShareType(String),
 }
@@ -452,11 +455,9 @@ pub async fn send_persona_share(
 // grant types, only what happens to the decrypted payload afterward differs.
 pub(crate) struct PendingPersonaShareRow {
     pub(crate) encrypted_payload: String,
-    /// "synced" | "view_only" (ShareType::as_str). accept_persona_share
-    /// (this file) never reads this field -- it's SYNCED-only and doesn't
-    /// need to check its own share_type. accept_persona_view_share
-    /// (persona_view_sync::engine) does, to reject accepting a SYNCED share
-    /// through the VIEW-ONLY path.
+    /// "synced" | "view_only" (ShareType::as_str). Each accept path refuses
+    /// the other's type: accept_persona_share here, accept_persona_view_share
+    /// in persona_view_sync::engine.
     pub(crate) share_type: String,
 }
 
@@ -527,6 +528,10 @@ pub async fn accept_persona_share(
 ) -> Result<String, PersonaSharingError> {
     let mut shared_conn = pool.acquire().await?;
     let share = fetch_pending_persona_share(share_id, recipient_user_id, &mut shared_conn).await?;
+    // Accepting a view-only grant here would make a full editable copy.
+    if ShareType::parse(&share.share_type)? != ShareType::Synced {
+        return Err(PersonaSharingError::ViewOnlyShare);
+    }
 
     let envelope = hex_decode(share_id, &share.encrypted_payload)?;
     let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &envelope)?;
@@ -1401,6 +1406,53 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(share_status, "accepted");
+    }
+
+    /// items.id=1038: a view-only grant cannot be turned into a Persona, and
+    /// the refusal leaves the share pending with nothing written.
+    #[tokio::test]
+    async fn accept_persona_share_refuses_a_view_only_grant() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key_hex, _) =
+            make_user_with_persona(pool, "Alice", 0x71).await;
+        let (recipient_id, _, recipient_key_hex, recipient_private_key) =
+            make_user_with_persona(pool, "Bob", 0x72).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key_hex,
+            &recipient_id,
+            ShareType::ViewOnly,
+        )
+        .await
+        .unwrap();
+
+        let result = accept_persona_share(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key_hex,
+            &recipient_private_key,
+        )
+        .await;
+        assert!(matches!(result, Err(PersonaSharingError::ViewOnlyShare)));
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM pending_persona_shares WHERE id = ?")
+                .bind(&share_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "pending");
+        let personas: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_personas WHERE user_id = ?")
+                .bind(&recipient_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(personas, 1);
     }
 
     /// items.id=822: when the shared.db half's RELEASE fails (a deferred
