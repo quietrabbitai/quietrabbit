@@ -116,12 +116,8 @@ impl PaneSurface for GtkSurface {
         modifiers.ctrl
     }
 
-    /// items.id=332: no real native/hardware keycode is available here (input
-    /// arrives over IPC from a DOM event, not a native GTK/X11 event) --
-    /// mirroring the Windows key code is a documented best-effort stand-in,
-    /// not a claim this is a real scancode.
-    fn native_key_code(&self, windows_key_code: i32) -> i32 {
-        windows_key_code
+    fn native_key_code(&self, dom_code: &str) -> i32 {
+        super::keycodes::x11_keycode(dom_code)
     }
 }
 

@@ -1961,6 +1961,7 @@ impl PaneHost {
                 key,
                 event_type,
                 windows_key_code,
+                dom_code,
                 character,
                 modifiers,
             } => {
@@ -1977,6 +1978,7 @@ impl PaneHost {
                     KeyInput {
                         event_type,
                         windows_key_code,
+                        native_key_code: self.surface.native_key_code(&dom_code),
                         character,
                         modifiers,
                     },
@@ -2179,6 +2181,7 @@ impl PaneHost {
                 key,
                 event_type,
                 windows_key_code,
+                dom_code,
                 character,
                 modifiers,
             } => self.key_event(
@@ -2186,6 +2189,7 @@ impl PaneHost {
                 KeyInput {
                     event_type,
                     windows_key_code,
+                    native_key_code: self.surface.native_key_code(&dom_code),
                     character,
                     modifiers,
                 },
@@ -2273,8 +2277,7 @@ impl PaneHost {
     }
 
     fn send_key(&self, host: &cef::BrowserHost, input: &KeyInput) {
-        let native = self.surface.native_key_code(input.windows_key_code);
-        host.send_key_event(Some(&key_input::cef_key_event(input, native)));
+        host.send_key_event(Some(&key_input::cef_key_event(input)));
     }
 
     /// The context menu's Paste, for the browser the menu was opened on. It

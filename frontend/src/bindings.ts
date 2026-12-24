@@ -726,13 +726,10 @@ export const commands = {
 	 *  being deprecated, it still follows the long-standing web-platform
 	 *  convention of matching Windows virtual-key codes across engines, which is
 	 *  exactly what CEF's `KeyEvent::windows_key_code` expects regardless of
-	 *  platform. There is no real native/hardware keycode available here (input
-	 *  arrives over IPC from a DOM event, not a native GTK/X11 event) --
-	 *  `pane_host.rs`'s dispatch arm mirrors `windows_key_code` into CEF's
-	 *  `native_key_code` as a documented best-effort stand-in rather than
-	 *  leaving it zeroed or building a DOM-`code`-to-X11-keycode lookup table,
-	 *  per items.id=332's scoping: enough to type into a login form, not
-	 *  accelerator-perfect native-scancode fidelity.
+	 *  platform. `dom_code` is the DOM `KeyboardEvent.code`; the platform host
+	 *  turns it into CEF's `native_key_code` (`PaneSurface::native_key_code`,
+	 *  items.id=1076), from which the page's `event.code` comes. Neither it nor
+	 *  `character` is ever logged.
 	 * 
 	 *  `character` is 0 for non-printable keys (arrows, Enter, Backspace, ...)
 	 *  and the key's single UTF-16 code unit otherwise -- the frontend sends a
@@ -742,7 +739,7 @@ export const commands = {
 	 * 
 	 *  Same no-op-on-already-closed-pane contract as `forward_pane_mouse_click`.
 	 */
-	forwardPaneKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_pane_key", { providerId, eventType, windowsKeyCode, character, modifiers })),
+	forwardPaneKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, domCode: string, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_pane_key", { providerId, eventType, windowsKeyCode, domCode, character, modifiers })),
 	/**
 	 *  items.id=364: steps an open pane's CEF zoom level up/down/reset (a
 	 *  per-pane `f64` tracked in `PaneState`, see `pane_host.rs`) by forwarding
@@ -769,7 +766,7 @@ export const commands = {
 	forwardPopupMouseWheel: (providerId: string, x: number | null, y: number | null, deltaX: number | null, deltaY: number | null, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_popup_mouse_wheel", { providerId, x, y, deltaX, deltaY, modifiers })),
 	/**
 	 *  items.id=367: popup counterpart to `forward_pane_key` -- same
-	 *  windows_key_code/character/RawKeyDown-then-Char contract, see that
+	 *  windows_key_code/dom_code/character/RawKeyDown-then-Char contract, see that
 	 *  command's own doc. Missing entirely until now: `PopupHitLayer.tsx` only
 	 *  ever forwarded mouse click/move/wheel (items.id=234's original scope),
 	 *  so a popup could be clicked into and focused but never actually typed
@@ -778,7 +775,7 @@ export const commands = {
 	 *  even via a plain in-app pane switch away and back, not just after an
 	 *  OS-level focus round-trip).
 	 */
-	forwardPopupKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_popup_key", { providerId, eventType, windowsKeyCode, character, modifiers })),
+	forwardPopupKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, domCode: string, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_popup_key", { providerId, eventType, windowsKeyCode, domCode, character, modifiers })),
 	/**
 	 *  items.id=853: the user closes `provider_id`'s popup (the content-head
 	 *  "Close popup" button, or Ctrl+W while one is open). `provider_id` names the

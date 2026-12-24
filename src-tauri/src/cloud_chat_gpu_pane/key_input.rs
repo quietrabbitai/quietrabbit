@@ -22,6 +22,8 @@ use crate::commands::cloud_chat_pane::{PaneEventModifiers, PaneKeyEventType};
 pub struct KeyInput {
     pub event_type: PaneKeyEventType,
     pub windows_key_code: i32,
+    /// The platform's code for the physical key (`PaneSurface::native_key_code`).
+    pub native_key_code: i32,
     /// UTF-16 code unit, 0 for a key with no character.
     pub character: u16,
     pub modifiers: PaneEventModifiers,
@@ -157,7 +159,7 @@ impl<T: PartialEq + Clone> PendingPastes<T> {
 }
 
 /// The CEF event for a forwarded key.
-pub fn cef_key_event(input: &KeyInput, native_key_code: i32) -> KeyEvent {
+pub fn cef_key_event(input: &KeyInput) -> KeyEvent {
     let m = input.modifiers;
     KeyEvent {
         size: std::mem::size_of::<KeyEvent>(),
@@ -170,7 +172,7 @@ pub fn cef_key_event(input: &KeyInput, native_key_code: i32) -> KeyEvent {
             m.shift, m.ctrl, m.alt, m.meta, 0,
         ),
         windows_key_code: input.windows_key_code,
-        native_key_code,
+        native_key_code: input.native_key_code,
         is_system_key: 0,
         character: input.character,
         unmodified_character: input.character,
@@ -187,6 +189,7 @@ mod tests {
         KeyInput {
             event_type: RawKeyDown,
             windows_key_code: code,
+            native_key_code: 0,
             character: 0,
             modifiers: PaneEventModifiers {
                 shift: false,
@@ -268,20 +271,33 @@ mod tests {
         assert!(p.finish(b, Some(2)).is_some());
     }
 
-    /// Clipboard and selection text must not reach a log line.
+    /// Clipboard and selection text, and anything that names a typed key,
+    /// must not reach a log line.
     #[test]
     fn no_log_line_of_the_pane_host_names_clipboard_text() {
         for (file, src) in [
             ("pane_host.rs", include_str!("pane_host.rs")),
             ("linux/surface.rs", include_str!("linux/surface.rs")),
             ("key_input.rs", include_str!("key_input.rs")),
+            ("pane_command.rs", include_str!("pane_command.rs")),
+            ("linux/keycodes.rs", include_str!("linux/keycodes.rs")),
         ] {
             let code = src.split("#[cfg(test)]").next().unwrap();
             for body in code.split("log::").skip(1) {
                 let body = body.split(");").next().unwrap();
                 let named = body
                     .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .any(|word| word == "text" || word == "selected");
+                    .any(|word| {
+                        [
+                            "text",
+                            "selected",
+                            "character",
+                            "dom_code",
+                            "windows_key_code",
+                            "native_key_code",
+                        ]
+                        .contains(&word)
+                    });
                 assert!(!named, "{file}: log::{body}");
             }
         }
