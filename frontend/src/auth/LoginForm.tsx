@@ -1,9 +1,7 @@
-// Login/bootstrap form -- items.id=267. The only entry point into a real
-// session: commands.login() branches transparently server-side on
-// has_any_users() (commands/auth.rs), creating the primary admin account on
-// a fresh install or authenticating an existing one -- this form has no way
-// to know in advance which case it is, and doesn't need to; one plain form
-// serves both.
+// The signed-out screen (items.id=267). It asks get_bootstrap_state whether
+// this install has an account (items.id=637): none shows CreateAccountForm,
+// one shows the sign-in form. A failed check offers Try again and never guesses
+// that there is no account. Signing in creates nothing.
 //
 // login() itself returns null on success (CLAUDE.md: master key/session
 // state never cross IPC), so a successful submit immediately follows up
@@ -22,10 +20,12 @@
 // interrupted rotation inside it: the form reports the outcome, and the
 // progress overlay (mounted above this screen) shows the progress.
 
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands } from '../bindings'
+import { CreateAccountForm } from './CreateAccountForm'
 import { finishSignIn } from './finishSignIn'
+import { LOGIN_NO_ACCOUNT } from './firstRun'
 import { InterruptedChangeScreen } from './InterruptedChangeScreen'
 import { PasswordField } from './PasswordField'
 import { RestoreAccessForm } from './RestoreAccessForm'
@@ -41,7 +41,9 @@ export interface LoginFormProps {
   onLoggedIn: () => void
 }
 
-type Mode = 'login' | 'restore' | 'interrupted'
+type Mode = 'checking' | 'checkFailed' | 'create' | 'login' | 'restore' | 'interrupted'
+/** Why the screen changed between signing in and creating. */
+type Switched = 'accountExists' | 'noAccount'
 
 interface LoginFailure {
   problem: LoginProblem
@@ -50,16 +52,39 @@ interface LoginFailure {
 
 export function LoginForm({ onLoggedIn }: LoginFormProps) {
   const { t } = useTranslation()
-  const [mode, setMode] = useState<Mode>('login')
+  const [mode, setMode] = useState<Mode>('checking')
+  const [switched, setSwitched] = useState<Switched | null>(null)
+  const [checkError, setCheckError] = useState('')
+  const [attempt, setAttempt] = useState(0)
   const [displayName, setDisplayName] = useState('')
   const [password, setPassword] = useState('')
   const [failure, setFailure] = useState<LoginFailure | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
+  useEffect(() => {
+    let cancelled = false
+    commands
+      .getBootstrapState()
+      .catch(() => ({ status: 'error' as const, error: 'internal error' }))
+      .then((result) => {
+        if (cancelled) return
+        if (result.status === 'ok') {
+          setMode(result.data.has_users ? 'login' : 'create')
+        } else {
+          setCheckError(result.error)
+          setMode('checkFailed')
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [attempt])
+
   const performLogin = async (name: string, pass: string) => {
     setError(null)
     setFailure(null)
+    setSwitched(null)
     setSubmitting(true)
 
     const release = beginRotationTask('resume')
@@ -74,6 +99,11 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
     if (loginResult.status !== 'ok') {
       const problem = classifyLoginError(loginResult.error)
       setSubmitting(false)
+      if (loginResult.error === LOGIN_NO_ACCOUNT) {
+        setSwitched('noAccount')
+        setMode('create')
+        return
+      }
       if (problem === 'interrupted') {
         setMode('interrupted')
         return
@@ -105,6 +135,44 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
     const submitted = password
     setPassword('')
     await performLogin(displayName, submitted)
+  }
+
+  if (mode === 'checking') {
+    return <p>{t('auth.checkingSession')}</p>
+  }
+
+  if (mode === 'checkFailed') {
+    return (
+      <div className="login-form">
+        <p role="alert">{t('auth.createAccount.checkFailed', { message: checkError })}</p>
+        <button
+          type="button"
+          onClick={() => {
+            setMode('checking')
+            setAttempt((n) => n + 1)
+          }}
+        >
+          {t('auth.createAccount.tryAgain')}
+        </button>
+      </div>
+    )
+  }
+
+  if (mode === 'create') {
+    return (
+      <>
+        {switched === 'noAccount' && <p role="alert">{t('auth.createAccount.noAccount')}</p>}
+        <CreateAccountForm
+          onCreated={onLoggedIn}
+          onAccountExists={(message) => {
+            setSwitched('accountExists')
+            setError(message)
+            setSubmitting(false)
+            setMode('login')
+          }}
+        />
+      </>
+    )
   }
 
   if (mode === 'restore') {
@@ -160,6 +228,10 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
           required
         />
       </div>
+
+      {switched === 'accountExists' && error === null && (
+        <p role="alert">{t('auth.createAccount.errors.exists')}</p>
+      )}
 
       <button type="submit" disabled={submitting}>
         {t('auth.submitButton')}

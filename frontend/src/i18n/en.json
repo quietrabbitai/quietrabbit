@@ -1,5 +1,45 @@
 {
   "auth": {
+    "createAccount": {
+      "heading": "Create your account",
+      "intro": "Your password is the key to your data. Quiet Rabbit can't reset it or recover it.",
+      "confirmLabel": "Type the password again",
+      "submit": "Create account",
+      "submitting": "Creating your account…",
+      "failed": "Couldn't create your account: {{message}}",
+      "noAccount": "There is no account on this computer yet. Create one.",
+      "checkFailed": "Quiet Rabbit couldn't check whether an account exists: {{message}}",
+      "tryAgain": "Try again",
+      "errors": {
+        "exists": "An account already exists on this computer. Sign in instead.",
+        "nameEmpty": "Enter a display name.",
+        "passwordEmpty": "Enter a password.",
+        "tooShort": "That password is too short. Use at least 15 characters; a phrase of a few words works well.",
+        "blocked": "That password is on a list of passwords that are too common or have appeared in data breaches. Choose a different one; a phrase of a few words works well.",
+        "mismatch": "The two passwords don't match. Type them again."
+      }
+    },
+    "phraseReminder": {
+      "text": "You don't have a recovery phrase. If you forget your password, your data is lost.",
+      "makeOne": "Make one now",
+      "unchecked": "Quiet Rabbit couldn't check your recovery phrase. It will check again next time you sign in."
+    },
+    "phraseGate": {
+      "checking": "Checking your recovery phrase…",
+      "checkFailed": "Couldn't check your recovery phrase: {{message}}",
+      "tryAgain": "Try again",
+      "signOut": "Sign out",
+      "heading": "Your recovery phrase",
+      "intro": "Write these 24 words down in order and keep them somewhere safe and offline. They are the only way back in if you forget your password.",
+      "warning": "Anyone who has these words can unlock your data. After you confirm them, Quiet Rabbit can't show them again. There is no copy button on purpose.",
+      "confirm": "Confirm",
+      "wrongWords": "Those words don't match. Check the word numbers and try again.",
+      "shownAgain": "That didn't match three times. Here are the words again. Check what you wrote down.",
+      "newHeading": "Make a recovery phrase",
+      "newIntro": "You haven't confirmed a recovery phrase for this account. Without one, a forgotten password means your data is lost. You'll see 24 new words and re-enter a few of them. Then your data is locked under a new key and you sign in again with the same password. Any words you wrote down before will stop working.",
+      "skipNote": "You can open Quiet Rabbit now and make the phrase next time you sign in.",
+      "skip": "Open without a phrase for now"
+    },
     "checkingSession": "Checking for an existing session…",
     "displayNameLabel": "Display name",
     "passwordLabel": "Password",
@@ -145,6 +185,7 @@
       "keyEpochChanged": "Your account was changed from another window or session. Sign in again to continue.",
       "generic": "You were signed out. Sign in again to continue.",
       "passwordChanged": "Your password was changed. Sign in with your new password.",
+      "recoveryPhraseSet": "Your recovery phrase is set. Sign in again to continue.",
       "recoveryPhraseChanged": "Your recovery phrase was changed. Sign in again with your password.",
       "changeUnfinished": "Your change did not finish. Sign in to finish it: use your new password, or your current password if you were creating a new recovery phrase."
     },

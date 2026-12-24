@@ -12,11 +12,14 @@
 // `node --experimental-strip-types` (sessionLock.test.ts); App.tsx only wires
 // them to React state and the Tauri listener.
 
+import type { PhraseState } from './firstRun.ts'
 import type { SignOutNotice } from './rotationErrors.ts'
 
 export const SESSION_LOCKED_EVENT = 'session-locked'
 
-export type BootState = 'checking' | 'loginRequired' | 'loggedIn'
+/** `phraseGate` (items.id=637): signed in, and the app waits until the
+ *  recovery phrase is dealt with (auth/PhraseGate.tsx). */
+export type BootState = 'checking' | 'loginRequired' | 'phraseGate' | 'loggedIn'
 
 /** Shown on the login screen after the backend ended the session. `lockReason`
  *  is the backend's wire string; a string this file does not know still gets
@@ -40,6 +43,8 @@ export type BootEvent =
   | { type: 'boot-session'; present: boolean }
   | { type: 'login-succeeded' }
   | { type: 'signed-out' }
+  /** The recovery phrase is confirmed, or a refused change was passed over. */
+  | { type: 'phrase-settled' }
 
 export function nextBootState(state: BootState, event: BootEvent): BootState {
   switch (event.type) {
@@ -47,11 +52,14 @@ export function nextBootState(state: BootState, event: BootEvent): BootState {
     case 'signed-out':
       return 'loginRequired'
     case 'login-succeeded':
-      return 'loggedIn'
+      return 'phraseGate'
+    case 'phrase-settled':
+      // Only from the gate: a late answer must not undo a lock.
+      return state === 'phraseGate' ? 'loggedIn' : state
     case 'boot-session':
       // Only the first answer decides; a late one must not undo a lock that
       // arrived while the check was in flight.
-      return state === 'checking' ? (event.present ? 'loggedIn' : 'loginRequired') : state
+      return state === 'checking' ? (event.present ? 'phraseGate' : 'loginRequired') : state
   }
 }
 
@@ -63,7 +71,7 @@ export function recheckAfterListen(
   state: BootState,
   session: 'present' | 'absent' | null,
 ): BootEvent | null {
-  if (state === 'loggedIn' && session === 'absent') {
+  if ((state === 'loggedIn' || state === 'phraseGate') && session === 'absent') {
     return { type: 'session-locked', reason: 'no_session' }
   }
   return null
@@ -79,6 +87,15 @@ export function noticeAfterLock(
   return reason === 'logged_out' ? current : { lockReason: reason }
 }
 
+/** The reason to show for a lock. A new phrase made by someone who had none
+ *  (in the gate, or after passing over it) did not change one (items.id=637).
+ *  `recovery_phrase_set` is this file's own; the backend does not send it. */
+export function shownLockReason(reason: string, state: BootState, phrase: PhraseState): string {
+  if (reason !== 'recovery_phrase_changed') return reason
+  const hadNone = state === 'phraseGate' || (state === 'loggedIn' && phrase === 'none')
+  return hadNone ? 'recovery_phrase_set' : reason
+}
+
 const COPY_SUFFIX: Record<string, string> = {
   idle: 'idle',
   session_expired: 'expired',
@@ -86,6 +103,7 @@ const COPY_SUFFIX: Record<string, string> = {
   // items.id=778: every rotation ends the session; these say why.
   password_changed: 'passwordChanged',
   recovery_phrase_changed: 'recoveryPhraseChanged',
+  recovery_phrase_set: 'recoveryPhraseSet',
   change_unfinished: 'changeUnfinished',
 }
 const GENERIC_SUFFIX = 'generic'

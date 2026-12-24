@@ -44,6 +44,10 @@ pub enum UserStoreError {
     Database(#[from] sqlx::Error),
     #[error("User '{0}' already exists")]
     AlreadyExists(String),
+    /// A first account was asked for and an account exists. The message is
+    /// create_account's error code.
+    #[error("account_exists")]
+    AccountExists,
     #[error("Stored salt for user '{0}' is not valid hex and cannot be decoded")]
     CorruptSalt(String),
     #[error("Stored KDF parameter for user '{0}' is out of range: {1}")]
@@ -115,6 +119,30 @@ pub async fn find_user_by_display_name(
         is_primary: r.get::<i64, _>("is_primary") != 0,
         idle_timeout_minutes: r.get("idle_timeout_minutes"),
     }))
+}
+
+/// The form a display name is stored in: outer white space removed, then NFC
+/// (items.id=637, ruling D1 of 2026-12-19).
+pub fn normalise_display_name(typed: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    typed.trim().nfc().collect()
+}
+
+/// The account a typed name means. The exact text first, so an account whose
+/// stored name has outer spaces or another Unicode form still opens; then the
+/// normalised form. Callers count lockout and report under the STORED name.
+pub async fn find_login_user(
+    pool: &sqlx::SqlitePool,
+    typed: &str,
+) -> Result<Option<UserRecord>, UserStoreError> {
+    if let Some(user) = find_user_by_display_name(pool, typed).await? {
+        return Ok(Some(user));
+    }
+    let normalised = normalise_display_name(typed);
+    if normalised == typed {
+        return Ok(None);
+    }
+    find_user_by_display_name(pool, &normalised).await
 }
 
 /// Fetch a user by id. Mirrors find_user_by_display_name's row shape --
@@ -250,6 +278,7 @@ pub async fn create_user(
         kdf_parallelism,
         sharing_public_key,
         None,
+        false,
     )
     .await
 }
@@ -284,6 +313,42 @@ pub async fn create_user_with_wrapper(
         kdf_parallelism,
         sharing_public_key,
         Some(wrapper),
+        false,
+    )
+    .await
+}
+
+/// create_user_with_wrapper for the install's FIRST account (items.id=637):
+/// the users row is inserted only while no users row exists, in the same
+/// statement, so two callers can never both make one (a second process
+/// included). The one that loses gets AccountExists and nothing is written.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_first_user_with_wrapper(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    display_name: &str,
+    role: &str,
+    is_primary: bool,
+    salt: &[u8],
+    kdf_memory_kib: u32,
+    kdf_iterations: u32,
+    kdf_parallelism: u32,
+    sharing_public_key: &[u8; 32],
+    wrapper: &KeyWrapper,
+) -> Result<(), UserStoreError> {
+    create_user_inner(
+        pool,
+        user_id,
+        display_name,
+        role,
+        is_primary,
+        salt,
+        kdf_memory_kib,
+        kdf_iterations,
+        kdf_parallelism,
+        sharing_public_key,
+        Some(wrapper),
+        true,
     )
     .await
 }
@@ -301,6 +366,7 @@ async fn create_user_inner(
     kdf_parallelism: u32,
     sharing_public_key: &[u8; 32],
     wrapper: Option<&KeyWrapper>,
+    only_if_first: bool,
 ) -> Result<(), UserStoreError> {
     let created_at = crate::providers::utils::now();
     let mut conn = pool.acquire().await?;
@@ -310,18 +376,24 @@ async fn create_user_inner(
         .await?;
 
     let step: Result<(), sqlx::Error> = async {
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO users
              (id, display_name, role, is_primary, auth_enabled, created_at)
-             VALUES (?, ?, ?, ?, 1, ?)",
+             SELECT ?, ?, ?, ?, 1, ?
+             WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM users)",
         )
         .bind(user_id)
         .bind(display_name)
         .bind(role)
         .bind(is_primary as i64)
         .bind(&created_at)
+        .bind(only_if_first as i64)
         .execute(&mut *conn)
         .await?;
+        if inserted.rows_affected() == 0 {
+            // Told apart from a database error below.
+            return Err(sqlx::Error::RowNotFound);
+        }
 
         sqlx::query(
             "INSERT INTO user_salts
@@ -379,6 +451,9 @@ async fn create_user_inner(
     // review; verified sqlx exposes this method directly rather
     // than assumed.
     let step = step.map_err(|e| {
+        if only_if_first && matches!(e, sqlx::Error::RowNotFound) {
+            return UserStoreError::AccountExists;
+        }
         if let sqlx::Error::Database(ref db_err) = e {
             if db_err.is_unique_violation() {
                 return UserStoreError::AlreadyExists(display_name.to_owned());
@@ -2207,6 +2282,7 @@ mod tests {
             1,
             &[0u8; 32],
             None,
+            false,
         )
         .await;
         assert!(

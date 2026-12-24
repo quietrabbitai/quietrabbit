@@ -29,6 +29,8 @@ import { useTranslation } from 'react-i18next'
 import './NavShell.css'
 import { commands, type PersonaInfo, type PrivacyFilterStatus } from '../bindings'
 import { AccountSecurityScreen } from '../auth/AccountSecurityScreen'
+import { PhraseReminder } from './PhraseReminder'
+import type { PhraseReminderKind } from '../auth/firstRun'
 import type { SignOutNotice } from '../auth/rotationErrors'
 import { StepReviewHost } from '../stepReview/StepReviewHost'
 import { WorkspaceShell } from './WorkspaceShell'
@@ -59,11 +61,14 @@ export interface NavShellProps {
   /** Sign out of the session, optionally leaving a message on the login screen.
    *  Owned by App (items.id=769); the Account security panel calls it. */
   onSignOut: (notice?: SignOutNotice) => void
+  /** No confirmed recovery phrase: the reminder stays up (items.id=637). */
+  phraseReminder: PhraseReminderKind | null
 }
 
-export function NavShell({ onSignOut }: NavShellProps) {
+export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
   const { t } = useTranslation()
-  const [accountSecurityOpen, setAccountSecurityOpen] = useState(false)
+  // 'recoveryPhrase': opened from the reminder, on that section.
+  const [accountSecurityOpen, setAccountSecurityOpen] = useState<boolean | 'recoveryPhrase'>(false)
   const [navState, setNavState] = useState<NavState>(DEFAULT_NAV_STATE)
   // null until the list has loaded (items.id=685: an empty list shows the card).
   const [personas, setPersonas] = useState<PersonaInfo[] | null>(null)
@@ -159,6 +164,14 @@ export function NavShell({ onSignOut }: NavShellProps) {
 
   return (
     <main className="nav-shell">
+      {/* items.id=637: first in the column, so it takes its own space and the
+          native Cloud Chat pane below starts under it. Nothing dismisses it. */}
+      {phraseReminder && (
+        <PhraseReminder
+          kind={phraseReminder}
+          onMakeOne={() => setAccountSecurityOpen('recoveryPhrase')}
+        />
+      )}
       {personaError && (
         <p role="alert" className="nav-shell__persona-load-error">
           {t('navShell.personaLoadError', { message: sharedErrorText(t, personaError) })}
@@ -216,8 +229,9 @@ export function NavShell({ onSignOut }: NavShellProps) {
           personaId={navState.activePersonaId}
         />
       )}
-      {accountSecurityOpen && (
+      {accountSecurityOpen !== false && (
         <AccountSecurityScreen
+          openRecoveryPhrase={accountSecurityOpen === 'recoveryPhrase'}
           onClose={() => setAccountSecurityOpen(false)}
           onSignOut={onSignOut}
         />
