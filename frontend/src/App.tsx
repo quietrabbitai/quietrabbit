@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands } from './bindings'
 import { DamagedDataNotice } from './auth/DamagedData'
+import { showPhraseReminder, type PhraseState } from './auth/firstRun'
 import { LoginForm } from './auth/LoginForm'
 import { PhraseGate } from './auth/PhraseGate'
 import { RotationErrorText } from './auth/RotationErrorText'
@@ -24,6 +25,7 @@ import {
   parseSessionLocked,
   recheckAfterListen,
   SESSION_LOCKED_EVENT,
+  shownLockReason,
   type BootEvent,
   type BootState,
 } from './auth/sessionLock'
@@ -41,6 +43,13 @@ function App() {
   const dispatchBoot = useCallback((event: BootEvent) => {
     setBootState((state) => nextBootState(state, event))
   }, [])
+  // items.id=637: what the gate found. Every way into the app sets it afresh.
+  const [phrase, setPhrase] = useState<PhraseState>('unknown')
+  const phraseRef = useRef<PhraseState>(phrase)
+  useEffect(() => {
+    phraseRef.current = phrase
+  }, [phrase])
+
   const [sessionCheckError, setSessionCheckError] = useState<string | null>(
     null,
   )
@@ -90,7 +99,8 @@ function App() {
   const applyLock = useCallback(
     (reason: string) => {
       setCurrentUserId(null)
-      setSignOutNotice((current) => noticeAfterLock(current, reason))
+      const shown = shownLockReason(reason, bootStateRef.current, phraseRef.current)
+      setSignOutNotice((current) => noticeAfterLock(current, shown))
       if (reason !== 'logged_out') {
         setSessionCheckError(null)
       }
@@ -243,12 +253,20 @@ function App() {
   } else if (bootState === 'phraseGate') {
     screen = (
       <PhraseGate
-        onSettled={() => dispatchBoot({ type: 'phrase-settled' })}
+        onSettled={(found) => {
+          setPhrase(found)
+          dispatchBoot({ type: 'phrase-settled' })
+        }}
         onSignOut={(notice) => void signOut(notice)}
       />
     )
   } else {
-    screen = <NavShell onSignOut={(notice) => void signOut(notice)} />
+    screen = (
+      <NavShell
+        onSignOut={(notice) => void signOut(notice)}
+        phraseMissing={showPhraseReminder(phrase)}
+      />
+    )
   }
 
   return (

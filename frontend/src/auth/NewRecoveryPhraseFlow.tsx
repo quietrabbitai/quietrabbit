@@ -23,7 +23,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands, type DamagedData, type KeyRotationError, type WordAnswer } from '../bindings'
 import { DamagedDataConfirm } from './DamagedData'
-import { isRefusal } from './firstRun'
+import { isRefusal, isStuckPrompt } from './firstRun'
 import { PasswordField } from './PasswordField'
 import { RecoveryPhraseDisplay } from './RecoveryPhraseDisplay'
 import { RotationErrorText } from './RotationErrorText'
@@ -111,6 +111,11 @@ export function NewRecoveryPhraseFlow({
     setError(result.error)
   })
 
+  const stuck = isStuckPrompt(flow.state.kind)
+  useEffect(() => {
+    if (stuck) onRefused?.()
+  }, [stuck, onRefused])
+
   // Leaving with a phrase shown but not adopted: tell the server to drop it.
   useEffect(
     () => () => {
@@ -157,6 +162,7 @@ export function NewRecoveryPhraseFlow({
       onSignOut({ error: result.error, context: 'newPhrase' })
       return
     }
+    if (isRefusal(result.error.code)) onRefused?.()
     setError(result.error)
   }
 

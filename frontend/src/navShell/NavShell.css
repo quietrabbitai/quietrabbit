@@ -40,6 +40,24 @@
   font: inherit;
 }
 
+/* items.id=637: the missing recovery phrase line, in the style of the strip
+ * above. It keeps its height, so what is below moves down. */
+.nav-shell__phrase-reminder {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.nav-shell__phrase-reminder > button {
+  font: inherit;
+}
+
 /* items.id=769: Account security corner button. Fixed to the bottom-right
  * corner so it never shifts the dock's layout. NOTE: a native Cloud Chat pane
  * is composited above the webview, so where it overlaps this corner the button

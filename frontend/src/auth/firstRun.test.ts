@@ -10,14 +10,19 @@ import { fileURLToPath } from 'node:url'
 import {
   afterWrongWords,
   allCreateErrorSuffixes,
+  countsAsFailedCheck,
   createErrorSuffix,
   gateView,
   isRefusal,
+  isStuckPrompt,
+  offersSkipAfterFailedChecks,
+  showPhraseReminder,
   LOGIN_NO_ACCOUNT,
   NO_PENDING_PHRASE,
   TRIES_BEFORE_SHOWING_AGAIN,
   WRONG_WORDS,
 } from './firstRun.ts'
+import { lockNoticeSuffix, shownLockReason } from './sessionLock.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const read = (...parts: string[]) => fs.readFileSync(path.join(here, ...parts), 'utf8')
@@ -81,3 +86,65 @@ assert.equal(createErrorSuffix('internal error'), null)
 for (const suffix of allCreateErrorSuffixes()) {
   assert.ok(en.auth.createAccount.errors[suffix], `en.json auth.createAccount.errors.${suffix}`)
 }
+
+// -- a failed first check: Try again, then also the app --------------------
+assert.equal(offersSkipAfterFailedChecks(0, 'database error: x'), false)
+assert.equal(offersSkipAfterFailedChecks(1, 'database error: x'), false, 'not before a retry')
+assert.equal(offersSkipAfterFailedChecks(2, 'database error: x'), true)
+assert.equal(offersSkipAfterFailedChecks(7, 'database error: x'), true, 'no limit')
+
+// Not for a session that is gone or a key change under way. The texts are read
+// from where the backend writes them.
+const rust = (...parts: string[]) => read('..', '..', '..', 'src-tauri', 'src', ...parts)
+const excluded: [string, string][] = [
+  ['auth/session.rs', 'not logged in'],
+  ['auth/writer_gate.rs', "the account's data key is being changed, try again in a moment"],
+  ['auth/writer_gate.rs', 'a key rotation is already in progress for this account'],
+  ['auth/epoch_guard.rs', "this account's key was changed in another session, unlock again"],
+  ['auth/epoch_guard.rs', "the account's data key is being changed, try again in a moment"],
+]
+for (const [file, text] of excluded) {
+  assert.ok(rust(...file.split('/')).includes(`"${text}"`), `${file}: ${text}`)
+  assert.equal(countsAsFailedCheck(text), false, text)
+  assert.equal(offersSkipAfterFailedChecks(9, text), false, text)
+}
+assert.equal(countsAsFailedCheck('could not check the account key epoch: disk'), true)
+
+// -- a change that could not get through -----------------------------------
+assert.equal(isStuckPrompt('ceiling'), true)
+assert.equal(isStuckPrompt('not_stopping'), true)
+for (const kind of ['idle', 'ask', 'waiting'] as const) assert.equal(isStuckPrompt(kind), false, kind)
+
+// Every place a change can fail tells the gate.
+const flow = read('NewRecoveryPhraseFlow.tsx')
+const begin = flow.slice(flow.indexOf('const handleBegin'), flow.indexOf('const start ='))
+assert.ok(begin.includes('if (isRefusal(result.error.code)) onRefused?.()'), 'the step before the words')
+const outcome = flow.slice(flow.indexOf('useWritersFlow('), flow.indexOf('const cancelPhrase'))
+assert.ok(outcome.includes('if (isRefusal(result.error.code)) onRefused?.()'), 'the confirm step')
+assert.ok(flow.includes('if (stuck) onRefused?.()'), 'a stuck task')
+
+// -- the reminder ----------------------------------------------------------
+assert.equal(showPhraseReminder('confirmed'), false)
+assert.equal(showPhraseReminder('none'), true)
+assert.equal(showPhraseReminder('unknown'), true, 'a failed check is never a confirmation')
+
+// Mounted on one condition, above the content, with nothing that hides it.
+const shell = read('..', 'navShell', 'NavShell.tsx')
+assert.match(shell, /\{phraseMissing && \(\s*<PhraseReminder onMakeOne=/)
+assert.equal(shell.match(/phraseMissing &&/g)?.length, 1)
+assert.ok(shell.indexOf('<PhraseReminder') < shell.indexOf('nav-shell__content'))
+assert.ok(shell.indexOf('<PhraseReminder') < shell.indexOf('showPrivacyCheckBanner(privacyFilter) &&'))
+const reminder = read('..', 'navShell', 'PhraseReminder.tsx')
+assert.ok(!/dismiss\w*\(|onClose|return null|setFilled\(false\)/i.test(reminder))
+assert.ok(reminder.includes('<output>') && !reminder.includes('role="alert"'))
+assert.ok(read('..', 'App.tsx').includes('phraseMissing={showPhraseReminder(phrase)}'))
+
+// -- what the sign-in screen says after a new phrase -----------------------
+const changed = 'recovery_phrase_changed'
+assert.equal(shownLockReason(changed, 'phraseGate', 'unknown'), 'recovery_phrase_set')
+assert.equal(shownLockReason(changed, 'loggedIn', 'none'), 'recovery_phrase_set')
+assert.equal(shownLockReason(changed, 'loggedIn', 'confirmed'), changed)
+assert.equal(shownLockReason(changed, 'loggedIn', 'unknown'), changed)
+assert.equal(shownLockReason('idle', 'phraseGate', 'none'), 'idle')
+assert.equal(lockNoticeSuffix('recovery_phrase_set'), 'recoveryPhraseSet')
+assert.ok(read('..', 'App.tsx').includes('shownLockReason(reason, bootStateRef.current, phraseRef.current)'))

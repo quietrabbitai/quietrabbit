@@ -12,6 +12,7 @@
 // `node --experimental-strip-types` (sessionLock.test.ts); App.tsx only wires
 // them to React state and the Tauri listener.
 
+import type { PhraseState } from './firstRun.ts'
 import type { SignOutNotice } from './rotationErrors.ts'
 
 export const SESSION_LOCKED_EVENT = 'session-locked'
@@ -86,6 +87,15 @@ export function noticeAfterLock(
   return reason === 'logged_out' ? current : { lockReason: reason }
 }
 
+/** The reason to show for a lock. A new phrase made by someone who had none
+ *  (in the gate, or after passing over it) did not change one (items.id=637).
+ *  `recovery_phrase_set` is this file's own; the backend does not send it. */
+export function shownLockReason(reason: string, state: BootState, phrase: PhraseState): string {
+  if (reason !== 'recovery_phrase_changed') return reason
+  const hadNone = state === 'phraseGate' || (state === 'loggedIn' && phrase === 'none')
+  return hadNone ? 'recovery_phrase_set' : reason
+}
+
 const COPY_SUFFIX: Record<string, string> = {
   idle: 'idle',
   session_expired: 'expired',
@@ -93,6 +103,7 @@ const COPY_SUFFIX: Record<string, string> = {
   // items.id=778: every rotation ends the session; these say why.
   password_changed: 'passwordChanged',
   recovery_phrase_changed: 'recoveryPhraseChanged',
+  recovery_phrase_set: 'recoveryPhraseSet',
   change_unfinished: 'changeUnfinished',
 }
 const GENERIC_SUFFIX = 'generic'

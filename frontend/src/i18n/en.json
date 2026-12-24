@@ -19,6 +19,10 @@
         "mismatch": "The two passwords don't match. Type them again."
       }
     },
+    "phraseReminder": {
+      "text": "You don't have a recovery phrase. If you forget your password, your data is lost.",
+      "makeOne": "Make one now"
+    },
     "phraseGate": {
       "checking": "Checking your recovery phrase…",
       "checkFailed": "Couldn't check your recovery phrase: {{message}}",
@@ -180,6 +184,7 @@
       "keyEpochChanged": "Your account was changed from another window or session. Sign in again to continue.",
       "generic": "You were signed out. Sign in again to continue.",
       "passwordChanged": "Your password was changed. Sign in with your new password.",
+      "recoveryPhraseSet": "Your recovery phrase is set. Sign in again to continue.",
       "recoveryPhraseChanged": "Your recovery phrase was changed. Sign in again with your password.",
       "changeUnfinished": "Your change did not finish. Sign in to finish it: use your new password, or your current password if you were creating a new recovery phrase."
     },

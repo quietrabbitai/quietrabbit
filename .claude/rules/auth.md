@@ -29,10 +29,18 @@ paths:
 - A new phrase and a restore by phrase record the key BEFORE rotating, under the old data key, so an
   interrupted change finished at sign-in keeps it. Cancelling an interrupted change by phrase records
   nothing.
-- The frontend waits behind auth/PhraseGate.tsx after every sign-in and reload. The new-phrase flow is
-  forced when there is no first phrase to show; opening the app without one is offered only after that
-  change was refused (auth/firstRun.ts isRefusal), for that session. The gate is in the webview only:
-  no command refuses an unconfirmed account.
+- The frontend waits behind auth/PhraseGate.tsx after every sign-in and reload. The gate is in the webview
+  only: no command refuses an unconfirmed account. The new-phrase flow is forced when there is no first
+  phrase to show.
+- NOBODY IS SHUT OUT, AND NOBODY SKIPS WHILE A PHRASE CAN BE MADE (Jason). "Open without a phrase for
+  now" appears only after a real failure at this sign-in, lasts for the session and is not counted:
+  the change refused at either step or stuck on a running task (auth/firstRun.ts isRefusal,
+  isStuckPrompt), or the check failing twice (not for a gone session or a key change under way;
+  firstRun.ts holds those backend texts). A new way for the flow to fail must be classed there.
+- While the app is open without a confirmed phrase, navShell/PhraseReminder.tsx stays at the top. It has
+  no dismiss, and it is in the layout column so the native Cloud Chat pane starts under it.
+- An unreadable integration_keys.db stops at sign-in, before the gate (login migrates it); a restore by
+  phrase sets it aside, and the gate then asks for a new phrase.
 - Nothing exports, imports or syncs the table (a scan test). It goes with the account folder.
 
 ## Account lockout (items.id=632, decisions.id=856 and 975)

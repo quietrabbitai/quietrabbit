@@ -10,19 +10,32 @@
 //
 // A failed check never counts as confirmed: it offers Try again and Sign out.
 // The words are held here only until the display hides them.
+//
+// Nobody is shut out of their own data: when the check itself keeps failing, or
+// the change is refused, the app can be opened for this session.
 
 import './PhraseGate.css'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands, type WordAnswer } from '../bindings'
 import { sharedErrorText } from '../i18n/sharedErrorText'
-import { afterWrongWords, gateView, NO_PENDING_PHRASE, WRONG_WORDS, type GateView } from './firstRun'
+import {
+  afterWrongWords,
+  countsAsFailedCheck,
+  gateView,
+  NO_PENDING_PHRASE,
+  offersSkipAfterFailedChecks,
+  WRONG_WORDS,
+  type GateView,
+  type PhraseState,
+} from './firstRun'
 import { NewRecoveryPhraseFlow } from './NewRecoveryPhraseFlow'
 import { RecoveryPhraseDisplay } from './RecoveryPhraseDisplay'
 import type { SignOutNotice } from './rotationErrors'
 
 export interface PhraseGateProps {
-  onSettled: () => void
+  /** The app may open. Anything but `confirmed` keeps the reminder up. */
+  onSettled: (phrase: PhraseState) => void
   onSignOut: (notice?: SignOutNotice) => void
 }
 
@@ -48,6 +61,15 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
   // Bumped to ask the backend again.
   const [check, setCheck] = useState(0)
   const [round, setRound] = useState(0)
+  const [failedChecks, setFailedChecks] = useState(0)
+  // The backend has said, at least once, that there is no confirmed phrase.
+  const knownUnconfirmed = useRef(false)
+
+  const fail = useCallback((error: string) => {
+    if (countsAsFailedCheck(error)) setFailedChecks((n) => n + 1)
+    setFailure(error)
+  }, [])
+  const passOver = () => onSettled(knownUnconfirmed.current ? 'none' : 'unknown')
 
   const askAgain = useCallback(() => {
     setView(null)
@@ -63,16 +85,21 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
       .catch(() => ({ status: 'error' as const, error: 'internal error' }))
       .then((result) => {
         if (cancelled) return
-        if (result.status === 'ok') setView(gateView(result.data))
-        else setFailure(result.error)
+        if (result.status !== 'ok') {
+          fail(result.error)
+          return
+        }
+        const next = gateView(result.data)
+        if (next !== 'open') knownUnconfirmed.current = true
+        setView(next)
       })
     return () => {
       cancelled = true
     }
-  }, [check])
+  }, [check, fail])
 
   useEffect(() => {
-    if (view === 'open') onSettled()
+    if (view === 'open') onSettled('confirmed')
   }, [view, onSettled])
 
   useEffect(() => {
@@ -92,13 +119,13 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
         } else if (result.error === NO_PENDING_PHRASE) {
           askAgain()
         } else {
-          setFailure(result.error)
+          fail(result.error)
         }
       })
     return () => {
       cancelled = true
     }
-  }, [view, round, askAgain])
+  }, [view, round, askAgain, fail])
 
   const confirm = async (answers: WordAnswer[]) => {
     setBusy(true)
@@ -112,7 +139,7 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
     setBusy(false)
     if (result.status === 'ok') {
       setShown(null)
-      onSettled()
+      onSettled('confirmed')
       return
     }
     if (result.error === NO_PENDING_PHRASE) {
@@ -120,7 +147,7 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
       return
     }
     if (result.error !== WRONG_WORDS) {
-      setFailure(result.error)
+      fail(result.error)
       return
     }
     const next = afterWrongWords(tries)
@@ -146,6 +173,14 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
           {t('auth.phraseGate.tryAgain')}
         </button>
         {signOutButton}
+        {offersSkipAfterFailedChecks(failedChecks, failure) && (
+          <>
+            <p>{t('auth.phraseGate.skipNote')}</p>
+            <button type="button" onClick={passOver}>
+              {t('auth.phraseGate.skip')}
+            </button>
+          </>
+        )}
       </div>
     )
   }
@@ -165,7 +200,7 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
         {refused && (
           <>
             <p>{t('auth.phraseGate.skipNote')}</p>
-            <button type="button" onClick={onSettled} disabled={busy}>
+            <button type="button" onClick={passOver} disabled={busy}>
               {t('auth.phraseGate.skip')}
             </button>
           </>

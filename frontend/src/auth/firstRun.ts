@@ -2,6 +2,7 @@
 // (items.id=637). Pure: no React, no IPC, covered by firstRun.test.ts.
 
 import type { KeyRotationError, RecoveryPhraseStatus } from '../bindings.ts'
+import type { WriterState } from './rotationWriters.ts'
 
 /** What stands between a signed-in person and the app. */
 export type GateView =
@@ -72,3 +73,39 @@ export const LOGIN_NO_ACCOUNT = 'no_account'
 export const NO_PENDING_PHRASE = 'no_pending_phrase'
 /** confirm_first_recovery_phrase, when the words were not the ones asked for. */
 export const WRONG_WORDS = 'confirmation_failed'
+
+/** What the app knows of the recovery phrase once it is open. `unknown`: the
+ *  check never answered. Only `confirmed` counts as confirmed. */
+export type PhraseState = 'confirmed' | 'none' | 'unknown'
+
+/** The reminder line stays for as long as this is true. */
+export function showPhraseReminder(phrase: PhraseState): boolean {
+  return phrase !== 'confirmed'
+}
+
+/** A writers prompt that says the change could not get through: something was
+ *  still running at the ceiling, or did not stop. Background work can do this
+ *  at every sign-in, so it counts as a refusal. `ask` and `waiting` do not. */
+export function isStuckPrompt(kind: WriterState['kind']): boolean {
+  return kind === 'ceiling' || kind === 'not_stopping'
+}
+
+/** Failed checks that are not a reason to offer the app: the session is gone or
+ *  stale (sign in again), or a key change is under way (wait for it). The texts
+ *  are the backend's (auth/session.rs, writer_gate.rs, epoch_guard.rs). */
+const NOT_A_FAILED_CHECK: ReadonlySet<string> = new Set([
+  'not logged in',
+  "the account's data key is being changed, try again in a moment",
+  'a key rotation is already in progress for this account',
+  "this account's key was changed in another session, unlock again",
+])
+
+export function countsAsFailedCheck(message: string): boolean {
+  return !NOT_A_FAILED_CHECK.has(message)
+}
+
+/** The first failure offers Try again. Once that has failed too, the app may
+ *  also be opened for this session. */
+export function offersSkipAfterFailedChecks(failures: number, message: string): boolean {
+  return failures >= 2 && countsAsFailedCheck(message)
+}
