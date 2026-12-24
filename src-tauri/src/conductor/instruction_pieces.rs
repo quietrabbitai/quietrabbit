@@ -7,6 +7,10 @@
 //           message in the window is pasted material
 //   write   the latest user message holds a writing word
 //
+// Where lookup and write are both picked, the pieces sent are core, write and
+// lookup_write: the last says both things, and lookup is not sent. No piece holds an
+// example that may not apply to a message.
+//
 // The texts and word lists are shipped data (block_data/instruction_pieces.json). They
 // are the tested ones: a change is made only when a measurement shows it is better
 // (instruction_pieces_measure.rs).
@@ -60,6 +64,7 @@ struct Registry {
     core: Piece,
     lookup: Piece,
     write: Piece,
+    lookup_write: Piece,
     asking: Regex,
     changing_fact: Regex,
     writing: Regex,
@@ -85,6 +90,7 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         core: piece("core"),
         lookup: piece("lookup"),
         write: piece("write"),
+        lookup_write: piece("lookup_write"),
         asking: list("asking"),
         changing_fact: list("changing_fact"),
         writing: list("writing"),
@@ -123,11 +129,12 @@ fn pick(user_messages: &[String]) -> Vec<&'static Piece> {
         return out;
     };
     let asks = r.asking.is_match(latest) || r.changing_fact.is_match(latest);
-    if asks && !user_messages.iter().any(|m| is_pasted(m)) {
-        out.push(&r.lookup);
-    }
-    if asks_for_writing(latest) {
-        out.push(&r.write);
+    let lookup = asks && !user_messages.iter().any(|m| is_pasted(m));
+    match (lookup, asks_for_writing(latest)) {
+        (true, true) => out.extend([&r.write, &r.lookup_write]),
+        (true, false) => out.push(&r.lookup),
+        (false, true) => out.push(&r.write),
+        (false, false) => {}
     }
     out
 }
@@ -236,14 +243,18 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_data_is_version_1_of_three_pieces() {
-        for (piece, name) in [
-            (&REGISTRY.core, "core"),
-            (&REGISTRY.lookup, "lookup"),
-            (&REGISTRY.write, "write"),
+    fn the_shipped_data_is_the_four_pieces_without_examples() {
+        for (piece, name, version) in [
+            (&REGISTRY.core, "core", 1),
+            (&REGISTRY.lookup, "lookup", 1),
+            (&REGISTRY.write, "write", 2),
+            (&REGISTRY.lookup_write, "lookup_write", 1),
         ] {
-            assert_eq!((piece.name.as_str(), piece.version), (name, 1));
+            assert_eq!((piece.name.as_str(), piece.version), (name, version));
             assert!(!piece.text.contains(['{', '}', '\n']), "{name}");
+            // Jason's ruling: a piece says what to do in general words.
+            assert!(!piece.text.contains("such as"), "{name}");
+            assert!(!piece.text.contains('['), "{name}");
         }
         assert!(REGISTRY
             .core
@@ -260,10 +271,24 @@ mod tests {
         );
         assert_eq!(one("What's the NEWEST iPad?"), ["core", "lookup"]);
         assert_eq!(one("Draft a reply to this invitation"), ["core", "write"]);
+    }
+
+    /// Where both are picked, lookup_write takes lookup's place and comes last.
+    #[test]
+    fn a_lookup_and_a_writing_request_get_write_then_lookup_write() {
+        let message = "Find out the parking fee and draft an email to the council";
+        assert_eq!(one(message), ["core", "write", "lookup_write"]);
         assert_eq!(
-            one("Find out the parking fee and draft an email to the council"),
-            ["core", "lookup", "write"]
+            names(&["Hello", "Check the price and write to Sam"]),
+            ["core", "write", "lookup_write"]
         );
+        // With pasted material in the window there is nothing to say about looking up.
+        assert_eq!(
+            names(&["See https://a.example", message]),
+            ["core", "write"]
+        );
+        let long = format!("{message} {}", "x".repeat(MAX_TURN_CHARS));
+        assert_eq!(one(&long), ["core", "write"]);
     }
 
     #[test]
@@ -386,14 +411,14 @@ mod tests {
         let text = text_for(template, &messages).unwrap();
         assert_eq!(
             text,
-            [&REGISTRY.core, &REGISTRY.lookup, &REGISTRY.write]
+            [&REGISTRY.core, &REGISTRY.write, &REGISTRY.lookup_write]
                 .map(|p| p.text.as_str())
                 .join("\n")
         );
         let record = serde_json::to_string(&refs_for(template, &messages)).unwrap();
         assert_eq!(
             record,
-            r#"[{"name":"core","version":1},{"name":"lookup","version":1},{"name":"write","version":1}]"#
+            r#"[{"name":"core","version":1},{"name":"write","version":2},{"name":"lookup_write","version":1}]"#
         );
         assert!(!record.contains("marker-5150"));
         assert_eq!(text_for(template, &messages).unwrap(), text);
