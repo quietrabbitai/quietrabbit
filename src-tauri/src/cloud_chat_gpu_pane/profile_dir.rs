@@ -17,7 +17,7 @@
 //! - The directory is created 0700, its parent is checked to be ours and 0700
 //!   (`/dev/shm` is world-writable), and its filesystem must report the tmpfs
 //!   magic, not merely live under a path with the right name.
-//! - A tmpfs is RAM: the browser's disk and media caches are capped in
+//! - A tmpfs is RAM: the browser's disk cache is capped in
 //!   `bootstrap.rs`, and a floor of free space is required here. A full tmpfs at
 //!   run time is not fatal (measured: panes keep rendering, cache and cookie
 //!   file writes fail and are logged); QR's own databases are elsewhere.
@@ -45,7 +45,7 @@ const RUN_DIR_PREFIX: &str = "cef-";
 
 /// Free space the tmpfs must have before CEF starts. The measured footprint of
 /// four providers is about 50 MB uncapped; with the caps in `bootstrap.rs`
-/// (64 MiB disk cache, 16 MiB media cache) the ceiling is near 120 MB.
+/// (64 MiB disk cache) the ceiling is near 120 MB.
 pub const MIN_FREE_BYTES: u64 = 192 * 1024 * 1024;
 
 /// `statfs.f_type` of tmpfs (linux/magic.h TMPFS_MAGIC). ramfs and hugetlbfs
