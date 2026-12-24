@@ -2686,9 +2686,7 @@ mod tests {
         let ctx_check = exec
             .find("let mut ctx_status = check_context_window")
             .unwrap();
-        let slot = exec
-            .find("scheduler\n            .inference_slot(")
-            .unwrap();
+        let slot = exec.find(".inference_slot(").unwrap();
         assert!(render < review && review < ctx_check && ctx_check < slot);
         // The request body takes its text from the ReviewedPrompt.
         assert!(exec.contains("prompt: reviewed.as_str().to_owned(),"));

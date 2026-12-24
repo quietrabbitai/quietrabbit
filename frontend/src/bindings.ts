@@ -1086,6 +1086,15 @@ export const commands = {
 	 */
 	cancelOauthConnect: (sessionId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_oauth_connect", { sessionId })),
 	cancelChatStream: (runId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_chat_stream", { runId })),
+	/**
+	 *  The words so far of a reply being written, for a chat screen that opens part
+	 *  way through (items.id=1080). None for a run with no reply being written and
+	 *  for another user's. The words are display text: never log them.
+	 */
+	getReplyStream: (runId: string) => typedError<{
+	text: string,
+	next_seq: number,
+} | null, string>(__TAURI_INVOKE("get_reply_stream", { runId })),
 	createApiChat: (request: CreateApiChatRequest) => typedError<CreateApiChatResponse, string>(__TAURI_INVOKE("create_api_chat", { request })),
 	sendApiChatMessage: (request: SendApiChatRequest) => typedError<SendApiChatOutcome, string>(__TAURI_INVOKE("send_api_chat_message", { request })),
 	listChatDestinations: (personaId: string) => typedError<ChatDestination[], string>(__TAURI_INVOKE("list_chat_destinations", { personaId })),
@@ -3310,6 +3319,15 @@ export type RemovedSection = {
 	 */
 	fact_count: number,
 	stopped_at: string,
+};
+
+/**
+ *  What a pane that opens part way through a reply is given: the words so
+ *  far, and the `seq` of the next delta it has not got.
+ */
+export type ReplyStreamSnapshot = {
+	text: string,
+	next_seq: number,
 };
 
 /**

@@ -558,3 +558,20 @@ pub async fn add_owned_entity_with_fact(
 pub fn slashed(path: impl AsRef<std::path::Path>) -> String {
     path.as_ref().to_string_lossy().replace('\\', "/")
 }
+
+/// Captures every `log` record emitted in this test process, so a test can
+/// search them for what must never be logged. Installed at most once.
+pub(crate) struct CaptureLogger;
+pub(crate) static CAPTURED_LOGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+impl log::Log for CaptureLogger {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record) {
+        CAPTURED_LOGS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(format!("{}", record.args()));
+    }
+    fn flush(&self) {}
+}

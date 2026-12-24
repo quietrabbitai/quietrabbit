@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::sync::{Mutex, RwLock};
 
@@ -136,6 +136,10 @@ fn main() {
     // at once unless this process was started as the probe.
     #[cfg(target_os = "linux")]
     quietrabbit_lib::cloud_chat_gpu_pane::sandbox::dispatch_probe_mode();
+
+    // items.id=1080: the interrupted-run recovery at sign-in takes every run
+    // left live that started before this moment.
+    quietrabbit_lib::providers::utils::record_process_start();
 
     // Audit M-9: nothing QR writes is readable by another local user. umask
     // 077 before any thread, file or child process, so the data root, the
@@ -321,6 +325,14 @@ async fn async_main() {
                     .clone();
                 app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
                     .on_key_leave(move |left| memory.clear_user(&left.user_id));
+                // items.id=1080: nor is any word of a reply sent to the window.
+                // The reply itself finishes and is saved as before (items.id=576).
+                let streams = app
+                    .state::<quietrabbit_lib::chat_stream::ChatStreamRegistry>()
+                    .inner()
+                    .clone();
+                app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
+                    .on_key_leave(move |left| streams.mute_user(&left.user_id));
                 // items.id=903: and no raise challenge outlives it either.
                 let challenges = app
                     .state::<quietrabbit_lib::conductor::document_raise::RaiseChallenges>()
@@ -350,6 +362,20 @@ async fn async_main() {
                                 .await;
                             log::info!("main: key left, {unloaded} local model unload(s) sent");
                         });
+                    });
+            }
+            // items.id=715, 1080: reply words go to the main window only.
+            {
+                let handle = app.handle().clone();
+                app.state::<quietrabbit_lib::chat_stream::ChatStreamRegistry>()
+                    .set_emitter(move |payload| {
+                        if let Err(e) = handle.emit_to(
+                            "main",
+                            quietrabbit_lib::chat_stream::MESSAGE_DELTA_EVENT,
+                            payload,
+                        ) {
+                            log::warn!("main: a reply event was not sent: {e}");
+                        }
                     });
             }
             // items.id=630: data-key rotation progress goes to the webview on
@@ -1617,6 +1643,21 @@ mod tests {
         let shutdown = at("cef::shutdown();");
         assert!(close < wait && wait < shutdown);
         assert!(production.contains("from_secs(2);"));
+    }
+
+    /// items.id=1080: the process start is recorded in main(), before Tauri
+    /// exists and so before any command can write a run.
+    #[test]
+    fn the_process_start_is_recorded_before_the_app_is_built() {
+        let main = include_str!("main.rs");
+        let main = &main[..main.find("#[cfg(test)]").expect("test module")];
+        let record = main
+            .find("quietrabbit_lib::providers::utils::record_process_start();")
+            .expect("main() must record the process start");
+        let builder = main
+            .find("tauri::Builder::default()")
+            .expect("the Tauri builder");
+        assert!(record < builder);
     }
 
     /// items.id=667: the single-instance plugin must be registered after both

@@ -16,6 +16,10 @@
 //! reading the prompt) and [`STALL_WAIT`] between lines after it. A slow
 //! machine that keeps producing tokens is never cut off.
 //!
+//! `generate_streamed` (items.id=1080) is the same call with each piece also
+//! handed to a `StreamSink` as it arrives, and a token that stops it. The
+//! sink gets reply text: nothing here logs or Debug-prints it.
+//!
 //! Three [`reqwest::Client`] instances are held:
 //! - `client` (connect limit only): inference calls (`/api/generate`, `/api/chat`)
 //! - `health_client` (5s): health, model enumeration, modelfile show
@@ -57,11 +61,13 @@ use futures_util::{Stream, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::registry::KeyRegistry;
 use crate::auth::writer_gate;
 use crate::conductor::failure::ConductorError;
 use crate::ollama_sidecar::conn_proof::{refused_connection, ProveSidecarConnection};
+use crate::providers::hosted_stream::{sleep_until_opt, Coalescer, StreamSink};
 use crate::providers::types::{
     ChatMessage, ContextWindowStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest,
     GenerateResponse, ModelfileVersion, ProviderHealth, ProviderStatus, RecommendedAction,
@@ -484,6 +490,59 @@ impl OllamaClient {
         &self,
         request: &GenerateRequest,
     ) -> Result<GenerateResponse, ConductorError> {
+        let mut reply = StreamedReply::default();
+        let latency_ms = self.generate_into(request, &mut reply, None).await?;
+        Ok(reply.into_response(&request.model_id, latency_ms))
+    }
+
+    /// [`Self::generate`], with each piece of the reply passed to `sink` as it
+    /// arrives, batched as a hosted reply's is (items.id=1080). `cancel` ends
+    /// the call and closes the connection, which stops the model. However the
+    /// call ends, `received_text` is exactly what the sink was given.
+    pub async fn generate_streamed(
+        &self,
+        request: &GenerateRequest,
+        sink: &dyn StreamSink,
+        cancel: &CancellationToken,
+    ) -> LocalStream {
+        let mut reply = StreamedReply::default();
+        let mut shown = Coalescer::new(sink);
+        let ended = {
+            let call = self.generate_into(request, &mut reply, Some(&mut shown));
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                ended = call => Some(ended),
+            }
+        };
+        shown.flush();
+        let cancelled = ended.is_none();
+        let received_text = reply.content[..reply.shown].to_owned();
+        let timing = reply.timing;
+        let result = match ended {
+            Some(Ok(latency_ms)) => Ok(reply.into_response(&request.model_id, latency_ms)),
+            Some(Err(e)) => Err(e),
+            None => Err(ConductorError::OllamaTimeout {
+                plain_language: "This was stopped.".to_owned(),
+            }),
+        };
+        LocalStream {
+            result,
+            received_text,
+            cancelled,
+            timing,
+        }
+    }
+
+    /// The one `/api/generate` call behind both forms. Returns the latency;
+    /// the reply is put together in `reply`, which the caller keeps even when
+    /// this future is dropped or fails.
+    async fn generate_into(
+        &self,
+        request: &GenerateRequest,
+        reply: &mut StreamedReply,
+        shown: Option<&mut Coalescer<'_>>,
+    ) -> Result<f64, ConductorError> {
         if is_cloud_model_tag(&request.model_id) {
             return Err(cloud_model_refusal(&request.model_id));
         }
@@ -521,29 +580,21 @@ impl OllamaClient {
         }
 
         let url = format!("{base}/api/generate");
-        let (reply, latency_ms) = self
-            .stream_reply(
-                &url,
-                &payload,
-                |v| v["response"].as_str(),
-                &ReplyMessages {
-                    unavailable: "The local AI isn't responding. \
+        self.stream_reply(
+            &url,
+            &payload,
+            |v| v["response"].as_str(),
+            &ReplyMessages {
+                unavailable: "The local AI isn't responding. \
                         Please try again, or use an external service.",
-                    stalled: "The local AI stopped responding. Please try again.",
-                    unexpected: "The local AI returned an unexpected response. \
+                stalled: "The local AI stopped responding. Please try again.",
+                unexpected: "The local AI returned an unexpected response. \
                         Please try again.",
-                },
-            )
-            .await?;
-
-        Ok(GenerateResponse {
-            content: reply.content,
-            model: reply.model.unwrap_or_else(|| request.model_id.clone()),
-            prompt_token_count: reply.prompt_token_count,
-            output_token_count: reply.output_token_count,
-            latency_ms,
-            completion_status: reply.completion_status,
-        })
+            },
+            reply,
+            shown,
+        )
+        .await
     }
 
     /// Sends one inference request asking for a streamed reply and puts its
@@ -566,7 +617,9 @@ impl OllamaClient {
         payload: &Value,
         text_of: fn(&Value) -> Option<&str>,
         msg: &ReplyMessages,
-    ) -> Result<(StreamedReply, f64), ConductorError> {
+        reply: &mut StreamedReply,
+        mut shown: Option<&mut Coalescer<'_>>,
+    ) -> Result<f64, ConductorError> {
         let start = std::time::Instant::now();
         let first_deadline = tokio::time::Instant::now() + self.first_output_wait;
         let stalled = || ConductorError::OllamaTimeout {
@@ -618,13 +671,28 @@ impl OllamaClient {
 
         let mut body = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
-        let mut reply = StreamedReply::default();
         let mut started = false;
         loop {
-            let next = if started {
-                tokio::time::timeout(self.stall_wait, body.next()).await
+            // One wait per piece: a flush in the middle of it does not restart
+            // the stall limit.
+            let limit = if started {
+                tokio::time::Instant::now() + self.stall_wait
             } else {
-                tokio::time::timeout_at(first_deadline, body.next()).await
+                first_deadline
+            };
+            let wait = tokio::time::timeout_at(limit, body.next());
+            tokio::pin!(wait);
+            let next = loop {
+                let flush_at = shown.as_deref().and_then(Coalescer::deadline);
+                tokio::select! {
+                    biased;
+                    () = sleep_until_opt(flush_at), if flush_at.is_some() => {
+                        if let Some(out) = shown.as_deref_mut() {
+                            out.flush();
+                        }
+                    }
+                    next = &mut wait => break next,
+                }
             };
             let chunk = match next {
                 Err(_) => return Err(stalled()),
@@ -638,16 +706,16 @@ impl OllamaClient {
                     return Err(too_long());
                 }
                 let line: Vec<u8> = buf.drain(..=pos).collect();
-                match reply.take_line(&line, text_of) {
-                    Line::Blank => {}
-                    Line::More => started = true,
-                    Line::Done => {
-                        return Ok((reply, start.elapsed().as_secs_f64() * 1000.0));
-                    }
-                    Line::Failed => return Err(if started { stalled() } else { unexpected() }),
-                }
+                let kind = reply.take_line(&line, text_of);
                 if reply.content.len() > MAX_REPLY_BYTES {
                     return Err(too_long());
+                }
+                reply.pass_on(shown.as_deref_mut(), start);
+                match kind {
+                    Line::Blank => {}
+                    Line::More => started = true,
+                    Line::Done => return Ok(start.elapsed().as_secs_f64() * 1000.0),
+                    Line::Failed => return Err(if started { stalled() } else { unexpected() }),
                 }
             }
             // A line still without its newline may not grow past the cap.
@@ -656,8 +724,13 @@ impl OllamaClient {
             }
         }
         // The body ended. Its last line may lack the newline.
-        match reply.take_line(&buf, text_of) {
-            Line::Done => Ok((reply, start.elapsed().as_secs_f64() * 1000.0)),
+        let last = reply.take_line(&buf, text_of);
+        if reply.content.len() > MAX_REPLY_BYTES {
+            return Err(too_long());
+        }
+        reply.pass_on(shown, start);
+        match last {
+            Line::Done => Ok(start.elapsed().as_secs_f64() * 1000.0),
             _ => Err(if started || !buf.is_empty() {
                 stalled()
             } else {
@@ -725,7 +798,8 @@ impl OllamaClient {
         });
 
         let url = format!("{base}/api/chat");
-        let (reply, latency_ms) = self
+        let mut reply = StreamedReply::default();
+        let latency_ms = self
             .stream_reply(
                 &url,
                 &payload,
@@ -735,17 +809,12 @@ impl OllamaClient {
                     stalled: "The local AI stopped responding. Please try again.",
                     unexpected: "The local AI returned an unexpected response. Please try again.",
                 },
+                &mut reply,
+                None,
             )
             .await?;
 
-        Ok(GenerateResponse {
-            content: reply.content,
-            model: reply.model.unwrap_or_else(|| model.to_owned()),
-            prompt_token_count: reply.prompt_token_count,
-            output_token_count: reply.output_token_count,
-            latency_ms,
-            completion_status: reply.completion_status,
-        })
+        Ok(reply.into_response(model, latency_ms))
     }
 
     // -----------------------------------------------------------------------
@@ -1246,6 +1315,29 @@ struct StreamedReply {
     output_token_count: u32,
     /// From the `done` line's `done_reason` (NET-9): Truncated for "length".
     completion_status: crate::providers::types::CompletionStatus,
+    /// How much of `content` has been passed to a sink (items.id=1080).
+    shown: usize,
+    timing: LocalTiming,
+}
+
+/// What a streamed local reply took (items.id=1080). Numbers only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalTiming {
+    /// From sending the request to the first piece of the reply.
+    pub model_first_words_ms: Option<u64>,
+    /// Ollama's own figures, from the final line: absent when the call did not
+    /// reach it.
+    pub load_ms: Option<u64>,
+    pub generation_ms: Option<u64>,
+}
+
+/// How a streamed local call ended. Holds reply text: never printed.
+pub struct LocalStream {
+    pub result: Result<GenerateResponse, ConductorError>,
+    /// Exactly the text the sink was given, complete or not.
+    pub received_text: String,
+    pub cancelled: bool,
+    pub timing: LocalTiming,
 }
 
 /// What one NDJSON line of an inference reply was.
@@ -1260,6 +1352,30 @@ enum Line {
 }
 
 impl StreamedReply {
+    fn into_response(self, requested_model: &str, latency_ms: f64) -> GenerateResponse {
+        GenerateResponse {
+            content: self.content,
+            model: self.model.unwrap_or_else(|| requested_model.to_owned()),
+            prompt_token_count: self.prompt_token_count,
+            output_token_count: self.output_token_count,
+            latency_ms,
+            completion_status: self.completion_status,
+        }
+    }
+
+    /// Hand the sink whatever has arrived since the last call.
+    fn pass_on(&mut self, shown: Option<&mut Coalescer<'_>>, sent: std::time::Instant) {
+        let Some(out) = shown else { return };
+        if self.shown == self.content.len() {
+            return;
+        }
+        self.timing
+            .model_first_words_ms
+            .get_or_insert_with(|| sent.elapsed().as_millis() as u64);
+        out.push(&self.content[self.shown..]);
+        self.shown = self.content.len();
+    }
+
     fn take_line(&mut self, line: &[u8], text_of: fn(&Value) -> Option<&str>) -> Line {
         if line.iter().all(u8::is_ascii_whitespace) {
             return Line::Blank;
@@ -1280,6 +1396,9 @@ impl StreamedReply {
             self.prompt_token_count = v["prompt_eval_count"].as_u64().unwrap_or(0) as u32;
             self.output_token_count = v["eval_count"].as_u64().unwrap_or(0) as u32;
             self.completion_status = completion_status_of(&v);
+            let millis = |key: &str| v[key].as_u64().map(|ns| ns / 1_000_000);
+            self.timing.load_ms = millis("load_duration");
+            self.timing.generation_ms = millis("eval_duration");
             return Line::Done;
         }
         Line::More
@@ -2159,6 +2278,218 @@ mod tests {
             );
         }
         crate::ollama_sidecar::force_trust_for_test(false);
+    }
+
+    // -- items.id=1080: the reply passed on as it arrives ------------------
+
+    /// A sink that keeps what it was given.
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<(u32, String)>>);
+
+    impl Heard {
+        fn text(&self) -> String {
+            self.0.lock().unwrap().iter().map(|d| d.1.clone()).collect()
+        }
+        async fn wait_for(&self, text: &str) {
+            for _ in 0..500 {
+                if self.text() == text {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never heard {text:?}, only {:?}", self.text());
+        }
+    }
+
+    impl StreamSink for Heard {
+        fn delta(&self, seq: u32, text: &str) {
+            self.0.lock().unwrap().push((seq, text.to_owned()));
+        }
+    }
+
+    fn piece(text: &str) -> StreamStep {
+        line(serde_json::json!({"model": "local-model", "response": text, "done": false}))
+    }
+
+    #[tokio::test]
+    async fn streamed_pieces_reach_the_sink_in_order_and_equal_the_reply() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![
+            piece("Hel"),
+            StreamStep::Pause(Duration::from_millis(120)),
+            piece("lo "),
+            line(
+                serde_json::json!({"model": "local-model", "response": "there", "done": true,
+                                    "eval_count": 3, "load_duration": 2_000_000u64,
+                                    "eval_duration": 5_000_000u64}),
+            ),
+        ])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let heard = Heard::default();
+
+        let out = OllamaClient::new()
+            .generate_streamed(&generate_request(), &heard, &CancellationToken::new())
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(!out.cancelled);
+        let reply = out.result.expect("a reply");
+        assert_eq!(reply.content, "Hello there");
+        assert_eq!(out.received_text, "Hello there");
+        assert_eq!(heard.text(), "Hello there");
+        let seqs: Vec<u32> = heard.0.lock().unwrap().iter().map(|d| d.0).collect();
+        assert_eq!(seqs, (0..seqs.len() as u32).collect::<Vec<_>>());
+        assert!(seqs.len() >= 2, "the first piece did not wait for the rest");
+        assert!(out.timing.model_first_words_ms.is_some());
+        assert_eq!(out.timing.load_ms, Some(2));
+        assert_eq!(out.timing.generation_ms, Some(5));
+    }
+
+    /// Words waiting in the batch go out while the model is quiet.
+    #[tokio::test]
+    async fn a_batched_piece_is_not_held_while_the_model_pauses() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![
+            piece("one "),
+            piece("two"),
+            StreamStep::HoldLines(Duration::from_secs(20)),
+        ])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let heard = std::sync::Arc::new(Heard::default());
+        let cancel = CancellationToken::new();
+
+        let (sink, stop) = (heard.clone(), cancel.clone());
+        let call = tokio::spawn(async move {
+            OllamaClient::new()
+                .generate_streamed(&generate_request(), sink.as_ref(), &stop)
+                .await
+        });
+        heard.wait_for("one two").await;
+        assert!(!call.is_finished(), "heard while the reply was still open");
+        cancel.cancel();
+        let out = call.await.unwrap();
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(out.cancelled);
+        assert_eq!(out.received_text, "one two");
+        assert!(out.result.is_err());
+    }
+
+    /// Stop closes the connection (which is what stops the model), before the
+    /// first word and after it.
+    #[tokio::test]
+    async fn a_cancel_closes_the_connection() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        for said in ["", "partial"] {
+            let mut steps = Vec::new();
+            if !said.is_empty() {
+                steps.push(piece(said));
+            }
+            steps.push(StreamStep::HoldLines(Duration::from_secs(20)));
+            let server = LoopbackServer::start(vec![ndjson(steps)]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let heard = std::sync::Arc::new(Heard::default());
+            let cancel = CancellationToken::new();
+
+            let (sink, stop) = (heard.clone(), cancel.clone());
+            let call = tokio::spawn(async move {
+                OllamaClient::new()
+                    .generate_streamed(&generate_request(), sink.as_ref(), &stop)
+                    .await
+            });
+            assert!(server.wait_for_request(Duration::from_secs(5)).await);
+            heard.wait_for(said).await;
+            cancel.cancel();
+            let out = call.await.unwrap();
+
+            assert!(out.cancelled, "{said:?}");
+            assert_eq!(out.received_text, said);
+            for _ in 0..200 {
+                if server.client_closed() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(server.client_closed(), 1, "{said:?}");
+        }
+        crate::ollama_sidecar::force_trust_for_test(false);
+    }
+
+    #[tokio::test]
+    async fn a_call_stopped_before_it_starts_sends_nothing() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![a_reply()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let out = OllamaClient::new()
+            .generate_streamed(&generate_request(), &Heard::default(), &cancel)
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(out.cancelled);
+        assert_eq!(server.connections(), 0);
+    }
+
+    /// An error line, a cut and a stall after the first word keep what was
+    /// shown, and are the timeout class that is never retried.
+    #[tokio::test]
+    async fn a_reply_that_breaks_part_way_keeps_what_was_shown() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        for end in [
+            line(serde_json::json!({"error": "out of memory"})),
+            StreamStep::Cut,
+            StreamStep::Pause(Duration::from_secs(20)),
+        ] {
+            let server =
+                LoopbackServer::start(vec![ndjson(vec![piece("kept "), piece("too"), end])]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let heard = Heard::default();
+
+            let out = OllamaClient::with_waits(Duration::from_secs(10), Duration::from_millis(400))
+                .generate_streamed(&generate_request(), &heard, &CancellationToken::new())
+                .await;
+
+            assert!(!out.cancelled);
+            assert!(
+                matches!(out.result, Err(ConductorError::OllamaTimeout { .. })),
+                "{:?}",
+                out.result
+            );
+            assert_eq!(out.received_text, "kept too");
+            assert_eq!(heard.text(), "kept too");
+        }
+        crate::ollama_sidecar::force_trust_for_test(false);
+    }
+
+    /// The piece that takes a reply over the size cap is never shown.
+    #[tokio::test]
+    async fn the_piece_over_the_size_cap_is_not_shown() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let big = "x".repeat(1024 * 1024);
+        let steps = (0..9).map(|_| piece(&big)).collect();
+        let server = LoopbackServer::start(vec![ndjson(steps)]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let heard = Heard::default();
+
+        let out = OllamaClient::new()
+            .generate_streamed(&generate_request(), &heard, &CancellationToken::new())
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(matches!(
+            out.result,
+            Err(ConductorError::OllamaInvalidRequest { .. })
+        ));
+        assert_eq!(out.received_text.len(), MAX_REPLY_BYTES);
+        assert_eq!(heard.text().len(), MAX_REPLY_BYTES);
     }
 
     // -- estimate_token_count ------------------------------------------------

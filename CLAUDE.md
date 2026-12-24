@@ -123,6 +123,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [instruction-pieces](.claude/rules/instruction-pieces.md) — Instruction pieces of a local chat: the pick, paste rule, shipped texts, record, measurement
 - [library-models](.claude/rules/library-models.md) — User-added library models: name parser, per-user pins and model speed (keys_008)
 - [persona-share](.claude/rules/persona-share.md) — Persona shares: synced against view-only, the share folder, pause and resume, what is still open
+- [local-reply-stream](.claude/rules/local-reply-stream.md) — Local chat replies shown as written: eligibility, events, Stop, the row, times
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

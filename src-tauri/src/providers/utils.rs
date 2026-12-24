@@ -44,6 +44,19 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+static PROCESS_STARTED_AT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Note when this process started, in the clock and format of `now()`. main()
+/// calls it early, before anything can write a run (items.id=1080).
+pub fn record_process_start() {
+    let _ = PROCESS_STARTED_AT.set(now());
+}
+
+/// None until `record_process_start` ran (a test binary).
+pub fn process_started_at() -> Option<&'static str> {
+    PROCESS_STARTED_AT.get().map(String::as_str)
+}
+
 // ---------------------------------------------------------------------------
 // Data root
 // ---------------------------------------------------------------------------

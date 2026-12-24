@@ -393,6 +393,29 @@ fn external_access_from_routing_tier_yaml(raw: u8) -> Result<ExternalAccess, Str
     }
 }
 
+/// Whether a plain local chat reply may be shown as it is written
+/// (items.id=1080): one plain generate step that stays on the device, whose text
+/// nothing rewrites, holds back or adds to before it is the reply. Decided by
+/// the shape of the run, never by which Focus it is. A crisis-flagged turn is
+/// shown whole, with its resources (Jason's ruling).
+fn local_reply_may_stream(
+    step_count: usize,
+    step: &ActionDefinition,
+    bound: bool,
+    access: ExternalAccess,
+    crisis: bool,
+) -> bool {
+    step_count == 1
+        && step.step_type == StepType::Generate
+        && step.block_stable_id.is_none()
+        && step.requirement.is_none()
+        && step.store_op.is_none()
+        && !step.requires_user_handoff
+        && !bound
+        && access == ExternalAccess::LocalOnly
+        && !crisis
+}
+
 /// Bridges an ExternalAccess value down to the numeric execution_tier axis
 /// (StepContext.execution_tier: u8 and its downstream consumers --
 /// executor.rs, gate1.rs/gate2.rs, abstraction.rs, MemoryBroker::
@@ -4497,7 +4520,18 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             persona_id: self.persona_id.clone(),
             key_hex: self.key_hex.clone().unwrap_or_default(),
             attendance: self.attendance,
-            stream: self.chat_stream.clone(),
+            // items.id=1080: a local reply's stream is dropped here for a step
+            // that may not show its words as they arrive.
+            stream: self.chat_stream.clone().filter(|s| {
+                !s.is_local_reply()
+                    || local_reply_may_stream(
+                        self.focus_def.as_ref().map_or(0, |d| d.steps.len()),
+                        step,
+                        self.chat_binding.is_some(),
+                        effective_access,
+                        self.crisis_floor_triggered,
+                    )
+            }),
             stop: self.lease.as_ref().map(|l| l.stop_token().clone()),
             paid_stop: self.lease.as_ref().map(|l| l.paid_stop_token().clone()),
             bound: self.chat_binding.clone(),
@@ -5070,6 +5104,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             producing_model_id: producer.as_ref().map(|p| p.model_id.clone()),
             producing_provider_id: producer.as_ref().and_then(|p| p.provider_id.clone()),
             producing_task_type: producer.as_ref().map(|p| p.task_type.clone()),
+            timing: producer.as_ref().and_then(|p| p.timing),
             instruction_pieces: producer.map(|p| p.instruction_pieces).unwrap_or_default(),
         };
         save_output_with_metadata(
@@ -5932,11 +5967,32 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
 /// database is open, to keep the window short in which a run resumed in the
 /// meantime could still be demoted (residual, accepted: the run overwrites the
 /// status when it ends).
+///
+/// items.id=1080: a run that started before this process did is taken whatever
+/// its age, so a quit and an immediate relaunch does not leave a reply "being
+/// written"; a run this process started keeps the threshold. Both times are
+/// wall clock. A clock set back between an earlier process and this one can make
+/// its run look like ours, which then waits for the threshold as before; a
+/// clock set back after this process started can make our run look earlier,
+/// which the lease check still protects while it is alive. A second app
+/// instance on the same data (only where the single-instance guard does not
+/// hold) sees none of the first one's leases: its sign-in marks the runs the
+/// first has live as `paused` until that process writes their status again.
 /// Python oracle: demote_interrupted_runs() standalone function.
 pub async fn demote_interrupted_runs(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
+) -> Result<Option<u64>, LifecycleError> {
+    let process_started_at = crate::providers::utils::process_started_at();
+    demote_interrupted_runs_since(user_id, persona_id, key_hex, process_started_at).await
+}
+
+async fn demote_interrupted_runs_since(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    process_started_at: Option<&str>,
 ) -> Result<Option<u64>, LifecycleError> {
     let threshold_minutes: i64 = std::env::var("QR_INTERRUPT_THRESHOLD_MINUTES")
         .ok()
@@ -5974,9 +6030,11 @@ pub async fn demote_interrupted_runs(
     let result = sqlx::query(
         "UPDATE focus_runs SET status = 'paused'
          WHERE status IN ('running', 'initializing')
-         AND unixepoch(started_at) < unixepoch('now', ? || ' minutes')",
+         AND (unixepoch(started_at) < unixepoch('now', ? || ' minutes')
+              OR julianday(started_at) < julianday(?))",
     )
     .bind(format!("-{threshold_minutes}"))
+    .bind(process_started_at)
     .execute(&mut conn)
     .await?;
 
@@ -8300,6 +8358,7 @@ mod tests {
                 task_type: task.to_owned(),
                 provider_id: None,
                 instruction_pieces: Vec::new(),
+                timing: None,
             });
             s
         }
@@ -8656,6 +8715,88 @@ mod tests {
             );
         })
         .await;
+    }
+
+    // -- items.id=1080: which runs may show their words as they arrive --------
+
+    #[test]
+    fn only_one_plain_local_generate_step_may_stream() {
+        let def = parse_focus_text(include_str!(
+            "../../../app/core_artifacts/focuses/quick-ask.focus"
+        ))
+        .unwrap();
+        let step = def.steps[0].clone();
+        let local = ExternalAccess::LocalOnly;
+        let may = |count, step: &ActionDefinition, bound, access, crisis| {
+            local_reply_may_stream(count, step, bound, access, crisis)
+        };
+        assert_eq!(def.steps.len(), 1);
+        assert!(may(1, &step, false, local, false), "the shipped chat step");
+        assert!(!may(2, &step, false, local, false), "more steps");
+        assert!(!may(1, &step, true, local, false), "bound chat");
+        assert!(!may(
+            1,
+            &step,
+            false,
+            ExternalAccess::AnonymousRequired,
+            false
+        ));
+        assert!(!may(1, &step, false, local, true), "crisis-flagged");
+        let changed = |f: fn(&mut ActionDefinition)| {
+            let mut s = step.clone();
+            f(&mut s);
+            may(1, &s, false, local, false)
+        };
+        assert!(!changed(|s| s.step_type = StepType::PostProcess));
+        assert!(!changed(|s| s.block_stable_id = Some("cb-06".to_owned())));
+        assert!(!changed(|s| s.requires_user_handoff = true));
+    }
+
+    #[tokio::test]
+    async fn the_step_context_keeps_a_local_reply_stream_only_where_it_may_stream() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let user_id = "resume-user";
+        let persona_id = "resume-persona";
+        let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+        let registry = crate::chat_stream::ChatStreamRegistry::default();
+        for (focus, crisis, want) in [
+            ("quick-ask", false, true),
+            ("quick-ask", true, false),
+            ("writing-assistant", false, false),
+        ] {
+            let mut run: FocusRun = FocusRun::new(
+                user_id.to_owned(),
+                persona_id.to_owned(),
+                focus.to_owned(),
+                pool.clone(),
+                Arc::new(ConductorScheduler::new()),
+                "hello".to_owned(),
+                false,
+                Some(RESUME_TEST_KEY_HEX.to_owned()),
+                None,
+                true,
+                std::collections::HashSet::new(),
+                None,
+            );
+            run.crisis_floor_triggered = crisis;
+            run.load().await.expect("load");
+            run.chat_stream = Some(registry.register_local_reply(
+                user_id,
+                "r1",
+                &tokio_util::sync::CancellationToken::new(),
+                std::time::Instant::now(),
+            ));
+            let step = run.focus_def.as_ref().unwrap().steps[0].clone();
+            let ctx = run.step_context(&step, 0).await;
+            assert_eq!(ctx.stream.is_some(), want, "{focus} crisis={crisis}");
+        }
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -10838,6 +10979,80 @@ mod tests {
         } else {
             std::env::remove_var("QR_DATA_ROOT");
         }
+    }
+
+    /// items.id=1080: seconds after a relaunch, what the earlier process left
+    /// live is demoted and what this one started is not; a live lease defers
+    /// both. Without a recorded start only the age threshold applies.
+    #[tokio::test]
+    async fn demote_interrupted_runs_takes_an_earlier_process_run_whatever_its_age() {
+        use crate::auth::writer_gate::{acquire, Kind};
+
+        with_temp_data_root(async {
+            let user_id = "demote-start-user";
+            let persona_id = "demote-start-persona";
+            setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+
+            let ago = |seconds| (Utc::now() - Duration::seconds(seconds)).to_rfc3339();
+            let started = ago(3);
+            let rows = [
+                ("before-running", "running", ago(5)),
+                ("before-initializing", "initializing", ago(4)),
+                ("ours", "running", ago(1)),
+            ];
+            let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+                .await
+                .expect("open_outputs_db must succeed");
+            for (id, status, started_at) in &rows {
+                sqlx::query(
+                    "INSERT INTO focus_runs (id, focus_id, status, started_at)
+                     VALUES (?, 'quick-ask', ?, ?)",
+                )
+                .bind(id)
+                .bind(status)
+                .bind(started_at)
+                .execute(&mut conn)
+                .await
+                .expect("seeding a focus_runs row must succeed");
+            }
+            let demote = |since: Option<String>| async move {
+                demote_interrupted_runs_since(
+                    user_id,
+                    persona_id,
+                    RESUME_TEST_KEY_HEX,
+                    since.as_deref(),
+                )
+                .await
+                .expect("the demote must succeed")
+            };
+
+            assert_eq!(demote(None).await, Some(0));
+            let reply = acquire(user_id, Kind::Reply).unwrap();
+            assert_eq!(demote(Some(started.clone())).await, None);
+            drop(reply);
+            assert_eq!(demote(Some(started)).await, Some(2));
+
+            let left: Vec<String> =
+                sqlx::query_scalar("SELECT id FROM focus_runs WHERE status != 'paused'")
+                    .fetch_all(&mut conn)
+                    .await
+                    .expect("the rows must still be readable");
+            assert_eq!(left, ["ours"]);
+        })
+        .await;
+    }
+
+    /// The test above passes its own start; this pins the one the sign-in uses.
+    #[test]
+    fn demote_interrupted_runs_passes_the_recorded_process_start() {
+        let source = include_str!("lifecycle.rs");
+        let start = source
+            .find("pub async fn demote_interrupted_runs(")
+            .expect("the function");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        assert!(body.contains("utils::process_started_at();"));
+        assert!(body.contains("key_hex, process_started_at).await"));
     }
 
     /// items.id=794: a stale `running` row is left alone while the user has a

@@ -50,6 +50,8 @@ pub(crate) enum StreamStep {
     /// client closes it (or this long passes). A client that closes is
     /// counted by `LoopbackServer::client_closed`.
     Hold(Duration),
+    /// `Hold` for an NDJSON reply: blank lines (items.id=1080).
+    HoldLines(Duration),
 }
 
 /// A canned response.
@@ -296,10 +298,14 @@ fn play_stream(
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             }
-            StreamStep::Hold(max) => {
+            StreamStep::Hold(max) | StreamStep::HoldLines(max) => {
+                let keepalive: &[u8] = match step {
+                    StreamStep::HoldLines(_) => b"\n",
+                    _ => b": ka\n\n",
+                };
                 let started = std::time::Instant::now();
                 while started.elapsed() < *max && !stop.load(Ordering::SeqCst) {
-                    if !write_chunk(stream, b": ka\n\n") {
+                    if !write_chunk(stream, keepalive) {
                         closed_by_client.fetch_add(1, Ordering::SeqCst);
                         return;
                     }
