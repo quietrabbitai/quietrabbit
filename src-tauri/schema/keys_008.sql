@@ -20,6 +20,11 @@
 -- nothing. Which models a user added is also theirs. A user's model is never a
 -- row of shared.db providers.
 --
+-- CASE. Ollama (0.40.19, the bundled version) treats names that differ only in
+-- case as one model, so both keys are COLLATE NOCASE: one model has one pin and
+-- one speed, and the spelling kept is the one first stored. Names are ASCII, so
+-- NOCASE covers them.
+--
 -- NO COLUMN HOLDS CONTENT: names, hashes, sizes, timings and times only.
 --
 -- CREATION ONLY. This database is migrated at every open, sign-in included, and
@@ -33,7 +38,7 @@
 -- literals -- parse_statements() is not a general-purpose SQL parser.
 
 CREATE TABLE IF NOT EXISTS user_local_models (
-    name            TEXT NOT NULL PRIMARY KEY
+    name            TEXT NOT NULL PRIMARY KEY COLLATE NOCASE
                         CHECK (length(name) BETWEEN 1 AND 160),
     pin             TEXT NOT NULL
                         CHECK (length(pin) = 64 AND pin NOT GLOB '*[^0-9a-f]*'),
@@ -48,7 +53,7 @@ CREATE TABLE IF NOT EXISTS user_local_models (
 );
 
 CREATE TABLE IF NOT EXISTS model_speed (
-    model           TEXT NOT NULL PRIMARY KEY
+    model           TEXT NOT NULL PRIMARY KEY COLLATE NOCASE
                         CHECK (length(model) BETWEEN 1 AND 160),
     samples_json    TEXT NOT NULL CHECK (length(samples_json) <= 4096),
     updated_at      TEXT NOT NULL

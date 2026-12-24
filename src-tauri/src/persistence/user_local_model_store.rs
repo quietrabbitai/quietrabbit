@@ -15,6 +15,10 @@
 // (auth::writer_gate), so a write cannot run during a key change. Nothing calls
 // this module yet.
 //
+// CASE. Names that differ only in case are one model (keys_008.sql): get, put,
+// remove and speed all find it under any spelling, and what is returned is the
+// spelling first stored.
+//
 // EVERY NAME is a LibraryModelName, on the way in and on the way out: a stored
 // name the parser would not write is not returned.
 //

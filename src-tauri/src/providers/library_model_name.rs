@@ -5,8 +5,16 @@
 //
 // Accepted: name[:tag], with an optional "library/" prefix that is stripped.
 // A missing tag is "latest". Everything else is refused: a host, any other
-// namespace, a path, a URL, the @sha256 form, a cloud tag, whitespace, upper
-// case and non-ASCII letters. Nothing is trimmed or case folded.
+// namespace, a path, a URL, the @sha256 form, a cloud tag, whitespace,
+// non-ASCII letters, and upper case anywhere but in the tag. Nothing is trimmed.
+//
+// CASE. The tag may hold capitals: the library lists tags such as
+// llama3.1:8b-instruct-q4_K_M. Ollama (0.40.19, the bundled version) treats
+// names that differ only in case as one model, so two LibraryModelNames that
+// differ only in case are equal, order as one and hash as one, and the store's
+// keys compare the same way. The spelling is kept as given, with one exception:
+// a curated tag typed in another case becomes the curated tag, whose compiled
+// pin is looked up by exact spelling.
 //
 // ONE PARSER, APPLIED AT EVERY USE. A `LibraryModelName` can only be made here,
 // so code that takes one cannot be handed a name that was not checked. A name
@@ -20,10 +28,13 @@
 // it is whatever the user typed or pasted, which can be a URL with a password
 // in it or a key put in the wrong box.
 
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use thiserror::Error;
 
+use crate::providers::curated_models::CURATED_LOCAL_MODEL_TAGS;
 use crate::providers::ollama_client::is_cloud_model_tag;
 
 /// The longest name accepted, as written out with its tag. What is typed may be
@@ -53,7 +64,7 @@ pub enum NameRefusal {
     Host,
     #[error("only Ollama's official library is accepted")]
     Namespace,
-    #[error("upper case is not accepted")]
+    #[error("upper case is accepted in the tag only")]
     UpperCase,
     #[error("only plain English letters, digits and . _ - are accepted")]
     NonAscii,
@@ -67,8 +78,9 @@ pub enum NameRefusal {
     BadCharacter,
 }
 
-/// A checked official library model name, always `name:tag`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A checked official library model name, always `name:tag`. Equality, order
+/// and hash ignore case (the text is ASCII), as Ollama and the store do.
+#[derive(Debug, Clone)]
 pub struct LibraryModelName(String);
 
 impl LibraryModelName {
@@ -83,9 +95,46 @@ impl LibraryModelName {
         })
     }
 
-    /// `name:tag`, the form Ollama lists and the store keeps.
+    /// `name:tag` in the spelling it was made from: as typed for a parsed
+    /// input, as first stored for a name the store returns. A curated tag is
+    /// always in its compiled spelling. Ollama lists the spelling of the first
+    /// pull, which on a shared install may be another user's, so compare with a
+    /// listing ignoring case.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    fn folded(&self) -> impl Iterator<Item = u8> + '_ {
+        self.0.bytes().map(|b| b.to_ascii_lowercase())
+    }
+}
+
+impl PartialEq for LibraryModelName {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl Eq for LibraryModelName {}
+
+impl Ord for LibraryModelName {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.folded().cmp(other.folded())
+    }
+}
+
+impl PartialOrd for LibraryModelName {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for LibraryModelName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for b in self.folded() {
+            state.write_u8(b);
+        }
+        state.write_u8(0xff);
     }
 }
 
@@ -124,7 +173,9 @@ fn check(input: &str) -> Result<String, NameRefusal> {
     if !input.is_ascii() {
         return Err(NameRefusal::NonAscii);
     }
-    if input.bytes().any(|b| b.is_ascii_uppercase()) {
+    // Everything before the first ':' is the name part.
+    let head = input.split(':').next().unwrap_or(input);
+    if head.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(NameRefusal::UpperCase);
     }
     let rest = input.strip_prefix(OFFICIAL_PREFIX).unwrap_or(input);
@@ -138,24 +189,25 @@ fn check(input: &str) -> Result<String, NameRefusal> {
     if tag.contains(':') {
         return Err(NameRefusal::ExtraColon);
     }
-    for part in [name, tag] {
-        check_part(part)?;
-    }
+    check_part(name, |b| b.is_ascii_lowercase() || b.is_ascii_digit())?;
+    check_part(tag, |b| b.is_ascii_alphanumeric())?;
     let full = format!("{name}:{tag}");
     if full.len() > MAX_NAME_BYTES {
         return Err(NameRefusal::TooLong);
     }
-    Ok(full)
+    let curated = CURATED_LOCAL_MODEL_TAGS
+        .iter()
+        .find(|c| c.eq_ignore_ascii_case(&full));
+    Ok(curated.map_or(full, |c| (*c).to_owned()))
 }
 
 /// One of the name and the tag: starts with a letter or a digit, then letters,
-/// digits, '.', '_' and '-'.
-fn check_part(part: &str) -> Result<(), NameRefusal> {
+/// digits, '.', '_' and '-'. `plain` says which letters and digits.
+fn check_part(part: &str, plain: fn(u8) -> bool) -> Result<(), NameRefusal> {
     let mut bytes = part.bytes();
     let Some(first) = bytes.next() else {
         return Err(NameRefusal::EmptyPart);
     };
-    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     if !plain(first) || !bytes.all(|b| plain(b) || matches!(b, b'.' | b'_' | b'-')) {
         return Err(NameRefusal::BadCharacter);
     }
@@ -182,6 +234,10 @@ mod tests {
             ("library", "library:latest"),
             ("cloud", "cloud:latest"),
             ("x-cloud", "x-cloud:latest"),
+            ("llama3.1:8b-instruct-q4_K_M", "llama3.1:8b-instruct-q4_K_M"),
+            ("library/mistral:7B", "mistral:7B"),
+            ("m:Latest", "m:Latest"),
+            ("m:Q4", "m:Q4"),
         ] {
             let name = LibraryModelName::parse(input).unwrap();
             assert_eq!(name.as_str(), written, "{input:?}");
@@ -222,14 +278,19 @@ mod tests {
             ("library/library/llama3.2", Namespace),
             (OCR_MODEL_TAG, Namespace),
             ("Llama3.2", UpperCase),
-            ("llama3.2:3B", UpperCase),
-            ("qwen2.5:7b-instruct-q4_K_M", UpperCase),
+            ("LLAMA3.2:3B", UpperCase),
+            ("Qwen2.5:7b-instruct-q4_K_M", UpperCase),
+            ("library/Mistral:7b", UpperCase),
             ("Library/llama3.2", UpperCase),
             ("ll\u{430}ma3.2", NonAscii),
             ("llama3.2:\u{fb01}", NonAscii),
             ("gpt-oss:cloud", Cloud),
             ("gpt-oss:20b-cloud", Cloud),
             ("library/gpt-oss:cloud", Cloud),
+            ("gpt-oss:Cloud", Cloud),
+            ("gpt-oss:20b-CLOUD", Cloud),
+            ("x:cLoUd", Cloud),
+            (":Cloud", Cloud),
             ("llama3.2:3b:x", ExtraColon),
             ("library/", EmptyPart),
             (":3b", EmptyPart),
@@ -243,6 +304,39 @@ mod tests {
             ("a,b", BadCharacter),
         ] {
             assert_eq!(LibraryModelName::parse(input), Err(kind), "{input:?}");
+        }
+    }
+
+    /// Ollama sees one model, so a `LibraryModelName` does too.
+    #[test]
+    fn names_that_differ_only_in_case_are_one_name() {
+        use std::collections::{BTreeSet, HashSet};
+        let upper = LibraryModelName::parse("m:8b-Q4_K_M").unwrap();
+        let lower = LibraryModelName::parse("m:8b-q4_k_m").unwrap();
+        assert_eq!(upper, lower);
+        assert_eq!(upper.cmp(&lower), Ordering::Equal);
+        assert_ne!(upper.as_str(), lower.as_str(), "each keeps its spelling");
+        let both = [upper.clone(), lower];
+        assert_eq!(both.iter().collect::<HashSet<_>>().len(), 1);
+        assert_eq!(both.iter().collect::<BTreeSet<_>>().len(), 1);
+        // Order folds too: "B" sorts before "a" as bytes.
+        let b = LibraryModelName::parse("m:B").unwrap();
+        let a = LibraryModelName::parse("m:a").unwrap();
+        assert!(a < b);
+        assert_ne!(upper, a);
+    }
+
+    /// A curated tag in another case is the curated model, not a second one.
+    #[test]
+    fn a_curated_tag_in_another_case_becomes_the_curated_tag() {
+        for tag in CURATED_LOCAL_MODEL_TAGS {
+            let (model, version) = tag.split_once(':').unwrap();
+            let typed = format!("{model}:{}", version.to_ascii_uppercase());
+            assert_ne!(typed, *tag);
+            for input in [typed.clone(), format!("library/{typed}")] {
+                let name = LibraryModelName::parse(&input).unwrap();
+                assert_eq!(name.as_str(), *tag, "{input}");
+            }
         }
     }
 
@@ -282,8 +376,8 @@ mod tests {
     #[test]
     fn whatever_is_accepted_is_a_plain_official_name() {
         const PIECES: &[&str] = &[
-            "a", "b", "z", "0", "7", "A", "\u{e9}", " ", "\n", "/", "\\", ":", ".", "..", "@", "-",
-            "_", "%", "~", "://", "library/", "cloud", "-cloud", "latest",
+            "a", "b", "z", "0", "7", "A", "Q", "\u{e9}", " ", "\n", "/", "\\", ":", ".", "..", "@",
+            "-", "_", "%", "~", "://", "library/", "cloud", "-cloud", "latest",
         ];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move |below: usize| {
@@ -292,7 +386,7 @@ mod tests {
             state ^= state << 17;
             (state % below as u64) as usize
         };
-        let (mut accepted, mut refused) = (0_u32, 0_u32);
+        let (mut accepted, mut refused, mut capitals) = (0_u32, 0_u32, 0_u32);
         for _ in 0..200_000 {
             let input: String = (0..next(8)).map(|_| PIECES[next(PIECES.len())]).collect();
             let Ok(name) = check(&input) else {
@@ -303,24 +397,28 @@ mod tests {
             let (model, tag) = name.split_once(':').expect("a written name has a tag");
             for part in [model, tag] {
                 assert!(
-                    part.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()),
+                    part.starts_with(|c: char| c.is_ascii_alphanumeric()),
                     "{input:?} -> {name:?}"
                 );
                 assert!(
-                    part.bytes().all(|b| b.is_ascii_lowercase()
-                        || b.is_ascii_digit()
-                        || b"._-".contains(&b)),
+                    part.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
                     "{input:?} -> {name:?}"
                 );
             }
+            assert!(
+                !model.bytes().any(|b| b.is_ascii_uppercase()),
+                "{input:?} -> {name:?}"
+            );
+            capitals += u32::from(tag.bytes().any(|b| b.is_ascii_uppercase()));
             assert!(!is_cloud_model_tag(&name), "{input:?} -> {name:?}");
             let typed = input.strip_prefix(OFFICIAL_PREFIX).unwrap_or(&input);
             assert!(name.starts_with(typed), "{input:?} -> {name:?}");
             assert_eq!(check(&name), Ok(name.clone()), "{input:?}");
         }
         assert!(
-            accepted > 1_000 && refused > 1_000,
-            "{accepted} {refused}: the generator must reach both sides"
+            accepted > 1_000 && refused > 1_000 && capitals > 100,
+            "{accepted} {refused} {capitals}: the generator must reach all three"
         );
     }
 }

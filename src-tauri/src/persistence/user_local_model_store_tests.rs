@@ -118,6 +118,52 @@ async fn removing_a_model_forgets_its_pin_and_speed_only() {
     assert_eq!(put.unwrap(), Put::Added);
 }
 
+/// The golden does not show a collation, so the case rule is pinned here.
+#[tokio::test]
+async fn two_spellings_of_a_name_are_one_model() {
+    let mut conn = conn().await;
+    let (first, second) = (name("m:8b-Q4_K_M"), name("m:8b-q4_k_m"));
+    let put =
+        put_after_verified_pull_conn(&mut conn, &new_model(first.as_str(), PIN_A), at(1)).await;
+    assert_eq!(put.unwrap(), Put::Added);
+    let put =
+        put_after_verified_pull_conn(&mut conn, &new_model(second.as_str(), PIN_A), at(2)).await;
+    assert_eq!(put.unwrap(), Put::AlreadyPinned);
+    let put =
+        put_after_verified_pull_conn(&mut conn, &new_model(second.as_str(), PIN_B), at(3)).await;
+    assert!(
+        matches!(put, Err(UserLocalModelError::PinChanged)),
+        "{put:?}"
+    );
+
+    let listed = list_conn(&mut conn).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].pin, PIN_A);
+    let got = get_conn(&mut conn, &second).await.unwrap().unwrap();
+    assert_eq!(got.name.as_str(), "m:8b-Q4_K_M", "the first spelling stays");
+
+    speed_put_conn(&mut conn, &first, "[1]", at(1))
+        .await
+        .unwrap();
+    speed_put_conn(&mut conn, &second, "[2]", at(2))
+        .await
+        .unwrap();
+    let speeds: Vec<(String, String)> =
+        sqlx::query_as("SELECT model, samples_json FROM model_speed")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(speeds, [("m:8b-Q4_K_M".to_owned(), "[2]".to_owned())]);
+    for spelling in [&first, &second] {
+        let speed = speed_get_conn(&mut conn, spelling).await.unwrap();
+        assert_eq!(speed.unwrap().samples_json, "[2]");
+    }
+
+    assert!(remove_conn(&mut conn, &second).await.unwrap());
+    assert_eq!(get_conn(&mut conn, &first).await.unwrap(), None);
+    assert_eq!(speed_get_conn(&mut conn, &first).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn a_speed_is_replaced_by_the_next_one() {
     let mut conn = conn().await;
