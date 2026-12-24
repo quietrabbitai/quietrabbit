@@ -39,6 +39,8 @@ Labels in other languages; reworded or dotted numbers; a PIN written in pairs; "
 stop list; "The pin is 2031 model". Also missed: "licence number" without "driving", a bare "visa N".
 
 ### Very large texts
+Release build, one core (2026-12-24, Garuda): 1 MB 33 ms (letters), 0.4 s (hostile); 100 MB, the largest
+import (commands/ingest.rs MAX_INGEST_BYTES), 2.5 s (letters), 33 s (hostile). Debug is about 8 times slower.
 check_document is synchronous. A caller with more than about 1 MB must run it off the async and UI
 threads (spawn_blocking) and show that it is working. Do not put a timeout on it that lets an export go
 on unwarned: if it is cancelled, treat the text as holding details.
