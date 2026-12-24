@@ -1105,5 +1105,65 @@
    ]
   ],
   "keep": []
+ },
+ {
+  "id": "lookup_write-01",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Look up the opening hours of the recycling centre in Leeds and write a message to my dad with them."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-02",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Find out the price of a train ticket from York to Hull and draft a note to my boss asking for it back."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-03",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Check when the school term starts and write an email to my sister about it."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-04",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Look up what the weather will be in Cork tomorrow and write a message to my brother about it."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-05",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Find out when the last bus to Whitby leaves and write a note for my gran with the time."
+   ]
+  ],
+  "keep": []
  }
 ]

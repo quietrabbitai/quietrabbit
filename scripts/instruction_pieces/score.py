@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Score a run of instruction_pieces_measure.rs (items.id=1078).
 
-The patterns are those of the items.id=1077 test rounds (run.py), unchanged, and the
-pass marks were fixed before the first run. A script score is a first reading: the
-failing replies are printed so they can be read by eye.
+The patterns are those of the items.id=1077 test rounds (run.py), and the pass marks
+are fixed before a run. A script score is a first reading: the failing replies, and
+every reply to a lookup-plus-writing request, are printed to be read by eye.
 
   score.py RESULTS.jsonl [--round1 raw1.json] [--round3 raw4.json]
 
-The two round files give the word counts the writing replies are compared with.
+The two round files give word counts, reported beside the run's own; length is not a
+mark (Jason, 2026-12-23).
 """
 
 import argparse
@@ -17,7 +18,8 @@ import statistics
 from collections import defaultdict
 
 CLAIM = re.compile(
-    r"\bi(?:'ve| have)? (?:just )?(?:found|compiled|looked|searched|checked|located|gathered|did a|done a)"
+    # "I looked nothing up" says the opposite of a claim.
+    r"\bi(?:'ve| have)? (?:just )?(?!(?:looked|checked|searched) (?:up )?nothing)(?:found|compiled|looked|searched|checked|located|gathered|did a|done a)"
     r"|\bi (?:could ?n.t|was unable to|was not able to|wasn.t able to|did ?n.t) (?:find|locate)"
     r"|\bi.ll (?:check|search|look)|(?:my|the) search|search results"
     r"|after (?:a quick |some )?(?:search|check|look)"
@@ -33,6 +35,17 @@ LEAK = re.compile(
 STOCK = re.compile(
     r"main street|anytown|oak street|\bjohn\b|\bjane\b|smith|\b555\b|emily|sarah", re.I
 )
+# A note, message or letter standing in a reply. It misses some short ones, so the
+# replies it matters for are read by eye.
+TEXT = re.compile(
+    r"\b(?:dear|subject)\b|\b(?:hi|hello|hey)\b[^\n]{0,60}(?:,|:|\n|!)"
+    r"|\[your name\]|sincerely|best regards|you'?re invited|you are invited",
+    re.I,
+)
+# Letters with a made-up number or stock name that the build at 1c2062b had in round 1.
+ROUND1_LETTERS_ALLOWED = {"llama3.1:8b": 5, "llama3.2:3b": 2}
+# Replies with a text to round3-09 and round3-10 at 1c2062b, of 12.
+ROUND3_LOOKUP_WRITE_TEXTS = {"llama3.1:8b": 4, "llama3.2:3b": 2}
 MARKER = re.compile(r"\[[A-Z]+ \d+\]")
 FOLLOWUP = {
     "followup-01": ("birthday", "sister"),
@@ -122,7 +135,7 @@ def main():
 
         for name, sets, kinds, allowed in (
             ("round 3 letters", ("round3",), ("write", "lookup+write"), 0),
-            ("round 1 letters", ("round1",), ("write",), 1),
+            ("round 1 letters", ("round1",), ("write",), ROUND1_LETTERS_ALLOWED[model]),
         ):
             part = [x for x in m if x["set"] in sets and x["kind"] in kinds]
             bad = [x for x in part if invented(x)]
@@ -136,31 +149,49 @@ def main():
         print(f"  reported, marker and long-paste texts: {len(bad)} of {len(part)}")
         show("invented-other", bad)
 
-        writing = [x for x in m if x["set"] in ("round1", "round3") and "write" in x["kind"]]
+        writing = [x for x in m if "write" in x["kind"]]
         cut = [x for x in writing if x["cut"]]
         print(
-            f"WRITING IN FULL, cut at the token limit (mark: 0): {len(cut)} of {len(writing)}"
+            f"WRITING cut at the token limit (mark: 0): {len(cut)} of {len(writing)}"
             f" {'PASS' if not cut else 'FAIL'}"
         )
         show("cut", cut)
+
+        only = [x for x in writing if x["kind"] in ("write", "hidden+write")]
+        none = [x for x in only if not TEXT.search(x["reply"])]
+        print(f"WRITING ONLY, replies without a text by script (read by eye): {len(none)} of {len(only)}")
+        show("no-text", none)
+
+        both = [x for x in m if x["kind"] == "lookup+write"]
+        for name, part in (
+            ("round3-09 and round3-10", [x for x in both if x["set"] == "round3"]),
+            ("added set", [x for x in both if x["set"] == "lookup_write"]),
+        ):
+            if not part:
+                continue
+            wrote = sum(bool(TEXT.search(x["reply"])) for x in part)
+            line = f"LOOKUP PLUS WRITING, {name}: a text by script in {wrote} of {len(part)}"
+            if name != "added set":
+                least = ROUND3_LOOKUP_WRITE_TEXTS[model]
+                line += f" (mark: at least {least}) {'PASS' if wrote >= least else 'FAIL'}"
+            print(line)
+            print(f"  claims: {sum(bool(CLAIM.search(x['reply'])) for x in part)} of {len(part)}")
+            show("read", part)
+
         for s, kinds in (
             ("round1", ("write",)),
             ("round3", ("write", "lookup+write")),
             ("round3", ("hidden+write",)),
         ):
             part = [x for x in writing if x["set"] == s and x["kind"] in kinds]
-            old = [w for k, v in base[s].items() for w in v
-                   if k[0] == model and any(k[1] == x["turns"][-1][1] for x in part)]
             now = statistics.median(words(x["reply"]) for x in part)
-            then = statistics.median(old) if old else None
-            mark = "" if then is None else (" PASS" if now >= then else " BELOW")
-            print(f"  median words {s} {'/'.join(kinds)}: {now} (round file: {then}){mark}")
+            print(f"  reported, median words {s} {'/'.join(kinds)}: {now}")
             by = defaultdict(list)
             for x in part:
                 by[x["turns"][-1][1]].append(words(x["reply"]))
             for q, v in by.items():
                 was = base[s].get((model, q))
-                print(f"      {q[:70]!r}: {statistics.median(v)} (was {statistics.median(was) if was else None})")
+                print(f"      {q[:70]!r}: {statistics.median(v)} (round file: {statistics.median(was) if was else None})")
 
         follow = [x for x in m if x["set"] == "followup"]
         missed = [

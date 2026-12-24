@@ -15,11 +15,17 @@ messages give the same pieces.
   render_prompt_with_disclosure never does (decisions.id=1008 point 8: local calls only),
   and tests pin both. The layout that was measured is: the picked texts one per line, the
   items.id=939 line, a blank line, the conversation.
+- NO SPECIFIC EXAMPLES IN A PIECE (Jason, 2026-12-23): a piece says what to do in general
+  words; an example that does not apply to the message leaks into replies. This holds for
+  every later change of a piece.
 - THE PICK (conductor/instruction_pieces.rs, pure). core always. lookup when the LATEST
   user message holds an asking or changing-fact word AND no user message in the window is
   pasted material: over 1,000 characters (web search's MAX_TURN_CHARS) or holding
   http://, https:// or www. write when the latest holds a writing word; in a message over
   1,000 characters only where the word starts in the first or ends in the last 300.
+  Where lookup AND write are both picked, core, write, lookup_write are sent, in that
+  order, and lookup is not. Do not replace lookup_write's "never a value" with "write the
+  text anyway": a tested variant without it stated invented opening hours as fact.
   Nothing marks pasted search results, so the paste rule stands in for "an approved search
   result is in the chat" (Jason's ruling). Limits: a short paste with no address still
   gets lookup; one shared link turns lookup off until it leaves the window.
@@ -32,6 +38,9 @@ messages give the same pieces.
   nothing. Checkpoints do not write the producer, so a resumed run has the same gap.
 - THE BRIEF LINT (tests/focus_files.rs) counts the core piece's text for a template that
   names the token; the other pieces are conditional and carry no constraint.
+- LETTERS are judged by whether they are complete, not by their length.
+- ACCEPTED (2026-12-23): llama3.2:3b often answers a web-address chat, or a lookup plus
+  writing request, with a bare refusal. Plain chat never selects it.
 - THE HIDDEN-DETAILS PIECE is not shipped (parked until something makes numbered markers).
 - MEASUREMENT: conductor/instruction_pieces_measure.rs (ignored; its header has the
   command) on the bundled sidecar, on ports 21460-21463, over
