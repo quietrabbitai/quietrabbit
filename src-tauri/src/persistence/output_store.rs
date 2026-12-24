@@ -429,6 +429,8 @@ pub async fn save_output(
 /// without them has no keys and is skipped there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputCreationMetadata {
+    /// items.id=1080: present for a streamed local reply only.
+    pub timing: Option<crate::conductor::types::ReplyTiming>,
     /// The model that produced the content (key `producing_model_id`).
     pub producing_model_id: Option<String>,
     /// The hosted provider it was called at (key `producing_provider_id`,
@@ -465,6 +467,19 @@ impl OutputCreationMetadata {
                 INSTRUCTION_PIECES_KEY.to_owned(),
                 serde_json::json!(self.instruction_pieces),
             );
+        }
+        if let Some(t) = &self.timing {
+            for (key, value) in [
+                ("first_words_ms", t.first_words_ms),
+                ("model_first_words_ms", t.model_first_words_ms),
+                ("load_ms", t.load_ms),
+                ("output_tokens", t.output_tokens.map(u64::from)),
+                ("generation_ms", t.generation_ms),
+            ] {
+                if let Some(v) = value {
+                    map.insert(key.to_owned(), v.into());
+                }
+            }
         }
         serde_json::Value::Object(map).to_string()
     }
@@ -4263,6 +4278,28 @@ mod tests {
 
     /// items.id=592: the creation facts are written once, into extra_metadata, with
     /// only the keys that are set; plain save_output keeps the column's `{}`.
+    /// items.id=1080: the reply's times are numbers under their own keys; an
+    /// unknown one writes no key.
+    #[test]
+    fn a_streamed_replys_times_are_written_as_numbers() {
+        let meta = OutputCreationMetadata {
+            timing: Some(crate::conductor::types::ReplyTiming {
+                first_words_ms: Some(900),
+                model_first_words_ms: Some(700),
+                load_ms: Some(30),
+                output_tokens: Some(12),
+                generation_ms: None,
+            }),
+            ..OutputCreationMetadata::default()
+        };
+        let json: serde_json::Value = serde_json::from_str(&meta.to_json()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"first_words_ms": 900, "model_first_words_ms": 700,
+                               "load_ms": 30, "output_tokens": 12})
+        );
+    }
+
     #[tokio::test]
     async fn the_creation_metadata_is_written_once_at_creation() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;

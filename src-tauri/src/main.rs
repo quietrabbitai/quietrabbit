@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::sync::{Mutex, RwLock};
 
@@ -321,6 +321,14 @@ async fn async_main() {
                     .clone();
                 app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
                     .on_key_leave(move |left| memory.clear_user(&left.user_id));
+                // items.id=1080: nor is any word of a reply sent to the window.
+                // The reply itself finishes and is saved as before (items.id=576).
+                let streams = app
+                    .state::<quietrabbit_lib::chat_stream::ChatStreamRegistry>()
+                    .inner()
+                    .clone();
+                app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
+                    .on_key_leave(move |left| streams.mute_user(&left.user_id));
                 // items.id=903: and no raise challenge outlives it either.
                 let challenges = app
                     .state::<quietrabbit_lib::conductor::document_raise::RaiseChallenges>()
@@ -350,6 +358,20 @@ async fn async_main() {
                                 .await;
                             log::info!("main: key left, {unloaded} local model unload(s) sent");
                         });
+                    });
+            }
+            // items.id=715, 1080: reply words go to the main window only.
+            {
+                let handle = app.handle().clone();
+                app.state::<quietrabbit_lib::chat_stream::ChatStreamRegistry>()
+                    .set_emitter(move |payload| {
+                        if let Err(e) = handle.emit_to(
+                            "main",
+                            quietrabbit_lib::chat_stream::MESSAGE_DELTA_EVENT,
+                            payload,
+                        ) {
+                            log::warn!("main: a reply event was not sent: {e}");
+                        }
                     });
             }
             // items.id=630: data-key rotation progress goes to the webview on

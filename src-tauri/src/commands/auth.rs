@@ -2326,22 +2326,7 @@ mod tests {
     // Data-key hierarchy (items.id=629, decisions.id=893)
     // -----------------------------------------------------------------
 
-    /// Captures every `log` record emitted in this test process, so the
-    /// no-key-material test can search them. Installed at most once.
-    struct CaptureLogger;
-    static CAPTURED_LOGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    impl log::Log for CaptureLogger {
-        fn enabled(&self, _: &log::Metadata) -> bool {
-            true
-        }
-        fn log(&self, record: &log::Record) {
-            CAPTURED_LOGS
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(format!("{}", record.args()));
-        }
-        fn flush(&self) {}
-    }
+    use crate::test_support::{CaptureLogger, CAPTURED_LOGS};
 
     fn hex_of(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

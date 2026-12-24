@@ -1460,6 +1460,10 @@ mod tests {
             "trips an in-memory stream token only; it must keep working while a drain waits",
         ),
         (
+            "chat_stream::get_reply_stream",
+            "reads the in-memory words of a running reply; writes nothing (items.id=1080)",
+        ),
+        (
             "cloud_chat_pane::open_cloud_chat_panes",
             "items.id=638: a session-checking wrapper; the lease is taken in open_cloud_chat_panes_unguarded, which it calls",
         ),
