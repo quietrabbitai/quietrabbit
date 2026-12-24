@@ -105,11 +105,14 @@ frontend and docs (U4).
       it (completed steps saw the old values); the fix is keeping the seeded values in the checkpoint, a
       later design for the Tech Support build (items.id=915, 916).
   (f) The flags' only writer is the device screen's privacy level (items.id=952, set_device_visibility);
-      no store op, writer or block names it (scan).
+      no store op, writer or block names it (scan). A stricter level stops the Focus's live runs as it is
+      written, and a stopped run sends no further hosted request (device-library.md, "A stricter level").
   (g) THE MODAL GROUPS spans that share a fact_key (items.id=952, cloudChatAccess/reviewGroups.ts): one row,
       one answer and one "remember" box per fact, the strictest allowed answers and the most cautious
       section, sent back as one decision per occurrence (the server's per-span rule and the audit rows are
-      unchanged). Spans without a fact_key never group.
+      unchanged). Spans without a fact_key never group. The user's answers survive any redraw: rows start
+      over only when the review's content changes or the modal closes (reviewGroups.rowsForReview), and
+      StepReviewHost keeps one payload per review.
   (h) The RMA use case is a fixture (an ordinary tier-2 step declaring subject_context). The Writing
       Assistant cannot read Tech Support's devices: decisions.id=945 ruling 1 keeps owned entities out of
       every cross-Focus loader, and narrowing it is a separate decision. Tech Support is not built.

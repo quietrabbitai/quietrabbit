@@ -202,6 +202,9 @@ struct UserState {
     /// Paid-call tokens of the visible leases, by lease id (handoff 4 task 14).
     /// Tripped by an explicit sign-out (`stop_paid_calls`).
     paids: BTreeMap<u64, CancellationToken>,
+    /// Focus stops in force, by hold id (items.id=952): the (persona, Focus) a run
+    /// that binds meanwhile is stopped for. See `hold_focus_stop`.
+    holds: BTreeMap<u64, (String, String)>,
 }
 
 impl UserState {
@@ -209,7 +212,7 @@ impl UserState {
         self.phase.unwrap_or(Phase::Open)
     }
     fn is_idle(&self) -> bool {
-        self.phase() == Phase::Open && self.counts.total() == 0
+        self.phase() == Phase::Open && self.counts.total() == 0 && self.holds.is_empty()
     }
 }
 
@@ -302,6 +305,15 @@ impl WriterLease {
         if let Some(u) = gate().users.get_mut(&self.user_id) {
             u.foci
                 .insert(self.id, (persona_id.to_owned(), focus_id.to_owned()));
+            // items.id=952: a run that binds while its Focus is held starts stopped.
+            if u.holds
+                .values()
+                .any(|(p, f)| p == persona_id && f == focus_id)
+            {
+                if let Some(token) = u.stops.get(&self.id) {
+                    token.cancel();
+                }
+            }
         }
     }
 }
@@ -473,6 +485,66 @@ pub fn request_stop_for_focus(user_id: &str, persona_id: &str, focus_id: &str) -
         token.cancel();
     }
     runs.len()
+}
+
+/// A stop of a Focus's runs that lasts while it is held (items.id=952). Dropping it
+/// ends the hold; the runs it stopped stay stopped.
+#[must_use = "runs that start are stopped only while this is held"]
+#[derive(Debug)]
+pub struct FocusStopHold {
+    user_id: String,
+    id: u64,
+}
+
+/// Ask every live run of this Persona and Focus to stop, and stop each one that
+/// binds while the hold lasts (items.id=952: a device's stricter privacy level is
+/// written under it). It waits for nothing. A run is therefore either stopped before
+/// the hold ends, or binds after it and reads what was written under it: a run
+/// binds its lease before its pass reads any device (FocusRun::attach_lease).
+pub fn hold_focus_stop(user_id: &str, persona_id: &str, focus_id: &str) -> FocusStopHold {
+    let mut g = gate();
+    g.next_id += 1;
+    let id = g.next_id;
+    let u = g.users.entry(user_id.to_owned()).or_default();
+    u.holds
+        .insert(id, (persona_id.to_owned(), focus_id.to_owned()));
+    for (_, token) in focus_runs(u, persona_id, focus_id) {
+        token.cancel();
+    }
+    FocusStopHold {
+        user_id: user_id.to_owned(),
+        id,
+    }
+}
+
+impl Drop for FocusStopHold {
+    fn drop(&mut self) {
+        {
+            let mut g = gate();
+            if let Some(u) = g.users.get_mut(&self.user_id) {
+                u.holds.remove(&self.id);
+                if u.is_idle() {
+                    g.users.remove(&self.user_id);
+                }
+            }
+        }
+        CHANGED.notify_waiters();
+    }
+}
+
+/// The stop tokens of the live leases that carry `run_id` (items.id=952: the
+/// spend gate sends nothing for a run whose token is tripped). Empty for an unknown
+/// or ended run.
+pub fn run_stop_tokens(user_id: &str, run_id: &str) -> Vec<CancellationToken> {
+    let g = gate();
+    let Some(u) = g.users.get(user_id) else {
+        return Vec::new();
+    };
+    u.runs
+        .iter()
+        .filter(|(_, bound)| *bound == run_id)
+        .filter_map(|(id, _)| u.stops.get(id).cloned())
+        .collect()
 }
 
 /// How many live runs of `user_id` belong to this Persona and Focus.
@@ -1250,6 +1322,45 @@ mod tests {
             ensure_closed_and_empty(u).unwrap_err(),
             GateCheckError::NotClosed
         );
+    }
+
+    #[test]
+    fn a_run_that_binds_during_a_focus_stop_hold_starts_stopped() {
+        let u = "gate-hold";
+        let live = acquire(u, Kind::FocusRun).unwrap();
+        live.bind_focus("p1", "tech-support");
+        let hold = hold_focus_stop(u, "p1", "tech-support");
+        assert!(
+            live.stop_token().is_cancelled(),
+            "the live run is asked to stop"
+        );
+        let during = acquire(u, Kind::FocusRun).unwrap();
+        during.bind_focus("p1", "tech-support");
+        assert!(during.stop_token().is_cancelled());
+        let other = acquire(u, Kind::FocusRun).unwrap();
+        other.bind_focus("p1", "writing-assistant");
+        assert!(
+            !other.stop_token().is_cancelled(),
+            "another Focus is not held"
+        );
+        drop(hold);
+        let after = acquire(u, Kind::FocusRun).unwrap();
+        after.bind_focus("p1", "tech-support");
+        assert!(!after.stop_token().is_cancelled());
+    }
+
+    /// A hold outlives the last lease of its user: the user's entry is not dropped.
+    #[test]
+    fn a_focus_stop_hold_holds_with_no_lease_live() {
+        let u = "gate-hold-alone";
+        let hold = hold_focus_stop(u, "p1", "tech-support");
+        drop(acquire(u, Kind::Command).unwrap());
+        let run = acquire(u, Kind::FocusRun).unwrap();
+        run.bind_focus("p1", "tech-support");
+        assert!(run.stop_token().is_cancelled());
+        drop(run);
+        drop(hold);
+        assert!(is_idle(u));
     }
 
     #[test]

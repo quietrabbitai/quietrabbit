@@ -74,6 +74,10 @@
 // what every occurrence allows and sits in the most cautious section; the answer goes
 // back as one decision per occurrence (reviewGroups.ts), so the server's per-span
 // rule and the per-occurrence audit rows are unchanged. Both mounts get it.
+//
+// THE USER'S ANSWERS STAY (items.id=952): rows start over only when the review itself
+// changes (reviewGroups.rowsForReview) or the modal closes, never because a caller
+// passed a new payload object with the same content.
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -84,7 +88,9 @@ import {
   expandGroupDecision,
   groupByFactKey,
   highProgress,
+  rowsForReview,
   type ReviewGroup,
+  type ReviewRows,
 } from './reviewGroups'
 import {
   releaseAvailable,
@@ -171,6 +177,8 @@ interface RowState {
 
 const EMPTY_ROW: RowState = { decision: null, editing: false, editedText: null, saveForPersona: false }
 
+const NO_ROWS: ReviewRows<RowState> = { review: null, rows: {} }
+
 const SCANNING_SLOW_AFTER_MS = 10_000
 const CONFIRMATION_DISMISS_MS = 1_500
 const TWO_STEP_RESET_MS = 4_000
@@ -221,7 +229,11 @@ export function PrivacyGuardianModal({
   labels,
 }: PrivacyGuardianModalProps) {
   const { t } = useTranslation()
-  const [rows, setRows] = useState<Record<string, RowState>>({})
+  const [answers, setAnswers] = useState<ReviewRows<RowState>>(NO_ROWS)
+  const rows = answers.rows
+  const setRows = (change: (prev: Record<string, RowState>) => Record<string, RowState>) => {
+    setAnswers((prev) => ({ ...prev, rows: change(prev.rows) }))
+  }
   const [scanningSlow, setScanningSlow] = useState(false)
   const [twoStepArm, setTwoStepArm] = useState<string | null>(null)
   const [confirmationMessage, setConfirmationMessage] = useState<string | null>(null)
@@ -233,24 +245,20 @@ export function PrivacyGuardianModal({
   // (items.id=406: no longer one shared tier for every row).
   useEffect(() => {
     if (!open) {
-      setRows({})
+      setAnswers(NO_ROWS)
       setScanningSlow(false)
       setTwoStepArm(null)
       setConfirmationMessage(null)
       return
     }
     if (!payload) return
-    const initial: Record<string, RowState> = {}
     // items.id=952: one row per group, starting from the group's (most cautious) tier.
-    for (const group of groupByFactKey(payload.spans)) {
-      initial[group.id] = {
-        decision: defaultDecisionForTier(group.tier),
-        editing: false,
-        editedText: null,
-        saveForPersona: false,
-      }
-    }
-    setRows(initial)
+    setAnswers((prev) =>
+      rowsForReview(prev, payload, (tier) => ({
+        ...EMPTY_ROW,
+        decision: defaultDecisionForTier(tier),
+      })),
+    )
   }, [open, payload])
 
   // Scanning-state slow timer -- only while open and no payload yet.
