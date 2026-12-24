@@ -284,12 +284,15 @@ mod os {
     pub(super) fn prepare(folder: &Path, data: &Path) -> Result<(), ShareFolderError> {
         let root = chosen(folder, data, ShareFolderError::NoFolder)?;
         let top = child(&root, LEVELS[0], true)?.ok_or(ShareFolderError::NoFolder)?;
-        let flags = OFlags::WRONLY
-            | OFlags::CREATE
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK
-            | OFlags::NOCTTY
-            | OFlags::CLOEXEC;
+        // Read first: a marker that is there needs no write, so a folder the
+        // user can only read can still be chosen by someone who only reads.
+        match open_marker(&top, OFlags::RDONLY) {
+            Ok(Some(st)) if st > 0 => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW;
+        let flags = flags | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
         let marker = match fs::openat(&top, MARKER_NAME, flags, Mode::from_raw_mode(0o666)) {
             Ok(marker) => marker,
             Err(Errno::LOOP) => return Err(ShareFolderError::Link),
@@ -306,6 +309,26 @@ mod os {
             marker.sync_all()?;
         }
         fs::fsync(&top).map_err(io)
+    }
+
+    /// The size of the marker that is there, opened with `access`; None when
+    /// there is none.
+    fn open_marker(top: &OwnedFd, access: OFlags) -> Result<Option<i64>, ShareFolderError> {
+        let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let marker = match fs::openat(top, MARKER_NAME, flags, Mode::empty()) {
+            Ok(marker) => marker,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => return Err(ShareFolderError::Link),
+            Err(Errno::NXIO) => return Err(ShareFolderError::NotOrdinary),
+            Err(e) => return Err(io(e)),
+        };
+        let st = fs::fstat(&marker).map_err(io)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(ShareFolderError::NotOrdinary);
+        }
+        // st_size's type differs between platforms.
+        #[allow(clippy::unnecessary_cast)]
+        Ok(Some(st.st_size as i64))
     }
 
     /// The share's own directory, held open. None when a level is missing and
@@ -547,6 +570,23 @@ mod os {
             Err(e) => return Err(e.into()),
         }
         directory(&top, false)?;
+        // Read first, as on unix: a marker that is there needs no write.
+        match open(&top.join(MARKER_NAME), FILE_FLAG_OPEN_REPARSE_POINT) {
+            Ok(marker) => {
+                let meta = marker.metadata()?;
+                if meta.file_type().is_symlink() {
+                    return Err(ShareFolderError::Link);
+                }
+                if !meta.file_type().is_file() {
+                    return Err(ShareFolderError::NotOrdinary);
+                }
+                if meta.len() > 0 {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let mut marker = OpenOptions::new()
             .write(true)
             .create(true)
