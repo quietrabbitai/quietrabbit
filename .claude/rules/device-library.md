@@ -135,7 +135,9 @@ Focus and items.id=916 flips it; the hard purge ships before that.
   sheet, error, confirmation or busy state (settleWrite, settlePreview, settlePurge); the write stays
   done (a failed level save is the exception: the list line above says it). A write that worked is read again if its device is the selected one, also on a later visit (A, B,
   A). confirmPurge runs only when the sheet and the preview are both the selected device's (canPurge). A
-  refusal that arrives after the user left is otherwise not shown.
+  refusal that arrives after the user left is otherwise not shown. A write that lands after the user went
+  back to the list or to another device reads the list again (name, level mark, counts). Text typed into a
+  device's forms belongs to one visit (formsFor): leaving the device by any path drops it.
 - Six-intent fixture (conductor/tech_support_draft.rs): 35 rows, 138 of 256 paths (items.id=914: the
   event and closure routers fall back on ne, with an "unclear" value answered by its own reply row; it
   was 33 rows and 126 paths), 2..6 local calls

@@ -181,9 +181,10 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
         idle: () => setBusy(false),
         failed,
         reload: () => loadSheet(handle),
+        refreshList: loadList,
       })
     },
-    [loadSheet],
+    [loadSheet, loadList],
   )
 
   const rename = useCallback(

@@ -13,6 +13,8 @@ import {
   canPurge,
   deviceErrorKind,
   deviceVisits,
+  EMPTY_FORMS,
+  formsFor,
   isRetryable,
   levelNoticeDismissed,
   levelNotSaved,
@@ -269,8 +271,8 @@ async function answered(
 
 for (const [move, worked, failed] of [
   ['stayed', [['idle', 'reload'], true], [['idle', 'failed'], false]],
-  ['list', [[], false], [[], false]],
-  ['other', [[], false], [[], false]],
+  ['list', [['list'], false], [[], false]],
+  ['other', [['list'], false], [[], false]],
   ['again', [['reload'], false], [[], false]],
 ] as const) {
   for (const [call, [log, result]] of [[ok, worked], [refused, failed]] as const) {
@@ -279,6 +281,7 @@ for (const [move, worked, failed] of [
         idle: () => seen.push('idle'),
         failed: () => seen.push('failed'),
         reload: async () => void seen.push('reload'),
+        refreshList: async () => void seen.push('list'),
       }),
     )
     assert.deepEqual(got, { log, result }, `write, ${move}, ${call.status}`)
@@ -293,6 +296,7 @@ for (const [move, worked, failed] of [
     idle: () => undefined,
     failed: () => undefined,
     reload: async () => visits.show(null),
+    refreshList: async () => undefined,
   })
   assert.equal(done, false)
 }
@@ -363,6 +367,20 @@ for (const [move, worked, failed] of [
   stop()
 }
 
+// -- items.id=952: form text belongs to one visit -------------------------------------
+{
+  const typed = { device: 'A', forms: { ...EMPTY_FORMS, addField: 'model', addValue: 'typed for A', renaming: true } }
+  assert.equal(formsFor(typed, 'A'), typed, 'kept while on the device')
+  const left = formsFor(typed, null)
+  assert.deepEqual(left, { device: null, forms: EMPTY_FORMS })
+  assert.deepEqual(formsFor(left, 'B').forms, EMPTY_FORMS)
+  assert.deepEqual(formsFor(left, 'A').forms, EMPTY_FORMS, 'a later visit starts empty too')
+  const screen = code('DeviceLibrary.tsx')
+  assert.ok(screen.includes('formsFor(held, lib.selected)'))
+  assert.ok(screen.includes('if (current !== held) setHeld(current)'))
+  assert.equal(screen.match(/useState/g)?.length, 2, 'no form text is held outside the visit')
+}
+
 assert.equal(canPurge('A', 'A', 'A'), true)
 assert.equal(canPurge(null, 'A', 'A'), false)
 assert.equal(canPurge('B', 'A', 'B'), false, 'another sheet on screen')
@@ -380,6 +398,7 @@ assert.equal(canPurge('B', undefined, 'B'), false, 'no sheet on screen')
     return hook.slice(from, next < 0 ? hook.length : next)
   }
   assert.ok(body('write').includes('settleWrite(at, call(), {'))
+  assert.ok(body('write').includes('refreshList: loadList,'))
   for (const name of ['rename', 'saveFact', 'clearFact', 'setLevel']) {
     assert.ok(body(name).includes('write(\n'), name)
     assert.ok(body(name).includes('visits.begin(selected)'), name)

@@ -107,7 +107,12 @@ export function deviceVisits() {
 export async function settleWrite(
   at: DeviceVisit,
   call: Promise<Answer<unknown>>,
-  ui: { idle: () => void; failed: (code: string) => void; reload: () => Promise<void> },
+  ui: {
+    idle: () => void
+    failed: (code: string) => void
+    reload: () => Promise<void>
+    refreshList: () => Promise<void>
+  },
 ): Promise<boolean> {
   const r = await call
   if (at.sameVisit()) ui.idle()
@@ -115,7 +120,10 @@ export async function settleWrite(
     if (at.sameVisit()) ui.failed(r.error)
     return false
   }
+  // A write that lands after the user left the device still changed its row in the list
+  // (name, level mark, fact count), so the list is read again.
   if (at.sameDevice()) await ui.reload()
+  else await ui.refreshList()
   return at.sameVisit()
 }
 
@@ -206,4 +214,38 @@ export function levelSaveStore() {
       return () => void listeners.delete(listener)
     },
   }
+}
+
+// -- Form text (items.id=952) -----------------------------------------------------------
+// What is typed into a device's forms belongs to one visit: going back to the list,
+// by any path, drops it, so a value typed for one device cannot be added to another.
+
+export interface DeviceForms {
+  renaming: boolean
+  renameDraft: string
+  editingField: string | null
+  editDraft: string
+  addField: string
+  addValue: string
+}
+
+export const EMPTY_FORMS: DeviceForms = {
+  renaming: false,
+  renameDraft: '',
+  editingField: null,
+  editDraft: '',
+  addField: '',
+  addValue: '',
+}
+
+export interface HeldForms {
+  /** The device on screen, or null for the list. */
+  device: string | null
+  forms: DeviceForms
+}
+
+/** `held`, the same object, while the screen stays on its device; empty forms once it
+ *  does not. */
+export function formsFor(held: HeldForms, selected: string | null): HeldForms {
+  return held.device === selected ? held : { device: selected, forms: EMPTY_FORMS }
 }
