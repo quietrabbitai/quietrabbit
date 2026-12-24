@@ -1,11 +1,14 @@
 // items.id=952: one review answer per fact_key.
 //   node --experimental-strip-types src/cloudChatAccess/reviewGroups.test.ts
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import {
   editCarriesOriginalAny,
   expandGroupDecision,
   groupByFactKey,
   highProgress,
+  reviewIdentity,
+  rowsForReview,
   type GroupableSpan,
 } from './reviewGroups.ts'
 
@@ -151,6 +154,57 @@ const span = (
     span('e', null, 'z', 'low'),
   ])
   assert.deepEqual(highProgress(groups, (g) => g.id === 'a'), { count: 1, total: 2 })
+}
+
+// F8: a redraw of the same review (a new payload object, another context line) keeps
+// the user's answers; only another review starts over, High rows unanswered.
+{
+  const fresh = (tier: string) => ({ decision: tier === 'high' ? null : 'generalize' })
+  const payload = (run = 'r1', spans = [span('a', null, 'x', 'low'), span('h', null, 'y', 'high')]) => ({
+    focus_run_id: run,
+    focus_name: 'one line',
+    spans,
+  })
+  const first = rowsForReview({ review: null, rows: {} }, payload(), fresh)
+  assert.deepEqual(first.rows, { a: { decision: 'generalize' }, h: { decision: null } })
+  const answered = { ...first, rows: { a: { decision: 'keep_private' }, h: { decision: 'generalize' } } }
+  assert.equal(rowsForReview(answered, payload(), fresh), answered, 'the very same object')
+  const renamed = { ...payload(), focus_name: 'another' }
+  assert.equal(rowsForReview(answered, renamed, fresh), answered)
+  // Another run, or anything about the spans that the rows show, is another review.
+  const others = [
+    payload('r2'),
+    payload('r1', [span('a', null, 'x', 'low')]),
+    payload('r1', [span('a', null, 'z', 'low'), span('h', null, 'y', 'high')]),
+    payload('r1', [span('a', null, 'x', 'medium'), span('h', null, 'y', 'high')]),
+    payload('r1', [span('a', 'k', 'x', 'low'), span('h', null, 'y', 'high')]),
+    payload('r1', [
+      span('a', null, 'x', 'low', { release: false, standing_release: false }),
+      span('h', null, 'y', 'high'),
+    ]),
+  ]
+  for (const other of others) {
+    assert.notEqual(reviewIdentity(other), reviewIdentity(payload()))
+    const next = rowsForReview(answered, other, fresh)
+    assert.equal(next.rows.a.decision, 'generalize')
+    if ('h' in next.rows) assert.equal(next.rows.h.decision, null)
+  }
+}
+
+// F9 (wiring): the modal sets rows from a payload only through rowsForReview, and
+// drops them only when it closes. ChatPane's copy modal gets its payload from state,
+// never one built in render.
+{
+  const read = (rel: string) => fs.readFileSync(new URL(rel, import.meta.url), 'utf8')
+  const modal = read('./PrivacyGuardianModal.tsx')
+  assert.equal(modal.match(/setAnswers\(/g)?.length, 3, 'the row setter, the close and the payload')
+  assert.ok(modal.includes('setAnswers(NO_ROWS)'))
+  assert.ok(modal.includes('rowsForReview(prev, payload, (tier) =>'))
+  assert.ok(
+    read('../chat/ChatPane.tsx').includes(
+      "payload={copyReview.phase === 'awaiting-consent' ? copyReview.payload : null}",
+    ),
+  )
 }
 
 console.log('reviewGroups: all assertions passed')

@@ -24,7 +24,7 @@
 // same hide ChatPane's copy modal gets. Released when the host shows nothing.
 //
 // Copy is placeholder (Chat-BRAND sets the wording in items.id=900).
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { acquireBlockingOverlay } from '../auth/blockingOverlay'
 import { PrivacyGuardianModal } from '../cloudChatAccess/PrivacyGuardianModal'
@@ -47,6 +47,14 @@ export function StepReviewHost({ personaId }: StepReviewHostProps) {
     return acquireBlockingOverlay()
   }, [visible])
 
+  // items.id=952: one payload object per review, not one per redraw.
+  const modalReview = current?.kind === 'modal' ? current.review : null
+  const context = modalReview ? contextLine(modalReview, t) : ''
+  const payload = useMemo(
+    () => (modalReview ? modalPayload(modalReview, context) : null),
+    [modalReview, context],
+  )
+
   if (!current) {
     if (!review.rememberFailed) return null
     return (
@@ -65,12 +73,11 @@ export function StepReviewHost({ personaId }: StepReviewHostProps) {
 
   if (current.kind === 'modal') {
     const { runId } = current
-    const context = contextLine(current.review, t)
     return (
       <PrivacyGuardianModal
         key={current.review.review_id}
         open
-        payload={modalPayload(current.review, context)}
+        payload={payload}
         onResolve={(decisions) => review.answer(runId, decisions)}
         // The scanning state this cancels never occurs here: the modal only opens once
         // the backend has the spans.

@@ -307,6 +307,15 @@ assert.equal(errorKeyOf('anything else'), 'step_review_unavailable')
   }
 }
 
+// -- items.id=952: the host hands the modal one payload per review ------------------
+{
+  const dir = path.dirname(fileURLToPath(import.meta.url))
+  const host = fs.readFileSync(path.join(dir, 'StepReviewHost.tsx'), 'utf8')
+  assert.match(host, /const payload = useMemo\(/)
+  assert.ok(host.includes('payload={payload}'))
+  assert.equal(host.includes('payload={modalPayload('), false)
+}
+
 console.log('stepReview.test.ts: all assertions passed')
 
 // -- OUT-1 (handoff 4 task 10): the review names its provider when it is known -------
