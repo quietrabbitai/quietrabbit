@@ -177,6 +177,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_008.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 9,
+        sql: include_str!("../../schema/keys_009.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -685,6 +690,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         prefix: "shared",
         version: 56,
         sql: include_str!("../../schema/shared_056.sql"),
+    },
+    SchemaFile {
+        prefix: "shared",
+        version: 57,
+        sql: include_str!("../../schema/shared_057.sql"),
     },
     SchemaFile {
         prefix: "tier3_cookies",
@@ -3023,15 +3033,15 @@ mod tests {
             .await
             .expect("shared migration chain must apply cleanly on a fresh db");
         assert_eq!(
-            applied, 56,
-            "expected all fifty-five shared schema versions to apply"
+            applied, 57,
+            "expected all fifty-six shared schema versions to apply"
         );
 
         let version: (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_version")
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 56);
+        assert_eq!(version.0, 57);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3627,8 +3637,8 @@ mod tests {
             .expect("drift-healing run must succeed");
 
         assert_eq!(
-            applied, 55,
-            "shared v2 through v56 should count as newly applied from a stale v1 database"
+            applied, 56,
+            "shared v2 through v57 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -4629,7 +4639,8 @@ mod tests {
         // import aliases).
         // items.id=1061: keys_008.sql added an eighth (user-added library models
         // and model speed).
-        assert_eq!(result.expect("migration must apply cleanly"), 8);
+        // items.id=1038: keys_009.sql added a ninth (sharing identity).
+        assert_eq!(result.expect("migration must apply cleanly"), 9);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -5039,7 +5050,7 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=56).collect::<Vec<i64>>());
+        assert_eq!(versions, (1..=57).collect::<Vec<i64>>());
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)
@@ -5055,7 +5066,7 @@ mod tests {
     #[tokio::test]
     async fn keys_006_applies_on_top_of_a_keys_005_database() {
         let mut conn = make_test_conn().await;
-        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 8);
+        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 9);
 
         // Back to the shape of version 5: versions 6, 7 and 8 undone.
         for table in [
@@ -5088,7 +5099,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 3);
+        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 4);
         for table in [
             "persona_registry",
             "user_provider_preference",
@@ -7469,8 +7480,8 @@ mod tests {
         let applied = run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
             .await
             .unwrap();
-        assert_eq!(applied, 2, "versions 7 and 8 were pending");
-        assert_eq!(get_applied_version(&mut conn).await, 8);
+        assert_eq!(applied, 3, "versions 7, 8 and 9 were pending");
+        assert_eq!(get_applied_version(&mut conn).await, 9);
         for table in KEYS_007_TABLES {
             assert!(table_exists(&mut conn, table).await, "{table}");
             assert_eq!(row_count(&mut conn, table).await, 0, "{table}");
@@ -7529,7 +7540,7 @@ mod tests {
         let applied = run_migrations(&mut verify, "keys", Some(TEST_KEY_HEX))
             .await
             .expect("the real version 7 applies after the failure");
-        assert_eq!(applied, 2, "the real 7, then 8");
+        assert_eq!(applied, 3, "the real 7, then 8 and 9");
         for table in KEYS_007_TABLES {
             assert!(table_exists(&mut verify, table).await, "{table}");
         }
@@ -7560,7 +7571,7 @@ mod tests {
             None => std::env::remove_var("QR_DATA_ROOT"),
         }
         let mut conn = opened.expect("the opener");
-        assert_eq!(get_applied_version(&mut conn).await, 8);
+        assert_eq!(get_applied_version(&mut conn).await, 9);
         for table in KEYS_007_TABLES {
             assert!(table_exists(&mut conn, table).await, "{table}");
         }
@@ -7643,7 +7654,14 @@ mod tests {
                 .unwrap();
         let mut out = Vec::new();
         for (name, kind, sql) in objects {
-            if KEYS_008_TABLES.iter().any(|t| name.contains(t)) {
+            // Later versions' tables are not version 7 content.
+            const KEYS_009_TABLES: [&str; 3] =
+                ["identity_key", "identity_contacts", "persona_share_keys"];
+            if KEYS_008_TABLES
+                .iter()
+                .chain(&KEYS_009_TABLES)
+                .any(|t| name.contains(t))
+            {
                 continue;
             }
             out.push(format!("{name} {sql:?}"));
@@ -7681,8 +7699,8 @@ mod tests {
         let applied = run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
             .await
             .unwrap();
-        assert_eq!(applied, 1, "only version 8 was pending");
-        assert_eq!(get_applied_version(&mut conn).await, 8);
+        assert_eq!(applied, 2, "versions 8 and 9 were pending");
+        assert_eq!(get_applied_version(&mut conn).await, 9);
         for table in KEYS_008_TABLES {
             assert!(table_exists(&mut conn, table).await, "{table}");
             assert_eq!(row_count(&mut conn, table).await, 0, "{table}");
@@ -7736,7 +7754,7 @@ mod tests {
         let applied = run_migrations(&mut verify, "keys", Some(TEST_KEY_HEX))
             .await
             .expect("the real version 8 applies after the failure");
-        assert_eq!(applied, 1);
+        assert_eq!(applied, 2);
         assert_eq!(keys_v7_content(&mut verify).await, before);
     }
 
