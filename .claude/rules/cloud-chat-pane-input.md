@@ -36,9 +36,11 @@ paths:
   or two invokes can arrive out of order.
 
 ### Composed text (items.id=1076)
-- `forward_pane_text`/`forward_popup_text` carry `key_input::TextInput` to
-  CEF's IME calls (`send_text`), held behind a pending paste like keys. No
-  frontend sends it yet (U3).
+- `forward_pane_text`/`forward_popup_text` carry `text_input::TextInput` to
+  CEF's IME calls (`key_input::send_text`), held behind a pending paste like
+  keys. No frontend sends it yet (U3).
+- text_input.rs compiles on every platform (the commands and `PaneCommand`
+  name it); key_input.rs is Linux-only and re-exports the two types.
 - Every send goes through `Compositions::admit`: Chromium takes an empty
   composition, or a cancel, with none live to mean "delete the selection".
   tests/cef_key_input.rs shows it.
