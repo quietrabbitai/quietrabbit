@@ -71,6 +71,7 @@ pub mod sqlcipher_guard;
 pub mod step_review_store;
 pub mod store_sweep;
 pub mod topic_store;
+pub mod untrusted_folder_io;
 pub mod user_local_model_store;
 pub mod user_provider_preference_store;
 pub mod view_cache_store;

@@ -1728,6 +1728,11 @@ mod tests {
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
         (
+            "persistence/untrusted_folder_io.rs::blocking",
+            "items.id=1038: file work on the user's chosen share folder, awaited by its caller. \
+             It opens no account store; the data root is opened only to compare locations.",
+        ),
+        (
             "conductor/web_search/approval.rs::spawn_detection",
             "items.id=939: web search detection. It reads the focus setting, the saved values \
              and the reply's model, and writes nothing: its card is memory-only. It holds no \

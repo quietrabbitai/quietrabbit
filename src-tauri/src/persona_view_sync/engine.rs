@@ -30,13 +30,12 @@
 //     needed a new table (this module's own settings_store.rs) -- a
 //     VIEW-ONLY recipient has no persona_id to key a settings row on.
 //
-// WHAT IS DUPLICATED, DELIBERATELY: the shared.db opener, content_hash, and
-// write_envelope_atomic below are small, close copies of persona_sync::
-// engine's own versions. Same reasoning every DB opener in this codebase
-// already gives for duplicating rather than sharing: a different, module-
-// specific error type on each side, zero real divergence risk in a ~10-line
-// pure/IO helper, not worth the cross-module error-type coupling that
-// importing them would otherwise force.
+// WHAT IS DUPLICATED, DELIBERATELY: the shared.db opener and content_hash
+// below are small, close copies of persona_sync::engine's own versions. Same
+// reasoning every DB opener in this codebase already gives for duplicating
+// rather than sharing: a different, module-specific error type on each side,
+// zero real divergence risk in a ~10-line pure helper. The folder is read and
+// written by persistence::untrusted_folder_io for both.
 //
 // TOMBSTONE REPRESENTATION: PersonaViewUpdatePayload below is its own wire
 // type (own schema_version track), not a retrofit onto persona_sync::engine's
@@ -70,6 +69,7 @@ use crate::auth::persona_sharing::{
 use crate::auth::registry::KeyRegistry;
 use crate::auth::sharing_keypair::{self, SharingKeypairError};
 use crate::persistence::entity_store::{self, Entity, EntityFilter, OwnerFilter, ParentFilter};
+use crate::persistence::untrusted_folder_io;
 use crate::persistence::view_cache_store::{self, ViewCacheStatus, ViewCacheStoreError};
 use crate::persona_sync::settings_store as owner_settings_store;
 use crate::persona_view_sync::settings_store::{self, PersonaViewShareSyncSettingsError};
@@ -99,6 +99,8 @@ pub enum PersonaViewSyncError {
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Folder(#[from] crate::persistence::untrusted_folder_io::ShareFolderError),
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("View cache error: {0}")]
@@ -155,23 +157,8 @@ impl PersonaViewUpdatePayload {
 }
 
 // ---------------------------------------------------------------------------
-// Path helpers
+// Helpers
 // ---------------------------------------------------------------------------
-// Same shape/location as persona_sync::engine's own sync_dir/sync_file_path
-// -- share_id is unique per row regardless of share_type (one
-// pending_persona_shares table for both grant types), so no collision risk
-// from sharing the path convention.
-
-fn sync_dir(folder_path: &str, share_id: &str) -> std::path::PathBuf {
-    std::path::Path::new(folder_path)
-        .join("quietrabbit")
-        .join("persona-shares")
-        .join(share_id)
-}
-
-fn sync_file_path(folder_path: &str, share_id: &str) -> std::path::PathBuf {
-    sync_dir(folder_path, share_id).join("update.qrshare")
-}
 
 fn hex_decode(context: &str, s: &str) -> Result<Vec<u8>, PersonaViewSyncError> {
     if !s.len().is_multiple_of(2) {
@@ -189,25 +176,6 @@ fn hex_decode(context: &str, s: &str) -> Result<Vec<u8>, PersonaViewSyncError> {
             })
         })
         .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Envelope file I/O
-// ---------------------------------------------------------------------------
-
-/// items.id=657 rider (items.id=640): the one shared atomic write, which
-/// also syncs the file before the rename and the folder after it.
-async fn write_envelope_atomic(
-    path: &std::path::Path,
-    bytes: &[u8],
-) -> Result<(), PersonaViewSyncError> {
-    crate::persistence::ingest_blob::write_file_atomic(path, bytes)
-        .await
-        .map_err(|e| match e {
-            crate::persistence::ingest_blob::IngestBlobError::Io(io) => io,
-            other => std::io::Error::other(other.to_string()),
-        })?;
-    Ok(())
 }
 
 /// Deterministic hash of a Content payload's real fields -- same shape and
@@ -588,8 +556,7 @@ async fn push_if_changed_view(
     let plaintext = serde_json::to_vec(&payload)?;
     let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &plaintext)?;
 
-    let path = sync_file_path(&settings.folder_path, share_id);
-    write_envelope_atomic(&path, &envelope).await?;
+    untrusted_folder_io::write_update(&settings.folder_path, share_id, envelope).await?;
 
     owner_settings_store::record_push_result(
         owner_user_id,
@@ -685,13 +652,10 @@ async fn pull_if_newer_view(
         }
     }
 
-    let path = sync_file_path(&settings.folder_path, share_id);
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(false);
-        }
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = untrusted_folder_io::read_update(&settings.folder_path, share_id).await?
+    else {
+        // Nobody has pushed anything yet -- not a failure.
+        return Ok(false);
     };
 
     let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &bytes)?;
@@ -818,6 +782,18 @@ mod tests {
     use crate::auth::sharing_keypair as sk;
     use crate::persistence::{entity_store, persona_store, personal_store};
     use crate::test_support::ENV_MUTEX;
+
+    /// Where persistence::untrusted_folder_io puts an update; for the tests.
+    fn sync_dir(folder_path: &str, share_id: &str) -> std::path::PathBuf {
+        std::path::Path::new(folder_path)
+            .join("quietrabbit")
+            .join("persona-shares")
+            .join(share_id)
+    }
+
+    fn sync_file_path(folder_path: &str, share_id: &str) -> std::path::PathBuf {
+        sync_dir(folder_path, share_id).join("update.qrshare")
+    }
 
     struct TestEnv {
         _tempdir: tempfile::TempDir,

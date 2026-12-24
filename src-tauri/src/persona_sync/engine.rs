@@ -33,10 +33,10 @@
 // filename per share, overwritten each push (same "newer" contract as
 // group.db, via an emitted_at field inside the decrypted payload rather
 // than filesystem mtimes -- not reliable across heterogeneous NAS/cloud
-// clients). Written via a temp-file-then-rename, a small, deliberate
-// improvement over group_sync::engine's own accepted no-atomicity gap: this
-// format has no page-level integrity mechanism of its own the way a
-// SQLCipher file does, so a concurrent reader mid-write matters more here.
+// clients). Written and read only through persistence::untrusted_folder_io
+// (items.id=1038): other programs can write the folder. It stages into a
+// temp file and renames, because this format has no page-level integrity
+// mechanism of its own the way a SQLCipher file does.
 //
 // RECONCILIATION MODEL: reuses decisions.id=502's existing provenance
 // framework (source_registry_store::refresh_verdict_conn /
@@ -108,6 +108,7 @@ use crate::persistence::entity_store::{
 };
 use crate::persistence::personal_store::{self, PersonalStoreError};
 use crate::persistence::source_registry_store::{self, RefreshVerdict};
+use crate::persistence::untrusted_folder_io;
 use crate::persona_sync::settings_store::{self, PersonaShareSyncSettingsError};
 
 /// Versions PersonaSyncUpdatePayload's wire shape. Deliberately a distinct
@@ -142,6 +143,8 @@ pub enum PersonaSyncError {
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Folder(#[from] crate::persistence::untrusted_folder_io::ShareFolderError),
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("Personal store error: {0}")]
@@ -187,39 +190,6 @@ struct PersonaSyncUpdatePayload {
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
-
-fn sync_dir(folder_path: &str, share_id: &str) -> std::path::PathBuf {
-    std::path::Path::new(folder_path)
-        .join("quietrabbit")
-        .join("persona-shares")
-        .join(share_id)
-}
-
-fn sync_file_path(folder_path: &str, share_id: &str) -> std::path::PathBuf {
-    sync_dir(folder_path, share_id).join("update.qrshare")
-}
-
-// ---------------------------------------------------------------------------
-// Envelope file I/O
-// ---------------------------------------------------------------------------
-
-/// Write `bytes` to `path` via a temp-file-then-rename, creating parent
-/// directories as needed. See this module's own header (DELIVERY FORMAT) on
-/// why this format gets atomicity group_sync::engine's own artifacts don't.
-/// items.id=657 rider (items.id=640): the one shared atomic write, which
-/// also syncs the file before the rename and the folder after it.
-async fn write_envelope_atomic(
-    path: &std::path::Path,
-    bytes: &[u8],
-) -> Result<(), PersonaSyncError> {
-    crate::persistence::ingest_blob::write_file_atomic(path, bytes)
-        .await
-        .map_err(|e| match e {
-            crate::persistence::ingest_blob::IngestBlobError::Io(io) => io,
-            other => std::io::Error::other(other.to_string()),
-        })?;
-    Ok(())
-}
 
 /// Deterministic hash of the content that would be pushed, over the same
 /// three fields the payload itself carries but excluding emitted_at (which
@@ -636,8 +606,7 @@ async fn push_if_changed(
     let plaintext = serde_json::to_vec(&payload)?;
     let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &plaintext)?;
 
-    let path = sync_file_path(&settings.folder_path, share_id);
-    write_envelope_atomic(&path, &envelope).await?;
+    untrusted_folder_io::write_update(&settings.folder_path, share_id, envelope).await?;
 
     settings_store::record_push_result(
         owner_user_id,
@@ -722,14 +691,10 @@ async fn pull_if_newer(
         return Ok(false);
     };
 
-    let path = sync_file_path(&settings.folder_path, share_id);
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Nobody has pushed anything yet -- not a failure.
-            return Ok(false);
-        }
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = untrusted_folder_io::read_update(&settings.folder_path, share_id).await?
+    else {
+        // Nobody has pushed anything yet -- not a failure.
+        return Ok(false);
     };
 
     let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &bytes)?;
@@ -1357,6 +1322,18 @@ mod tests {
     use crate::auth::sharing_keypair as sk;
     use crate::persistence::persona_store;
     use crate::test_support::ENV_MUTEX;
+
+    /// Where persistence::untrusted_folder_io puts an update; for the tests.
+    fn sync_dir(folder_path: &str, share_id: &str) -> std::path::PathBuf {
+        std::path::Path::new(folder_path)
+            .join("quietrabbit")
+            .join("persona-shares")
+            .join(share_id)
+    }
+
+    fn sync_file_path(folder_path: &str, share_id: &str) -> std::path::PathBuf {
+        sync_dir(folder_path, share_id).join("update.qrshare")
+    }
 
     struct TestEnv {
         _tempdir: tempfile::TempDir,
@@ -4060,5 +4037,73 @@ mod tests {
                 .unwrap();
         assert_eq!(source.status, "active");
         assert_eq!(pair.active("phone").await, None);
+    }
+
+    /// items.id=1038: an update the recipient would refuse is never written,
+    /// and no hash is recorded for it, so a smaller one is sent later.
+    #[tokio::test]
+    async fn an_over_cap_push_writes_nothing_and_records_no_hash() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x73).await;
+        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0x74).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::Synced,
+        )
+        .await
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        settings_store::set_persona_share_sync_folder(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+            settings_store::SyncRole::Owner,
+            folder.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        save_general(
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            "note",
+            &"x".repeat(untrusted_folder_io::MAX_SHARE_FILE_BYTES),
+        )
+        .await;
+
+        let result = push_if_changed(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &share_id,
+            &recipient_id,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(PersonaSyncError::Folder(
+                untrusted_folder_io::ShareFolderError::TooLargeToSend
+            ))
+        ));
+        assert!(!sync_file_path(folder.path().to_str().unwrap(), &share_id).exists());
+        let settings = settings_store::get_persona_share_sync_settings(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.last_content_hash, None);
     }
 }
