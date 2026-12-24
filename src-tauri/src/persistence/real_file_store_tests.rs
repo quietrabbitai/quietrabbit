@@ -470,3 +470,52 @@ async fn a_web_search_row_never_exists_without_its_text() {
     );
     assert!(!on_disk_in_clear("synthetic bakery hours"));
 }
+
+// update_entity writes the change and then flips pristine to user_modified, inside
+// a SAVEPOINT that only the public function has.
+#[tokio::test]
+async fn an_update_that_cannot_mark_the_record_edited_changes_nothing() {
+    let _root = DataRoot::new().await;
+    let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
+        .await
+        .unwrap();
+    let id = import_record(
+        USER,
+        PERSONA,
+        KEY,
+        &source,
+        "recipe",
+        "Imported Loaf",
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    exec(
+        "CREATE TRIGGER t214 BEFORE UPDATE OF modification_state ON entities
+         BEGIN SELECT RAISE(ABORT, 't214'); END",
+    )
+    .await;
+    let update = EntityUpdate {
+        display_name: Some("My Loaf".to_owned()),
+        ..Default::default()
+    };
+
+    let failed = update_entity(USER, PERSONA, KEY, &id, &update)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(failed.contains("t214"), "{failed}");
+    let kept = get_entity(USER, PERSONA, KEY, &id).await.unwrap().unwrap();
+    assert_eq!(kept.display_name, "Imported Loaf");
+    assert_eq!(kept.modification_state, "pristine");
+
+    exec("DROP TRIGGER t214").await;
+    update_entity(USER, PERSONA, KEY, &id, &update)
+        .await
+        .unwrap();
+    let edited = get_entity(USER, PERSONA, KEY, &id).await.unwrap().unwrap();
+    assert_eq!(edited.display_name, "My Loaf");
+    assert_eq!(edited.modification_state, "user_modified");
+}
