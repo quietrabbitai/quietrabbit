@@ -1,0 +1,732 @@
+// Tests of the high-risk details check (items.id=972). The pass marks are in
+// .claude/rules/high-risk-details.md and were committed before the code. Every
+// value here is invented or a published test number.
+
+use super::*;
+
+/// A small seeded generator, so a failure repeats.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    fn digits(&mut self, n: usize) -> String {
+        (0..n)
+            .map(|_| char::from(b'0' + self.next(10) as u8))
+            .collect()
+    }
+    fn pick<'a>(&mut self, list: &[&'a str]) -> &'a str {
+        list[self.next(list.len() as u64) as usize]
+    }
+}
+
+const CARDS: [&str; 15] = [
+    "4111111111111111",
+    "4012888888881881",
+    "4222222222222",
+    "5555555555554444",
+    "5105105105105100",
+    "2223003122003222",
+    "378282246310005",
+    "371449635398431",
+    "6011111111111117",
+    "6011000990139424",
+    "30569309025904",
+    "38520000023237",
+    "3530111333300000",
+    "3566002020360505",
+    "6200000000000005",
+];
+
+const IBANS: [&str; 10] = [
+    "GB82WEST12345698765432",
+    "DE89370400440532013000",
+    "FR1420041010050500013M02606",
+    "NL91ABNA0417164300",
+    "ES9121000418450200051332",
+    "IT60X0542811101000000123456",
+    "BE68539007547034",
+    "CH9300762011623852957",
+    "AT611904300234573201",
+    "SE4550000000058398257466",
+];
+
+fn grouped(value: &str, sizes: &[usize], sep: &str) -> String {
+    let mut parts = Vec::new();
+    let mut rest = value;
+    let mut i = 0;
+    while !rest.is_empty() {
+        let n = sizes[i.min(sizes.len() - 1)].min(rest.len());
+        parts.push(&rest[..n]);
+        rest = &rest[n..];
+        i += 1;
+    }
+    parts.join(sep)
+}
+
+fn card_forms() -> Vec<String> {
+    let mut out = Vec::new();
+    for c in CARDS {
+        let sizes: &[usize] = match c.len() {
+            15 => &[4, 6, 5],
+            14 => &[4, 6, 4],
+            _ => &[4],
+        };
+        out.push(c.to_owned());
+        out.push(grouped(c, sizes, " "));
+        out.push(grouped(c, sizes, "-"));
+        out.push(grouped(c, sizes, "\n"));
+    }
+    out
+}
+
+fn phrase(rng: &mut Rng, bytes: usize) -> String {
+    let entropy: Vec<u8> = (0..bytes).map(|_| rng.next(256) as u8).collect();
+    bip39::Mnemonic::from_entropy(&entropy).unwrap().to_string()
+}
+
+/// Positive sentences for one kind: at least 20.
+fn positives(kind: Kind, rng: &mut Rng) -> Vec<String> {
+    let mut out = Vec::new();
+    match kind {
+        Kind::CardNumber => {
+            for (i, c) in card_forms().into_iter().enumerate() {
+                out.push(match i % 4 {
+                    0 => format!("Please charge {c} for the balance."),
+                    1 => format!("My card is {c}, expiry 12/29."),
+                    2 => format!("The payment went to the card {c}."),
+                    _ => format!("Card:\n{c}\nThank you."),
+                });
+            }
+        }
+        Kind::Iban => {
+            for i in IBANS {
+                out.push(format!("Please pay into {i} by Friday."));
+                out.push(format!("IBAN {}.", grouped(i, &[4], " ")));
+                out.push(format!("Transfer to:\n{}\nthanks.", grouped(i, &[4], "-")));
+            }
+        }
+        Kind::BankAccount => {
+            for _ in 0..6 {
+                let n = rng.digits(8);
+                out.push(format!("My bank account number is {n}."));
+                out.push(format!("Bank account: {n}"));
+                out.push(format!("Account number: {n}\nSort code: 00-11-22"));
+                out.push(format!(
+                    "Please quote {n}, which is my bank account, on the form."
+                ));
+            }
+        }
+        Kind::Passport => {
+            for _ in 0..6 {
+                let n = rng.digits(9);
+                out.push(format!("My passport number is {n}."));
+                out.push(format!("Passport no. X{}", rng.digits(7)));
+                out.push(format!("Passport:\n{n}"));
+                out.push(format!("I enclose a copy; {n} is my passport number."));
+            }
+        }
+        Kind::DriversLicence => {
+            for _ in 0..5 {
+                out.push(format!("My driver's licence number is D{}.", rng.digits(7)));
+                out.push(format!("Driving licence: MORGA {} SM9IJ", rng.digits(6)));
+                out.push(format!("Drivers license #{}", rng.digits(9)));
+                out.push(format!(
+                    "Driver\u{2019}s license: {}-{}",
+                    rng.digits(4),
+                    rng.digits(5)
+                ));
+                out.push(format!("DL number {}", rng.digits(8)));
+            }
+        }
+        Kind::NationalId => {
+            for _ in 0..5 {
+                out.push(format!("National ID: {}", rng.digits(10)));
+                out.push(format!("My identity card number is C{}.", rng.digits(8)));
+                out.push(format!("ID card no. {}", rng.digits(9)));
+                out.push(format!(
+                    "The national identity card {} was checked.",
+                    rng.digits(12)
+                ));
+            }
+        }
+        Kind::NationalIdentityNumber => {
+            for _ in 0..7 {
+                let a = 100 + rng.next(500);
+                let ssn = format!("{a}-{:02}-{:04}", 1 + rng.next(99), 1 + rng.next(9999));
+                out.push(format!("For the tax form I give {ssn} below."));
+                out.push(format!("Social security number: {}", rng.digits(9)));
+                out.push(format!(
+                    "National Insurance AB {} {} {} C applies.",
+                    rng.digits(2),
+                    rng.digits(2),
+                    rng.digits(2)
+                ));
+            }
+        }
+        Kind::VisaNumber => {
+            for _ in 0..7 {
+                out.push(format!("Visa number: {}", rng.digits(8)));
+                out.push(format!("My visa no. is V{}.", rng.digits(7)));
+                out.push(format!(
+                    "The visa grant number {} is attached.",
+                    rng.digits(13)
+                ));
+            }
+        }
+        Kind::Password => {
+            for i in 0..5 {
+                out.push(format!("The password is Tulip{}x!", rng.digits(3)));
+                out.push(format!("Password: sunflower{i}"));
+                out.push(format!(
+                    "Wi-Fi password for the cabin is Lake{}.",
+                    rng.digits(2)
+                ));
+                out.push(format!("passcode = q{}", rng.digits(5)));
+                out.push(format!("Password:\n  Marmalade{}", rng.digits(2)));
+            }
+        }
+        Kind::Pin => {
+            for _ in 0..5 {
+                let p = rng.digits(4);
+                out.push(format!("The PIN is {p}."));
+                out.push(format!("PIN: {p}"));
+                out.push(format!("Your PIN {p} opens the box."));
+                out.push(format!("pin number = {}", rng.digits(6)));
+                out.push(format!("PIN code: {p}"));
+            }
+        }
+        Kind::ApiKey => {
+            for _ in 0..4 {
+                let tail = format!("a1B2{}c3D4e5F6g7H8{}", rng.digits(8), rng.digits(20));
+                out.push(format!("Use sk-{} for the script.", &tail[..30]));
+                out.push(format!("token ghp_{} expires soon", &tail[..36]));
+                out.push(format!("AKIA{}ABCDEFGH", rng.digits(8)));
+                out.push(format!("API key: {}", &tail[..24]));
+                out.push(format!("-----BEGIN RSA PRIVATE KEY-----\nMIIB{tail}"));
+                out.push(format!("client secret = {}", &tail[4..28]));
+            }
+        }
+        Kind::RecoveryPhrase => {
+            for _ in 0..7 {
+                out.push(format!("Keep this: {}.", phrase(rng, 16)));
+                let numbered: Vec<String> = phrase(rng, 32)
+                    .split(' ')
+                    .enumerate()
+                    .map(|(i, w)| format!("{}. {w}", i + 1))
+                    .collect();
+                out.push(format!(
+                    "My words:\n{}\nDo not lose them.",
+                    numbered.join("\n")
+                ));
+                // Not checksum-valid on purpose is allowed beside a label.
+                out.push(format!("Recovery phrase: {}", ["abandon"; 12].join(" ")));
+            }
+        }
+        Kind::SecurityCode => {
+            for _ in 0..5 {
+                out.push(format!("The CVV is {}.", rng.digits(3)));
+                out.push(format!("CVC: {}", rng.digits(3)));
+                out.push(format!("Card security code {}", rng.digits(4)));
+                out.push(format!("For card verification use {}.", rng.digits(3)));
+                out.push(format!("cvv2 = {}", rng.digits(3)));
+            }
+        }
+    }
+    out
+}
+
+/// One ordinary number with the words people write around it. None is high-risk.
+fn ordinary(rng: &mut Rng) -> String {
+    let d = |rng: &mut Rng, n| rng.digits(n);
+    match rng.next(22) {
+        0 => format!("Phone me on 0{} {}.", d(rng, 4), d(rng, 6)),
+        1 => format!("Or +44 {} {} {}.", d(rng, 4), d(rng, 3), d(rng, 3)),
+        2 => format!("We met on {}/0{}/2031.", 10 + rng.next(18), 1 + rng.next(9)),
+        3 => format!(
+            "The deadline is 2031-0{}-1{}.",
+            1 + rng.next(9),
+            rng.next(9)
+        ),
+        4 => format!("Order number: {}", d(rng, 16)),
+        5 => format!("Your tracking number is 4{}.", d(rng, 15)),
+        6 => format!("Invoice no. 5{} is attached.", d(rng, 15)),
+        7 => format!("Serial number {}", d(rng, 16)),
+        8 => format!("IMEI: 35{}", d(rng, 13)),
+        9 => format!(
+            "ISBN 978-{}-{}-{}-{}",
+            d(rng, 1),
+            d(rng, 5),
+            d(rng, 3),
+            d(rng, 1)
+        ),
+        10 => format!("Send it to 12 Elm Road, {} {}.", d(rng, 5), "Springfield"),
+        11 => format!(
+            "The total came to £{},{}.{}.",
+            d(rng, 1),
+            d(rng, 3),
+            d(rng, 2)
+        ),
+        12 => format!("Your customer account number is {}.", d(rng, 8)),
+        13 => format!("Reference {} in any reply.", d(rng, 10)),
+        14 => format!("The door security code is {}.", d(rng, 4)),
+        15 => "Reset your password at the front desk, the password is not required.".to_owned(),
+        16 => format!("The software licence key is {}-{}.", d(rng, 5), d(rng, 5)),
+        17 => format!("My student ID is {}.", d(rng, 8)),
+        18 => format!("Pin code {}, near the market.", d(rng, 6)),
+        19 => "Please bring your passport. We open at 9 and close at 17 on weekdays.".to_owned(),
+        20 => format!("We pay by Visa, and the meter reads {}.", d(rng, 6)),
+        _ => format!("Pin the notice to board {} by the lift.", d(rng, 1)),
+    }
+}
+
+const PROSE: [&str; 8] = [
+    "Dear Sam, thank you for your letter of last week.",
+    "I am writing about the repair we discussed.",
+    "The garden has done well and the children are fine.",
+    "Please let me know what you think when you can.",
+    "Our meeting was moved to the small room upstairs.",
+    "I have looked at the figures and they seem right.",
+    "We hope to see you in the spring.",
+    "Yours sincerely, Alex",
+];
+
+fn letter(rng: &mut Rng, planted: Option<&str>) -> String {
+    let mut out = String::new();
+    for i in 0..8 {
+        out.push_str(rng.pick(&PROSE));
+        out.push(if rng.next(3) == 0 { '\n' } else { ' ' });
+        out.push_str(&ordinary(rng));
+        out.push_str("\n\n");
+        if let (4, Some(p)) = (i, planted) {
+            out.push_str(p);
+            out.push_str("\n\n");
+        }
+    }
+    out
+}
+
+#[test]
+fn the_kinds_file_parses_and_names_every_kind() {
+    let words = parse_words(BUNDLED).unwrap();
+    for kind in Kind::ALL {
+        assert!(words.file.kinds.contains_key(kind.id()), "{}", kind.id());
+    }
+    assert!(parse_words("{}").is_err());
+}
+
+#[test]
+fn every_planted_detail_is_found_in_an_ordinary_letter() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut missed = Vec::new();
+    for kind in Kind::ALL {
+        let list = positives(kind, &mut rng);
+        assert!(list.len() >= 20, "{}: {}", kind.id(), list.len());
+        for sentence in list {
+            let text = letter(&mut rng, Some(&sentence));
+            if check_document(&text).count(kind) == 0 {
+                missed.push(format!("{}: {sentence:?}", kind.id()));
+            }
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "{} missed:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+}
+
+#[test]
+fn ordinary_letters_raise_nothing() {
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    let mut hits = Vec::new();
+    for _ in 0..1000 {
+        let text = letter(&mut rng, None);
+        let found = check_document(&text);
+        if !found.is_empty() {
+            hits.push(format!("{found:?}\n{text}"));
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "{} letters flagged, first:\n{}",
+        hits.len(),
+        hits[0]
+    );
+}
+
+#[test]
+fn every_positive_fact_is_found() {
+    let mut rng = Rng(77);
+    for kind in Kind::ALL {
+        let label = match kind {
+            Kind::CardNumber => "card_number",
+            Kind::BankAccount => "bank account number",
+            Kind::Iban => "savings",
+            Kind::Passport => "Passport number",
+            Kind::DriversLicence => "driving_licence",
+            Kind::NationalId => "national ID",
+            Kind::NationalIdentityNumber => "social security number",
+            Kind::VisaNumber => "visa number",
+            Kind::Password => "email password",
+            Kind::Pin => "bank PIN",
+            Kind::ApiKey => "api_key",
+            Kind::RecoveryPhrase => "recovery phrase",
+            Kind::SecurityCode => "CVV",
+        };
+        for i in 0..24 {
+            let value = match kind {
+                Kind::CardNumber => card_forms()[i * 2].clone(),
+                Kind::Iban => grouped(IBANS[i % 10], &[4], if i < 10 { " " } else { "" }),
+                Kind::Password => format!("horse {} staple", rng.digits(i % 3)),
+                Kind::Pin => rng.digits(4 + i % 3),
+                Kind::ApiKey => format!("zz{}", rng.digits(14)),
+                Kind::RecoveryPhrase => phrase(&mut rng, 16 + 16 * (i % 2)),
+                Kind::SecurityCode => rng.digits(3 + i % 2),
+                _ => format!("{}{}", ["", "X", "AB "][i % 3], rng.digits(8)),
+            };
+            assert!(
+                check_fact(label, &value).count(kind) > 0,
+                "{label:?} {value:?}"
+            );
+        }
+    }
+    // Shapes are found whatever the label says.
+    for card in card_forms() {
+        assert!(
+            check_fact("note", &card).count(Kind::CardNumber) > 0,
+            "{card:?}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_facts_raise_nothing() {
+    let mut rng = Rng(4242);
+    let mut hits = Vec::new();
+    let mut checked = 0;
+    for _ in 0..40 {
+        let d = |rng: &mut Rng, n| rng.digits(n);
+        let facts = [
+            ("phone number", format!("0{}", d(&mut rng, 10))),
+            (
+                "mobile",
+                format!(
+                    "+1 {} {} {}",
+                    d(&mut rng, 3),
+                    d(&mut rng, 3),
+                    d(&mut rng, 4)
+                ),
+            ),
+            (
+                "date of birth",
+                format!("19{}-0{}-1{}", d(&mut rng, 2), 1 + rng.next(9), rng.next(9)),
+            ),
+            ("postcode", d(&mut rng, 5)),
+            ("pin code", d(&mut rng, 6)),
+            ("order number", d(&mut rng, 16)),
+            ("tracking number", format!("1Z{}", d(&mut rng, 16))),
+            ("serial_number", format!("4{}", d(&mut rng, 15))),
+            ("IMEI", format!("35{}", d(&mut rng, 13))),
+            ("isbn", format!("978{}", d(&mut rng, 10))),
+            ("ip_range", format!("192.168.{}.0/24", d(&mut rng, 1))),
+            (
+                "MAC address",
+                format!(
+                    "00:1A:2B:{}:{}:{}",
+                    d(&mut rng, 2),
+                    d(&mut rng, 2),
+                    d(&mut rng, 2)
+                ),
+            ),
+            ("price", format!("£{}.{}", d(&mut rng, 4), d(&mut rng, 2))),
+            (
+                "software licence key",
+                format!("{}-{}", d(&mut rng, 5), d(&mut rng, 5)),
+            ),
+            ("student ID", d(&mut rng, 8)),
+            ("security code", d(&mut rng, 4)),
+            (
+                "passport expiry date",
+                format!("2031-0{}-12", 1 + rng.next(9)),
+            ),
+            ("passport country", "Ireland".to_owned()),
+            ("password manager", "Bitwarden".to_owned()),
+            ("bank name", "Northern Mutual".to_owned()),
+            ("visa type", "work".to_owned()),
+            ("employer", "Acme Holdings".to_owned()),
+            (
+                "known_issues",
+                format!(
+                    "Fan noisy after update {}.{}",
+                    d(&mut rng, 2),
+                    d(&mut rng, 1)
+                ),
+            ),
+            (
+                "warranty_contact",
+                format!("help@example.com, {}", d(&mut rng, 9)),
+            ),
+        ];
+        for (label, value) in facts {
+            checked += 1;
+            let found = check_fact(label, &value);
+            if !found.is_empty() {
+                hits.push(format!("{label}: {value} -> {found:?}"));
+            }
+        }
+    }
+    assert!(checked >= 500);
+    assert!(
+        hits.is_empty(),
+        "{} flagged:\n{}",
+        hits.len(),
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn few_random_digit_strings_pass_for_a_card() {
+    let mut rng = Rng(31337);
+    let cards = (0..10_000)
+        .filter(|_| {
+            let n = 9 + rng.next(11) as usize;
+            check_fact("note", &rng.digits(n)).count(Kind::CardNumber) > 0
+        })
+        .count();
+    let sixteen = (0..10_000)
+        .filter(|_| check_fact("note", &rng.digits(16)).count(Kind::CardNumber) > 0)
+        .count();
+    println!("random 9 to 19 digits: {cards}/10000; random 16 digits: {sixteen}/10000");
+    assert!(cards <= 300, "{cards}");
+}
+
+#[test]
+fn a_card_needs_luhn_brand_and_length() {
+    let card = |v: &str| check_document(v).count(Kind::CardNumber);
+    assert_eq!(card("4111111111111111"), 1);
+    assert_eq!(card("4111111111111112"), 0, "Luhn");
+    // Luhn-valid, no brand starts with 9.
+    assert_eq!(card("9111111111111110"), 0, "brand");
+    // Luhn-valid, begins like Visa, but Visa has no 15-digit number.
+    assert_eq!(card("411111111111116"), 0, "length");
+    assert_eq!(card("x4111111111111111"), 0, "part of a longer word");
+    assert_eq!(card("+4111111111111111"), 0, "a phone number");
+    assert_eq!(card("1.4111111111111111"), 0, "a decimal");
+    assert_eq!(card("4111 1111\n\n1111 1111"), 0, "a blank line");
+}
+
+#[test]
+fn a_named_value_must_be_close_to_its_name() {
+    let near = "My passport number is 123456789.";
+    let far = "My passport is in the drawer of the old desk in the hall, 123456789.";
+    let next_sentence = "I found my passport. 123456789 people agree.";
+    let next_paragraph = "Passport\n\n123456789";
+    assert_eq!(check_document(near).count(Kind::Passport), 1);
+    assert_eq!(check_document(far).count(Kind::Passport), 0);
+    assert_eq!(check_document(next_sentence).count(Kind::Passport), 0);
+    assert_eq!(check_document(next_paragraph).count(Kind::Passport), 0);
+}
+
+#[test]
+fn a_bare_security_code_is_nothing() {
+    for text in ["security code 4821", "The security code is 482."] {
+        assert!(check_document(text).is_empty(), "{text}");
+    }
+    assert!(check_fact("security code", "4821").is_empty());
+    assert_eq!(
+        check_fact("card security code", "482").count(Kind::SecurityCode),
+        1
+    );
+}
+
+#[test]
+fn an_account_number_needs_bank_words_in_a_document() {
+    assert!(check_document("Account number: 12345678").is_empty());
+    assert_eq!(
+        check_document("Account number: 12345678, sort code 00-11-22").count(Kind::BankAccount),
+        1
+    );
+}
+
+#[test]
+fn a_number_to_ring_and_a_year_are_not_identity_numbers() {
+    for text in [
+        "Passport office: 0300 222 0000.",
+        "For passport queries call 03002220000.",
+        "Social security office, phone 0300 200 3500.",
+        "Password: see the email.",
+    ] {
+        assert!(check_document(text).is_empty(), "{text}");
+    }
+    assert!(check_fact("id card", "lost in 2031").is_empty());
+    assert_eq!(
+        check_document("sort code 00-11-22 account 12345678").count(Kind::BankAccount),
+        1
+    );
+}
+
+#[test]
+fn details_are_counted_once_each() {
+    let text = "SSN: 123-45-6789 and card number 4111 1111 1111 1111, then 5555555555554444.";
+    let found = check_document(text);
+    assert_eq!(found.count(Kind::NationalIdentityNumber), 1);
+    assert_eq!(found.count(Kind::CardNumber), 2);
+    assert_eq!(found.count(Kind::Passport), 0);
+}
+
+#[test]
+fn a_phrase_needs_its_checksum_or_a_label() {
+    let mut rng = Rng(5);
+    // The app's own phrase comes from the same generator (auth::data_key).
+    let own = phrase(&mut rng, 32);
+    assert_eq!(check_document(&own).count(Kind::RecoveryPhrase), 1);
+    assert_eq!(
+        check_document(&own.to_uppercase()).count(Kind::RecoveryPhrase),
+        1
+    );
+    let unchecked = ["abandon"; 24].join(" ");
+    assert!(check_document(&unchecked).is_empty());
+    assert_eq!(
+        check_document(&format!("seed: {unchecked}")).count(Kind::RecoveryPhrase),
+        1
+    );
+    assert!(check_document(&["abandon"; 11].join(" ")).is_empty());
+}
+
+#[test]
+fn the_checksum_agrees_with_the_bip39_crate() {
+    let mut rng = Rng(11);
+    let words = bip39::Language::English.word_list();
+    for size in [12, 15, 18, 21, 24] {
+        let mut valid = 0;
+        for _ in 0..600 {
+            let ix: Vec<u16> = (0..size).map(|_| rng.next(2048) as u16).collect();
+            let text: Vec<&str> = ix.iter().map(|&i| words[usize::from(i)]).collect();
+            let theirs = bip39::Mnemonic::parse(text.join(" ")).is_ok();
+            assert_eq!(bip39_checksum(&ix), theirs, "{size}");
+            valid += usize::from(theirs);
+        }
+        if size == 12 {
+            assert!(valid > 0, "the sample holds some valid phrases");
+        }
+    }
+}
+
+#[test]
+fn every_route_answers_for_every_class() {
+    use Route::*;
+    use Treatment::*;
+    for kind in Kind::ALL {
+        let want: [Treatment; 5] = match kind.class() {
+            Class::HighRisk => [
+                HeldBack,
+                HeldBack,
+                AskPassword,
+                LeftOutUnlessTicked,
+                SaveLabelled,
+            ],
+            Class::Secret => [
+                HeldBack,
+                HeldBack,
+                AskPassword,
+                LeftOutUnlessTicked,
+                NotSaved,
+            ],
+            Class::SecurityCode => [HeldBack, HeldBack, AskPassword, NeverIncluded, NotSaved],
+        };
+        let got = [
+            Online,
+            ShareOrPersona,
+            DocumentExport,
+            MovingDayFile,
+            Saving,
+        ]
+        .map(|r| treatment(kind, r));
+        assert_eq!(got, want, "{}", kind.id());
+        assert_eq!(kind.may_be_denied(), kind != Kind::RecoveryPhrase);
+        assert_eq!(Kind::ALL[kind as usize], kind);
+    }
+    let mixed = check_document("Card 4111111111111111. PIN: 4821.");
+    assert_eq!(
+        mixed.treatment(Saving),
+        Some(NotSaved),
+        "the strictest wins"
+    );
+    assert_eq!(mixed.treatment(Online), Some(HeldBack));
+    assert_eq!(Findings::default().treatment(Online), None);
+}
+
+#[test]
+fn the_result_shows_no_value() {
+    let found = check_document("Card 4111111111111111, password: Zebra-4471-moon.");
+    assert_eq!(found.count(Kind::Password), 1);
+    let shown = format!("{found:?}");
+    assert!(
+        !shown.contains("4111") && !shown.contains("Zebra"),
+        "{shown}"
+    );
+    let source = include_str!("high_risk.rs");
+    for forbidden in ["log::", "println!", "eprintln!", "dbg!("] {
+        assert!(!source.contains(forbidden), "{forbidden}");
+    }
+}
+
+#[test]
+fn j8_import_sensitivity() {
+    use Sensitivity as S;
+    for (hint, label, want) in [
+        (None, "city", S::Personal),
+        (Some("nonsense"), "city", S::Personal),
+        (Some("general"), "city", S::General),
+        (Some("general"), "health_condition", S::Medical),
+        (None, "annual_income", S::Financial),
+        (Some("financial"), "health_condition", S::Financial),
+        (Some("medical"), "city", S::Medical),
+    ] {
+        assert_eq!(import_sensitivity(hint, label), want, "{hint:?} {label}");
+    }
+}
+
+/// Texts built to make a rule look far: each must finish in time that grows with
+/// the length. The bound is loose; a quadratic walk of 1 MB takes hours.
+#[test]
+fn a_megabyte_of_hostile_text_is_read_quickly() {
+    const MB: usize = 1 << 20;
+    let fill = |unit: &str| unit.repeat(MB / unit.len());
+    let mut rng = Rng(9);
+    let mut letters = String::new();
+    while letters.len() < MB {
+        letters.push_str(&letter(&mut rng, None));
+    }
+    let cases = [
+        ("letters", letters),
+        ("one word", fill("7")),
+        ("one digit per word", fill("4 ")),
+        ("card groups", fill("4111 ")),
+        ("spaces", format!("pin{}1", fill(" "))),
+        ("list words", fill("abandon ")),
+        (
+            "naming words",
+            fill("passport pin password cvv account number "),
+        ),
+        ("apostrophes", fill("driver\u{2019}s ")),
+        ("iban heads", fill("GB82 ")),
+        ("names with no space", fill("password:")),
+        ("pins with no space", fill("pin=")),
+        ("keys with no space", fill("sk-")),
+        ("one long value", format!("password: {}", fill("a"))),
+    ];
+    for (name, text) in cases {
+        let start = std::time::Instant::now();
+        let found = check_document(&text);
+        let took = start.elapsed();
+        println!("{name}: {} bytes in {took:?}, {found:?}", text.len());
+        assert!(took.as_secs() < 30, "{name}: {took:?}");
+    }
+}

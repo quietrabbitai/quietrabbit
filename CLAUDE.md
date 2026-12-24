@@ -121,6 +121,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [nightly-quality](.claude/rules/nightly-quality.md) — Nightly quality pass: run conditions, limits, local judge, stored scores, no routing
 - [instruction-pieces](.claude/rules/instruction-pieces.md) — Instruction pieces of a local chat: the pick, paste rule, shipped texts, record, measurement
 - [library-models](.claude/rules/library-models.md) — User-added library models: name parser, per-user pins and model speed (keys_008)
+- [high-risk-details](.claude/rules/high-risk-details.md) — Check for card, ID, bank and secret details: rules, routes, pass marks (no caller yet)
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every
