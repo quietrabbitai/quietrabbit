@@ -974,6 +974,32 @@ async fn resolve_fact_key(
     }
 }
 
+/// The Persona's saved answer for `fact_key`. items.id=1089: for a slash date
+/// of unknown order, a keep-private saved under either ISO reading counts too.
+async fn standing_answer(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    fact_key: &str,
+    entity: &PfEntityDecoded,
+) -> Result<
+    Option<crate::persistence::personal_store::StandingPreference>,
+    crate::persistence::personal_store::PersonalStoreError,
+> {
+    use crate::persistence::personal_store::find_standing_preference;
+    if let Some(found) = find_standing_preference(user_id, persona_id, key_hex, fact_key).await? {
+        return Ok(Some(found));
+    }
+    for other in fact_identity::both_date_readings(&entity.label, &entity.span_text) {
+        if let Some(found) = find_standing_preference(user_id, persona_id, key_hex, &other).await? {
+            if is_keep_private(&found.decision) {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// True if `decision` is the blocking choice ("nothing leaves for this
 /// fact"). Matches the string values write_element_consent_decisions_conn
 /// and this module's own auto-reapply writer both use.
@@ -1182,11 +1208,7 @@ async fn partition_with_rule<L: DisclosureLogger>(
                 // Persona-scoped standing preference takes priority over the
                 // conversation-scoped decision when both exist -- it's the
                 // more deliberate, explicit choice (decisions.id=756).
-                match crate::persistence::personal_store::find_standing_preference(
-                    user_id, persona_id, key_hex, fk,
-                )
-                .await
-                {
+                match standing_answer(user_id, persona_id, key_hex, fk, &entity).await {
                     Ok(Some(pref)) => Some((
                         {
                             from_preference = true;
@@ -2124,6 +2146,66 @@ mod tests {
             std::env::set_var("QR_DATA_ROOT", v);
         } else {
             std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
+    // items.id=1089: a keep-private saved under one reading of a slash date (the
+    // old month-first key) still counts; a release saved there does not.
+    #[tokio::test]
+    async fn an_old_date_key_keeps_private_and_never_releases() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let (user_id, persona_id, run) = ("date-user", "date-persona", "run-date");
+        crate::persistence::output_store::test_seed_focus_run(
+            user_id,
+            persona_id,
+            TEST_KEY_HEX,
+            run,
+            "quick-ask",
+        )
+        .await
+        .expect("seed focus_run");
+
+        for (saved, text, settled) in [
+            ("keep_private", "03/04/2026", true),
+            ("release_original", "05/06/2026", false),
+        ] {
+            let iso = if settled { "2026-03-04" } else { "2026-05-06" };
+            crate::persistence::personal_store::write_standing_preference(
+                user_id,
+                persona_id,
+                TEST_KEY_HEX,
+                &expected_fact_key("private_date", iso),
+                "private_date",
+                saved,
+                None,
+                None,
+            )
+            .await
+            .expect("write");
+            let outcome = partition_by_prior_decision(
+                &TestLogger::new(),
+                user_id,
+                persona_id,
+                TEST_KEY_HEX,
+                "step-1",
+                run,
+                1,
+                vec![entity_with("private_date", text)],
+            )
+            .await
+            .expect("partition");
+            assert_eq!(outcome.needs_review.is_empty(), settled, "{saved}");
+            if settled {
+                assert_eq!(outcome.auto_resolved[0].decision, "keep_private");
+            }
+        }
+
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
         }
     }
 
