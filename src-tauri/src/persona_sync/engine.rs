@@ -545,6 +545,8 @@ async fn push_if_changed(
         // no-op, matching group_sync::engine's own contract.
         return Ok(false);
     };
+    // Paused while the folder is not there: nothing is created, no hash.
+    untrusted_folder_io::check_folder(&settings.folder_path).await?;
 
     let active_entities = entity_store::list_entities(
         owner_user_id,
@@ -690,6 +692,19 @@ async fn pull_if_newer(
     else {
         return Ok(false);
     };
+    untrusted_folder_io::check_folder(&settings.folder_path).await?;
+    // The folder is there again: an earlier "paused" no longer holds, and a
+    // failure below is recorded afresh.
+    if settings.last_error.is_some() {
+        settings_store::record_push_result(
+            recipient_user_id,
+            recipient_personal_key_hex,
+            persona_id,
+            share_id,
+            Ok(None),
+        )
+        .await?;
+    }
 
     let Some(bytes) = untrusted_folder_io::read_update(&settings.folder_path, share_id).await?
     else {
@@ -4105,5 +4120,125 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(settings.last_content_hash, None);
+    }
+
+    /// items.id=1038: a folder that is gone, or an empty one standing in its
+    /// place, pauses both sides; nothing is created, no hash is recorded, and
+    /// the next sweep after it returns carries on by itself.
+    #[tokio::test]
+    async fn a_missing_folder_pauses_the_share_until_it_is_back() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x75).await;
+        let (recipient_id, _, recipient_key, recipient_priv) =
+            make_user_with_persona(pool, "Bob", 0x76).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::Synced,
+        )
+        .await
+        .unwrap();
+        let persona_id = accept_and_provision_sync(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key,
+            &recipient_priv,
+        )
+        .await
+        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("disk");
+        let away = parent.path().join("away");
+        std::fs::create_dir(&folder).unwrap();
+        let folder_path = folder.to_str().unwrap();
+        for (user, key, persona, role) in [
+            (
+                &owner_id,
+                &owner_key,
+                &owner_persona,
+                settings_store::SyncRole::Owner,
+            ),
+            (
+                &recipient_id,
+                &recipient_key,
+                &persona_id,
+                settings_store::SyncRole::Recipient,
+            ),
+        ] {
+            settings_store::set_persona_share_sync_folder(
+                user,
+                key,
+                persona,
+                &share_id,
+                role,
+                folder_path,
+            )
+            .await
+            .unwrap();
+        }
+        let owner_settings = || async {
+            settings_store::get_persona_share_sync_settings(
+                &owner_id,
+                &owner_key,
+                &owner_persona,
+                &share_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let recipient_error = || async {
+            settings_store::get_persona_share_sync_settings(
+                &recipient_id,
+                &recipient_key,
+                &persona_id,
+                &share_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .last_error
+        };
+        push_all_owned_shares(pool, &owner_id, &owner_key).await;
+        let hash = owner_settings().await.last_content_hash;
+        assert!(hash.is_some());
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+
+        std::fs::rename(&folder, &away).unwrap();
+        // With nothing changed first: the pause is noticed all the same.
+        for (empty_mount_point, changed) in [(false, false), (false, true), (true, true)] {
+            if changed {
+                save_general(&owner_id, &owner_persona, &owner_key, "note", "while away").await;
+            }
+            if empty_mount_point {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            push_all_owned_shares(pool, &owner_id, &owner_key).await;
+            pull_all_accepted_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+            let settings = owner_settings().await;
+            assert_eq!(settings.last_content_hash, hash);
+            for error in [settings.last_error, recipient_error().await] {
+                assert!(error.unwrap().starts_with("This share is paused"));
+            }
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::rename(&away, &folder).unwrap();
+        // With nothing new to read, the recipient's pause still ends.
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+        assert_eq!(recipient_error().await, None);
+        push_all_owned_shares(pool, &owner_id, &owner_key).await;
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+        let settings = owner_settings().await;
+        assert_ne!(settings.last_content_hash, hash);
+        assert_eq!(settings.last_error, None);
+        assert_eq!(recipient_error().await, None);
     }
 }

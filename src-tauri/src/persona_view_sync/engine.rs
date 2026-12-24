@@ -487,6 +487,8 @@ async fn push_if_changed_view(
     else {
         return Ok(false);
     };
+    // Paused while the folder is not there: nothing is created, no hash.
+    untrusted_folder_io::check_folder(&settings.folder_path).await?;
 
     let (payload, hash) = if revoked {
         let payload = PersonaViewUpdatePayload::Revoked {
@@ -650,6 +652,19 @@ async fn pull_if_newer_view(
             // that changes this share again.
             return Ok(false);
         }
+    }
+
+    untrusted_folder_io::check_folder(&settings.folder_path).await?;
+    // The folder is there again: an earlier "paused" no longer holds, and a
+    // failure below is recorded afresh.
+    if settings.last_error.is_some() {
+        settings_store::record_pull_result(
+            recipient_user_id,
+            recipient_personal_key_hex,
+            share_id,
+            Ok(()),
+        )
+        .await?;
     }
 
     let Some(bytes) = untrusted_folder_io::read_update(&settings.folder_path, share_id).await?
@@ -1589,5 +1604,95 @@ mod tests {
             revoked,
             "nothing may replace the revoke marker"
         );
+    }
+
+    /// items.id=1038: the same pause on the view-only pull and push.
+    #[tokio::test]
+    async fn a_missing_folder_pauses_a_view_only_share() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x52).await;
+        let (recipient_id, recipient_key, recipient_priv) =
+            make_recipient_user(pool, "Bob", 0x62).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::ViewOnly,
+        )
+        .await
+        .unwrap();
+        accept_persona_view_share(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key,
+            &recipient_priv,
+        )
+        .await
+        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("disk");
+        std::fs::create_dir(&folder).unwrap();
+        owner_settings_store::set_persona_share_sync_folder(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+            owner_settings_store::SyncRole::Owner,
+            folder.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        settings_store::set_persona_view_share_sync_folder(
+            &recipient_id,
+            &recipient_key,
+            &share_id,
+            folder.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let recipient_error = || async {
+            settings_store::get_persona_view_share_sync_settings(
+                &recipient_id,
+                &recipient_key,
+                &share_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .last_error
+        };
+
+        std::fs::rename(&folder, parent.path().join("away")).unwrap();
+        let push = push_if_changed_view(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &share_id,
+            &recipient_id,
+            false,
+        )
+        .await;
+        assert!(matches!(
+            push,
+            Err(PersonaViewSyncError::Folder(
+                untrusted_folder_io::ShareFolderError::Paused
+            ))
+        ));
+        pull_all_accepted_view_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+        assert!(recipient_error()
+            .await
+            .unwrap()
+            .starts_with("This share is paused"));
+        assert!(!folder.exists());
+
+        std::fs::rename(parent.path().join("away"), &folder).unwrap();
+        pull_all_accepted_view_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+        assert_eq!(recipient_error().await, None);
     }
 }
