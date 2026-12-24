@@ -19,7 +19,8 @@ use sqlx::Connection;
 use crate::conductor::privacy::logger::{DisclosureLogEntry, DisclosureLogger};
 use crate::persistence::dedup_store::{
     list_pending_candidates, resolve_candidate, scan_for_duplicates, CombineRule,
-    FocusDedupDeclaration, MatchStrategy, Resolution, UserGeneratedField,
+    FocusDedupDeclaration, MatchStrategy, Resolution, UserGeneratedField, AS_IS_COLUMNS,
+    FRESH_COLUMNS, JOINED_COLUMNS,
 };
 use crate::persistence::disclosure_log_store::{write_web_search, SqliteDisclosureLogger};
 use crate::persistence::entity_store::{
@@ -647,31 +648,72 @@ fn merge_decl() -> FocusDedupDeclaration {
     }
 }
 
+/// The settings a test writes a "notes" fact with.
+#[derive(Clone, Copy)]
+struct Note {
+    sensitivity: &'static str,
+    tier2: &'static str,
+    tier3: &'static str,
+    /// The Persona the row says it lives in.
+    lives_in: &'static str,
+    /// Some: exported from that Persona (cross_persona_export = 1).
+    origin: Option<&'static str>,
+}
+
+/// A native fact of this Persona, open at both tiers.
+fn plain(sensitivity: &'static str) -> Note {
+    Note {
+        sensitivity,
+        tier2: "pass",
+        tier3: "pass",
+        lives_in: PERSONA,
+        origin: None,
+    }
+}
+
+/// A medical fact exported from `origin`, not permitted at either tier.
+fn exported(origin: &'static str) -> Note {
+    Note {
+        tier2: "not_permitted",
+        tier3: "not_permitted",
+        origin: Some(origin),
+        ..plain("medical")
+    }
+}
+
 /// Give a record a "notes" fact through the real fact writer.
-async fn add_note(entity: &str, value: &str, sensitivity: &str, from: Option<&str>) {
-    let policy = if from.is_some() {
-        "not_permitted"
-    } else {
-        "pass"
-    };
+async fn add_note(entity: &str, value: &str, note: &Note) {
     let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
     create_entity_fact_with_policy_conn(
         &mut conn,
         Some(entity),
         "notes",
         value,
-        sensitivity,
-        policy,
-        policy,
+        note.sensitivity,
+        note.tier2,
+        note.tier3,
         "interview",
-        from.unwrap_or(PERSONA),
-        from.is_some(),
-        from,
+        note.lives_in,
+        note.origin.is_some(),
+        note.origin,
         None,
     )
     .await
     .unwrap();
     conn.close().await.unwrap();
+}
+
+/// A record's "notes" fact in use, as
+/// value|sensitivity|tier2|tier3|lives in|exported|origin. One line at most.
+async fn notes_of(entity: &str) -> Vec<String> {
+    column(&format!(
+        "SELECT field_value || '|' || sensitivity || '|' || abstraction_tier2 || '|' ||
+                abstraction_tier3 || '|' || source_persona_id || '|' ||
+                cross_persona_export || '|' || IFNULL(origin_persona_id, '-')
+         FROM entity_facts
+         WHERE entity_id = '{entity}' AND field_name = 'notes' AND valid_until IS NULL"
+    ))
+    .await
 }
 
 // The merge writes the carried fact, then the loser's tombstone, then the
@@ -680,7 +722,7 @@ async fn add_note(entity: &str, value: &str, sensitivity: &str, from: Option<&st
 async fn a_merge_is_whole_or_not_at_all() {
     let _root = DataRoot::new().await;
     let (candidate, winner, loser) = a_candidate_pair().await;
-    add_note(&loser, "synthetic crust note", "medical", None).await;
+    add_note(&loser, "synthetic crust note", &plain("medical")).await;
     exec(
         "CREATE TRIGGER t214 BEFORE UPDATE ON dedup_candidates
          BEGIN SELECT RAISE(ABORT, 't214'); END",
@@ -720,19 +762,42 @@ async fn a_merge_is_whole_or_not_at_all() {
     assert!(!on_disk_in_clear("synthetic crust note"));
 }
 
+// Merge carries a fact with every setting and all provenance. A migration that
+// adds an entity_facts column fails the first assertion until dedup_store says
+// what a merge does with it.
 #[tokio::test]
-#[ignore = "items.id=214 finding: carry_user_fields_conn copies neither cross_persona_export, \
-            origin_persona_id nor abstraction_tier2/3 (production code, not fixed here)"]
 async fn a_merged_copy_keeps_the_facts_export_mark_and_policy() {
     let _root = DataRoot::new().await;
     let (candidate, winner, loser) = a_candidate_pair().await;
-    add_note(
-        &loser,
-        "synthetic crust note",
-        "medical",
-        Some("other-persona"),
+
+    let mut placed: Vec<&str> =
+        [&FRESH_COLUMNS[..], &JOINED_COLUMNS[..], &AS_IS_COLUMNS[..]].concat();
+    placed.sort_unstable();
+    assert_eq!(
+        column(
+            "SELECT name FROM pragma_table_xinfo('entity_facts') WHERE hidden = 0 ORDER BY name"
+        )
+        .await,
+        placed,
+        "every stored column is in exactly one list"
+    );
+
+    add_note(&loser, "synthetic crust note", &exported("other-persona")).await;
+    exec(
+        "UPDATE entity_facts SET source = 'extract_confirm', valid_from = '2020-01-02T00:00:00Z',
+                extra_metadata = '{\"k\":1}', forked_from_instance_id = 'fork-214',
+                forked_at = '2020-01-03T00:00:00Z', abstraction_tier3 = 'range_only'",
     )
     .await;
+    let row = |entity: &str| {
+        let fields = [&JOINED_COLUMNS[..], &AS_IS_COLUMNS[..]]
+            .concat()
+            .iter()
+            .map(|c| format!("IFNULL({c}, '-')"))
+            .collect::<Vec<_>>()
+            .join(" || '|' || ");
+        format!("SELECT {fields} FROM entity_facts WHERE entity_id = '{entity}'")
+    };
 
     resolve_candidate(
         USER,
@@ -745,13 +810,185 @@ async fn a_merged_copy_keeps_the_facts_export_mark_and_policy() {
     .await
     .unwrap();
 
+    let expected = format!(
+        "medical|not_permitted|range_only|{PERSONA}|1|other-persona|notes|extract_confirm|\
+         2020-01-02T00:00:00Z|{{\"k\":1}}|fork-214|2020-01-03T00:00:00Z"
+    );
+    assert_eq!(column(&row(&winner)).await, std::slice::from_ref(&expected));
+    assert_eq!(column(&row(&loser)).await, [expected]);
+}
+
+/// Merge a pair whose two records both hold "notes", and return the kept record's
+/// fact and how many "notes" rows it has in all. `first` is record A's fact and
+/// `second` record B's, whichever is kept.
+async fn merged(
+    decl: FocusDedupDeclaration,
+    winner_note: (&str, Note),
+    loser_note: (&str, Note),
+    resolution: Resolution,
+) -> (String, usize) {
+    let _root = DataRoot::new().await;
+    let (candidate, a, b) = a_candidate_pair().await;
+    let (winner, loser) = match resolution {
+        Resolution::KeepB => (b, a),
+        _ => (a, b),
+    };
+    add_note(&winner, winner_note.0, &winner_note.1).await;
+    add_note(&loser, loser_note.0, &loser_note.1).await;
+
+    resolve_candidate(USER, PERSONA, KEY, &decl, &candidate, resolution)
+        .await
+        .unwrap();
+
+    let mut active = notes_of(&winner).await;
+    assert_eq!(active.len(), 1);
+    let rows = column(&format!(
+        "SELECT id FROM entity_facts WHERE entity_id = '{winner}' AND field_name = 'notes'"
+    ))
+    .await
+    .len();
+    (active.remove(0), rows)
+}
+
+#[tokio::test]
+async fn joined_notes_are_held_to_the_stricter_setting_on_every_point() {
+    let strict = Note {
+        tier2: "omit",
+        tier3: "not_permitted",
+        ..plain("medical")
+    };
+    let open = plain("general");
+    // Stricter on one point each, so neither side can be taken whole.
+    let mixed_a = Note {
+        tier2: "summarize",
+        ..plain("financial")
+    };
+    let mixed_b = Note {
+        tier3: "omit",
+        ..plain("personal")
+    };
+    let joined = "w\n\n[from merged duplicate] l";
+    for resolution in [Resolution::KeepA, Resolution::KeepB] {
+        for (winner, loser, held) in [
+            (open, strict, "medical|omit|not_permitted"),
+            (strict, open, "medical|omit|not_permitted"),
+            (mixed_a, mixed_b, "financial|summarize|omit"),
+            (mixed_b, mixed_a, "financial|summarize|omit"),
+        ] {
+            let got = merged(merge_decl(), ("w", winner), ("l", loser), resolution).await;
+            // Updated in place: no provenance differs.
+            assert_eq!(got, (format!("{joined}|{held}|{PERSONA}|0|-"), 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn joined_notes_from_another_persona_stay_marked_as_such() {
+    let native = plain("general");
+    let theirs = exported("other-persona");
+    let second = exported("third-persona");
+    // A row that says it lives elsewhere without the export mark.
+    let foreign = Note {
+        lives_in: "other-persona",
+        ..plain("general")
+    };
+    let joined = "w\n\n[from merged duplicate] l";
+    let held = "medical|not_permitted|not_permitted";
+    let line = |settings: &str| format!("{joined}|{settings}");
+    for resolution in [Resolution::KeepA, Resolution::KeepB] {
+        let run = |winner, loser| merged(merge_decl(), ("w", winner), ("l", loser), resolution);
+        // The loser brings the mark: the winner's row is ended and a new one made.
+        assert_eq!(
+            run(native, theirs).await,
+            (line(&format!("{held}|{PERSONA}|1|other-persona")), 2)
+        );
+        // The winner has it already.
+        assert_eq!(
+            run(theirs, native).await,
+            (line(&format!("{held}|{PERSONA}|1|other-persona")), 1)
+        );
+        // Two origins: the winner's stays.
+        assert_eq!(
+            run(second, theirs).await,
+            (line(&format!("{held}|{PERSONA}|1|third-persona")), 1)
+        );
+        for (winner, loser) in [(native, foreign), (foreign, native)] {
+            let (got, _) = run(winner, loser).await;
+            assert_eq!(got, line("general|pass|pass|other-persona|0|-"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_settings_are_joined_whenever_the_losers_text_is_in_the_result() {
+    let open = plain("general");
+    let strict = exported("other-persona");
+    let kept_open = |value: &str| (format!("{value}|general|pass|pass|{PERSONA}|0|-"), 1);
+    let taken = |value: &str| {
+        (
+            format!("{value}|medical|not_permitted|not_permitted|{PERSONA}|1|other-persona"),
+            2,
+        )
+    };
+    let with = |combine| {
+        let mut decl = merge_decl();
+        decl.user_generated_fields[0].combine = combine;
+        decl
+    };
+    for resolution in [Resolution::KeepA, Resolution::KeepB] {
+        let run = |rule, winner: &'static str, loser: &'static str| {
+            merged(with(rule), (winner, open), (loser, strict), resolution)
+        };
+        // Equal text, even under the rule that otherwise keeps the winner alone.
+        for rule in [
+            CombineRule::ConcatenateWithAttribution,
+            CombineRule::KeepWinner,
+        ] {
+            assert_eq!(run(rule, "same", "same").await, taken("same"));
+        }
+        // The result is the winner's value, but the loser's parts are in it.
+        assert_eq!(run(CombineRule::Union, "a, b", "b").await, taken("a, b"));
+        // The winner's value alone: nothing changes.
+        assert_eq!(run(CombineRule::KeepWinner, "w", "l").await, kept_open("w"));
+        assert_eq!(run(CombineRule::Max, "5", "4").await, kept_open("5"));
+        // The loser's number is the result.
+        assert_eq!(run(CombineRule::Max, "4", "5").await, taken("5"));
+    }
+}
+
+// The path that ends a row and writes another is inside the same SAVEPOINT.
+#[tokio::test]
+async fn a_merge_that_needs_a_new_row_is_whole_or_not_at_all() {
+    let _root = DataRoot::new().await;
+    let (candidate, winner, loser) = a_candidate_pair().await;
+    add_note(&winner, "w", &plain("general")).await;
+    add_note(&loser, "l", &exported("other-persona")).await;
+    exec(
+        "CREATE TRIGGER t214 BEFORE UPDATE ON dedup_candidates
+         BEGIN SELECT RAISE(ABORT, 't214'); END",
+    )
+    .await;
+    let before = notes_of(&winner).await;
+
+    let failed = resolve_candidate(
+        USER,
+        PERSONA,
+        KEY,
+        &merge_decl(),
+        &candidate,
+        Resolution::KeepA,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(failed.contains("t214"), "{failed}");
+    assert_eq!(notes_of(&winner).await, before);
     assert_eq!(
         column(&format!(
-            "SELECT cross_persona_export || '|' || IFNULL(origin_persona_id, '-') || '|' ||
-                    abstraction_tier2 || '|' || abstraction_tier3
-             FROM entity_facts WHERE entity_id = '{winner}' AND field_name = 'notes'"
+            "SELECT id FROM entity_facts WHERE entity_id = '{winner}'"
         ))
-        .await,
-        ["1|other-persona|not_permitted|not_permitted"]
+        .await
+        .len(),
+        1
     );
 }
