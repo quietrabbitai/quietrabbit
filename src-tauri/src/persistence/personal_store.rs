@@ -1610,9 +1610,8 @@ pub struct FloorConsentPreference {
 }
 
 /// Write the preference on a connection the caller holds, replacing any
-/// earlier one. Used by the "remember this" decision and by persona-share
-/// accept (which carries the sender's preference to the new Persona).
-pub(crate) async fn set_floor_consent_preference_conn(
+/// earlier one. Used by the "remember this" decision.
+async fn set_floor_consent_preference_conn(
     conn: &mut SqliteConnection,
     pref: &FloorConsentPreference,
 ) -> Result<(), PersonalStoreError> {

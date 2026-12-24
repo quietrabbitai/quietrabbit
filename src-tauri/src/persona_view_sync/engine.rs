@@ -63,12 +63,14 @@ use sqlx::Row;
 use thiserror::Error;
 use x25519_dalek::StaticSecret;
 
+use crate::auth::persona_grant;
 use crate::auth::persona_sharing::{
     self, PersonaSharePayload, SharedEntityFact, SharedVoiceProfileEntry,
 };
 use crate::auth::registry::KeyRegistry;
 use crate::auth::sharing_keypair::{self, SharingKeypairError};
 use crate::persistence::entity_store::{self, Entity, EntityFilter, OwnerFilter, ParentFilter};
+use crate::persistence::identity_store::{self, ShareRecord};
 use crate::persistence::untrusted_folder_io;
 use crate::persistence::view_cache_store::{self, ViewCacheStatus, ViewCacheStoreError};
 use crate::persona_sync::settings_store as owner_settings_store;
@@ -111,7 +113,9 @@ pub enum PersonaViewSyncError {
     OwnerSettings(#[from] owner_settings_store::PersonaShareSyncSettingsError),
     #[error("Recipient-side sync settings error: {0}")]
     RecipientSettings(#[from] PersonaViewShareSyncSettingsError),
-    #[error("Persona sharing error: {0}")]
+    #[error("The sharing keys couldn't be read: {0}")]
+    IdentityStore(#[from] identity_store::IdentityStoreError),
+    #[error(transparent)]
     PersonaSharing(#[from] persona_sharing::PersonaSharingError),
     #[error("Personal store error: {0}")]
     PersonalStore(#[from] crate::persistence::personal_store::PersonalStoreError),
@@ -230,8 +234,21 @@ pub async fn accept_persona_view_share(
     }
 
     let envelope = hex_decode(share_id, &share.encrypted_payload)?;
-    let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &envelope)?;
-    let payload: PersonaSharePayload = serde_json::from_slice(&plaintext).map_err(|e| {
+    let grant = persona_grant::open(
+        pool,
+        persona_grant::GrantRow {
+            share_id,
+            share_type: persona_sharing::ShareType::ViewOnly,
+            source_persona_id: &share.source_persona_id,
+            version: &share.payload_schema_version,
+            envelope: &envelope,
+        },
+        recipient_user_id,
+        recipient_personal_key_hex,
+        sharing_private_key,
+    )
+    .await?;
+    let payload: PersonaSharePayload = serde_json::from_str(&grant.content).map_err(|e| {
         PersonaViewSyncError::Validation(format!(
             "Persona share '{share_id}' decrypted to a payload that failed to deserialize: {e}"
         ))
@@ -281,6 +298,23 @@ pub async fn accept_persona_view_share(
         }
     }
     drop(cache_conn);
+
+    let mut shares = identity_store::open(recipient_user_id, recipient_personal_key_hex).await?;
+    identity_store::insert_share_conn(
+        &mut shares,
+        share_id,
+        &ShareRecord {
+            owner: false,
+            share_type: persona_sharing::ShareType::ViewOnly.as_str().to_owned(),
+            persona_id: None,
+            peer_user_id: grant.sender_user_id.clone(),
+            share_key: grant.share_key.clone(),
+            last_sequence: 0,
+            revoked_at: None,
+        },
+    )
+    .await?;
+    drop(shares);
 
     let responded_at = crate::providers::utils::now();
     sqlx::query(

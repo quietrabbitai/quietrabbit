@@ -51,6 +51,14 @@ pub enum IdentityError {
          sent. Ask {0} to sign in again."
     )]
     KeyNotSigned(String),
+    #[error("This share wasn't signed by {0}, so it wasn't accepted.")]
+    GrantNotSigned(String),
+    #[error(
+        "This share was made by an older version and can't be used. Ask {0} to share it again."
+    )]
+    OldVersion(String),
+    #[error("This share was made for your earlier code. Ask {0} to share it again.")]
+    ForEarlierCode(String),
     #[error("You can't enter your own code.")]
     OwnCode,
     #[error("The sharing keys couldn't be read: {0}")]

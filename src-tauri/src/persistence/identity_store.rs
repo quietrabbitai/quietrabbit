@@ -185,6 +185,72 @@ pub async fn put_published(
     Ok(())
 }
 
+/// What this account may do with one share. shared.db says that a share
+/// exists; this says with whom, which Persona, under which key.
+pub struct ShareRecord {
+    pub owner: bool,
+    pub share_type: String,
+    /// The owner's source Persona, or the recipient's own copy. None for a
+    /// view-only recipient.
+    pub persona_id: Option<String>,
+    pub peer_user_id: String,
+    pub share_key: Zeroizing<[u8; 32]>,
+    pub last_sequence: u64,
+    pub revoked_at: Option<String>,
+}
+
+pub async fn share_conn(
+    conn: &mut SqliteConnection,
+    share_id: &str,
+) -> Result<Option<ShareRecord>, IdentityStoreError> {
+    let row = sqlx::query(
+        "SELECT role, share_type, persona_id, peer_user_id, share_key, last_sequence,
+         revoked_at FROM persona_share_keys WHERE share_id = ?",
+    )
+    .bind(share_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(|row| {
+        let key: Zeroizing<Vec<u8>> = Zeroizing::new(row.try_get("share_key")?);
+        Ok(ShareRecord {
+            owner: row.try_get::<String, _>("role")? == "owner",
+            share_type: row.try_get("share_type")?,
+            persona_id: row.try_get("persona_id")?,
+            peer_user_id: row.try_get("peer_user_id")?,
+            share_key: Zeroizing::new(array(key.to_vec())?),
+            last_sequence: row.try_get::<i64, _>("last_sequence")?.max(0) as u64,
+            revoked_at: row.try_get("revoked_at")?,
+        })
+    })
+    .transpose()
+}
+
+/// Files a new share. The id is new, so nothing is replaced.
+pub async fn insert_share_conn(
+    conn: &mut SqliteConnection,
+    share_id: &str,
+    record: &ShareRecord,
+) -> Result<(), IdentityStoreError> {
+    sqlx::query(
+        "INSERT INTO persona_share_keys
+         (share_id, role, share_type, persona_id, peer_user_id, share_key, last_sequence,
+          revoked_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(share_id)
+    .bind(if record.owner { "owner" } else { "recipient" })
+    .bind(&record.share_type)
+    .bind(&record.persona_id)
+    .bind(&record.peer_user_id)
+    .bind(record.share_key.as_slice())
+    .bind(record.last_sequence as i64)
+    .bind(&record.revoked_at)
+    .bind(crate::providers::utils::now())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// The name a person is shown by, or their id when there is no row.
 pub async fn account_name(pool: &sqlx::SqlitePool, user_id: &str) -> String {
     sqlx::query_scalar::<_, String>("SELECT display_name FROM users WHERE id = ?")
