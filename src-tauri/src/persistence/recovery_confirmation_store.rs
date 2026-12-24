@@ -1,6 +1,6 @@
 // src-tauri/src/persistence/recovery_confirmation_store.rs
 //
-// Which recovery phrase an account has confirmed (items.id=637; keys_008.sql),
+// Which recovery phrase an account has confirmed (items.id=637; keys_009.sql),
 // in the account's encrypted integration_keys.db. A phrase is named by its
 // recovery PUBLIC key, which shared.db already holds.
 //

@@ -20,7 +20,7 @@ paths:
   and lockout is counted under the stored name.
 - get_bootstrap_state and create_account run before sign-in (Chat-PM signed off). Nothing else about
   accounts may be added to them.
-- CONFIRMED means integration_keys.db holds a row for the LIVE recovery public key (keys_008,
+- CONFIRMED means integration_keys.db holds a row for the LIVE recovery public key (keys_009,
   recovery_confirmation_store). No row, no database, a changed key: not confirmed. A failed check is
   never read as confirmed. The store never creates the database (a restore proves the data key by
   opening an existing one).

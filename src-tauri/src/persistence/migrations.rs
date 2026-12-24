@@ -177,6 +177,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_008.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 9,
+        sql: include_str!("../../schema/keys_009.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -4632,9 +4637,11 @@ mod tests {
         // items.id=661: keys_006.sql added a sixth (persona registry, provider
         // preference and folder-sync settings moved out of plaintext shared.db).
         // items.id=966: keys_007.sql added a seventh (export events and Persona
-        // import aliases). items.id=637: keys_008.sql added an eighth (confirmed
+        // import aliases).
+        // items.id=1061: keys_008.sql added an eighth (user-added library models
+        // and model speed). items.id=637: keys_009.sql added a ninth (confirmed
         // recovery phrases).
-        assert_eq!(result.expect("migration must apply cleanly"), 8);
+        assert_eq!(result.expect("migration must apply cleanly"), 9);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -4660,6 +4667,8 @@ mod tests {
             "group_sync_settings",
             "persona_share_sync_settings",
             "persona_view_share_settings",
+            "user_local_models",
+            "model_speed",
             "recovery_confirmations",
         ] {
             assert!(table_exists(&mut conn, table).await, "{table} must exist");
@@ -5063,6 +5072,8 @@ mod tests {
 
         // Back to the shape of version 5: everything above it undone.
         for table in [
+            "user_local_models",
+            "model_speed",
             "export_event_personas",
             "export_events",
             "persona_import_aliases",
@@ -7560,7 +7571,7 @@ mod tests {
         assert_old_rows_survive(&mut verify).await;
     }
 
-    // -- items.id=637: keys_008 (confirmed recovery phrases) -------------------
+    // -- items.id=637: keys_009 (confirmed recovery phrases) -------------------
 
     /// The migration's number, read from the file list, so a renumbering does
     /// not edit these tests.
@@ -7636,6 +7647,262 @@ mod tests {
             assert!(table_exists(&mut conn, table).await, "{table}");
         }
         assert_old_rows_survive(&mut conn).await;
+    }
+
+    // -- items.id=1061: keys_008 (user-added library models, model speed) ---
+
+    const KEYS_008_TABLES: [&str; 2] = ["user_local_models", "model_speed"];
+
+    /// One row for every version 7 table that the migrator does not fill.
+    const KEYS_007_ROWS: &[&str] = &[
+        "INSERT INTO integration_keys \
+            (id, provider, key_type, credential_label, credential, auth_type, created_at) \
+         VALUES ('k-1', 'fixture-host', 'qr_hosted', 'fixture-host', 'secret', 'api_key', 't')",
+        "INSERT INTO provider_consent (id, provider_id, attributes_hash, consented_at) \
+         VALUES ('c-1', 'p', 'h', 't')",
+        "INSERT INTO provider_limits \
+            (id, metric, period, scope_kind, limit_value, created_at, updated_at) \
+         VALUES ('l-1', 'requests', 'day', 'all', 5, 't', 't')",
+        "INSERT INTO provider_usage_ledger (id, recorded_at, provider_id, model_id) \
+         VALUES ('u-1', 't', 'p', 'm')",
+        "INSERT INTO price_overrides (provider_id, model_id, pricing, updated_at) \
+         VALUES ('p', 'm', '{}', 't')",
+        "INSERT INTO calibration (provider_id, model_id, updated_at) VALUES ('p', 'm', 't')",
+        "INSERT INTO provider_rate_snapshot (provider_id, observed_at) VALUES ('p', 't')",
+        "INSERT INTO provider_live_models (provider_id, model_id, first_seen_at, last_seen_at) \
+         VALUES ('p', 'm', 't', 't')",
+        "INSERT INTO provider_model_refresh (provider_id, refreshed_at, listed_count) \
+         VALUES ('p', 't', 1)",
+        "INSERT INTO persona_registry \
+            (persona_id, display_name, persona_type, color, created_at) \
+         VALUES ('p-1', 'Health', 'protected', '#112233', 't')",
+        "INSERT INTO user_provider_preference \
+            (id, user_id, provider_id, user_preference, created_at) \
+         VALUES ('r-1', 'u', 'p', 'allowed', 't')",
+        "INSERT INTO group_sync_settings (persona_id, group_id, folder_path, updated_at) \
+         VALUES ('p-1', 'g', 'f', 't')",
+        "INSERT INTO persona_share_sync_settings \
+            (persona_id, share_id, role, folder_path, updated_at) \
+         VALUES ('p-1', 's', 'owner', 'f', 't')",
+        "INSERT INTO persona_view_share_settings \
+            (recipient_user_id, share_id, folder_path, updated_at) \
+         VALUES ('u2', 's', 'f', 't')",
+        "INSERT INTO export_events (export_id, exported_at) VALUES ('e-1', 't')",
+        "INSERT INTO export_event_personas (export_id, persona_id, section_count, fact_count) \
+         VALUES ('e-1', 'p-1', 1, 2)",
+        "INSERT INTO persona_import_aliases (source_persona_id, persona_id, created_at) \
+         VALUES ('old', 'p-1', 't')",
+    ];
+
+    /// A version 7 database in a real encrypted file, with a row in every
+    /// table.
+    async fn populated_keys_v7(path: &Path, key: &str) {
+        use sqlx::Connection;
+        let mut conn = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        run_migrations_with_steps(&mut conn, "keys", Some(key), None, &keys_steps_up_to(7))
+            .await
+            .expect("version 7");
+        exec_all(&mut conn, KEYS_007_ROWS).await;
+        assert_eq!(get_applied_version(&mut conn).await, 7);
+        for table in KEYS_008_TABLES {
+            assert!(!table_exists(&mut conn, table).await, "{table} before");
+        }
+        conn.close().await.unwrap();
+    }
+
+    /// Every row of every version 7 table as text, and every object's SQL.
+    /// The two bookkeeping tables are left out: a migration writes them.
+    async fn keys_v7_content(conn: &mut SqliteConnection) -> Vec<String> {
+        keys_content(conn, &KEYS_008_TABLES).await
+    }
+
+    /// keys_v7_content with the skipped tables stated.
+    async fn keys_content(conn: &mut SqliteConnection, skip: &[&str]) -> Vec<String> {
+        let objects: Vec<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT name, type, sql FROM sqlite_master ORDER BY name")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        let mut out = Vec::new();
+        for (name, kind, sql) in objects {
+            if skip.iter().any(|t| name.contains(t)) {
+                continue;
+            }
+            out.push(format!("{name} {sql:?}"));
+            if kind != "table" || name == "schema_version" || name == "migration_lock" {
+                continue;
+            }
+            let columns: Vec<String> =
+                sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{name}')"))
+                    .fetch_all(&mut *conn)
+                    .await
+                    .unwrap();
+            let quoted: Vec<String> = columns.iter().map(|c| format!("quote({c})")).collect();
+            let rows: Vec<String> = sqlx::query_scalar(&format!(
+                "SELECT {} FROM {name} ORDER BY 1",
+                quoted.join(" || ',' || ")
+            ))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            assert!(!rows.is_empty(), "{name} needs a row in KEYS_007_ROWS");
+            out.extend(rows);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn keys_008_upgrades_a_populated_version_7_file_once() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("integration_keys.db");
+        populated_keys_v7(&db, TEST_KEY_HEX).await;
+        let mut conn = open_keyed_scratch(&db).await;
+        let before = keys_v7_content(&mut conn).await;
+
+        let applied = run_migrations_with_steps(
+            &mut conn,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(8),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied, 1, "only version 8 was pending");
+        assert_eq!(get_applied_version(&mut conn).await, 8);
+        for table in KEYS_008_TABLES {
+            assert!(table_exists(&mut conn, table).await, "{table}");
+            assert_eq!(row_count(&mut conn, table).await, 0, "{table}");
+        }
+        assert_eq!(keys_v7_content(&mut conn).await, before);
+        conn.close().await.unwrap();
+
+        let mut again = open_keyed_scratch(&db).await;
+        let applied = run_migrations_with_steps(
+            &mut again,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(8),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied, 0);
+        assert_eq!(keys_v7_content(&mut again).await, before);
+    }
+
+    /// A version 8 that fails at its very last statement leaves nothing of
+    /// itself and no lock. The real file then applies.
+    #[tokio::test]
+    async fn a_failing_keys_008_leaves_version_7_and_a_free_lock() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("integration_keys.db");
+        populated_keys_v7(&db, TEST_KEY_HEX).await;
+
+        let mut steps = keys_steps_up_to(8);
+        let last = steps.last_mut().expect("version 8");
+        assert_eq!(last.version, 8);
+        last.sql = Box::leak(
+            format!("{}\nINSERT INTO no_such_table (id) VALUES (1);\n", last.sql).into_boxed_str(),
+        );
+        let mut conn = open_keyed_scratch(&db).await;
+        let before = keys_v7_content(&mut conn).await;
+        let result =
+            run_migrations_with_steps(&mut conn, "keys", Some(TEST_KEY_HEX), None, &steps).await;
+        match result {
+            Err(MigrationError::Failed { diagnostic, .. }) => {
+                assert!(diagnostic.unwrap_or_default().contains("no_such_table"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        conn.close().await.unwrap();
+
+        let mut verify = open_keyed_scratch(&db).await;
+        assert_eq!(get_applied_version(&mut verify).await, 7);
+        for table in KEYS_008_TABLES {
+            assert!(!table_exists(&mut verify, table).await, "{table}");
+        }
+        assert_eq!(migration_lock_row(&mut verify).await, (None, None));
+        assert_eq!(keys_v7_content(&mut verify).await, before);
+
+        let applied = run_migrations_with_steps(
+            &mut verify,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(8),
+        )
+        .await
+        .expect("the real version 8 applies after the failure");
+        assert_eq!(applied, 1);
+        assert_eq!(keys_v7_content(&mut verify).await, before);
+    }
+
+    /// items.id=637 after items.id=1061: a version 7 database and a version 8
+    /// one with models in it both reach 9 with every row as it was.
+    #[tokio::test]
+    async fn keys_009_upgrades_populated_version_7_and_version_8_files() {
+        use sqlx::Connection;
+        assert_eq!(confirmations_version(), 9);
+        for from in [7, 8] {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = tmp.path().join("integration_keys.db");
+            populated_keys_v7(&db, TEST_KEY_HEX).await;
+            let mut conn = open_keyed_scratch(&db).await;
+            if from == 8 {
+                run_migrations_with_steps(
+                    &mut conn,
+                    "keys",
+                    Some(TEST_KEY_HEX),
+                    None,
+                    &keys_steps_up_to(8),
+                )
+                .await
+                .unwrap();
+                exec_all(
+                    &mut conn,
+                    &[
+                        "INSERT INTO user_local_models (name, pin, size_bytes, added_at) \
+                         VALUES ('m:1b', \
+                         '0000000000000000000000000000000000000000000000000000000000000000', \
+                         1, 't')",
+                        "INSERT INTO model_speed (model, samples_json, updated_at) \
+                         VALUES ('m:1b', '[]', 't')",
+                    ],
+                )
+                .await;
+            }
+            assert_eq!(get_applied_version(&mut conn).await, from);
+            // Version 8's tables are compared only where they already exist.
+            let mut skip = vec!["recovery_confirmations"];
+            if from == 7 {
+                skip.extend(KEYS_008_TABLES);
+            }
+            let before = keys_content(&mut conn, &skip).await;
+
+            run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+                .await
+                .unwrap();
+            assert_eq!(get_applied_version(&mut conn).await, 9, "from {from}");
+            assert!(table_exists(&mut conn, "recovery_confirmations").await);
+            for table in KEYS_008_TABLES {
+                let rows = i64::from(from == 8);
+                assert_eq!(
+                    row_count(&mut conn, table).await,
+                    rows,
+                    "{table} from {from}"
+                );
+            }
+            assert_eq!(keys_content(&mut conn, &skip).await, before, "from {from}");
+            conn.close().await.unwrap();
+        }
     }
 
     // -- DB1-1: a leaked migration_lock -------------------------------------
