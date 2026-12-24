@@ -48,7 +48,6 @@ export function applyDelta(buffer: ReplyBuffer, payload: MessageDeltaPayload): R
   // A second start is the same reply asked for again: the words begin anew.
   if (event.type === 'start') return { ...emptyBuffer, text: '' }
   if (event.type === 'end') return { ...buffer, ended: event.outcome }
-  if (seq < buffer.nextSeq) return buffer
   return drain({ ...buffer, waiting: new Map(buffer.waiting).set(seq, event.text) })
 }
 
