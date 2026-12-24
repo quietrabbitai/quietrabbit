@@ -33,10 +33,10 @@
 // filename per share, overwritten each push (same "newer" contract as
 // group.db, via an emitted_at field inside the decrypted payload rather
 // than filesystem mtimes -- not reliable across heterogeneous NAS/cloud
-// clients). Written via a temp-file-then-rename, a small, deliberate
-// improvement over group_sync::engine's own accepted no-atomicity gap: this
-// format has no page-level integrity mechanism of its own the way a
-// SQLCipher file does, so a concurrent reader mid-write matters more here.
+// clients). Written and read only through persistence::untrusted_folder_io
+// (items.id=1038): other programs can write the folder. It stages into a
+// temp file and renames, because this format has no page-level integrity
+// mechanism of its own the way a SQLCipher file does.
 //
 // RECONCILIATION MODEL: reuses decisions.id=502's existing provenance
 // framework (source_registry_store::refresh_verdict_conn /
@@ -108,6 +108,7 @@ use crate::persistence::entity_store::{
 };
 use crate::persistence::personal_store::{self, PersonalStoreError};
 use crate::persistence::source_registry_store::{self, RefreshVerdict};
+use crate::persistence::untrusted_folder_io;
 use crate::persona_sync::settings_store::{self, PersonaShareSyncSettingsError};
 
 /// Versions PersonaSyncUpdatePayload's wire shape. Deliberately a distinct
@@ -142,6 +143,8 @@ pub enum PersonaSyncError {
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Folder(#[from] crate::persistence::untrusted_folder_io::ShareFolderError),
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("Personal store error: {0}")]
@@ -187,39 +190,6 @@ struct PersonaSyncUpdatePayload {
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
-
-fn sync_dir(folder_path: &str, share_id: &str) -> std::path::PathBuf {
-    std::path::Path::new(folder_path)
-        .join("quietrabbit")
-        .join("persona-shares")
-        .join(share_id)
-}
-
-fn sync_file_path(folder_path: &str, share_id: &str) -> std::path::PathBuf {
-    sync_dir(folder_path, share_id).join("update.qrshare")
-}
-
-// ---------------------------------------------------------------------------
-// Envelope file I/O
-// ---------------------------------------------------------------------------
-
-/// Write `bytes` to `path` via a temp-file-then-rename, creating parent
-/// directories as needed. See this module's own header (DELIVERY FORMAT) on
-/// why this format gets atomicity group_sync::engine's own artifacts don't.
-/// items.id=657 rider (items.id=640): the one shared atomic write, which
-/// also syncs the file before the rename and the folder after it.
-async fn write_envelope_atomic(
-    path: &std::path::Path,
-    bytes: &[u8],
-) -> Result<(), PersonaSyncError> {
-    crate::persistence::ingest_blob::write_file_atomic(path, bytes)
-        .await
-        .map_err(|e| match e {
-            crate::persistence::ingest_blob::IngestBlobError::Io(io) => io,
-            other => std::io::Error::other(other.to_string()),
-        })?;
-    Ok(())
-}
 
 /// Deterministic hash of the content that would be pushed, over the same
 /// three fields the payload itself carries but excluding emitted_at (which
@@ -418,7 +388,9 @@ async fn find_source_registry_id(
 // ---------------------------------------------------------------------------
 
 /// (share_id, source_persona_id, recipient_user_id) for every accepted
-/// SYNCED share owned by a persona `user_id` owns.
+/// SYNCED share owned by a persona `user_id` owns. View-only shares are
+/// persona_view_sync's: both modules write the same file and settings row, so
+/// this one must never touch them (items.id=1038).
 async fn list_outbound_shares(
     pool: &sqlx::SqlitePool,
     user_id: &str,
@@ -428,7 +400,7 @@ async fn list_outbound_shares(
         "SELECT pps.id, pps.source_persona_id, pps.recipient_user_id
          FROM pending_persona_shares pps
          JOIN user_personas up ON up.persona_id = pps.source_persona_id
-         WHERE up.user_id = ? AND pps.status = 'accepted'",
+         WHERE up.user_id = ? AND pps.status = 'accepted' AND pps.share_type = 'synced'",
     )
     .bind(user_id)
     .fetch_all(&mut *conn)
@@ -458,7 +430,7 @@ async fn list_inbound_shares(
     let mut conn = pool.acquire().await?;
     let rows = sqlx::query(
         "SELECT id, materialized_persona_id FROM pending_persona_shares
-         WHERE recipient_user_id = ? AND status = 'accepted'
+         WHERE recipient_user_id = ? AND status = 'accepted' AND share_type = 'synced'
          AND materialized_persona_id IS NOT NULL",
     )
     .bind(recipient_user_id)
@@ -573,6 +545,8 @@ async fn push_if_changed(
         // no-op, matching group_sync::engine's own contract.
         return Ok(false);
     };
+    // Paused while the folder is not there: nothing is created, no hash.
+    untrusted_folder_io::check_folder(&settings.folder_path).await?;
 
     let active_entities = entity_store::list_entities(
         owner_user_id,
@@ -634,8 +608,7 @@ async fn push_if_changed(
     let plaintext = serde_json::to_vec(&payload)?;
     let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &plaintext)?;
 
-    let path = sync_file_path(&settings.folder_path, share_id);
-    write_envelope_atomic(&path, &envelope).await?;
+    untrusted_folder_io::write_update(&settings.folder_path, share_id, envelope).await?;
 
     settings_store::record_push_result(
         owner_user_id,
@@ -719,15 +692,24 @@ async fn pull_if_newer(
     else {
         return Ok(false);
     };
+    untrusted_folder_io::check_folder(&settings.folder_path).await?;
+    // The folder is there again: an earlier "paused" no longer holds, and a
+    // failure below is recorded afresh.
+    if settings.last_error.is_some() {
+        settings_store::record_push_result(
+            recipient_user_id,
+            recipient_personal_key_hex,
+            persona_id,
+            share_id,
+            Ok(None),
+        )
+        .await?;
+    }
 
-    let path = sync_file_path(&settings.folder_path, share_id);
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Nobody has pushed anything yet -- not a failure.
-            return Ok(false);
-        }
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = untrusted_folder_io::read_update(&settings.folder_path, share_id).await?
+    else {
+        // Nobody has pushed anything yet -- not a failure.
+        return Ok(false);
     };
 
     let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &bytes)?;
@@ -1356,6 +1338,18 @@ mod tests {
     use crate::persistence::persona_store;
     use crate::test_support::ENV_MUTEX;
 
+    /// Where persistence::untrusted_folder_io puts an update; for the tests.
+    fn sync_dir(folder_path: &str, share_id: &str) -> std::path::PathBuf {
+        std::path::Path::new(folder_path)
+            .join("quietrabbit")
+            .join("persona-shares")
+            .join(share_id)
+    }
+
+    fn sync_file_path(folder_path: &str, share_id: &str) -> std::path::PathBuf {
+        sync_dir(folder_path, share_id).join("update.qrshare")
+    }
+
     struct TestEnv {
         _tempdir: tempfile::TempDir,
         _lock: tokio::sync::MutexGuard<'static, ()>,
@@ -1438,6 +1432,46 @@ mod tests {
         .expect("create_persona must succeed");
 
         (user_id, persona_id, key_hex, sharing_private_key)
+    }
+
+    /// items.id=1038: neither sweep query of this module takes a view-only
+    /// share, whatever columns shared.db fills in.
+    #[tokio::test]
+    async fn the_synced_sweep_lists_no_view_only_share() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x71).await;
+        let (recipient_id, recipient_persona, _, _) =
+            make_user_with_persona(pool, "Bob", 0x72).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::ViewOnly,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE pending_persona_shares SET status = 'accepted', materialized_persona_id = ?
+             WHERE id = ?",
+        )
+        .bind(&recipient_persona)
+        .bind(&share_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        assert!(list_outbound_shares(pool, &owner_id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(list_inbound_shares(pool, &recipient_id)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     async fn entity_row(user_id: &str, persona_id: &str, key_hex: &str, entity_id: &str) -> Entity {
@@ -4018,5 +4052,193 @@ mod tests {
                 .unwrap();
         assert_eq!(source.status, "active");
         assert_eq!(pair.active("phone").await, None);
+    }
+
+    /// items.id=1038: an update the recipient would refuse is never written,
+    /// and no hash is recorded for it, so a smaller one is sent later.
+    #[tokio::test]
+    async fn an_over_cap_push_writes_nothing_and_records_no_hash() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x73).await;
+        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0x74).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::Synced,
+        )
+        .await
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        settings_store::set_persona_share_sync_folder(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+            settings_store::SyncRole::Owner,
+            folder.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        save_general(
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            "note",
+            &"x".repeat(untrusted_folder_io::MAX_SHARE_FILE_BYTES),
+        )
+        .await;
+
+        let result = push_if_changed(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &share_id,
+            &recipient_id,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(PersonaSyncError::Folder(
+                untrusted_folder_io::ShareFolderError::TooLargeToSend
+            ))
+        ));
+        assert!(!sync_file_path(folder.path().to_str().unwrap(), &share_id).exists());
+        let settings = settings_store::get_persona_share_sync_settings(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.last_content_hash, None);
+    }
+
+    /// items.id=1038: a folder that is gone, or an empty one standing in its
+    /// place, pauses both sides; nothing is created, no hash is recorded, and
+    /// the next sweep after it returns carries on by itself.
+    #[tokio::test]
+    async fn a_missing_folder_pauses_the_share_until_it_is_back() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x75).await;
+        let (recipient_id, _, recipient_key, recipient_priv) =
+            make_user_with_persona(pool, "Bob", 0x76).await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::Synced,
+        )
+        .await
+        .unwrap();
+        let persona_id = accept_and_provision_sync(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key,
+            &recipient_priv,
+        )
+        .await
+        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("disk");
+        let away = parent.path().join("away");
+        std::fs::create_dir(&folder).unwrap();
+        let folder_path = folder.to_str().unwrap();
+        for (user, key, persona, role) in [
+            (
+                &owner_id,
+                &owner_key,
+                &owner_persona,
+                settings_store::SyncRole::Owner,
+            ),
+            (
+                &recipient_id,
+                &recipient_key,
+                &persona_id,
+                settings_store::SyncRole::Recipient,
+            ),
+        ] {
+            settings_store::set_persona_share_sync_folder(
+                user,
+                key,
+                persona,
+                &share_id,
+                role,
+                folder_path,
+            )
+            .await
+            .unwrap();
+        }
+        let owner_settings = || async {
+            settings_store::get_persona_share_sync_settings(
+                &owner_id,
+                &owner_key,
+                &owner_persona,
+                &share_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let recipient_error = || async {
+            settings_store::get_persona_share_sync_settings(
+                &recipient_id,
+                &recipient_key,
+                &persona_id,
+                &share_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .last_error
+        };
+        push_all_owned_shares(pool, &owner_id, &owner_key).await;
+        let hash = owner_settings().await.last_content_hash;
+        assert!(hash.is_some());
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+
+        std::fs::rename(&folder, &away).unwrap();
+        // With nothing changed first: the pause is noticed all the same.
+        for (empty_mount_point, changed) in [(false, false), (false, true), (true, true)] {
+            if changed {
+                save_general(&owner_id, &owner_persona, &owner_key, "note", "while away").await;
+            }
+            if empty_mount_point {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            push_all_owned_shares(pool, &owner_id, &owner_key).await;
+            pull_all_accepted_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+            let settings = owner_settings().await;
+            assert_eq!(settings.last_content_hash, hash);
+            for error in [settings.last_error, recipient_error().await] {
+                assert!(error.unwrap().starts_with("This share is paused"));
+            }
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::rename(&away, &folder).unwrap();
+        // With nothing new to read, the recipient's pause still ends.
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+        assert_eq!(recipient_error().await, None);
+        push_all_owned_shares(pool, &owner_id, &owner_key).await;
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+        let settings = owner_settings().await;
+        assert_ne!(settings.last_content_hash, hash);
+        assert_eq!(settings.last_error, None);
+        assert_eq!(recipient_error().await, None);
     }
 }

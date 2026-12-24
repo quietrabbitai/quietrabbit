@@ -185,6 +185,8 @@ mod tests {
     #[tokio::test]
     async fn set_then_get_round_trips_through_the_command_layer() {
         let _env = setup().await;
+        let folder = tempfile::tempdir().unwrap();
+        let folder_path = folder.path().to_str().unwrap().to_owned();
         let app = mock_app_with_pool(_env.pool.clone());
         let registry = app.state::<KeyRegistry>();
         populate_registry(
@@ -197,7 +199,7 @@ mod tests {
             PERSONA_1.to_owned(),
             "share-1".to_owned(),
             "owner".to_owned(),
-            "/mnt/nas/family".to_owned(),
+            folder_path.clone(),
             registry.clone(),
             app.state(),
         )
@@ -214,7 +216,7 @@ mod tests {
         .expect("get_persona_share_sync_folder must succeed")
         .expect("settings must exist after set_persona_share_sync_folder");
         assert_eq!(info.role, "owner");
-        assert_eq!(info.folder_path, "/mnt/nas/family");
+        assert_eq!(info.folder_path, folder_path);
         assert!(info.last_synced_at.is_none());
     }
 
