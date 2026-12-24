@@ -137,6 +137,10 @@ fn main() {
     #[cfg(target_os = "linux")]
     quietrabbit_lib::cloud_chat_gpu_pane::sandbox::dispatch_probe_mode();
 
+    // items.id=1080: the interrupted-run recovery at sign-in takes every run
+    // left live that started before this moment.
+    quietrabbit_lib::providers::utils::record_process_start();
+
     // Audit M-9: nothing QR writes is readable by another local user. umask
     // 077 before any thread, file or child process, so the data root, the
     // databases and their -wal/-shm files, logs, model downloads and every
@@ -1595,6 +1599,21 @@ mod tests {
         let first_cleanup = at("quietrabbit_lib::privacy_model::runtime::cancel();");
         assert!(handler < limit && limit < off_screen && off_screen < first_cleanup);
         assert!(production.contains("display.flush();"));
+    }
+
+    /// items.id=1080: the process start is recorded in main(), before Tauri
+    /// exists and so before any command can write a run.
+    #[test]
+    fn the_process_start_is_recorded_before_the_app_is_built() {
+        let main = include_str!("main.rs");
+        let main = &main[..main.find("#[cfg(test)]").expect("test module")];
+        let record = main
+            .find("quietrabbit_lib::providers::utils::record_process_start();")
+            .expect("main() must record the process start");
+        let builder = main
+            .find("tauri::Builder::default()")
+            .expect("the Tauri builder");
+        assert!(record < builder);
     }
 
     /// items.id=667: the single-instance plugin must be registered after both

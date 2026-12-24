@@ -5967,11 +5967,32 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
 /// database is open, to keep the window short in which a run resumed in the
 /// meantime could still be demoted (residual, accepted: the run overwrites the
 /// status when it ends).
+///
+/// items.id=1080: a run that started before this process did is taken whatever
+/// its age, so a quit and an immediate relaunch does not leave a reply "being
+/// written"; a run this process started keeps the threshold. Both times are
+/// wall clock. A clock set back between an earlier process and this one can make
+/// its run look like ours, which then waits for the threshold as before; a
+/// clock set back after this process started can make our run look earlier,
+/// which the lease check still protects while it is alive. A second app
+/// instance on the same data (only where the single-instance guard does not
+/// hold) sees none of the first one's leases: its sign-in marks the runs the
+/// first has live as `paused` until that process writes their status again.
 /// Python oracle: demote_interrupted_runs() standalone function.
 pub async fn demote_interrupted_runs(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
+) -> Result<Option<u64>, LifecycleError> {
+    let process_started_at = crate::providers::utils::process_started_at();
+    demote_interrupted_runs_since(user_id, persona_id, key_hex, process_started_at).await
+}
+
+async fn demote_interrupted_runs_since(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    process_started_at: Option<&str>,
 ) -> Result<Option<u64>, LifecycleError> {
     let threshold_minutes: i64 = std::env::var("QR_INTERRUPT_THRESHOLD_MINUTES")
         .ok()
@@ -6009,9 +6030,11 @@ pub async fn demote_interrupted_runs(
     let result = sqlx::query(
         "UPDATE focus_runs SET status = 'paused'
          WHERE status IN ('running', 'initializing')
-         AND unixepoch(started_at) < unixepoch('now', ? || ' minutes')",
+         AND (unixepoch(started_at) < unixepoch('now', ? || ' minutes')
+              OR julianday(started_at) < julianday(?))",
     )
     .bind(format!("-{threshold_minutes}"))
+    .bind(process_started_at)
     .execute(&mut conn)
     .await?;
 
@@ -10908,6 +10931,80 @@ mod tests {
         } else {
             std::env::remove_var("QR_DATA_ROOT");
         }
+    }
+
+    /// items.id=1080: seconds after a relaunch, what the earlier process left
+    /// live is demoted and what this one started is not; a live lease defers
+    /// both. Without a recorded start only the age threshold applies.
+    #[tokio::test]
+    async fn demote_interrupted_runs_takes_an_earlier_process_run_whatever_its_age() {
+        use crate::auth::writer_gate::{acquire, Kind};
+
+        with_temp_data_root(async {
+            let user_id = "demote-start-user";
+            let persona_id = "demote-start-persona";
+            setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
+
+            let ago = |seconds| (Utc::now() - Duration::seconds(seconds)).to_rfc3339();
+            let started = ago(3);
+            let rows = [
+                ("before-running", "running", ago(5)),
+                ("before-initializing", "initializing", ago(4)),
+                ("ours", "running", ago(1)),
+            ];
+            let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
+                .await
+                .expect("open_outputs_db must succeed");
+            for (id, status, started_at) in &rows {
+                sqlx::query(
+                    "INSERT INTO focus_runs (id, focus_id, status, started_at)
+                     VALUES (?, 'quick-ask', ?, ?)",
+                )
+                .bind(id)
+                .bind(status)
+                .bind(started_at)
+                .execute(&mut conn)
+                .await
+                .expect("seeding a focus_runs row must succeed");
+            }
+            let demote = |since: Option<String>| async move {
+                demote_interrupted_runs_since(
+                    user_id,
+                    persona_id,
+                    RESUME_TEST_KEY_HEX,
+                    since.as_deref(),
+                )
+                .await
+                .expect("the demote must succeed")
+            };
+
+            assert_eq!(demote(None).await, Some(0));
+            let reply = acquire(user_id, Kind::Reply).unwrap();
+            assert_eq!(demote(Some(started.clone())).await, None);
+            drop(reply);
+            assert_eq!(demote(Some(started)).await, Some(2));
+
+            let left: Vec<String> =
+                sqlx::query_scalar("SELECT id FROM focus_runs WHERE status != 'paused'")
+                    .fetch_all(&mut conn)
+                    .await
+                    .expect("the rows must still be readable");
+            assert_eq!(left, ["ours"]);
+        })
+        .await;
+    }
+
+    /// The test above passes its own start; this pins the one the sign-in uses.
+    #[test]
+    fn demote_interrupted_runs_passes_the_recorded_process_start() {
+        let source = include_str!("lifecycle.rs");
+        let start = source
+            .find("pub async fn demote_interrupted_runs(")
+            .expect("the function");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        assert!(body.contains("utils::process_started_at();"));
+        assert!(body.contains("key_hex, process_started_at).await"));
     }
 
     /// items.id=794: a stale `running` row is left alone while the user has a

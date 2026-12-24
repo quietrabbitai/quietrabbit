@@ -141,7 +141,13 @@ and store sweeps" below.
   (a) A re-entry that fails after its claim (a database error mid-way) leaves the run at awaiting_user with
       its EARLIER checkpoint, so a resume of a run that was paused re-runs the checkpointed step.
   (b) A crashed `running` run cannot be resumed in-session: it becomes paused at the next login
-      (demote_interrupted_runs).
+      (demote_interrupted_runs). items.id=1080: a run that started before this process did
+      (providers::utils::record_process_start, called early in main()) is demoted at that login whatever
+      its age; a run of this process only after QR_INTERRUPT_THRESHOLD_MINUTES (default 5). The live
+      reply/Focus-run lease check defers both. Wall clock: set back between two processes, the earlier
+      run waits for the threshold. A second instance on the same data (only where the single-instance
+      guard does not hold) marks the first one's live runs paused until that process writes their status
+      again.
   (c) The raw codes run_not_resumable and run_live:<status> reach the user (Try again notice, review modal
       error), like run_already_finished:. Wording is Chat-BRAND's.
   (d) Extraction is off everywhere (chat, Board, resume, scheduled sweep) until items.id=38.
