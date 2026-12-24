@@ -12,8 +12,16 @@
 //! A pending paste names its browser by target and render-handler generation,
 //! so it reaches only the pane or popup that asked, and nothing once that one
 //! is closed or replaced. Clipboard text is never stored or logged here.
+//!
+//! # Composed text (items.id=1076)
+//! What an input method composes reaches CEF through its IME calls, in order
+//! with the keys, so it waits behind a pending paste as they do. Chromium takes
+//! an empty composition where none is live to mean "delete the selection", so
+//! a cancel is sent only to a browser that is composing (`Compositions`).
+//! Composed text is what the person typed: it is never logged, and `Debug`
+//! does not print it.
 
-use cef::{KeyEvent, KeyEventType};
+use cef::{CefString, CompositionUnderline, ImplBrowserHost, KeyEvent, KeyEventType, Range};
 
 use crate::commands::cloud_chat_pane::{PaneEventModifiers, PaneKeyEventType};
 
@@ -27,6 +35,108 @@ pub struct KeyInput {
     /// UTF-16 code unit, 0 for a key with no character.
     pub character: u16,
     pub modifiers: PaneEventModifiers,
+}
+
+/// Text an input method is composing or has composed.
+#[derive(Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct Composed(String);
+
+impl Composed {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+}
+
+impl std::fmt::Debug for Composed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Composed(..)")
+    }
+}
+
+/// One step of a composition, as the frontend forwards it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(tag = "step", content = "text")]
+pub enum TextInput {
+    /// The composition as it reads now.
+    Compose(Composed),
+    /// Enter this text, in place of the composition if there is one.
+    Commit(Composed),
+    /// Drop the composition.
+    Cancel,
+    /// Keep the composition as entered text.
+    Finish,
+}
+
+/// What waits behind a pending paste.
+#[derive(Debug, Clone)]
+pub enum Input {
+    Key(KeyInput),
+    Text(TextInput),
+}
+
+/// Which browsers have a live composition.
+pub struct Compositions<T> {
+    live: Vec<(T, u64)>,
+}
+
+impl<T> Default for Compositions<T> {
+    fn default() -> Self {
+        Self { live: Vec::new() }
+    }
+}
+
+impl<T: PartialEq + Clone> Compositions<T> {
+    /// Records `input` for `target`'s browser. False if it must not be sent:
+    /// it would end a composition that browser does not have.
+    pub fn admit(&mut self, target: &T, generation: u64, input: &TextInput) -> bool {
+        let was_live = self
+            .live
+            .iter()
+            .any(|(t, g)| t == target && *g == generation);
+        self.live.retain(|(t, _)| t != target);
+        match input {
+            TextInput::Compose(Composed(text)) if !text.is_empty() => {
+                self.live.push((target.clone(), generation));
+                true
+            }
+            TextInput::Commit(_) => true,
+            TextInput::Compose(_) | TextInput::Cancel | TextInput::Finish => was_live,
+        }
+    }
+}
+
+/// Makes the CEF call for `input`.
+pub fn send_text(host: &cef::BrowserHost, input: &TextInput) {
+    // `{u32::MAX, u32::MAX}` is CEF's "at the cursor" (items.id=547).
+    let at_cursor = Range {
+        from: u32::MAX,
+        to: u32::MAX,
+    };
+    match input {
+        TextInput::Compose(Composed(text)) => {
+            // CEF counts in UTF-16 units. The caret sits after the text.
+            let end = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+            let underline = CompositionUnderline {
+                size: std::mem::size_of::<cef::sys::_cef_composition_underline_t>(),
+                range: Range { from: 0, to: end },
+                color: 0xff00_0000,
+                background_color: 0,
+                thick: 0,
+                style: Default::default(),
+            };
+            host.ime_set_composition(
+                Some(&CefString::from(text.as_str())),
+                Some(&[underline]),
+                Some(&at_cursor),
+                Some(&Range { from: end, to: end }),
+            );
+        }
+        TextInput::Commit(Composed(text)) => {
+            host.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&at_cursor), 0)
+        }
+        TextInput::Cancel => host.ime_cancel_composition(),
+        TextInput::Finish => host.ime_finish_composing_text(0),
+    }
 }
 
 /// What a forwarded key does besides, or instead of, reaching CEF.
@@ -74,7 +184,7 @@ struct Pending<T> {
     generation: u64,
     ticket: u64,
     fallback: Fallback,
-    held: Vec<KeyInput>,
+    held: Vec<Input>,
 }
 
 /// The pastes waiting for the clipboard, at most one per target. `T` names a
@@ -111,7 +221,7 @@ impl<T: PartialEq + Clone> PendingPastes<T> {
 
     /// Queues `input` behind `target`'s pending paste, or hands it back to be
     /// sent now. A paste left by an earlier browser of this target is dropped.
-    pub fn hold(&mut self, target: &T, generation: u64, input: KeyInput) -> Option<KeyInput> {
+    pub fn hold(&mut self, target: &T, generation: u64, input: Input) -> Option<Input> {
         let Some(at) = self.pending.iter().position(|p| p.target == *target) else {
             return Some(input);
         };
@@ -140,11 +250,7 @@ impl<T: PartialEq + Clone> PendingPastes<T> {
     /// Takes the paste the clipboard answered. `current` is the generation its
     /// target has now. `None` if the paste was given up on, or its browser is
     /// closed or replaced: nothing may then be delivered.
-    pub fn finish(
-        &mut self,
-        ticket: u64,
-        current: Option<u64>,
-    ) -> Option<(Fallback, Vec<KeyInput>)> {
+    pub fn finish(&mut self, ticket: u64, current: Option<u64>) -> Option<(Fallback, Vec<Input>)> {
         let at = self.pending.iter().position(|p| p.ticket == ticket)?;
         let pending = self.pending.remove(at);
         (current == Some(pending.generation)).then_some((pending.fallback, pending.held))
@@ -200,8 +306,21 @@ mod tests {
         }
     }
 
-    fn codes(held: &[KeyInput]) -> Vec<i32> {
-        held.iter().map(|k| k.windows_key_code).collect()
+    fn codes(held: &[Input]) -> Vec<i32> {
+        held.iter()
+            .map(|i| match i {
+                Input::Key(k) => k.windows_key_code,
+                Input::Text(_) => -1,
+            })
+            .collect()
+    }
+
+    fn typed(code: i32) -> Input {
+        Input::Key(key(code))
+    }
+
+    fn compose(text: &str) -> TextInput {
+        TextInput::Compose(Composed::new(text))
     }
 
     #[test]
@@ -227,13 +346,14 @@ mod tests {
     fn keys_typed_during_a_paste_wait_and_keep_their_order() {
         let mut p = PendingPastes::<&str>::default();
         let ticket = p.begin("a", 1, Fallback::Menu);
-        assert!(p.hold(&"a", 1, key(13)).is_none());
-        assert!(p.hold(&"a", 1, key(65)).is_none());
+        assert!(p.hold(&"a", 1, typed(13)).is_none());
+        assert!(p.hold(&"a", 1, Input::Text(compose("x"))).is_none());
+        assert!(p.hold(&"a", 1, typed(65)).is_none());
         // Another pane is not held up.
-        assert!(p.hold(&"b", 2, key(66)).is_some());
+        assert!(p.hold(&"b", 2, typed(66)).is_some());
         let (_, held) = p.finish(ticket, Some(1)).unwrap();
-        assert_eq!(codes(&held), [13, 65]);
-        assert!(p.hold(&"a", 1, key(13)).is_some());
+        assert_eq!(codes(&held), [13, -1, 65]);
+        assert!(p.hold(&"a", 1, typed(13)).is_some());
     }
 
     #[test]
@@ -255,7 +375,7 @@ mod tests {
         let stale = p.begin("a", 1, Fallback::Menu);
         // The replacement's keys are not held behind the old paste, which goes.
         assert!(!p.is_pending(&"a", 2));
-        assert!(p.hold(&"a", 2, key(13)).is_some());
+        assert!(p.hold(&"a", 2, typed(13)).is_some());
         assert!(p.finish(stale, Some(2)).is_none());
     }
 
@@ -271,7 +391,61 @@ mod tests {
         assert!(p.finish(b, Some(2)).is_some());
     }
 
-    /// Clipboard and selection text, and anything that names a typed key,
+    #[test]
+    fn only_a_composing_browser_is_told_to_stop() {
+        use TextInput::{Cancel, Finish};
+        let commit = TextInput::Commit(Composed::new("x"));
+        let mut c = Compositions::<&str>::default();
+        for nothing_live in [Cancel, Finish, compose("")] {
+            assert!(!c.admit(&"a", 1, &nothing_live));
+        }
+        assert!(c.admit(&"a", 1, &commit), "a commit needs no composition");
+
+        for end in [Cancel, Finish, compose(""), commit] {
+            assert!(c.admit(&"a", 1, &compose("x")));
+            assert!(c.admit(&"a", 1, &end));
+            assert!(!c.admit(&"a", 1, &Cancel), "it ended");
+        }
+
+        // Another browser of the same target, or another target, has none.
+        assert!(c.admit(&"a", 1, &compose("x")));
+        assert!(!c.admit(&"b", 1, &Cancel));
+        assert!(!c.admit(&"a", 2, &Cancel));
+    }
+
+    #[test]
+    fn debug_never_prints_composed_text() {
+        let text = TextInput::Compose(Composed::new("zebra-marker"));
+        let command = crate::cloud_chat_gpu_pane::pane_host::PaneCommand::PaneText {
+            key: "p".into(),
+            input: text.clone(),
+        };
+        let held = [
+            Input::Text(text),
+            Input::Text(TextInput::Commit(Composed::new("zebra-marker"))),
+        ];
+        for printed in [format!("{command:?}"), format!("{held:?}")] {
+            assert!(printed.contains("Composed(..)"), "{printed}");
+            assert!(!printed.contains("zebra"), "{printed}");
+        }
+    }
+
+    /// Neither can be reached without a running app.
+    #[test]
+    fn a_menu_paste_and_a_new_popup_end_the_composition() {
+        let host = include_str!("pane_host.rs");
+        let body = |name: &str| {
+            let from = host.split(name).nth(1).unwrap();
+            from.split("\n    }\n").next().unwrap()
+        };
+        let paste = body("\n    fn menu_paste(");
+        let cancel = paste.find("end_composition(&target, TextInput::Cancel)");
+        assert!(cancel.unwrap() < paste.find("pastes.begin(").unwrap());
+        let popup = body("\n    fn drain_popup_requests(");
+        assert!(popup.contains("TextInput::Finish"));
+    }
+
+    /// Clipboard and selection text, composed text, and anything that names a typed key,
     /// must not reach a log line.
     #[test]
     fn no_log_line_of_the_pane_host_names_clipboard_text() {
@@ -281,15 +455,21 @@ mod tests {
             ("key_input.rs", include_str!("key_input.rs")),
             ("pane_command.rs", include_str!("pane_command.rs")),
             ("linux/keycodes.rs", include_str!("linux/keycodes.rs")),
+            ("render.rs", include_str!("render.rs")),
         ] {
-            let code = src.split("#[cfg(test)]").next().unwrap();
+            // Up to the first test module: render.rs has test-only
+            // functions long before its end.
+            let code = src.split("#[cfg(test)]\nmod ").next().unwrap();
             for body in code.split("log::").skip(1) {
                 let body = body.split(");").next().unwrap();
+                // Chromium's name for a load error, not anything typed.
+                let body = body.replace("text={error_text:?}", "");
                 let named = body
                     .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                     .any(|word| {
                         [
                             "text",
+                            "composed",
                             "selected",
                             "character",
                             "dom_code",

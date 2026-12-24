@@ -56,6 +56,7 @@ use crate::cloud_chat_gpu_pane::nav_hosts::{
 };
 use crate::cloud_chat_gpu_pane::pane_scale::ViewSizeCheck;
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
+use crate::commands::cloud_chat_pane::PaneCaretPayload;
 use crate::commands::cloud_chat_pane::PaneRectFraction;
 use crate::provider_credentials::opener::{SystemOpener, UrlOpener};
 
@@ -882,6 +883,21 @@ wrap_render_handler! {
         // height <= 0) are this function's actual safety enforcement for
         // the from_raw_parts call further down; the lint just can't see
         // that from the signature alone.
+        // items.id=1076: numbers only; the composed text is not passed on.
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&cef::Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            report_caret(
+                &self.handler.app_handle,
+                &self.handler.pane_key,
+                false,
+                character_bounds,
+            );
+        }
+
         #[allow(clippy::not_unsafe_ptr_arg_deref)]
         fn on_paint(
             &self,
@@ -1079,6 +1095,21 @@ wrap_render_handler! {
             let pending = PendingPaint::Accelerated { info };
             POPUP_PENDING_PAINT.put(&self.handler.pane_key, self.handler.generation, pending);
             request_redraw(&self.handler.app_handle);
+        }
+
+        // items.id=1076: numbers only; the composed text is not passed on.
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&cef::Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            report_caret(
+                &self.handler.app_handle,
+                &self.handler.pane_key,
+                true,
+                character_bounds,
+            );
         }
 
         #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -1737,6 +1768,22 @@ wrap_life_span_handler! {
 impl LifeSpanHandlerBuilder {
     pub(crate) fn build(handler: PaneLifeSpanHandler) -> cef::LifeSpanHandler {
         Self::new(handler)
+    }
+}
+
+/// items.id=1076: tells the frontend where the composed text ends.
+fn report_caret(
+    app_handle: &tauri::AppHandle,
+    pane_key: &PaneKey,
+    popup: bool,
+    bounds: Option<&[Rect]>,
+) {
+    use tauri::Emitter;
+    let Some(caret) = PaneCaretPayload::at_end_of(pane_key, popup, bounds) else {
+        return;
+    };
+    if let Err(e) = app_handle.emit("cloud-chat-caret", &caret) {
+        log::warn!("cloud_chat_gpu_pane::render: failed to emit cloud-chat-caret: {e}");
     }
 }
 

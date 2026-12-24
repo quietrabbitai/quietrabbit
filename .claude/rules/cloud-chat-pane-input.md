@@ -35,6 +35,20 @@ paths:
 - Every forwarded input goes through inputQueue.ts's `sendInput`, one at a time,
   or two invokes can arrive out of order.
 
+### Composed text (items.id=1076)
+- `forward_pane_text`/`forward_popup_text` carry `key_input::TextInput` to
+  CEF's IME calls (`send_text`), held behind a pending paste like keys. No
+  frontend sends it yet (U3).
+- Every send goes through `Compositions::admit`: Chromium takes an empty
+  composition, or a cancel, with none live to mean "delete the selection".
+  tests/cef_key_input.rs shows it.
+- Menu Paste cancels a live composition; a new popup finishes the pane's.
+- The page can end a composition by itself (a click in it), which QR does
+  not learn: the frontend must send Finish before forwarding a click.
+- Composed text is `Composed`, whose `Debug` prints none of it.
+- `cloud-chat-caret` carries the last composed character's box in view pixels
+  (provider id, popup flag, numbers).
+
 ### Frame pacing and popups inside popups (items.id=1076)
 - A popup is paced by CEF (`render::configure_popup`), a pane by QR
   (`pump_begin_frames`). Never pace a popup from QR: one that navigated back

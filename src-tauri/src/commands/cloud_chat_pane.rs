@@ -58,6 +58,7 @@
 // this module's async Tokio context, no need to route through the
 // main-thread-only pane host at all.
 
+use crate::cloud_chat_gpu_pane::key_input::TextInput;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -217,6 +218,34 @@ pub enum PaneMouseButton {
     Left,
     Middle,
     Right,
+}
+
+/// items.id=1076: `cloud-chat-caret` event payload: where the composed text
+/// ends in a pane (or its popup), in that browser's view pixels, page zoom
+/// included. The frontend puts its input method's candidate window there.
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+pub struct PaneCaretPayload {
+    pub provider_id: String,
+    pub popup: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl PaneCaretPayload {
+    /// The last character's box. None when CEF reports no characters.
+    pub fn at_end_of(provider_id: &str, popup: bool, bounds: Option<&[cef::Rect]>) -> Option<Self> {
+        let last = bounds?.last()?;
+        Some(Self {
+            provider_id: provider_id.to_owned(),
+            popup,
+            x: last.x,
+            y: last.y,
+            width: last.width,
+            height: last.height,
+        })
+    }
 }
 
 /// items.id=364: a pane's own Ctrl+=/Ctrl+-/Ctrl+0 shortcuts, intercepted by
@@ -1304,6 +1333,52 @@ pub async fn forward_pane_key(
                 dom_code,
                 character,
                 modifiers,
+            })
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// items.id=1076: composed text for a pane, in the order the input method
+/// reported it (`key_input::TextInput`). Keys go to `forward_pane_key`.
+#[tauri::command]
+#[specta::specta]
+pub async fn forward_pane_text(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    provider_id: String,
+    input: TextInput,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    ensure_cef_available()?;
+    app_handle
+        .run_on_main_thread(move || {
+            pane_host::dispatch(PaneCommand::PaneText {
+                key: provider_id,
+                input,
+            })
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// items.id=1076: `forward_pane_text` for the pane's popup; `provider_id` is
+/// the parent pane's.
+#[tauri::command]
+#[specta::specta]
+pub async fn forward_popup_text(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    provider_id: String,
+    input: TextInput,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    ensure_cef_available()?;
+    app_handle
+        .run_on_main_thread(move || {
+            pane_host::dispatch(PaneCommand::PopupText {
+                key: provider_id,
+                input,
             })
         })
         .map_err(|e| e.to_string())

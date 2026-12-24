@@ -777,6 +777,16 @@ export const commands = {
 	 */
 	forwardPopupKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, domCode: string, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_popup_key", { providerId, eventType, windowsKeyCode, domCode, character, modifiers })),
 	/**
+	 *  items.id=1076: composed text for a pane, in the order the input method
+	 *  reported it (`key_input::TextInput`). Keys go to `forward_pane_key`.
+	 */
+	forwardPaneText: (providerId: string, input: TextInput) => typedError<null, string>(__TAURI_INVOKE("forward_pane_text", { providerId, input })),
+	/**
+	 *  items.id=1076: `forward_pane_text` for the pane's popup; `provider_id` is
+	 *  the parent pane's.
+	 */
+	forwardPopupText: (providerId: string, input: TextInput) => typedError<null, string>(__TAURI_INVOKE("forward_popup_text", { providerId, input })),
+	/**
 	 *  items.id=853: the user closes `provider_id`'s popup (the content-head
 	 *  "Close popup" button, or Ctrl+W while one is open). `provider_id` names the
 	 *  *parent* pane, as for the other popup commands. A no-op, not an error, when
@@ -1511,6 +1521,9 @@ export type CollectionConsentState = {
 	/**  The promise ids the current text cites. Prose is i18n copy keyed by id. */
 	promises: string[],
 };
+
+/**  Text an input method is composing or has composed. */
+export type Composed = string;
 
 export type ConsentAction = "consent" | "revoke";
 
@@ -3841,6 +3854,17 @@ export type SubmitFrictionGateDecisionRequest = {
 };
 
 export type SubscriptionStatus = "free" | "paid";
+
+/**  One step of a composition, as the frontend forwards it. */
+export type TextInput = 
+/**  The composition as it reads now. */
+{ step: "Compose"; text: Composed } | 
+/**  Enter this text, in place of the composition if there is one. */
+{ step: "Commit"; text: Composed } | 
+/**  Drop the composition. */
+{ step: "Cancel" } | 
+/**  Keep the composition as entered text. */
+{ step: "Finish" };
 
 export type TopicInfo = {
 	id: string,
