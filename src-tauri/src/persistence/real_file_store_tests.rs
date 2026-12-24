@@ -18,15 +18,15 @@ use sqlx::Connection;
 
 use crate::conductor::privacy::logger::{DisclosureLogEntry, DisclosureLogger};
 use crate::persistence::dedup_store::{
-    list_pending_candidates, resolve_candidate, scan_for_duplicates, FocusDedupDeclaration,
-    MatchStrategy, Resolution,
+    list_pending_candidates, resolve_candidate, scan_for_duplicates, CombineRule,
+    FocusDedupDeclaration, MatchStrategy, Resolution, UserGeneratedField,
 };
 use crate::persistence::disclosure_log_store::{write_web_search, SqliteDisclosureLogger};
 use crate::persistence::entity_store::{
     create_entity, get_entity, list_entities, retire_entity, update_entity, EntityFilter,
     EntityUpdate, OwnerFilter, ParentFilter,
 };
-use crate::persistence::personal_store::open_personal_db;
+use crate::persistence::personal_store::{create_entity_fact_with_policy_conn, open_personal_db};
 use crate::persistence::source_registry_store::{
     apply_source_update, get_source, import_record, list_record_ids_for_source, list_sources,
     mark_source_imported, register_source, set_source_status, RefreshVerdict,
@@ -609,5 +609,149 @@ async fn a_refresh_after_the_users_edit_does_not_overwrite_it() {
             .await
             .unwrap(),
         [id]
+    );
+}
+
+/// Two imported records with one source URL, and the candidate that pairs them.
+/// Returns (candidate, the record KeepA keeps, the record it removes).
+async fn a_candidate_pair() -> (String, String, String) {
+    let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for name in ["Rye A", "Rye B"] {
+        let url = Some("https://example.invalid/same");
+        ids.push(
+            import_record(USER, PERSONA, KEY, &source, "recipe", name, &[], url, None)
+                .await
+                .unwrap(),
+        );
+    }
+    scan_for_duplicates(USER, PERSONA, KEY, &merge_decl(), &ids)
+        .await
+        .unwrap();
+    let pending = list_pending_candidates(USER, PERSONA, KEY, "cooking")
+        .await
+        .unwrap()
+        .remove(0);
+    (pending.id, pending.record_id_a, pending.record_id_b)
+}
+
+fn merge_decl() -> FocusDedupDeclaration {
+    FocusDedupDeclaration {
+        user_generated_fields: vec![UserGeneratedField {
+            field_name: "notes".to_owned(),
+            combine: CombineRule::ConcatenateWithAttribution,
+        }],
+        ..url_decl()
+    }
+}
+
+/// Give a record a "notes" fact through the real fact writer.
+async fn add_note(entity: &str, value: &str, sensitivity: &str, from: Option<&str>) {
+    let policy = if from.is_some() {
+        "not_permitted"
+    } else {
+        "pass"
+    };
+    let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
+    create_entity_fact_with_policy_conn(
+        &mut conn,
+        Some(entity),
+        "notes",
+        value,
+        sensitivity,
+        policy,
+        policy,
+        "interview",
+        from.unwrap_or(PERSONA),
+        from.is_some(),
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
+// The merge writes the carried fact, then the loser's tombstone, then the
+// candidate's status. No suite ran a KeepA or KeepB on a real file.
+#[tokio::test]
+async fn a_merge_is_whole_or_not_at_all() {
+    let _root = DataRoot::new().await;
+    let (candidate, winner, loser) = a_candidate_pair().await;
+    add_note(&loser, "synthetic crust note", "medical", None).await;
+    exec(
+        "CREATE TRIGGER t214 BEFORE UPDATE ON dedup_candidates
+         BEGIN SELECT RAISE(ABORT, 't214'); END",
+    )
+    .await;
+    let decl = merge_decl();
+    let resolve = || resolve_candidate(USER, PERSONA, KEY, &decl, &candidate, Resolution::KeepA);
+    let notes_of_winner = format!(
+        "SELECT field_value || '|' || sensitivity || '|' || source_persona_id
+         FROM entity_facts WHERE entity_id = '{winner}' AND field_name = 'notes'"
+    );
+
+    let failed = resolve().await.unwrap_err().to_string();
+    assert!(failed.contains("t214"), "{failed}");
+    assert!(column(&notes_of_winner).await.is_empty());
+    let untouched = get_entity(USER, PERSONA, KEY, &loser)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(untouched.status, "active");
+
+    exec("DROP TRIGGER t214").await;
+    resolve().await.expect("still pending after the failed try");
+    assert_eq!(
+        column(&notes_of_winner).await,
+        [format!("synthetic crust note|medical|{PERSONA}")]
+    );
+    let removed = get_entity(USER, PERSONA, KEY, &loser)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.status, "user_deleted");
+    assert!(list_pending_candidates(USER, PERSONA, KEY, "cooking")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!on_disk_in_clear("synthetic crust note"));
+}
+
+#[tokio::test]
+#[ignore = "items.id=214 finding: carry_user_fields_conn copies neither cross_persona_export, \
+            origin_persona_id nor abstraction_tier2/3 (production code, not fixed here)"]
+async fn a_merged_copy_keeps_the_facts_export_mark_and_policy() {
+    let _root = DataRoot::new().await;
+    let (candidate, winner, loser) = a_candidate_pair().await;
+    add_note(
+        &loser,
+        "synthetic crust note",
+        "medical",
+        Some("other-persona"),
+    )
+    .await;
+
+    resolve_candidate(
+        USER,
+        PERSONA,
+        KEY,
+        &merge_decl(),
+        &candidate,
+        Resolution::KeepA,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        column(&format!(
+            "SELECT cross_persona_export || '|' || IFNULL(origin_persona_id, '-') || '|' ||
+                    abstraction_tier2 || '|' || abstraction_tier3
+             FROM entity_facts WHERE entity_id = '{winner}' AND field_name = 'notes'"
+        ))
+        .await,
+        ["1|other-persona|not_permitted|not_permitted"]
     );
 }
