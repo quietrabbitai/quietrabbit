@@ -23,9 +23,6 @@ messages give the same pieces.
   pasted material: over 1,000 characters (web search's MAX_TURN_CHARS) or holding
   http://, https:// or www. write when the latest holds a writing word; in a message over
   1,000 characters only where the word starts in the first or ends in the last 300.
-  Where lookup AND write are both picked, core, write, lookup_write are sent, in that
-  order, and lookup is not. Do not replace lookup_write's "never a value" with "write the
-  text anyway": a tested variant without it stated invented opening hours as fact.
   Nothing marks pasted search results, so the paste rule stands in for "an approved search
   result is in the chat" (Jason's ruling). Limits: a short paste with no address still
   gets lookup; one shared link turns lookup off until it leaves the window.
@@ -46,7 +43,12 @@ messages give the same pieces.
   for lookup-plus-writing requests, but llama3.1:8b then asked for an email address instead
   of writing the rail refund email (3 of 6). Do not ship it again without a measurement.
   The failure came with write version 2: the rail request is writing only, so lookup_write
-  was not sent with it. Version 3 keeps "leave a blank" and has no example.
+  was not sent with it.
+- TRIED AND REVERTED (2026-12-23): write version 3 (version 1 without its examples) beside
+  the lookup_write piece (core, write, lookup_write, no lookup piece). Every mark passed on
+  llama3.1:8b, the rail email included; llama3.2:3b wrote a text for 1 of 12 replies to the
+  two earlier lookup-plus-writing cases (mark: 2). Commit 8ad841e holds it. A lookup_write
+  wording without "never a value" stated invented opening hours as fact: do not drop it.
 - THE HIDDEN-DETAILS PIECE is not shipped (parked until something makes numbered markers).
 - MEASUREMENT: conductor/instruction_pieces_measure.rs (ignored; its header has the
   command) on the bundled sidecar, on ports 21460-21463, over
