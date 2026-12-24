@@ -1274,6 +1274,8 @@ async fn async_main() {
             if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() {
                 log::info!("main: RunEvent::Exit — closing panes and shutting down CEF");
                 quietrabbit_lib::cloud_chat_gpu_pane::pane_host::close_all_panes();
+                // items.id=992: the closes above are only asked for.
+                wait_for_browsers_to_close();
                 cef::shutdown();
             }
             // items.id=1012: WebKitGTK's helper processes are children of this
@@ -1375,6 +1377,23 @@ async fn async_main() {
             install_exit_signal_handlers(app_handle.clone());
         }
     });
+}
+
+/// How long the exit waits for CEF's browsers to close (items.id=992).
+const BROWSER_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits for the browsers to close and logs the outcome, in numbers only.
+fn wait_for_browsers_to_close() {
+    let started = std::time::Instant::now();
+    let left = quietrabbit_lib::cloud_chat_gpu_pane::pane_host::wait_for_browsers_closed(
+        BROWSER_CLOSE_WAIT,
+    );
+    let ms = started.elapsed().as_millis();
+    if left == 0 {
+        log::info!("main: RunEvent::Exit — CEF browsers closed in {ms} ms");
+    } else {
+        log::warn!("main: RunEvent::Exit — {left} CEF browser(s) still open after {ms} ms");
+    }
 }
 
 /// Signals that stop the app through the normal exit path (items.id=842).
@@ -1573,6 +1592,31 @@ mod tests {
         let first_cleanup = at("quietrabbit_lib::privacy_model::runtime::cancel();");
         assert!(handler < limit && limit < off_screen && off_screen < first_cleanup);
         assert!(production.contains("display.flush();"));
+    }
+
+    /// items.id=992: the exit waits, between asking the panes to close and
+    /// shutting CEF down. A textual check of this file.
+    #[test]
+    fn the_exit_handler_waits_for_browsers_before_cef_shutdown() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let handler = production
+            .split("if let tauri::RunEvent::Exit = event {")
+            .nth(1)
+            .expect("the exit handler");
+        let at = |needle: &str| {
+            handler
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+        let close = at("pane_host::close_all_panes();");
+        let wait = at("wait_for_browsers_to_close();");
+        let shutdown = at("cef::shutdown();");
+        assert!(close < wait && wait < shutdown);
+        assert!(production.contains("from_secs(2);"));
     }
 
     /// items.id=667: the single-instance plugin must be registered after both
