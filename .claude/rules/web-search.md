@@ -3,6 +3,7 @@ paths:
   - "src-tauri/src/conductor/web_search/**"
   - "src-tauri/src/commands/web_search.rs"
   - "src-tauri/tests/fixtures/web_search_calibration.json"
+  - "src-tauri/tests/web_search_filter_unavailable.rs"
   - "frontend/src/webSearch/**"
 ---
 
@@ -19,14 +20,16 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
   60-case calibration again (at least 80% found, at most 10% false cards; web_search/measure.rs).
   llama3.2:3b failed it (29 and 18 false cards of 30).
 - INPUT. The user's own last three turns; a latest message over 1,000 characters skips; earlier ones are
-  cut to 1,000. Output is one line, NONE or "SEARCH: text"; anything else is no card.
+  cut to 1,000. A crisis-flagged turn among the three is left out, with no older one in its place
+  (decisions.id=1007 addendum 3; the local check is repeated, nothing is stored). Output is one line, NONE or "SEARCH: text"; anything else is no card.
 - CANCEL (approval::WebSearchStore, one process-global store). The detection holds no writer lease (it
   writes nothing). It is aborted by a new message (send_message, send_api_chat_message, submit_focus_run,
   resume_run), a left or archived chat, every lock (idle_timeout::lock_session) and writer_gate::begin_drain.
   An epoch counter stops a late detection from starting or publishing. A new lock or clear path must call it.
 - CHECK (check.rs). Privacy Filter spans plus every current entity_facts value. Fails closed in debug
   builds too: no filter, a failure or unreadable values give a one-line notice and nothing to send. Only
-  the filter's types and saved values are caught (a health topic with no name is not).
+  the filter's types and saved values are caught (a health topic with no name is not), and a saved
+  value under 4 characters is not matched (carry_scan::MIN_VALUE_CHARS).
 - CEILING. focus_settings(persona, quick-ask).max_permitted_tier. local_only or unreadable: one line, no
   search; checked again at open. The .focus max_routing_tier is not read here (it would forbid all).
 - APPROVAL. Memory only, single use, per user, Persona, chat and run. No command takes an address, and
