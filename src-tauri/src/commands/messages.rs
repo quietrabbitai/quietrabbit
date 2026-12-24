@@ -238,14 +238,14 @@ pub(crate) fn build_conversation_prompt(history: &[message_store::MessageRecord]
 /// local run, so it must not reach an external destination. The user's own turns are
 /// kept verbatim. Both forms come from ONE fold (fold_window), so this text is a strict
 /// subset of the local one by construction, and a test pins it.
-fn build_user_turns_prompt(history: &[message_store::MessageRecord]) -> String {
+pub(crate) fn build_user_turns_prompt(history: &[message_store::MessageRecord]) -> String {
     fold_window(history, false)
 }
 
 /// items.id=906: the user's messages of the same window, one string each, verbatim and
 /// without a label: what a first draft reads beside its brief. Taken from the rows, not
 /// from a fold, so a message holding `User: ` or `Assistant: ` lines is left whole.
-fn build_user_messages(history: &[message_store::MessageRecord]) -> Vec<String> {
+pub(crate) fn build_user_messages(history: &[message_store::MessageRecord]) -> Vec<String> {
     let start = history.len().saturating_sub(HISTORY_WINDOW);
     history[start..]
         .iter()

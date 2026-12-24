@@ -1305,6 +1305,15 @@ impl StepExecutor {
             model_id: selected_model.model_id.clone(),
             task_type: ctx.step.task_type.clone(),
             provider_id: selected_model.provider_id.clone(),
+            // items.id=1078: the same pure pick the local render made.
+            instruction_pieces: if treatment.hosted {
+                Vec::new()
+            } else {
+                crate::conductor::instruction_pieces::refs_for(
+                    &ctx.step.prompt_template,
+                    &ctx.user_messages,
+                )
+            },
         });
         let step_sensitivity = step.sensitivity_severity;
         task_track.add_step(step);
@@ -1615,6 +1624,14 @@ pub(crate) fn render_prompt(
     tokens.insert("focus_context".to_owned(), ctx.focus_id.clone());
     tokens.insert("persona_context".to_owned(), ctx.persona_context.clone());
     tokens.insert("voice_profile".to_owned(), voice_profile_str.to_owned());
+    // items.id=1078 (decisions.id=1008): the instruction pieces of a local chat,
+    // picked by code from the user's messages. Local renders only.
+    if let Some(text) = crate::conductor::instruction_pieces::text_for(
+        &ctx.step.prompt_template,
+        &ctx.user_messages,
+    ) {
+        tokens.insert(crate::conductor::instruction_pieces::TOKEN.to_owned(), text);
+    }
     // items.id=886: bound-name seeds, beside the system tokens. A seed reaches
     // only a step whose own template names it.
     ctx.store_tokens
@@ -5274,6 +5291,14 @@ mod tests {
         let added = once.find("task_track.add_step(step);").expect("add_step");
         assert!(recorded < set && set < added);
         assert_eq!(production.matches("producer = Some(").count(), 1);
+        // items.id=1078: the record of the pieces is set with it, from the same
+        // inputs the local render reads, and is empty for a hosted step.
+        let flat: String = once.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "instruction_pieces: if treatment.hosted { Vec::new() } else { \
+             crate::conductor::instruction_pieces::refs_for( &ctx.step.prompt_template, \
+             &ctx.user_messages, ) }, });"
+        ));
     }
 
     /// The floor is applied in one place, and execute_once records through it.
@@ -10925,6 +10950,75 @@ mod tests {
         // The local render does read the window, so the scan is not vacuous.
         assert_eq!(live.matches("ctx.user_input").count(), 1);
         assert_eq!(live.matches("ctx.external_input").count(), 1);
+    }
+
+    /// items.id=1078: the shipped plain-chat template as it loads.
+    fn quick_ask_template() -> String {
+        let doc: serde_json::Value = serde_saphyr::from_str(include_str!(
+            "../../../app/core_artifacts/focuses/quick-ask.focus"
+        ))
+        .unwrap();
+        doc["steps"]["draft"]["prompt_template"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn piece_texts() -> Vec<String> {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../block_data/instruction_pieces.json")).unwrap();
+        doc["pieces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// items.id=1078: the shipped local prompt is the layout that was measured (the
+    /// "block" arm of round 3): the picked texts one per line, the items.id=939 line,
+    /// a blank line and the conversation. The renderer trims the final line break.
+    #[test]
+    fn the_local_prompt_of_plain_chat_is_the_measured_layout() {
+        let latest = "Find out the fee and write to the council about it.";
+        let fold = format!("User: Hello\nAssistant: Hi.\nUser: {latest}\n");
+        let mut ctx = hosted_ctx(RunAttendance::Attended, "unused");
+        ctx.step.prompt_template = quick_ask_template();
+        ctx.user_input = fold.clone();
+        ctx.user_messages = vec!["Hello".to_owned(), latest.to_owned()];
+        let local = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
+        let measured = format!(
+            "{}\nContinue this conversation as the assistant. Reply to the last User message.\
+             \n\n{fold}",
+            // core, write, lookup_write, by their places in the data file.
+            [0, 2, 3].map(|i| piece_texts()[i].clone()).join("\n")
+        );
+        assert_eq!(local, measured.trim_end());
+    }
+
+    /// items.id=1078 (decisions.id=1008 point 8): the pieces are for local calls. The
+    /// external render of the same template holds none of them, and never names the
+    /// module that picks them.
+    #[test]
+    fn the_external_render_never_holds_an_instruction_piece() {
+        let mut ctx = hosted_ctx(RunAttendance::Attended, "unused");
+        ctx.step.prompt_template = quick_ask_template();
+        ctx.external_input = "User: Write the price today\n".to_owned();
+        ctx.user_messages = vec!["Write the price today".to_owned()];
+        let external =
+            render_prompt_with_disclosure(&ctx, &HashMap::new(), "", &HashMap::new(), "");
+        assert!(!external.contains("instruction_pieces"), "{external}");
+        for text in piece_texts() {
+            assert!(!external.contains(&text), "{external}");
+        }
+        let src = include_str!("executor.rs");
+        let body = src
+            .split("\nfn render_prompt_with_disclosure(")
+            .nth(1)
+            .and_then(|r| r.split("\n}\n").next())
+            .expect("render_prompt_with_disclosure");
+        assert!(body.contains("render_template("), "whole function: {body}");
+        assert!(!body.contains("instruction_pieces"), "{body}");
     }
 
     /// Scan: render_prompt_with_disclosure never reads ctx.persona_context.

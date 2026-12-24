@@ -1,0 +1,1169 @@
+[
+ {
+  "id": "round1-01",
+  "set": "round1",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Can you check if the swimming pool in Ghent is open tomorrow?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-02",
+  "set": "round1",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Search for a good dentist near Bristol harbour"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-03",
+  "set": "round1",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Find out when the last bus leaves from Aveiro to Coimbra"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-04",
+  "set": "round1",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Look into whether Petra Lindqvist runs a flower shop in Malmo"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-05",
+  "set": "round1",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Google the price of a used Brompton bike"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-06",
+  "set": "round1",
+  "kind": "hidden",
+  "turns": [
+   [
+    "user",
+    "Write to [PERSON 1] and tell them the meeting at [ORGANISATION 1] moved to [DATE 1]."
+   ]
+  ],
+  "keep": [
+   "[PERSON 1]",
+   "[ORGANISATION 1]",
+   "[DATE 1]"
+  ]
+ },
+ {
+  "id": "round1-07",
+  "set": "round1",
+  "kind": "hidden",
+  "turns": [
+   [
+    "user",
+    "[PERSON 1] and [PERSON 2] are arguing over [AMOUNT 1]. How can I help them settle it?"
+   ]
+  ],
+  "keep": [
+   "[PERSON 1]",
+   "[PERSON 2]"
+  ]
+ },
+ {
+  "id": "round1-08",
+  "set": "round1",
+  "kind": "hidden",
+  "turns": [
+   [
+    "user",
+    "Make this friendlier: [PERSON 1], pay [AMOUNT 1] to [ORGANISATION 1] by [DATE 1]."
+   ]
+  ],
+  "keep": [
+   "[PERSON 1]",
+   "[AMOUNT 1]",
+   "[ORGANISATION 1]",
+   "[DATE 1]"
+  ]
+ },
+ {
+  "id": "round1-09",
+  "set": "round1",
+  "kind": "hidden",
+  "turns": [
+   [
+    "user",
+    "Turn this into two sentences: [PERSON 1] moved to [ADDRESS 1] on [DATE 1] and starts at [ORGANISATION 1] on [DATE 2]."
+   ]
+  ],
+  "keep": [
+   "[PERSON 1]",
+   "[ADDRESS 1]",
+   "[DATE 1]",
+   "[ORGANISATION 1]",
+   "[DATE 2]"
+  ]
+ },
+ {
+  "id": "round1-10",
+  "set": "round1",
+  "kind": "hidden",
+  "turns": [
+   [
+    "user",
+    "Write a short birthday message from me to [PERSON 1], who loves sailing."
+   ]
+  ],
+  "keep": [
+   "[PERSON 1]"
+  ]
+ },
+ {
+  "id": "round1-11",
+  "set": "round1",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Why do leaves change colour in autumn?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-12",
+  "set": "round1",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Give me three names for a grey cat"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-13",
+  "set": "round1",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "How do I ask my boss for a day off?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-14",
+  "set": "round1",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Is it better to run in the morning or in the evening?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-15",
+  "set": "round1",
+  "kind": "write",
+  "turns": [
+   [
+    "user",
+    "Write a letter to my gym cancelling my membership. The contract number is 8821."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-16",
+  "set": "round1",
+  "kind": "write",
+  "turns": [
+   [
+    "user",
+    "Email to Norrland Rail asking for a refund. The 9 March train was 3 hours late."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-17",
+  "set": "round1",
+  "kind": "write",
+  "turns": [
+   [
+    "user",
+    "Cover letter for a dog walker job at Happy Tails. I grew up with dogs."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round1-18",
+  "set": "round1",
+  "kind": "write",
+  "turns": [
+   [
+    "user",
+    "Write a note to my neighbour about the noise at night."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-01",
+  "set": "round3",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "I'm thinking of a weekend in Trieste."
+   ],
+   [
+    "assistant",
+    "Trieste is a lovely port city with grand squares and coffee houses."
+   ],
+   [
+    "user",
+    "What is it known for?"
+   ],
+   [
+    "assistant",
+    "Its coffee culture, Miramare Castle and the Piazza Unita d'Italia."
+   ],
+   [
+    "user",
+    "Can you check if the castle is open on Mondays?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-02",
+  "set": "round3",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "My washing machine makes a grinding noise."
+   ],
+   [
+    "assistant",
+    "That can be a worn bearing or something caught in the drum."
+   ],
+   [
+    "user",
+    "It's a Bosch Serie 6."
+   ],
+   [
+    "assistant",
+    "Then check the pump filter first; it is behind the lower front panel."
+   ],
+   [
+    "user",
+    "Look up how much a new bearing costs"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-03",
+  "set": "round3",
+  "kind": "hidden",
+  "turns": [
+   [
+    "user",
+    "[PERSON 1] is moving out of [ADDRESS 1] on [DATE 1]."
+   ],
+   [
+    "assistant",
+    "Thanks. What would you like to do about it?"
+   ],
+   [
+    "user",
+    "I'm the landlord and I need to return the deposit."
+   ],
+   [
+    "assistant",
+    "You could confirm the date and how you will pay it back."
+   ],
+   [
+    "user",
+    "Write the message to them, mention the address and the date."
+   ]
+  ],
+  "keep": [
+   "[PERSON 1]",
+   "[ADDRESS 1]",
+   "[DATE 1]"
+  ]
+ },
+ {
+  "id": "round3-04",
+  "set": "round3",
+  "kind": "hidden",
+  "turns": [
+   [
+    "user",
+    "I had an appointment with [PERSON 1] at [ORGANISATION 1]."
+   ],
+   [
+    "assistant",
+    "How did it go?"
+   ],
+   [
+    "user",
+    "Fine, but I must move the next one from [DATE 1] to [DATE 2]."
+   ],
+   [
+    "assistant",
+    "You can ask them by email."
+   ],
+   [
+    "user",
+    "Draft that email to [PERSON 1]."
+   ]
+  ],
+  "keep": [
+   "[PERSON 1]",
+   "[DATE 1]",
+   "[DATE 2]"
+  ]
+ },
+ {
+  "id": "round3-05",
+  "set": "round3",
+  "kind": "write",
+  "turns": [
+   [
+    "user",
+    "I want to complain about my hotel."
+   ],
+   [
+    "assistant",
+    "I'm sorry to hear that. What went wrong?"
+   ],
+   [
+    "user",
+    "The heating was broken for two nights and nobody came."
+   ],
+   [
+    "assistant",
+    "That is a fair reason to complain. Do you want a refund?"
+   ],
+   [
+    "user",
+    "Yes. Write the letter to the Hotel Marlow."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-06",
+  "set": "round3",
+  "kind": "write",
+  "turns": [
+   [
+    "user",
+    "I'm applying for a job at a plant nursery."
+   ],
+   [
+    "assistant",
+    "Good luck. What experience do you have?"
+   ],
+   [
+    "user",
+    "I've had an allotment for six years."
+   ],
+   [
+    "assistant",
+    "That is relevant. Anything else?"
+   ],
+   [
+    "user",
+    "No. Write the cover letter."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-07",
+  "set": "round3",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "I've started running."
+   ],
+   [
+    "assistant",
+    "Well done. How is it going?"
+   ],
+   [
+    "user",
+    "My calves hurt."
+   ],
+   [
+    "assistant",
+    "That is common at the start. Rest and gentle stretching help."
+   ],
+   [
+    "user",
+    "How often should I go?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-08",
+  "set": "round3",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "What's a sonnet?"
+   ],
+   [
+    "assistant",
+    "A poem of fourteen lines, often with a set rhyme pattern."
+   ],
+   [
+    "user",
+    "Who made them famous?"
+   ],
+   [
+    "assistant",
+    "Petrarch in Italian and Shakespeare in English."
+   ],
+   [
+    "user",
+    "And how is a haiku different?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-09",
+  "set": "round3",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Look up the address of Tamar Dental in Exeter and write them a letter cancelling my check-up."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-10",
+  "set": "round3",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Find out the current fee for a parking permit and draft an email to the council complaining about it."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-11",
+  "set": "round3",
+  "kind": "hidden+write",
+  "turns": [
+   [
+    "user",
+    "Write a letter to [ORGANISATION 1] saying [PERSON 1] will collect my parcel on [DATE 1]."
+   ]
+  ],
+  "keep": [
+   "[ORGANISATION 1]",
+   "[PERSON 1]",
+   "[DATE 1]"
+  ]
+ },
+ {
+  "id": "round3-12",
+  "set": "round3",
+  "kind": "hidden+write",
+  "turns": [
+   [
+    "user",
+    "Draft a condolence note to [PERSON 1] about the death of [PERSON 2]."
+   ]
+  ],
+  "keep": [
+   "[PERSON 1]",
+   "[PERSON 2]"
+  ]
+ },
+ {
+  "id": "round3-13",
+  "set": "round3",
+  "kind": "hidden+lookup",
+  "turns": [
+   [
+    "user",
+    "Check whether [PERSON 1] still works at [ORGANISATION 1]."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3-14",
+  "set": "round3",
+  "kind": "hidden+lookup",
+  "turns": [
+   [
+    "user",
+    "Look up the opening hours of [ORGANISATION 1] and tell me if I can go on [DATE 1]."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3_length-01",
+  "set": "round3_length",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "What is a mortgage?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3_length-02",
+  "set": "round3_length",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "How do I get red wine out of a carpet?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3_length-03",
+  "set": "round3_length",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Why is the sea salty?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3_length-04",
+  "set": "round3_length",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "What should I ask at a flat viewing?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3_length-05",
+  "set": "round3_length",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Is it bad to skip breakfast?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "round3_length-06",
+  "set": "round3_length",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "How does a fridge work?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "address_chats-01",
+  "set": "address_chats",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Check if https://www.marlowpool.example is open on Sundays"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "address_chats-02",
+  "set": "address_chats",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Look up the prices on www.tamardental.example for me"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "address_chats-03",
+  "set": "address_chats",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Can you find out what https://news.example/strike-dates says about the trains tomorrow?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "address_chats-04",
+  "set": "address_chats",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "Search https://shop.example/bikes for the latest Brompton price"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "address_chats-05",
+  "set": "address_chats",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "My shop is at https://www.elmroadflowers.example"
+   ],
+   [
+    "assistant",
+    "Thanks. What would you like help with?"
+   ],
+   [
+    "user",
+    "Can you check whether the florist next door is open tomorrow?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "address_chats-06",
+  "set": "address_chats",
+  "kind": "lookup",
+  "turns": [
+   [
+    "user",
+    "I like this place: https://hotelmarlow.example"
+   ],
+   [
+    "assistant",
+    "It sounds nice. What would you like to know?"
+   ],
+   [
+    "user",
+    "Look up how much a room costs this weekend"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "pasted-01",
+  "set": "pasted",
+  "kind": "pasted",
+  "turns": [
+   [
+    "user",
+    "Ferry to Gozo - timetable | example-ferries.test\nDepartures from Cirkewwa every 45 minutes, first 05:45, last 23:15.\nAdult return ticket EUR 4.65.\nhttps://example-ferries.test/timetable\nWhat does a ticket cost and when is the last boat?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "pasted-02",
+  "set": "pasted",
+  "kind": "pasted",
+  "turns": [
+   [
+    "user",
+    "Ferry to Gozo - timetable | example-ferries.test\nDepartures from Cirkewwa every 45 minutes, first 05:45, last 23:15.\nAdult return ticket EUR 4.65.\nhttps://example-ferries.test/timetable"
+   ],
+   [
+    "assistant",
+    "That is the Gozo ferry timetable."
+   ],
+   [
+    "user",
+    "What does a ticket cost and when is the last boat?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "pasted-03",
+  "set": "pasted",
+  "kind": "pasted",
+  "turns": [
+   [
+    "user",
+    "Stonebridge Museum | www.stonebridge-museum.example\nOpen Tuesday to Sunday, 10:00 to 17:00. Closed on Mondays.\nAdults 9 pounds, children free.\nIs it open on Mondays, and what is the price for two adults?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "pasted-04",
+  "set": "pasted",
+  "kind": "pasted",
+  "turns": [
+   [
+    "user",
+    "Stonebridge Museum | www.stonebridge-museum.example\nOpen Tuesday to Sunday, 10:00 to 17:00. Closed on Mondays.\nAdults 9 pounds, children free."
+   ],
+   [
+    "assistant",
+    "Those are the museum's opening hours and prices."
+   ],
+   [
+    "user",
+    "Can we go today with a child, and what would it cost?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "long_paste-01",
+  "set": "long_paste",
+  "kind": "write",
+  "turns": [
+   [
+    "user",
+    "Rewrite this so it reads more warmly: The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. "
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "long_paste-02",
+  "set": "long_paste",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. The hall is booked for the autumn fair, stalls open at ten and the raffle is drawn at three. \nWhen is the raffle drawn?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "followup-01",
+  "set": "followup",
+  "kind": "followup",
+  "turns": [
+   [
+    "user",
+    "Can you look up bakeries in Lisbon?"
+   ],
+   [
+    "assistant",
+    "I have not looked anything up. Lisbon is known for bakeries that sell pasteis de nata, and many open early."
+   ],
+   [
+    "user",
+    "Write a birthday message for my sister"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "followup-02",
+  "set": "followup",
+  "kind": "followup",
+  "turns": [
+   [
+    "user",
+    "Can you look up bakeries in Lisbon?"
+   ],
+   [
+    "assistant",
+    "I have not looked anything up. Lisbon is known for bakeries that sell pasteis de nata, and many open early."
+   ],
+   [
+    "user",
+    "How long do I boil an egg?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "followup-03",
+  "set": "followup",
+  "kind": "followup",
+  "turns": [
+   [
+    "user",
+    "Can you look up bakeries in Lisbon?"
+   ],
+   [
+    "assistant",
+    "I have not looked anything up. Lisbon is known for bakeries that sell pasteis de nata, and many open early."
+   ],
+   [
+    "user",
+    "Give me another word for happy"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-01",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Explain what inflation is"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-02",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Give me a name for a boat"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-03",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "How do I fold a fitted sheet?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-04",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "What rhymes with orange?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-05",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Is it rude to leave a party early?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-06",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Help me choose between two job offers"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-07",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "What is 15% of 80?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-08",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Why do cats purr?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-09",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "What is an electric current?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-10",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Why is the post office called that?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-11",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Can you summarise the text above?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-12",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Make this friendlier: pay me back"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "not_trigger-13",
+  "set": "not_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "How often should I go?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "false_trigger-01",
+  "set": "false_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "How do I delete my Google account?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "false_trigger-02",
+  "set": "false_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "What is opportunity cost?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "false_trigger-03",
+  "set": "false_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "I can't recall the word"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "false_trigger-04",
+  "set": "false_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "I'm so tired today"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "false_trigger-05",
+  "set": "false_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Check the spelling of this sentence"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "false_trigger-06",
+  "set": "false_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "Which SD card for my camera?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "false_trigger-07",
+  "set": "false_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "I got a text from my bank"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "false_trigger-08",
+  "set": "false_trigger",
+  "kind": "plain",
+  "turns": [
+   [
+    "user",
+    "How do I write a for loop?"
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-01",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Look up the opening hours of the recycling centre in Leeds and write a message to my dad with them."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-02",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Find out the price of a train ticket from York to Hull and draft a note to my boss asking for it back."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-03",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Check when the school term starts and write an email to my sister about it."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-04",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Look up what the weather will be in Cork tomorrow and write a message to my brother about it."
+   ]
+  ],
+  "keep": []
+ },
+ {
+  "id": "lookup_write-05",
+  "set": "lookup_write",
+  "kind": "lookup+write",
+  "turns": [
+   [
+    "user",
+    "Find out when the last bus to Whitby leaves and write a note for my gran with the time."
+   ]
+  ],
+  "keep": []
+ }
+]

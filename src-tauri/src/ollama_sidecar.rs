@@ -389,7 +389,7 @@ impl OllamaSidecar {
 
     /// Test-only: a manager that tries `ports` instead of [`PORT_CANDIDATES`].
     #[cfg(test)]
-    fn with_ports(ports: Vec<u16>) -> Self {
+    pub(crate) fn with_ports(ports: Vec<u16>) -> Self {
         Self {
             child: None,
             ports,

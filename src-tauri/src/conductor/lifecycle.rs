@@ -2162,6 +2162,34 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         }
     }
 
+    /// items.id=1078 (instruction_pieces_measure.rs): the loaded steps run as this
+    /// task type, which is how the measurement reaches a second local model through
+    /// the app's own selection.
+    #[cfg(test)]
+    pub(crate) fn test_set_task_type(&mut self, task_type: &str) {
+        for step in &mut self.focus_def.as_mut().expect("loaded").steps {
+            step.task_type = task_type.to_owned();
+        }
+    }
+
+    /// execute_full() up to the saved output, telling whether the reply was cut at
+    /// its output limit: execute_full() releases the task track that knows it.
+    #[cfg(test)]
+    pub(crate) async fn test_execute_to_output(
+        &mut self,
+    ) -> Result<(RunResult, bool), LifecycleError> {
+        self.initialize().await?;
+        if let Some(early) = self.execute().await? {
+            return Ok((early, false));
+        }
+        let cut = self
+            .task_track
+            .as_ref()
+            .and_then(|t| t.steps().last())
+            .is_some_and(|s| s.truncated);
+        Ok((self.output().await?, cut))
+    }
+
     /// items.id=387: hand the run the raw text of the chat turn it answers. Called
     /// by commands::messages::send_message with the turn as typed or pasted. See
     /// the field's doc: it is used by handoff_ingest alone and never persisted.
@@ -5041,7 +5069,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         let metadata = OutputCreationMetadata {
             producing_model_id: producer.as_ref().map(|p| p.model_id.clone()),
             producing_provider_id: producer.as_ref().and_then(|p| p.provider_id.clone()),
-            producing_task_type: producer.map(|p| p.task_type),
+            producing_task_type: producer.as_ref().map(|p| p.task_type.clone()),
+            instruction_pieces: producer.map(|p| p.instruction_pieces).unwrap_or_default(),
         };
         save_output_with_metadata(
             &self.user_id,
@@ -8222,7 +8251,20 @@ mod tests {
                 model_id: model.to_owned(),
                 task_type: task.to_owned(),
                 provider_id: None,
+                instruction_pieces: Vec::new(),
             });
+            s
+        }
+        // items.id=1078: the record of the pieces, by name and version.
+        fn with_pieces(mut s: TaskStep) -> TaskStep {
+            if let Some(p) = s.producer.as_mut() {
+                p.instruction_pieces = ["core", "write"]
+                    .map(|name| crate::conductor::instruction_pieces::PieceRef {
+                        name: name.to_owned(),
+                        version: 1,
+                    })
+                    .to_vec();
+            }
             s
         }
         // items.id=593: a hosted producer also names its provider.
@@ -8243,6 +8285,17 @@ mod tests {
                     serde_json::json!({
                         "producing_model_id": "model-two",
                         "producing_task_type": "summarize",
+                    }),
+                ),
+                (
+                    vec![with_pieces(produced("a", "model-one", "generate"))],
+                    serde_json::json!({
+                        "producing_model_id": "model-one",
+                        "producing_task_type": "generate",
+                        "instruction_pieces": [
+                            {"name": "core", "version": 1},
+                            {"name": "write", "version": 1},
+                        ],
                     }),
                 ),
                 (
