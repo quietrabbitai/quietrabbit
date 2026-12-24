@@ -14,12 +14,14 @@
 
 use std::path::PathBuf;
 
+use sqlx::Connection;
+
 use crate::conductor::privacy::logger::{DisclosureLogEntry, DisclosureLogger};
 use crate::persistence::dedup_store::{
     list_pending_candidates, resolve_candidate, scan_for_duplicates, FocusDedupDeclaration,
     MatchStrategy, Resolution,
 };
-use crate::persistence::disclosure_log_store::SqliteDisclosureLogger;
+use crate::persistence::disclosure_log_store::{write_web_search, SqliteDisclosureLogger};
 use crate::persistence::entity_store::{
     create_entity, get_entity, list_entities, retire_entity, update_entity, EntityFilter,
     EntityUpdate, OwnerFilter, ParentFilter,
@@ -299,7 +301,7 @@ async fn a_duplicate_pair_is_found_listed_and_resolved_in_the_encrypted_file() {
 
 #[tokio::test]
 async fn a_disclosure_log_entry_reaches_the_encrypted_file() {
-    use sqlx::{Connection, Row};
+    use sqlx::Row;
     let _root = DataRoot::new().await;
     let logger = SqliteDisclosureLogger::new(USER, PERSONA, KEY);
     let entry = DisclosureLogEntry {
@@ -413,4 +415,58 @@ async fn a_corrupt_personal_db_is_an_error_and_is_left_untouched() {
         garbage,
         "the damaged file is left as it was"
     );
+}
+
+// -- failure part way ---------------------------------------------------------
+// Each of these writes is two statements or more. A trigger in the real file makes
+// a later one fail, so the earlier ones must not stay. The same call then succeeds
+// once the trigger is gone, so the failure was the trigger's and not the setup's.
+
+/// Run one statement in the Persona's personal.db and close the connection.
+async fn exec(sql: &str) {
+    let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
+    sqlx::query(sql).execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+}
+
+/// The first column of every row of a query on the Persona's personal.db.
+async fn column(sql: &str) -> Vec<String> {
+    let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
+    let values = sqlx::query_scalar(sql).fetch_all(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    values
+}
+
+// write_web_search inserts the row and then sets search_query on it. Its
+// transaction is in the public function only.
+#[tokio::test]
+async fn a_web_search_row_never_exists_without_its_text() {
+    let _root = DataRoot::new().await;
+    exec(
+        "CREATE TRIGGER t214 BEFORE UPDATE OF search_query ON disclosure_log
+         BEGIN SELECT RAISE(ABORT, 't214'); END",
+    )
+    .await;
+    let search = || {
+        write_web_search(
+            USER,
+            PERSONA,
+            KEY,
+            "run-214",
+            "store_214_search",
+            Some("synthetic bakery hours"),
+        )
+    };
+
+    let failed = search().await.unwrap_err().to_string();
+    assert!(failed.contains("t214"), "{failed}");
+    assert!(column("SELECT id FROM disclosure_log").await.is_empty());
+
+    exec("DROP TRIGGER t214").await;
+    search().await.unwrap();
+    assert_eq!(
+        column("SELECT search_query FROM disclosure_log").await,
+        ["synthetic bakery hours"]
+    );
+    assert!(!on_disk_in_clear("synthetic bakery hours"));
 }
