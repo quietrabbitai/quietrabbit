@@ -7892,6 +7892,14 @@ mod tests {
                 .unwrap();
             assert_eq!(get_applied_version(&mut conn).await, 9, "from {from}");
             assert!(table_exists(&mut conn, "recovery_confirmations").await);
+            // The file's own row, not the runner's fallback for a file that
+            // records another number.
+            let recorded: String =
+                sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 9")
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+            assert!(recorded.starts_with("items.id=637"), "{recorded}");
             for table in KEYS_008_TABLES {
                 let rows = i64::from(from == 8);
                 assert_eq!(
