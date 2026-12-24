@@ -88,6 +88,7 @@ import {
 } from './reviewGroups'
 import {
   releaseAvailable,
+  canRemember,
   rememberReleaseAvailable,
   type SpanAllowedAnswers,
 } from './spanAnswers'
@@ -684,7 +685,7 @@ function PgRow({
       {/* items.id=406 (decisions.id=756): "remember this for [Persona]" --
           only shown when gate3 resolved a stable fact_key for this span;
           a plain checkbox for now, visual placement is a Chat-BRAND pass. */}
-      {span.fact_key !== null &&
+      {canRemember(span) &&
         row.decision !== null &&
         (row.decision === 'release_original' && !rememberReleaseAvailable(span) ? (
           // items.id=924: a remembered release of this span is never applied (D3).

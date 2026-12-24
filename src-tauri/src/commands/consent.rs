@@ -1980,6 +1980,30 @@ mod tests {
         assert_eq!(recorded.remember_failed, 0);
     }
 
+    /// items.id=1089: a span joined from overlapping details is never remembered.
+    #[tokio::test]
+    async fn a_joined_span_is_never_remembered() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let json = format!(
+            "[{}]",
+            element_json("s1", "keep_private", Some("joined:abc"), true)
+        );
+        submit_element_consent_decision(element_request(RUN_ID, &json), app.state(), app.state())
+            .await
+            .unwrap();
+        let saved = personal_store::find_standing_preference(
+            USER_ID,
+            PERSONA_ID,
+            &key_hex_str(),
+            "joined:abc",
+        )
+        .await
+        .unwrap();
+        assert!(saved.is_none());
+    }
+
     /// Already answered: a later answer for the same span wins in the reader.
     #[tokio::test]
     async fn submit_element_consent_decision_later_answer_wins() {

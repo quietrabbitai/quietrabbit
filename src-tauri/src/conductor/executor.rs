@@ -829,9 +829,7 @@ impl StepExecutor {
                 &prompt,
                 &ctx.store_tokens.device_seed,
             ));
-            let prompt = if hits.remove.is_empty() {
-                prompt
-            } else {
+            if !hits.remove.is_empty() {
                 privacy_gateway
                     .logger
                     .write(DisclosureLogEntry {
@@ -852,9 +850,8 @@ impl StepExecutor {
                     .map_err(|e| ConductorError::DisclosureLogWrite {
                         plain_language: e.plain_language.clone(),
                     })?;
-                crate::conductor::carry_scan::remove_values(&prompt, &hits.remove)
-            };
-            let spans = crate::conductor::carry_scan::source_spans(&prompt, &hits.ask);
+            }
+            let (prompt, spans) = crate::conductor::carry_scan::apply(&prompt, &hits);
             (prompt, spans)
         } else {
             (prompt, Vec::new())

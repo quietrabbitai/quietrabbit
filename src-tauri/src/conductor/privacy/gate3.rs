@@ -147,6 +147,29 @@ pub struct SourceSpan {
     pub suggestion: Option<String>,
     pub allowed: AllowedAnswers,
     pub fact_key: Option<String>,
+    /// items.id=1089: the details joined into this span, when more than one
+    /// overlapped; else empty. A keep-private saved for any of them keeps all of it.
+    pub members: Vec<SourceMember>,
+}
+
+/// One detail inside a joined span. Debug never prints the text.
+#[derive(Clone)]
+pub struct SourceMember {
+    pub label: String,
+    pub text: String,
+    pub fact_key: Option<String>,
+}
+
+/// items.id=1089: the key prefix of a joined span. It groups identical joined texts
+/// in one review; it is never remembered.
+pub const JOINED_KEY_PREFIX: &str = "joined:";
+
+/// The identity of a span joined from details of which none covers all of it.
+pub fn joined_key(text: &str) -> String {
+    format!(
+        "{JOINED_KEY_PREFIX}{}",
+        fact_identity::fact_hash("joined", &text.to_lowercase())
+    )
 }
 
 /// items.id=924: the source span that raised `e` (same offsets and label), if any.
@@ -175,22 +198,92 @@ impl std::fmt::Debug for SourceSpan {
     }
 }
 
-/// The filter's spans with the source spans added: a filter span that overlaps any
-/// source span is dropped (the source span covers that text, and overlapping spans
-/// could not be applied), the rest are kept, ordered by start.
+/// The filter's spans with the source spans added, ordered by start, and the source
+/// spans as they now stand.
+///
+/// items.id=1089: a filter span that overlaps a source span is never dropped (that
+/// sent its uncovered part unasked). Inside a source span it is covered. Otherwise
+/// the two are joined: a filter span that covers the whole keeps its identity, with
+/// the source details as members; a partial overlap is one joined span.
 fn merge_source_spans(
+    content_text: &str,
     filter_spans: Vec<PfEntityDecoded>,
     source_spans: &[SourceSpan],
-) -> Vec<PfEntityDecoded> {
-    let overlaps = |e: &PfEntityDecoded| {
-        source_spans
+) -> (Vec<PfEntityDecoded>, Vec<SourceSpan>) {
+    let ranges: Vec<(usize, usize)> = source_spans
+        .iter()
+        .map(|s| (s.entity.start_byte, s.entity.end_byte))
+        .chain(filter_spans.iter().map(|e| (e.start_byte, e.end_byte)))
+        .collect();
+    let mut entities = Vec::new();
+    let mut sources = Vec::new();
+    for cluster in crate::conductor::carry_scan::clusters(&ranges) {
+        let from_source: Vec<&SourceSpan> = cluster
+            .members
             .iter()
-            .any(|s| e.start_byte < s.entity.end_byte && s.entity.start_byte < e.end_byte)
-    };
-    let mut out: Vec<PfEntityDecoded> = filter_spans.into_iter().filter(|e| !overlaps(e)).collect();
-    out.extend(source_spans.iter().map(|s| s.entity.clone()));
-    out.sort_by_key(|e| (e.start_byte, e.end_byte));
-    out
+            .filter_map(|&i| source_spans.get(i))
+            .collect();
+        let from_filter: Vec<&PfEntityDecoded> = cluster
+            .members
+            .iter()
+            .filter_map(|&i| {
+                i.checked_sub(source_spans.len())
+                    .and_then(|j| filter_spans.get(j))
+            })
+            .collect();
+        if from_source.is_empty() {
+            entities.extend(from_filter.into_iter().cloned());
+            continue;
+        }
+        let whole =
+            |e: &PfEntityDecoded| e.start_byte == cluster.start && e.end_byte == cluster.end;
+        // One source span covers everything: the filter adds nothing to it.
+        if from_source.len() == 1 && whole(&from_source[0].entity) {
+            entities.push(from_source[0].entity.clone());
+            sources.push(from_source[0].clone());
+            continue;
+        }
+        let covering = from_filter.iter().find(|e| whole(e));
+        let text = content_text
+            .get(cluster.start..cluster.end)
+            .unwrap_or_default()
+            .to_owned();
+        let label =
+            covering.map_or_else(|| from_source[0].entity.label.clone(), |e| e.label.clone());
+        let entity = PfEntityDecoded {
+            start_byte: cluster.start,
+            end_byte: cluster.end,
+            score: from_filter.iter().fold(1.0_f32, |m, e| m.min(e.score)),
+            label: label.clone(),
+            span_text: text.clone(),
+        };
+        let mut members = Vec::new();
+        for s in &from_source {
+            if s.members.is_empty() {
+                members.push(SourceMember {
+                    label: s.entity.label.clone(),
+                    text: s.entity.span_text.clone(),
+                    fact_key: s.fact_key.clone(),
+                });
+            } else {
+                members.extend(s.members.iter().cloned());
+            }
+        }
+        sources.push(SourceSpan {
+            entity: entity.clone(),
+            suggestion: covering.and_then(|e| generalization_suggestion(&e.label)),
+            allowed: from_source
+                .iter()
+                .fold(AllowedAnswers::ALL, |a, s| a.meet(s.allowed)),
+            fact_key: match covering {
+                Some(_) => None,
+                None => Some(joined_key(&text)),
+            },
+            members,
+        });
+        entities.push(entity);
+    }
+    (entities, sources)
 }
 
 // ---------------------------------------------------------------------------
@@ -733,7 +826,8 @@ async fn gate3_with_pf<L: DisclosureLogger>(
     // items.id=933 (M2): the spans raised by source join the filter's spans here,
     // before the partition, so they are settled, asked and removed exactly as the
     // filter's are.
-    let entities = merge_source_spans(entities, source_spans);
+    let (entities, merged_sources) = merge_source_spans(content_text, entities, source_spans);
+    let source_spans = merged_sources.as_slice();
 
     // items.id=406 (decisions.id=756/757): partition entities into those
     // with an already-made prior decision (silently reapplied, still
@@ -998,6 +1092,56 @@ async fn standing_answer(
         }
     }
     Ok(None)
+}
+
+/// items.id=1089: true when a saved answer or an answer of this run keeps any of
+/// `members` private. A failed lookup counts as no (the span is then asked).
+async fn any_member_kept_private(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    members: &[SourceMember],
+    prior_mentions: &[coref::PfFactMention],
+) -> bool {
+    for m in members {
+        let entity = PfEntityDecoded {
+            start_byte: 0,
+            end_byte: m.text.len(),
+            score: 1.0,
+            label: m.label.clone(),
+            span_text: m.text.clone(),
+        };
+        let key = match &m.fact_key {
+            Some(k) => k.clone(),
+            None => {
+                match resolve_fact_key(user_id, persona_id, key_hex, &entity, prior_mentions).await
+                {
+                    Some((k, _)) => k,
+                    None => continue,
+                }
+            }
+        };
+        if let Ok(Some(p)) = standing_answer(user_id, persona_id, key_hex, &key, &entity).await {
+            if is_keep_private(&p.decision) {
+                return true;
+            }
+        }
+        if let Ok(Some(p)) = crate::persistence::output_store::find_consent_decision_for_fact(
+            user_id,
+            persona_id,
+            key_hex,
+            focus_run_id,
+            &key,
+        )
+        .await
+        {
+            if is_keep_private(&p.decision) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// True if `decision` is the blocking choice ("nothing leaves for this
@@ -1310,6 +1454,24 @@ async fn partition_with_rule<L: DisclosureLogger>(
         // may do (allowed_answers::admit_remembered): applied, applied as keep
         // private (no release allowed), or not applied and the span asked again.
         let allowed = allowed_of(&entity, source_spans);
+        // items.id=1089: a joined span holding a detail the user keeps private is
+        // kept private whole. Never under forced-High, where only the user's answer
+        // to this review settles a span (and no source span reaches it).
+        let member_keeps_private = !forced_high
+            && any_member_kept_private(
+                user_id,
+                persona_id,
+                key_hex,
+                focus_run_id,
+                source_of(&entity, source_spans).map_or(&[], |s| s.members.as_slice()),
+                &prior_mentions,
+            )
+            .await;
+        let prior_decision = if member_keeps_private {
+            Some(("keep_private".to_owned(), None, None, Remembered::Standing))
+        } else {
+            prior_decision
+        };
         let prior_decision = prior_decision.and_then(|(decision, suggestion, modified, origin)| {
             match admit_remembered(
                 allowed,
@@ -3247,6 +3409,7 @@ mod tests {
             suggestion: Some("[email address]".to_owned()),
             allowed,
             fact_key: None,
+            members: vec![],
         }
     }
 
@@ -3417,6 +3580,7 @@ mod tests {
             suggestion: Some("[serial number]".to_owned()),
             allowed: AllowedAnswers::ALL,
             fact_key: Some(key.clone()),
+            members: vec![],
         };
         let flagged = SourceSpan {
             allowed: AllowedAnswers::NO_STANDING_RELEASE,
@@ -3535,6 +3699,7 @@ mod tests {
             suggestion: None,
             allowed: AllowedAnswers::NO_RELEASE,
             fact_key: None,
+            members: vec![],
         };
         assert!(build_consent_spans(&[(e, None)], 1, 3, &[other])[0]
             .allowed
@@ -4109,6 +4274,7 @@ mod tests {
             suggestion: suggestion.map(str::to_owned),
             allowed: Default::default(),
             fact_key: None,
+            members: vec![],
         }
     }
 
@@ -4122,23 +4288,142 @@ mod tests {
         }
     }
 
-    /// A filter span overlapping a source span is dropped; the others are kept and the
-    /// result is ordered by start.
+    /// items.id=1089: a filter span that overlaps a source span is joined with it,
+    /// never dropped, so none of it leaves unasked. Others are kept, ordered by start.
     #[test]
-    fn source_spans_merge_before_the_partition_and_win_an_overlap() {
-        let merged = merge_source_spans(
-            vec![
-                filter_span(30, 40, "private_person"),
-                filter_span(3, 9, "private_address"),
-            ],
-            &[source(5, "Leeds", None)],
-        );
-        let got: Vec<(usize, &str)> = merged
+    fn source_spans_merge_before_the_partition_and_lose_nothing() {
+        let text = "To Dana Okafor, Northfield Dental. Also Mo.";
+        let at = |needle: &str| text.find(needle).expect("present");
+        // Partial overlap: the filter's name runs into the employer.
+        let employer = source(at("Northfield"), "Northfield Dental", None);
+        let person = filter_span(at("Dana"), at(" Dental"), "private_person");
+        let other = filter_span(at("Mo"), at("Mo") + 2, "private_person");
+        let (merged, sources) =
+            merge_source_spans(text, vec![other, person], std::slice::from_ref(&employer));
+        let got: Vec<&str> = merged
             .iter()
-            .map(|e| (e.start_byte, e.label.as_str()))
+            .map(|e| &text[e.start_byte..e.end_byte])
             .collect();
-        assert_eq!(got, [(5, CARRIED_FIELD_CATEGORY), (30, "private_person")]);
-        assert_eq!(merge_source_spans(vec![], &[]).len(), 0);
+        assert_eq!(got, ["Dana Okafor, Northfield Dental", "Mo"]);
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0]
+            .fact_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with(JOINED_KEY_PREFIX)));
+        assert_eq!(sources[0].members.len(), 1);
+
+        // A filter span that covers the source keeps its own label and identity.
+        let whole = filter_span(at("Dana"), at(". Also"), "private_address");
+        let (merged, sources) =
+            merge_source_spans(text, vec![whole], std::slice::from_ref(&employer));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].label, "private_address");
+        assert_eq!(sources[0].fact_key, None);
+        assert_eq!(sources[0].members.len(), 1);
+
+        // A filter span inside the source span adds nothing.
+        let inside = filter_span(at("Dental"), at("Dental") + 6, "private_person");
+        let (merged, sources) =
+            merge_source_spans(text, vec![inside], std::slice::from_ref(&employer));
+        assert_eq!(merged[0].label, CARRIED_FIELD_CATEGORY);
+        assert_eq!((merged.len(), sources[0].members.len()), (1, 0));
+
+        assert_eq!(merge_source_spans(text, vec![], &[]).0.len(), 0);
+    }
+
+    // items.id=1089: a joined span holding a detail the user keeps private is kept
+    // private whole; without that answer it is asked, under one joined key.
+    #[tokio::test]
+    async fn a_joined_span_with_a_kept_private_member_is_kept_private() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let (user_id, persona_id, run) = ("join-user", "join-persona", "run-join");
+        crate::persistence::output_store::test_seed_focus_run(
+            user_id,
+            persona_id,
+            TEST_KEY_HEX,
+            run,
+            "quick-ask",
+        )
+        .await
+        .expect("seed focus_run");
+
+        let text = "mail kingston@example.com now";
+        let email = filter_span(5, 25, "private_email");
+        let email = PfEntityDecoded {
+            span_text: text[5..25].to_owned(),
+            ..email
+        };
+        let city = source(5, "kingston", None);
+        let (entities, sources) = merge_source_spans(text, vec![email], &[city]);
+
+        let partition = || async {
+            partition_with_rule(
+                &TestLogger::new(),
+                user_id,
+                persona_id,
+                TEST_KEY_HEX,
+                "step-1",
+                run,
+                1,
+                entities.clone(),
+                false,
+                KeptPrivate::RemovesSpans,
+                &sources,
+                None,
+            )
+            .await
+            .expect("partition")
+        };
+        assert_eq!(partition().await.needs_review.len(), 1);
+
+        // The city alone is kept private (its key is the mention's cascade key).
+        crate::persistence::personal_store::write_standing_preference(
+            user_id,
+            persona_id,
+            TEST_KEY_HEX,
+            "device_fact:city",
+            CARRIED_FIELD_CATEGORY,
+            "keep_private",
+            None,
+            None,
+        )
+        .await
+        .expect("write");
+        let mut sources = sources.clone();
+        sources[0].members[0].fact_key = Some("device_fact:city".to_owned());
+        let outcome = partition_with_rule(
+            &TestLogger::new(),
+            user_id,
+            persona_id,
+            TEST_KEY_HEX,
+            "step-1",
+            run,
+            1,
+            entities.clone(),
+            false,
+            KeptPrivate::RemovesSpans,
+            &sources,
+            None,
+        )
+        .await
+        .expect("partition");
+        assert!(outcome.needs_review.is_empty());
+        assert_eq!(outcome.auto_resolved[0].decision, "keep_private");
+        assert_eq!(
+            (
+                outcome.auto_resolved[0].start_byte,
+                outcome.auto_resolved[0].end_byte
+            ),
+            (5, 25)
+        );
+
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
     }
 
     /// A carried span is asked with its own label and suggestion (the field's

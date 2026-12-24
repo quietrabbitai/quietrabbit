@@ -1820,6 +1820,10 @@ pub async fn write_element_consent_decisions(
         let Some(fact_key) = &d.fact_key else {
             continue;
         };
+        // items.id=1089: a span joined from overlapping details is never remembered.
+        if fact_key.starts_with(crate::conductor::privacy::gate3::JOINED_KEY_PREFIX) {
+            continue;
+        }
         let decision_str = match d.decision {
             ElementDecisionKind::Generalize => "generalize",
             ElementDecisionKind::KeepPrivate => "keep_private",

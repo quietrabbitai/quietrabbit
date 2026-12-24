@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import {
   ALL_ANSWERS,
+  canRemember,
   allowedOf,
   editCarriesOriginal,
   releaseAvailable,
@@ -53,3 +54,11 @@ assert.equal(editCarriesOriginal(span({ release: true, standing_release: true })
 // No fact key or not ticked: never saved.
 assert.equal(saveForPersonaFor({ ...span(), fact_key: null }, 'generalize', true), false)
 assert.equal(saveForPersonaFor(span(), 'generalize', false), false)
+
+// items.id=1089: a span joined from overlapping details is never remembered.
+{
+  const joined = { original_text: 'x', fact_key: 'joined:abc' }
+  assert.equal(canRemember(joined), false)
+  assert.equal(saveForPersonaFor(joined, 'keep_private', true), false)
+  assert.equal(canRemember(span()), true)
+}
