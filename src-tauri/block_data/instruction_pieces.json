@@ -12,8 +12,13 @@
     },
     {
       "name": "write",
+      "version": 3,
+      "text": "Use only facts the user gave. Where the text needs a fact you were not given, leave a blank in square brackets for the user to fill in. Do not make up names, dates, addresses, numbers or experience."
+    },
+    {
+      "name": "lookup_write",
       "version": 1,
-      "text": "Use only facts the user gave. Where the text needs a fact you were not given, leave a blank for the user to fill in, such as [your name] or [date of purchase]. Do not make up names, dates, addresses, numbers or experience."
+      "text": "Nothing has been looked up, so you do not know the facts the user asked you to find. Still write the text. Where such a fact belongs, write what is missing in square brackets, never a value. After the text, say in one sentence that you looked nothing up and what the user has to check."
     }
   ],
   "word_lists": [
