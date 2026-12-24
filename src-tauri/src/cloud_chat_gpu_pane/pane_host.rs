@@ -87,7 +87,9 @@ use cef::{
     MouseEvent,
 };
 
-use crate::cloud_chat_gpu_pane::key_input::{self, Chord, Fallback, KeyInput, PendingPastes};
+use crate::cloud_chat_gpu_pane::key_input::{
+    self, Chord, Compositions, Fallback, Input, KeyInput, PendingPastes, TextInput,
+};
 use crate::cloud_chat_gpu_pane::mailbox::{mailbox, MailReceiver};
 use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
 pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
@@ -475,6 +477,8 @@ pub(super) struct PaneManager {
     pub(super) last_focus: Option<FocusTarget>,
     /// items.id=1026: pastes waiting for the clipboard (key_input.rs).
     pastes: PendingPastes<FocusTarget>,
+    /// items.id=1076: which browsers have a live composition (key_input.rs).
+    compositions: Compositions<FocusTarget>,
     /// items.id=234: one active popup per pane (Judgment call 6.1 -- OAuth
     /// login is inherently single-popup; opening a second for the same
     /// pane replaces the first, see `drain_popup_requests`), keyed by the
@@ -586,7 +590,7 @@ impl PaneManager {
             ..Default::default()
         };
         let browser_settings = cef::BrowserSettings {
-            windowless_frame_rate: 60,
+            windowless_frame_rate: crate::cloud_chat_gpu_pane::render::WINDOWLESS_FRAME_RATE,
             ..Default::default()
         };
 
@@ -1123,6 +1127,12 @@ impl PaneManager {
             // One popup per pane (Judgment call 6.1): a second request for
             // an already-open popup replaces the first.
             self.force_close_popup(&req.parent_key);
+            // items.id=1076: the new popup takes the keyboard, so what the
+            // pane was composing is entered as it stands.
+            self.end_composition(
+                &FocusTarget::Pane(req.parent_key.clone()),
+                TextInput::Finish,
+            );
 
             let parent_pixel_rect = layout
                 .get(&req.parent_key)
@@ -1200,6 +1210,16 @@ impl PaneManager {
     fn target_host(&self, target: &FocusTarget) -> Option<(cef::BrowserHost, u64)> {
         let (browser, generation) = self.target_browser(target)?;
         Some((browser.host()?, generation))
+    }
+
+    /// Sends `end` to the target's browser if it is composing.
+    fn end_composition(&mut self, target: &FocusTarget, end: TextInput) {
+        let Some((host, generation)) = self.target_host(target) else {
+            return;
+        };
+        if self.compositions.admit(target, generation, &end) {
+            key_input::send_text(&host, &end);
+        }
     }
 
     /// items.id=369: CEF cannot write the platform clipboard from this
@@ -1496,6 +1516,7 @@ fn build_pane_manager(
         open_pane_count: Arc::new(AtomicUsize::new(0)),
         last_focus: None,
         pastes: PendingPastes::default(),
+        compositions: Default::default(),
         popups: HashMap::new(),
         popup_requested_tx,
         popup_requested_rx,
@@ -1749,16 +1770,11 @@ fn finish_self_closed_popups(
     notifications
 }
 
-/// Pumps `send_external_begin_frame()` for every open pane and popup
-/// browser, once per render tick.
+/// Pumps `send_external_begin_frame()` for every open pane browser, once per
+/// render tick. Popups are paced by CEF (`render::configure_popup`).
 fn pump_begin_frames(manager: &Rc<RefCell<PaneManager>>) {
     for pane in manager.borrow().panes.values() {
         if let Some(host) = pane.browser_lifecycle.browser().and_then(|b| b.host()) {
-            host.send_external_begin_frame();
-        }
-    }
-    for popup in manager.borrow().popups.values() {
-        if let Some(host) = popup.lifecycle.browser().and_then(|b| b.host()) {
             host.send_external_begin_frame();
         }
     }
@@ -2194,6 +2210,10 @@ impl PaneHost {
                     modifiers,
                 },
             ),
+            PaneCommand::PaneText { key, input } => self.text_event(FocusTarget::Pane(key), input),
+            PaneCommand::PopupText { key, input } => {
+                self.text_event(FocusTarget::Popup(key), input)
+            }
             PaneCommand::ClosePopup { key } => {
                 // A send error means the receiver is gone (app teardown):
                 // nothing left to close.
@@ -2256,7 +2276,8 @@ impl PaneHost {
             let Some((host, generation)) = mgr.target_host(&target) else {
                 return;
             };
-            let Some(input) = mgr.pastes.hold(&target, generation, input) else {
+            let Some(Input::Key(input)) = mgr.pastes.hold(&target, generation, Input::Key(input))
+            else {
                 return;
             };
             let command = self.surface.is_command_modifier(&input.modifiers);
@@ -2276,6 +2297,26 @@ impl PaneHost {
         self.request_paste(ticket);
     }
 
+    /// Composed text for a pane or popup.
+    fn text_event(&self, target: FocusTarget, input: TextInput) {
+        self.manager.borrow_mut().last_focus = Some(target.clone());
+        self.route_text(target, input);
+    }
+
+    fn route_text(&self, target: FocusTarget, input: TextInput) {
+        let mut mgr = self.manager.borrow_mut();
+        let Some((host, generation)) = mgr.target_host(&target) else {
+            return;
+        };
+        let Some(Input::Text(input)) = mgr.pastes.hold(&target, generation, Input::Text(input))
+        else {
+            return;
+        };
+        if mgr.compositions.admit(&target, generation, &input) {
+            key_input::send_text(&host, &input);
+        }
+    }
+
     fn send_key(&self, host: &cef::BrowserHost, input: &KeyInput) {
         host.send_key_event(Some(&key_input::cef_key_event(input)));
     }
@@ -2290,6 +2331,8 @@ impl PaneHost {
             if current != Some(generation) || mgr.pastes.is_pending(&target, generation) {
                 return;
             }
+            // items.id=1076: the paste replaces the composition.
+            mgr.end_composition(&target, TextInput::Cancel);
             mgr.pastes.begin(target, generation, Fallback::Menu)
         };
         self.request_paste(ticket);
@@ -2356,7 +2399,10 @@ impl PaneHost {
             (target, held)
         };
         for input in held {
-            self.route_key(target.clone(), input);
+            match input {
+                Input::Key(input) => self.route_key(target.clone(), input),
+                Input::Text(input) => self.route_text(target.clone(), input),
+            }
         }
     }
 

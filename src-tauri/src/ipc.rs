@@ -155,6 +155,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::cloud_chat_pane::forward_popup_mouse_move,
         commands::cloud_chat_pane::forward_popup_mouse_wheel,
         commands::cloud_chat_pane::forward_popup_key,
+        commands::cloud_chat_pane::forward_pane_text,
+        commands::cloud_chat_pane::forward_popup_text,
         // items.id=853 -- user-driven popup close (button, Ctrl+W)
         commands::cloud_chat_pane::close_cloud_chat_popup,
         commands::cloud_chat_pane::list_pane_popups,

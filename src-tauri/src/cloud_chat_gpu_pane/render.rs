@@ -56,6 +56,7 @@ use crate::cloud_chat_gpu_pane::nav_hosts::{
 };
 use crate::cloud_chat_gpu_pane::pane_scale::ViewSizeCheck;
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
+use crate::commands::cloud_chat_pane::PaneCaretPayload;
 use crate::commands::cloud_chat_pane::PaneRectFraction;
 use crate::provider_credentials::opener::{SystemOpener, UrlOpener};
 
@@ -882,6 +883,21 @@ wrap_render_handler! {
         // height <= 0) are this function's actual safety enforcement for
         // the from_raw_parts call further down; the lint just can't see
         // that from the signature alone.
+        // items.id=1076: numbers only; the composed text is not passed on.
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&cef::Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            report_caret(
+                &self.handler.app_handle,
+                &self.handler.pane_key,
+                false,
+                character_bounds,
+            );
+        }
+
         #[allow(clippy::not_unsafe_ptr_arg_deref)]
         fn on_paint(
             &self,
@@ -1079,6 +1095,21 @@ wrap_render_handler! {
             let pending = PendingPaint::Accelerated { info };
             POPUP_PENDING_PAINT.put(&self.handler.pane_key, self.handler.generation, pending);
             request_redraw(&self.handler.app_handle);
+        }
+
+        // items.id=1076: numbers only; the composed text is not passed on.
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&cef::Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            report_caret(
+                &self.handler.app_handle,
+                &self.handler.pane_key,
+                true,
+                character_bounds,
+            );
         }
 
         #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -1653,7 +1684,7 @@ wrap_life_span_handler! {
             popup_features: Option<&PopupFeatures>,
             window_info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
@@ -1679,21 +1710,8 @@ wrap_life_span_handler! {
                 return 1;
             }
 
-            let accelerated_osr = cfg!(any(
-                target_os = "macos",
-                target_os = "windows",
-                target_os = "linux"
-            ));
             if let Some(window_info) = window_info {
-                window_info.windowless_rendering_enabled = true as _;
-                // items.id=257: matches pane_host.rs's `open_pane` -- the
-                // `cef` crate's DMA-BUF shared-texture import only works for
-                // a Vulkan-backed wgpu Device, never this app's GLES-backed
-                // one, so shared-texture mode always silently produces a
-                // blank placeholder. Forced off so popups use the working
-                // software (`on_paint`) path instead.
-                window_info.shared_texture_enabled = false as _;
-                window_info.external_begin_frame_enabled = accelerated_osr as _;
+                configure_popup(window_info, settings);
             }
 
             let features = popup_features
@@ -1753,6 +1771,44 @@ impl LifeSpanHandlerBuilder {
     }
 }
 
+/// items.id=1076: tells the frontend where the composed text ends.
+fn report_caret(
+    app_handle: &tauri::AppHandle,
+    pane_key: &PaneKey,
+    popup: bool,
+    bounds: Option<&[Rect]>,
+) {
+    use tauri::Emitter;
+    let Some(caret) = PaneCaretPayload::at_end_of(pane_key, popup, bounds) else {
+        return;
+    };
+    if let Err(e) = app_handle.emit("cloud-chat-caret", &caret) {
+        log::warn!("cloud_chat_gpu_pane::render: failed to emit cloud-chat-caret: {e}");
+    }
+}
+
+/// Frames a second a windowless browser is painted at.
+pub const WINDOWLESS_FRAME_RATE: i32 = 60;
+
+/// How a popup's off-screen browser is set up. CEF paces its frames itself
+/// (items.id=1076). Paced by QR (`send_external_begin_frame`), a popup that
+/// navigated back into a renderer another page was using got no more frames: a
+/// Google sign-in stayed white after its passkey step, on the page with the
+/// Continue button. tests/cef_popup_frames.rs runs this on real CEF.
+pub fn configure_popup(window_info: &mut WindowInfo, settings: Option<&mut BrowserSettings>) {
+    window_info.windowless_rendering_enabled = true as _;
+    // items.id=257: matches pane_host.rs's `open_pane` -- the `cef` crate's
+    // DMA-BUF shared-texture import only works for a Vulkan-backed wgpu
+    // Device, never this app's GLES-backed one, so shared-texture mode always
+    // silently produces a blank placeholder. Forced off so popups use the
+    // working software (`on_paint`) path instead.
+    window_info.shared_texture_enabled = false as _;
+    window_info.external_begin_frame_enabled = false as _;
+    if let Some(settings) = settings {
+        settings.windowless_frame_rate = WINDOWLESS_FRAME_RATE;
+    }
+}
+
 /// items.id=234: the popup's own `LifeSpanHandler` -- reports its lifecycle
 /// (`on_after_created`, the primary capture path; `on_before_close`, the
 /// only signal for a self-closing popup, e.g. the OAuth page itself calling
@@ -1798,8 +1854,10 @@ wrap_life_span_handler! {
         }
 
         // items.id=873 rule 3 inside a popup: a link that opens a new tab from a user
-        // click goes to the system browser. Anything else keeps CEF's default for a
-        // popup opened from a popup, exactly as before this callback existed.
+        // click goes to the system browser. Nothing else opens (items.id=1076):
+        // CEF's default for a popup inside a popup is a native window that shares
+        // this client, so its browser took the first popup's place here and left
+        // that one running where nothing could close it.
         fn on_before_popup(
             &self,
             _browser: Option<&mut Browser>,
@@ -1820,19 +1878,21 @@ wrap_life_span_handler! {
                 f.width_set != 0 || f.height_set != 0 || f.x_set != 0 || f.y_set != 0
             });
             let target = target_url.map(|u| u.to_string()).unwrap_or_default();
-            if self
+            if !self
                 .handler
                 .nav
                 .new_window("nested_popup", &target_disposition, user_gesture != 0, sized, &target)
             {
-                1
-            } else {
-                0
+                log::info!(
+                    "cloud_chat_gpu_pane::render: a popup asked for by a popup is not opened, host={}",
+                    logged_host(target_url),
+                );
             }
+            1
         }
 
         fn on_before_close(&self, _browser: Option<&mut cef::Browser>) {
-            log::info!("cloud_chat_gpu_pane::render: popup on_before_close fired (self-closed)");
+            log::info!("cloud_chat_gpu_pane::render: popup on_before_close fired");
             let _ = self.handler.events_tx.send(PopupLifecycleEvent::Closed);
         }
     }
@@ -2295,5 +2355,28 @@ impl Geometry {
             vertex_buffer,
             vertex_count: vertices.len() as u32,
         }
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    /// items.id=1076: neither can be reached without a running app.
+    #[test]
+    fn a_popup_opens_no_popup_and_is_not_paced_by_the_host() {
+        let src = include_str!("render.rs");
+        let handler = src
+            .split("pub(crate) struct PopupLifeSpanHandlerBuilder {")
+            .nth(1)
+            .unwrap();
+        let body = handler.split("fn on_before_popup(").nth(1).unwrap();
+        let body = body.split("fn on_before_close(").next().unwrap();
+        assert!(body.trim_end().ends_with("1\n        }"), "it can open one");
+        assert!(!body.contains("return"), "another way out");
+
+        let host = include_str!("pane_host.rs");
+        let pump = host.split("\nfn pump_begin_frames(").nth(1).unwrap();
+        let pump = pump.split("\n}").next().unwrap();
+        assert!(pump.contains(".panes"));
+        assert!(!pump.contains("popups"), "popups are paced by CEF");
     }
 }
