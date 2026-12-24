@@ -2,7 +2,8 @@
 // instance per (Persona, Focus): the list, the open device's sheet, the user's
 // edits and the two-step purge (preview, then confirm). Every call goes through
 // deviceLibraryApi (the real commands or the dev fake) and every device is named
-// by its handle.
+// by its handle. An answer that arrives after the user left its device changes
+// nothing on screen (items.id=952, deviceLibraryRules.ts "Late answers").
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DevicePrivacyLevel, DevicePurgeSummary, DeviceSheet, DeviceSummary } from '../bindings'
 import {
@@ -15,7 +16,16 @@ import {
   saveDeviceFact,
   setDeviceLevel,
 } from './deviceLibraryApi'
-import { deviceErrorKind, type DeviceErrorKind } from './deviceLibraryRules'
+import {
+  canPurge,
+  deviceErrorKind,
+  deviceVisits,
+  settlePreview,
+  settlePurge,
+  settleWrite,
+  type DeviceErrorKind,
+  type DeviceVisit,
+} from './deviceLibraryRules'
 
 export interface DeviceActionError {
   kind: DeviceErrorKind
@@ -28,8 +38,8 @@ export interface DeviceActionError {
 export type PurgeStage =
   | { phase: 'idle' }
   | { phase: 'previewing' }
-  | { phase: 'confirming'; counts: DevicePurgeSummary }
-  | { phase: 'purging'; counts: DevicePurgeSummary }
+  | { phase: 'confirming'; handle: string; counts: DevicePurgeSummary }
+  | { phase: 'purging'; handle: string; counts: DevicePurgeSummary }
 
 export interface DeviceLibraryController {
   listStatus: 'loading' | 'ready' | 'error'
@@ -74,6 +84,7 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
   // shown is dropped.
   const listToken = useRef(0)
   const sheetToken = useRef(0)
+  const [visits] = useState(deviceVisits)
 
   const loadList = useCallback(() => {
     const token = ++listToken.current
@@ -122,74 +133,86 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
 
   const open = useCallback(
     (handle: string) => {
+      visits.show(handle)
       setSelected(handle)
       setSheet(null)
+      setBusy(false)
       setActionError(null)
       setPurge({ phase: 'idle' })
       setPurged(null)
       void loadSheet(handle)
     },
-    [loadSheet],
+    [visits, loadSheet],
   )
 
   const back = useCallback(() => {
+    visits.show(null)
     sheetToken.current++
     setSelected(null)
     setSheet(null)
     setSheetStatus('idle')
+    setBusy(false)
     setActionError(null)
     setPurge({ phase: 'idle' })
     void loadList()
-  }, [loadList])
+  }, [visits, loadList])
+
+  // The four writes: busy while in flight, then the sheet is read again.
+  const write = useCallback(
+    (
+      at: DeviceVisit,
+      handle: string,
+      call: () => ReturnType<typeof removeDeviceFact | typeof renameOneDevice | typeof saveDeviceFact>,
+      failed: (code: string) => void,
+    ) => {
+      setBusy(true)
+      setActionError(null)
+      return settleWrite(at, call(), {
+        idle: () => setBusy(false),
+        failed,
+        reload: () => loadSheet(handle),
+      })
+    },
+    [loadSheet],
+  )
 
   const rename = useCallback(
     async (newName: string) => {
       if (!selected) return false
-      setBusy(true)
-      setActionError(null)
-      const r = await renameOneDevice(personaId, focusId, selected, newName)
-      setBusy(false)
-      if (r.status === 'error') {
-        fail(r.error)
-        return false
-      }
-      await loadSheet(selected)
-      return true
+      return write(
+        visits.begin(selected),
+        selected,
+        () => renameOneDevice(personaId, focusId, selected, newName),
+        fail,
+      )
     },
-    [selected, personaId, focusId, loadSheet, fail],
+    [selected, personaId, focusId, visits, write, fail],
   )
 
   const saveFact = useCallback(
     async (field: string, value: string) => {
       if (!selected) return false
-      setBusy(true)
-      setActionError(null)
-      const r = await saveDeviceFact(personaId, focusId, selected, field, value)
-      setBusy(false)
-      if (r.status === 'error') {
-        fail(r.error)
-        return false
-      }
-      await loadSheet(selected)
-      return true
+      return write(
+        visits.begin(selected),
+        selected,
+        () => saveDeviceFact(personaId, focusId, selected, field, value),
+        fail,
+      )
     },
-    [selected, personaId, focusId, loadSheet, fail],
+    [selected, personaId, focusId, visits, write, fail],
   )
 
   const clearFact = useCallback(
     async (field: string) => {
       if (!selected) return
-      setBusy(true)
-      setActionError(null)
-      const r = await removeDeviceFact(personaId, focusId, selected, field)
-      setBusy(false)
-      if (r.status === 'error') {
-        fail(r.error)
-        return
-      }
-      await loadSheet(selected)
+      await write(
+        visits.begin(selected),
+        selected,
+        () => removeDeviceFact(personaId, focusId, selected, field),
+        fail,
+      )
     },
-    [selected, personaId, focusId, loadSheet, fail],
+    [selected, personaId, focusId, visits, write, fail],
   )
 
   // items.id=952: a stricter level may be refused because a chat is still going;
@@ -197,33 +220,30 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
   const setLevel = useCallback(
     async (level: DevicePrivacyLevel) => {
       if (!selected) return false
-      setBusy(true)
-      setActionError(null)
-      const r = await setDeviceLevel(personaId, focusId, selected, level)
-      setBusy(false)
-      if (r.status === 'error') {
-        setActionError({ kind: deviceErrorKind(r.error), message: r.error, action: 'level' })
-        return false
-      }
-      await loadSheet(selected)
-      return true
+      return write(
+        visits.begin(selected),
+        selected,
+        () => setDeviceLevel(personaId, focusId, selected, level),
+        (code) => setActionError({ kind: deviceErrorKind(code), message: code, action: 'level' }),
+      )
     },
-    [selected, personaId, focusId, loadSheet],
+    [selected, personaId, focusId, visits, write],
   )
 
   // Step one of a purge: ask the backend what it would remove, then show it.
   const beginPurge = useCallback(async () => {
     if (!selected) return
+    const at = visits.begin(selected)
     setActionError(null)
     setPurge({ phase: 'previewing' })
-    const r = await previewPurge(personaId, focusId, selected)
-    if (r.status === 'error') {
-      setPurge({ phase: 'idle' })
-      fail(r.error)
-      return
-    }
-    setPurge({ phase: 'confirming', counts: r.data })
-  }, [selected, personaId, focusId, fail])
+    await settlePreview(at, previewPurge(personaId, focusId, selected), {
+      failed: (code) => {
+        setPurge({ phase: 'idle' })
+        fail(code)
+      },
+      confirm: (counts) => setPurge({ phase: 'confirming', handle: selected, counts }),
+    })
+  }, [selected, personaId, focusId, visits, fail])
 
   const cancelPurge = useCallback(() => setPurge({ phase: 'idle' }), [])
 
@@ -231,23 +251,30 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
   // the confirmation showing so the user can press Delete again.
   const confirmPurge = useCallback(async () => {
     if (!selected || purge.phase !== 'confirming') return
-    const counts = purge.counts
+    if (!canPurge(selected, sheet?.device.handle, purge.handle)) return
+    const { counts } = purge
+    const at = visits.begin(selected)
     setActionError(null)
-    setPurge({ phase: 'purging', counts })
-    const r = await purgeOneDevice(personaId, focusId, selected)
-    if (r.status === 'error') {
-      setPurge({ phase: 'confirming', counts })
-      fail(r.error)
-      return
-    }
-    setPurged(r.data)
-    setPurge({ phase: 'idle' })
-    sheetToken.current++
-    setSelected(null)
-    setSheet(null)
-    setSheetStatus('idle')
-    await loadList()
-  }, [selected, purge, personaId, focusId, loadList, fail])
+    setPurge({ phase: 'purging', handle: selected, counts })
+    await settlePurge(at, purgeOneDevice(personaId, focusId, selected), {
+      failed: (code) => {
+        setPurge({ phase: 'confirming', handle: selected, counts })
+        fail(code)
+      },
+      leave: (removed) => {
+        visits.show(null)
+        sheetToken.current++
+        setPurged(removed)
+        setPurge({ phase: 'idle' })
+        setSelected(null)
+        setSheet(null)
+        setSheetStatus('idle')
+        setBusy(false)
+        setActionError(null)
+      },
+      refreshList: loadList,
+    })
+  }, [selected, sheet, purge, personaId, focusId, visits, loadList, fail])
 
   const dismissPurged = useCallback(() => setPurged(null), [])
 

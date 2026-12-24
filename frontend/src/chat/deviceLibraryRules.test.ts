@@ -9,7 +9,17 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { deviceErrorKind, isRetryable, purgeCounts, removesRecordedData } from './deviceLibraryRules.ts'
+import {
+  canPurge,
+  deviceErrorKind,
+  deviceVisits,
+  isRetryable,
+  purgeCounts,
+  removesRecordedData,
+  settlePreview,
+  settlePurge,
+  settleWrite,
+} from './deviceLibraryRules.ts'
 
 // -- Error codes group by what the user is told ---------------------------------
 const kinds: Record<string, ReturnType<typeof deviceErrorKind>> = {
@@ -216,6 +226,123 @@ for (const k of ['notFound', 'nameInUse', 'invalidName', 'unknownField', 'invali
   const block = css.slice(css.indexOf('/* items.id=952'))
   assert.ok(block.length > 0)
   assert.ok(!/color|#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i.test(block), 'no new colour in the level styles')
+}
+
+// -- items.id=952: an answer for a device the user left -----------------------------
+// What the user did between the call and its answer, starting on A.
+const moves: Record<string, (string | null)[]> = {
+  stayed: [],
+  list: [null],
+  other: [null, 'B'],
+  again: [null, 'B', null, 'A'],
+}
+const counts = { cases: 1, strategies: 0, changes: 0, facts: 2 }
+const ok = { status: 'ok' as const, data: counts }
+const refused = { status: 'error' as const, error: 'runs_still_running' }
+
+async function answered(
+  move: string,
+  run: (at: ReturnType<ReturnType<typeof deviceVisits>['begin']>, log: string[]) => Promise<unknown>,
+): Promise<{ log: string[]; result: unknown }> {
+  const visits = deviceVisits()
+  visits.show('A')
+  const at = visits.begin('A')
+  for (const handle of moves[move]) visits.show(handle)
+  const log: string[] = []
+  const result = await run(at, log)
+  return { log, result }
+}
+
+for (const [move, worked, failed] of [
+  ['stayed', [['idle', 'reload'], true], [['idle', 'failed'], false]],
+  ['list', [[], false], [[], false]],
+  ['other', [[], false], [[], false]],
+  ['again', [['reload'], false], [[], false]],
+] as const) {
+  for (const [call, [log, result]] of [[ok, worked], [refused, failed]] as const) {
+    const got = await answered(move, (at, seen) =>
+      settleWrite(at, Promise.resolve(call), {
+        idle: () => seen.push('idle'),
+        failed: () => seen.push('failed'),
+        reload: async () => void seen.push('reload'),
+      }),
+    )
+    assert.deepEqual(got, { log, result }, `write, ${move}, ${call.status}`)
+  }
+}
+
+// The user leaves while the sheet is read again: the answer is not reported as done.
+{
+  const visits = deviceVisits()
+  visits.show('A')
+  const done = await settleWrite(visits.begin('A'), Promise.resolve(ok), {
+    idle: () => undefined,
+    failed: () => undefined,
+    reload: async () => visits.show(null),
+  })
+  assert.equal(done, false)
+}
+
+for (const move of Object.keys(moves)) {
+  for (const call of [ok, refused]) {
+    const got = await answered(move, (at, seen) =>
+      settlePreview(at, Promise.resolve(call), {
+        failed: () => seen.push('failed'),
+        confirm: () => seen.push('confirm'),
+      }),
+    )
+    const expected = move === 'stayed' ? [call === ok ? 'confirm' : 'failed'] : []
+    assert.deepEqual(got.log, expected, `preview, ${move}, ${call.status}`)
+  }
+}
+
+for (const [move, worked, failed] of [
+  ['stayed', ['leave', 'list'], ['failed']],
+  ['list', ['list'], []],
+  ['other', ['list'], []],
+  ['again', ['leave', 'list'], []],
+] as const) {
+  for (const [call, log] of [[ok, worked], [refused, failed]] as const) {
+    const got = await answered(move, (at, seen) =>
+      settlePurge(at, Promise.resolve(call), {
+        failed: () => seen.push('failed'),
+        leave: () => seen.push('leave'),
+        refreshList: async () => void seen.push('list'),
+      }),
+    )
+    assert.deepEqual(got.log, log, `purge, ${move}, ${call.status}`)
+  }
+}
+
+assert.equal(canPurge('A', 'A', 'A'), true)
+assert.equal(canPurge(null, 'A', 'A'), false)
+assert.equal(canPurge('B', 'A', 'B'), false, 'another sheet on screen')
+assert.equal(canPurge('B', 'B', 'A'), false, 'another preview on screen')
+assert.equal(canPurge('B', undefined, 'B'), false, 'no sheet on screen')
+
+// Wiring: every action is answered through those rules, and leaving a device
+// records it and drops its busy state.
+{
+  const hook = code('useDeviceLibrary.ts')
+  const body = (name: string) => {
+    const from = hook.indexOf(`const ${name} = useCallback(`)
+    assert.ok(from >= 0, name)
+    const next = hook.indexOf('useCallback(', from + `const ${name} = useCallback(`.length)
+    return hook.slice(from, next < 0 ? hook.length : next)
+  }
+  assert.ok(body('write').includes('settleWrite(at, call(), {'))
+  for (const name of ['rename', 'saveFact', 'clearFact', 'setLevel']) {
+    assert.ok(body(name).includes('write(\n'), name)
+    assert.ok(body(name).includes('visits.begin(selected)'), name)
+    assert.ok(!body(name).includes('await renameOneDevice') && !body(name).includes('loadSheet'), name)
+  }
+  assert.ok(body('beginPurge').includes('await settlePreview(at, previewPurge('))
+  const confirm = body('confirmPurge')
+  assert.ok(confirm.includes('if (!canPurge(selected, sheet?.device.handle, purge.handle)) return'))
+  assert.ok(confirm.indexOf('canPurge(') < confirm.indexOf('purgeOneDevice('))
+  assert.ok(confirm.includes('await settlePurge(at, purgeOneDevice('))
+  assert.ok(body('open').includes('visits.show(handle)') && body('open').includes('setBusy(false)'))
+  assert.ok(body('back').includes('visits.show(null)') && body('back').includes('setBusy(false)'))
 }
 
 console.log('deviceLibraryRules.test.ts: all assertions passed')

@@ -64,3 +64,96 @@ export function purgeCounts(summary: DevicePurgeSummary): PurgeCounts {
 export function removesRecordedData(summary: DevicePurgeSummary): boolean {
   return summary.facts + summary.cases + summary.changes > 0
 }
+
+// -- Late answers (items.id=952) ------------------------------------------------------
+// A device action is answered after an await, and the user may have left its device
+// by then. An answer for a device that is no longer selected changes nothing on
+// screen: no sheet, no error, no confirmation, no busy state. The write itself stays
+// done. Two questions, because of A, then B, then A again:
+//   sameVisit   the user has not left since the action began. Errors, confirmations,
+//               the busy state and the caller's form belong to that visit only.
+//   sameDevice  the device is the selected one now, on this visit or a later one. A
+//               write that worked is then read again, so A's sheet is not left old.
+
+/** A command's answer (deviceLibraryApi.DeviceResult, which a plain node test cannot
+ *  import: that module needs Vite). */
+type Answer<T> = { status: 'ok'; data: T } | { status: 'error'; error: string }
+
+export interface DeviceVisit {
+  sameVisit: () => boolean
+  sameDevice: () => boolean
+}
+
+/** Which device is selected, and on which visit to it. */
+export function deviceVisits() {
+  let selected: string | null = null
+  let visit = 0
+  return {
+    /** A device is opened (its handle) or left for the list (null). */
+    show(handle: string | null) {
+      selected = handle
+      visit += 1
+    },
+    /** Taken when an action on `handle` starts, asked when it is answered. */
+    begin(handle: string): DeviceVisit {
+      const at = visit
+      return { sameVisit: () => at === visit, sameDevice: () => handle === selected }
+    },
+  }
+}
+
+/** Rename, save, clear and level. True only when the write worked and the user is
+ *  still on the visit that asked, so a late answer closes or empties no form. */
+export async function settleWrite(
+  at: DeviceVisit,
+  call: Promise<Answer<unknown>>,
+  ui: { idle: () => void; failed: (code: string) => void; reload: () => Promise<void> },
+): Promise<boolean> {
+  const r = await call
+  if (at.sameVisit()) ui.idle()
+  if (r.status === 'error') {
+    if (at.sameVisit()) ui.failed(r.error)
+    return false
+  }
+  if (at.sameDevice()) await ui.reload()
+  return at.sameVisit()
+}
+
+/** The purge preview: it raises a confirmation only on the visit that asked. */
+export async function settlePreview(
+  at: DeviceVisit,
+  call: Promise<Answer<DevicePurgeSummary>>,
+  ui: { failed: (code: string) => void; confirm: (counts: DevicePurgeSummary) => void },
+): Promise<void> {
+  const r = await call
+  if (!at.sameVisit()) return
+  if (r.status === 'error') ui.failed(r.error)
+  else ui.confirm(r.data)
+}
+
+/** The purge itself. The device is gone, so the screen leaves it if it is the
+ *  selected one (on any visit); the list is read again either way. A refusal is
+ *  shown only on the visit that asked. */
+export async function settlePurge(
+  at: DeviceVisit,
+  call: Promise<Answer<DevicePurgeSummary>>,
+  ui: {
+    failed: (code: string) => void
+    leave: (purged: DevicePurgeSummary) => void
+    refreshList: () => Promise<void>
+  },
+): Promise<void> {
+  const r = await call
+  if (r.status === 'error') {
+    if (at.sameVisit()) ui.failed(r.error)
+    return
+  }
+  if (at.sameDevice()) ui.leave(r.data)
+  await ui.refreshList()
+}
+
+/** A purge runs only when the sheet and the preview on screen are both about the
+ *  selected device. `sheet` and `preview` are the handles each was read for. */
+export function canPurge(selected: string | null, sheet: string | undefined, preview: string): boolean {
+  return selected !== null && sheet === selected && preview === selected
+}
