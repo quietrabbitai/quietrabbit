@@ -57,6 +57,7 @@ pub fn mock_app_with_registry(pool: sqlx::SqlitePool) -> tauri::App<tauri::test:
 
     let app = tauri::test::mock_app();
     app.manage(crate::auth::registry::KeyRegistry::default());
+    app.manage(crate::api_chat::review::ReviewRegistry::default());
     app.manage(pool);
     app
 }

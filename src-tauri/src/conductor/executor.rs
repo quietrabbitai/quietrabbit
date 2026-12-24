@@ -228,7 +228,7 @@ pub struct StepContext {
     pub persona_context: String, // rendered MemoryBroker output (Phase 3)
     /// items.id=406: identity fields PG_GATE_3 needs to open outputs.db/
     /// personal.db for the fact-identity persistence cascade (prior-decision
-    /// query, pf_fact_mentions, pf_standing_preferences). Already present on
+    /// query, pf_fact_mentions, pf_remembered_answers). Already present on
     /// FocusRun (lifecycle.rs) — StepContext previously carried "step
     /// metadata only" and left identity to be borrowed separately alongside
     /// it, but gate3 itself now needs these directly, not just the logger

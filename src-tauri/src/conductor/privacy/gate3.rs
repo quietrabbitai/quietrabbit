@@ -78,6 +78,7 @@ use tauri::Emitter;
 use uuid::Uuid;
 
 use crate::conductor::tokens::ExternalAccess;
+use crate::persistence::personal_store::Destination;
 
 use super::{
     allowed_answers::{admit_remembered, Admission, AllowedAnswers, Remembered},
@@ -340,7 +341,7 @@ pub async fn gate3<L: DisclosureLogger>(
     severity_authoritative: bool,
     // items.id=406 (decisions.id=756/757): identity needed to open
     // outputs.db/personal.db for the fact-identity persistence cascade
-    // (prior-decision query, pf_fact_mentions, pf_standing_preferences).
+    // (prior-decision query, pf_fact_mentions, pf_remembered_answers).
     // Neither was available inside gate3 before this -- only inside the
     // DisclosureLogger passed in as `logger`, which stays scoped to just
     // disclosure_log writes. Both real call sites (request_chat_copy_gate3_review
@@ -1068,27 +1069,40 @@ async fn resolve_fact_key(
     }
 }
 
-/// The Persona's saved answer for `fact_key`. items.id=1089: for a slash date
-/// of unknown order, a keep-private saved under either ISO reading counts too.
-async fn standing_answer(
+/// items.id=1089: where this review's text goes. The copy review is known by its
+/// run key, which the server mints; every other review by the provider it named.
+fn destination_of<'a>(focus_run_id: &str, provider: Option<&'a str>) -> Destination<'a> {
+    if focus_run_id.starts_with(crate::persistence::output_store::COPY_REVIEW_RUN_ID_PREFIX) {
+        Destination::Copy
+    } else {
+        provider.map_or(Destination::Unnamed, Destination::Provider)
+    }
+}
+
+/// The Persona's saved answer for `fact_key` at `destination`. items.id=1089: for
+/// a slash date of unknown order, a keep-private saved under either ISO reading
+/// counts too.
+async fn saved_answer(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
     fact_key: &str,
     entity: &PfEntityDecoded,
+    destination: Destination<'_>,
 ) -> Result<
     Option<crate::persistence::personal_store::StandingPreference>,
     crate::persistence::personal_store::PersonalStoreError,
 > {
-    use crate::persistence::personal_store::find_standing_preference;
-    if let Some(found) = find_standing_preference(user_id, persona_id, key_hex, fact_key).await? {
-        return Ok(Some(found));
+    use crate::persistence::personal_store::find_remembered_answer;
+    let found = find_remembered_answer(user_id, persona_id, key_hex, fact_key, destination).await?;
+    if found.is_some() {
+        return Ok(found);
     }
     for other in fact_identity::both_date_readings(&entity.label, &entity.span_text) {
-        if let Some(found) = find_standing_preference(user_id, persona_id, key_hex, &other).await? {
-            if is_keep_private(&found.decision) {
-                return Ok(Some(found));
-            }
+        let found =
+            find_remembered_answer(user_id, persona_id, key_hex, &other, destination).await?;
+        if found.as_ref().is_some_and(|f| is_keep_private(&f.decision)) {
+            return Ok(found);
         }
     }
     Ok(None)
@@ -1122,7 +1136,16 @@ async fn any_member_kept_private(
                 }
             }
         };
-        if let Ok(Some(p)) = standing_answer(user_id, persona_id, key_hex, &key, &entity).await {
+        if let Ok(Some(p)) = saved_answer(
+            user_id,
+            persona_id,
+            key_hex,
+            &key,
+            &entity,
+            Destination::Unnamed,
+        )
+        .await
+        {
             if is_keep_private(&p.decision) {
                 return true;
             }
@@ -1155,24 +1178,110 @@ fn is_keep_private(decision: &str) -> bool {
 /// came from.
 type PriorAnswer = (String, Option<String>, Option<String>, Remembered);
 
-/// items.id=1035: what a remembered release may do for a call to `provider`.
-/// `answers` are the user's own answers for the fact in this run, newest first,
-/// with the provider each was given for. The newest one given for `provider`
-/// applies. Without one, only a standing preference from an earlier run (the run
-/// has no answer of its own for the fact) still applies: it stores no provider
-/// (audit L-19, open).
+/// What was answered before for this fact. In order (items.id=1089): keep private,
+/// saved or given in this run; the user's answer in this run for this destination;
+/// the saved answer for it; a saved answer this run already reapplied.
+/// items.id=1035: a release given in this run goes only to the provider it was
+/// given for. A lookup that fails means ask.
+async fn prior_answer(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    fact_key: &str,
+    entity: &PfEntityDecoded,
+    destination: Destination<'_>,
+) -> Option<PriorAnswer> {
+    let saved =
+        match saved_answer(user_id, persona_id, key_hex, fact_key, entity, destination).await {
+            Ok(found) => found,
+            Err(e) => {
+                log::warn!("gate3: saved-answer query failed, treating as unresolved: {e}");
+                return None;
+            }
+        };
+    let saved: Option<PriorAnswer> = saved.map(|p| {
+        (
+            p.decision,
+            p.suggestion_text,
+            p.user_modified_text,
+            Remembered::Standing,
+        )
+    });
+    if let Some(p) = saved.as_ref().filter(|p| is_keep_private(&p.0)) {
+        if let Err(e) = crate::persistence::personal_store::note_answer_detail(
+            user_id,
+            persona_id,
+            key_hex,
+            fact_key,
+            &entity.span_text,
+        )
+        .await
+        {
+            log::warn!("gate3: could not record the kept detail's text: {e}");
+        }
+        return Some(p.clone());
+    }
+
+    let run = match crate::persistence::output_store::find_consent_decision_for_fact(
+        user_id,
+        persona_id,
+        key_hex,
+        focus_run_id,
+        fact_key,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("gate3: conversation-scoped prior-decision query failed: {e}");
+            return saved;
+        }
+    };
+    // items.id=924: a row of this run the user did not write (an auto-reapplied
+    // one) is a remembered decision, not the user's answer.
+    let run: Option<PriorAnswer> = run.map(|p| {
+        let origin = if p.user_written {
+            Remembered::ThisRun
+        } else {
+            Remembered::Standing
+        };
+        (p.decision, p.suggestion_text, p.user_modified_text, origin)
+    });
+    let run = match (destination, run) {
+        (Destination::Provider(to), Some(p)) if !is_keep_private(&p.0) => {
+            match crate::persistence::output_store::list_user_answers_for_fact(
+                user_id,
+                persona_id,
+                key_hex,
+                focus_run_id,
+                fact_key,
+            )
+            .await
+            {
+                Ok(answers) => release_for_provider(answers, to),
+                Err(e) => {
+                    log::warn!("gate3: run-answer query failed, asking again: {e}");
+                    return None;
+                }
+            }
+        }
+        (_, run) => run,
+    };
+    match run {
+        Some(p) if p.3 == Remembered::ThisRun => Some(p),
+        run => saved.or(run),
+    }
+}
+
+/// The newest of the user's answers in this run that was given for `provider`.
 fn release_for_provider(
     answers: Vec<(
         Option<String>,
         crate::persistence::output_store::PriorFactDecision,
     )>,
     provider: &str,
-    from_preference: bool,
-    prior: PriorAnswer,
 ) -> Option<PriorAnswer> {
-    if from_preference && answers.is_empty() {
-        return Some(prior);
-    }
     answers
         .into_iter()
         .find(|(given_for, _)| given_for.as_deref() == Some(provider))
@@ -1314,13 +1423,11 @@ async fn partition_with_rule<L: DisclosureLogger>(
             }
         };
 
-        // items.id=1035: set when the answer below is the Persona's standing
-        // preference, not a decision of this run.
-        let mut from_preference = false;
+        let destination = destination_of(focus_run_id, provider);
         let prior_decision = match &fact_key {
             None => None,
             // items.id=923 (F1): forced-High content. Only the user's answer to
-            // this review settles a span; no standing preference is consulted.
+            // this review settles a span; no saved answer is consulted.
             Some(fk) if forced_high => {
                 match crate::persistence::output_store::find_review_answer_for_fact(
                     user_id,
@@ -1349,83 +1456,17 @@ async fn partition_with_rule<L: DisclosureLogger>(
                 }
             }
             Some(fk) => {
-                // Persona-scoped standing preference takes priority over the
-                // conversation-scoped decision when both exist -- it's the
-                // more deliberate, explicit choice (decisions.id=756).
-                match standing_answer(user_id, persona_id, key_hex, fk, &entity).await {
-                    Ok(Some(pref)) => Some((
-                        {
-                            from_preference = true;
-                            pref.decision
-                        },
-                        pref.suggestion_text,
-                        pref.user_modified_text,
-                        Remembered::Standing,
-                    )),
-                    Ok(None) => {
-                        match crate::persistence::output_store::find_consent_decision_for_fact(
-                            user_id,
-                            persona_id,
-                            key_hex,
-                            focus_run_id,
-                            fk,
-                        )
-                        .await
-                        {
-                            // items.id=924: a row of this run the user did not
-                            // write (an auto-reapplied one) is a remembered
-                            // standing decision, not the user's answer.
-                            Ok(Some(prior)) => Some((
-                                prior.decision,
-                                prior.suggestion_text,
-                                prior.user_modified_text,
-                                if prior.user_written {
-                                    Remembered::ThisRun
-                                } else {
-                                    Remembered::Standing
-                                },
-                            )),
-                            Ok(None) => None,
-                            Err(e) => {
-                                log::warn!(
-                                    "gate3: conversation-scoped prior-decision query failed, \
-                                     treating as unresolved: {e}"
-                                );
-                                None
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "gate3: standing-preference query failed, treating as unresolved: {e}"
-                        );
-                        None
-                    }
-                }
-            }
-        };
-
-        // items.id=1035 (decisions.id=866 point 1): a remembered release goes only
-        // to the provider it was given for. Keep private carries to any provider.
-        let prior_decision = match (provider, &fact_key, prior_decision) {
-            (Some(to), Some(fk), Some(p)) if !forced_high && !is_keep_private(&p.0) => {
-                match crate::persistence::output_store::list_user_answers_for_fact(
+                prior_answer(
                     user_id,
                     persona_id,
                     key_hex,
                     focus_run_id,
                     fk,
+                    &entity,
+                    destination,
                 )
                 .await
-                {
-                    Ok(answers) => release_for_provider(answers, to, from_preference, p),
-                    Err(e) => {
-                        log::warn!("gate3: run-answer query failed, asking again: {e}");
-                        None
-                    }
-                }
             }
-            (_, _, p) => p,
         };
 
         // M-8 (handoff 4 task 10): coreference merged this span with a different
@@ -3276,6 +3317,82 @@ mod tests {
                 }
             }
         };
+    }
+
+    /// items.id=1089: a remembered release from an EARLIER conversation is for the
+    /// provider it was given for (the row is what a later run reads).
+    #[tokio::test]
+    async fn a_remembered_release_from_an_earlier_run_is_for_one_provider() {
+        use crate::persistence::personal_store::{find_remembered_answer, Destination};
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        f_seed_run().await;
+        p_answer(F_ACTION, "prov-a", "release_original", true).await;
+        for (to, want) in [
+            (Destination::Provider("prov-a"), true),
+            (Destination::Provider("prov-b"), false),
+            (Destination::Copy, false),
+            (Destination::Unnamed, false),
+        ] {
+            let found = find_remembered_answer(F_USER, F_PERSONA, TEST_KEY_HEX, &p_fact_key(), to)
+                .await
+                .unwrap();
+            assert_eq!(found.is_some(), want, "{to:?}");
+        }
+    }
+
+    /// items.id=1089: the copy review is told apart by its own run key and uses
+    /// only keep private and copy answers.
+    #[tokio::test]
+    async fn a_copy_uses_only_keep_private_and_copy_answers() {
+        use crate::persistence::output_store::COPY_REVIEW_RUN_ID_PREFIX;
+        use crate::persistence::personal_store::{remember_answer, RememberScope};
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        f_seed_run().await;
+        let copy_run = format!("{COPY_REVIEW_RUN_ID_PREFIX}t");
+        for (decision, scope, want) in [
+            ("release_original", RememberScope::Online, None),
+            ("generalize", RememberScope::Provider("prov-a"), None),
+            (
+                "release_original",
+                RememberScope::Copy,
+                Some("release_original"),
+            ),
+            ("keep_private", RememberScope::Online, Some("keep_private")),
+        ] {
+            remember_answer(
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                &p_fact_key(),
+                "private_email",
+                decision,
+                None,
+                None,
+                None,
+                scope,
+            )
+            .await
+            .expect("saved");
+            let o = partition_with_rule(
+                &TestLogger::new(),
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                F_ACTION,
+                &copy_run,
+                3,
+                vec![entity_with("private_email", F_EMAIL)],
+                false,
+                KeptPrivate::RemovesSpans,
+                &[],
+                None,
+            )
+            .await
+            .expect("partition");
+            assert_eq!(settled_as(&o), want, "{decision} {scope:?}");
+        }
     }
 
     /// The hand-off review between Focus steps names no provider (the next

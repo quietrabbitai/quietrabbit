@@ -68,6 +68,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::State;
 
+use crate::api_chat::review::ReviewRegistry;
 use crate::auth::registry::{key_hex, KeyRegistry};
 use crate::commands::persona::PrivacyPreference;
 use crate::conductor::extract;
@@ -922,6 +923,7 @@ pub async fn submit_chat_copy_consent_decision(
     mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
+    review_registry: State<'_, ReviewRegistry>,
 ) -> Result<ConsentRecorded, String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
@@ -936,12 +938,16 @@ pub async fn submit_chat_copy_consent_decision(
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
 
+    // items.id=1089: an API Chat review names its provider here, never the webview.
+    let asked_of =
+        review_registry.provider_of(&request.run_id, &request.user_id, &request.persona_id);
     let remember_failed = output_store::write_chat_copy_consent_decisions(
         &request.user_id,
         &request.persona_id,
         &key_hex_str,
         &request.run_id,
         &request.decisions_json,
+        asked_of.as_deref(),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -1918,7 +1924,7 @@ mod tests {
         let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
             .await
             .unwrap();
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pf_standing_preferences")
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pf_remembered_answers")
             .fetch_one(&mut conn)
             .await
             .unwrap();
@@ -2002,6 +2008,75 @@ mod tests {
         .await
         .unwrap();
         assert!(saved.is_none());
+    }
+
+    /// items.id=1089: a release is saved only for a provider this side has on
+    /// record. A review with none saves nothing and says so.
+    #[tokio::test]
+    async fn a_remembered_release_needs_a_provider_on_record() {
+        use crate::persistence::personal_store::Destination;
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let api_key = format!(
+            "{}{}-x",
+            output_store::API_SEND_REVIEW_RUN_ID_PREFIX,
+            PERSONA_ID
+        );
+        let registry = app.state::<ReviewRegistry>();
+        registry.hold(
+            &api_key,
+            crate::api_chat::review::HeldReview::new(
+                USER_ID,
+                PERSONA_ID,
+                "chat-1",
+                "text",
+                vec![],
+                vec![],
+            ),
+        );
+        registry.set_provider(&api_key, "prov-api");
+
+        let json = |key: &str| {
+            format!(
+                "[{}]",
+                element_json("s1", "release_original", Some(key), true)
+            )
+        };
+        let none = submit_element_consent_decision(
+            element_request(RUN_ID, &json("fact-none")),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none.remember_failed, 1);
+        let api = submit_chat_copy_consent_decision(
+            element_request(&api_key, &json("fact-api")),
+            app.state(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(api.remember_failed, 0);
+
+        for (key, to, want) in [
+            ("fact-none", Destination::Unnamed, false),
+            ("fact-api", Destination::Provider("prov-api"), true),
+            ("fact-api", Destination::Provider("other"), false),
+        ] {
+            let found = personal_store::find_remembered_answer(
+                USER_ID,
+                PERSONA_ID,
+                &key_hex_str(),
+                key,
+                to,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found.is_some(), want, "{key} {to:?}");
+        }
     }
 
     /// Already answered: a later answer for the same span wins in the reader.
@@ -2098,9 +2173,14 @@ mod tests {
         let key = copy_review_key();
         let json = format!("[{}]", element_json("s1", "keep_private", None, false));
 
-        submit_chat_copy_consent_decision(element_request(&key, &json), app.state(), app.state())
-            .await
-            .expect("copy decisions are recorded");
+        submit_chat_copy_consent_decision(
+            element_request(&key, &json),
+            app.state(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("copy decisions are recorded");
 
         let mut conn = open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
             .await
@@ -2134,6 +2214,7 @@ mod tests {
             element_request(RUN_ID, &json),
             app.state(),
             app.state(),
+            app.state(),
         )
         .await
         .expect_err("not a review key");
@@ -2156,9 +2237,14 @@ mod tests {
         );
         let json = format!("[{}]", element_json("s1", "generalize", None, false));
 
-        submit_chat_copy_consent_decision(element_request(&key, &json), app.state(), app.state())
-            .await
-            .expect("an API Chat review key is accepted");
+        submit_chat_copy_consent_decision(
+            element_request(&key, &json),
+            app.state(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("an API Chat review key is accepted");
         assert_eq!(consent_rows(&key).await.len(), 1);
     }
 
@@ -2171,6 +2257,7 @@ mod tests {
 
         let err = submit_chat_copy_consent_decision(
             element_request(&key, &json),
+            app.state(),
             app.state(),
             app.state(),
         )

@@ -41,6 +41,7 @@ use thiserror::Error;
 
 use crate::conductor::privacy::output_scan::OutputScanResult;
 use crate::conductor::privacy::types::{ElementDecision, ElementDecisionKind};
+use crate::persistence::personal_store::RememberScope;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1802,8 +1803,33 @@ pub async fn write_element_consent_decisions(
     run_id: &str,
     decisions_json: &str,
 ) -> Result<u32, OutputStoreError> {
+    write_consent_decisions_asked_of(user_id, persona_id, key_hex, run_id, decisions_json, None)
+        .await
+}
+
+/// `asked_of` names the provider of a review that keeps no step_reviews row (API
+/// Chat). A step review's provider comes from its own row.
+async fn write_consent_decisions_asked_of(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    run_id: &str,
+    decisions_json: &str,
+    asked_of: Option<&str>,
+) -> Result<u32, OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
     let decisions = write_element_consent_decisions_conn(&mut conn, run_id, decisions_json).await?;
+    // items.id=1089: who a remembered release is for comes from the review's own
+    // record on this side, never from the webview.
+    let asked_for = crate::persistence::step_review_store::asked_span_providers(&mut conn, run_id)
+        .await
+        .map_err(|e| OutputStoreError::Validation(format!("step reviews unreadable: {e}")))?;
+    let mentions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT fact_key, original_text FROM pf_fact_mentions WHERE focus_run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_all(&mut conn)
+    .await?;
 
     // items.id=406 (decisions.id=756): "remember this for [Persona]" --
     // explicit, off-by-default opt-in (D5-152 pattern reuse). Written here,
@@ -1829,7 +1855,28 @@ pub async fn write_element_consent_decisions(
             ElementDecisionKind::KeepPrivate => "keep_private",
             ElementDecisionKind::ReleaseOriginal => "release_original",
         };
-        if let Err(e) = crate::persistence::personal_store::write_standing_preference(
+        let scope = if run_id.starts_with(COPY_REVIEW_RUN_ID_PREFIX) {
+            Some(RememberScope::Copy)
+        } else {
+            asked_for
+                .get(&d.span_id)
+                .map(String::as_str)
+                .or(asked_of)
+                .map(RememberScope::Provider)
+        };
+        // With no provider on record a release has nobody to be for: it is not
+        // saved, and the user is told. Keep private counts everywhere.
+        let Some(scope) = scope.or_else(|| {
+            matches!(d.decision, ElementDecisionKind::KeepPrivate).then_some(RememberScope::Online)
+        }) else {
+            remember_failed = remember_failed.saturating_add(1);
+            continue;
+        };
+        let detail = mentions
+            .iter()
+            .find(|(k, _)| k == fact_key)
+            .map(|(_, text)| text.as_str());
+        if let Err(e) = crate::persistence::personal_store::remember_answer(
             user_id,
             persona_id,
             key_hex,
@@ -1838,10 +1885,12 @@ pub async fn write_element_consent_decisions(
             decision_str,
             d.suggestion_text.as_deref(),
             d.user_modified_text.as_deref(),
+            detail,
+            scope,
         )
         .await
         {
-            log::warn!("failed to write standing preference for fact_key={fact_key}: {e}");
+            log::warn!("failed to remember an answer for fact_key={fact_key}: {e}");
             remember_failed = remember_failed.saturating_add(1);
         }
     }
@@ -1962,12 +2011,21 @@ pub async fn write_chat_copy_consent_decisions(
     key_hex: &str,
     run_id: &str,
     decisions_json: &str,
+    asked_of: Option<&str>,
 ) -> Result<u32, OutputStoreError> {
     {
         let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
         ensure_copy_review_run_conn(&mut conn, run_id).await?;
     }
-    write_element_consent_decisions(user_id, persona_id, key_hex, run_id, decisions_json).await
+    write_consent_decisions_asked_of(
+        user_id,
+        persona_id,
+        key_hex,
+        run_id,
+        decisions_json,
+        asked_of,
+    )
+    .await
 }
 
 async fn write_element_consent_decisions_conn(
