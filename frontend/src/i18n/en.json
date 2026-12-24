@@ -21,7 +21,8 @@
     },
     "phraseReminder": {
       "text": "You don't have a recovery phrase. If you forget your password, your data is lost.",
-      "makeOne": "Make one now"
+      "makeOne": "Make one now",
+      "unchecked": "Quiet Rabbit couldn't check your recovery phrase. It will check again next time you sign in."
     },
     "phraseGate": {
       "checking": "Checking your recovery phrase…",

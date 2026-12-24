@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands } from './bindings'
 import { DamagedDataNotice } from './auth/DamagedData'
-import { showPhraseReminder, type PhraseState } from './auth/firstRun'
+import { phraseReminder, type PhraseState } from './auth/firstRun'
 import { LoginForm } from './auth/LoginForm'
 import { PhraseGate } from './auth/PhraseGate'
 import { RotationErrorText } from './auth/RotationErrorText'
@@ -264,7 +264,7 @@ function App() {
     screen = (
       <NavShell
         onSignOut={(notice) => void signOut(notice)}
-        phraseMissing={showPhraseReminder(phrase)}
+        phraseReminder={phraseReminder(phrase)}
       />
     )
   }

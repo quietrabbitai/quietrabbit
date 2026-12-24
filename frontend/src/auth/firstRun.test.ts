@@ -16,7 +16,7 @@ import {
   isRefusal,
   isStuckPrompt,
   offersSkipAfterFailedChecks,
-  showPhraseReminder,
+  phraseReminder,
   LOGIN_NO_ACCOUNT,
   NO_PENDING_PHRASE,
   TRIES_BEFORE_SHOWING_AGAIN,
@@ -124,20 +124,23 @@ assert.ok(outcome.includes('if (isRefusal(result.error.code)) onRefused?.()'), '
 assert.ok(flow.includes('if (stuck) onRefused?.()'), 'a stuck task')
 
 // -- the reminder ----------------------------------------------------------
-assert.equal(showPhraseReminder('confirmed'), false)
-assert.equal(showPhraseReminder('none'), true)
-assert.equal(showPhraseReminder('unknown'), true, 'a failed check is never a confirmation')
+assert.equal(phraseReminder('confirmed'), null)
+assert.equal(phraseReminder('none'), 'missing')
+// A failed check is never a confirmation, and never offers to replace a phrase.
+assert.equal(phraseReminder('unknown'), 'unchecked')
 
 // Mounted on one condition, above the content, with nothing that hides it.
 const shell = read('..', 'navShell', 'NavShell.tsx')
-assert.match(shell, /\{phraseMissing && \(\s*<PhraseReminder onMakeOne=/)
-assert.equal(shell.match(/phraseMissing &&/g)?.length, 1)
+assert.match(shell, /\{phraseReminder && \(\s*<PhraseReminder\s+kind=\{phraseReminder\}/)
+assert.equal(shell.match(/phraseReminder && \(/g)?.length, 1)
 assert.ok(shell.indexOf('<PhraseReminder') < shell.indexOf('nav-shell__content'))
 assert.ok(shell.indexOf('<PhraseReminder') < shell.indexOf('showPrivacyCheckBanner(privacyFilter) &&'))
 const reminder = read('..', 'navShell', 'PhraseReminder.tsx')
 assert.ok(!/dismiss\w*\(|onClose|return null|setFilled\(false\)/i.test(reminder))
 assert.ok(reminder.includes('<output>') && !reminder.includes('role="alert"'))
-assert.ok(read('..', 'App.tsx').includes('phraseMissing={showPhraseReminder(phrase)}'))
+assert.ok(read('..', 'App.tsx').includes('phraseReminder={phraseReminder(phrase)}'))
+assert.match(reminder, /\{kind === 'missing' && \(\s*<button[^>]*onClick=\{onMakeOne\}/)
+assert.match(reminder, /kind === 'missing'\s*\? t\('auth\.phraseReminder\.text'\)\s*: t\('auth\.phraseReminder\.unchecked'\)/)
 
 // -- what the sign-in screen says after a new phrase -----------------------
 const changed = 'recovery_phrase_changed'

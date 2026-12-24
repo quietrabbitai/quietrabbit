@@ -78,9 +78,14 @@ export const WRONG_WORDS = 'confirmation_failed'
  *  check never answered. Only `confirmed` counts as confirmed. */
 export type PhraseState = 'confirmed' | 'none' | 'unknown'
 
-/** The reminder line stays for as long as this is true. */
-export function showPhraseReminder(phrase: PhraseState): boolean {
-  return phrase !== 'confirmed'
+/** The line that stays at the top of the app: none once a phrase is confirmed.
+ *  `unchecked` follows a check that never answered and offers no new phrase: the
+ *  person may well have one, and a new one would replace it. */
+export type PhraseReminderKind = 'missing' | 'unchecked'
+
+export function phraseReminder(phrase: PhraseState): PhraseReminderKind | null {
+  if (phrase === 'confirmed') return null
+  return phrase === 'unknown' ? 'unchecked' : 'missing'
 }
 
 /** A writers prompt that says the change could not get through: something was

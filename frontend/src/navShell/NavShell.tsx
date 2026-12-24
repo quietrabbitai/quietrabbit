@@ -30,6 +30,7 @@ import './NavShell.css'
 import { commands, type PersonaInfo, type PrivacyFilterStatus } from '../bindings'
 import { AccountSecurityScreen } from '../auth/AccountSecurityScreen'
 import { PhraseReminder } from './PhraseReminder'
+import type { PhraseReminderKind } from '../auth/firstRun'
 import type { SignOutNotice } from '../auth/rotationErrors'
 import { StepReviewHost } from '../stepReview/StepReviewHost'
 import { WorkspaceShell } from './WorkspaceShell'
@@ -61,10 +62,10 @@ export interface NavShellProps {
    *  Owned by App (items.id=769); the Account security panel calls it. */
   onSignOut: (notice?: SignOutNotice) => void
   /** No confirmed recovery phrase: the reminder stays up (items.id=637). */
-  phraseMissing: boolean
+  phraseReminder: PhraseReminderKind | null
 }
 
-export function NavShell({ onSignOut, phraseMissing }: NavShellProps) {
+export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
   const { t } = useTranslation()
   // 'recoveryPhrase': opened from the reminder, on that section.
   const [accountSecurityOpen, setAccountSecurityOpen] = useState<boolean | 'recoveryPhrase'>(false)
@@ -165,8 +166,11 @@ export function NavShell({ onSignOut, phraseMissing }: NavShellProps) {
     <main className="nav-shell">
       {/* items.id=637: first in the column, so it takes its own space and the
           native Cloud Chat pane below starts under it. Nothing dismisses it. */}
-      {phraseMissing && (
-        <PhraseReminder onMakeOne={() => setAccountSecurityOpen('recoveryPhrase')} />
+      {phraseReminder && (
+        <PhraseReminder
+          kind={phraseReminder}
+          onMakeOne={() => setAccountSecurityOpen('recoveryPhrase')}
+        />
       )}
       {personaError && (
         <p role="alert" className="nav-shell__persona-load-error">

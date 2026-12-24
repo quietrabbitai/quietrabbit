@@ -39,6 +39,7 @@ paths:
   firstRun.ts holds those backend texts). A new way for the flow to fail must be classed there.
 - While the app is open without a confirmed phrase, navShell/PhraseReminder.tsx stays at the top. It has
   no dismiss, and it is in the layout column so the native Cloud Chat pane starts under it.
+  After a check that never answered it says so and has no button: a new phrase could replace a good one.
 - An unreadable integration_keys.db stops at sign-in, before the gate (login migrates it); a restore by
   phrase sets it aside, and the gate then asks for a new phrase.
 - Nothing exports, imports or syncs the table (a scan test). It goes with the account folder.
