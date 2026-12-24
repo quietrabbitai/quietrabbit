@@ -3746,7 +3746,7 @@ mod tests {
     /// decisions remove kept-private spans; every other gate3 caller keeps the
     /// promotion rule (the run stops if all is kept private).
     #[test]
-    fn only_the_outbound_review_and_api_chat_remove_kept_private_spans() {
+    fn which_callers_remove_kept_private_spans_is_fixed() {
         fn production(src: &str) -> &str {
             src.split("#[cfg(test)]\nmod tests {").next().unwrap()
         }
