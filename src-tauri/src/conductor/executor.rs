@@ -2977,8 +2977,9 @@ async fn hosted_step_call<Tz: chrono::TimeZone>(
     }
 }
 
-/// Whether this step streams its reply (items.id=715): its run's owner asked
-/// for it AND the step goes to a hosted provider. A local step never streams.
+/// Whether this step streams its reply (items.id=715, 1080): its run's owner
+/// asked for it, and the step goes where that owner's stream is for: a hosted
+/// provider for API Chat, this device for a plain local chat reply.
 ///
 /// items.id=921: the retry loop asks this without a selection (it has neither the
 /// error nor the selected model), so it cannot key on the destination a resolver

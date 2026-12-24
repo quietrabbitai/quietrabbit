@@ -66,7 +66,8 @@ selection and before Gate 1, through `derive_treatment(ctx, resolver_req, &selec
   plan_gate verified on rehydrate (items.id=888 stage 4) and uses it like a fresh run.
 - STREAMING: a resolved step never streams (step_streams has `!is_resolved(ctx)`, because
   retry_loop asks it without a selection). R1 streams only bound API Chat runs, which are never
-  resolved. Streaming a resolved step needs a decision.
+  resolved. A plain local chat reply streams too (items.id=1080); it has no requirement.
+  Streaming a resolved step needs a decision.
 - THREE BEHAVIOURS LATER BUILDS MUST RESPECT:
   1. A one-time floor-consent "proceed" is written to consent_decisions but nothing reads it on
      resume: only the saved preference in personal.db is read (lifecycle.rs, "modified" when

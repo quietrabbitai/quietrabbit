@@ -270,6 +270,9 @@ deleted before that, and removals that failed or were cut off.
 - API CHAT. The stream is a child of the lease's own stop token, not its paid-call token: a sign-out lets
   the call in flight finish (Jason) and saves it as a complete reply; the executor refuses the reply's next
   paid call (a retry). A user's Stop, a Cancel and a rotation's "Stop and save" still end the stream.
+- LOCAL REPLY (items.id=1080). Its stream is the same kind of child, so a sign-out changes nothing for
+  it: the reply finishes and is saved, and no word of it is sent to the window while the key is gone.
+  What should happen to it is items.id=576's to decide.
 - REJECTED STEPS. FocusRun::rejected_steps (task-track positions of recorded steps that did not finish; their
   text is never saved by keep_paid_replies_after_sign_out) go into every snapshot's extra_metadata as
   `rejected_steps` and are read back by rehydrate_focus_run. A step that parked on its Gate 3 review and

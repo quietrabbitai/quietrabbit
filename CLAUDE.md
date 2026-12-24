@@ -120,6 +120,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [web-search](.claude/rules/web-search.md) — Web search card: detection model and cancellation, private-detail check, approval, address, disclosure row
 - [nightly-quality](.claude/rules/nightly-quality.md) — Nightly quality pass: run conditions, limits, local judge, stored scores, no routing
 - [instruction-pieces](.claude/rules/instruction-pieces.md) — Instruction pieces of a local chat: the pick, paste rule, shipped texts, record, measurement
+- [local-reply-stream](.claude/rules/local-reply-stream.md) — Local chat replies shown as written: eligibility, events, Stop, the row, times
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every
