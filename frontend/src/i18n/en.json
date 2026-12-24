@@ -504,6 +504,7 @@
         "addLabel": "Add a fact",
         "addChoose": "Choose what to add",
         "addValueLabel": "Value to add",
+        "levelUnsaved": "The privacy level of {{name}} couldn't be saved, so it is still {{level}}.",
         "dismiss": "OK",
         "factsHeading": "What is recorded",
         "noFacts": "Nothing recorded about this device yet.",
@@ -545,7 +546,6 @@
           "unknownField": "That kind of information can't be saved.",
           "invalidValue": "That value can't be saved. Check its length and that it is on one line.",
           "runsRunning": "A Tech Support chat is still going, so nothing was deleted. Wait a moment and try again.",
-          "runsRunningLevel": "A Tech Support chat is still going, so the setting was not changed. Wait a moment and try again.",
           "unavailable": "Devices can't be shown right now.",
           "other": "Something went wrong ({{message}}). Try again."
         }

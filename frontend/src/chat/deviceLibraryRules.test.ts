@@ -14,11 +14,16 @@ import {
   deviceErrorKind,
   deviceVisits,
   isRetryable,
+  levelNoticeDismissed,
+  levelNotSaved,
+  levelSaved,
+  levelSaveStore,
   purgeCounts,
   removesRecordedData,
   settlePreview,
   settlePurge,
   settleWrite,
+  unsavedLevels,
 } from './deviceLibraryRules.ts'
 
 // -- Error codes group by what the user is told ---------------------------------
@@ -219,8 +224,17 @@ for (const k of ['notFound', 'nameInUse', 'invalidName', 'unknownField', 'invali
   assert.ok(screen.includes("const LEVELS: DevicePrivacyLevel[] = ['normal', 'sensitive', 'private']"))
   assert.equal(at('navShell.chat.devices.level.privateEffect'), 'Keeps this device out of every outside request.')
   assert.equal(at('navShell.chat.devices.level.sensitiveEffect'), 'Keeps the name and personal details out.')
-  // A refused level change says the setting was not changed, not that nothing was deleted.
-  assert.match(at('navShell.chat.devices.error.runsRunningLevel'), /not changed/)
+  // items.id=952: a level that could not be saved names the device and what it still is.
+  assert.equal(
+    at('navShell.chat.devices.levelUnsaved'),
+    "The privacy level of {{name}} couldn't be saved, so it is still {{level}}.",
+  )
+  assert.ok(screen.includes("t('navShell.chat.devices.levelUnsaved', {"))
+  assert.ok(screen.includes('level: levelCopy(t, d.privacy_level).label'))
+  assert.ok(screen.includes('lib.dismissUnsavedLevel(handle)'))
+  // No trace of a refused level change is left.
+  assert.ok(!screen.includes('runsRunningLevel'))
+  assert.ok(!('runsRunningLevel' in (en as any).navShell.chat.devices.error))
   // F11: the list-row mark and the kept-out mark add no colour.
   const css = read('DeviceLibrary.css')
   const block = css.slice(css.indexOf('/* items.id=952'))
@@ -314,6 +328,41 @@ for (const [move, worked, failed] of [
   }
 }
 
+// -- items.id=952: a level that could not be saved ----------------------------------
+{
+  const store = levelSaveStore()
+  let told = 0
+  const stop = store.subscribe(() => told++)
+  const shown = () => unsavedLevels(store.get('p|f'))
+  const first = store.nextRequest()
+  const second = store.nextRequest()
+  assert.ok(second > first)
+  store.update('p|f', (s) => levelNotSaved(s, 'A', first))
+  assert.deepEqual(shown(), ['A'])
+  assert.deepEqual(unsavedLevels(store.get('p|other')), [], 'per Persona and Focus')
+  assert.equal(store.get('p|f'), store.get('p|f'), 'a stable snapshot')
+  // A later save ends it; the older request failing late does not bring it back.
+  store.update('p|f', (s) => levelSaved(s, 'A', second))
+  assert.deepEqual(shown(), [])
+  store.update('p|f', (s) => levelNotSaved(s, 'A', first))
+  assert.deepEqual(shown(), [])
+  // An older request that worked does not end a newer failure.
+  store.update('p|f', (s) => levelNotSaved(s, 'B', second))
+  store.update('p|f', (s) => levelSaved(s, 'B', first))
+  assert.deepEqual(shown(), ['B'])
+  // A late older failure does not hide a newer one behind a save made in between.
+  store.update('p|f', (s) => levelSaved(levelNotSaved(s, 'C', 30), 'C', 20))
+  store.update('p|f', (s) => levelNotSaved(s, 'C', 10))
+  assert.deepEqual(shown(), ['B', 'C'])
+  store.update('p|f', (s) => levelNoticeDismissed(s, 'C'))
+  store.update('p|f', (s) => levelNoticeDismissed(s, 'B'))
+  assert.deepEqual(shown(), [])
+  store.update('p|f', (s) => levelNotSaved(s, 'B', store.nextRequest()))
+  assert.deepEqual(shown(), ['B'], 'a new failure shows again')
+  assert.ok(told > 0)
+  stop()
+}
+
 assert.equal(canPurge('A', 'A', 'A'), true)
 assert.equal(canPurge(null, 'A', 'A'), false)
 assert.equal(canPurge('B', 'A', 'B'), false, 'another sheet on screen')
@@ -336,6 +385,9 @@ assert.equal(canPurge('B', undefined, 'B'), false, 'no sheet on screen')
     assert.ok(body(name).includes('visits.begin(selected)'), name)
     assert.ok(!body(name).includes('await renameOneDevice') && !body(name).includes('loadSheet'), name)
   }
+  // The failure is recorded whichever device is on screen by then.
+  assert.ok(body('setLevel').includes("r.status === 'ok' ? levelSaved : levelNotSaved"))
+  assert.ok(body('setLevel').includes('levelFailures.update(scope, (s) => note(s, selected, request))'))
   assert.ok(body('beginPurge').includes('await settlePreview(at, previewPurge('))
   const confirm = body('confirmPurge')
   assert.ok(confirm.includes('if (!canPurge(selected, sheet?.device.handle, purge.handle)) return'))

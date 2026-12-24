@@ -105,7 +105,8 @@ frontend and docs (U4).
       it (completed steps saw the old values); the fix is keeping the seeded values in the checkpoint, a
       later design for the Tech Support build (items.id=915, 916).
   (f) The flags' only writer is the device screen's privacy level (items.id=952, set_device_visibility);
-      no store op, writer or block names it (scan).
+      no store op, writer or block names it (scan). A stricter level stops the Focus's live runs as it is
+      written, and a stopped run sends no further hosted request (device-library.md, "A stricter level").
   (g) THE MODAL GROUPS spans that share a fact_key (items.id=952, cloudChatAccess/reviewGroups.ts): one row,
       one answer and one "remember" box per fact, the strictest allowed answers and the most cautious
       section, sent back as one decision per occurrence (the server's per-span rule and the audit rows are

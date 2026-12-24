@@ -157,3 +157,53 @@ export async function settlePurge(
 export function canPurge(selected: string | null, sheet: string | undefined, preview: string): boolean {
   return selected !== null && sheet === selected && preview === selected
 }
+
+// -- A level that could not be saved (items.id=952) -----------------------------------
+// The user must not have to remember to set a level again, so a save that failed is
+// said on the device list, also when the user had left the device. It stays until it
+// is dismissed or a level is saved for that device. Requests are numbered in the order
+// they were made, so a save answers only for the failures before it.
+
+export type LevelSaves = Record<string, { failed: number; saved: number }>
+
+const entry = (s: LevelSaves, handle: string) => s[handle] ?? { failed: 0, saved: 0 }
+
+export function levelNotSaved(s: LevelSaves, handle: string, request: number): LevelSaves {
+  const e = entry(s, handle)
+  return { ...s, [handle]: { ...e, failed: Math.max(e.failed, request) } }
+}
+
+export function levelSaved(s: LevelSaves, handle: string, request: number): LevelSaves {
+  const e = entry(s, handle)
+  return { ...s, [handle]: { ...e, saved: Math.max(e.saved, request) } }
+}
+
+export function levelNoticeDismissed(s: LevelSaves, handle: string): LevelSaves {
+  return levelSaved(s, handle, entry(s, handle).failed)
+}
+
+/** The devices whose list line shows. */
+export function unsavedLevels(s: LevelSaves): string[] {
+  return Object.keys(s).filter((handle) => s[handle].failed > s[handle].saved)
+}
+
+/** The failures outlive the screen: closing the device list must not lose them. Kept
+ *  per Persona and Focus (`scope`), handles and request numbers only. */
+export function levelSaveStore() {
+  const none: LevelSaves = {}
+  const scopes = new Map<string, LevelSaves>()
+  const listeners = new Set<() => void>()
+  let requests = 0
+  return {
+    nextRequest: () => ++requests,
+    get: (scope: string): LevelSaves => scopes.get(scope) ?? none,
+    update(scope: string, change: (s: LevelSaves) => LevelSaves) {
+      scopes.set(scope, change(scopes.get(scope) ?? none))
+      listeners.forEach((l) => l())
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    },
+  }
+}

@@ -60,9 +60,7 @@ function errorText(t: TFunction, error: DeviceActionError): string {
     case 'invalid_value':
       return t('navShell.chat.devices.error.invalidValue')
     case 'runs_running':
-      return error.action === 'level'
-        ? t('navShell.chat.devices.error.runsRunningLevel')
-        : t('navShell.chat.devices.error.runsRunning')
+      return t('navShell.chat.devices.error.runsRunning')
     case 'unavailable':
       return t('navShell.chat.devices.error.unavailable')
     case 'other':
@@ -141,6 +139,22 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
 
       {lib.selected === null && (
         <>
+          {lib.unsavedLevels.map((handle) => {
+            const d = lib.devices.find((x) => x.handle === handle)
+            return (
+              d && (
+                <p key={handle} role="alert" className="device-library__error">
+                  {t('navShell.chat.devices.levelUnsaved', {
+                    name: d.display_name,
+                    level: levelCopy(t, d.privacy_level).label,
+                  })}
+                  <button type="button" onClick={() => lib.dismissUnsavedLevel(handle)}>
+                    {t('navShell.chat.devices.dismiss')}
+                  </button>
+                </p>
+              )
+            )
+          })}
           {lib.listStatus === 'loading' && (
             <p className="device-library__note">{t('navShell.chat.devices.loading')}</p>
           )}

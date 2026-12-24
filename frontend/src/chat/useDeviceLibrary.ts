@@ -4,7 +4,7 @@
 // deviceLibraryApi (the real commands or the dev fake) and every device is named
 // by its handle. An answer that arrives after the user left its device changes
 // nothing on screen (items.id=952, deviceLibraryRules.ts "Late answers").
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { DevicePrivacyLevel, DevicePurgeSummary, DeviceSheet, DeviceSummary } from '../bindings'
 import {
   listDevices,
@@ -20,9 +20,14 @@ import {
   canPurge,
   deviceErrorKind,
   deviceVisits,
+  levelNoticeDismissed,
+  levelNotSaved,
+  levelSaved,
+  levelSaveStore,
   settlePreview,
   settlePurge,
   settleWrite,
+  unsavedLevels,
   type DeviceErrorKind,
   type DeviceVisit,
 } from './deviceLibraryRules'
@@ -30,9 +35,6 @@ import {
 export interface DeviceActionError {
   kind: DeviceErrorKind
   message: string
-  /** items.id=952: which action failed, when the copy depends on it (a refused level
-   *  change changed nothing, a refused purge deleted nothing). */
-  action?: 'level'
 }
 
 export type PurgeStage =
@@ -62,11 +64,17 @@ export interface DeviceLibraryController {
   clearFact: (field: string) => Promise<void>
   /** items.id=952: set the open device's privacy level. */
   setLevel: (level: DevicePrivacyLevel) => Promise<boolean>
+  /** items.id=952: the handles of devices whose level could not be saved. */
+  unsavedLevels: string[]
+  dismissUnsavedLevel: (handle: string) => void
   beginPurge: () => Promise<void>
   cancelPurge: () => void
   confirmPurge: () => Promise<void>
   dismissPurged: () => void
 }
+
+// items.id=952: module level, so the line survives closing the screen.
+const levelFailures = levelSaveStore()
 
 export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibraryController {
   const [listStatus, setListStatus] = useState<DeviceLibraryController['listStatus']>('loading')
@@ -85,6 +93,8 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
   const listToken = useRef(0)
   const sheetToken = useRef(0)
   const [visits] = useState(deviceVisits)
+  const scope = `${personaId}|${focusId}`
+  const levelSaves = useSyncExternalStore(levelFailures.subscribe, () => levelFailures.get(scope))
 
   const loadList = useCallback(() => {
     const token = ++listToken.current
@@ -215,19 +225,31 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
     [selected, personaId, focusId, visits, write, fail],
   )
 
-  // items.id=952: a stricter level may be refused because a chat is still going;
-  // nothing changed then, and the sheet keeps the old level.
+  // items.id=952: a save that fails is also kept for the device list, whether or not
+  // the user is still on the device.
   const setLevel = useCallback(
     async (level: DevicePrivacyLevel) => {
       if (!selected) return false
+      const request = levelFailures.nextRequest()
+      const save = () =>
+        setDeviceLevel(personaId, focusId, selected, level).then((r) => {
+          const note = r.status === 'ok' ? levelSaved : levelNotSaved
+          levelFailures.update(scope, (s) => note(s, selected, request))
+          return r
+        })
       return write(
         visits.begin(selected),
         selected,
-        () => setDeviceLevel(personaId, focusId, selected, level),
-        (code) => setActionError({ kind: deviceErrorKind(code), message: code, action: 'level' }),
+        save,
+        fail,
       )
     },
-    [selected, personaId, focusId, visits, write],
+    [selected, personaId, focusId, scope, visits, write, fail],
+  )
+
+  const dismissUnsavedLevel = useCallback(
+    (handle: string) => levelFailures.update(scope, (s) => levelNoticeDismissed(s, handle)),
+    [scope],
   )
 
   // Step one of a purge: ask the backend what it would remove, then show it.
@@ -296,6 +318,8 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
     saveFact,
     clearFact,
     setLevel,
+    unsavedLevels: unsavedLevels(levelSaves),
+    dismissUnsavedLevel,
     beginPurge,
     cancelPurge,
     confirmPurge,

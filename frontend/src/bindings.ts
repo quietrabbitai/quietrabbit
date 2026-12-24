@@ -1129,8 +1129,7 @@ export const commands = {
 	/**
 	 *  items.id=952: sets the device's privacy level ("normal", "sensitive" or
 	 *  "private") for future outside requests. A stricter level stops the Focus's live
-	 *  runs first (up to a minute); Err("runs_still_running") means one ignored the stop
-	 *  and NOTHING was changed: try again.
+	 *  runs as it is saved and waits for none of them: a slow run never refuses it.
 	 */
 	setDeviceVisibility: (personaId: string, focusId: string, device: string, level: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("set_device_visibility", { personaId, focusId, device, level })),
 	getHandoffState: (personaId: string, contextKey: string, focusId: string) => typedError<HandoffState, string>(__TAURI_INVOKE("get_handoff_state", { personaId, contextKey, focusId })),
