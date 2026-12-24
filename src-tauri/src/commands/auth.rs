@@ -1,16 +1,19 @@
 // src-tauri/src/commands/auth.rs
 //
-// Group 11 — Auth. Commands: login, logout, get_recovery_key_display.
+// Group 11 — Auth. Account creation, sign-in and sign-out, the session read,
+// and the first recovery phrase.
 //
-// login/logout wired items.id=205 (2026-08-01) against the auth foundation
-// (auth::kdf, auth::registry, auth::user_store) built earlier this session.
-// get_recovery_key_display wired items.id=229 (2026-08-09), rebuilt by
-// items.id=629 (decisions.id=893): the 24-word phrase is now independent
-// recovery entropy generated at account creation, not the key itself
-// (Option B retired). Because it cannot be re-derived from anything stored,
-// the entropy is held in KeyRegistry's one-shot pending slot from creation
-// until this command takes it exactly once; a second call, or a call after
-// logout, finds nothing. "not logged in" is a real, expected error path.
+// CREATE AND SIGN IN ARE SEPARATE (items.id=637). create_account makes the
+// install's first account, once, and signs it in; login() never creates one and
+// answers `no_account` on an empty install. get_bootstrap_state says which of
+// the two the signed-out screen shows. Both of these run before sign-in.
+//
+// RECOVERY PHRASE (items.id=229, 629, 637; decisions.id=893): independent
+// recovery entropy made at account creation, not the key itself. It cannot be
+// re-derived from anything stored, so it is held in KeyRegistry's pending slot
+// until it is confirmed or the session ends. Confirmation is recorded in the
+// encrypted integration_keys.db (persistence::recovery_confirmation_store); the
+// app stays behind the phrase screen until the live recovery key has a record.
 //
 // SIGNATURE CHANGE, flagged: login() originally took only `password:
 // String`. It now also takes `display_name: String` -- user_store's
@@ -21,11 +24,11 @@
 // this is a real IPC contract change from the original stub, not a
 // transparent one.
 //
-// FIRST-RUN PERSONA (items.id=685, decisions.id=867): the bootstrap branch ends
+// FIRST-RUN PERSONA (items.id=685, decisions.id=867): account creation ends
 // with one Persona ("Personal"), created by finish_login (first_run) after the
 // session is installed. A failure there never fails the sign-in; the frontend's
-// empty-state card creates the Persona later. Onboarding (items.id=180) is
-// still unbuilt.
+// empty-state card creates the Persona later. The rest of onboarding
+// (items.id=180) is still unbuilt.
 //
 // LOCKOUT (items.id=632, decisions.id=856; the policy is auth::lockout): a wrong
 // password is recorded, and enough of them lock the typed name. login() checks

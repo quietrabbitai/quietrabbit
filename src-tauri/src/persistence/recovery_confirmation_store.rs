@@ -108,3 +108,50 @@ pub async fn is_confirmed(
     conn.close().await?;
     Ok(found.is_some())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Nothing exports, imports or syncs the confirmations (items.id=637): no
+    /// other source names the table, except migrations.rs's tests.
+    #[test]
+    fn only_this_store_reads_or_writes_the_table() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        let mut named: Vec<String> = files
+            .into_iter()
+            .filter(|p| {
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .contains("recovery_confirmations")
+            })
+            .map(|p| {
+                p.strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        named.sort();
+        assert_eq!(
+            named,
+            [
+                "persistence/migrations.rs",
+                "persistence/recovery_confirmation_store.rs"
+            ]
+        );
+    }
+}

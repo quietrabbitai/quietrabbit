@@ -7,11 +7,33 @@ paths:
 
 ## Key Architectural Decisions
 
-- Account creation order (items.id=614, 630): an account row is written only after its first per-account databases (integration_keys.db, cloud_chat_cookies.db) exist, and a failed first-run bootstrap removes users/<user_id>/ and leaves no row. A later login recreates a missing first database under the same data key.
+- Account creation order (items.id=614, 630): an account row is written only after its first per-account databases (integration_keys.db, cloud_chat_cookies.db) exist, and a failed account creation removes users/<user_id>/ and leaves no row. A later login recreates a missing first database under the same data key.
 
-- First-run Persona (items.id=685, decisions.id=867): finish_login creates "Personal" (standard) only when called with first_run (the bootstrap), when the account has none, under its writer lease and after install_session. One attempt; a failure is logged and never fails the sign-in. Never at a later sign-in: the frontend's empty-state card (navShell/persona/FirstPersonaCard.tsx) covers an account with none, and navShell/firstPersona.ts holds the once-per-load selection of an only Persona (through handleStartNewChat, never by setting the Persona alone). The seeded Focus set is provisional: compare with SEEDED_FOCUS_IDS.
+- First-run Persona (items.id=685, decisions.id=867): finish_login creates "Personal" (standard) only when called with first_run (create_account), when the account has none, under its writer lease and after install_session. One attempt; a failure is logged and never fails the sign-in. Never at a later sign-in: the frontend's empty-state card (navShell/persona/FirstPersonaCard.tsx) covers an account with none, and navShell/firstPersona.ts holds the once-per-load selection of an only Persona (through handleStartNewChat, never by setting the Persona alone). The seeded Focus set is provisional: compare with SEEDED_FOCUS_IDS.
 
 - Recovery key: BIP39 mnemonic of 256-bit recovery entropy, independent of the data key. The app stores only the derived recovery public key and the data key sealed to it; every password change, restore and new recovery phrase rotates the data key. See AUTH_MULTIUSER_ARCHITECTURE.md Sections 4.0 and 5.1.
+
+## Creating the account and confirming the phrase (items.id=637)
+- login() creates nothing: an empty install answers `no_account`. create_account makes the first
+  account only (a process lock, and an insert that refuses when a users row exists). Display names are
+  trimmed and NFC; sign-in, restore and cancel try the typed text first (user_store::find_login_user),
+  and lockout is counted under the stored name.
+- get_bootstrap_state and create_account run before sign-in (Chat-PM signed off). Nothing else about
+  accounts may be added to them.
+- CONFIRMED means integration_keys.db holds a row for the LIVE recovery public key (keys_008,
+  recovery_confirmation_store). No row, no database, a changed key: not confirmed. A failed check is
+  never read as confirmed. The store never creates the database (a restore proves the data key by
+  opening an existing one).
+- The first phrase stays in KeyRegistry until confirmed or the session ends. A wrong word check says
+  nothing about which word and counts toward no lock.
+- A new phrase and a restore by phrase record the key BEFORE rotating, under the old data key, so an
+  interrupted change finished at sign-in keeps it. Cancelling an interrupted change by phrase records
+  nothing.
+- The frontend waits behind auth/PhraseGate.tsx after every sign-in and reload. The new-phrase flow is
+  forced when there is no first phrase to show; opening the app without one is offered only after that
+  change was refused (auth/firstRun.ts isRefusal), for that session. The gate is in the webview only:
+  no command refuses an unconfirmed account.
+- Nothing exports, imports or syncs the table (a scan test). It goes with the account folder.
 
 ## Account lockout (items.id=632, decisions.id=856 and 975)
 - The policy is auth/lockout.rs: 5 counted failures in 15 minutes lock a key for 5 minutes; each further
