@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next'
 import { commands } from './bindings'
 import { DamagedDataNotice } from './auth/DamagedData'
 import { LoginForm } from './auth/LoginForm'
+import { PhraseGate } from './auth/PhraseGate'
 import { RotationErrorText } from './auth/RotationErrorText'
 import { RotationProgress } from './auth/RotationProgress'
 import { SessionLockText } from './auth/SessionLockText'
@@ -165,7 +166,8 @@ function App() {
   // (main.rs) -- pinging more often than the backend checks would just be
   // wasted round-trips.
   useEffect(() => {
-    if (bootState !== 'loggedIn') {
+    // The phrase screens count as use too: an idle lock there drops the words.
+    if (bootState !== 'loggedIn' && bootState !== 'phraseGate') {
       return
     }
 
@@ -237,6 +239,13 @@ function App() {
           }}
         />
       </>
+    )
+  } else if (bootState === 'phraseGate') {
+    screen = (
+      <PhraseGate
+        onSettled={() => dispatchBoot({ type: 'phrase-settled' })}
+        onSignOut={(notice) => void signOut(notice)}
+      />
     )
   } else {
     screen = <NavShell onSignOut={(notice) => void signOut(notice)} />

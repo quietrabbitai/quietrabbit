@@ -25,7 +25,7 @@ const en = JSON.parse(fs.readFileSync(path.join(here, '..', 'i18n', 'en.json'), 
 }
 
 // -- nextBootState: a lock always lands on the login screen ---------------
-const states: BootState[] = ['checking', 'loginRequired', 'loggedIn']
+const states: BootState[] = ['checking', 'loginRequired', 'phraseGate', 'loggedIn']
 for (const state of states) {
   for (const reason of [
     'idle',
@@ -44,14 +44,25 @@ for (const state of states) {
     )
   }
   assert.equal(nextBootState(state, { type: 'signed-out' }), 'loginRequired')
-  assert.equal(nextBootState(state, { type: 'login-succeeded' }), 'loggedIn')
+  assert.equal(nextBootState(state, { type: 'login-succeeded' }), 'phraseGate')
 }
 
 // The boot answer decides only while still checking.
-assert.equal(nextBootState('checking', { type: 'boot-session', present: true }), 'loggedIn')
+assert.equal(nextBootState('checking', { type: 'boot-session', present: true }), 'phraseGate')
 assert.equal(nextBootState('checking', { type: 'boot-session', present: false }), 'loginRequired')
 assert.equal(nextBootState('loginRequired', { type: 'boot-session', present: true }), 'loginRequired')
 assert.equal(nextBootState('loggedIn', { type: 'boot-session', present: false }), 'loggedIn')
+
+// The gate (items.id=637): signing in never goes straight to the app, and only
+// the gate can be settled.
+assert.equal(nextBootState('phraseGate', { type: 'phrase-settled' }), 'loggedIn')
+for (const state of ['checking', 'loginRequired', 'loggedIn'] as const) {
+  assert.equal(nextBootState(state, { type: 'phrase-settled' }), state)
+}
+assert.deepEqual(recheckAfterListen('phraseGate', 'absent'), {
+  type: 'session-locked',
+  reason: 'no_session',
+})
 
 // -- parseSessionLocked ---------------------------------------------------
 assert.equal(parseSessionLocked({ reason: 'idle' }), 'idle')

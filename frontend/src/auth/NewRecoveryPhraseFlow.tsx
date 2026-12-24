@@ -23,6 +23,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands, type DamagedData, type KeyRotationError, type WordAnswer } from '../bindings'
 import { DamagedDataConfirm } from './DamagedData'
+import { isRefusal } from './firstRun'
 import { PasswordField } from './PasswordField'
 import { RecoveryPhraseDisplay } from './RecoveryPhraseDisplay'
 import { RotationErrorText } from './RotationErrorText'
@@ -44,9 +45,21 @@ export interface NewRecoveryPhraseFlowProps {
   onClose: () => void
   onBusyChange: (busy: boolean) => void
   onSignOut: (notice: SignOutNotice) => void
+  /** Translated wording for the forced flow (auth/PhraseGate.tsx). */
+  intro?: string
+  cancelLabel?: string
+  /** The change could not be made (firstRun.ts isRefusal). */
+  onRefused?: () => void
 }
 
-export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewRecoveryPhraseFlowProps) {
+export function NewRecoveryPhraseFlow({
+  onClose,
+  onBusyChange,
+  onSignOut,
+  intro,
+  cancelLabel,
+  onRefused,
+}: NewRecoveryPhraseFlowProps) {
   const { t } = useTranslation()
   const [step, setStep] = useState<Step>('password')
   const [password, setPassword] = useState('')
@@ -94,6 +107,7 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
       serverHoldsPhrase.current = false
       setPhraseGone(true)
     }
+    if (isRefusal(result.error.code)) onRefused?.()
     setError(result.error)
   })
 
@@ -204,6 +218,8 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
             onCancel={() => {
               held.current = null
               setDamaged(null)
+              // Not carried over, so not changed: that is a refusal too.
+              onRefused?.()
             }}
           />
         )}
@@ -221,6 +237,7 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
             cancelPhrase()
             onClose()
           }}
+          text={{ cancel: cancelLabel }}
           submitLabel={t('auth.newPhrase.confirmSubmit')}
           busy={busy}
           confirmDisabled={confirmPassword.length === 0}
@@ -245,7 +262,7 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
 
   return (
     <form className="new-phrase-flow" onSubmit={handleBegin}>
-      <p className="new-phrase-flow__text">{t('auth.newPhrase.intro')}</p>
+      <p className="new-phrase-flow__text">{intro ?? t('auth.newPhrase.intro')}</p>
       <div className="new-phrase-flow__field">
         <label htmlFor="new-phrase-password">{t('auth.newPhrase.passwordLabel')}</label>
         <PasswordField
@@ -259,7 +276,7 @@ export function NewRecoveryPhraseFlow({ onClose, onBusyChange, onSignOut }: NewR
       </div>
       <div className="new-phrase-flow__buttons">
         <button type="button" onClick={onClose} disabled={busy}>
-          {t('auth.newPhrase.cancel')}
+          {cancelLabel ?? t('auth.newPhrase.cancel')}
         </button>
         <button type="submit" disabled={busy || password.length === 0}>
           {t('auth.newPhrase.start')}

@@ -47,6 +47,8 @@ export interface RecoveryPhraseDisplayProps {
   confirmDisabled?: boolean
   /** Shown under the confirm form (the caller's error text). */
   error?: ReactNode
+  /** Translated wording for a caller the default text does not fit. */
+  text?: { heading?: string; intro?: string; warning?: string; cancel?: string }
 }
 
 export function RecoveryPhraseDisplay({
@@ -60,6 +62,7 @@ export function RecoveryPhraseDisplay({
   confirmExtra,
   confirmDisabled = false,
   error,
+  text,
 }: RecoveryPhraseDisplayProps) {
   const { t } = useTranslation()
   // Local copy; null once the words are hidden.
@@ -81,8 +84,8 @@ export function RecoveryPhraseDisplay({
   if (words !== null) {
     return (
       <div className="recovery-phrase">
-        <h4 className="recovery-phrase__heading">{t('auth.recoveryPhrase.showHeading')}</h4>
-        <p className="recovery-phrase__text">{t('auth.recoveryPhrase.showIntro')}</p>
+        <h4 className="recovery-phrase__heading">{text?.heading ?? t('auth.recoveryPhrase.showHeading')}</h4>
+        <p className="recovery-phrase__text">{text?.intro ?? t('auth.recoveryPhrase.showIntro')}</p>
         <ol className="recovery-phrase__words" aria-label={t('auth.recoveryPhrase.wordsLabel')}>
           {words.map((word, index) => (
             // The phrase can repeat a word, so the position is the key.
@@ -92,10 +95,10 @@ export function RecoveryPhraseDisplay({
             </li>
           ))}
         </ol>
-        <p className="recovery-phrase__text">{t('auth.recoveryPhrase.showWarning')}</p>
+        <p className="recovery-phrase__text">{text?.warning ?? t('auth.recoveryPhrase.showWarning')}</p>
         <div className="recovery-phrase__buttons">
           <button type="button" onClick={onCancel} disabled={busy}>
-            {t('auth.recoveryPhrase.cancel')}
+            {text?.cancel ?? t('auth.recoveryPhrase.cancel')}
           </button>
           <button type="button" onClick={hideWords} disabled={busy}>
             {t('auth.recoveryPhrase.writtenDown')}
@@ -131,7 +134,7 @@ export function RecoveryPhraseDisplay({
       {confirmExtra}
       <div className="recovery-phrase__buttons">
         <button type="button" onClick={onCancel} disabled={busy}>
-          {t('auth.recoveryPhrase.cancel')}
+          {text?.cancel ?? t('auth.recoveryPhrase.cancel')}
         </button>
         <button
           type="submit"

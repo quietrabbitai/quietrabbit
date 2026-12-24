@@ -16,7 +16,9 @@ import type { SignOutNotice } from './rotationErrors.ts'
 
 export const SESSION_LOCKED_EVENT = 'session-locked'
 
-export type BootState = 'checking' | 'loginRequired' | 'loggedIn'
+/** `phraseGate` (items.id=637): signed in, and the app waits until the
+ *  recovery phrase is dealt with (auth/PhraseGate.tsx). */
+export type BootState = 'checking' | 'loginRequired' | 'phraseGate' | 'loggedIn'
 
 /** Shown on the login screen after the backend ended the session. `lockReason`
  *  is the backend's wire string; a string this file does not know still gets
@@ -40,6 +42,8 @@ export type BootEvent =
   | { type: 'boot-session'; present: boolean }
   | { type: 'login-succeeded' }
   | { type: 'signed-out' }
+  /** The recovery phrase is confirmed, or a refused change was passed over. */
+  | { type: 'phrase-settled' }
 
 export function nextBootState(state: BootState, event: BootEvent): BootState {
   switch (event.type) {
@@ -47,11 +51,14 @@ export function nextBootState(state: BootState, event: BootEvent): BootState {
     case 'signed-out':
       return 'loginRequired'
     case 'login-succeeded':
-      return 'loggedIn'
+      return 'phraseGate'
+    case 'phrase-settled':
+      // Only from the gate: a late answer must not undo a lock.
+      return state === 'phraseGate' ? 'loggedIn' : state
     case 'boot-session':
       // Only the first answer decides; a late one must not undo a lock that
       // arrived while the check was in flight.
-      return state === 'checking' ? (event.present ? 'loggedIn' : 'loginRequired') : state
+      return state === 'checking' ? (event.present ? 'phraseGate' : 'loginRequired') : state
   }
 }
 
@@ -63,7 +70,7 @@ export function recheckAfterListen(
   state: BootState,
   session: 'present' | 'absent' | null,
 ): BootEvent | null {
-  if (state === 'loggedIn' && session === 'absent') {
+  if ((state === 'loggedIn' || state === 'phraseGate') && session === 'absent') {
     return { type: 'session-locked', reason: 'no_session' }
   }
   return null

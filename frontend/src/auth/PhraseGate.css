@@ -1,0 +1,14 @@
+.phrase-gate {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 24px 16px;
+}
+
+.phrase-gate__heading {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 500;
+}
