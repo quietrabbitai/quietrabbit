@@ -26,7 +26,7 @@ await import('./runPlanFlow.test.ts')
 assert.equal(devSimulatedRunPlan(), null)
 delete (globalThis as { localStorage?: unknown }).localStorage
 
-assert.deepEqual([...SIMULATED_MODES], ['local', 'cloud', 'too_weak', 'one_time'])
+assert.deepEqual([...SIMULATED_MODES], ['local', 'cloud', 'too_weak', 'one_time', 'refused'])
 
 const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string }): T => {
   assert.equal(r.status, 'ok', JSON.stringify(r))
@@ -66,7 +66,7 @@ const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string
 
 // Only the one_time mode approves a one-time chat (task125 review F5).
 {
-  for (const mode of SIMULATED_MODES) {
+  for (const mode of SIMULATED_MODES.filter((m) => m !== 'refused')) {
     const sim = new SimulatedRunPlan(mode)
     const plan = must(sim.getRunPlan('f'))
     const card = planCards(plan).cards.find((c) => c.choosable)
@@ -86,6 +86,18 @@ const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string
   assert.deepEqual(
     sim.approve(approvalRequest(plan, card, 2_000_000n, { personaId: 'p', contextKey: 'chat-a' })),
     { status: 'error', error: 'plan_changed' },
+  )
+  assert.equal(sim.sendNeedsPlan('chat-a'), true)
+}
+
+// refused approves nothing, whatever is chosen (items.id=952).
+{
+  const sim = new SimulatedRunPlan('refused')
+  const plan = must(sim.getRunPlan('f'))
+  const card = planCards(plan).cards[1]
+  assert.deepEqual(
+    sim.approve(approvalRequest(plan, card, 2_000_000n, { personaId: 'p', contextKey: 'chat-a' })),
+    { status: 'error', error: 'invalid_ceiling' },
   )
   assert.equal(sim.sendNeedsPlan('chat-a'), true)
 }
