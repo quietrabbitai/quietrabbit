@@ -119,6 +119,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [transcript-selection](.claude/rules/transcript-selection.md) — Transcript text and the Linux PRIMARY selection: release command, ownership check, limits
 - [web-search](.claude/rules/web-search.md) — Web search card: detection model and cancellation, private-detail check, approval, address, disclosure row
 - [nightly-quality](.claude/rules/nightly-quality.md) — Nightly quality pass: run conditions, limits, local judge, stored scores, no routing
+- [instruction-pieces](.claude/rules/instruction-pieces.md) — Instruction pieces of a local chat: the pick, paste rule, shipped texts, record, measurement
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

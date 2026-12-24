@@ -31,6 +31,8 @@ pub mod handoff_writer;
 #[cfg(test)]
 mod handoff_writer_tests;
 pub mod instruction_pieces;
+#[cfg(test)]
+mod instruction_pieces_measure;
 pub mod launch_config;
 pub mod library_sources;
 pub mod lifecycle;
