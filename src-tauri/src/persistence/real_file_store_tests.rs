@@ -11,415 +11,406 @@
 //
 // output_store is not here: its suite already drives open_outputs_db on real files
 // (open_outputs_db_self_heals_a_never_created_file and about 40 more).
-//
-// The tests sit in a #[cfg(test)] module, though mod.rs already gates this file,
-// because the source scans in entity_store (items.id=891) read every file under
-// src/ and treat what comes before the first #[cfg(test)] as production code.
 
-#[cfg(test)]
-mod tests {
+use std::path::PathBuf;
 
-    use std::path::PathBuf;
+use crate::conductor::privacy::logger::{DisclosureLogEntry, DisclosureLogger};
+use crate::persistence::dedup_store::{
+    list_pending_candidates, resolve_candidate, scan_for_duplicates, FocusDedupDeclaration,
+    MatchStrategy, Resolution,
+};
+use crate::persistence::disclosure_log_store::SqliteDisclosureLogger;
+use crate::persistence::entity_store::{
+    create_entity, get_entity, list_entities, retire_entity, update_entity, EntityFilter,
+    EntityUpdate, OwnerFilter, ParentFilter,
+};
+use crate::persistence::personal_store::open_personal_db;
+use crate::persistence::source_registry_store::{
+    get_source, import_record, list_sources, register_source, set_source_status,
+};
 
-    use crate::conductor::privacy::logger::{DisclosureLogEntry, DisclosureLogger};
-    use crate::persistence::dedup_store::{
-        list_pending_candidates, resolve_candidate, scan_for_duplicates, FocusDedupDeclaration,
-        MatchStrategy, Resolution,
-    };
-    use crate::persistence::disclosure_log_store::SqliteDisclosureLogger;
-    use crate::persistence::entity_store::{
-        create_entity, get_entity, list_entities, retire_entity, update_entity, EntityFilter,
-        EntityUpdate, OwnerFilter, ParentFilter,
-    };
-    use crate::persistence::personal_store::open_personal_db;
-    use crate::persistence::source_registry_store::{
-        get_source, import_record, list_sources, register_source, set_source_status,
-    };
+const USER: &str = "store-214-user";
+const PERSONA: &str = "store-214-persona";
+const KEY: &str = "2140214021402140214021402140214021402140214021402140214021402141";
+const OTHER_KEY: &str = "5555555555555555555555555555555555555555555555555555555555555555";
 
-    const USER: &str = "store-214-user";
-    const PERSONA: &str = "store-214-persona";
-    const KEY: &str = "2140214021402140214021402140214021402140214021402140214021402141";
-    const OTHER_KEY: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+/// Points QR_DATA_ROOT at a fresh directory for one test and restores it.
+struct DataRoot {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    saved: Option<String>,
+    _dir: tempfile::TempDir,
+}
 
-    /// Points QR_DATA_ROOT at a fresh directory for one test and restores it.
-    struct DataRoot {
-        _lock: tokio::sync::MutexGuard<'static, ()>,
-        saved: Option<String>,
-        _dir: tempfile::TempDir,
-    }
-
-    impl DataRoot {
-        async fn new() -> Self {
-            let lock = crate::test_support::ENV_MUTEX.lock().await;
-            let saved = std::env::var("QR_DATA_ROOT").ok();
-            let dir = tempfile::tempdir().unwrap();
-            std::env::set_var("QR_DATA_ROOT", dir.path());
-            Self {
-                _lock: lock,
-                saved,
-                _dir: dir,
-            }
+impl DataRoot {
+    async fn new() -> Self {
+        let lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved = std::env::var("QR_DATA_ROOT").ok();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("QR_DATA_ROOT", dir.path());
+        Self {
+            _lock: lock,
+            saved,
+            _dir: dir,
         }
     }
+}
 
-    impl Drop for DataRoot {
-        fn drop(&mut self) {
-            match self.saved.take() {
-                Some(v) => std::env::set_var("QR_DATA_ROOT", v),
-                None => std::env::remove_var("QR_DATA_ROOT"),
-            }
+impl Drop for DataRoot {
+    fn drop(&mut self) {
+        match self.saved.take() {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
         }
     }
+}
 
-    fn persona_dir() -> PathBuf {
-        crate::persistence::path_segment::persona_dir(USER, PERSONA).unwrap()
-    }
+fn persona_dir() -> PathBuf {
+    crate::persistence::path_segment::persona_dir(USER, PERSONA).unwrap()
+}
 
-    fn personal_db_path() -> PathBuf {
-        persona_dir().join("personal.db")
-    }
+fn personal_db_path() -> PathBuf {
+    persona_dir().join("personal.db")
+}
 
-    /// Whether `needle` appears in any file under the Persona's folder (the -wal and
-    /// -shm files included).
-    fn on_disk_in_clear(needle: &str) -> bool {
-        fn walk(dir: &std::path::Path, needle: &[u8]) -> bool {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return false;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if walk(&path, needle) {
-                        return true;
-                    }
-                } else if let Ok(bytes) = std::fs::read(&path) {
-                    if bytes.windows(needle.len()).any(|w| w == needle) {
-                        return true;
-                    }
+/// Whether `needle` appears in any file under the Persona's folder (the -wal and
+/// -shm files included).
+fn on_disk_in_clear(needle: &str) -> bool {
+    fn walk(dir: &std::path::Path, needle: &[u8]) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if walk(&path, needle) {
+                    return true;
+                }
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                if bytes.windows(needle.len()).any(|w| w == needle) {
+                    return true;
                 }
             }
-            false
         }
-        walk(&persona_dir(), needle.as_bytes())
+        false
     }
+    walk(&persona_dir(), needle.as_bytes())
+}
 
-    /// Active recipes no Focus owns. Named in full, not EntityFilter::active_of_type
-    /// (owner Any): entity_store's scan refuses an Any-owner filter outside that file
-    /// (items.id=891), and these test entities are created unowned.
-    fn active_unowned_recipes() -> EntityFilter {
-        EntityFilter {
-            entity_type: Some("recipe".to_owned()),
-            status: Some("active".to_owned()),
-            parent: ParentFilter::Any,
-            owner: OwnerFilter::Unowned,
-        }
+/// Active recipes no Focus owns. Named in full, not EntityFilter::active_of_type
+/// (owner Any): entity_store's scan refuses an Any-owner filter outside that file
+/// (items.id=891), and these test entities are created unowned.
+fn active_unowned_recipes() -> EntityFilter {
+    EntityFilter {
+        entity_type: Some("recipe".to_owned()),
+        status: Some("active".to_owned()),
+        parent: ParentFilter::Any,
+        owner: OwnerFilter::Unowned,
     }
+}
 
-    fn url_decl() -> FocusDedupDeclaration {
-        FocusDedupDeclaration {
-            focus_slug: "cooking".to_owned(),
-            content_fields: vec!["steps".to_owned()],
-            key_difference_fields: Vec::new(),
-            user_generated_fields: Vec::new(),
-            strategies: vec![MatchStrategy::SourceUrl],
-            overlap_threshold: 0.6,
-            duplicate_question: None,
-        }
+fn url_decl() -> FocusDedupDeclaration {
+    FocusDedupDeclaration {
+        focus_slug: "cooking".to_owned(),
+        content_fields: vec!["steps".to_owned()],
+        key_difference_fields: Vec::new(),
+        user_generated_fields: Vec::new(),
+        strategies: vec![MatchStrategy::SourceUrl],
+        overlap_threshold: 0.6,
+        duplicate_question: None,
     }
+}
 
-    #[tokio::test]
-    async fn an_entity_round_trips_through_the_encrypted_personal_db() {
-        let _root = DataRoot::new().await;
-        let id = create_entity(
-            USER,
-            PERSONA,
-            KEY,
-            "recipe",
-            "Seed Loaf",
-            &["seedy".to_owned()],
-            None,
-            None,
-        )
+#[tokio::test]
+async fn an_entity_round_trips_through_the_encrypted_personal_db() {
+    let _root = DataRoot::new().await;
+    let id = create_entity(
+        USER,
+        PERSONA,
+        KEY,
+        "recipe",
+        "Seed Loaf",
+        &["seedy".to_owned()],
+        None,
+        None,
+    )
+    .await
+    .expect("create on a real file");
+    assert!(personal_db_path().exists(), "the store created the file");
+
+    let got = get_entity(USER, PERSONA, KEY, &id)
         .await
-        .expect("create on a real file");
-        assert!(personal_db_path().exists(), "the store created the file");
+        .unwrap()
+        .expect("read back from the file");
+    assert_eq!(got.display_name, "Seed Loaf");
+    assert_eq!(got.aliases, vec!["seedy".to_owned()]);
+    assert_eq!(got.status, "active");
+    // personal_002 and 007 (the real chain) set this default; the in-memory
+    // suites only see it when they apply those files themselves.
+    assert_eq!(got.modification_state, "user_created");
 
-        let got = get_entity(USER, PERSONA, KEY, &id)
-            .await
-            .unwrap()
-            .expect("read back from the file");
-        assert_eq!(got.display_name, "Seed Loaf");
-        assert_eq!(got.aliases, vec!["seedy".to_owned()]);
-        assert_eq!(got.status, "active");
-        // personal_002 and 007 (the real chain) set this default; the in-memory
-        // suites only see it when they apply those files themselves.
-        assert_eq!(got.modification_state, "user_created");
-
-        let update = EntityUpdate {
-            display_name: Some("Seeded Loaf".to_owned()),
-            ..Default::default()
-        };
-        update_entity(USER, PERSONA, KEY, &id, &update)
-            .await
-            .unwrap();
-        let listed = list_entities(USER, PERSONA, KEY, &active_unowned_recipes())
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].display_name, "Seeded Loaf");
-
-        retire_entity(USER, PERSONA, KEY, &id, "archived")
-            .await
-            .unwrap();
-        assert!(list_entities(USER, PERSONA, KEY, &active_unowned_recipes())
-            .await
-            .unwrap()
-            .is_empty());
-        let retired = get_entity(USER, PERSONA, KEY, &id).await.unwrap().unwrap();
-        assert_eq!(retired.status, "archived");
-        // A status the real CHECK refuses is refused before it reaches the file.
-        assert!(retire_entity(USER, PERSONA, KEY, &id, "gone")
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn a_source_and_its_imported_record_round_trip_through_the_encrypted_file() {
-        let _root = DataRoot::new().await;
-        let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
-            .await
-            .expect("register on a real file");
-        let got = get_source(USER, PERSONA, KEY, &source)
-            .await
-            .unwrap()
-            .expect("read back");
-        assert_eq!(got.focus_slug, "cooking");
-        assert_eq!(got.status, "active");
-
-        // Every status the Rust side accepts is one the real table's CHECK accepts.
-        for status in ["pending_refresh", "archived", "active"] {
-            set_source_status(USER, PERSONA, KEY, &source, status)
-                .await
-                .unwrap_or_else(|e| panic!("status {status}: {e}"));
-            let listed = list_sources(USER, PERSONA, KEY, "cooking", Some(status))
-                .await
-                .unwrap();
-            assert_eq!(listed.len(), 1, "status {status}");
-        }
-
-        let record = import_record(
-            USER,
-            PERSONA,
-            KEY,
-            &source,
-            "recipe",
-            "Imported Bun",
-            &[],
-            Some("https://example.invalid/bun"),
-            None,
-        )
-        .await
-        .expect("import on a real file");
-        let entity = get_entity(USER, PERSONA, KEY, &record)
-            .await
-            .unwrap()
-            .expect("the imported record is an entity");
-        assert_eq!(entity.source_registry_id.as_deref(), Some(source.as_str()));
-        assert_eq!(entity.modification_state, "pristine");
-        assert_eq!(
-            entity.source_url.as_deref(),
-            Some("https://example.invalid/bun")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_duplicate_pair_is_found_listed_and_resolved_in_the_encrypted_file() {
-        let _root = DataRoot::new().await;
-        let decl = url_decl();
-        let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
-            .await
-            .unwrap();
-        let url = Some("https://example.invalid/same");
-        let a = import_record(
-            USER,
-            PERSONA,
-            KEY,
-            &source,
-            "recipe",
-            "Rye A",
-            &[],
-            url,
-            None,
-        )
+    let update = EntityUpdate {
+        display_name: Some("Seeded Loaf".to_owned()),
+        ..Default::default()
+    };
+    update_entity(USER, PERSONA, KEY, &id, &update)
         .await
         .unwrap();
-        let b = import_record(
-            USER,
-            PERSONA,
-            KEY,
-            &source,
-            "recipe",
-            "Rye B",
-            &[],
-            url,
-            None,
-        )
+    let listed = list_entities(USER, PERSONA, KEY, &active_unowned_recipes())
         .await
         .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].display_name, "Seeded Loaf");
 
-        let ids = vec![a.clone(), b.clone()];
-        let created = scan_for_duplicates(USER, PERSONA, KEY, &decl, &ids)
-            .await
-            .expect("scan on a real file");
-        assert_eq!(created.len(), 1, "one pair by source URL");
-        let pending = list_pending_candidates(USER, PERSONA, KEY, "cooking")
-            .await
-            .unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].match_basis, "url_match");
-
-        resolve_candidate(
-            USER,
-            PERSONA,
-            KEY,
-            &decl,
-            &pending[0].id,
-            Resolution::ConfirmedDistinct,
-        )
+    retire_entity(USER, PERSONA, KEY, &id, "archived")
         .await
-        .expect("resolve on a real file");
-        assert!(list_pending_candidates(USER, PERSONA, KEY, "cooking")
+        .unwrap();
+    assert!(list_entities(USER, PERSONA, KEY, &active_unowned_recipes())
+        .await
+        .unwrap()
+        .is_empty());
+    let retired = get_entity(USER, PERSONA, KEY, &id).await.unwrap().unwrap();
+    assert_eq!(retired.status, "archived");
+    // A status the real CHECK refuses is refused before it reaches the file.
+    assert!(retire_entity(USER, PERSONA, KEY, &id, "gone")
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_source_and_its_imported_record_round_trip_through_the_encrypted_file() {
+    let _root = DataRoot::new().await;
+    let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
+        .await
+        .expect("register on a real file");
+    let got = get_source(USER, PERSONA, KEY, &source)
+        .await
+        .unwrap()
+        .expect("read back");
+    assert_eq!(got.focus_slug, "cooking");
+    assert_eq!(got.status, "active");
+
+    // Every status the Rust side accepts is one the real table's CHECK accepts.
+    for status in ["pending_refresh", "archived", "active"] {
+        set_source_status(USER, PERSONA, KEY, &source, status)
             .await
-            .unwrap()
-            .is_empty());
-        // A confirmed-distinct pair is never surfaced again.
-        let again = scan_for_duplicates(USER, PERSONA, KEY, &decl, &ids)
+            .unwrap_or_else(|e| panic!("status {status}: {e}"));
+        let listed = list_sources(USER, PERSONA, KEY, "cooking", Some(status))
             .await
             .unwrap();
-        assert!(again.is_empty(), "{again:?}");
-        // Both records survive untouched.
-        for id in [&a, &b] {
-            let e = get_entity(USER, PERSONA, KEY, id).await.unwrap().unwrap();
-            assert_eq!(e.status, "active");
-        }
+        assert_eq!(listed.len(), 1, "status {status}");
     }
 
-    #[tokio::test]
-    async fn a_disclosure_log_entry_reaches_the_encrypted_file() {
-        use sqlx::{Connection, Row};
-        let _root = DataRoot::new().await;
-        let logger = SqliteDisclosureLogger::new(USER, PERSONA, KEY);
-        let entry = DisclosureLogEntry {
-            action_id: "step-214".to_owned(),
-            focus_run_id: "run-214".to_owned(),
-            execution_tier: 2,
-            abstraction_tier: Some(1),
-            provider: Some("anthropic".to_owned()),
-            fields_shared: vec!["field_a".to_owned()],
+    let record = import_record(
+        USER,
+        PERSONA,
+        KEY,
+        &source,
+        "recipe",
+        "Imported Bun",
+        &[],
+        Some("https://example.invalid/bun"),
+        None,
+    )
+    .await
+    .expect("import on a real file");
+    let entity = get_entity(USER, PERSONA, KEY, &record)
+        .await
+        .unwrap()
+        .expect("the imported record is an entity");
+    assert_eq!(entity.source_registry_id.as_deref(), Some(source.as_str()));
+    assert_eq!(entity.modification_state, "pristine");
+    assert_eq!(
+        entity.source_url.as_deref(),
+        Some("https://example.invalid/bun")
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_pair_is_found_listed_and_resolved_in_the_encrypted_file() {
+    let _root = DataRoot::new().await;
+    let decl = url_decl();
+    let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
+        .await
+        .unwrap();
+    let url = Some("https://example.invalid/same");
+    let a = import_record(
+        USER,
+        PERSONA,
+        KEY,
+        &source,
+        "recipe",
+        "Rye A",
+        &[],
+        url,
+        None,
+    )
+    .await
+    .unwrap();
+    let b = import_record(
+        USER,
+        PERSONA,
+        KEY,
+        &source,
+        "recipe",
+        "Rye B",
+        &[],
+        url,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ids = vec![a.clone(), b.clone()];
+    let created = scan_for_duplicates(USER, PERSONA, KEY, &decl, &ids)
+        .await
+        .expect("scan on a real file");
+    assert_eq!(created.len(), 1, "one pair by source URL");
+    let pending = list_pending_candidates(USER, PERSONA, KEY, "cooking")
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].match_basis, "url_match");
+
+    resolve_candidate(
+        USER,
+        PERSONA,
+        KEY,
+        &decl,
+        &pending[0].id,
+        Resolution::ConfirmedDistinct,
+    )
+    .await
+    .expect("resolve on a real file");
+    assert!(list_pending_candidates(USER, PERSONA, KEY, "cooking")
+        .await
+        .unwrap()
+        .is_empty());
+    // A confirmed-distinct pair is never surfaced again.
+    let again = scan_for_duplicates(USER, PERSONA, KEY, &decl, &ids)
+        .await
+        .unwrap();
+    assert!(again.is_empty(), "{again:?}");
+    // Both records survive untouched.
+    for id in [&a, &b] {
+        let e = get_entity(USER, PERSONA, KEY, id).await.unwrap().unwrap();
+        assert_eq!(e.status, "active");
+    }
+}
+
+#[tokio::test]
+async fn a_disclosure_log_entry_reaches_the_encrypted_file() {
+    use sqlx::{Connection, Row};
+    let _root = DataRoot::new().await;
+    let logger = SqliteDisclosureLogger::new(USER, PERSONA, KEY);
+    let entry = DisclosureLogEntry {
+        action_id: "step-214".to_owned(),
+        focus_run_id: "run-214".to_owned(),
+        execution_tier: 2,
+        abstraction_tier: Some(1),
+        provider: Some("anthropic".to_owned()),
+        fields_shared: vec!["field_a".to_owned()],
+        fields_abstracted: indexmap::IndexMap::new(),
+        fields_withheld: vec!["field_b".to_owned()],
+        override_declined: true,
+        event_type: "store_214_event".to_owned(),
+        category: None,
+        fact_key: None,
+    };
+    let id = logger.write(entry).await.expect("write to a real file");
+
+    let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
+    let row = sqlx::query(
+        "SELECT action_id, focus_run_id, fields_shared, extra_metadata, declined_at
+         FROM disclosure_log WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&mut conn)
+    .await
+    .expect("the row is in the file");
+    assert_eq!(row.get::<String, _>("action_id"), "step-214");
+    assert_eq!(row.get::<String, _>("focus_run_id"), "run-214");
+    let shared: Vec<String> = serde_json::from_str(&row.get::<String, _>("fields_shared")).unwrap();
+    assert_eq!(shared, vec!["field_a".to_owned()]);
+    assert!(row
+        .get::<String, _>("extra_metadata")
+        .contains("store_214_event"));
+    assert!(
+        row.get::<Option<String>, _>("declined_at").is_some(),
+        "a declined override is stamped"
+    );
+    conn.close().await.unwrap();
+
+    // The audit log cannot be written under another key.
+    let wrong = SqliteDisclosureLogger::new(USER, PERSONA, OTHER_KEY);
+    let refused = wrong
+        .write(DisclosureLogEntry {
+            action_id: "step-x".to_owned(),
+            focus_run_id: "run-x".to_owned(),
+            execution_tier: 1,
+            abstraction_tier: None,
+            provider: None,
+            fields_shared: Vec::new(),
             fields_abstracted: indexmap::IndexMap::new(),
-            fields_withheld: vec!["field_b".to_owned()],
-            override_declined: true,
-            event_type: "store_214_event".to_owned(),
+            fields_withheld: Vec::new(),
+            override_declined: false,
+            event_type: "x".to_owned(),
             category: None,
             fact_key: None,
-        };
-        let id = logger.write(entry).await.expect("write to a real file");
+        })
+        .await;
+    assert!(refused.is_err(), "another key cannot write the log");
+}
 
-        let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
-        let row = sqlx::query(
-            "SELECT action_id, focus_run_id, fields_shared, extra_metadata, declined_at
-             FROM disclosure_log WHERE id = ?",
-        )
-        .bind(&id)
-        .fetch_one(&mut conn)
+#[tokio::test]
+async fn another_key_cannot_read_and_the_names_are_not_on_disk_in_clear() {
+    let _root = DataRoot::new().await;
+    let marker = "Zebrafish Marker 214";
+    let id = create_entity(USER, PERSONA, KEY, "recipe", marker, &[], None, None)
         .await
-        .expect("the row is in the file");
-        assert_eq!(row.get::<String, _>("action_id"), "step-214");
-        assert_eq!(row.get::<String, _>("focus_run_id"), "run-214");
-        let shared: Vec<String> =
-            serde_json::from_str(&row.get::<String, _>("fields_shared")).unwrap();
-        assert_eq!(shared, vec!["field_a".to_owned()]);
-        assert!(row
-            .get::<String, _>("extra_metadata")
-            .contains("store_214_event"));
-        assert!(
-            row.get::<Option<String>, _>("declined_at").is_some(),
-            "a declined override is stamped"
-        );
-        conn.close().await.unwrap();
+        .unwrap();
+    let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
+        .await
+        .unwrap();
+    assert!(get_entity(USER, PERSONA, KEY, &id).await.unwrap().is_some());
 
-        // The audit log cannot be written under another key.
-        let wrong = SqliteDisclosureLogger::new(USER, PERSONA, OTHER_KEY);
-        let refused = wrong
-            .write(DisclosureLogEntry {
-                action_id: "step-x".to_owned(),
-                focus_run_id: "run-x".to_owned(),
-                execution_tier: 1,
-                abstraction_tier: None,
-                provider: None,
-                fields_shared: Vec::new(),
-                fields_abstracted: indexmap::IndexMap::new(),
-                fields_withheld: Vec::new(),
-                override_declined: false,
-                event_type: "x".to_owned(),
-                category: None,
-                fact_key: None,
-            })
-            .await;
-        assert!(refused.is_err(), "another key cannot write the log");
-    }
-
-    #[tokio::test]
-    async fn another_key_cannot_read_and_the_names_are_not_on_disk_in_clear() {
-        let _root = DataRoot::new().await;
-        let marker = "Zebrafish Marker 214";
-        let id = create_entity(USER, PERSONA, KEY, "recipe", marker, &[], None, None)
+    assert!(
+        get_entity(USER, PERSONA, OTHER_KEY, &id).await.is_err(),
+        "another key cannot open the file"
+    );
+    assert!(get_source(USER, PERSONA, OTHER_KEY, &source).await.is_err());
+    assert!(
+        !on_disk_in_clear(marker),
+        "the entity's name is not in any file of the Persona folder in clear"
+    );
+    assert!(!on_disk_in_clear("paprika_import"));
+    // The right key still reads it after the refused opens.
+    assert_eq!(
+        get_entity(USER, PERSONA, KEY, &id)
             .await
-            .unwrap();
-        let source = register_source(USER, PERSONA, KEY, "cooking", "paprika_import", None, None)
+            .unwrap()
+            .unwrap()
+            .display_name,
+        marker
+    );
+}
+
+#[tokio::test]
+async fn a_corrupt_personal_db_is_an_error_and_is_left_untouched() {
+    let _root = DataRoot::new().await;
+    std::fs::create_dir_all(persona_dir()).unwrap();
+    let garbage: Vec<u8> = (0..8192u32).map(|i| (i * 31 % 251) as u8).collect();
+    std::fs::write(personal_db_path(), &garbage).unwrap();
+
+    assert!(get_entity(USER, PERSONA, KEY, "any").await.is_err());
+    assert!(
+        create_entity(USER, PERSONA, KEY, "recipe", "x", &[], None, None)
             .await
-            .unwrap();
-        assert!(get_entity(USER, PERSONA, KEY, &id).await.unwrap().is_some());
-
-        assert!(
-            get_entity(USER, PERSONA, OTHER_KEY, &id).await.is_err(),
-            "another key cannot open the file"
-        );
-        assert!(get_source(USER, PERSONA, OTHER_KEY, &source).await.is_err());
-        assert!(
-            !on_disk_in_clear(marker),
-            "the entity's name is not in any file of the Persona folder in clear"
-        );
-        assert!(!on_disk_in_clear("paprika_import"));
-        // The right key still reads it after the refused opens.
-        assert_eq!(
-            get_entity(USER, PERSONA, KEY, &id)
-                .await
-                .unwrap()
-                .unwrap()
-                .display_name,
-            marker
-        );
-    }
-
-    #[tokio::test]
-    async fn a_corrupt_personal_db_is_an_error_and_is_left_untouched() {
-        let _root = DataRoot::new().await;
-        std::fs::create_dir_all(persona_dir()).unwrap();
-        let garbage: Vec<u8> = (0..8192u32).map(|i| (i * 31 % 251) as u8).collect();
-        std::fs::write(personal_db_path(), &garbage).unwrap();
-
-        assert!(get_entity(USER, PERSONA, KEY, "any").await.is_err());
-        assert!(
-            create_entity(USER, PERSONA, KEY, "recipe", "x", &[], None, None)
-                .await
-                .is_err(),
-            "nothing is written into a file that does not open"
-        );
-        assert_eq!(
-            std::fs::read(personal_db_path()).unwrap(),
-            garbage,
-            "the damaged file is left as it was"
-        );
-    }
+            .is_err(),
+        "nothing is written into a file that does not open"
+    );
+    assert_eq!(
+        std::fs::read(personal_db_path()).unwrap(),
+        garbage,
+        "the damaged file is left as it was"
+    );
 }
