@@ -5041,7 +5041,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         let metadata = OutputCreationMetadata {
             producing_model_id: producer.as_ref().map(|p| p.model_id.clone()),
             producing_provider_id: producer.as_ref().and_then(|p| p.provider_id.clone()),
-            producing_task_type: producer.map(|p| p.task_type),
+            producing_task_type: producer.as_ref().map(|p| p.task_type.clone()),
+            instruction_pieces: producer.map(|p| p.instruction_pieces).unwrap_or_default(),
         };
         save_output_with_metadata(
             &self.user_id,
@@ -8222,7 +8223,20 @@ mod tests {
                 model_id: model.to_owned(),
                 task_type: task.to_owned(),
                 provider_id: None,
+                instruction_pieces: Vec::new(),
             });
+            s
+        }
+        // items.id=1078: the record of the pieces, by name and version.
+        fn with_pieces(mut s: TaskStep) -> TaskStep {
+            if let Some(p) = s.producer.as_mut() {
+                p.instruction_pieces = ["core", "write"]
+                    .map(|name| crate::conductor::instruction_pieces::PieceRef {
+                        name: name.to_owned(),
+                        version: 1,
+                    })
+                    .to_vec();
+            }
             s
         }
         // items.id=593: a hosted producer also names its provider.
@@ -8243,6 +8257,17 @@ mod tests {
                     serde_json::json!({
                         "producing_model_id": "model-two",
                         "producing_task_type": "summarize",
+                    }),
+                ),
+                (
+                    vec![with_pieces(produced("a", "model-one", "generate"))],
+                    serde_json::json!({
+                        "producing_model_id": "model-one",
+                        "producing_task_type": "generate",
+                        "instruction_pieces": [
+                            {"name": "core", "version": 1},
+                            {"name": "write", "version": 1},
+                        ],
                     }),
                 ),
                 (

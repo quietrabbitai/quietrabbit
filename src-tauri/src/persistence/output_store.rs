@@ -436,12 +436,16 @@ pub struct OutputCreationMetadata {
     pub producing_provider_id: Option<String>,
     /// That step's task type (key `producing_task_type`).
     pub producing_task_type: Option<String>,
+    /// items.id=1078: the instruction pieces sent with it, names and versions only
+    /// (key `instruction_pieces`); empty, and no key, when the step sent none.
+    pub instruction_pieces: Vec<crate::conductor::instruction_pieces::PieceRef>,
 }
 
 /// The JSON key names, one place (items.id=592).
 pub const PRODUCING_MODEL_ID_KEY: &str = "producing_model_id";
 pub const PRODUCING_TASK_TYPE_KEY: &str = "producing_task_type";
 pub const PRODUCING_PROVIDER_ID_KEY: &str = "producing_provider_id";
+pub const INSTRUCTION_PIECES_KEY: &str = "instruction_pieces";
 
 impl OutputCreationMetadata {
     /// The extra_metadata text: a JSON object with only the keys that are set.
@@ -455,6 +459,12 @@ impl OutputCreationMetadata {
         }
         if let Some(p) = &self.producing_provider_id {
             map.insert(PRODUCING_PROVIDER_ID_KEY.to_owned(), p.clone().into());
+        }
+        if !self.instruction_pieces.is_empty() {
+            map.insert(
+                INSTRUCTION_PIECES_KEY.to_owned(),
+                serde_json::json!(self.instruction_pieces),
+            );
         }
         serde_json::Value::Object(map).to_string()
     }

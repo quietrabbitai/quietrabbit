@@ -1305,6 +1305,15 @@ impl StepExecutor {
             model_id: selected_model.model_id.clone(),
             task_type: ctx.step.task_type.clone(),
             provider_id: selected_model.provider_id.clone(),
+            // items.id=1078: the same pure pick the local render made.
+            instruction_pieces: if treatment.hosted {
+                Vec::new()
+            } else {
+                crate::conductor::instruction_pieces::refs_for(
+                    &ctx.step.prompt_template,
+                    &ctx.user_messages,
+                )
+            },
         });
         let step_sensitivity = step.sensitivity_severity;
         task_track.add_step(step);
@@ -5282,6 +5291,14 @@ mod tests {
         let added = once.find("task_track.add_step(step);").expect("add_step");
         assert!(recorded < set && set < added);
         assert_eq!(production.matches("producer = Some(").count(), 1);
+        // items.id=1078: the record of the pieces is set with it, from the same
+        // inputs the local render reads, and is empty for a hosted step.
+        let flat: String = once.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "instruction_pieces: if treatment.hosted { Vec::new() } else { \
+             crate::conductor::instruction_pieces::refs_for( &ctx.step.prompt_template, \
+             &ctx.user_messages, ) }, });"
+        ));
     }
 
     /// The floor is applied in one place, and execute_once records through it.

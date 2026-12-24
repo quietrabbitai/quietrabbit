@@ -621,6 +621,11 @@ pub struct StepProducer {
     /// recorded before this field loads with None.
     #[serde(default)]
     pub provider_id: Option<String>,
+    /// items.id=1078 (decisions.id=1008 point 2): the instruction pieces the local
+    /// render sent, by name and version, never text. Empty for a step whose template
+    /// names none and for a hosted step.
+    #[serde(default)]
+    pub instruction_pieces: Vec<crate::conductor::instruction_pieces::PieceRef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -832,6 +837,10 @@ mod tests {
                 model_id: "model-one".to_owned(),
                 task_type: "generate".to_owned(),
                 provider_id: Some("provider-a".to_owned()),
+                instruction_pieces: vec![crate::conductor::instruction_pieces::PieceRef {
+                    name: "core".to_owned(),
+                    version: 1,
+                }],
             }),
         };
         let json = serde_json::to_string(&step).unwrap();
