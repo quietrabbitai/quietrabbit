@@ -172,6 +172,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_007.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 8,
+        sql: include_str!("../../schema/keys_008.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -2368,6 +2373,12 @@ pub async fn migrate_keys_db(user_id: &str, key_hex: &str) -> Result<u32, Migrat
         subkeys::ACCOUNT_SCOPE,
     )?;
     migrate_db_file(&db_path, "keys", Some(&key)).await
+}
+
+/// migrate_keys_db for a caller that already holds the database's own key,
+/// derived for an epoch it states (persistence::recovery_confirmation_store).
+pub async fn migrate_keys_db_with_key(db_path: &Path, db_key: &str) -> Result<u32, MigrationError> {
+    migrate_db_file(db_path, "keys", Some(db_key)).await
 }
 
 /// Guards a one-time atomic same-directory rename of a legacy on-disk file
@@ -4621,8 +4632,9 @@ mod tests {
         // items.id=661: keys_006.sql added a sixth (persona registry, provider
         // preference and folder-sync settings moved out of plaintext shared.db).
         // items.id=966: keys_007.sql added a seventh (export events and Persona
-        // import aliases).
-        assert_eq!(result.expect("migration must apply cleanly"), 7);
+        // import aliases). items.id=637: keys_008.sql added an eighth (confirmed
+        // recovery phrases).
+        assert_eq!(result.expect("migration must apply cleanly"), 8);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -4648,6 +4660,7 @@ mod tests {
             "group_sync_settings",
             "persona_share_sync_settings",
             "persona_view_share_settings",
+            "recovery_confirmations",
         ] {
             assert!(table_exists(&mut conn, table).await, "{table} must exist");
         }
@@ -5046,9 +5059,9 @@ mod tests {
     #[tokio::test]
     async fn keys_006_applies_on_top_of_a_keys_005_database() {
         let mut conn = make_test_conn().await;
-        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 7);
+        let latest = run_migrations(&mut conn, "keys", None).await.unwrap();
 
-        // Back to the shape of version 5: versions 6 and 7 undone.
+        // Back to the shape of version 5: everything above it undone.
         for table in [
             "export_event_personas",
             "export_events",
@@ -5077,13 +5090,17 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(run_migrations(&mut conn, "keys", None).await.unwrap(), 2);
+        assert_eq!(
+            run_migrations(&mut conn, "keys", None).await.unwrap(),
+            latest - 5
+        );
         for table in [
             "persona_registry",
             "user_provider_preference",
             "group_sync_settings",
             "persona_share_sync_settings",
             "persona_view_share_settings",
+            "recovery_confirmations",
         ] {
             assert!(table_exists(&mut conn, table).await, "{table} must exist");
         }
@@ -7455,9 +7472,15 @@ mod tests {
         populated_keys_v6(&db, TEST_KEY_HEX).await;
 
         let mut conn = open_keyed_scratch(&db).await;
-        let applied = run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
-            .await
-            .unwrap();
+        let applied = run_migrations_with_steps(
+            &mut conn,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(7),
+        )
+        .await
+        .unwrap();
         assert_eq!(applied, 1, "only version 7 was pending");
         assert_eq!(get_applied_version(&mut conn).await, 7);
         for table in KEYS_007_TABLES {
@@ -7468,9 +7491,15 @@ mod tests {
         conn.close().await.unwrap();
 
         let mut again = open_keyed_scratch(&db).await;
-        let applied = run_migrations(&mut again, "keys", Some(TEST_KEY_HEX))
-            .await
-            .unwrap();
+        let applied = run_migrations_with_steps(
+            &mut again,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(7),
+        )
+        .await
+        .unwrap();
         assert_eq!(applied, 0);
         assert_old_rows_survive(&mut again).await;
     }
@@ -7515,14 +7544,66 @@ mod tests {
         assert_eq!(migration_lock_row(&mut verify).await, (None, None));
         assert_old_rows_survive(&mut verify).await;
 
-        let applied = run_migrations(&mut verify, "keys", Some(TEST_KEY_HEX))
-            .await
-            .expect("the real version 7 applies after the failure");
+        let applied = run_migrations_with_steps(
+            &mut verify,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(7),
+        )
+        .await
+        .expect("the real version 7 applies after the failure");
         assert_eq!(applied, 1);
         for table in KEYS_007_TABLES {
             assert!(table_exists(&mut verify, table).await, "{table}");
         }
         assert_old_rows_survive(&mut verify).await;
+    }
+
+    // -- items.id=637: keys_008 (confirmed recovery phrases) -------------------
+
+    /// The migration's number, read from the file list, so a renumbering does
+    /// not edit these tests.
+    fn confirmations_version() -> u32 {
+        get_migration_steps("keys")
+            .into_iter()
+            .find(|s| s.sql.contains("recovery_confirmations"))
+            .expect("the confirmations migration")
+            .version
+    }
+
+    #[tokio::test]
+    async fn the_recovery_confirmations_migration_upgrades_a_populated_file_once() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("integration_keys.db");
+        populated_keys_v6(&db, TEST_KEY_HEX).await;
+        let version = confirmations_version();
+        let mut conn = open_keyed_scratch(&db).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(version - 1),
+        )
+        .await
+        .unwrap();
+        assert!(!table_exists(&mut conn, "recovery_confirmations").await);
+
+        run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+            .await
+            .unwrap();
+        assert!(table_exists(&mut conn, "recovery_confirmations").await);
+        assert_eq!(row_count(&mut conn, "recovery_confirmations").await, 0);
+        assert_old_rows_survive(&mut conn).await;
+        assert_eq!(
+            run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+                .await
+                .unwrap(),
+            0
+        );
+        conn.close().await.unwrap();
     }
 
     /// The opener the app uses upgrades an old file the first time it opens it.
@@ -7549,7 +7630,8 @@ mod tests {
             None => std::env::remove_var("QR_DATA_ROOT"),
         }
         let mut conn = opened.expect("the opener");
-        assert_eq!(get_applied_version(&mut conn).await, 7);
+        let latest = get_migration_steps("keys").iter().map(|s| s.version).max();
+        assert_eq!(Some(get_applied_version(&mut conn).await), latest);
         for table in KEYS_007_TABLES {
             assert!(table_exists(&mut conn, table).await, "{table}");
         }

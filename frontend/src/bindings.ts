@@ -455,16 +455,25 @@ export const commands = {
 	login: (displayName: string, password: string) => typedError<null, string>(__TAURI_INVOKE("login", { displayName, password })),
 	logout: () => typedError<null, string>(__TAURI_INVOKE("logout")),
 	/**
-	 *  Return the new account's 24-word recovery phrase for its ONE-TIME
-	 *  display (items.id=629, decisions.id=893, Architecture 8.5). The phrase is
-	 *  independent 256-bit recovery entropy generated at account creation, not
-	 *  the data key, and it is held only in KeyRegistry's pending slot: this
-	 *  command takes it, so a second call (or a call after logout) finds
-	 *  nothing. QR keeps no copy once this returns. Requires a resident session
-	 *  the same way qr_hosted::get_qr_hosted_config does; "not logged in" is the
-	 *  same error string for the same reason.
+	 *  The just-created account's 24-word recovery phrase and the word positions
+	 *  to confirm (items.id=629, 637, decisions.id=893, Architecture 8.5). The
+	 *  phrase is independent 256-bit recovery entropy generated at account
+	 *  creation, not the data key, and it is held only in KeyRegistry's pending
+	 *  slot. It can be asked for again, with the same words and positions, until
+	 *  it is confirmed; after that, or once the session ends, it is gone. QR
+	 *  never stores it. Requires a resident session.
 	 */
-	getRecoveryKeyDisplay: () => typedError<RecoveryKeyDisplay, string>(__TAURI_INVOKE("get_recovery_key_display")),
+	getRecoveryKeyDisplay: () => typedError<NewRecoveryPhrase, string>(__TAURI_INVOKE("get_recovery_key_display")),
+	/**
+	 *  Whether the signed-in account has confirmed its recovery phrase
+	 *  (items.id=637). The app asks after every sign-in and after a reload.
+	 */
+	getRecoveryPhraseStatus: () => typedError<RecoveryPhraseStatus, string>(__TAURI_INVOKE("get_recovery_phrase_status")),
+	/**
+	 *  Confirm the first recovery phrase by re-entering the asked-for words
+	 *  (items.id=637). A wrong answer changes nothing and locks nothing.
+	 */
+	confirmFirstRecoveryPhrase: (answers: WordAnswer[]) => typedError<null, string>(__TAURI_INVOKE("confirm_first_recovery_phrase", { answers })),
 	/**
 	 *  Read back the current session's identity (items.id=267), if any.
 	 *  `Ok(None)` -- not `Err` -- is the expected result on every cold app
@@ -2607,7 +2616,7 @@ export type NewRecoveryPhrase = {
  *  longer uses this placeholder -- four of the original five remain unbuilt.
  * 
  *  UPDATE (items.id=229, 2026-08-09): auth::get_recovery_key_display also
- *  stopped using this placeholder (commands::auth::RecoveryKeyDisplay) --
+ *  stopped using this placeholder (it returns a real type) --
  *  it was never one of the original five (it started using this type later,
  *  in commit dddc086/items.id=205, after this doc comment was written), so
  *  its removal doesn't change the "four of five" count above.
@@ -3280,13 +3289,15 @@ export type RecordConsentRequest = {
 	cap: CapChoice | null,
 };
 
-/**
- *  One-time recovery mnemonic display. Never persisted anywhere past this
- *  response -- QR holds no copy of `mnemonic` or the entropy it was derived
- *  from once this call returns (Section 5/8.5 invariant).
- */
-export type RecoveryKeyDisplay = {
-	mnemonic: string,
+/**  Where the signed-in account stands with its recovery phrase (items.id=637). */
+export type RecoveryPhraseStatus = {
+	/**  The live recovery key was confirmed. False: ask before the app opens. */
+	confirmed: boolean,
+	/**
+	 *  The first phrase of a just-created account is still in memory, so it
+	 *  can be shown. False and unconfirmed: a new phrase has to be made.
+	 */
+	first_phrase_available: boolean,
 };
 
 export type ReenterStepRequest = {

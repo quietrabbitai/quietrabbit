@@ -58,22 +58,35 @@ use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
 use crate::auth::lockout::{self, LockKey};
-use crate::auth::registry::{key_hex, GroupKeyRegistry, KeyRegistry, UnlockedKey};
+use crate::auth::registry::{key_hex, GroupKeyRegistry, KeyRegistry, NewPhraseSlot, UnlockedKey};
 use crate::auth::sharing_keypair;
 use crate::auth::user_store;
+use crate::commands::key_rotation::{
+    answers_match, random_positions, NewRecoveryPhrase, WordAnswer,
+};
 use crate::persistence::persona_store;
+use crate::persistence::recovery_confirmation_store;
 
 // ---------------------------------------------------------------------------
 // IPC types
 // ---------------------------------------------------------------------------
 
-/// One-time recovery mnemonic display. Never persisted anywhere past this
-/// response -- QR holds no copy of `mnemonic` or the entropy it was derived
-/// from once this call returns (Section 5/8.5 invariant).
-#[derive(Debug, serde::Serialize, serde::Deserialize, specta::Type)]
-pub struct RecoveryKeyDisplay {
-    pub mnemonic: String,
+/// Where the signed-in account stands with its recovery phrase (items.id=637).
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct RecoveryPhraseStatus {
+    /// The live recovery key was confirmed. False: ask before the app opens.
+    pub confirmed: bool,
+    /// The first phrase of a just-created account is still in memory, so it
+    /// can be shown. False and unconfirmed: a new phrase has to be made.
+    pub first_phrase_available: bool,
 }
+
+/// `confirm_first_recovery_phrase`: the words were not the ones asked for. It
+/// does not say which, and nothing is counted toward a lock.
+pub const RECOVERY_CONFIRMATION_FAILED: &str = "confirmation_failed";
+/// `get_recovery_key_display` and `confirm_first_recovery_phrase`: there is no
+/// unconfirmed first phrase in memory.
+pub const RECOVERY_NO_PENDING_PHRASE: &str = "no_pending_phrase";
 
 /// What the sign-in screen needs before anyone is signed in: whether to show
 /// Create account or Log in. One bit, and nothing else about any account.
@@ -362,6 +375,8 @@ async fn create_first_account(
         data_key::create_account_key_material(&user_id, &password_key).map_err(|e| e.to_string())?
     };
     let key_epoch = material.wrapper.key_epoch;
+    // Chosen before anything is written, so a failure here leaves no account.
+    let confirm_positions = random_positions().map_err(|_| "internal error".to_owned())?;
 
     // items.id=614: the first databases are created BEFORE the account rows, so
     // no row exists unless its databases do; any failure here leaves nothing
@@ -369,9 +384,13 @@ async fn create_first_account(
     // phrase below is not yet pending.
     create_account_atomically(pool, &user_id, display_name, &salt, &material).await?;
 
-    // Held only until get_recovery_key_display takes it (one time).
+    // Held until the phrase is confirmed or the session ends.
     key_registry
-        .set_pending_recovery(material.recovery_entropy.clone())
+        .set_pending_recovery(NewPhraseSlot {
+            entropy: material.recovery_entropy.clone(),
+            confirm_positions,
+            failed_confirmations: 0,
+        })
         .await;
 
     finish_login(
@@ -1545,35 +1564,125 @@ pub async fn record_activity(
     Ok(())
 }
 
-/// Return the new account's 24-word recovery phrase for its ONE-TIME
-/// display (items.id=629, decisions.id=893, Architecture 8.5). The phrase is
-/// independent 256-bit recovery entropy generated at account creation, not
-/// the data key, and it is held only in KeyRegistry's pending slot: this
-/// command takes it, so a second call (or a call after logout) finds
-/// nothing. QR keeps no copy once this returns. Requires a resident session
-/// the same way qr_hosted::get_qr_hosted_config does; "not logged in" is the
-/// same error string for the same reason.
+/// The just-created account's 24-word recovery phrase and the word positions
+/// to confirm (items.id=629, 637, decisions.id=893, Architecture 8.5). The
+/// phrase is independent 256-bit recovery entropy generated at account
+/// creation, not the data key, and it is held only in KeyRegistry's pending
+/// slot. It can be asked for again, with the same words and positions, until
+/// it is confirmed; after that, or once the session ends, it is gone. QR
+/// never stores it. Requires a resident session.
 #[tauri::command]
 #[specta::specta]
 pub async fn get_recovery_key_display(
     key_registry: State<'_, KeyRegistry>,
-) -> Result<RecoveryKeyDisplay, String> {
+) -> Result<NewRecoveryPhrase, String> {
     // items.id=638: the session guard, before anything else.
     crate::auth::session::require_session(&key_registry).await?;
     if !key_registry.is_occupied().await {
         return Err("not logged in".to_owned());
     }
 
-    let entropy = key_registry
-        .take_pending_recovery()
+    let (mnemonic, confirm_positions) = key_registry
+        .with_pending_recovery(|slot| {
+            (
+                data_key::mnemonic_from_entropy(&slot.entropy),
+                slot.confirm_positions.clone(),
+            )
+        })
         .await
-        .ok_or_else(|| "recovery phrase is not available".to_owned())?;
+        .ok_or_else(|| RECOVERY_NO_PENDING_PHRASE.to_owned())?;
 
-    let mnemonic = data_key::mnemonic_from_entropy(&entropy).map_err(|e| e.to_string())?;
-
-    Ok(RecoveryKeyDisplay {
-        mnemonic: mnemonic.to_string(),
+    Ok(NewRecoveryPhrase {
+        mnemonic: mnemonic.map_err(|e| e.to_string())?.to_string(),
+        confirm_positions,
     })
+}
+
+/// The resident account, its data key, its epoch and the recovery public key
+/// shared.db holds for it now.
+async fn resident_recovery_key(
+    key_registry: &KeyRegistry,
+    pool: &sqlx::SqlitePool,
+) -> Result<
+    (
+        String,
+        zeroize::Zeroizing<[u8; kdf::MASTER_KEY_LEN]>,
+        u64,
+        [u8; sharing_keypair::PUBLIC_KEY_LEN],
+    ),
+    String,
+> {
+    let (user_id, dek, epoch) = key_registry
+        .with_key(|k| {
+            (
+                k.user_id.clone(),
+                zeroize::Zeroizing::new(k.data_key),
+                k.key_epoch,
+            )
+        })
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    let state = user_store::get_key_wrapper_state(pool, &user_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| LEGACY_ACCOUNT_MESSAGE.to_owned())?;
+    Ok((user_id, dek, epoch, state.wrapper.recovery_public_key))
+}
+
+/// Whether the signed-in account has confirmed its recovery phrase
+/// (items.id=637). The app asks after every sign-in and after a reload.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_recovery_phrase_status(
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<RecoveryPhraseStatus, String> {
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, dek, epoch, public) = resident_recovery_key(&key_registry, &pool).await?;
+    let confirmed = recovery_confirmation_store::is_confirmed(&user_id, &dek, epoch, &public)
+        .await
+        .map_err(|e| e.to_string())?;
+    let first_phrase_available = key_registry.with_pending_recovery(|_| ()).await.is_some();
+    Ok(RecoveryPhraseStatus {
+        confirmed,
+        first_phrase_available,
+    })
+}
+
+/// Confirm the first recovery phrase by re-entering the asked-for words
+/// (items.id=637). A wrong answer changes nothing and locks nothing.
+#[tauri::command]
+#[specta::specta]
+pub async fn confirm_first_recovery_phrase(
+    answers: Vec<WordAnswer>,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, dek, epoch, stored) = resident_recovery_key(&key_registry, &pool).await?;
+    let (correct, public) = key_registry
+        .with_pending_recovery(|slot| {
+            (
+                answers_match(slot, &answers),
+                *data_key::derive_recovery_keypair(&slot.entropy, &user_id)
+                    .1
+                    .as_bytes(),
+            )
+        })
+        .await
+        .ok_or_else(|| RECOVERY_NO_PENDING_PHRASE.to_owned())?;
+    if !correct {
+        return Err(RECOVERY_CONFIRMATION_FAILED.to_owned());
+    }
+    // The words shown must be the ones that open this account.
+    if public != stored {
+        return Err(RECOVERY_NO_PENDING_PHRASE.to_owned());
+    }
+    recovery_confirmation_store::record(&user_id, &dek, epoch, &public)
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(key_registry.take_pending_recovery().await);
+    Ok(())
 }
 
 /// Read back the current session's identity (items.id=267), if any.
@@ -2759,6 +2868,193 @@ mod tests {
         assert_eq!(failures, ["Am\u{e9}lie"]);
     }
 
+    // ---- items.id=637: the first recovery phrase ----
+
+    fn words_at(display: &NewRecoveryPhrase) -> Vec<WordAnswer> {
+        let words: Vec<&str> = display.mnemonic.split_whitespace().collect();
+        display
+            .confirm_positions
+            .iter()
+            .map(|&position| WordAnswer {
+                position,
+                word: words[position as usize - 1].to_owned(),
+            })
+            .collect()
+    }
+
+    async fn confirm(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        answers: Vec<WordAnswer>,
+    ) -> Result<(), String> {
+        confirm_first_recovery_phrase(
+            answers,
+            app.state::<KeyRegistry>(),
+            app.state::<sqlx::SqlitePool>(),
+        )
+        .await
+    }
+
+    async fn phrase_status(app: &tauri::App<tauri::test::MockRuntime>) -> (bool, bool) {
+        let s =
+            get_recovery_phrase_status(app.state::<KeyRegistry>(), app.state::<sqlx::SqlitePool>())
+                .await
+                .unwrap();
+        (s.confirmed, s.first_phrase_available)
+    }
+
+    #[tokio::test]
+    async fn wrong_words_never_say_which_never_lock_and_change_nothing() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        do_login(&app, "Alice", "pw").await.unwrap();
+        let shown = get_recovery_key_display(registry.clone()).await.unwrap();
+        assert_eq!(shown.confirm_positions.len(), 3);
+
+        // Each word wrong in turn, none, and all: one and the same answer.
+        let right = words_at(&shown);
+        let mut tries: Vec<Vec<WordAnswer>> = (0..3)
+            .map(|i| {
+                let mut answers = right.clone();
+                answers[i].word = "zzzz".to_owned();
+                answers
+            })
+            .collect();
+        tries.push(Vec::new());
+        tries.push(right[..2].to_vec());
+        for answers in tries.iter().cycle().take(20) {
+            assert_eq!(
+                confirm(&app, answers.clone()).await,
+                Err(RECOVERY_CONFIRMATION_FAILED.to_owned())
+            );
+        }
+        let failures: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_failures")
+            .fetch_one(&_env.pool)
+            .await
+            .unwrap();
+        assert_eq!(failures, 0, "a wrong word is not a sign-in attempt");
+        assert_eq!(phrase_status(&app).await, (false, true));
+        let again = get_recovery_key_display(registry.clone()).await.unwrap();
+        assert_eq!(again.mnemonic, shown.mnemonic);
+        assert_eq!(again.confirm_positions, shown.confirm_positions);
+
+        // Case and outer spaces do not matter.
+        let typed = right
+            .iter()
+            .map(|a| WordAnswer {
+                position: a.position,
+                word: format!(" {} ", a.word.to_uppercase()),
+            })
+            .collect();
+        confirm(&app, typed).await.unwrap();
+        assert_eq!(phrase_status(&app).await, (true, false));
+        assert_eq!(
+            get_recovery_key_display(registry.clone()).await.err(),
+            Some(RECOVERY_NO_PENDING_PHRASE.to_owned()),
+            "once confirmed the words are gone"
+        );
+        assert_eq!(
+            confirm(&app, right).await,
+            Err(RECOVERY_NO_PENDING_PHRASE.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_phrase_commands_need_a_session() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        do_login(&app, "Alice", "pw").await.unwrap();
+        app.state::<KeyRegistry>().clear().await;
+
+        assert!(confirm(&app, Vec::new()).await.is_err());
+        assert!(get_recovery_phrase_status(
+            app.state::<KeyRegistry>(),
+            app.state::<sqlx::SqlitePool>()
+        )
+        .await
+        .is_err());
+    }
+
+    /// shared.db can be written by anything running as the user. A swapped
+    /// recovery key reads as unconfirmed, before and after a confirmation.
+    #[tokio::test]
+    async fn a_swapped_recovery_key_in_shared_db_is_not_confirmed() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        do_login(&app, "Alice", "pw").await.unwrap();
+        let shown = get_recovery_key_display(registry.clone()).await.unwrap();
+        let real: String =
+            sqlx::query_scalar("SELECT recovery_public_key_hex FROM user_key_wrappers")
+                .fetch_one(&_env.pool)
+                .await
+                .unwrap();
+        let set_key = |hex: String| {
+            let pool = _env.pool.clone();
+            async move {
+                sqlx::query("UPDATE user_key_wrappers SET recovery_public_key_hex = ?")
+                    .bind(hex)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        set_key("11".repeat(32)).await;
+        assert_eq!(
+            confirm(&app, words_at(&shown)).await,
+            Err(RECOVERY_NO_PENDING_PHRASE.to_owned())
+        );
+        set_key(real).await;
+        confirm(&app, words_at(&shown)).await.unwrap();
+        assert!(phrase_status(&app).await.0);
+        set_key("22".repeat(32)).await;
+        assert!(!phrase_status(&app).await.0);
+    }
+
+    /// The record lives and dies with integration_keys.db. A replaced, empty
+    /// one (set aside as damaged, say) asks again: less, never more.
+    #[tokio::test]
+    async fn a_recreated_keys_database_is_not_confirmed() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        do_login(&app, "Alice", "pw").await.unwrap();
+        let shown = get_recovery_key_display(registry.clone()).await.unwrap();
+        confirm(&app, words_at(&shown)).await.unwrap();
+        let user_id = registry.with_key(|k| k.user_id.clone()).await.unwrap();
+        registry.clear().await;
+
+        let ik = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", ik.display()));
+        }
+        crate::persistence::migrations::forget_migrated_for_test(&ik);
+
+        do_login(&app, "Alice", "pw").await.unwrap();
+        assert_eq!(phrase_status(&app).await, (false, false));
+    }
+
+    /// A restore proves the data key by opening an existing database, so the
+    /// record must never make one.
+    #[tokio::test]
+    async fn the_confirmation_record_never_creates_the_database() {
+        let _env = setup().await;
+        let user_id = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(user_dir(&user_id)).unwrap();
+        let path = crate::providers::utils::db_path_integration_keys(&user_id).unwrap();
+
+        let written =
+            recovery_confirmation_store::record(&user_id, &[5u8; 32], 1, &[6u8; 32]).await;
+        assert!(written.is_err());
+        assert!(
+            !recovery_confirmation_store::is_confirmed(&user_id, &[5u8; 32], 1, &[6u8; 32])
+                .await
+                .unwrap()
+        );
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn create_then_unlock_round_trip_resolves_the_same_data_key_and_epoch() {
         let _env = setup().await;
@@ -2869,25 +3165,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_recovery_key_display_shows_the_phrase_once() {
+    async fn get_recovery_key_display_repeats_the_phrase_until_the_session_ends() {
         let _env = setup().await;
         let app = mock_app_with_registry(_env.pool.clone());
         let registry = app.state::<KeyRegistry>();
         do_login(&app, "Alice", "pw").await.unwrap();
 
-        assert!(get_recovery_key_display(registry.clone()).await.is_ok());
-        assert_eq!(
-            get_recovery_key_display(registry.clone()).await.err(),
-            Some("recovery phrase is not available".to_owned()),
-            "a second call must find nothing"
-        );
+        let first = get_recovery_key_display(registry.clone()).await.unwrap();
+        let second = get_recovery_key_display(registry.clone()).await.unwrap();
+        assert_eq!(first.mnemonic, second.mnemonic);
 
         // A later unlock is not account creation: no phrase is available.
         registry.clear().await;
         do_login(&app, "Alice", "pw").await.unwrap();
         assert_eq!(
             get_recovery_key_display(registry.clone()).await.err(),
-            Some("recovery phrase is not available".to_owned())
+            Some(RECOVERY_NO_PENDING_PHRASE.to_owned())
         );
     }
 
