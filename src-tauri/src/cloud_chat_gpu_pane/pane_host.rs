@@ -586,7 +586,7 @@ impl PaneManager {
             ..Default::default()
         };
         let browser_settings = cef::BrowserSettings {
-            windowless_frame_rate: 60,
+            windowless_frame_rate: crate::cloud_chat_gpu_pane::render::WINDOWLESS_FRAME_RATE,
             ..Default::default()
         };
 
@@ -1749,16 +1749,11 @@ fn finish_self_closed_popups(
     notifications
 }
 
-/// Pumps `send_external_begin_frame()` for every open pane and popup
-/// browser, once per render tick.
+/// Pumps `send_external_begin_frame()` for every open pane browser, once per
+/// render tick. Popups are paced by CEF (`render::configure_popup`).
 fn pump_begin_frames(manager: &Rc<RefCell<PaneManager>>) {
     for pane in manager.borrow().panes.values() {
         if let Some(host) = pane.browser_lifecycle.browser().and_then(|b| b.host()) {
-            host.send_external_begin_frame();
-        }
-    }
-    for popup in manager.borrow().popups.values() {
-        if let Some(host) = popup.lifecycle.browser().and_then(|b| b.host()) {
             host.send_external_begin_frame();
         }
     }

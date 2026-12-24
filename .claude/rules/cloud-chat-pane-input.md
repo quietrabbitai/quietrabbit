@@ -2,6 +2,8 @@
 paths:
   - "src-tauri/src/cloud_chat_gpu_pane/key_input.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/pane_host.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/render.rs"
+  - "src-tauri/tests/cef_popup_frames.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/gl_loader.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/linux/**"
   - "frontend/src/cloudChatAccess/paneKeys.ts"
@@ -32,6 +34,18 @@ paths:
   CJK are items.id=1076.
 - Every forwarded input goes through inputQueue.ts's `sendInput`, one at a time,
   or two invokes can arrive out of order.
+
+### Frame pacing and popups inside popups (items.id=1076)
+- A popup is paced by CEF (`render::configure_popup`), a pane by QR
+  (`pump_begin_frames`). Never pace a popup from QR: one that navigated back
+  into a renderer another page was using got no more frames, so a Google
+  sign-in stayed white after its passkey step. tests/cef_popup_frames.rs
+  reproduces it.
+- A pane did not freeze on CEF 158 alone, beside another pane of its site, or
+  moving between sites; it did beside its own same-site popup, which the app
+  closes when the pane navigates.
+- A popup opens no popup: CEF's default was a native window sharing the first
+  popup's client. A new tab from a click still goes to the system browser.
 
 ### Failures
 - A missing libGLESv2 or libEGL, or a wgpu setup error or panic, in the GLArea's
