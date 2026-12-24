@@ -312,12 +312,6 @@ export const commands = {
 	 */
 	deleteOutput: (outputId: string, personaId: string, deepPurge: boolean | null) => typedError<null, string>(__TAURI_INVOKE("delete_output", { outputId, personaId, deepPurge })),
 	/**
-	 *  Thin IPC wrapper -- the actual system-clipboard write via
-	 *  tauri-plugin-clipboard-manager. See prepare_clipboard_copy for the real
-	 *  (tested) logic.
-	 */
-	copyOutputToClipboard: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("copy_output_to_clipboard", { outputId, personaId })),
-	/**
 	 *  Fires the Library Export action (decisions.id=421/826, items.id=557):
 	 *  finalized -> potentially-stale, stamps exported_at. Same shape as
 	 *  delete_output above -- no is_protected check, matching that command's

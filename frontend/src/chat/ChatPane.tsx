@@ -11,7 +11,6 @@ import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   commands,
-  type AutoResolvedSpan,
   type MessageInfo,
   type PendingCrossPersonaFact,
 } from '../bindings'
@@ -33,14 +32,10 @@ import {
 import { useFinalFailures } from './useFinalFailure'
 import { FinalFailureNotice } from './FinalFailureNotice'
 import { findLastCopyableReply } from './copyLastResponse'
-import { selectionTouches, watchTranscriptSelection } from './transcriptSelection'
-import { applyAllCopyDecisions, COPY_REVIEW_RUN_ID_PREFIX } from './copyDecisions'
-import { devSimulatedCopyFlag } from './devSimulatedCopyFlag'
-import {
-  PrivacyGuardianModal,
-  type ConsentRequestPayload,
-  type ElementDecision,
-} from '../cloudChatAccess/PrivacyGuardianModal'
+import { useCopyReview } from '../copyReview/useCopyReview'
+import { useCopyGestures } from '../copyReview/useCopyGestures'
+import { CopyReviewModal } from '../copyReview/CopyReviewModal'
+import { CopyReviewNotice } from '../copyReview/CopyReviewNotice'
 import { latestReads, sendGuard as newSendGuard, type ReadToken } from '../lib/reads'
 import './ChatPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
@@ -184,72 +179,6 @@ const CONTENT_POLL_INTERVAL_MS = 2000
 // first appears," so the original margin still applies unchanged.
 const CONTENT_POLL_TIMEOUT_MS = 25000
 
-// items.id=416 (decisions.id=766): speed-conditional copy-review UX
-// constants. EMPIRICALLY MEASURED 2026-09-04 against this app's real
-// installed webkit2gtk-4.1 2.52.6 (confirmed via `pacman -Q webkit2gtk-4.1`
-// -- the Rust `webkit2gtk` crate version 2.0.2 in Cargo.lock is an unrelated
-// binding-crate version, not the engine): a throwaway diagnostic screen
-// swapped into main.tsx (reverted immediately after) ran
-// navigator.clipboard.writeText() at increasing delays after a real click
-// gesture, in the actual running dev window. Result: PASS through 4900ms,
-// FAIL (NotAllowedError) at 5000ms -- i.e. this webkit2gtk build's real
-// transient-activation window is essentially the commonly-cited ~5s
-// Chromium/Firefox figure, NOT the ~1s-class WebKit-family failure this
-// item's own research had flagged as a real risk (that risk does not
-// materialize on this engine/version). REVEAL_THRESHOLD_MS +
-// COPY_REVIEW_MIN_HOLD_MS (825ms total) has wide headroom under the ~4.9s
-// real deadline as a result -- the tight coupling decisions.id=766 worried
-// about does not bind here.
-/** Below this, no "Scanning..." indicator shows at all -- Nielsen's
- *  ~0.1s "feels instantaneous" threshold, converged on ~140-200ms by
- *  several independent 2024-2026 UX sources as the point below which a
- *  loading indicator is pure noise. */
-const COPY_REVIEW_REVEAL_THRESHOLD_MS = 175
-/** Once "Scanning..." is shown, it stays up at least this long before
- *  flipping to the outcome -- prevents a several-frames-only flash reading
- *  as a glitch rather than information. */
-const COPY_REVIEW_MIN_HOLD_MS = 650
-/** How long a resolved outcome (passed/blocked/needs-review/failed) stays
- *  visible before auto-clearing back to idle. */
-const COPY_REVIEW_DISPLAY_HOLD_MS = 2500
-/** Gap 2 (transient activation expiry): rather than waiting out the full
- *  PF_TIMEOUT_SECS=10 backend budget only to fail anyway, give up and
- *  surface "Copy failed" once this elapses -- gives the scanning UI a
- *  clean, honest place to terminate. Set with a ~20% safety margin below
- *  the empirically measured ~4900ms real pass/fail boundary (see comment
- *  above) -- not the full measured ceiling, since gate3's own remaining
- *  network/processing time still has to fit inside this budget too. */
-const COPY_REVIEW_TRANSIENT_ACTIVATION_CAP_MS = 4000
-
-/** Where a copy review started: the native copy event (Ctrl+C / right-click)
- *  or the "Copy last response" button. Native copies report in the
- *  transcript; button copies report on the button itself (no separate
- *  notice slot, and the compact floor has no transcript at all). */
-type CopySource = 'native' | 'button'
-
-type CopyReviewState =
-  | { phase: 'idle' }
-  | { phase: 'scanning'; source: CopySource }
-  | { phase: 'passed'; source: CopySource }
-  | { phase: 'blocked'; source: CopySource; message: string | null }
-  | { phase: 'failed'; source: CopySource }
-  /** items.id=501 slice 2 (decisions.id=846 addendum Q2): the copy review
-   *  flagged something. The Privacy Guardian modal is open; `text` is the
-   *  stored copy (completion uses it, NOT a re-run -- a re-run mints a new
-   *  review key, so the decisions would not be found). `payload` is null for
-   *  the instant between the command returning and the consent_request event
-   *  arriving (the modal shows its scanning state). Cancelling returns to
-   *  idle without touching the clipboard. */
-  | {
-      phase: 'awaiting-consent'
-      source: CopySource
-      text: string
-      payload: ConsentRequestPayload | null
-      /** Spans gate3 resolved silently from a prior/standing decision --
-       *  not in `payload`, but their decisions apply to the copied text too. */
-      autoResolved: AutoResolvedSpan[]
-    }
-
 export function ChatPane({
   contextKey,
   userId,
@@ -293,15 +222,10 @@ export function ChatPane({
   const [runStatuses, setRunStatuses] = useState<Record<string, string>>({})
   const [seenParkedRuns] = useState(() => new Set<string>())
   const [followRunId, setFollowRunId] = useState<string | null>(null)
-  /** items.id=416: state machine for the native-copy Gate3 review UX --
-   *  see the CopyReviewState/COPY_REVIEW_* constants above this component. */
-  const [copyReview, setCopyReview] = useState<CopyReviewState>({ phase: 'idle' })
-  const copyReviewClearRef = useRef<number | null>(null)
-  /** A copy-review consent_request payload that arrived before the copy
-   *  command returned (the event is emitted from inside gate3, before the
-   *  command's own response) -- consumed when the copy moves to
-   *  awaiting-consent. */
-  const copyPayloadRef = useRef<ConsentRequestPayload | null>(null)
+  // items.id=416, 498: the copy review this screen shares with the Library.
+  const copyReview = useCopyReview(personaId, 'fail')
+  const runCopyReview = copyReview.run
+  const copyState = copyReview.state
 
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [liveStepDisplayName, setLiveStepDisplayName] = useState<
@@ -996,232 +920,7 @@ export function ChatPane({
           : null
     : null
 
-  // items.id=416 (decisions.id=766): shows a copy-review outcome, then
-  // auto-clears it back to idle after COPY_REVIEW_DISPLAY_HOLD_MS --
-  // same "own timeout, not on every render" shape as the other timers here.
-  const showCopyReviewOutcome = useCallback((state: CopyReviewState) => {
-    if (copyReviewClearRef.current !== null) {
-      window.clearTimeout(copyReviewClearRef.current)
-    }
-    setCopyReview(state)
-    copyReviewClearRef.current = window.setTimeout(() => {
-      setCopyReview({ phase: 'idle' })
-      copyReviewClearRef.current = null
-    }, COPY_REVIEW_DISPLAY_HOLD_MS)
-  }, [])
-
-  // items.id=416 (decisions.id=766, core mechanism): extends Gate3 review to
-  // EVERY copy of chat content (native copy and the Copy last response
-  // button alike). Cross-message selection
-  // (items.id=416 Gap 1): treated as ONE new composition -- a single
-  // combined gate3 call against the concatenated text, not fragmented
-  // per-message sub-reviews.
-  const runCopyReview = useCallback(
-    (text: string, source: CopySource) => {
-      let revealed = false
-      let settled = false
-
-      const revealTimer = window.setTimeout(() => {
-        revealed = true
-        setCopyReview({ phase: 'scanning', source })
-      }, COPY_REVIEW_REVEAL_THRESHOLD_MS)
-
-      const finish = (state: CopyReviewState) => {
-        if (revealed) {
-          window.setTimeout(() => showCopyReviewOutcome(state), COPY_REVIEW_MIN_HOLD_MS)
-        } else {
-          showCopyReviewOutcome(state)
-        }
-      }
-
-      // items.id=501 slice 2: a flagged copy hands over to the Privacy
-      // Guardian modal. No timer applies from here on -- the 4s cap below
-      // guards only the backend request (cleared when it returns), and
-      // writing the clipboard happens later, in the continuation of the
-      // modal's own confirm click (a fresh user gesture), not the copy click.
-      const awaitConsent = (
-        payload: ConsentRequestPayload | null,
-        autoResolved: AutoResolvedSpan[],
-      ) => {
-        if (copyReviewClearRef.current !== null) {
-          window.clearTimeout(copyReviewClearRef.current)
-          copyReviewClearRef.current = null
-        }
-        setCopyReview({
-          phase: 'awaiting-consent',
-          source,
-          text,
-          payload,
-          autoResolved,
-        })
-      }
-
-      const capTimer = window.setTimeout(() => {
-        if (settled) return
-        settled = true
-        window.clearTimeout(revealTimer)
-        // Gap 2 floor: never fail silently, even on a proactive give-up
-        // rather than a real writeText() rejection.
-        finish({ phase: 'failed', source })
-      }, COPY_REVIEW_TRANSIENT_ACTIVATION_CAP_MS)
-
-      copyPayloadRef.current = null
-      commands
-        .requestChatCopyGate3Review({
-          persona_id: personaId,
-          content_text: text,
-        })
-        .then((result) => {
-          if (settled) return
-          settled = true
-          window.clearTimeout(revealTimer)
-          window.clearTimeout(capTimer)
-
-          if (result.status !== 'ok') {
-            finish({ phase: 'failed', source })
-            return
-          }
-          const data = result.data
-          if (data.pending_consent) {
-            const payload = copyPayloadRef.current
-            copyPayloadRef.current = null
-            awaitConsent(payload, data.auto_resolved)
-            return
-          }
-          if (data.approved) {
-            // Dev-only: stands in for flags/silent resolutions the Privacy
-            // Filter would have produced (none exists in the dev build).
-            // `import.meta.env.DEV` is a literal Vite replaces with `false`
-            // in a production build, so this call (and the whole module)
-            // is eliminated there.
-            const sim = import.meta.env.DEV
-              ? devSimulatedCopyFlag(
-                  text,
-                  `${COPY_REVIEW_RUN_ID_PREFIX}${personaId}-sim-${Date.now()}`,
-                )
-              : null
-            const autoResolved = [...data.auto_resolved, ...(sim?.auto ?? [])]
-            if (sim?.payload) {
-              awaitConsent(sim.payload, autoResolved)
-              return
-            }
-            // Spans gate3 resolved silently (all of them, since nothing was
-            // left for the modal) still apply to the copied text -- a
-            // keep_private span must never reach the clipboard unredacted.
-            // Null (bad offsets) fails the copy; there is no fallback to
-            // the original.
-            const approvedText =
-              autoResolved.length > 0 ? applyAllCopyDecisions(text, [], [], autoResolved) : text
-            if (approvedText === null) {
-              finish({ phase: 'failed', source })
-              return
-            }
-            void navigator.clipboard
-              .writeText(approvedText)
-              .then(() => {
-                // Silent on a fast, unflagged native pass -- "no visible
-                // interruption at all" per this item's own UX spec. The
-                // button always confirms ("Copied").
-                if (revealed || source === 'button') {
-                  finish({ phase: 'passed', source })
-                }
-              })
-              .catch(() => {
-                // Gap 2 floor: writeText() rejected (transient activation
-                // expired) -- explicit failure, never a silent no-op.
-                finish({ phase: 'failed', source })
-              })
-            return
-          }
-          finish({ phase: 'blocked', source, message: data.plain_language })
-        })
-        .catch(() => {
-          if (settled) return
-          settled = true
-          window.clearTimeout(revealTimer)
-          window.clearTimeout(capTimer)
-          finish({ phase: 'failed', source })
-        })
-    },
-    [personaId, showCopyReviewOutcome],
-  )
-
-  // items.id=501 slice 2 (decisions.id=846 addendum Q2 option A): the user
-  // confirmed the flagged copy's modal. One action, one outcome: record the
-  // decisions (keyed to the copy review's synthetic key -- no message row),
-  // then write the DECIDED text to the clipboard. Both happen here, in the
-  // continuation of the modal's confirm click, so the clipboard write has a
-  // fresh user gesture even when the modal was open long past the original
-  // click's transient-activation window. Fails closed: if the decisions
-  // cannot be recorded or applied, nothing is copied.
-  const handleCopyConsentResolve = useCallback(
-    (decisions: ElementDecision[]) => {
-      const pending = copyReview
-      if (pending.phase !== 'awaiting-consent' || !pending.payload) return
-      const { source, text, payload, autoResolved } = pending
-      const finalText = applyAllCopyDecisions(text, payload.spans, decisions, autoResolved)
-      if (finalText === null) {
-        showCopyReviewOutcome({ phase: 'failed', source })
-        return
-      }
-      setCopyReview({ phase: 'scanning', source })
-      commands
-        .submitChatCopyConsentDecision({
-          run_id: payload.focus_run_id,
-          persona_id: personaId,
-          decisions_json: JSON.stringify(decisions),
-        })
-        .then((result) => {
-          if (result.status !== 'ok') {
-            showCopyReviewOutcome({ phase: 'failed', source })
-            return
-          }
-          return navigator.clipboard
-            .writeText(finalText)
-            .then(() => showCopyReviewOutcome({ phase: 'passed', source }))
-        })
-        .catch(() => showCopyReviewOutcome({ phase: 'failed', source }))
-    },
-    [copyReview, personaId, showCopyReviewOutcome],
-  )
-
-  // Cancel leaves the clipboard untouched: nothing was written before the
-  // modal (the native path already preventDefault()ed, the button never
-  // writes first), and nothing is recorded.
-  const handleCopyConsentCancel = useCallback(() => {
-    copyPayloadRef.current = null
-    setCopyReview({ phase: 'idle' })
-  }, [])
-
-  // The consent_request event carries a copy review's payload (focus_run_id
-  // = the review's synthetic key). Buffer it for the command's own response
-  // (the event fires first), or hand it to the already-open modal. Detached
-  // on unmount per CLAUDE.md.
-  useEffect(() => {
-    let unlisten: UnlistenFn | undefined
-    let cancelled = false
-    listen<ConsentRequestPayload>('consent_request', (event) => {
-      if (!event.payload.focus_run_id.startsWith(COPY_REVIEW_RUN_ID_PREFIX)) return
-      copyPayloadRef.current = event.payload
-      setCopyReview((current) =>
-        current.phase === 'awaiting-consent' && current.payload === null
-          ? { ...current, payload: event.payload }
-          : current,
-      )
-    }).then((fn) => {
-      if (cancelled) {
-        fn()
-      } else {
-        unlisten = fn
-      }
-    })
-    return () => {
-      cancelled = true
-      unlisten?.()
-    }
-  }, [])
-
-  const copyModalOpen = copyReview.phase === 'awaiting-consent'
+  const copyModalOpen = copyState.phase === 'awaiting-consent'
   useEffect(() => {
     onCopyModalOpenChange?.(copyModalOpen)
   }, [copyModalOpen, onCopyModalOpenChange])
@@ -1235,84 +934,26 @@ export function ChatPane({
     runCopyReview(reply.content, 'button')
   }, [messages, runCopyReview])
 
-  // items.id=416 (decisions.id=766, core mechanism): the native `copy`
-  // event (Ctrl+C / right-click-copy) on this transcript -- click-initiated
-  // only (this event IS the user's copy gesture), covering every copy path
-  // alongside the Copy last response button. Hard scope boundary
-  // (must be preserved): never fires on or inspects clipboard contents from
-  // outside this element, never a background poll, never
-  // navigator.clipboard.readText() -- strictly reactive to a copy gesture
-  // on QR's own rendered content, per the locked
-  // no-passive-clipboard-monitoring rule.
-  //
-  // items.id=547 fix: a native `copy` event's target/bubble path is the
-  // FOCUSED element (or body/document if nothing is focused), never the
-  // selection's own container (Clipboard API spec + confirmed live) --
-  // message content here (<li>/<span>) has no tabIndex, so a mouse-drag
-  // selection over transcript text never moves focus into a JSX
-  // `onCopy`-bound <ul>, and that handler silently never fired. Attaching
-  // at `document` instead sidesteps focus entirely -- `copy` always
-  // bubbles to `document` regardless of what's focused -- and relevance is
-  // determined the same way the per-li filter below already did: whether
-  // the actual selection Range intersects this transcript's own list
-  // element, a purely geometric check independent of focus. Deliberately
-  // does NOT preventDefault until that check passes, so a copy elsewhere
-  // in the app (including out of an <input>/<textarea>, whose own internal
-  // selection window.getSelection() can't see at all) is left completely
-  // untouched -- same passthrough-by-default safety the old bubble-scoped
-  // handler had implicitly, just made explicit now that this listens
-  // app-wide.
+  // items.id=416 (decisions.id=766): every copy of chat content is reviewed,
+  // by selection here (useCopyGestures: native copy, drag-out and PRIMARY) or
+  // by the Copy last response button. A selection across messages is ONE new
+  // composition: a single review of the concatenated text.
   const messageListRef = useRef<HTMLUListElement>(null)
-  // M-15 (handoff 4 task 10): dragging selected transcript text into another
-  // window fires no `copy` event, so it would leave without the review above.
-  // A drag out of the transcript is refused; copying goes through Ctrl+C or
-  // the Copy last response button, which are reviewed.
-  const blockTranscriptDrag = (e: React.DragEvent) => {
-    e.preventDefault()
-  }
-  // M-15 (items.id=1035): a transcript selection also leaves through the
-  // Linux PRIMARY selection (middle-click paste); see transcriptSelection.ts.
-  useEffect(
-    () =>
-      watchTranscriptSelection(
-        document,
-        () => messageListRef.current,
-        () => void commands.releasePrimarySelection(),
-        window,
-      ),
-    [],
-  )
-  useEffect(() => {
-    const handleDocumentCopy = (e: ClipboardEvent) => {
-      const listEl = messageListRef.current
-      if (!listEl) return
-
-      const selection = window.getSelection()
-      // Copy unrelated to this transcript (or nothing selected): left alone.
-      if (!selection || !selectionTouches(listEl, selection)) return
-
-      const text = selection.toString()
-      const range = selection.getRangeAt(0)
-
-      e.preventDefault() // synchronous, before any async work
-
-      const selectedMessages = Array.from(
-        listEl.querySelectorAll<HTMLLIElement>('li[data-message-id]'),
-      ).filter((li) => range.intersectsNode(li))
-
-      if (selectedMessages.length === 0) {
+  const blockTranscriptDrag = useCopyGestures(
+    () => messageListRef.current,
+    (text, range, list) => {
+      const touchesMessage = Array.from(
+        list.querySelectorAll<HTMLLIElement>('li[data-message-id]'),
+      ).some((li) => range.intersectsNode(li))
+      if (!touchesMessage) {
         // Selection touched no message content (pure chrome/whitespace) --
         // nothing Gate3-relevant to review.
         void navigator.clipboard.writeText(text)
         return
       }
-
       runCopyReview(text, 'native')
-    }
-
-    document.addEventListener('copy', handleDocumentCopy)
-    return () => document.removeEventListener('copy', handleDocumentCopy)
-  }, [runCopyReview])
+    },
+  )
 
   // items.id=391 (Jason, 2026-09-02): the transcript never auto-scrolled
   // to the newest message at all -- confirmed as the actual blocker
@@ -1349,28 +990,29 @@ export function ChatPane({
     return () => observer.disconnect()
   }, [collapsed])
 
-  useEffect(() => {
-    return () => {
-      if (copyReviewClearRef.current !== null) {
-        window.clearTimeout(copyReviewClearRef.current)
-      }
-    }
-  }, [])
-
   // Disabled while a reply is generating, while a copy is in flight (scan,
   // modal), and when there is no copyable newest reply.
   const copyInFlight =
-    copyReview.phase === 'scanning' ||
-    copyReview.phase === 'awaiting-consent'
+    copyState.phase === 'scanning' || copyState.phase === 'awaiting-consent'
   const copyLastDisabled = isGenerating || copyInFlight || lastCopyableReply === null
-  const copyLastLabel =
-    copyReview.phase === 'scanning' || copyReview.phase === 'awaiting-consent'
-      ? t('navShell.chat.copyLastChecking')
-      : copyReview.phase === 'passed'
-        ? t('navShell.chat.copyLastCopied')
-        : copyReview.phase === 'failed' || copyReview.phase === 'blocked'
-          ? t('navShell.chat.copyLastFailed')
-          : t('navShell.chat.copyLastButton')
+  const copyLastLabel = copyInFlight
+    ? t('navShell.chat.copyLastChecking')
+    : copyState.phase === 'passed'
+      ? t('navShell.chat.copyLastCopied')
+      : copyState.phase === 'failed' ||
+          copyState.phase === 'blocked' ||
+          copyState.phase === 'nothing-left'
+        ? t('navShell.chat.copyLastFailed')
+        : t('navShell.chat.copyLastButton')
+  // The button's label says copied or failed; a reason or a removal needs
+  // words too (audit M-7), and the floor has no transcript to hold them.
+  const copyButtonNotice =
+    copyState.phase !== 'idle' &&
+    copyState.phase !== 'scanning' &&
+    copyState.source === 'button' &&
+    (copyState.phase === 'blocked' ||
+      copyState.phase === 'nothing-left' ||
+      (copyState.phase === 'passed' && copyState.removed))
 
   // items.id=817: the words of the "waiting to retry" row. The provider name is
   // the provider row's display name (data); until it is known the row says
@@ -1777,31 +1419,8 @@ export function ChatPane({
               )
             })}
           </ul>
-          {copyReview.phase === 'scanning' && copyReview.source === 'native' && (
-            <p className="chat-pane__copy-review-notice" aria-live="polite">
-              {t('navShell.chat.copyScanning')}
-            </p>
-          )}
-          {copyReview.phase === 'passed' && copyReview.source === 'native' && (
-            <p className="chat-pane__copy-review-notice" aria-live="polite">
-              {t('navShell.chat.copyScanPassed')}
-            </p>
-          )}
-          {copyReview.phase === 'blocked' && copyReview.source === 'native' && (
-            <p
-              role="alert"
-              className="chat-pane__copy-review-notice chat-pane__copy-review-notice--blocked"
-            >
-              {copyReview.message ?? t('navShell.chat.copyBlocked')}
-            </p>
-          )}
-          {copyReview.phase === 'failed' && copyReview.source === 'native' && (
-            <p
-              role="alert"
-              className="chat-pane__copy-review-notice chat-pane__copy-review-notice--failed"
-            >
-              {t('navShell.chat.copyFailed')}
-            </p>
+          {copyState.phase !== 'idle' && copyState.source === 'native' && (
+            <CopyReviewNotice review={copyReview} />
           )}
           {/* items.id=817: one polite announcement per wait. The text changes only
               when a new wait starts (never per tick), and the region stays mounted
@@ -1891,13 +1510,7 @@ export function ChatPane({
           )}
         </div>
       )}
-      <PrivacyGuardianModal
-        open={copyReview.phase === 'awaiting-consent'}
-        payload={copyReview.phase === 'awaiting-consent' ? copyReview.payload : null}
-        onResolve={handleCopyConsentResolve}
-        onCancel={handleCopyConsentCancel}
-        onDecline={handleCopyConsentCancel}
-      />
+      <CopyReviewModal review={copyReview} />
       <CrossPersonaConfirmModal
         open={pendingCrossPersonaFacts !== null}
         facts={pendingCrossPersonaFacts ?? []}
@@ -1976,14 +1589,7 @@ export function ChatPane({
           chat and the compact floor alike. Its label is the feedback, except
           for a block, whose reason is shown here (audit M-7): the floor has
           no transcript, where the native copy's notice sits. */}
-      {copyReview.phase === 'blocked' && copyReview.source === 'button' && (
-        <p
-          role="alert"
-          className="chat-pane__copy-review-notice chat-pane__copy-review-notice--blocked"
-        >
-          {copyReview.message ?? t('navShell.chat.copyBlocked')}
-        </p>
-      )}
+      {copyButtonNotice && <CopyReviewNotice review={copyReview} />}
       <div className="chat-pane__copy-last-row">
         <button
           type="button"

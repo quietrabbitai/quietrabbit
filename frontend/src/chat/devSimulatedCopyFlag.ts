@@ -11,7 +11,7 @@
 // by this and stays untested until a Privacy Filter build exists.
 //
 // Guards (all must hold, otherwise this returns null and does nothing):
-//   1. The call site (ChatPane.tsx) wraps the call in the literal
+//   1. The call site (copyReview/useCopyReview.ts) wraps the call in the literal
 //      `import.meta.env.DEV`, which Vite replaces with `false` at build
 //      time, so in a production bundle the call and this module are dead
 //      code and tree-shaken away. It cannot ship. (Verified: the switch key
@@ -28,14 +28,14 @@
 // can never suppress or weaken a real review result. The `?.` on env is
 // because Node's test runner (no Vite) has no import.meta.env at all.
 //
-// Removal: delete this file, its test, and the one call site in ChatPane.tsx
+// Removal: delete this file, its test, and the one call site in useCopyReview.ts
 // once a Privacy Filter build exists to exercise the real path.
 import type { ReviewTier } from '../cloudChatAccess/reviewSections.ts'
 
 // Structurally identical to ConsentSpanItem / ConsentRequestPayload in
 // PrivacyGuardianModal.tsx, redeclared here because the Node-typed test
 // project cannot import a .tsx file (same reason consentDecisions.ts exists).
-// ChatPane assigns the result to the real type, so drift is a compile error.
+// useCopyReview assigns the result to the real type, so drift is a compile error.
 interface ConsentSpanItem {
   span_id: string
   category: string

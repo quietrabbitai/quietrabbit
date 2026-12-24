@@ -26,17 +26,20 @@ export const COPY_REVIEW_RUN_ID_PREFIX = 'clipboard-copy-chat-'
  *  text. Written into the clipboard content, not shown in UI chrome. */
 export const COPY_REMOVED_PLACEHOLDER = '[removed]'
 
-function replacementFor(decision: ElementDecision | undefined): string | null {
+function replacementFor(
+  decision: ElementDecision | undefined,
+  removed: string,
+): string | null {
   // null = leave the original text in place.
-  if (!decision) return COPY_REMOVED_PLACEHOLDER // unresolved -> safe default
+  if (!decision) return removed // unresolved -> safe default
   switch (decision.decision) {
     case 'release_original':
       return null
     case 'keep_private':
-      return COPY_REMOVED_PLACEHOLDER
+      return removed
     case 'generalize': {
       const text = (decision.user_modified_text ?? decision.suggestion_text ?? '').trim()
-      return text === '' ? COPY_REMOVED_PLACEHOLDER : text
+      return text === '' ? removed : text
     }
   }
 }
@@ -52,6 +55,7 @@ export function applyCopyDecisions(
   text: string,
   spans: CopySpan[],
   decisions: ElementDecision[],
+  removed: string = COPY_REMOVED_PLACEHOLDER,
 ): string | null {
   if (spans.length === 0) return text
 
@@ -74,7 +78,7 @@ export function applyCopyDecisions(
         return null
       }
       out.push(decoder.decode(bytes.subarray(cursor, span.start_byte)))
-      const replacement = replacementFor(byId.get(span.span_id))
+      const replacement = replacementFor(byId.get(span.span_id), removed)
       out.push(
         replacement ?? decoder.decode(bytes.subarray(span.start_byte, span.end_byte)),
       )
@@ -117,6 +121,7 @@ export function applyAllCopyDecisions(
   spans: CopySpan[],
   decisions: ElementDecision[],
   auto: AutoResolved[],
+  removed: string = COPY_REMOVED_PLACEHOLDER,
 ): string | null {
   const autoSpans: CopySpan[] = auto.map((a, i) => ({
     span_id: `auto-${i}`,
@@ -136,5 +141,30 @@ export function applyAllCopyDecisions(
     text,
     [...spans, ...autoSpans],
     [...decisions, ...autoDecisions],
+    removed,
   )
+}
+
+/** What a reviewed copy does (items.id=498): the text to write and whether any
+ *  part was removed; 'nothing' when no letter or digit is left outside the
+ *  removed places (nothing is copied, the clipboard stays as it was); 'failed'
+ *  when the decisions cannot be applied safely. */
+export type CopyOutcome =
+  | { kind: 'text'; text: string; removed: boolean }
+  | { kind: 'nothing' }
+  | { kind: 'failed' }
+
+export function resolveCopyText(
+  text: string,
+  spans: CopySpan[],
+  decisions: ElementDecision[],
+  auto: AutoResolved[],
+): CopyOutcome {
+  const copied = applyAllCopyDecisions(text, spans, decisions, auto)
+  // The same application with nothing in the removed places: what is left.
+  const left = applyAllCopyDecisions(text, spans, decisions, auto, '')
+  if (copied === null || left === null) return { kind: 'failed' }
+  const removed = copied !== left
+  if (removed && !/[\p{L}\p{N}]/u.test(left)) return { kind: 'nothing' }
+  return { kind: 'text', text: copied, removed }
 }

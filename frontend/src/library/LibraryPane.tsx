@@ -26,7 +26,7 @@
 // conversation -- that reasoning is unchanged, it's just enforced one
 // level up now.)
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
 import { commands, type OutputInfo } from '../bindings'
@@ -35,6 +35,10 @@ import { latestReads } from '../lib/reads'
 import './LibraryPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { importOutcome } from './importOutcome.ts'
+import { useCopyReview } from '../copyReview/useCopyReview'
+import { useCopyGestures } from '../copyReview/useCopyGestures'
+import { CopyReviewModal } from '../copyReview/CopyReviewModal'
+import { CopyReviewNotice } from '../copyReview/CopyReviewNotice'
 
 export interface LibraryPaneProps {
   userId: string
@@ -44,7 +48,7 @@ export interface LibraryPaneProps {
   personaId: string
 }
 
-type LibraryAction = 'view' | 'copy' | 'import' | null
+type LibraryAction = 'view' | 'import' | null
 
 // items.id=558: the two Library views -- qr_generated is the existing
 // default, external_ingested is the new Imported view. Mirrors
@@ -171,8 +175,25 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   const [action, setAction] = useState<LibraryAction>(null)
   const [viewedOutput, setViewedOutput] = useState<OutputInfo | null>(null)
   const [viewError, setViewError] = useState<string | null>(null)
-  const [copyStatus, setCopyStatus] = useState<'pending' | 'success' | 'error' | null>(null)
+  // items.id=498 (decisions.id=1011 point 6): copying is sharing, so the whole
+  // document and selected text go through the same review as chat. A long
+  // document outlasts the clipboard's click window and ends in "Copy now".
+  const copyReview = useCopyReview(personaId, 'offer')
+  const { run: runCopyReview, reset: resetCopyReview, state: copyState } = copyReview
+  const [copyReads] = useState(latestReads)
+  // Why the document's text could not be read for a copy.
   const [copyError, setCopyError] = useState<string | null>(null)
+  const contentRef = useRef<HTMLPreElement>(null)
+  const blockContentDrag = useCopyGestures(
+    () => contentRef.current,
+    (text) => runCopyReview(text, 'native'),
+  )
+  // Drops a copy that is pending: its document is no longer the one chosen.
+  const dropCopy = useCallback(() => {
+    copyReads.cancel()
+    resetCopyReview()
+    setCopyError(null)
+  }, [copyReads, resetCopyReview])
   const [importStatus, setImportStatus] = useState<
     'pending' | 'success' | 'error' | 'duplicate' | null
   >(null)
@@ -200,11 +221,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(null)
     setViewedOutput(null)
     setViewError(null)
-    setCopyStatus(null)
-    setCopyError(null)
+    dropCopy()
     setImportStatus(null)
     setImportError(null)
-  }, [])
+  }, [dropCopy])
 
   // items.id=558: switching Persona always lands back on the default
   // qr_generated view, per the design's own "resetting to the default
@@ -282,7 +302,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   const selectedLineage = useDocumentLineage(selectedOutput, userId, personaId)
 
   // items.id=573, Surface 2 -- document header: computed for the row
-  // actually being viewed, gated on View being open so Copy/Import don't
+  // actually being viewed, gated on View being open so Import doesn't
   // trigger a wasted lineage fetch.
   const viewedLineage = useDocumentLineage(
     action === 'view' ? viewedOutput : null,
@@ -298,11 +318,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(openView ? 'view' : null)
     setViewedOutput(null)
     setViewError(null)
-    setCopyStatus(null)
-    setCopyError(null)
+    dropCopy()
     setImportStatus(null)
     setImportError(null)
-  }, [])
+  }, [dropCopy])
 
   // Completes a cross-sourceView lineage jump once the target is confirmed
   // present in the freshly-loaded `outputs` list (see navigateToLineageTarget
@@ -315,22 +334,22 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setPendingLineageTarget(null)
   }, [outputs, pendingLineageTarget, applyLineageSelection])
 
+  // 'Copy document': the stored text, read fresh, then the review.
   const handleCopy = useCallback(() => {
     if (selectedOutputId === null) return
-    setAction('copy')
-    setCopyStatus('pending')
     setCopyError(null)
-    commands.copyOutputToClipboard(selectedOutputId,personaId).then((result) => {
-      if (result.status === 'ok') {
-        setCopyStatus('success')
-      } else {
-        // Already the actionable, clipboard-specific message -- rendered
-        // verbatim, not wrapped in a generic error template.
-        setCopyStatus('error')
+    const read = copyReads.begin()
+    commands.getOutput(selectedOutputId, personaId).then((result) => {
+      if (read.stale) return
+      if (result.status !== 'ok') {
         setCopyError(result.error)
+      } else if (result.data.content === null) {
+        setCopyError(t('copyReview.noText'))
+      } else {
+        runCopyReview(result.data.content, 'button')
       }
     })
-  }, [selectedOutputId, personaId])
+  }, [selectedOutputId, personaId, copyReads, runCopyReview, t])
 
   // Import new version (decisions.id=827/items.id=565): the native picker
   // itself is the only gate -- no extra confirmation dialog, and no
@@ -456,8 +475,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(null)
     setViewedOutput(null)
     setViewError(null)
-    setCopyStatus(null)
-    setCopyError(null)
+    dropCopy()
     setImportStatus(null)
     setImportError(null)
   }
@@ -562,7 +580,13 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
                   <button type="button" onClick={() => setAction('view')}>
                     {t('navShell.libraryPane.viewButton')}
                   </button>
-                  <button type="button" onClick={handleCopy}>
+                  <button
+                    type="button"
+                    onClick={handleCopy}
+                    disabled={
+                      copyState.phase === 'scanning' || copyState.phase === 'awaiting-consent'
+                    }
+                  >
                     {t('navShell.libraryPane.copyButton')}
                   </button>
                   <span className="library-pane__row-actions-divider" aria-hidden="true" />
@@ -598,17 +622,25 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
               {t('navShell.libraryPane.detailLoadError', { message: sharedErrorText(t, viewError) })}
             </p>
           )}
-          {viewedOutput && <pre className="library-pane__content">{viewedOutput.content}</pre>}
+          {viewedOutput && (
+            <pre
+              className="library-pane__content"
+              ref={contentRef}
+              onDragStart={blockContentDrag}
+            >
+              {viewedOutput.content}
+            </pre>
+          )}
         </div>
       )}
-      {action === 'copy' && (
+      {(copyError !== null || copyState.phase !== 'idle') && (
         <div className="library-pane__action-pane">
-          {copyStatus === 'success' && <p>{t('navShell.libraryPane.copySuccess')}</p>}
-          {copyStatus === 'error' && (
+          {copyError !== null && (
             <p role="alert" className="library-pane__copy-error">
-              {sharedErrorText(t, copyError ?? '')}
+              {sharedErrorText(t, copyError)}
             </p>
           )}
+          <CopyReviewNotice review={copyReview} />
         </div>
       )}
       {action === 'import' && (
@@ -637,6 +669,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           )}
         </div>
       )}
+      <CopyReviewModal
+        review={copyReview}
+        labels={{ focusContext: t('copyReview.focusContext') }}
+      />
     </div>
   )
 }

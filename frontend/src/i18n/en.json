@@ -562,8 +562,7 @@
       "itemLabel": "{{type}} -- {{date}}",
       "detailLoadError": "Could not load this output: {{message}}",
       "viewButton": "View",
-      "copyButton": "Copy to clipboard",
-      "copySuccess": "Copied to clipboard.",
+      "copyButton": "Copy document",
       "importButton": "Import new version",
       "importPending": "Importing…",
       "importSuccess": "Imported as a new version.",
@@ -825,6 +824,14 @@
       "popupCloseButton": "Close popup",
       "contentHeadReclaimTitle": "Click to collapse Cloud Chat and bring QR chat forward"
     }
+  },
+  "copyReview": {
+    "focusContext": "This came up while copying text from your Library.",
+    "ready": "The privacy check is done.",
+    "copyNow": "Copy now",
+    "removed": "Details you always keep private were replaced with [removed].",
+    "nothingLeft": "Nothing was copied. Everything in this text is kept private.",
+    "noText": "This document has no text content to copy -- open it to view the original file."
   },
   "privacyGuardianModal": {
     "headerTitle": "PRIVACY GUARDIAN",

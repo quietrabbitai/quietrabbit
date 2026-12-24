@@ -8240,6 +8240,54 @@ mod tests {
         .await;
     }
 
+    /// items.id=498: a finished chat reply is listed in the Library (it is copied
+    /// and exported from there). A chat turn runs execute_full, whose output phase
+    /// saves the reply as an ordinary output the Library's default listing returns.
+    #[tokio::test]
+    async fn a_finished_chat_reply_is_listed_in_the_library() {
+        assert!(
+            include_str!("../commands/messages.rs").contains("run.execute_full()"),
+            "a chat turn runs execute_full"
+        );
+        with_temp_data_root(async {
+            let mut run = tier3_ready_run(false);
+            run.task_track.as_mut().unwrap().add_step(recorded(
+                "a",
+                Some("a"),
+                "the reply to the chat turn",
+            ));
+            let run_id = run.focus_run_id.clone().unwrap();
+            crate::persistence::output_store::test_seed_focus_run(
+                &run.user_id,
+                &run.persona_id,
+                CRISIS_TEST_KEY_HEX,
+                &run_id,
+                "quick-ask",
+            )
+            .await
+            .expect("test_seed_focus_run must succeed");
+            run.output().await.unwrap();
+            let listed = crate::persistence::output_store::list_outputs(
+                &run.user_id,
+                &run.persona_id,
+                CRISIS_TEST_KEY_HEX,
+                None,
+                None,
+                None,
+                // The Library's default source filter.
+                Some("qr_generated"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(listed.len(), 1, "one reply, one Library entry");
+            assert_eq!(
+                listed[0].content.as_deref(),
+                Some("the reply to the chat turn")
+            );
+        })
+        .await;
+    }
+
     /// items.id=592: the saved output names the model and task type of the step whose
     /// content it is (the last step), not of an earlier step; a last step that called
     /// no model writes no keys (the column's `{}`).
