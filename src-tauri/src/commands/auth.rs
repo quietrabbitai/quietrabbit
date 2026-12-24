@@ -75,6 +75,29 @@ pub struct RecoveryKeyDisplay {
     pub mnemonic: String,
 }
 
+/// What the sign-in screen needs before anyone is signed in: whether to show
+/// Create account or Log in. One bit, and nothing else about any account.
+#[derive(Debug, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct BootstrapState {
+    pub has_users: bool,
+}
+
+/// `login`'s answer on an install with no account.
+pub const LOGIN_NO_ACCOUNT: &str = "no_account";
+
+/// `create_account`'s coded answers. `account_exists` is
+/// user_store::UserStoreError::AccountExists.
+pub const CREATE_ACCOUNT_EXISTS: &str = "account_exists";
+pub const CREATE_NAME_EMPTY: &str = "name_empty";
+pub const CREATE_PASSWORD_EMPTY: &str = "password_empty";
+pub const CREATE_PASSWORD_TOO_SHORT: &str = "password_too_short";
+pub const CREATE_PASSWORD_BLOCKED: &str = "password_blocked";
+pub const CREATE_PASSWORD_MISMATCH: &str = "password_mismatch";
+
+/// One account creation at a time in this process. A second process is held
+/// off by the insert itself (user_store::create_first_user_with_wrapper).
+static FIRST_ACCOUNT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The current session's user identity, for get_session (items.id=267).
 /// Deliberately excludes master_key/key_hex -- CLAUDE.md's "Master key
 /// never persisted" rule has no IPC-boundary carve-out.
@@ -218,6 +241,185 @@ pub(crate) async fn reset_lockout(pool: &sqlx::SqlitePool, display_name: &str) {
 // Commands
 // ---------------------------------------------------------------------------
 
+/// items.id=661: refuse a shared.db built before private metadata moved out of
+/// it, before anything else reads it. Names the objects in the log only.
+async fn refuse_legacy_store(pool: &sqlx::SqlitePool) -> Result<(), String> {
+    match crate::persistence::legacy_shape::legacy_plaintext_objects(pool).await {
+        Ok(found) if !found.is_empty() => {
+            log::error!(
+                "sign-in: shared.db has pre-items.id=661 objects ({}); the data directory \
+                 must be reset",
+                found.join(", ")
+            );
+            Err(crate::persistence::legacy_shape::LEGACY_PLAINTEXT_MESSAGE.to_owned())
+        }
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Whether this install has an account (items.id=637).
+///
+/// RUNS BEFORE SIGN-IN: the start screen has to choose between Create account
+/// and Log in, and there is no session on an install with no account. It
+/// answers that one bit and nothing about any account.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_bootstrap_state(
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<BootstrapState, String> {
+    refuse_legacy_store(&pool).await?;
+    let has_users = user_store::has_any_users(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(BootstrapState { has_users })
+}
+
+/// Create the install's first account and sign it in (items.id=637,
+/// decisions.id=858). The password is the key, so it is typed twice and judged
+/// here (auth::password_policy) whatever the screen did.
+///
+/// RUNS BEFORE SIGN-IN: there is nobody to sign in as yet. It refuses once any
+/// account exists, so on an install in use it reveals that one fact, which
+/// get_bootstrap_state already tells.
+#[tauri::command]
+#[specta::specta]
+pub async fn create_account(
+    display_name: String,
+    password: String,
+    password_confirmation: String,
+    key_registry: State<'_, KeyRegistry>,
+    group_key_registry: State<'_, GroupKeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    // items.id=638: both typed copies are wiped when this returns.
+    let password = zeroize::Zeroizing::new(password);
+    let password_confirmation = zeroize::Zeroizing::new(password_confirmation);
+    refuse_legacy_store(&pool).await?;
+    check_first_account(&display_name, &password, &password_confirmation)?;
+    create_first_account(
+        &user_store::normalise_display_name(&display_name),
+        &password,
+        &key_registry,
+        &group_key_registry,
+        &pool,
+    )
+    .await
+}
+
+/// What was typed, judged before anything is looked up or written.
+fn check_first_account(
+    display_name: &str,
+    password: &str,
+    password_confirmation: &str,
+) -> Result<(), String> {
+    use crate::auth::password_policy::{self, PasswordPolicyError};
+
+    if user_store::normalise_display_name(display_name).is_empty() {
+        return Err(CREATE_NAME_EMPTY.to_owned());
+    }
+    password_policy::validate_new_password(password).map_err(|e| {
+        match e {
+            PasswordPolicyError::Empty => CREATE_PASSWORD_EMPTY,
+            PasswordPolicyError::TooShort => CREATE_PASSWORD_TOO_SHORT,
+            PasswordPolicyError::Blocked => CREATE_PASSWORD_BLOCKED,
+        }
+        .to_owned()
+    })?;
+    if !password_policy::same_password(password, password_confirmation) {
+        return Err(CREATE_PASSWORD_MISMATCH.to_owned());
+    }
+    Ok(())
+}
+
+/// create_account without the rules on what was typed. Callers: create_account,
+/// and tests that need an account with a short password.
+async fn create_first_account(
+    display_name: &str,
+    password: &str,
+    key_registry: &State<'_, KeyRegistry>,
+    group_key_registry: &State<'_, GroupKeyRegistry>,
+    pool: &sqlx::SqlitePool,
+) -> Result<(), String> {
+    // Held from the check until the account is signed in.
+    let _one_at_a_time = FIRST_ACCOUNT.lock().await;
+    if user_store::has_any_users(pool)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err(CREATE_ACCOUNT_EXISTS.to_owned());
+    }
+
+    let salt = kdf::generate_salt().map_err(|e| e.to_string())?;
+    let user_id = uuid::Uuid::new_v4().to_string();
+
+    // items.id=629 (decisions.id=893): the Argon2id output is only the password
+    // key. A random DEK and independent recovery entropy are generated here,
+    // the DEK is wrapped under the PK and sealed to the recovery public key,
+    // and the PK is dropped (zeroized) as soon as the wrap exists.
+    let material = {
+        let password_key = derive_candidate(password, &salt, KdfCost::DEFAULT).await?;
+        data_key::create_account_key_material(&user_id, &password_key).map_err(|e| e.to_string())?
+    };
+    let key_epoch = material.wrapper.key_epoch;
+
+    // items.id=614: the first databases are created BEFORE the account rows, so
+    // no row exists unless its databases do; any failure here leaves nothing
+    // behind (no rows, no users/<user_id>/, no resident epoch) and the recovery
+    // phrase below is not yet pending.
+    create_account_atomically(pool, &user_id, display_name, &salt, &material).await?;
+
+    // Held only until get_recovery_key_display takes it (one time).
+    key_registry
+        .set_pending_recovery(material.recovery_entropy.clone())
+        .await;
+
+    finish_login(
+        &user_id,
+        *material.dek,
+        key_epoch,
+        key_registry,
+        group_key_registry,
+        pool,
+        true,
+    )
+    .await
+}
+
+/// Tests' way in: create the account on an empty install (any password), else
+/// sign in. login() itself never creates one.
+#[cfg(test)]
+pub(crate) async fn create_or_login(
+    display_name: String,
+    password: String,
+    key_registry: State<'_, KeyRegistry>,
+    group_key_registry: State<'_, GroupKeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    if user_store::has_any_users(&pool)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        login(
+            display_name,
+            password,
+            key_registry,
+            group_key_registry,
+            pool,
+        )
+        .await
+    } else {
+        create_first_account(
+            &display_name,
+            &password,
+            &key_registry,
+            &group_key_registry,
+            &pool,
+        )
+        .await
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn login(
@@ -231,78 +433,29 @@ pub async fn login(
     // the IPC layer deserialized it from is outside this crate's reach.
     let password = zeroize::Zeroizing::new(password);
 
-    // items.id=661: refuse a shared.db built before private metadata moved out
-    // of it, before anything else reads it. Names the objects in the log only.
-    match crate::persistence::legacy_shape::legacy_plaintext_objects(&pool).await {
-        Ok(found) if !found.is_empty() => {
-            log::error!(
-                "login: shared.db has pre-items.id=661 objects ({}); the data directory \
-                 must be reset",
-                found.join(", ")
-            );
-            return Err(crate::persistence::legacy_shape::LEGACY_PLAINTEXT_MESSAGE.to_owned());
-        }
-        Ok(_) => {}
-        Err(e) => return Err(e.to_string()),
-    }
+    refuse_legacy_store(&pool).await?;
 
     let has_users = user_store::has_any_users(&pool)
         .await
         .map_err(|e| e.to_string())?;
 
+    // items.id=637: signing in never creates an account (create_account does).
     if !has_users {
-        // BOOTSTRAP (Architecture Section 2.3: "First run: create the
-        // primary admin user... require a password at that point, no
-        // skip"). The supplied password becomes the new account's
-        // password directly -- there is no separate account-creation step
-        // for login() to defer to (Jason's direction, 2026-08-01).
-        let salt = kdf::generate_salt().map_err(|e| e.to_string())?;
-        let user_id = uuid::Uuid::new_v4().to_string();
+        return Err(LOGIN_NO_ACCOUNT.to_owned());
+    }
 
-        // items.id=629 (decisions.id=893): the Argon2id output is only the
-        // password key. A random DEK and independent recovery entropy are
-        // generated here, the DEK is wrapped under the PK and sealed to the
-        // recovery public key, and the PK is dropped (zeroized) as soon as
-        // the wrap exists.
-        let material = {
-            let password_key = derive_candidate(&password, &salt, KdfCost::DEFAULT).await?;
-            data_key::create_account_key_material(&user_id, &password_key)
-                .map_err(|e| e.to_string())?
-        };
-        let key_epoch = material.wrapper.key_epoch;
-
-        // items.id=614: the first databases are created BEFORE the account
-        // rows, so no row exists unless its databases do; any failure here
-        // leaves nothing behind (no rows, no users/<user_id>/, no resident
-        // epoch) and the recovery phrase below is not yet pending.
-        create_account_atomically(&pool, &user_id, &display_name, &salt, &material).await?;
-
-        // Held only until get_recovery_key_display takes it (one time).
-        key_registry
-            .set_pending_recovery(material.recovery_entropy.clone())
-            .await;
-
-        finish_login(
-            &user_id,
-            *material.dek,
-            key_epoch,
-            &key_registry,
-            &group_key_registry,
-            &pool,
-            true,
-        )
-        .await
-    } else {
+    {
         // Held until the attempt is recorded or has succeeded.
         let gate = lockout::attempt_gate().await;
-        let Some(user) = user_store::find_user_by_display_name(&pool, &display_name)
+        let Some(user) = user_store::find_login_user(&pool, &display_name)
             .await
             .map_err(|e| e.to_string())?
         else {
             // Same answers, lock and Argon2 work as an existing account
             // (items.id=639, 632): neither the message nor the timing reveals
             // whether the display_name exists.
-            let key = unknown_name_key(&pool, &display_name).await?;
+            let key =
+                unknown_name_key(&pool, &user_store::normalise_display_name(&display_name)).await?;
             if let Some(secs) = lockout::remaining_secs(&pool, &key).await? {
                 return Err(locked_answer(secs));
             }
@@ -314,6 +467,8 @@ pub async fn login(
             return Err("invalid credentials".to_owned());
         };
 
+        // From here on the stored name, whatever form was typed.
+        let display_name = user.display_name.clone();
         let key = LockKey::account(&display_name);
         if let Some(secs) = lockout::remaining_secs(&pool, &key).await? {
             dummy_derivation(&password).await?;
@@ -632,7 +787,7 @@ async fn create_account_atomically(
         let (_, sharing_public_key) =
             sharing_keypair::derive_sharing_keypair(&material.dek, user_id, key_epoch);
 
-        user_store::create_user_with_wrapper(
+        user_store::create_first_user_with_wrapper(
             pool,
             user_id,
             display_name,
@@ -1560,7 +1715,7 @@ mod tests {
             let registry = app.state::<KeyRegistry>();
             let group_key_registry = app.state::<GroupKeyRegistry>();
             let pool = app.state::<sqlx::SqlitePool>();
-            login(
+            create_or_login(
                 "Alice".to_owned(),
                 "correct horse battery staple".to_owned(),
                 registry.clone(),
@@ -1600,7 +1755,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        let result = login(
+        let result = create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -1631,7 +1786,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -1660,7 +1815,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -1708,7 +1863,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -1719,7 +1874,7 @@ mod tests {
         .unwrap();
         registry.clear().await; // simulate a fresh process, key not resident
 
-        let result = login(
+        let result = create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -1741,7 +1896,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct-password".to_owned(),
             registry.clone(),
@@ -1752,7 +1907,7 @@ mod tests {
         .unwrap();
         registry.clear().await;
 
-        let result = login(
+        let result = create_or_login(
             "Alice".to_owned(),
             "wrong-password".to_owned(),
             registry.clone(),
@@ -1775,7 +1930,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct-password".to_owned(),
             registry.clone(),
@@ -1786,7 +1941,7 @@ mod tests {
         .unwrap();
         registry.clear().await;
 
-        let _ = login(
+        let _ = create_or_login(
             "Alice".to_owned(),
             "wrong-password".to_owned(),
             registry.clone(),
@@ -1817,7 +1972,7 @@ mod tests {
 
         // Bootstrap someone first so has_any_users() is true and this
         // exercises the existing-account branch, not bootstrap.
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -1828,7 +1983,7 @@ mod tests {
         .unwrap();
         registry.clear().await;
 
-        let result = login(
+        let result = create_or_login(
             "Nobody".to_owned(),
             "whatever".to_owned(),
             registry.clone(),
@@ -2010,6 +2165,10 @@ mod tests {
             result.unwrap_err(),
             crate::persistence::legacy_shape::LEGACY_PLAINTEXT_MESSAGE
         );
+        // items.id=637: and neither of the two commands that run before it.
+        let legacy = Err(crate::persistence::legacy_shape::LEGACY_PLAINTEXT_MESSAGE.to_owned());
+        assert_eq!(create(&app, "Alice", GOOD, GOOD).await, legacy);
+        assert_eq!(get_bootstrap_state(pool.clone()).await.map(drop), legacy);
         assert!(!registry.is_occupied().await);
         assert!(
             !user_store::has_any_users(&pool).await.unwrap(),
@@ -2025,7 +2184,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -2064,7 +2223,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -2182,7 +2341,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -2237,7 +2396,7 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
         let sessions = app.state::<ConnectSessions>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -2352,6 +2511,40 @@ mod tests {
         name: &str,
         password: &str,
     ) -> Result<(), String> {
+        create_or_login(
+            name.to_owned(),
+            password.to_owned(),
+            app.state::<KeyRegistry>(),
+            app.state::<GroupKeyRegistry>(),
+            app.state::<sqlx::SqlitePool>(),
+        )
+        .await
+    }
+
+    // ---- items.id=637: create_account, and login never creates one ----
+
+    async fn create(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        name: &str,
+        password: &str,
+        again: &str,
+    ) -> Result<(), String> {
+        create_account(
+            name.to_owned(),
+            password.to_owned(),
+            again.to_owned(),
+            app.state::<KeyRegistry>(),
+            app.state::<GroupKeyRegistry>(),
+            app.state::<sqlx::SqlitePool>(),
+        )
+        .await
+    }
+
+    async fn plain_login(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        name: &str,
+        password: &str,
+    ) -> Result<(), String> {
         login(
             name.to_owned(),
             password.to_owned(),
@@ -2360,6 +2553,210 @@ mod tests {
             app.state::<sqlx::SqlitePool>(),
         )
         .await
+    }
+
+    fn account_dirs() -> usize {
+        std::fs::read_dir(crate::persistence::migrations::get_data_root().join("users"))
+            .map_or(0, Iterator::count)
+    }
+
+    const GOOD: &str = "seven quiet rabbits read slowly";
+
+    #[tokio::test]
+    async fn login_on_an_install_with_no_account_creates_nothing() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+
+        assert_eq!(
+            plain_login(&app, "Alice", GOOD).await,
+            Err(LOGIN_NO_ACCOUNT.to_owned())
+        );
+        assert!(!user_store::has_any_users(&_env.pool).await.unwrap());
+        assert!(!app.state::<KeyRegistry>().is_occupied().await);
+        assert_eq!(account_dirs(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_bootstrap_state_says_only_whether_an_account_exists() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let pool = app.state::<sqlx::SqlitePool>();
+
+        assert!(!get_bootstrap_state(pool.clone()).await.unwrap().has_users);
+        create(&app, "Alice", GOOD, GOOD).await.unwrap();
+        assert!(get_bootstrap_state(pool.clone()).await.unwrap().has_users);
+    }
+
+    #[tokio::test]
+    async fn create_account_refuses_each_bad_entry_with_its_code_and_writes_nothing() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+
+        // A real entry of the pinned blocklist.
+        let listed = "123456789daniel";
+        for (name, password, again, code) in [
+            ("", GOOD, GOOD, CREATE_NAME_EMPTY),
+            (" \t ", GOOD, GOOD, CREATE_NAME_EMPTY),
+            ("Alice", "", "", CREATE_PASSWORD_EMPTY),
+            (
+                "Alice",
+                "fourteen chars",
+                "fourteen chars",
+                CREATE_PASSWORD_TOO_SHORT,
+            ),
+            ("Alice", listed, listed, CREATE_PASSWORD_BLOCKED),
+            (
+                "Alice",
+                GOOD,
+                "seven quiet rabbits read slowli",
+                CREATE_PASSWORD_MISMATCH,
+            ),
+            ("Alice", GOOD, "", CREATE_PASSWORD_MISMATCH),
+        ] {
+            assert_eq!(
+                create(&app, name, password, again).await,
+                Err(code.to_owned()),
+                "{name:?} {password:?} {again:?}"
+            );
+        }
+        assert!(!user_store::has_any_users(&_env.pool).await.unwrap());
+        assert!(!app.state::<KeyRegistry>().is_occupied().await);
+        assert_eq!(account_dirs(), 0);
+
+        // Fifteen characters is enough.
+        create(&app, "Alice", "fifteen letters", "fifteen letters")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_account_makes_a_signed_in_admin_under_the_normalised_name() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+
+        // Outer spaces, and the name's last letter as e + combining acute.
+        create(&app, "  Ame\u{301}lie ", GOOD, GOOD).await.unwrap();
+
+        let user = user_store::find_user_by_display_name(&_env.pool, "Am\u{e9}lie")
+            .await
+            .unwrap()
+            .expect("stored trimmed and NFC");
+        assert_eq!(user.role, "admin");
+        assert!(user.is_primary);
+        assert!(registry.is_occupied().await);
+        assert!(registry.take_pending_recovery().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn create_account_refuses_once_an_account_exists() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        create(&app, "Alice", GOOD, GOOD).await.unwrap();
+        app.state::<KeyRegistry>().clear().await;
+
+        for name in ["Alice", "Bob"] {
+            assert_eq!(
+                create(&app, name, GOOD, GOOD).await,
+                Err(CREATE_ACCOUNT_EXISTS.to_owned())
+            );
+        }
+        assert!(!app.state::<KeyRegistry>().is_occupied().await);
+        assert_eq!(account_dirs(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_creates_at_once_make_one_account_and_derive_once() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+
+        let before = DERIVE_CANDIDATE_CALLS.with(std::cell::Cell::get);
+        let (a, b) = tokio::join!(
+            create(&app, "Alice", GOOD, GOOD),
+            create(&app, "Bob", GOOD, GOOD)
+        );
+        let refused: Vec<_> = [a, b].into_iter().filter_map(Result::err).collect();
+        assert_eq!(refused, [CREATE_ACCOUNT_EXISTS.to_owned()]);
+        // The loser waited and saw the account: it never got as far as a key.
+        assert_eq!(
+            DERIVE_CANDIDATE_CALLS.with(std::cell::Cell::get) - before,
+            1
+        );
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&_env.pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 1);
+        assert_eq!(account_dirs(), 1);
+    }
+
+    /// The guard for a second process, which shares no lock: the insert itself
+    /// refuses, and the half-made account is removed.
+    #[tokio::test]
+    async fn the_first_account_insert_refuses_when_a_user_row_exists() {
+        let _env = setup().await;
+        let first = uuid::Uuid::new_v4().to_string();
+        create_account_atomically(
+            &_env.pool,
+            &first,
+            "Alice",
+            &[1u8; 16],
+            &test_material(&first),
+        )
+        .await
+        .unwrap();
+
+        let second = uuid::Uuid::new_v4().to_string();
+        let result = create_account_atomically(
+            &_env.pool,
+            &second,
+            "Bob",
+            &[1u8; 16],
+            &test_material(&second),
+        )
+        .await;
+
+        assert_eq!(result, Err(CREATE_ACCOUNT_EXISTS.to_owned()));
+        for table in ["users", "user_salts", "user_key_wrappers"] {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&_env.pool)
+                .await
+                .unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
+        assert!(!user_dir(&second).exists());
+        epoch_guard::clear_resident_for(&first);
+    }
+
+    /// A name stored before names were normalised still opens, and a typed name
+    /// with stray spaces finds a normalised one. Lockout is filed under the
+    /// stored name either way.
+    #[tokio::test]
+    async fn login_finds_the_typed_name_exactly_then_normalised() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        do_login(&app, " Old Name ", GOOD).await.unwrap();
+        app.state::<KeyRegistry>().clear().await;
+        plain_login(&app, " Old Name ", GOOD)
+            .await
+            .expect("the stored name, typed as stored");
+        app.state::<KeyRegistry>().clear().await;
+
+        sqlx::query("UPDATE users SET display_name = 'Am\u{e9}lie'")
+            .execute(&_env.pool)
+            .await
+            .unwrap();
+        plain_login(&app, " Ame\u{301}lie ", GOOD).await.unwrap();
+        app.state::<KeyRegistry>().clear().await;
+
+        assert!(plain_login(&app, "Am\u{e9}lie  ", "not the password")
+            .await
+            .is_err());
+        let failures: Vec<String> = sqlx::query_scalar("SELECT display_name FROM auth_failures")
+            .fetch_all(&_env.pool)
+            .await
+            .unwrap();
+        assert_eq!(failures, ["Am\u{e9}lie"]);
     }
 
     #[tokio::test]
@@ -3016,7 +3413,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -3048,7 +3445,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -3085,7 +3482,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -3130,7 +3527,7 @@ mod tests {
         // never populated), matching a fresh process's empty state.
         registry.clear().await;
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -3163,7 +3560,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -3202,7 +3599,7 @@ mod tests {
 
         registry.clear().await;
 
-        let result = login(
+        let result = create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -3239,7 +3636,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -3314,7 +3711,7 @@ mod tests {
         // against at next login.
         registry.clear().await;
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -3913,7 +4310,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),
@@ -3938,7 +4335,7 @@ mod tests {
             .await
             .unwrap();
 
-        let result = login(
+        let result = create_or_login(
             "Alice".to_owned(),
             "password123".to_owned(),
             registry.clone(),

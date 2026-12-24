@@ -434,6 +434,24 @@ export const commands = {
 	 */
 	getQrHostedProviderPreferences: () => typedError<UserProviderPreference[], string>(__TAURI_INVOKE("get_qr_hosted_provider_preferences")),
 	dismissNotification: (notificationId: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_notification", { notificationId })),
+	/**
+	 *  Whether this install has an account (items.id=637).
+	 * 
+	 *  RUNS BEFORE SIGN-IN: the start screen has to choose between Create account
+	 *  and Log in, and there is no session on an install with no account. It
+	 *  answers that one bit and nothing about any account.
+	 */
+	getBootstrapState: () => typedError<BootstrapState, string>(__TAURI_INVOKE("get_bootstrap_state")),
+	/**
+	 *  Create the install's first account and sign it in (items.id=637,
+	 *  decisions.id=858). The password is the key, so it is typed twice and judged
+	 *  here (auth::password_policy) whatever the screen did.
+	 * 
+	 *  RUNS BEFORE SIGN-IN: there is nobody to sign in as yet. It refuses once any
+	 *  account exists, so on an install in use it reveals that one fact, which
+	 *  get_bootstrap_state already tells.
+	 */
+	createAccount: (displayName: string, password: string, passwordConfirmation: string) => typedError<null, string>(__TAURI_INVOKE("create_account", { displayName, password, passwordConfirmation })),
 	login: (displayName: string, password: string) => typedError<null, string>(__TAURI_INVOKE("login", { displayName, password })),
 	logout: () => typedError<null, string>(__TAURI_INVOKE("logout")),
 	/**
@@ -1283,6 +1301,14 @@ export type AutoResolvedSpan = {
 export type Availability = "available" | 
 /**  Not set up: the rail does not list it. */
 "hidden" | "blocked";
+
+/**
+ *  What the sign-in screen needs before anyone is signed in: whether to show
+ *  Create account or Log in. One bit, and nothing else about any account.
+ */
+export type BootstrapState = {
+	has_users: boolean,
+};
 
 export type CalibrationDto = {
 	/**  1000 = 1.0. The factor in force (neutral until enough samples). */

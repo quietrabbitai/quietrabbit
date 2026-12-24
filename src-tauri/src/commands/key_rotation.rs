@@ -1219,10 +1219,12 @@ async fn restore_inner(
     // Unknown account and wrong words must look the same. No Argon2 on either
     // side here, so the gap is milliseconds (items.id=807). No lock check: the
     // password lock never blocks the phrase.
-    let user = user_store::find_user_by_display_name(pool, &display_name)
+    let user = user_store::find_login_user(pool, &display_name)
         .await
         .map_err(|e| internal("user", e))?
         .ok_or(KeyRotationError::InvalidCredentials)?;
+    // From here on the stored name, whatever form was typed.
+    let display_name = user.display_name.clone();
     let state = user_store::get_key_wrapper_state(pool, &user.id)
         .await
         .map_err(|e| internal("wrapper", e))?
@@ -1367,12 +1369,12 @@ async fn cancel_pending(
         Some(_) => Some(lockout::attempt_gate().await),
         None => None,
     };
-    let Some(user) = user_store::find_user_by_display_name(pool, display_name)
+    let Some(user) = user_store::find_login_user(pool, display_name)
         .await
         .map_err(|e| internal("user", e))?
     else {
         if password.is_some() {
-            let key = unknown_name_key(pool, display_name)
+            let key = unknown_name_key(pool, &user_store::normalise_display_name(display_name))
                 .await
                 .map_err(|e| internal("name key", e))?;
             refuse_if_locked(pool, &key).await?;
@@ -1384,6 +1386,8 @@ async fn cancel_pending(
         }
         return Err(KeyRotationError::InvalidCredentials);
     };
+    // From here on the stored name, whatever form was typed.
+    let display_name = user.display_name.as_str();
     if let Some(password) = password {
         if let Err(locked) = refuse_if_locked(pool, &LockKey::account(display_name)).await {
             dummy_derivation(password)
@@ -1579,7 +1583,7 @@ mod tests {
 
     use crate::auth::key_rotation::{FaultPoint, Phase};
     use crate::commands::auth::{
-        get_recovery_key_display, login, logout_core, LOGIN_ROTATION_INTERRUPTED,
+        create_or_login, get_recovery_key_display, logout_core, LOGIN_ROTATION_INTERRUPTED,
     };
     use crate::persistence::{message_store, personal_store};
     use crate::persistence::{migrations, persona_store};
@@ -1692,7 +1696,7 @@ mod tests {
         }
 
         async fn login(&self, password: &str) -> Result<(), String> {
-            login(
+            create_or_login(
                 "Alice".to_owned(),
                 password.to_owned(),
                 self.registry(),

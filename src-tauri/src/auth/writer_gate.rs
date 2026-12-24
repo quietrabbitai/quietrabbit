@@ -1408,6 +1408,10 @@ mod tests {
             "read-only (items.id=659 step 8): reads the Persona's own group.db and the Persona names, writes nothing, so a rotation cannot lose a write of it",
         ),
         (
+            "auth::create_account",
+            "runs before a session exists; its account-data work is inside finish_login, which takes its own lease",
+        ),
+        (
             "auth::login",
             "runs before a session exists; its account-data work is inside finish_login, which takes its own lease",
         ),
