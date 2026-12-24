@@ -1536,7 +1536,7 @@ mod tests {
             "user_modified_text": null,
             "category": "private_person",
             "fact_key": fact_key,
-            "save_for_persona": save,
+            "remember": if save { "this" } else { "no" },
         })
         .to_string()
     }
@@ -1851,7 +1851,7 @@ mod tests {
     // ----- submit_element_consent_decision ----------------------------------
 
     /// Positive: one element_consent row per span, read back by the reader
-    /// gate3 and the outbound review use. No save_for_persona, no standing
+    /// gate3 and the outbound review use. No remember, no standing
     /// preference.
     #[tokio::test]
     async fn submit_element_consent_decision_records_one_row_per_span() {
@@ -1891,7 +1891,7 @@ mod tests {
                     .await
                     .unwrap()
                     .is_none(),
-                "no standing preference without save_for_persona"
+                "no standing preference without a remember choice"
             );
         }
     }
@@ -1984,6 +1984,71 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(recorded.remember_failed, 0);
+    }
+
+    /// items.id=1089: "all" covers every online service and not copies. A copy
+    /// review saves for copies whatever it is sent.
+    #[tokio::test]
+    async fn the_remember_choice_sets_who_a_release_is_for() {
+        use crate::persistence::personal_store::Destination;
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        let api_key = format!(
+            "{}{}-x",
+            output_store::API_SEND_REVIEW_RUN_ID_PREFIX,
+            PERSONA_ID
+        );
+        let registry = app.state::<ReviewRegistry>();
+        registry.hold(
+            &api_key,
+            crate::api_chat::review::HeldReview::new(
+                USER_ID,
+                PERSONA_ID,
+                "chat-1",
+                "text",
+                vec![],
+                vec![],
+            ),
+        );
+        registry.set_provider(&api_key, "prov-api");
+        for (key, review, choice) in [
+            ("narrow", api_key.clone(), "this"),
+            ("wide", api_key.clone(), "all"),
+            ("copy", copy_review_key(), "all"),
+        ] {
+            let json = format!(
+                "[{}]",
+                element_json("s1", "release_original", Some(key), true)
+                    .replace("\"this\"", &format!("\"{choice}\""))
+            );
+            submit_chat_copy_consent_decision(
+                element_request(&review, &json),
+                app.state(),
+                app.state(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+        }
+        for (key, to, want) in [
+            ("narrow", Destination::Provider("other"), false),
+            ("narrow", Destination::Copy, false),
+            ("wide", Destination::Provider("other"), true),
+            ("wide", Destination::Copy, false),
+            ("copy", Destination::Copy, true),
+            ("copy", Destination::Provider("other"), false),
+        ] {
+            let found = personal_store::find_remembered_answer(
+                USER_ID,
+                PERSONA_ID,
+                &key_hex_str(),
+                key,
+                to,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found.is_some(), want, "{key} {to:?}");
+        }
     }
 
     /// items.id=1089: a span joined from overlapping details is never remembered.

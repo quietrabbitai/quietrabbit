@@ -14,7 +14,7 @@
 // Node's type stripping, as spanAnswers.ts does.
 
 import type { ElementDecision, ElementDecisionKind } from './consentDecisions.ts'
-import { allowedOf, carriesValue, saveForPersonaFor, type SpanAllowedAnswers } from './spanAnswers.ts'
+import { allowedOf, carriesValue, rememberChoiceFor, type RememberFor, type SpanAllowedAnswers } from './spanAnswers.ts'
 import type { ReviewTier } from './reviewSections.ts'
 
 export interface GroupableSpan {
@@ -92,12 +92,13 @@ export interface GroupAnswer {
   decision: ElementDecisionKind | null
   editedText: string | null
   saveForPersona: boolean
+  rememberFor: RememberFor
 }
 
 /** One answer for a group, as one ElementDecision per occurrence with its own
  *  span_id, category, fact_key and suggestion. An edited generalization is the same
  *  text for every occurrence. "Remember" is sent per occurrence under the span rule
- *  (saveForPersonaFor), so only with a fact key. An unanswered row is keep_private. */
+ *  (rememberChoiceFor), so only with a fact key. An unanswered row is keep_private. */
 export function expandGroupDecision<T extends GroupableSpan>(
   group: ReviewGroup<T>,
   answer: GroupAnswer,
@@ -112,10 +113,11 @@ export function expandGroupDecision<T extends GroupableSpan>(
     fact_key: o.fact_key,
     // The group's allowed answers, not the occurrence's own: a remembered release is
     // offered only when every occurrence may remember one.
-    save_for_persona: saveForPersonaFor(
+    remember: rememberChoiceFor(
       { ...o, allowed: group.allowed },
       decision,
       answer.saveForPersona,
+      answer.rememberFor,
     ),
   }))
 }

@@ -57,7 +57,7 @@ const decision = (id: string): ElementDecision => ({
   user_modified_text: null,
   category: 'private_person',
   fact_key: null,
-  save_for_persona: false,
+  remember: 'no',
 })
 
 function run(events: HostEvent[], from: HostState = INITIAL_STATE): { state: HostState; effects: Effect[] } {

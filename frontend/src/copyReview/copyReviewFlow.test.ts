@@ -172,7 +172,7 @@ const keep: ElementDecision = {
   user_modified_text: null,
   category: 'private_person',
   fact_key: null,
-  save_for_persona: false,
+  remember: 'no',
 }
 const payload = {
   focus_run_id: `${COPY_REVIEW_RUN_ID_PREFIX}p-1`,

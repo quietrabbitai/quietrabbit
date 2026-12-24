@@ -70,6 +70,7 @@ export function StepReviewHost({ personaId }: StepReviewHostProps) {
       <PrivacyGuardianModal
         key={current.review.review_id}
         open
+        destination={{ kind: 'provider', name: current.review.provider_name?.trim() || null }}
         payload={modalPayload(current.review, context)}
         onResolve={(decisions) => review.answer(runId, decisions)}
         // The scanning state this cancels never occurs here: the modal only opens once

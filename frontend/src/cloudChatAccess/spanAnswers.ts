@@ -67,13 +67,21 @@ export function canRemember(span: { fact_key: string | null }): boolean {
   return span.fact_key !== null && !span.fact_key.startsWith('joined:')
 }
 
-/** The save_for_persona flag sent for a span: only with a fact key, only when ticked,
- *  and never for a release the span may not remember. */
-export function saveForPersonaFor(
+/** Who a remembered release is for. Keep private counts everywhere whatever is
+ *  chosen, and a copy review saves for copies only: the server decides both. */
+export type RememberFor = 'this' | 'all'
+
+export type RememberChoice = 'no' | RememberFor
+
+/** The `remember` value sent for a span: 'no' without a fact key, unticked, or for a
+ *  release the span may not remember. */
+export function rememberChoiceFor(
   span: SpanLike,
   decision: 'generalize' | 'keep_private' | 'release_original',
   ticked: boolean,
-): boolean {
-  if (!canRemember(span) || !ticked) return false
-  return decision !== 'release_original' || rememberReleaseAvailable(span)
+  rememberFor: RememberFor,
+): RememberChoice {
+  if (!canRemember(span) || !ticked) return 'no'
+  if (decision === 'release_original' && !rememberReleaseAvailable(span)) return 'no'
+  return decision === 'keep_private' ? 'this' : rememberFor
 }

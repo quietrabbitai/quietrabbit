@@ -3253,7 +3253,7 @@ mod tests {
             "user_modified_text": null,
             "category": "private_email",
             "fact_key": fact_key,
-            "save_for_persona": remember,
+            "remember": if remember { "this" } else { "no" },
         }])
         .to_string();
         crate::persistence::output_store::write_element_consent_decisions(
@@ -3413,7 +3413,7 @@ mod tests {
                 "user_modified_text": null,
                 "category": "private_email",
                 "fact_key": p_fact_key(),
-                "save_for_persona": remember,
+                "remember": if remember { "this" } else { "no" },
             }])
             .to_string();
             crate::persistence::output_store::write_element_consent_decisions(
@@ -4089,7 +4089,7 @@ mod tests {
             .nth(1)
             .and_then(|r| r.split("\n}\n").next())
             .unwrap();
-        assert!(user.contains(".bind(d.save_for_persona as i64)"));
+        assert!(user.contains(".bind((d.remember != RememberChoice::No) as i64)"));
         assert!(!user.contains("original_text"));
         let auto = src
             .split("pub async fn write_auto_reapplied_consent_decision(")
