@@ -51,6 +51,19 @@ export function applyDelta(buffer: ReplyBuffer, payload: MessageDeltaPayload): R
   return drain({ ...buffer, waiting: new Map(buffer.waiting).set(seq, event.text) })
 }
 
+/** One event into the buffers, by run id. A run that ends while it is not the
+ *  one shown is dropped, so its words are not kept for the life of the pane: the
+ *  row was saved before "end", so a pane that shows it later reads it there. */
+export function hearReply(
+  buffers: Map<string, ReplyBuffer>,
+  payload: MessageDeltaPayload,
+  activeRunId: string | null,
+): void {
+  const runId = payload.focus_run_id
+  if (payload.event.type === 'end' && runId !== activeRunId) buffers.delete(runId)
+  else buffers.set(runId, applyDelta(buffers.get(runId) ?? emptyBuffer, payload))
+}
+
 /** get_reply_stream's answer: the words so far and the next piece's number. */
 export function applySnapshot(
   buffer: ReplyBuffer,

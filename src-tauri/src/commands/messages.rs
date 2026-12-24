@@ -1490,9 +1490,6 @@ mod tests {
     // asserting the outcome directly tests the condition that gates it.
     // -----------------------------------------------------------------
 
-    // items.id=716 (decisions.id=883): a reply that was shown and then
-    // cancelled or cut keeps its text. The failure that parks the run is not
-    // written over it, and the chat is filed like any other real reply.
     /// items.id=1080: the reply was streamed, read and saved, and then saving
     /// the output failed. What was read stays; no error text is written over it.
     #[tokio::test]
@@ -1546,6 +1543,9 @@ mod tests {
         }
     }
 
+    // items.id=716 (decisions.id=883): a reply that was shown and then
+    // cancelled or cut keeps its text. The failure that parks the run is not
+    // written over it, and the chat is filed like any other real reply.
     #[tokio::test]
     async fn finalize_chat_reply_keeps_a_cancelled_partial_and_files_the_chat() {
         let _env = setup().await;

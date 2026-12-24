@@ -4276,8 +4276,6 @@ mod tests {
         }
     }
 
-    /// items.id=592: the creation facts are written once, into extra_metadata, with
-    /// only the keys that are set; plain save_output keeps the column's `{}`.
     /// items.id=1080: the reply's times are numbers under their own keys; an
     /// unknown one writes no key.
     #[test]
@@ -4300,6 +4298,8 @@ mod tests {
         );
     }
 
+    /// items.id=592: the creation facts are written once, into extra_metadata, with
+    /// only the keys that are set; plain save_output keeps the column's `{}`.
     #[tokio::test]
     async fn the_creation_metadata_is_written_once_at_creation() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;

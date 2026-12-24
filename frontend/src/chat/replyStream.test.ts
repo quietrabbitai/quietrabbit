@@ -8,6 +8,7 @@ import {
   atEnd,
   canStop,
   emptyBuffer,
+  hearReply,
   replyNews,
   type MessageDeltaPayload,
   type ReplyBuffer,
@@ -76,11 +77,39 @@ for (const file of ['./replyStream.ts', './useReplyStream.ts']) {
   assert.ok(!/console\.|localStorage|sessionStorage|indexedDB|clipboard/.test(read(file)), file)
 }
 
+// Words for a run that is not shown: kept until it ends, then dropped. Before
+// sendMessage answers no run is shown, and the words must still be there.
+{
+  const buffers = new Map<string, ReplyBuffer>()
+  const end = say(2, { type: 'end', outcome: 'complete' })
+  for (const event of [start, piece(0, 'Hel')]) hearReply(buffers, event, null)
+  assert.equal(buffers.get('r')?.text, 'Hel')
+  hearReply(buffers, end, 'r')
+  assert.equal(buffers.get('r')?.ended, 'complete')
+  // Left, then more events: they add the run again, and its end removes it.
+  buffers.delete('r')
+  hearReply(buffers, piece(1, 'lo'), 'other')
+  assert.equal(buffers.size, 1)
+  hearReply(buffers, end, 'other')
+  assert.equal(buffers.size, 0)
+  // An end with no run shown is dropped too: the saved row covers it.
+  hearReply(buffers, end, null)
+  assert.equal(buffers.size, 0)
+}
+
 // The pane: Stop, the one announcement, and the follow flag.
 const pane = read('./ChatPane.tsx')
 assert.match(pane, /commands\.cancelChatStream\(/)
 assert.match(pane, /<output className="chat-pane__sr-only">\{replyAnnouncement\}<\/output>/)
-assert.match(pane, /if \(followEndRef\.current\) el\.scrollTop = el\.scrollHeight/)
+const hook = read('./useReplyStream.ts')
+assert.match(hook, /hearReply\(buffers\.current, payload, shown\.current\)/)
+assert.match(hook, /shown\.current = activeRunId\n/)
+
+// A layout effect: no scroll event can fall between the new words and the follow.
+assert.match(
+  pane,
+  /useLayoutEffect\(\(\) => \{\n {4}if \(collapsed\) return\n {4}const el = transcriptRef\.current\n {4}if \(!el\) return\n {4}if \(followEndRef\.current\) el\.scrollTop = el\.scrollHeight\n {2}\}, \[collapsed, messages, shownContent\]\)/,
+)
 assert.match(pane, /status === 'paused'/)
 
 console.log('replyStream.test.ts: all assertions passed')

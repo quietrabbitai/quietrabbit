@@ -9,9 +9,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { commands } from '../bindings'
 import {
-  applyDelta,
   applySnapshot,
   emptyBuffer,
+  hearReply,
   type MessageDeltaPayload,
   type ReplyBuffer,
 } from './replyStream.ts'
@@ -19,6 +19,7 @@ import {
 export function useReplyStream(activeRunId: string | null): ReplyBuffer | null {
   const buffers = useRef(new Map<string, ReplyBuffer>())
   const frame = useRef<number | null>(null)
+  const shown = useRef<string | null>(null)
   const listening = useRef<Promise<void>>(Promise.resolve())
   // What the render reads: a copy of the buffers as of the last redraw.
   const [drawn, setDrawn] = useState<ReadonlyMap<string, ReplyBuffer>>(new Map())
@@ -39,8 +40,7 @@ export function useReplyStream(activeRunId: string | null): ReplyBuffer | null {
     let cancelled = false
     let unlisten: UnlistenFn | undefined
     listening.current = listen<MessageDeltaPayload>('message-delta', ({ payload }) => {
-      const runId = payload.focus_run_id
-      buffers.current.set(runId, applyDelta(buffers.current.get(runId) ?? emptyBuffer, payload))
+      hearReply(buffers.current, payload, shown.current)
       redraw(payload.event.type !== 'delta')
     }).then((fn) => {
       if (cancelled) fn()
@@ -56,6 +56,7 @@ export function useReplyStream(activeRunId: string | null): ReplyBuffer | null {
 
   // Ask for what was missed, once the listener is there to catch the rest.
   useEffect(() => {
+    shown.current = activeRunId
     if (activeRunId === null) return
     const held = buffers.current
     let cancelled = false
@@ -69,6 +70,7 @@ export function useReplyStream(activeRunId: string | null): ReplyBuffer | null {
     return () => {
       cancelled = true
       // The run is no longer shown: its words are not kept.
+      shown.current = null
       held.delete(activeRunId)
       redraw(true)
     }

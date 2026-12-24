@@ -4,7 +4,7 @@
 // component for both (items.id=501 slice 3 removed the gate3Track flag, the
 // only behavioral difference, along with the per-reply review it fed).
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { SearchCard } from '../webSearch/SearchCard'
 import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
@@ -1374,7 +1374,7 @@ export function ChatPane({
     el.addEventListener('scroll', noteScroll)
     return () => el.removeEventListener('scroll', noteScroll)
   }, [collapsed])
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (collapsed) return
     const el = transcriptRef.current
     if (!el) return

@@ -31,5 +31,5 @@ paths:
   send_message's entry), model_first_words_ms, load_ms, output_tokens, generation_ms. A stopped or cut
   reply leaves an info log line with numbers and the model tag only.
 - FRONTEND. useReplyStream is the pane's one listener (buffers by run id; snapshot, then pieces from
-  next_seq); start and end draw at once, words once per frame. The transcript follows only while its end
+  next_seq; a run that ends while not shown is dropped, the saved row covers it); start and end draw at once, words once per frame. The transcript follows only while its end
   is read (END_SLACK). The words are not a live region; one hidden output announces start and end.
