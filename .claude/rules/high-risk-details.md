@@ -21,18 +21,24 @@ never a value or a position. Callers: check_fact(label, value), check_document(t
 Findings::treatment(route) (one exhaustive match over route and class, so no class can be forgotten),
 Kind::may_be_denied, and import_sensitivity (J8).
 - Number shapes (card: Luhn, brand prefix and that brand's length; IBAN: country length and mod 97; US
-  SSN 3-2-4; UK NI; key prefixes) count wherever they stand. A serial, order, invoice, tracking or
-  similar word just before, or in a fact's label, skips card, SSN and NI (not when "card" is there).
+  SSN 3-2-4; UK NI; key prefixes) count wherever they stand. Card, SSN and NI are skipped when a serial,
+  order, invoice, tracking or similar word NAMES the number ("order number: N", not "my order with N"),
+  or stands in a fact's label (not when "card" is there).
 - Passport, licence, national ID, visa, bank account: a naming word, then a value with 5 or more digits
   starting within 40 bytes, same sentence and paragraph ("X is my passport number" too). "account" and
   "account number" count in a document only with a bank word within 120 bytes.
-- Password, PIN, key: the name, then ':', '=', "is" or "was" and a value; a PIN may follow directly.
+- Password, PIN, key: the name, then ':', '=', "is" or "was" and a value; a PIN may follow directly,
+  and so may a password that holds a letter and a digit, or four digits, on the same line.
 - Recovery phrase: 12 to 24 list words with a correct checksum, or a run of 12 or more beside
   "recovery", "seed", "mnemonic" or "phrase". Card security code: card wording only.
 - LINEAR TIME: every rule looks a bounded distance. Never walk to the end of the text from a match.
 
 ### Not caught
-Labels in other languages; reworded or dotted numbers; a PIN written in pairs; a card just after "order"
-or "parcel"; a number typed on a provider's own page. Known false alarms: a number or date shortly after
+Labels in other languages; reworded or dotted numbers; a PIN written in pairs; "Order 4111..." or "Parcel 4111..."; a number typed on a provider's own page. Known false alarms: a number or date shortly after
 "passport", "ID card" or "bank account" in one sentence; "password is <ordinary word>" outside the
-stop list.
+stop list; "The pin is 2031 model". Also missed: "licence number" without "driving", a bare "visa N".
+
+### Very large texts
+check_document is synchronous. A caller with more than about 1 MB must run it off the async and UI
+threads (spawn_blocking) and show that it is working. Do not put a timeout on it that lets an export go
+on unwarned: if it is cancelled, treat the text as holding details.

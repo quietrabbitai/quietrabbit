@@ -572,6 +572,41 @@ fn a_number_to_ring_and_a_year_are_not_identity_numbers() {
 }
 
 #[test]
+fn gaps_the_second_set_showed() {
+    let card = "I paid for the order with 6011 1111 1111 1117.";
+    assert_eq!(check_document(card).count(Kind::CardNumber), 1);
+    for named in [
+        "Order number: 6011111111111117",
+        "Your tracking number is 6011111111111117",
+    ] {
+        assert!(check_document(named).is_empty(), "{named}");
+    }
+    for password in [
+        "password Rm4!vexed",
+        "passcode 884120",
+        "password to Harbour2031lamp so",
+    ] {
+        assert_eq!(
+            check_document(password).count(Kind::Password),
+            1,
+            "{password}"
+        );
+    }
+    for plain in [
+        "a password 8-16 characters long",
+        "reset your password within 24 hours",
+    ] {
+        assert!(check_document(plain).is_empty(), "{plain}");
+    }
+    for date in [
+        "Your ID card will arrive by 20310312.",
+        "Your passport was sent on 12 05 2031.",
+    ] {
+        assert!(check_document(date).is_empty(), "{date}");
+    }
+}
+
+#[test]
 fn details_are_counted_once_each() {
     let text = "SSN: 123-45-6789 and card number 4111 1111 1111 1111, then 5555555555554444.";
     let found = check_document(text);

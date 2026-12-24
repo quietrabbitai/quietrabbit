@@ -1,6 +1,8 @@
 // A second fixture set for the high-risk details check (items.id=972), in ordinary
 // prose. Written after the rules, and run once before any rule was changed for it.
 // FIRST RUN, on commit 1097019: 0 of 100 plain letters flagged; 6 of 65 planted details missed.
+// AFTER three clear gaps were fixed (a card after "order with", a password with no
+// connector, dates written 20310312 or 12 05 2031): 0 flagged, 2 missed.
 // The author knew the rules, so it is not a blind set. Every value is invented or a
 // published test number.
 
@@ -206,4 +208,14 @@ fn second_set_report() {
     for line in flagged.iter().chain(&missed) {
         println!("{line}");
     }
+    assert!(flagged.is_empty(), "{flagged:?}");
+    // Left as misses on purpose: "licence number" alone also names software, trade
+    // and TV licences, and a bare "visa" is also a payment card.
+    let known = [Kind::DriversLicence, Kind::VisaNumber];
+    let kinds: Vec<Kind> = PLANTED
+        .iter()
+        .filter(|(kind, text)| check_document(text).count(*kind) == 0)
+        .map(|(kind, _)| *kind)
+        .collect();
+    assert_eq!(kinds, known, "{missed:?}");
 }

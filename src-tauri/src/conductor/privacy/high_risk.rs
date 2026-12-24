@@ -429,10 +429,21 @@ fn id_value(text: &str, start: usize, end: usize) -> (usize, usize, usize) {
     (digits, all, last)
 }
 
-/// 2031-03-12 or 12-03-2031.
+/// 2031-03-12, 12 03 2031 or 20310312.
 fn is_date(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').take(4).collect();
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if s.len() == 8 && digits(s) {
+        let part = |a: usize, b: usize| s[a..b].parse::<u32>().unwrap_or(0);
+        let (year, month, day) = (part(0, 4), part(4, 6), part(6, 8));
+        return (1900..=2099).contains(&year)
+            && (1..=12).contains(&month)
+            && (1..=31).contains(&day);
+    }
+    let parts: Vec<&str> = s
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .take(4)
+        .collect();
     if parts.len() != 3 || !parts.iter().all(|p| digits(p)) {
         return false;
     }
@@ -449,6 +460,31 @@ fn is_id_value(text: &str, start: usize, end: usize) -> bool {
     // An amount of money is not an identity number.
     let before = text[..start].trim_end();
     !["$", "£", "€"].iter().any(|c| before.ends_with(c))
+}
+
+/// What may stand between "order" or "serial" and the number it names.
+const NAMING_FILLERS: [&str; 9] = [
+    "number",
+    "no",
+    "num",
+    "nr",
+    "ref",
+    "reference",
+    "id",
+    "code",
+    "is",
+];
+
+/// Whether `veto` names the number that follows `before`: "order number: N" does,
+/// "I paid for the order with N" does not.
+fn names_the_number(before: &str, veto: &str) -> bool {
+    before.rmatch_indices(veto).any(|(i, m)| {
+        let starts = i == 0 || !is_word_byte(before.as_bytes()[i - 1]);
+        starts
+            && before[i + m.len()..]
+                .split(|c: char| !c.is_alphabetic())
+                .all(|w| w.is_empty() || w == "s" || NAMING_FILLERS.contains(&w))
+    })
 }
 
 /// Words between a naming word and a number that make it one to ring.
@@ -574,10 +610,35 @@ enum Secret {
     Key,
 }
 
+/// "password Rm4!vexed", "passcode 884120", "password to Harbour2031lamp": with no
+/// connector a value counts only if it holds a letter and a digit, or four digits.
+fn password_straight_after(text: &str, lower: &str, label_end: usize) -> Option<usize> {
+    let tail = window(lower, label_end, label_end + VALUE_READ);
+    let mut rest = tail.trim_start_matches([' ', '\t']);
+    rest = rest.strip_prefix("to ").unwrap_or(rest);
+    let at = label_end + tail.len() - rest.len();
+    let token = window(text, at, label_end + VALUE_READ)
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(['.', ',', ';', ')', '"', '\'', '!', '?']);
+    let digits = token.bytes().filter(u8::is_ascii_digit).count();
+    let letters = token.bytes().any(|b| b.is_ascii_alphabetic());
+    let ok = (4..=128).contains(&token.len())
+        && token.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !token.starts_with("http")
+        && (digits >= 4 || (letters && digits > 0));
+    ok.then_some(at)
+}
+
 /// The value of a password, PIN or labelled key: after ':', '=', "is" or "was" on
 /// the same line (the next line when the connector ends it). A PIN may also follow
 /// its word directly. Returns where the value starts.
 fn secret_value_after(text: &str, lower: &str, label_end: usize, what: Secret) -> Option<usize> {
+    if what == Secret::Password {
+        if let Some(at) = password_straight_after(text, lower, label_end) {
+            return Some(at);
+        }
+    }
     let rest = window(lower, label_end, label_end + NEAR_AFTER);
     let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
     let connector = [":", "=", " is ", " was ", " is\n", " are "]
@@ -1014,7 +1075,7 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings) {
                         .file
                         .number_shape_vetoes
                         .iter()
-                        .any(|v| has_word(before, v))
+                        .any(|v| names_the_number(before, v))
             };
             let shape = if let Some(end) = key_at(text, s) {
                 Some((Kind::ApiKey, end))
