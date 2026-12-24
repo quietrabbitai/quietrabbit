@@ -49,6 +49,7 @@ use crate::cloud_chat_gpu_pane::cache_gate::GatedCache;
 use crate::cloud_chat_gpu_pane::linux::gl_target::{
     capture_accelerated_paint, DupedAcceleratedPaintInfo,
 };
+use crate::cloud_chat_gpu_pane::live_browsers::BROWSERS;
 use crate::cloud_chat_gpu_pane::mailbox::{mailbox, Dispose, MailReceiver, MailSender};
 use crate::cloud_chat_gpu_pane::nav_hosts::{
     classify, classify_new_window, log_host, BounceGuard, HostSet, NavDecision, NewWindowDecision,
@@ -1645,6 +1646,7 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut cef::Browser>) {
             let Some(browser) = browser else { return; };
             log::info!("cloud_chat_gpu_pane::render: on_after_created fired, browser constructed");
+            BROWSERS.pane_created(browser.identifier(), browser.clone());
             // items.id=1026 (PANE-3): false means the pane was closed while
             // this browser was being created; the send closed it.
             if !self.handler.browser_ready_tx.send(browser.clone()) {
@@ -1762,6 +1764,12 @@ wrap_life_span_handler! {
 
             0
         }
+
+        fn on_before_close(&self, browser: Option<&mut cef::Browser>) {
+            if let Some(browser) = browser {
+                BROWSERS.closed(browser.identifier());
+            }
+        }
     }
 }
 
@@ -1837,6 +1845,7 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut cef::Browser>) {
             let Some(browser) = browser else { return; };
             log::info!("cloud_chat_gpu_pane::render: popup on_after_created fired");
+            BROWSERS.popup_created(browser.identifier(), browser.clone());
             // items.id=853: false means the pane host already dropped this
             // popup (the user closed it, its pane closed, or a second popup
             // replaced it) while it was still being created; the send closed
@@ -1891,8 +1900,11 @@ wrap_life_span_handler! {
             1
         }
 
-        fn on_before_close(&self, _browser: Option<&mut cef::Browser>) {
+        fn on_before_close(&self, browser: Option<&mut cef::Browser>) {
             log::info!("cloud_chat_gpu_pane::render: popup on_before_close fired");
+            if let Some(browser) = browser {
+                BROWSERS.closed(browser.identifier());
+            }
             let _ = self.handler.events_tx.send(PopupLifecycleEvent::Closed);
         }
     }

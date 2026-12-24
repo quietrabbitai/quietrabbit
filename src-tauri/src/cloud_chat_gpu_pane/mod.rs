@@ -165,6 +165,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::keycodes;
 #[cfg(target_os = "linux")]
+pub mod live_browsers;
+#[cfg(target_os = "linux")]
 pub mod mailbox;
 pub mod nav_hosts;
 mod pane_command;
