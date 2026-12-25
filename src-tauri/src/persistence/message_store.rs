@@ -398,6 +398,23 @@ pub async fn save_version_message(
     Ok(id)
 }
 
+/// Moves a check message to the end of its chat with new words above its own
+/// (items.id=908), so the buttons are where the user is looking.
+pub async fn repeat_check_message(
+    conn: &mut SqliteConnection,
+    message_id: &str,
+    lead: &str,
+) -> Result<(), MessageStoreError> {
+    sqlx::query("UPDATE messages SET content = ?, created_at = ? WHERE id = ? AND kind = ?")
+        .bind(lead)
+        .bind(crate::providers::utils::now())
+        .bind(message_id)
+        .bind(KIND_FACT_CHECK)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// The new state of one check message.
 pub async fn set_check_json(
     conn: &mut SqliteConnection,

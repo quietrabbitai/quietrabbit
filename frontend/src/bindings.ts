@@ -826,6 +826,19 @@ export const commands = {
 	listPanePopups: () => typedError<PopupOpenedPayload[], string>(__TAURI_INVOKE("list_pane_popups")),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
+	/**  The buttons of one check message, all answered in one go. */
+	answerDraftCheck: (personaId: string, contextKey: string, messageId: string, answers: CheckAnswer[], ontoNewest: boolean) => typedError<DraftCheckReply, string>(__TAURI_INVOKE("answer_draft_check", { personaId, contextKey, messageId, answers, ontoNewest })),
+	/**
+	 *  A typed message while a check is open. None when it is not an answer to it: it
+	 *  then goes on as any message does.
+	 */
+	answerTypedDraftCheck: (personaId: string, contextKey: string, text: string) => typedError<{
+	/**  The draft of that check is no longer the newest one: nothing was done. */
+	stale: boolean,
+	messages: MessageInfo[],
+} | null, string>(__TAURI_INVOKE("answer_typed_draft_check", { personaId, contextKey, text })),
+	/**  "Write it again": the next message writes the draft anew from the user's facts. */
+	rewriteDraftFromFacts: (personaId: string, contextKey: string, messageId: string) => typedError<null, string>(__TAURI_INVOKE("rewrite_draft_from_facts", { personaId, contextKey, messageId })),
 	/**
 	 *  Configure (or reconfigure) this install's folder-sync destination for a
 	 *  (persona_id, group_id) pair. Upsert -- see
@@ -1456,6 +1469,14 @@ export type ChatInfo = {
 	model_id: string | null,
 };
 
+/**  One answer, about the item at `index` of the check's list. */
+export type CheckAnswer = {
+	index: number,
+	choice: Choice,
+	/**  With `Value` only. */
+	value: string | null,
+};
+
 /**  What happened to the key check. */
 export type CheckState = 
 /**  The provider accepted the key; `last_verified_at` is set. */
@@ -1467,6 +1488,16 @@ export type CheckState =
 "Unavailable" | 
 /**  The check could not be completed and the user chose to save anyway. */
 "Inconclusive";
+
+export type Choice = 
+/**  What the draft says is right. */
+"keep" | 
+/**  What the user wrote is right. */
+"yours" | 
+/**  Take it out. */
+"remove" | 
+/**  The user gives the right value. */
+"value";
 
 export type ClipboardOffer = {
 	state: ClipboardState,
@@ -1882,6 +1913,12 @@ export type DocumentSourceView = {
 export type DocumentSourcesView = {
 	focus_id: string,
 	sources: DocumentSourceView[],
+};
+
+export type DraftCheckReply = {
+	/**  The draft of that check is no longer the newest one: nothing was done. */
+	stale: boolean,
+	messages: MessageInfo[],
 };
 
 /**

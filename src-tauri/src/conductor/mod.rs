@@ -22,6 +22,8 @@ mod entity_writer_tests;
 pub mod executor;
 pub mod extract;
 pub mod fact_check;
+pub mod fact_check_answer;
+pub mod fact_check_apply;
 pub mod fact_check_chat;
 pub mod failure;
 pub mod focus_dev;
