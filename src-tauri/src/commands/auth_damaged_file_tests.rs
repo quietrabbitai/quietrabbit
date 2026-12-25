@@ -433,3 +433,50 @@ async fn an_emptied_account_list_never_offers_a_new_account() {
     .await;
     assert_eq!(made, Err("account_list_lost".to_owned()));
 }
+
+/// A damaged file of one Persona is listed, set aside only when asked, and the
+/// others are left alone.
+#[tokio::test]
+async fn a_damaged_persona_file_is_set_aside_when_asked() {
+    use crate::commands::key_rotation::DamagedKind;
+    use crate::commands::persona_files::{
+        list_damaged_persona_files, set_aside_damaged_persona_file,
+    };
+    let account = Account::new().await;
+    let persona: String = sqlx::query_scalar("SELECT persona_id FROM user_personas")
+        .fetch_one(&account.env.pool)
+        .await
+        .unwrap();
+    account.add_persona_facts_file(&persona).await;
+    crate::persistence::migrations::forget_migrated_files_of_user(&account.user_id);
+    let personal = account
+        .dir()
+        .join("personas")
+        .join(&persona)
+        .join("personal.db");
+    let damaged = break_first_page(&personal);
+    account.sign_in(PASSWORD).await.unwrap();
+    let list =
+        || list_damaged_persona_files(persona.clone(), account.app.state(), account.app.state());
+    assert_eq!(list().await.unwrap(), [DamagedKind::PersonalFacts]);
+    assert_eq!(
+        std::fs::read(&personal).unwrap(),
+        damaged,
+        "listing moves nothing"
+    );
+
+    for kind in [DamagedKind::ChatHistory, DamagedKind::PersonalFacts] {
+        set_aside_damaged_persona_file(
+            persona.clone(),
+            kind,
+            account.app.state(),
+            account.app.state(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(list().await.unwrap(), []);
+    let aside = set_aside_of(&personal);
+    assert_eq!(aside.len(), 1);
+    assert_eq!(std::fs::read(&aside[0]).unwrap(), damaged);
+}

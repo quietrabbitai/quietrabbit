@@ -568,6 +568,13 @@ export const commands = {
 	 */
 	getDamagedDataNotice: () => typedError<DamagedData[], KeyRotationError>(__TAURI_INVOKE("get_damaged_data_notice")),
 	dismissDamagedDataNotice: () => typedError<null, KeyRotationError>(__TAURI_INVOKE("dismiss_damaged_data_notice")),
+	/**  The damaged files of one Persona. Empty almost always. */
+	listDamagedPersonaFiles: (personaId: string) => typedError<DamagedKind[], string>(__TAURI_INVOKE("list_damaged_persona_files", { personaId })),
+	/**
+	 *  Rename one damaged file of a Persona `<name>.damaged-e<epoch>`; the next
+	 *  use makes a new one.
+	 */
+	setAsideDamagedPersonaFile: (personaId: string, kind: DamagedKind) => typedError<null, string>(__TAURI_INVOKE("set_aside_damaged_persona_file", { personaId, kind })),
 	getHealth: () => typedError<HealthResponse, string>(__TAURI_INVOKE("get_health")),
 	getCapabilityProfile: () => typedError<CapabilityProfileResponse, string>(__TAURI_INVOKE("get_capability_profile")),
 	getHardwareProfile: () => typedError<HardwareProfile, string>(__TAURI_INVOKE("get_hardware_profile")),

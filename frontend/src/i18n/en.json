@@ -341,6 +341,14 @@
     }
   },
   "navShell": {
+    "damagedPersonaFile": {
+      "personalFacts": "What Quiet Rabbit knows about this Persona is damaged and can't be opened. If you start a new one, shared groups and live sharing of it need to be set up again.",
+      "chatHistory": "The chat history for this Persona is damaged and can't be opened.",
+      "savedResults": "The saved results and Topics for this Persona are damaged and can't be opened.",
+      "setAside": "Set it aside and start a new one",
+      "restart": "Set aside. Restart Quiet Rabbit so that every screen uses the new file.",
+      "failed": "Quiet Rabbit couldn't set the file aside. Nothing was changed. Restart Quiet Rabbit, then try again."
+    },
     "personaLoadError": "Could not load personas: {{message}}",
     "privacyCheck": {
       "placeholder": "[PLACEHOLDER - Chat-BRAND] Privacy check unavailable",
