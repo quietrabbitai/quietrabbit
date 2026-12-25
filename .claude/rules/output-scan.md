@@ -154,15 +154,18 @@ Check 1b blocks when the content leaves the device: target_tier >= 2 OR destinat
 tests are compiled only without the filter, so CI's release job (which links it) never runs them:
 QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 cargo test --release --lib -- release_
 
-## Who an answer was for, and what matches (items.id=1035)
-- A RELEASE (send, or a replacement) IS FOR ONE PROVIDER (decisions.id=866 point 1). With a provider
-  on the partition, a remembered release is applied only if the user gave it for that provider
-  (the asked span's step_reviews row); otherwise the span is asked. Keep-private carries to any
-  provider. A standing preference settles a span only when this run holds no user answer for the fact.
-- Answers from a review with no provider (the Step 13 hand-off) therefore do not carry to a hosted
-  step review: it asks again. Pinned by a test.
-- OPEN (L-19): a standing preference from an EARLIER run still applies to any provider;
-  pf_standing_preferences has no provider column.
+## Who an answer was for, and what matches (items.id=1035, 1089, decisions.id=1013)
+- A RELEASE (send, or a replacement) IS FOR ONE DESTINATION (decisions.id=866 point 1). Remembered answers
+  are in pf_remembered_answers (personal_017) with a scope: one provider, all online services, or copies.
+  Keep private is scope everywhere and only it is. Order (gate3::prior_answer): keep private (saved or in
+  this run), the user's answer in this run for this destination, the saved answer for it, a reapplied row.
+- THE DESTINATION is decided server-side (gate3::destination_of; output_store takes the provider from the
+  step_reviews row, or for API Chat from ReviewRegistry). The webview sends only no, this or all. A copy
+  uses keep private and copy answers; a review naming no provider (Step 13) uses keep private, the
+  all-online answer and this run's. A release with no provider on record is not saved (remember_failed).
+- Writing keep private removes the other saved answers for the detail; a release removes keep private;
+  "all online services" removes the single-provider ones. Deleting a fact or device removes its answers.
+- A span joined from overlapping details (gate3::JOINED_KEY_PREFIX) is never remembered.
 - A step-review row is reused only for the provider it was made for.
 - A coreference match whose text differs from the answered one does not carry a release.
 - Gate 2 and the carry scan compare in NFC. Two vectors in tests/golden/gate2.json depart from the

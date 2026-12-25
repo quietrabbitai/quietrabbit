@@ -650,6 +650,10 @@
       "tagKeptBack": "Kept back",
       "tagChoice": "Your choice",
       "tagBackground": "Background check",
+      "tagCopied": "Copied",
+      "copiedText": "Copied text",
+      "copiesOne": "{{count}} copy",
+      "copiesOther": "{{count}} copies",
       "quickChat": "Quick chat",
       "aFocus": "A Focus",
       "runsOne": "{{count}} run",
@@ -718,7 +722,8 @@
         "choiceOutputChecked": "A finished draft was checked for private details before it was shown.",
         "sentWebSearch": "You opened a web search in DuckDuckGo.",
         "sentWebSearchPrivate": "You opened a web search in DuckDuckGo that included private details.",
-        "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent."
+        "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent.",
+        "tookCopied": "You copied text after a privacy check. Quiet Rabbit can't tell where it went."
       }
     },
     "webSearch": {

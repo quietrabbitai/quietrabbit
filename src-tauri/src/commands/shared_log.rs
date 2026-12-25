@@ -103,6 +103,8 @@ pub struct SharedLogGroup {
     pub choices: u32,
     /// Background checks, shown only under "Show background checks".
     pub background: u32,
+    /// items.id=1089: reviewed copies to the clipboard.
+    pub copies: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -112,6 +114,7 @@ pub struct SharedLogMonth {
     pub runs: u32,
     pub sends: u32,
     pub kept_back: u32,
+    pub copies: u32,
     pub groups: Vec<SharedLogGroup>,
 }
 
@@ -140,6 +143,7 @@ pub enum SharedLogTag {
     KeptBack,
     Choice,
     Hidden,
+    Copied,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -233,11 +237,16 @@ struct Acc {
     kept_back: u32,
     choices: u32,
     background: u32,
+    copies: u32,
 }
+
+/// items.id=1089: the group copies are listed under. A copy belongs to no run.
+/// sharedLogFormat.ts COPY_GROUP_ID (keep in sync by hand).
+pub const COPY_GROUP_ID: &str = "clipboard-copy";
 
 impl Acc {
     fn visible(&self) -> bool {
-        self.sends > 0 || self.kept_back > 0 || self.choices > 0
+        self.sends > 0 || self.kept_back > 0 || self.choices > 0 || self.copies > 0
     }
 }
 
@@ -270,6 +279,9 @@ fn focus_of<'a>(raw: &'a SharedLogRaw, run_id: &str) -> &'a str {
     if is_review_run(raw, run_id) {
         return crate::api_chat::API_CHAT_FOCUS_ID;
     }
+    if run_id.starts_with(crate::conductor::clipboard_copy::COPY_RUN_ID_PREFIX) {
+        return COPY_GROUP_ID;
+    }
     raw.run_focus.get(run_id).map(String::as_str).unwrap_or("")
 }
 
@@ -299,7 +311,8 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
             }
         }
         let acc = map.entry((a.day.clone(), focus.to_owned())).or_default();
-        if !a.focus_run_id.is_empty() {
+        // A copy is not a run.
+        if !a.focus_run_id.is_empty() && tag != Tag::Copied {
             acc.runs.insert(a.focus_run_id.clone());
         }
         let n = clamp_u32(a.rows);
@@ -317,6 +330,7 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
             // A reapplied choice is shown as an item and is not a send.
             Tag::Sent => {}
             Tag::Choice => acc.choices += n,
+            Tag::Copied => acc.copies += n,
         }
     }
     // One send per (run, action): the counting rule is deck::action_outcome.
@@ -384,6 +398,7 @@ fn group_of(day: &str, focus: &str, acc: &Acc, lk: &Lookups) -> SharedLogGroup {
         kept_back: acc.kept_back,
         choices: acc.choices,
         background: acc.background,
+        copies: acc.copies,
     }
 }
 
@@ -431,6 +446,7 @@ pub(crate) fn build_summary(
                 runs: clamp_u32(runs.len() as i64),
                 sends: gs.iter().map(|(g, _)| g.sends).sum(),
                 kept_back: gs.iter().map(|(g, _)| g.kept_back).sum(),
+                copies: gs.iter().map(|(g, _)| g.copies).sum(),
                 groups: gs.into_iter().map(|(g, _)| g).collect(),
             }
         })
@@ -507,6 +523,7 @@ fn wire_tag(t: Tag) -> SharedLogTag {
         Tag::KeptBack => SharedLogTag::KeptBack,
         Tag::Choice => SharedLogTag::Choice,
         Tag::Hidden => SharedLogTag::Hidden,
+        Tag::Copied => SharedLogTag::Copied,
     }
 }
 
@@ -2259,6 +2276,64 @@ mod tests {
             Err("nothing_to_clear".to_owned())
         );
         assert_eq!(counts(&e, &e.persona).await, (0, 1, 3));
+    }
+
+    /// items.id=1089: each recorded copy is listed although its tier is 1, under
+    /// its own group, with no send and no run, and not under a provider filter.
+    #[tokio::test]
+    async fn every_recorded_copy_is_listed_and_counted_as_neither_a_send_nor_a_run() {
+        let e = env().await;
+        for _ in 0..2 {
+            crate::persistence::disclosure_log_store::write_one(
+                &e.user,
+                &e.persona,
+                &e.key,
+                crate::conductor::clipboard_copy::entry(),
+            )
+            .await
+            .unwrap();
+        }
+        let summary = async |provider: Option<&str>| {
+            summary_for_session(
+                &e.pool,
+                &e.user,
+                &e.key,
+                &e.persona,
+                SharedLogWindow::Everything,
+                0,
+                None,
+                provider,
+            )
+            .await
+            .unwrap()
+        };
+        let all = summary(None).await;
+        assert!(all.has_any);
+        assert_eq!(all.groups.len(), 1);
+        let g = &all.groups[0];
+        assert_eq!(g.focus.id, COPY_GROUP_ID);
+        assert_eq!((g.copies, g.sends, g.runs, g.kept_back), (2, 0, 0, 0));
+        assert!(summary(Some("duckduckgo")).await.groups.is_empty());
+
+        let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let items = items_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            &day,
+            COPY_GROUP_ID,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_eq!(item.sentence, "took.copied");
+            assert_eq!(item.tag, SharedLogTag::Copied);
+            assert!(item.shared.is_empty() && item.kept_back.is_empty());
+        }
     }
 
     /// The ruling's end-to-end case, on real encrypted files: an in-force grant and an

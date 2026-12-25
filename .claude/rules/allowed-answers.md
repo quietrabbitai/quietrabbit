@@ -84,7 +84,7 @@ frontend and docs (U4).
 - FRONTEND (cloudChatAccess/spanAnswers.ts, PrivacyGuardianModal.tsx, stepReview.ts). DISPLAY ONLY (the
   server applies the rule whatever is sent): a release the span does not allow is shown disabled with
   privacyGuardianModal.releaseNotAvailable; "Remember this decision" for a release of a live-only span is
-  disabled with privacyGuardianModal.rememberReleaseNotAvailable and save_for_persona is not sent; a
+  disabled with privacyGuardianModal.rememberReleaseNotAvailable and remember is sent as no; a
   generalization carrying the original where no release is allowed is flagged with
   privacyGuardianModal.editContainsOriginal and does not count as a decision. The three keys are placeholder
   wording, Chat-BRAND's (in use, so not orphans). A span without `allowed` (the copy review) allows all.

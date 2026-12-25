@@ -24,6 +24,9 @@
 //   a span raised by source (gate3::SourceSpan), with the field's abstraction at that tier
 //   as its suggestion when it differs from the raw value (a summarize label). The review
 //   merges the spans before its partition, so a remembered answer applies.
+// - OVERLAPS (items.id=1089): every value is found in the original prompt before
+//   anything is removed. A group with a removed value goes whole, and a partial
+//   overlap is one joined span.
 // - EVERY OCCURRENCE in the final prompt is covered, the user's own typed text included:
 //   leaving one in place would send the value anyway.
 // - LIMITS (stated plainly): a text match misses a paraphrase ("the Leeds area" is caught,
@@ -668,7 +671,7 @@ mod tests {
         assert!(occurrences("Leed", "Leeds").is_empty());
     }
 
-    /// Overlaps are resolved longest value first, so the spans always apply.
+    /// A value inside another is covered by one span, so the spans always apply.
     #[test]
     fn overlapping_values_keep_the_longest_and_removal_replaces_every_occurrence() {
         let hit = |n: &str, v: &str| CarryHit {

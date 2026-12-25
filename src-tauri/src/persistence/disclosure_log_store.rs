@@ -189,6 +189,18 @@ pub(crate) async fn write_conn(
     Ok(id)
 }
 
+/// One row written outside a run (items.id=1089), for a caller that only borrows
+/// the key.
+pub async fn write_one(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    entry: DisclosureLogEntry,
+) -> Result<String, PersonalStoreError> {
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    write_conn(&mut conn, user_id, persona_id, entry).await
+}
+
 /// One web search row (items.id=939): the event, DuckDuckGo as the provider, and
 /// for an opened search the approved text in search_query (personal_015.sql; the
 /// recorded exception of decisions.id=1007 addendum (b)). One transaction, so a

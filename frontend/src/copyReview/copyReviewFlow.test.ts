@@ -10,6 +10,7 @@ import {
   COPY_REVIEW_NOTICE_HOLD_MS,
   COPY_REVIEW_TRANSIENT_ACTIVATION_CAP_MS,
   createCopyReviewFlow,
+  recordedWrite,
   type CopyReviewState,
   type FlowPayload,
   type ReviewData,
@@ -319,6 +320,24 @@ for (const [slow, phase] of [
   await h.answer(approved())
   await h.advance(10_000)
   assert.equal(phaseOf(h), 'idle')
+}
+
+// items.id=1089: the clipboard is written only after the copy is recorded.
+{
+  const calls: string[] = []
+  const to = (status: string) =>
+    recordedWrite(
+      async () => {
+        calls.push('record')
+        return { status }
+      },
+      async (text) => {
+        calls.push(`write ${text}`)
+      },
+    )
+  await to('ok')('a')
+  await assert.rejects(to('error')('b'))
+  assert.deepEqual(calls, ['record', 'write a', 'record'])
 }
 
 console.log('copyReviewFlow.test.ts: all assertions passed')

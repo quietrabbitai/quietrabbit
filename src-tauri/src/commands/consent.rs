@@ -968,6 +968,36 @@ pub async fn submit_chat_copy_consent_decision(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// items.id=1089: records that reviewed text is about to go to the clipboard. The
+/// frontend writes the clipboard only after this succeeds.
+#[tauri::command]
+#[specta::specta]
+pub async fn record_clipboard_copy(
+    persona_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let key_hex_str = key_registry
+        .with_key(|k| key_hex(&k.data_key))
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    crate::persistence::disclosure_log_store::write_one(
+        &user_id,
+        &persona_id,
+        &key_hex_str,
+        crate::conductor::clipboard_copy::entry(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|_| "copy_not_recorded".to_owned())
+}
+
 /// items.id=1089: the spans for the saved details that occur in `content`.
 async fn saved_detail_spans(
     user_id: &str,
@@ -2168,6 +2198,46 @@ mod tests {
         }
     }
 
+    /// items.id=1089: one row per copy, holding no content, listed by What QR
+    /// shared although its tier is 1. A copy that cannot be recorded is an error.
+    #[tokio::test]
+    async fn every_copy_is_recorded_and_an_unrecorded_one_fails() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        for _ in 0..2 {
+            record_clipboard_copy(PERSONA_ID.to_owned(), app.state(), app.state())
+                .await
+                .unwrap();
+        }
+        let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT routing_tier, fields_shared, fields_withheld,
+                    json_extract(extra_metadata, '$.event_type')
+               FROM disclosure_log",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        for r in &rows {
+            assert_eq!((r.0, r.3.as_str()), (1, "clipboard_copy"));
+            assert!(r.1.len() <= 2 && r.2.len() <= 2, "no field names: {r:?}");
+        }
+        sqlx::query(
+            "CREATE TRIGGER no_log BEFORE INSERT ON disclosure_log
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let err = record_clipboard_copy(PERSONA_ID.to_owned(), app.state(), app.state())
+            .await
+            .unwrap_err();
+        assert_eq!(err, "copy_not_recorded");
+    }
+
     /// items.id=1089: the copy review is given the saved details of this Persona.
     #[tokio::test]
     async fn the_copy_review_reads_the_saved_details_from_the_store() {
@@ -2195,6 +2265,7 @@ mod tests {
             .is_err());
     }
 
+    /// Already answered: a later answer for the same span wins in the reader.
     #[tokio::test]
     async fn submit_element_consent_decision_later_answer_wins() {
         let _env = setup().await;
