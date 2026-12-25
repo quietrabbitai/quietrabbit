@@ -61,6 +61,16 @@ pub fn pieces(text: &str) -> Vec<String> {
     out
 }
 
+/// The character at which piece `piece` of `text` starts, near enough to cut
+/// an excerpt there.
+pub fn piece_start(text: &str, piece: usize) -> usize {
+    pieces(text)
+        .iter()
+        .take(piece)
+        .map(|p| p.chars().count())
+        .sum()
+}
+
 pub fn document_prompt(piece: &str) -> String {
     format!("title: none | text: {piece}")
 }
@@ -117,6 +127,13 @@ mod tests {
         assert_eq!(cut.len(), 3);
         assert!(cut.iter().all(|p| p.chars().count() <= PIECE_CHARS + 2));
         assert_eq!(pieces(&"x".repeat(PIECE_CHARS * 200)).len(), MAX_PIECES);
+    }
+
+    #[test]
+    fn a_piece_starts_where_the_ones_before_it_end() {
+        let text = format!("{}. {}", "a".repeat(900), "b".repeat(900));
+        assert_eq!(piece_start(&text, 0), 0);
+        assert_eq!(piece_start(&text, 1), 902);
     }
 
     #[test]

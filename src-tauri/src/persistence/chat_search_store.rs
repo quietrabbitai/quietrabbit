@@ -3,6 +3,8 @@
 //! Every query also names the Persona and takes listed (not archived) chats
 //! only.
 
+use std::collections::HashMap;
+
 use sqlx::{Connection, Row, SqliteConnection};
 
 use crate::persistence::chat_store::ChatRecord;
@@ -182,6 +184,93 @@ pub async fn clear_vectors(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
         .execute(conn)
         .await?;
     Ok(())
+}
+
+/// A message and how alike its closest piece is to the query.
+#[derive(Debug, Clone)]
+pub struct Alike {
+    pub found: FoundMessage,
+    /// Which piece was closest.
+    pub piece: usize,
+}
+
+/// The `limit` messages closest to `query` (a vector at length 1), closest
+/// first. There is no cut-off: the measurement found none that separates a
+/// right answer from a wrong one.
+pub async fn search_meaning(
+    conn: &mut SqliteConnection,
+    persona_id: &str,
+    mark: &str,
+    query: &[f32],
+    limit: usize,
+) -> Result<Vec<Alike>, sqlx::Error> {
+    let sql = format!(
+        "SELECT v.message_id, v.piece, v.vector
+         FROM message_vectors v
+         JOIN messages m ON m.id = v.message_id
+         JOIN chats c ON c.context_key = m.context_key
+         WHERE {SEARCHABLE} AND v.mark = ?"
+    );
+    let rows: Vec<(String, i64, Vec<u8>)> = sqlx::query_as(&sql)
+        .bind(persona_id)
+        .bind(mark)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut best: HashMap<String, (f32, usize)> = HashMap::new();
+    for (message_id, piece, vector) in rows {
+        let Some(likeness) = crate::chat_search::meaning::likeness(&vector, query) else {
+            continue;
+        };
+        let at = best.entry(message_id).or_insert((f32::MIN, 0));
+        if likeness > at.0 {
+            *at = (likeness, usize::try_from(piece).unwrap_or(0));
+        }
+    }
+    let mut ranked: Vec<(String, (f32, usize))> = best.into_iter().collect();
+    ranked.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(limit);
+
+    let one = format!(
+        "SELECT {HIT_COLUMNS}
+         FROM messages m JOIN chats c ON c.context_key = m.context_key
+         WHERE m.id = ? AND {SEARCHABLE}"
+    );
+    let mut out = Vec::with_capacity(ranked.len());
+    for (message_id, (_, piece)) in ranked {
+        let row = sqlx::query(&one)
+            .bind(&message_id)
+            .bind(persona_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if let Some(row) = row {
+            out.push(Alike {
+                found: row_to_found(&row)?,
+                piece,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// (messages with vectors of `mark`, messages that should have them).
+pub async fn progress(
+    conn: &mut SqliteConnection,
+    persona_id: &str,
+    mark: &str,
+) -> Result<(u32, u32), sqlx::Error> {
+    let sql = format!(
+        "SELECT COUNT(CASE WHEN EXISTS (SELECT 1 FROM message_vectors v
+                                       WHERE v.message_id = m.id AND v.mark = ?)
+                           THEN 1 END),
+                COUNT(*)
+         FROM messages m JOIN chats c ON c.context_key = m.context_key
+         WHERE {SEARCHABLE}"
+    );
+    sqlx::query_as(&sql)
+        .bind(mark)
+        .bind(persona_id)
+        .fetch_one(conn)
+        .await
 }
 
 #[cfg(test)]

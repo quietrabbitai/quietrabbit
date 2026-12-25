@@ -6,6 +6,8 @@
 
 pub mod indexer;
 pub mod meaning;
+#[cfg(test)]
+mod quality;
 pub mod words;
 
 /// The most characters of a query that are searched for.
@@ -13,7 +15,7 @@ pub const MAX_QUERY_CHARS: usize = 500;
 
 /// Characters an excerpt holds, and how many of them stand before the match.
 const EXCERPT_CHARS: usize = 180;
-const EXCERPT_LEAD: usize = 50;
+pub const EXCERPT_LEAD: usize = 50;
 
 /// A short plain-text piece of `content`: around character `at`, on one line.
 pub fn excerpt_at(content: &str, at: usize) -> String {

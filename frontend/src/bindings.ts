@@ -1000,6 +1000,8 @@ export const commands = {
 	archiveChat: (personaId: string, chatId: string) => typedError<null, string>(__TAURI_INVOKE("archive_chat", { personaId, chatId })),
 	/**  Messages of this Persona's chats that hold the words typed. */
 	searchChatWords: (personaId: string, query: string) => typedError<ChatWordResults, string>(__TAURI_INVOKE("search_chat_words", { personaId, query })),
+	/**  Messages of this Persona's chats that may mean what was typed. */
+	searchChatMeaning: (personaId: string, query: string) => typedError<ChatMeaningResults, string>(__TAURI_INVOKE("search_chat_meaning", { personaId, query })),
 	chatSearchModelStatus: () => typedError<SearchModelStatus, string>(__TAURI_INVOKE("chat_search_model_status")),
 	/**  "Not now": this account is not offered the download again. */
 	hideChatSearchOffer: () => typedError<null, string>(__TAURI_INVOKE("hide_chat_search_offer")),
@@ -1471,6 +1473,14 @@ export type ChatInfo = {
 	/**  The provider and model an API Chat is bound to; None for a QR chat. */
 	provider_id: string | null,
 	model_id: string | null,
+};
+
+export type ChatMeaningResults = {
+	state: MeaningState,
+	hits: ChatSearchHit[],
+	/**  Messages that have vectors, of those that should. */
+	ready: number,
+	total: number,
 };
 
 export type ChatSearchHit = {
@@ -2555,6 +2565,13 @@ export type LocalModelSummary = {
 	cloud_chat_visible: boolean,
 	hardware_requirement: string | null,
 };
+
+/**  Whether a search by meaning could be made. */
+export type MeaningState = "ok" | 
+/**  The search model is not installed. The screen offers it. */
+"no_model" | 
+/**  The local AI did not answer. */
+"unavailable";
 
 export type MemberStatusView = "invited" | "active" | "removed";
 

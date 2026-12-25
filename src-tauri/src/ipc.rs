@@ -200,6 +200,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::chats::list_chats,
         commands::chats::archive_chat,
         commands::chat_search::search_chat_words,
+        commands::chat_search::search_chat_meaning,
         commands::chat_search::chat_search_model_status,
         commands::chat_search::hide_chat_search_offer,
         commands::model_install::download_chat_search_model,

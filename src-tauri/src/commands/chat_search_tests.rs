@@ -336,3 +336,75 @@ async fn not_now_is_remembered_for_the_account_that_said_it() {
         .unwrap();
     assert_eq!(other.0, 0);
 }
+
+fn embedding(values: &[f32]) -> Canned {
+    let mut vector = vec![0.0f32; meaning::DIMS];
+    vector[..values.len()].copy_from_slice(values);
+    Canned::json(
+        200,
+        &serde_json::json!({ "embeddings": [vector] }).to_string(),
+    )
+}
+
+async fn give_vector(persona: &str, id: &str, text: &str, values: &[f32]) {
+    let mut vector = vec![0.0f32; meaning::DIMS];
+    vector[..values.len()].copy_from_slice(values);
+    let mut conn = message_store::open_messages_db(USER, persona, &key())
+        .await
+        .unwrap();
+    chat_search_store::save_vectors(
+        &mut conn,
+        id,
+        text,
+        &meaning::mark(),
+        &[meaning::to_blob(&vector)],
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn search_by_meaning_ranks_within_its_persona_and_says_how_far_it_got() {
+    let env = env().await;
+    env.app.manage(OllamaClient::new());
+    let near = say(MINE, "chat-1", "user", "near").await;
+    let far = say(MINE, "chat-1", "assistant", "far").await;
+    say(MINE, "chat-1", "user", "not ready yet").await;
+    let other = say(OTHER, "chat-2", "user", "other").await;
+    give_vector(MINE, &near, "near", &[1.0, 0.1]).await;
+    give_vector(MINE, &far, "far", &[0.0, 1.0]).await;
+    give_vector(OTHER, &other, "other", &[1.0, 0.0]).await;
+
+    let ask = |persona: &str| {
+        search_chat_meaning(
+            persona.to_owned(),
+            "anything".to_owned(),
+            env.app.state(),
+            env.app.state(),
+            env.app.state(),
+        )
+    };
+    let pin = crate::providers::curated_models::pinned_digest(SEARCH_MODEL_TAG).unwrap();
+    {
+        let sidecar = Sidecar::answering(vec![tags(pin), embedding(&[1.0, 0.0])]);
+        let got = ask(MINE).await.unwrap();
+        assert_eq!(got.state, MeaningState::Ok);
+        let ids: Vec<&str> = got.hits.iter().map(|h| h.message_id.as_str()).collect();
+        assert_eq!(ids, [near.as_str(), far.as_str()]);
+        assert_eq!((got.ready, got.total), (2, 3));
+        assert_eq!(
+            sidecar.server.captured()[1].json()["input"][0],
+            "task: search result | query: anything"
+        );
+    }
+    {
+        let _sidecar = Sidecar::answering(vec![Canned::json(200, r#"{"models":[]}"#)]);
+        assert_eq!(ask(MINE).await.unwrap().state, MeaningState::NoModel);
+    }
+    {
+        let _sidecar = Sidecar::answering(vec![tags(pin), Canned::json(500, "no")]);
+        assert_eq!(ask(MINE).await.unwrap().state, MeaningState::Unavailable);
+    }
+    assert_eq!(ask(THEIRS).await.unwrap_err(), "persona_not_found");
+}

@@ -5,7 +5,14 @@
 
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { commands, type ChatInfo, type ChatSearchHit, type ChatWordResults } from '../bindings'
+import {
+  commands,
+  type ChatInfo,
+  type ChatMeaningResults,
+  type ChatSearchHit,
+  type ChatWordResults,
+} from '../bindings'
+import { meaningView } from './meaningView'
 import { latestReads } from '../lib/reads'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { ChatSearchDownload } from './ChatSearchDownload'
@@ -55,6 +62,7 @@ function ChatSearchResults({
 }) {
   const { t } = useTranslation()
   const [found, setFound] = useState<ChatWordResults | null>(null)
+  const [meaning, setMeaning] = useState<ChatMeaningResults | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [reads] = useState(latestReads)
 
@@ -65,6 +73,12 @@ function ChatSearchResults({
         if (read.stale) return
         if (result.status === 'ok') setFound(result.data)
         else setError(result.error)
+      })
+      // Asked beside the words and shown when it arrives: it takes longer.
+      commands.searchChatMeaning(personaId, query).then((result) => {
+        if (read.stale) return
+        if (result.status === 'ok') setMeaning(result.data)
+        else setMeaning({ state: 'unavailable', hits: [], ready: 0, total: 0 })
       })
     }, DEBOUNCE_MS)
     return () => {
@@ -83,10 +97,25 @@ function ChatSearchResults({
     )
   }
   if (found === null) return null
-  if (found.hits.length === 0) {
-    return <p className="chat-search__none">{t('navShell.chatSearch.noWords')}</p>
-  }
-  return <HitGroup title={t('navShell.chatSearch.wordsTitle')} hits={found.hits} onOpen={onOpen} />
+  const view = meaningView(found.hits, meaning)
+  return (
+    <>
+      {view.noWords && <p className="chat-search__none">{t('navShell.chatSearch.noWords')}</p>}
+      {view.nothing && <p className="chat-search__none">{t('navShell.chatSearch.nothing')}</p>}
+      {found.hits.length > 0 && (
+        <HitGroup title={t('navShell.chatSearch.wordsTitle')} hits={found.hits} onOpen={onOpen} />
+      )}
+      {view.hits.length > 0 && (
+        <HitGroup title={t('navShell.chatSearch.meaningTitle')} hits={view.hits} onOpen={onOpen} />
+      )}
+      {view.preparing && (
+        <p className="chat-search__none">{t('navShell.chatSearch.preparing', view.preparing)}</p>
+      )}
+      {view.unavailable && (
+        <p className="chat-search__none">{t('navShell.chatSearch.unavailable')}</p>
+      )}
+    </>
+  )
 }
 
 function HitGroup({
