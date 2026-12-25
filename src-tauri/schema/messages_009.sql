@@ -9,7 +9,10 @@
 -- renumber. Nothing may VACUUM messages.db (persistence/chat_search_store.rs
 -- has the scan test).
 --
--- Numbered 9: items.id=908 holds 8.
+-- Numbered 9: 8 is unused and stays so (items.id=908 takes 11). The gap is
+-- safe because the runner applies every version above the highest one a
+-- database has, so it needs rising numbers, not unbroken ones. Never add 8
+-- later: a database already at 9 or above would skip it.
 --
 -- SCHEMA AUTHORING RULE (migrations.rs): no semicolons inside string literals
 -- -- parse_statements() is not a general-purpose SQL parser.
