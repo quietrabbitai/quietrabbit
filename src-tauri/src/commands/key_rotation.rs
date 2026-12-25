@@ -589,6 +589,19 @@ async fn authorise_session_change(
     Ok((resident, user.display_name))
 }
 
+/// The resident account's password, checked and counted as above, for an act
+/// that changes no key: saving a document that holds high-risk details
+/// (items.id=1051, decisions.id=1012 point 6).
+pub(crate) async fn confirm_account_password(
+    key_registry: &KeyRegistry,
+    pool: &sqlx::SqlitePool,
+    password: &str,
+) -> Result<(), KeyRotationError> {
+    authorise_session_change(key_registry, pool, password)
+        .await
+        .map(drop)
+}
+
 fn env_for<'a>(
     pool: &'a sqlx::SqlitePool,
     user_id: &'a str,

@@ -39,6 +39,10 @@ Library screen after Chat History (HistoryScreen.tsx). Placeholder copy under na
   recordedWrite), so a clipboard write that then fails is OVER-reported. The row is tier 1 and is read only
   because it is named in conductor::clipboard_copy::USER_TOOK_OUT_EVENTS. Tag Copied, group "Copied text"
   (COPY_GROUP_ID, both sides), counted as neither a send nor a run, hidden under a provider filter.
+- SAVED FILES (items.id=1051). Every Export to Word writes one word_export row BEFORE the file is, with
+  the file's name (exported_file_name, personal_018.sql; no folder, no content). Same list as copies, tag
+  Saved, group "Saved files" (EXPORT_GROUP_ID): not a send, not a run, hidden under a provider filter. A
+  write that then fails is OVER-reported. See library-export.md.
 - WEB SEARCH (items.id=939). websearch_opened and websearch_opened_private are Sent rows counted by
   themselves (not through actions), count as reviewed and take the provider filter; websearch_cancelled is a
   Choice. Provider id duckduckgo has no providers row: Lookups.provider names it.

@@ -128,6 +128,8 @@ pub struct DisclosureDetailRow {
     pub withheld: Vec<String>,
     /// The approved text of a web search; None on every other row.
     pub search_query: Option<String>,
+    /// items.id=1051: the name of a saved file (no folder).
+    pub file_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,7 +351,8 @@ pub async fn disclosure_details(
                          ELSE '[]' END AS abstracted_names,
                     CASE WHEN json_valid(fields_withheld) THEN fields_withheld ELSE '[]' END
                         AS withheld_names,
-                    search_query
+                    search_query,
+                    exported_file_name
              FROM disclosure_log
              WHERE (routing_tier > 1 OR {took_out})
                AND focus_run_id IN ({marks})
@@ -375,6 +378,7 @@ pub async fn disclosure_details(
                 // items.id=939: the named exception to "names only": the text of
                 // a web search the user approved (decisions.id=1007 (b)).
                 search_query: r.try_get("search_query")?,
+                file_name: r.try_get("exported_file_name")?,
             });
         }
     }
@@ -521,6 +525,7 @@ mod tests {
             include_str!("../../schema/personal_008.sql"),
             include_str!("../../schema/personal_010.sql"),
             include_str!("../../schema/personal_015.sql"),
+            include_str!("../../schema/personal_018.sql"),
         ])
         .await
     }
