@@ -181,7 +181,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         version: 9,
         sql: include_str!("../../schema/keys_009.sql"),
     },
-    // 10 is items.id=1038 part 2's.
+    SchemaFile {
+        prefix: "keys",
+        version: 10,
+        sql: include_str!("../../schema/keys_010.sql"),
+    },
     SchemaFile {
         prefix: "keys",
         version: 11,
@@ -221,6 +225,16 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         prefix: "messages",
         version: 7,
         sql: include_str!("../../schema/messages_007.sql"),
+    },
+    SchemaFile {
+        prefix: "messages",
+        version: 9,
+        sql: include_str!("../../schema/messages_009.sql"),
+    },
+    SchemaFile {
+        prefix: "messages",
+        version: 10,
+        sql: include_str!("../../schema/messages_010.sql"),
     },
     SchemaFile {
         prefix: "outputs",
@@ -711,6 +725,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         prefix: "shared",
         version: 57,
         sql: include_str!("../../schema/shared_057.sql"),
+    },
+    SchemaFile {
+        prefix: "shared",
+        version: 58,
+        sql: include_str!("../../schema/shared_058.sql"),
     },
     SchemaFile {
         prefix: "tier3_cookies",
@@ -3055,15 +3074,15 @@ mod tests {
             .await
             .expect("shared migration chain must apply cleanly on a fresh db");
         assert_eq!(
-            applied, 57,
-            "expected all fifty-seven shared schema versions to apply"
+            applied, 58,
+            "expected all fifty-eight shared schema versions to apply"
         );
 
         let version: (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_version")
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 57);
+        assert_eq!(version.0, 58);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3659,8 +3678,8 @@ mod tests {
             .expect("drift-healing run must succeed");
 
         assert_eq!(
-            applied, 56,
-            "shared v2 through v57 should count as newly applied from a stale v1 database"
+            applied, 57,
+            "shared v2 through v58 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -4661,12 +4680,10 @@ mod tests {
         // import aliases).
         // items.id=1061: keys_008.sql added an eighth (user-added library models
         // and model speed). items.id=637: keys_009.sql added a ninth (confirmed
-        // recovery phrases). items.id=731: keys_011.sql (consent per model).
-        // items.id=1038 part 2 holds 10, so the count is read from the manifest.
-        assert_eq!(
-            result.expect("migration must apply cleanly"),
-            get_migration_steps("keys").len() as u32
-        );
+        // recovery phrases). items.id=1038: keys_010.sql added a tenth (sharing
+        // identity, checked codes, share keys). items.id=731: keys_011.sql an
+        // eleventh (consent per model).
+        assert_eq!(result.expect("migration must apply cleanly"), 11);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -5077,7 +5094,7 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=57).collect::<Vec<i64>>());
+        assert_eq!(versions, (1..=58).collect::<Vec<i64>>());
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)
@@ -5136,7 +5153,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Counted from the manifest: the version numbers have a gap.
+        // Counted from the manifest, so a gap in the numbers does not matter.
         let above_five = get_migration_steps("keys")
             .iter()
             .filter(|step| step.version > 5)
@@ -8039,7 +8056,7 @@ mod tests {
                 "keys",
                 Some(TEST_KEY_HEX),
                 None,
-                &keys_steps_up_to(9),
+                &keys_steps_up_to(confirmations_version()),
             )
             .await
             .unwrap();

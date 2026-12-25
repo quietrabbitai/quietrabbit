@@ -126,6 +126,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [persona-share](.claude/rules/persona-share.md) — Persona shares: synced against view-only, the share folder, pause and resume, what is still open
 - [local-reply-stream](.claude/rules/local-reply-stream.md) — Local chat replies shown as written: eligibility, events, Stop, the row, times
 - [high-risk-details](.claude/rules/high-risk-details.md) — Check for card, ID, bank and secret details: rules, routes, pass marks (no caller yet)
+- [chat-search](.claude/rules/chat-search.md) — Search of past chats: word index, search model, vectors, indexer stop rules, fixed quality set
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

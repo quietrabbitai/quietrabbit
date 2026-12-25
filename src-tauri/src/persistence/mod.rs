@@ -3,6 +3,7 @@
 pub mod case_store;
 pub mod chat_binding_store;
 pub mod chat_clear;
+pub mod chat_search_store;
 pub mod chat_store;
 pub mod cloud_chat_cookie_store;
 pub mod consent_audit_store;
@@ -29,6 +30,7 @@ pub mod group_member_store;
 pub mod group_store;
 pub mod handles;
 pub mod handoff_draft_store;
+pub mod identity_store;
 pub mod ingest_blob;
 pub mod ingest_leftover_sweep;
 pub mod ingested_document_store;

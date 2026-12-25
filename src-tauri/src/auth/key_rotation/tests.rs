@@ -572,6 +572,72 @@ async fn restore_rotates_exactly_like_a_password_change() {
     assert_completed(&fx, &outcome.new_dek).await;
 }
 
+// -- the sharing identity (items.id=1038, decisions.id=1015) ----------------
+
+async fn identity_of(fx: &Fixture, dek: &[u8; 32]) -> [u8; 32] {
+    crate::auth::persona_identity::ensure_identity(&fx.pool, USER, &key_hex(dek))
+        .await
+        .unwrap()
+        .public_key()
+}
+
+async fn identity_survives(fx: &Fixture, before: [u8; 32], new_dek: &[u8; 32]) {
+    assert_eq!(identity_of(fx, new_dek).await, before);
+}
+
+#[tokio::test]
+async fn the_sharing_identity_survives_a_password_change() {
+    let fx = Fixture::new().await;
+    let before = identity_of(&fx, &fx.dek).await;
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    epoch_guard::set_resident(USER, 2);
+    identity_survives(&fx, before, &outcome.new_dek).await;
+}
+
+#[tokio::test]
+async fn the_sharing_identity_survives_a_new_recovery_phrase() {
+    let fx = Fixture::new().await;
+    let before = identity_of(&fx, &fx.dek).await;
+    let outcome = fx
+        .rotate(RotationRequest::NewPhrase {
+            password: Zeroizing::new(PASSWORD.to_vec()),
+            recovery_entropy: data_key::generate_recovery_entropy().unwrap(),
+        })
+        .await
+        .unwrap();
+    epoch_guard::set_resident(USER, 2);
+    identity_survives(&fx, before, &outcome.new_dek).await;
+}
+
+#[tokio::test]
+async fn the_sharing_identity_survives_a_restore_by_phrase() {
+    let fx = Fixture::new().await;
+    let before = identity_of(&fx, &fx.dek).await;
+    let state = fx.wrapper().await;
+    let (secret, _) = data_key::derive_recovery_keypair(&fx.recovery_entropy, USER);
+    let recovered = data_key::unseal_dek_with_recovery_key(
+        &secret,
+        &state.wrapper.recovery_seal,
+        USER,
+        1,
+        state.wrapper.format_version,
+    )
+    .unwrap();
+    let outcome = run_rotation(
+        &fx.env(),
+        &recovered,
+        1,
+        RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
+        },
+    )
+    .await
+    .unwrap();
+    epoch_guard::set_resident(USER, 2);
+    identity_survives(&fx, before, &outcome.new_dek).await;
+}
+
 #[tokio::test]
 async fn a_forged_recovered_key_cannot_start_a_restore() {
     let fx = Fixture::new().await;

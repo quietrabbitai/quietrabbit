@@ -1613,6 +1613,8 @@ mod tests {
         ("model_install::enable_local_model", SESSION_CHECK_ONLY),
         ("model_install::disable_local_model", SESSION_CHECK_ONLY),
         ("model_install::delete_local_model", SESSION_CHECK_ONLY),
+        ("model_install::download_chat_search_model", SESSION_CHECK_ONLY),
+        ("chat_search::open_chat_search_terms", SESSION_CHECK_ONLY),
     ];
 
     /// Non-test source files that spawn work and take no lease, each with why.
@@ -1688,6 +1690,10 @@ mod tests {
         (
             "nightly_batch_sweep",
             "nightly_batch::run_periodic_sweep is shared.db only; nightly_quality::run_tick (items.id=593) takes a Sweep lease for each account-store read and each write, none held across a judge call",
+        ),
+        (
+            "chat_search_index",
+            "chat_search::indexer takes a Sweep lease per batch and reads the key fresh (items.id=1098)",
         ),
     ];
 
@@ -1850,6 +1856,10 @@ mod tests {
     /// Spawn sites that sit in a function with no lease in sight, each with why
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
+        (
+            "commands/chat_search.rs::open_chat_search_terms",
+            "hands a fixed address to the browser launcher; touches no database",
+        ),
         (
             "persistence/untrusted_folder_io.rs::blocking",
             "items.id=1038: file work on the user's chosen share folder, awaited by its caller. \

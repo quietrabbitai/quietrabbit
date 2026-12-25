@@ -185,6 +185,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 23 -- History screen's Group row (items.id=404)
         commands::group::list_persona_group_ids,
         // Group 19 -- Persona share folder sync (items.id=303, decisions.id=722)
+        commands::persona_identity::get_my_sharing_code,
+        commands::persona_identity::get_contact_code_state,
+        commands::persona_identity::enter_contact_code,
         commands::persona_sync::set_persona_share_sync_folder,
         commands::persona_sync::get_persona_share_sync_folder,
         // Group 20 -- VIEW-ONLY persona share folder sync (items.id=304,
@@ -201,6 +204,13 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // creation is now lazy inside commands::messages::send_message)
         commands::chats::list_chats,
         commands::chats::archive_chat,
+        commands::chat_search::search_chat_words,
+        commands::chat_search::search_chat_meaning,
+        commands::chat_search::chat_search_model_status,
+        commands::chat_search::hide_chat_search_offer,
+        commands::chat_search::open_chat_search_terms,
+        commands::model_install::download_chat_search_model,
+        commands::model_install::remove_chat_search_model,
         // Group 24 -- Local model install/management (items.id=436)
         commands::model_install::list_local_models,
         commands::model_install::install_local_model,

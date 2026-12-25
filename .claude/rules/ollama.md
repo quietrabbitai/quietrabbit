@@ -275,7 +275,9 @@ record is kept apart from the first's (neither is signalled).
 
 ## Model digest pins (items.id=1035, M-6)
 providers/curated_models.rs PINNED_MODEL_DIGESTS holds the manifest digest (sha256 of the manifest,
-what /api/tags reports) for each curated model and the OCR model. Changing a model means changing its
+what /api/tags reports) for each curated model, the OCR model and the search model (items.id=1098:
+SEARCH_MODEL_TAG, embeddinggemma; not a curated chat model; /api/embed with truncate=false; see
+chat-search.md). Changing a model means changing its
 line, reviewed like code. The digest is checked after a pull and before every generate and chat call,
 and any difference or unreadable list refuses the call. A pulled copy is deleted only on a real
 mismatch (ollama_client verify_pulled_model); if the list cannot be read the install fails, the copy
