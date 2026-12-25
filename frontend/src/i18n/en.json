@@ -999,7 +999,7 @@
       "document_unavailable": "Couldn't save the document label. Try again in a moment.",
       "source_not_found": "That document is not in your Library.",
       "too_many_sources": "Choose up to five documents.",
-      "source_no_text": "QR can't read any text in that document.",
+      "source_no_text": "Quiet Rabbit can't read any text in that document.",
       "document_started": "This chat already has a document. Start a new chat to choose other sources."
     },
     "raise_error": {
