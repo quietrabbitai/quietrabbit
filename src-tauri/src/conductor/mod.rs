@@ -25,6 +25,8 @@ pub mod fact_check;
 pub mod fact_check_answer;
 pub mod fact_check_apply;
 pub mod fact_check_chat;
+#[cfg(test)]
+mod draft_check_measure;
 pub mod failure;
 pub mod focus_dev;
 pub mod focus_display;

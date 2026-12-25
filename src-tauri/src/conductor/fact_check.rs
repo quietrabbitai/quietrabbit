@@ -144,6 +144,7 @@ const TENS: [&str; 8] = [
 const NOT_NAMES: &[&str] = &[
     "i",
     "sir",
+    "sirs",
     "madam",
     "customer",
     "customers",

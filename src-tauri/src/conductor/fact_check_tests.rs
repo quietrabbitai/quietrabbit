@@ -197,3 +197,9 @@ fn a_value_ends_before_the_punctuation_after_it() {
     assert_eq!(said, ["$45", "3 days", "12"]);
     assert_eq!(missing("None.", &["I paid $1, $2."]), ["$1", "$2"]);
 }
+
+/// Seen in the measurement: a greeting is not a name the user failed to give.
+#[test]
+fn a_plural_greeting_is_not_a_name() {
+    assert!(check("Dear Sirs,\n\nPlease repair it.", &["Please repair it."]).is_empty());
+}
