@@ -171,7 +171,6 @@ export type LoginProblem =
   | 'invalidCredentials'
   | 'legacyAccount'
   /** items.id=1083: an account file could not be opened (auth::account_files). */
-  | 'fileDamagedUsePhrase'
   | 'fileDamaged'
   | 'fileBusy'
   | 'diskFull'
@@ -191,7 +190,6 @@ const LOGIN_STRINGS: Record<string, LoginProblem> = {
   attempt_not_saved: 'notSaved',
   attempt_busy: 'busy',
   'invalid credentials': 'invalidCredentials',
-  account_file_damaged_use_phrase: 'fileDamagedUsePhrase',
   account_file_damaged: 'fileDamaged',
   account_file_busy: 'fileBusy',
   disk_full: 'diskFull',
@@ -231,7 +229,6 @@ export function loginErrorSuffix(problem: LoginProblem): string | null {
       return 'invalidCredentials'
     case 'legacyAccount':
       return 'legacyAccount'
-    case 'fileDamagedUsePhrase':
     case 'fileDamaged':
     case 'fileBusy':
     case 'diskFull':
@@ -254,7 +251,6 @@ export function allLoginErrorSuffixes(): string[] {
     'busy',
     'invalidCredentials',
     'legacyAccount',
-    'fileDamagedUsePhrase',
     'fileDamaged',
     'fileBusy',
     'diskFull',

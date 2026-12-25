@@ -85,6 +85,19 @@ impl Account {
         do_login(&self.app, "Alice", password).await
     }
 
+    /// A Persona's facts file, which also opens under this account's key.
+    pub(super) async fn add_persona_facts_file(&self, persona_id: &str) {
+        crate::auth::epoch_guard::set_resident(&self.user_id, self.epoch);
+        crate::persistence::migrations::migrate_personal_db(
+            &self.user_id,
+            persona_id,
+            &key_hex(&self.dek),
+        )
+        .await
+        .unwrap();
+        crate::auth::epoch_guard::clear_resident_for(&self.user_id);
+    }
+
     /// Run one statement against the keys database, then close it.
     pub(super) async fn keys_sql(&self, sql: &[&str]) {
         let mut conn = crate::providers::utils::connect_options_encrypted(
@@ -146,43 +159,125 @@ pub(super) async fn break_structure(account: &Account) {
     rewrite(&account.keys(), |_| {});
 }
 
+/// The files set aside beside `db`, sidecars left out.
+pub(super) fn set_aside_of(db: &Path) -> Vec<PathBuf> {
+    let prefix = format!("{}.damaged-e", db.file_name().unwrap().to_string_lossy());
+    let mut found: Vec<PathBuf> = std::fs::read_dir(db.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            name.starts_with(&prefix) && !name.ends_with("-wal") && !name.ends_with("-shm")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Signed in, the damaged file kept byte for byte, a sound new one in its place.
+async fn assert_recovered(account: &Account, db: &Path, purpose: DbPurpose, damaged: &[u8]) {
+    account.sign_in(PASSWORD).await.unwrap();
+    assert!(account.app.state::<KeyRegistry>().is_occupied().await);
+    let aside = set_aside_of(db);
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(std::fs::read(&aside[0]).unwrap(), damaged, "kept as it was");
+    let health = crate::auth::key_rotation_io::assess_db(db, &account.db_key(purpose)).await;
+    assert_eq!(
+        health.unwrap(),
+        crate::auth::key_rotation_io::DbHealth::Sound
+    );
+}
+
 #[tokio::test]
-async fn a_damaged_keys_file_points_to_the_phrase_and_shows_no_database_text() {
+async fn a_damaged_keys_file_is_set_aside_and_sign_in_works() {
     for damage in [break_first_page, break_salt] {
         let account = Account::new().await;
         let damaged = damage(&account.keys());
-        let answer = account.sign_in(PASSWORD).await.unwrap_err();
-        assert_eq!(answer, "account_file_damaged_use_phrase");
-        assert_eq!(std::fs::read(account.keys()).unwrap(), damaged, "untouched");
-        assert!(!account.app.state::<KeyRegistry>().is_occupied().await);
+        assert_recovered(
+            &account,
+            &account.keys(),
+            DbPurpose::IntegrationKeys,
+            &damaged,
+        )
+        .await;
     }
 }
 
 #[tokio::test]
-async fn a_damaged_cookies_file_points_to_the_phrase() {
+async fn a_cut_short_keys_file_is_set_aside() {
     let account = Account::new().await;
-    break_first_page(&account.cookies());
-    let answer = account.sign_in(PASSWORD).await.unwrap_err();
-    assert_eq!(answer, "account_file_damaged_use_phrase");
+    let damaged = rewrite(&account.keys(), |bytes| {
+        bytes.truncate(bytes.len() / 2 + 100)
+    });
+    assert_recovered(
+        &account,
+        &account.keys(),
+        DbPurpose::IntegrationKeys,
+        &damaged,
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn with_no_file_left_to_prove_the_key_no_phrase_is_promised() {
+async fn a_damaged_cookies_file_is_set_aside_and_sign_in_works() {
     let account = Account::new().await;
+    let damaged = break_first_page(&account.cookies());
+    assert_recovered(
+        &account,
+        &account.cookies(),
+        DbPurpose::CloudCookies,
+        &damaged,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn both_account_files_damaged_and_a_persona_file_sound_recovers_both() {
+    let account = Account::new().await;
+    account.add_persona_facts_file("p-proof").await;
     break_first_page(&account.keys());
     break_first_page(&account.cookies());
+    account.sign_in(PASSWORD).await.unwrap();
+    assert_eq!(set_aside_of(&account.keys()).len(), 1);
+    assert_eq!(set_aside_of(&account.cookies()).len(), 1);
+}
+
+#[tokio::test]
+async fn with_no_file_left_to_prove_the_key_nothing_is_moved() {
+    let account = Account::new().await;
+    let keys = break_first_page(&account.keys());
+    let cookies = break_first_page(&account.cookies());
     // Any Persona file would also open under this account's key.
     let _ = std::fs::remove_dir_all(account.dir().join("personas"));
     let answer = account.sign_in(PASSWORD).await.unwrap_err();
     assert_eq!(answer, "account_file_damaged");
+    assert_eq!(std::fs::read(account.keys()).unwrap(), keys);
+    assert_eq!(std::fs::read(account.cookies()).unwrap(), cookies);
+    assert!(set_aside_of(&account.keys()).is_empty());
 }
 
 #[tokio::test]
-async fn a_structure_failure_promises_no_phrase() {
+async fn a_keys_file_that_fails_its_structure_check_is_rebuilt() {
     let account = Account::new().await;
     break_structure(&account).await;
-    let answer = account.sign_in(PASSWORD).await.unwrap_err();
-    assert_eq!(answer, "account_file_damaged");
+    account.sign_in(PASSWORD).await.unwrap();
+    let aside = set_aside_of(&account.keys());
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    // Not byte for byte: the migration that failed its check had replayed
+    // version 1 first. The bad row is still in the kept file.
+    let mut kept = crate::providers::utils::connect_options_encrypted(
+        &aside[0],
+        &account.db_key(DbPurpose::IntegrationKeys),
+    )
+    .unwrap()
+    .connect()
+    .await
+    .unwrap();
+    let bad: i64 = sqlx::query_scalar("SELECT count(*) FROM provider_limits WHERE id = 'bad'")
+        .fetch_one(&mut kept)
+        .await
+        .unwrap();
+    assert_eq!(bad, 1);
 }
 
 #[tokio::test]
@@ -192,6 +287,7 @@ async fn a_wrong_password_on_a_damaged_file_is_only_a_wrong_password() {
     let answer = account.sign_in("wrong-password").await.unwrap_err();
     assert_eq!(answer, "invalid credentials");
     assert_eq!(std::fs::read(account.keys()).unwrap(), damaged);
+    assert!(set_aside_of(&account.keys()).is_empty());
 }
 
 #[tokio::test]
@@ -210,5 +306,6 @@ async fn a_busy_keys_file_is_not_called_damaged() {
     }
     let answer = account.sign_in(PASSWORD).await.unwrap_err();
     assert_eq!(answer, "account_file_busy");
+    assert!(set_aside_of(&account.keys()).is_empty());
     other.close().await.unwrap();
 }

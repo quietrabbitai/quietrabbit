@@ -600,10 +600,9 @@ pub async fn login(
                 // items.id=630: register the epoch BEFORE any database is
                 // opened, so its subkey is derived for the right epoch.
                 epoch_guard::set_resident(&user.id, wrapper.key_epoch);
-                if let Err((file, e)) = establish_account_dbs(&user.id, &dek).await {
-                    let answer =
-                        account_files::sign_in_answer(&user.id, &dek, wrapper.key_epoch, file, &e)
-                            .await;
+                if let Err(answer) =
+                    establish_or_recover_account_dbs(&user.id, &dek, wrapper.key_epoch).await
+                {
                     epoch_guard::clear_resident_for(&user.id);
                     return Err(answer);
                 }
@@ -854,6 +853,31 @@ async fn discard_half_built_account(user_id: &str) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => log::warn!("bootstrap cleanup: could not remove {dir:?}: {e}"),
+    }
+}
+
+/// establish_account_dbs at sign-in: a damaged one of the two is set aside and
+/// made again (items.id=1083), so that it never keeps the person out.
+async fn establish_or_recover_account_dbs(
+    user_id: &str,
+    dek: &[u8; kdf::MASTER_KEY_LEN],
+    key_epoch: u64,
+) -> Result<(), String> {
+    let _one = account_files::ONE_AT_A_TIME.lock().await;
+    // Each file is dealt with once; a settled sidecar may cost one more turn.
+    let mut tried = Vec::new();
+    loop {
+        let Err((file, e)) = establish_account_dbs(user_id, dek).await else {
+            return Ok(());
+        };
+        if tried.iter().filter(|f| **f == file).count() > 1 {
+            return Err(account_files::SIGN_IN_UNREADABLE.to_owned());
+        }
+        tried.push(file);
+        match account_files::recover(user_id, dek, key_epoch, file, &e).await {
+            account_files::Recovery::TryAgain => {}
+            account_files::Recovery::Refused(answer) => return Err(answer),
+        }
     }
 }
 

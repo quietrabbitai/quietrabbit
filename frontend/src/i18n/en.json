@@ -56,7 +56,6 @@
       "legacyAccount": "This account was created before the data-key format and can't be opened.",
       "rolledBack": "Nothing was changed. Your old password still works.",
       "resumeFailed": "The unfinished change couldn't be completed right now, and nothing is lost. Try again, use your recovery phrase, or restart Quiet Rabbit if it keeps failing.",
-      "fileDamagedUsePhrase": "Quiet Rabbit can't open one of your account files because it is damaged. Nothing has been deleted. Choose “Forgot your password?” and enter your 24-word recovery phrase to get back in. If you don't have it, leave your files where they are.",
       "fileDamaged": "Quiet Rabbit can't open one of your account files because it is damaged. Nothing has been deleted. Leave your files where they are.",
       "fileBusy": "Another program is using your files. Close it, then sign in again.",
       "diskFull": "Your disk is full. Free some space, then sign in again.",

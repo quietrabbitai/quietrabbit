@@ -130,7 +130,6 @@ assert.equal(
 )
 // items.id=1083: an account file that can't be opened.
 for (const [answer, problem] of [
-  ['account_file_damaged_use_phrase', 'fileDamagedUsePhrase'],
   ['account_file_damaged', 'fileDamaged'],
   ['account_file_busy', 'fileBusy'],
   ['disk_full', 'diskFull'],

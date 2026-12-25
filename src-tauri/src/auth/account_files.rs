@@ -14,9 +14,7 @@ use crate::auth::key_rotation_io::{self as io, DbHealth, ItemTarget, OpenProbe, 
 use crate::auth::subkeys::DbPurpose;
 use crate::persistence::migrations::MigrationError;
 
-/// A file is damaged and the recovery phrase gets the person back in.
-pub const SIGN_IN_DAMAGED_USE_PHRASE: &str = "account_file_damaged_use_phrase";
-/// A file is damaged and no way in can be promised.
+/// A file is damaged, and nothing shows that the key is right.
 pub const SIGN_IN_DAMAGED: &str = "account_file_damaged";
 /// Another program holds a file.
 pub const SIGN_IN_BUSY: &str = "account_file_busy";
@@ -156,36 +154,86 @@ pub fn key_of(
     io::db_key_for(&target, dek, user_id, epoch).ok()
 }
 
-/// What `login` answers when `file` could not be opened. A stable code, or the
-/// migration's own plain sentence; never the database's text.
-pub async fn sign_in_answer(
+/// What `recover` did about a file that could not be opened.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// The file was set aside (or a leftover sidecar settled): open it again.
+    TryAgain,
+    /// Sign-in fails with this answer. A stable code, or the migration's own
+    /// plain sentence; never the database's text.
+    Refused(String),
+}
+
+/// Deal with a `file` that could not be opened at sign-in. A damaged one is
+/// renamed `<name>.damaged-e<epoch>` with its sidecars, never deleted, and the
+/// caller then creates a new one. Called only after the password unwrapped
+/// `dek`, under ONE_AT_A_TIME.
+///
+/// PAGES that do not authenticate are damage only when another database of the
+/// account opens under the same key (items.id=1028); that includes a file
+/// locked with an older key, say one copied back from a backup. A file whose
+/// pages all authenticate and whose content fails its check proves the key
+/// itself.
+pub async fn recover(
     user_id: &str,
     dek: &[u8; kdf::MASTER_KEY_LEN],
     epoch: u64,
     file: AccountFile,
     e: &MigrationError,
-) -> String {
+) -> Recovery {
     log::warn!("sign-in: {} could not be opened: {e:?}", file.name());
+    let refused = |code: &str| Recovery::Refused(code.to_owned());
     let (Some(path), Some(key)) = (path_of(user_id, file), key_of(user_id, dek, epoch, file))
     else {
-        return SIGN_IN_UNREADABLE.to_owned();
+        return refused(SIGN_IN_UNREADABLE);
     };
-    match diagnose(&path, &key, e).await {
+    let mut trouble = diagnose(&path, &key, e).await;
+    // A leftover -wal or -journal may be all that stops the file opening
+    // (the rotation's own settle; it acts only on "not a database").
+    if trouble == Trouble::PagesDamaged
+        && io::probe_open(&path, &key).await == OpenProbe::NotADatabase
+    {
+        match io::settle_stale_sidecars(&path, &[&key]).await {
+            Ok(true) => return Recovery::TryAgain,
+            Ok(false) => {}
+            Err(RekeyError::Busy) => trouble = Trouble::Busy,
+            Err(_) => trouble = Trouble::Other,
+        }
+    }
+    match trouble {
         Trouble::PagesDamaged => {
-            if another_database_opens(user_id, dek, epoch, &path).await {
-                SIGN_IN_DAMAGED_USE_PHRASE.to_owned()
-            } else {
-                SIGN_IN_DAMAGED.to_owned()
+            if !another_database_opens(user_id, dek, epoch, &path).await {
+                return refused(SIGN_IN_DAMAGED);
             }
         }
-        // A restore carries such a file as it is (items.id=1028), so the
-        // phrase would not help.
-        Trouble::StructureDamaged => SIGN_IN_DAMAGED.to_owned(),
-        Trouble::Busy => SIGN_IN_BUSY.to_owned(),
-        Trouble::DiskFull => SIGN_IN_DISK_FULL.to_owned(),
-        Trouble::Other => match e {
-            MigrationError::Failed { plain_language, .. } => plain_language.clone(),
-            _ => SIGN_IN_UNREADABLE.to_owned(),
-        },
+        Trouble::StructureDamaged => {}
+        Trouble::Busy => return refused(SIGN_IN_BUSY),
+        Trouble::DiskFull => return refused(SIGN_IN_DISK_FULL),
+        Trouble::Other => {
+            return match e {
+                MigrationError::Failed { plain_language, .. } => {
+                    Recovery::Refused(plain_language.clone())
+                }
+                _ => refused(SIGN_IN_UNREADABLE),
+            }
+        }
+    }
+    match io::set_aside(&path, epoch) {
+        Ok(()) => {
+            log::warn!(
+                "sign-in: {} was damaged and has been set aside",
+                file.name()
+            );
+            Recovery::TryAgain
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::StorageFull => refused(SIGN_IN_DISK_FULL),
+        Err(e) => {
+            log::warn!("sign-in: couldn't set {} aside: {e}", file.name());
+            refused(SIGN_IN_UNREADABLE)
+        }
     }
 }
+
+/// Held while sign-in opens and, if need be, replaces the account files, so
+/// that one attempt never sets aside what another has just made.
+pub static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
