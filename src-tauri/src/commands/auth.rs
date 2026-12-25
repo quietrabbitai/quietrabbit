@@ -931,6 +931,7 @@ pub(crate) async fn finish_login(
     pool: &sqlx::SqlitePool,
     first_run: bool,
 ) -> Result<(), String> {
+    crate::persistence::shared_spare::mark_signed_in(user_id);
     crate::persistence::shared_spare::refresh(pool).await;
 
     // items.id=778: everything below touches the account's data (interrupted-run

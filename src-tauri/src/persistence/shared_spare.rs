@@ -55,10 +55,26 @@ fn account_dirs(root: &Path) -> Vec<PathBuf> {
     entries.flatten().map(|e| e.path()).collect()
 }
 
-/// An account that was signed in at least once: it has its keys file (or what
-/// is left of one) and a `personas` folder. A creation that stopped has no
-/// `personas`, and must not keep a fresh install from creating its account.
+/// Written into an account's folder at each sign-in: the folder is an account.
+const SIGNED_IN: &str = "signed_in";
+
+pub fn mark_signed_in(user_id: &str) {
+    let Ok(dir) = crate::persistence::path_segment::user_dir(user_id) else {
+        return;
+    };
+    if let Err(e) = std::fs::write(dir.join(SIGNED_IN), b"") {
+        log::warn!("shared_spare: couldn't mark an account folder: {e}");
+    }
+}
+
+/// An account that was signed in at least once: it carries the mark, or (from
+/// before the mark) has its keys file, or what is left of one, and a
+/// `personas` folder. A creation that stopped has neither, and must not keep a
+/// fresh install from creating its account.
 fn is_account_folder(dir: &Path) -> bool {
+    if dir.join(SIGNED_IN).is_file() {
+        return true;
+    }
     dir.join("personas").is_dir()
         && std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|e| {

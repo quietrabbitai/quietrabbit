@@ -17,7 +17,7 @@ async fn root_with(name: &str) -> (tempfile::TempDir, sqlx::SqlitePool) {
         crate::providers::utils::quiet_connect_options()
             .filename(main_path(root.path()))
             .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete),
     )
     .await
     .unwrap();
