@@ -19,7 +19,7 @@ import {
 assert.equal(devSimulatedDeviceLibrary(), null)
 delete (globalThis as { localStorage?: unknown }).localStorage
 
-assert.deepEqual([...SIMULATED_MODES], ['empty', 'devices', 'runs_blocked'])
+assert.deepEqual([...SIMULATED_MODES], ['empty', 'devices', 'runs_blocked', 'level_fails'])
 
 const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string }): T => {
   assert.equal(r.status, 'ok', JSON.stringify(r))
@@ -84,6 +84,15 @@ const must = <T>(r: { status: 'ok'; data: T } | { status: 'error'; error: string
   assert.deepEqual(sim.purge(first.handle), { status: 'error', error: 'runs_still_running' })
   assert.deepEqual(sim.purgeAll(), { status: 'error', error: 'runs_still_running' })
   assert.equal(must(sim.list()).length, 3)
+}
+
+// level_fails refuses a level save and keeps the level (items.id=952); a purge works.
+{
+  const sim = new SimulatedDeviceLibrary('level_fails')
+  const first = must(sim.list())[0]
+  assert.equal(sim.setLevel(first.handle, 'private').status, 'error')
+  assert.equal(must(sim.list())[0].privacy_level, first.privacy_level)
+  must(sim.purge(first.handle))
 }
 
 console.log('devSimulatedDeviceLibrary.test.ts: all assertions passed')

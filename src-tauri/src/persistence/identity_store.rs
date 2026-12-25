@@ -1,5 +1,5 @@
 //! items.id=1038 (decisions.id=1015): the sharing identity, checked codes and
-//! share keys in the account's encrypted integration_keys.db (keys_009.sql),
+//! share keys in the account's encrypted integration_keys.db (keys_010.sql),
 //! and the public half in shared.db (shared_057.sql). Rows only: what may be
 //! trusted is decided by auth::persona_identity.
 

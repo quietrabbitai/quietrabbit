@@ -376,7 +376,7 @@ mod tests {
     use tauri::Manager;
 
     use crate::auth::registry::GroupKeyRegistry;
-    use crate::commands::auth::login;
+    use crate::commands::auth::create_or_login;
     use crate::provider_credentials::session::ConnectSessions;
     use crate::test_support::ENV_MUTEX;
 
@@ -461,7 +461,7 @@ mod tests {
             let registry = app.state::<KeyRegistry>();
             let group_key_registry = app.state::<GroupKeyRegistry>();
             let pool = app.state::<sqlx::SqlitePool>();
-            login(
+            create_or_login(
                 "Alice".to_owned(),
                 "correct horse battery staple".to_owned(),
                 registry.clone(),
@@ -571,7 +571,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -625,7 +625,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -691,7 +691,7 @@ mod tests {
         let pool = app.state::<sqlx::SqlitePool>();
         let sessions = ConnectSessions::default();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -746,7 +746,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -823,7 +823,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -898,7 +898,7 @@ mod tests {
         let group_key_registry = app.state::<GroupKeyRegistry>();
         let pool = app.state::<sqlx::SqlitePool>();
 
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),
@@ -969,7 +969,7 @@ mod tests {
         app: &tauri::App<tauri::test::MockRuntime>,
     ) -> (String, tauri::State<'_, KeyRegistry>) {
         let registry = app.state::<KeyRegistry>();
-        login(
+        create_or_login(
             "Alice".to_owned(),
             "correct horse battery staple".to_owned(),
             registry.clone(),

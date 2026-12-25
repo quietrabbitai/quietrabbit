@@ -9,9 +9,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { RunPlanApprovalView } from '../bindings'
 import { privacyChipLabel, privacyLevelColor, privacyLevelGlyphColor, privacyLevelRing } from '../cloudChatAccess/cloudChatAccessConfig'
-import { cardChip, ceilingCheck, planCards, type CardKind, type PlanCard } from './planCards'
+import { cardChip, ceilingCheck, choiceFor, planCards, type CardKind, type PlanCard, type PlanChoice } from './planCards'
 import { planErrorText } from './planErrors'
-import { inputUsd, parseUsd } from './planMoney'
+import { parseUsd } from './planMoney'
 import {
   cardMode,
   cardName,
@@ -41,18 +41,18 @@ export interface StrategyChooserProps {
 export function StrategyChooser({ personaId, contextKey, focusId, autoLocal = false, onApproved, onClose }: StrategyChooserProps) {
   const { t } = useTranslation()
   const { state, approve } = useRunPlan(personaId, contextKey, focusId)
-  const cards = useMemo(() => (state.phase === 'ready' ? planCards(state.plan) : null), [state])
-  const [chosen, setChosen] = useState<CardKind | null>(null)
-  const [ceilingText, setCeilingText] = useState('')
+  const plan = state.phase === 'ready' ? state.plan : null
+  const cards = useMemo(() => (plan ? planCards(plan) : null), [plan])
+  const [choice, setChoice] = useState<PlanChoice | null>(null)
   const autoTried = useRef(false)
 
-  // A new (or re-read) plan resets the choice to its preselection.
-  useEffect(() => {
-    if (!cards) return
-    setChosen(autoLocal && cards.cards[0].choosable ? 'local' : cards.preselected)
-    const api = cards.cards.find((c) => c.kind === 'api')
-    setCeilingText(api?.ceiling ? inputUsd(api.ceiling.default) : '')
-  }, [cards, autoLocal])
+  // The choice and the typed limit start over only for a plan that differs (choiceFor).
+  // Set during render, so a new plan is never drawn with the old figure.
+  const current = plan ? choiceFor(choice, plan, autoLocal) : choice
+  if (current !== choice) setChoice(current)
+  const chosen = current?.chosen ?? null
+  const ceilingText = current?.ceilingText ?? ''
+  const change = (part: Partial<PlanChoice>) => current && setChoice({ ...current, ...part })
 
   const card: PlanCard | null = cards?.cards.find((c) => c.kind === chosen && c.choosable) ?? null
   const ceiling = card?.ceiling ? parseUsd(ceilingText) : null
@@ -128,7 +128,7 @@ export function StrategyChooser({ personaId, contextKey, focusId, autoLocal = fa
                   className="run-plan__radio"
                   checked={selected}
                   disabled={!c.choosable || state.busy}
-                  onChange={() => setChosen(c.kind)}
+                  onChange={() => change({ chosen: c.kind })}
                 />
                 <span className="run-plan__name">{cardName(c.kind, t)}</span>
                 <span className="run-plan__mode">{cardMode(c.kind, t)}</span>
@@ -178,7 +178,7 @@ export function StrategyChooser({ personaId, contextKey, focusId, autoLocal = fa
             inputMode="decimal"
             value={ceilingText}
             disabled={state.busy}
-            onChange={(e) => setCeilingText(e.target.value)}
+            onChange={(e) => change({ ceilingText: e.target.value })}
           />
           {ceilingProblem(card, problem, t) && (
             <p role="alert" className="run-plan__error">

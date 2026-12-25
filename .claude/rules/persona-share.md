@@ -22,14 +22,14 @@ paths:
   and carries on by itself. The pull sweeps clear an old last_error once the folder is back.
 - Choosing a folder, the same one too, clears last_content_hash (NET-5).
 - WHO SENT IT (decisions.id=1015). One random Ed25519 identity key per account, in
-  integration_keys.db (keys_009), never derived from the data key, so password, phrase and restore
+  integration_keys.db (keys_010), never derived from the data key, so password, phrase and restore
   leave it. auth/persona_identity.rs publishes it in shared.db with a signed binding of the sharing
   key; a key is used only after its code was typed (8 groups of 4 hex) and only the pinned one. A
   database set aside loses identity, contacts and share keys together: a new code, shares made again.
 - A GRANT (auth/persona_grant.rs, payload version 2.0) is signed and carries the share's own key K.
   Both accept paths go through persona_grant::open. No consent is carried or applied.
 - UPDATES AND REVOKES (auth/persona_update.rs, file format 3) are sealed under K, signed, and carry a
-  sequence number that only rises. persona_share_keys (keys_009), not shared.db, says with whom, which
+  sequence number that only rises. persona_share_keys (keys_010), not shared.db, says with whom, which
   Persona, and whether revoked: a row in shared.db with no record there does nothing. A new push,
   pull or accept path goes through these modules.
 - A recipient whose code changed gets nothing, a revoke included, until the new code is typed.

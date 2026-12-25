@@ -129,3 +129,46 @@ export function highProgress<T extends GroupableSpan>(
   const high = groups.filter((g) => g.tier === 'high')
   return { count: high.filter(answered).length, total: high.length }
 }
+
+/** What makes a review the same review (items.id=952): the run and everything about
+ *  its spans that the rows are built from or show. A payload object that is new but
+ *  says the same is the same review. The context line is not part of it. */
+export function reviewIdentity(payload: { focus_run_id: string; spans: GroupableSpan[] }): string {
+  return JSON.stringify([
+    payload.focus_run_id,
+    payload.spans.map((s) => {
+      const allowed = allowedOf(s)
+      return [
+        s.span_id,
+        s.category,
+        s.original_text,
+        s.suggestion,
+        s.review_tier,
+        s.fact_key,
+        allowed.release,
+        allowed.standing_release,
+      ]
+    }),
+  ])
+}
+
+/** The modal's answers, with the review they were given for. */
+export interface ReviewRows<R> {
+  review: string | null
+  rows: Record<string, R>
+}
+
+/** The rows for the payload on screen: the user's answers for the same review (the
+ *  very object `previous`, so nothing redraws), else one fresh row per group from
+ *  the group's tier. A redraw never changes an answer the user gave. */
+export function rowsForReview<R>(
+  previous: ReviewRows<R>,
+  payload: { focus_run_id: string; spans: GroupableSpan[] },
+  fresh: (tier: ReviewTier) => R,
+): ReviewRows<R> {
+  const review = reviewIdentity(payload)
+  if (previous.review === review) return previous
+  const rows: Record<string, R> = {}
+  for (const group of groupByFactKey(payload.spans)) rows[group.id] = fresh(group.tier)
+  return { review, rows }
+}

@@ -156,14 +156,13 @@ pub struct KeyRegistry {
     /// Observers told when a key leaves (items.id=622). The registry knows
     /// nothing of what they do with it: the Cloud Chat cleanup is one.
     leave_observers: std::sync::Mutex<Vec<KeyLeaveObserver>>,
-    /// Recovery entropy of a just-created account, held ONLY until the
-    /// one-time display (commands::auth::get_recovery_key_display) takes it
-    /// or the session ends (items.id=629). Never persisted. The phrase
-    /// cannot be re-derived from the DEK (it is independent entropy), so
-    /// this is the only place it exists between account creation and
-    /// display. A crash before display loses it for good: the account then
-    /// needs a new recovery phrase (items.id=630).
-    pending_recovery: tokio::sync::Mutex<Option<zeroize::Zeroizing<[u8; kdf::MASTER_KEY_LEN]>>>,
+    /// The recovery phrase of a just-created account, held ONLY until it is
+    /// confirmed (commands::auth::confirm_first_recovery_phrase) or the
+    /// session ends (items.id=629, 637). Never persisted. The phrase cannot
+    /// be re-derived from the DEK (it is independent entropy), so this is
+    /// the only place it exists. A crash before confirmation loses it for
+    /// good: the account then makes a new recovery phrase (items.id=630).
+    pending_recovery: tokio::sync::Mutex<Option<NewPhraseSlot>>,
     /// A NEW recovery phrase the user has been shown and must confirm before
     /// the rotation that adopts it runs (items.id=630). Memory only, never
     /// persisted; cleared by clear(), by cancel, and after too many wrong
@@ -384,19 +383,21 @@ impl KeyRegistry {
         self.pending_new_phrase.lock().await.take()
     }
 
-    /// Hold a new account's recovery entropy for its one-time display.
-    pub async fn set_pending_recovery(
-        &self,
-        entropy: zeroize::Zeroizing<[u8; kdf::MASTER_KEY_LEN]>,
-    ) {
-        *self.pending_recovery.lock().await = Some(entropy);
+    /// Hold a new account's recovery phrase until it is confirmed.
+    pub async fn set_pending_recovery(&self, slot: NewPhraseSlot) {
+        *self.pending_recovery.lock().await = Some(slot);
     }
 
-    /// Take the pending recovery entropy, leaving nothing behind: a second
-    /// call returns None.
-    pub async fn take_pending_recovery(
-        &self,
-    ) -> Option<zeroize::Zeroizing<[u8; kdf::MASTER_KEY_LEN]>> {
+    /// Run a closure on the unconfirmed first phrase, if any (it stays).
+    pub async fn with_pending_recovery<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&NewPhraseSlot) -> R,
+    {
+        self.pending_recovery.lock().await.as_ref().map(f)
+    }
+
+    /// Drop the first phrase: it is confirmed.
+    pub async fn take_pending_recovery(&self) -> Option<NewPhraseSlot> {
         self.pending_recovery.lock().await.take()
     }
 

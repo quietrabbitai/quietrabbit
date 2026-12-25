@@ -175,7 +175,10 @@ generic Focus screen (items.id=902), a revoke control, a view of an existing app
   provider name and privacy chip come from get_plan_provider_facts(provider_ids) (commands/
   plan_provider_facts.rs: display name, privacy level, is_local; read only; at most 64 ids). Cost
   wording keeps the 2026-12-18 ruling (known behaviour 8). A dev build can fake all of it with
-  localStorage qr.devSimulateRunPlan = local | cloud | too_weak | one_time (devSimulatedRunPlan.ts).
+  localStorage qr.devSimulateRunPlan = local | cloud | too_weak | one_time | refused (every approval
+  fails; devSimulatedRunPlan.ts). The chosen card and typed limit belong to one plan (planCards.choiceFor,
+  items.id=952): sending, a refused approval and an identical re-read keep them; a plan that differs starts
+  from its own preselection and default limit.
   The plan read and the approval are React-free steps in runPlanFlow.ts (useRunPlan puts what
   they return into state): a call that rejects ends the step as `plan_unavailable`, so the
   chooser never stays loading or busy.

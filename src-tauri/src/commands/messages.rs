@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::auth::registry::{key_hex, KeyRegistry};
 use crate::commands::execution::{self, SubmitFocusRunRequest};
@@ -466,6 +466,10 @@ pub(crate) async fn finalize_chat_reply(
         }
     }
 
+    // items.id=1080 (decisions.id=883): words the chat already holds were
+    // shown. A later failure never replaces them with its own text.
+    let holds_reply = !msg.content.is_empty() && !msg.is_error;
+
     let mut is_real_reply = false;
     let content: Option<String> = if kept_partial || stopped {
         // A stopped reply with no text still files its chat in History, so the
@@ -488,6 +492,16 @@ pub(crate) async fn finalize_chat_reply(
                 } else if let Some(draft) = draft_content_from_result(result) {
                     is_real_reply = true;
                     Some(draft.to_owned())
+                } else if holds_reply {
+                    log::warn!(
+                        "finalize_chat_reply: run {run_id} did not finish after its reply; \
+                         the reply is kept"
+                    );
+                    if let Err(e) = result {
+                        log::warn!("finalize_chat_reply: run {run_id} failed: {e}");
+                    }
+                    is_real_reply = true;
+                    None
                 } else if let Some(failure) = failure_message_from_result(result) {
                     Some(failure.to_owned())
                 } else if let Err(e) = result {
@@ -643,6 +657,12 @@ pub async fn send_message(
     plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
     mut request: SendMessageRequest,
 ) -> Result<Vec<MessageInfo>, String> {
+    // items.id=1080: when the message arrived, for the time to its first words.
+    let sent_at = std::time::Instant::now();
+    let chat_streams = app_handle
+        .state::<crate::chat_stream::ChatStreamRegistry>()
+        .inner()
+        .clone();
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
@@ -814,6 +834,15 @@ pub async fn send_message(
     // persisted or logged; see conductor::handoff_writer).
     run.set_current_turn(content);
     run.set_user_messages(user_messages);
+    // items.id=1080: the reply may be shown as it is written and stopped. The
+    // run keeps the stream only if its step qualifies (lifecycle).
+    run.chat_stream = run
+        .lease
+        .as_ref()
+        .zip(run.focus_run_id.as_ref())
+        .map(|(lease, run_id)| {
+            chat_streams.register_local_reply(&user_id, run_id, lease.stop_token(), sent_at)
+        });
 
     // 4-6. Reserve the placeholder, finish the run in the background, return
     // the transcript.
@@ -1460,6 +1489,59 @@ mod tests {
     // chat-activity-updated when it sees ReplyOutcome::ChatFiled, so
     // asserting the outcome directly tests the condition that gates it.
     // -----------------------------------------------------------------
+
+    /// items.id=1080: the reply was streamed, read and saved, and then saving
+    /// the output failed. What was read stays; no error text is written over it.
+    #[tokio::test]
+    async fn finalize_chat_reply_keeps_shown_words_when_the_run_fails_after_them() {
+        let _env = setup().await;
+        let key = key_hex_str();
+        for (chat, run, result) in [
+            (
+                "chat-output-error",
+                "run-o1",
+                Err(LifecycleError::OutputStore("disk".to_owned())),
+            ),
+            (
+                "chat-late-failure",
+                "run-o2",
+                Ok(run_result_with_failure("an error that must not replace it")),
+            ),
+        ] {
+            for (sender, content, run_id) in
+                [("user", "tell me", None), ("assistant", "", Some(run))]
+            {
+                message_store::save_message(
+                    USER_ID, PERSONA_ID, &key, chat, sender, content, run_id,
+                )
+                .await
+                .unwrap();
+            }
+            message_store::set_reply_outcome(
+                USER_ID,
+                PERSONA_ID,
+                &key,
+                run,
+                message_store::ReplyStatus::Complete,
+                Some("the words the user read"),
+            )
+            .await
+            .unwrap();
+
+            let outcome = finalize_chat_reply(USER_ID, PERSONA_ID, &key, run, &result, None).await;
+
+            assert_eq!(outcome, ReplyOutcome::ChatFiled, "{chat}");
+            let history = message_store::list_messages(USER_ID, PERSONA_ID, &key, chat)
+                .await
+                .unwrap();
+            assert_eq!(history[1].content, "the words the user read", "{chat}");
+            assert!(!history[1].is_error, "{chat}");
+            // The next turn's prompt reads it.
+            assert!(
+                build_conversation_prompt(&history).contains("Assistant: the words the user read")
+            );
+        }
+    }
 
     // items.id=716 (decisions.id=883): a reply that was shown and then
     // cancelled or cut keeps its text. The failure that parks the run is not

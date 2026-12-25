@@ -291,7 +291,8 @@ One NDJSON line is capped at 2 MiB and the reply text at 8 MiB (review R34-3); p
 ends as OllamaInvalidRequest, which keeps its message and is neither retried nor offered to an external
 service. chat() sends num_predict like generate().
 Before the first line, an error other than a timeout keeps its retryable class.
-Local steps have no delta sink, so nothing is shown until the reply is whole. A
+A plain local chat reply is passed on as it arrives (`generate_streamed`, items.id=1080, see the
+local-reply-stream rule); every other local call is shown when it is whole. A
 run waiting for the one inference slot gives up after 60 s ("busy"), and ingest
 and extract calls do not take the slot: Ollama queues them behind a reply in
 progress (seen: 16.7 s), so their own first-output wait includes that queue.

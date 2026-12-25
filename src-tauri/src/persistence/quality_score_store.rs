@@ -322,6 +322,7 @@ mod tests {
         match producer {
             Some((model, provider)) => {
                 let meta = OutputCreationMetadata {
+                    timing: None,
                     instruction_pieces: Vec::new(),
                     producing_model_id: Some(model.to_owned()),
                     producing_provider_id: provider.map(str::to_owned),
