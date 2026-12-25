@@ -829,6 +829,12 @@ export const commands = {
 	 *  unavailable.
 	 */
 	listPanePopups: () => typedError<PopupOpenedPayload[], string>(__TAURI_INVOKE("list_pane_popups")),
+	/**
+	 *  items.id=1093: the panes whose page was not loaded, for a view that mounts
+	 *  after their `cloud-chat-pane-not-loaded` events. Empty where Cloud Chat is
+	 *  unavailable.
+	 */
+	listUnloadedPanes: () => typedError<string[], string>(__TAURI_INVOKE("list_unloaded_panes")),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
 	/**
