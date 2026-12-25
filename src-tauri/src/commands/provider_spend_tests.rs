@@ -1277,3 +1277,75 @@ fn this_module_names_no_provider() {
         assert!(!lower.contains(word), "provider_spend.rs names {word}");
     }
 }
+
+/// items.id=731: a consent is for the model shown. It records that model's
+/// terms, and the model the account follows only when it follows none that
+/// can still be used.
+#[tokio::test]
+async fn a_consent_records_the_shown_model_its_terms_and_what_is_followed() {
+    with_conn(|mut conn| async move {
+        let mut cat = catalog(Some(PAID));
+        let mut b = cat.models[0].clone();
+        b.id = "row-b".to_owned();
+        b.model_id = "fixture-model-b".to_owned();
+        b.is_default = false;
+        cat.models.push(b);
+        let price = cat.pricing_texts[0].1.clone();
+        cat.pricing_texts
+            .push(("fixture-model-b".to_owned(), price));
+        let pid = cat.provider.id.clone();
+
+        let consent_to = |cat: &Catalog, id: &str| {
+            let model = pick_model(cat, Some(id)).unwrap();
+            RecordConsentRequest {
+                model_id: Some(id.to_owned()),
+                attributes_hash: Some(cat.rows().document(model).hash()),
+                ..consent_req(cat, Some(CapChoice::NoCap { confirmed: true }))
+            }
+        };
+        // The hash of one model does not consent to another.
+        let mut wrong = consent_to(&cat, "fixture-model-a");
+        wrong.model_id = Some("fixture-model-b".to_owned());
+        assert_eq!(
+            consent_impl(&mut conn, &cat, &wrong, now())
+                .await
+                .unwrap_err(),
+            "attributes_changed"
+        );
+
+        consent_impl(&mut conn, &cat, &consent_to(&cat, "fixture-model-b"), now())
+            .await
+            .unwrap();
+        let followed = store::get_followed_model_conn(&mut conn, &pid)
+            .await
+            .unwrap();
+        assert_eq!(followed.as_deref(), Some("fixture-model-b"));
+        assert!(store::get_baseline_conn(&mut conn, &pid, "fixture-model-b")
+            .await
+            .unwrap()
+            .is_some());
+        // The screen with no model named shows the followed one, as current.
+        let shown = disclosure_impl(&mut conn, &cat, None, false).await.unwrap();
+        assert_eq!(shown.consent_state, "consent_state.current");
+
+        // A second consent does not move what is followed.
+        consent_impl(&mut conn, &cat, &consent_to(&cat, "fixture-model-a"), now())
+            .await
+            .unwrap();
+        let followed = store::get_followed_model_conn(&mut conn, &pid)
+            .await
+            .unwrap();
+        assert_eq!(followed.as_deref(), Some("fixture-model-b"));
+
+        // A retired followed model is replaced by the one consented to.
+        cat.models[1].status = crate::persistence::provider_store::ModelStatus::Retired;
+        consent_impl(&mut conn, &cat, &consent_to(&cat, "fixture-model-a"), now())
+            .await
+            .unwrap();
+        let followed = store::get_followed_model_conn(&mut conn, &pid)
+            .await
+            .unwrap();
+        assert_eq!(followed.as_deref(), Some("fixture-model-a"));
+    })
+    .await;
+}
