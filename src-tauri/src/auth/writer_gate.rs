@@ -2145,6 +2145,12 @@ mod tests {
             "the TestEnv it returns holds ENV_MUTEX for the whole test",
         ),
         (
+            "commands/auth_damaged_file_tests.rs",
+            "new",
+            "Account::new",
+            "the Account it returns holds the TestEnv, and with it ENV_MUTEX",
+        ),
+        (
             "commands/auth.rs",
             "setup",
             "setup",

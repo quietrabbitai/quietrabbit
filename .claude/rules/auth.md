@@ -42,7 +42,8 @@ paths:
   After a check that never answered it says so and has no button: a new phrase could replace a good one.
 - A damaged integration_keys.db is set aside and made again at sign-in and inside a restore (items.id=1083,
   below). Its confirmation row is carried if readable; a restore records it into the new file.
-- Nothing exports, imports or syncs the table (a scan test). It goes with the account folder.
+- Nothing exports, imports or syncs the table (a scan test; the salvage of a damaged keys file is the one
+  other writer). It goes with the account folder.
 
 ## Account lockout (items.id=632, decisions.id=856 and 975)
 - The policy is auth/lockout.rs: 5 counted failures in 15 minutes lock a key for 5 minutes; each further

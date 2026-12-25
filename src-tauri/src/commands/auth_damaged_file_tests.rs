@@ -87,7 +87,6 @@ impl Account {
 
     /// A Persona's facts file, which also opens under this account's key.
     pub(super) async fn add_persona_facts_file(&self, persona_id: &str) {
-        crate::auth::epoch_guard::set_resident(&self.user_id, self.epoch);
         crate::persistence::migrations::migrate_personal_db(
             &self.user_id,
             persona_id,
@@ -95,7 +94,6 @@ impl Account {
         )
         .await
         .unwrap();
-        crate::auth::epoch_guard::clear_resident_for(&self.user_id);
     }
 
     /// Run one statement against the keys database, then close it.

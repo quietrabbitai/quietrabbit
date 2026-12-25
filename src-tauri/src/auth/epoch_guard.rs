@@ -469,6 +469,19 @@ mod tests {
             "defines connect_options_encrypted, opens nothing",
         ),
         (
+            "auth/keys_salvage.rs",
+            "items.id=1083: replaces a damaged keys file; sign-in gives it the live wrapper's key, \
+             and the rotation engine both of its own",
+        ),
+        (
+            "auth/keys_salvage_tests.rs",
+            "items.id=1083 tests: temporary files under fixed keys, no account",
+        ),
+        (
+            "commands/auth_damaged_file_tests.rs",
+            "items.id=1083 tests: reads the files sign-in left, after the fact",
+        ),
+        (
             "group_sync/engine_657_tests.rs",
             "items.id=657 test: reads a sync file's stored journal mode with the group key, no account",
         ),
