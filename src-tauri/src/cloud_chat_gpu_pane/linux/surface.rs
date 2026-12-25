@@ -58,8 +58,7 @@ impl PaneSurface for GtkSurface {
     }
 
     /// Requests the next GTK frame draw of the GLArea -- called
-    /// from main.rs's GLib timeout, gated on `open_pane_count() > 0`, and
-    /// from `set_pane_layout` (commands/cloud_chat_pane.rs) for an immediate
+    /// by the shared host's redraw timer while a pane is open, and from `set_pane_layout` (commands/cloud_chat_pane.rs) for an immediate
     /// resync the moment the frontend reports new layout fractions, same
     /// intent as the old design's immediate `sync_tx` push. No longer also
     /// rebuilds a GDK input shape (items.id=257 Path A, removed) -- pane
@@ -140,8 +139,8 @@ fn build_overlay_and_glarea(webview_widget: gtk::Widget) -> (gtk::Overlay, gtk::
     // GLArea grabbing keyboard/click-to-focus before pass-through routing);
     // kept as it was.
     glarea.set_can_focus(false);
-    // Redraw only on an explicit queue_draw() call (from the GLib
-    // timeout below, gated on open_pane_count > 0) -- not on every GTK
+    // Redraw only on an explicit queue_render() call (from the shared
+    // host's redraw timer, run while a pane is open) -- not on every GTK
     // frame-clock tick regardless of whether any pane is open. Matches
     // items.id=223's on-demand-cost discipline: a user who never opens
     // Cloud Chat should not pay for a continuously re-rendering GLArea.
