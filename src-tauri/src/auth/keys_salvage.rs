@@ -76,6 +76,37 @@ const TABLES: &[(&str, Carry)] = &[
     ("model_speed", Carry::Nothing),
 ];
 
+const VIEW_SHARE_TABLE: &str = "persona_view_share_settings";
+
+/// A view-only share received, whose folder did not come across, can no longer
+/// be told that it was withdrawn: its copy is set aside, not shown on. Before
+/// the new file is in place, so that a stopped run does this again.
+async fn set_aside_view_caches(
+    keys: &Path,
+    new: &mut SqliteConnection,
+    epoch: u64,
+) -> Result<(), SalvageError> {
+    let Some(shares) = keys.parent().map(|d| d.join("persona_view_shares")) else {
+        return Ok(());
+    };
+    if !shares.is_dir() {
+        return Ok(());
+    }
+    let known: BTreeSet<String> =
+        sqlx::query_scalar("SELECT share_id FROM persona_view_share_settings")
+            .fetch_all(new)
+            .await?
+            .into_iter()
+            .collect();
+    for entry in std::fs::read_dir(shares)? {
+        let entry = entry?;
+        if !known.contains(entry.file_name().to_string_lossy().as_ref()) {
+            io::set_aside(&entry.path().join("view_cache.db"), epoch)?;
+        }
+    }
+    Ok(())
+}
+
 /// What did not come across.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Salvage {
@@ -169,6 +200,9 @@ pub async fn replace(
         .connect()
         .await?;
     let salvage = copy_rows(&aside, old_key, &mut new).await?;
+    if salvage.incomplete.contains(VIEW_SHARE_TABLE) {
+        set_aside_view_caches(path, &mut new, epoch).await?;
+    }
     // One file, with nothing beside it, so that renaming it moves all of it.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&mut new)

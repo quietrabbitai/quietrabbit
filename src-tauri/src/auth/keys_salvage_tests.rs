@@ -199,3 +199,35 @@ async fn every_table_of_the_keys_database_is_listed() {
         listed
     );
 }
+
+/// With the folder of a received view-only share unreadable, its copy is set
+/// aside; a share whose folder came across keeps it.
+#[tokio::test]
+async fn a_view_copy_whose_folder_was_lost_is_set_aside() {
+    for lost in [false, true] {
+        let (dir, path) = filled().await;
+        let mut conn = open(&path, OLD).await;
+        sqlx::query(
+            "INSERT INTO persona_view_share_settings (recipient_user_id, share_id, folder_path, \
+             updated_at) VALUES ('u', 's1', '/f', 'n')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        let cache = dir.path().join("persona_view_shares/s1/view_cache.db");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"cache").unwrap();
+        if lost {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0..16].iter_mut().for_each(|b| *b ^= 0xA5);
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        replace(&path, OLD, OLD, 3).await.unwrap();
+        assert_eq!(cache.exists(), !lost);
+        assert_eq!(
+            cache.with_file_name("view_cache.db.damaged-e3").exists(),
+            lost
+        );
+    }
+}

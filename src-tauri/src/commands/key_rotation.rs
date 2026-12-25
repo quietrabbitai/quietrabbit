@@ -1064,6 +1064,7 @@ async fn confirm_new_recovery_phrase_inner(
         .ok_or(KeyRotationError::NoPendingPhrase)?;
 
     let _drain = drain_writers(&resident.user_id, writers).await?;
+    let confirmed = entropy.clone();
     record_confirmed_phrase(
         &resident.user_id,
         &resident.data_key,
@@ -1088,8 +1089,12 @@ async fn confirm_new_recovery_phrase_inner(
         &outcome,
         LockReason::RecoveryPhraseChanged,
     );
-    if let Err(e) = outcome {
-        return Err(change_error(e, &resident.user_id, &resident.data_key).await);
+    match outcome {
+        Ok(done) => {
+            record_confirmed_phrase(&resident.user_id, &done.new_dek, done.to_epoch, &confirmed)
+                .await
+        }
+        Err(e) => return Err(change_error(e, &resident.user_id, &resident.data_key).await),
     }
     // Adopted: the held words have done their job (the engine has already
     // cleared the registry, pending slots included).
@@ -1332,7 +1337,8 @@ async fn restore_inner(
         )
         .await;
         end.note(&user.id, &outcome, LockReason::PasswordChanged);
-        if outcome.is_ok() {
+        if let Ok(done) = &outcome {
+            record_confirmed_phrase(&user.id, &done.new_dek, done.to_epoch, &entropy).await;
             reset_lockout(pool, &display_name).await;
         }
         return outcome.map(drop).map_err(|e| code_for(&e));
@@ -1371,7 +1377,10 @@ async fn restore_inner(
     .await;
     end.note(&user.id, &outcome, LockReason::PasswordChanged);
     match outcome {
-        Ok(_) => {
+        Ok(done) => {
+            // Again: a keys file that was damaged could not take the row
+            // above, and the change has made a new one (items.id=1083).
+            record_confirmed_phrase(&user.id, &done.new_dek, done.to_epoch, &entropy).await;
             reset_lockout(pool, &display_name).await;
             Ok(())
         }
@@ -3270,6 +3279,20 @@ mod tests {
         let h = Harness::new().await;
         let words = h.account().await;
         h.restart().await;
+        h.restore(&words, NEW_PASSWORD).await.unwrap();
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(phrase_status(&h).await, (true, false));
+    }
+
+    /// items.id=1083: with the keys file damaged there is nothing to record into
+    /// until the restore has made the new one.
+    #[tokio::test]
+    async fn a_restore_with_a_damaged_keys_file_confirms_the_phrase() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        let user_id = persona_then_sign_out(&h, "Home").await;
+        let keys = user_dir(&user_id).join("integration_keys.db");
+        damage_at_rest(&user_id, &keys).await;
         h.restore(&words, NEW_PASSWORD).await.unwrap();
         h.login(NEW_PASSWORD).await.unwrap();
         assert_eq!(phrase_status(&h).await, (true, false));
