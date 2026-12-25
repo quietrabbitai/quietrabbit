@@ -256,9 +256,11 @@ async fn withdraw_again(root: &Path, path: &Path) -> std::io::Result<()> {
         .connect()
         .await
         .map_err(failed)?;
+    // Only an accepted share can be withdrawn, and only those are swept for
+    // the withdrawal: a copy from before the accept says so again.
     for (share_id, at) in list.lines().filter_map(|l| l.split_once('\t')) {
         sqlx::query(
-            "UPDATE pending_persona_shares SET revoked_at = ?
+            "UPDATE pending_persona_shares SET revoked_at = ?, status = 'accepted'
              WHERE id = ? AND share_type = 'view_only' AND revoked_at IS NULL",
         )
         .bind(at)

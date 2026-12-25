@@ -1466,6 +1466,142 @@ mod tests {
         assert!(!repeat, "an already-ended share must not be pulled again");
     }
 
+    /// items.id=1083: a view-only share withdrawn before shared.db is damaged
+    /// stays withdrawn after the restore of a spare from before the recipient
+    /// accepted it, and the recipient is told. The second round loses the list
+    /// of withdrawals too: the owner's own record (keys_010) is enough to send
+    /// nothing but the withdrawal.
+    #[tokio::test]
+    async fn a_withdrawn_view_share_stays_withdrawn_after_shared_db_is_restored() {
+        for list_lost in [false, true] {
+            let mut env = setup().await;
+            let pool = env.pool.clone();
+            let (owner_id, owner_persona, owner_key, _) =
+                make_user_with_persona(&pool, "Alice", 0x36).await;
+            let (recipient_id, recipient_key, recipient_priv) =
+                make_recipient_user(&pool, "Bob", 0x46).await;
+            crate::auth::persona_identity::check_each_other_for_test(
+                &pool,
+                &owner_id,
+                &owner_key,
+                &recipient_id,
+                &recipient_key,
+            )
+            .await;
+            let share_id = send_persona_share(
+                &pool,
+                &owner_id,
+                &owner_persona,
+                &owner_key,
+                &recipient_id,
+                ShareType::ViewOnly,
+            )
+            .await
+            .unwrap();
+            let root = crate::providers::utils::try_get_data_root().unwrap();
+            let spare = root.join("instance/shared.spare.db");
+            crate::persistence::shared_spare::refresh(&pool).await;
+            let before_accept = std::fs::read(&spare).unwrap();
+
+            accept_persona_view_share(
+                &pool,
+                &share_id,
+                &recipient_id,
+                &recipient_key,
+                &recipient_priv,
+            )
+            .await
+            .unwrap();
+            let folder = tempfile::tempdir().unwrap();
+            let folder_path = folder.path().to_str().unwrap();
+            owner_settings_store::set_persona_share_sync_folder(
+                &owner_id,
+                &owner_key,
+                &owner_persona,
+                &share_id,
+                owner_settings_store::SyncRole::Owner,
+                folder_path,
+            )
+            .await
+            .unwrap();
+            settings_store::set_persona_view_share_sync_folder(
+                &recipient_id,
+                &recipient_key,
+                &share_id,
+                folder_path,
+            )
+            .await
+            .unwrap();
+            revoke_persona_view_share(&pool, &owner_id, &owner_key, &share_id)
+                .await
+                .unwrap();
+            pool.close().await;
+
+            // As if no copy after the accept had been written.
+            std::fs::write(&spare, &before_accept).unwrap();
+            if list_lost {
+                std::fs::remove_file(root.join("instance/shared.withdrawn")).unwrap();
+            }
+            let main = crate::providers::utils::db_path_shared();
+            std::fs::write(&main, vec![0x5Au8; 8192]).unwrap();
+            for side in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{side}", main.display()));
+            }
+            assert_eq!(
+                crate::persistence::shared_spare::recover(&root)
+                    .await
+                    .unwrap(),
+                crate::persistence::shared_spare::Outcome::Restored
+            );
+            env.pool = sqlx::SqlitePool::connect_with(
+                crate::providers::utils::connect_options_unencrypted(&main),
+            )
+            .await
+            .unwrap();
+            let pool = &env.pool;
+
+            if list_lost {
+                // shared.db no longer shows it. Once it shows the share as
+                // accepted again, what goes out is the withdrawal.
+                sqlx::query("UPDATE pending_persona_shares SET status = 'accepted' WHERE id = ?")
+                    .bind(&share_id)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            let listed = list_outbound_view_shares(pool, &owner_id).await.unwrap();
+            assert_eq!(listed.len(), 1, "list lost: {list_lost}");
+            assert_eq!(listed[0].3.is_some(), !list_lost);
+            assert!(push_if_changed_view(
+                pool,
+                &owner_id,
+                &owner_persona,
+                &owner_key,
+                &share_id,
+                &recipient_id,
+                listed[0].3.is_some(),
+            )
+            .await
+            .unwrap());
+            pull_if_newer_view(&recipient_id, &recipient_key, &share_id, pool)
+                .await
+                .unwrap();
+            let mut cache =
+                view_cache_store::open_view_cache_db(&recipient_id, &share_id, &recipient_key)
+                    .await
+                    .unwrap();
+            let meta = view_cache_store::get_meta_conn(&mut cache)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                meta.status,
+                ViewCacheStatus::Ended,
+                "list lost: {list_lost}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn revoke_rejects_a_share_not_owned_by_the_caller() {
         let _env = setup().await;

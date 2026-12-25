@@ -296,9 +296,9 @@ async fn a_tightened_setting_and_a_withdrawn_consent_survive_a_restore() {
 async fn a_withdrawn_view_share_stays_withdrawn_after_a_restore() {
     let (root, pool) = root_with("alice").await;
     for sql in [
-        "CREATE TABLE pending_persona_shares (id TEXT, share_type TEXT, revoked_at TEXT)",
-        "INSERT INTO pending_persona_shares VALUES ('s1', 'view_only', NULL), \
-         ('s2', 'view_only', NULL)",
+        "CREATE TABLE pending_persona_shares (id TEXT, share_type TEXT, revoked_at TEXT, status TEXT)",
+        "INSERT INTO pending_persona_shares VALUES ('s1', 'view_only', NULL, 'pending'), \
+         ('s2', 'view_only', NULL, 'pending')",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
