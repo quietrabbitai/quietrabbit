@@ -192,7 +192,7 @@ const span = (
 }
 
 // F9 (wiring): the modal sets rows from a payload only through rowsForReview, and
-// drops them only when it closes. ChatPane's copy modal gets its payload from state,
+// drops them only when it closes. The copy modal gets its payload from state,
 // never one built in render.
 {
   const read = (rel: string) => fs.readFileSync(new URL(rel, import.meta.url), 'utf8')
@@ -201,8 +201,8 @@ const span = (
   assert.ok(modal.includes('setAnswers(NO_ROWS)'))
   assert.ok(modal.includes('rowsForReview(prev, payload, (tier) =>'))
   assert.ok(
-    read('../chat/ChatPane.tsx').includes(
-      "payload={copyReview.phase === 'awaiting-consent' ? copyReview.payload : null}",
+    read('../copyReview/CopyReviewModal.tsx').includes(
+      "payload={state.phase === 'awaiting-consent' ? state.payload : null}",
     ),
   )
 }
