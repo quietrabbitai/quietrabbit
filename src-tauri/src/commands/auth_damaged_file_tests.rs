@@ -470,6 +470,13 @@ async fn a_damaged_persona_file_is_set_aside_when_asked() {
         .join(&persona)
         .join("personal.db");
     let damaged = break_first_page(&personal);
+    account
+        .keys_sql(&[&format!(
+            "INSERT INTO persona_share_sync_settings (persona_id, share_id, role, folder_path, \
+             updated_at) VALUES ('{persona}', 'out', 'owner', '/f', 'n'), \
+             ('{persona}', 'in', 'recipient', '/g', 'n')"
+        )])
+        .await;
     account.sign_in(PASSWORD).await.unwrap();
     let list =
         || list_damaged_persona_files(persona.clone(), account.app.state(), account.app.state());
@@ -491,6 +498,18 @@ async fn a_damaged_persona_file_is_set_aside_when_asked() {
         .unwrap();
     }
     assert_eq!(list().await.unwrap(), []);
+    // No empty copy is ever pushed to the people it was shared with.
+    let key = account.db_key(DbPurpose::IntegrationKeys);
+    let mut conn = crate::providers::utils::connect_options_encrypted(&account.keys(), &key)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let left: Vec<String> = sqlx::query_scalar("SELECT share_id FROM persona_share_sync_settings")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(left, ["in"]);
     let aside = set_aside_of(&personal);
     assert_eq!(aside.len(), 1);
     assert_eq!(std::fs::read(&aside[0]).unwrap(), damaged);
