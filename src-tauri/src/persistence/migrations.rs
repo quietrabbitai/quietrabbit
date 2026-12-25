@@ -181,6 +181,12 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         version: 9,
         sql: include_str!("../../schema/keys_009.sql"),
     },
+    // 10 is items.id=1038 part 2's.
+    SchemaFile {
+        prefix: "keys",
+        version: 11,
+        sql: include_str!("../../schema/keys_011.sql"),
+    },
     SchemaFile {
         prefix: "messages",
         version: 1,
@@ -4655,8 +4661,12 @@ mod tests {
         // import aliases).
         // items.id=1061: keys_008.sql added an eighth (user-added library models
         // and model speed). items.id=637: keys_009.sql added a ninth (confirmed
-        // recovery phrases).
-        assert_eq!(result.expect("migration must apply cleanly"), 9);
+        // recovery phrases). items.id=731: keys_011.sql (consent per model).
+        // items.id=1038 part 2 holds 10, so the count is read from the manifest.
+        assert_eq!(
+            result.expect("migration must apply cleanly"),
+            get_migration_steps("keys").len() as u32
+        );
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -5083,9 +5093,19 @@ mod tests {
     #[tokio::test]
     async fn keys_006_applies_on_top_of_a_keys_005_database() {
         let mut conn = make_test_conn().await;
-        let latest = run_migrations(&mut conn, "keys", None).await.unwrap();
+        let _ = run_migrations(&mut conn, "keys", None).await.unwrap();
 
         // Back to the shape of version 5: everything above it undone.
+        exec_all(
+            &mut conn,
+            &[
+                "ALTER TABLE provider_consent DROP COLUMN consented_document",
+                "ALTER TABLE provider_consent DROP COLUMN model_id",
+                "DROP TABLE model_baseline",
+                "DROP TABLE model_followed",
+            ],
+        )
+        .await;
         for table in [
             "user_local_models",
             "model_speed",
@@ -5116,9 +5136,14 @@ mod tests {
         .await
         .unwrap();
 
+        // Counted from the manifest: the version numbers have a gap.
+        let above_five = get_migration_steps("keys")
+            .iter()
+            .filter(|step| step.version > 5)
+            .count();
         assert_eq!(
             run_migrations(&mut conn, "keys", None).await.unwrap(),
-            latest - 5
+            above_five as u32
         );
         for table in [
             "persona_registry",
@@ -8009,9 +8034,15 @@ mod tests {
             }
             let before = keys_content(&mut conn, &skip).await;
 
-            run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
-                .await
-                .unwrap();
+            run_migrations_with_steps(
+                &mut conn,
+                "keys",
+                Some(TEST_KEY_HEX),
+                None,
+                &keys_steps_up_to(9),
+            )
+            .await
+            .unwrap();
             assert_eq!(get_applied_version(&mut conn).await, 9, "from {from}");
             assert!(table_exists(&mut conn, "recovery_confirmations").await);
             // The file's own row, not the runner's fallback for a file that

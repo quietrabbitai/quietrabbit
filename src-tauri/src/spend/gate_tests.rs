@@ -41,6 +41,8 @@ fn consent(hash: &str, no_cap: bool) -> ConsentStanding {
             consented_at: "t".to_owned(),
             revoked_at: None,
             no_cap_confirmed: no_cap,
+            consented_document: None,
+            model_id: None,
         }),
         any_row: true,
     }
