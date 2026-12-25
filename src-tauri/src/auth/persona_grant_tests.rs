@@ -341,3 +341,242 @@ async fn an_accepted_grant_is_not_taken_again() {
         );
     }
 }
+
+async fn run_sql(pool: &sqlx::SqlitePool, sql: &str) {
+    sqlx::query(sql).execute(pool).await.unwrap();
+}
+
+const BREAK_ACCEPT: &str = "CREATE TRIGGER fail_accept BEFORE UPDATE OF status \
+     ON pending_persona_shares BEGIN SELECT RAISE(ABORT, 'disk said no'); END";
+
+/// A failure after the share was filed leaves it pending: it can be tried
+/// again, and once it has worked it is not taken a second time.
+#[tokio::test]
+async fn a_synced_accept_that_failed_can_be_tried_again() {
+    failed_accept_can_be_tried_again(ShareType::Synced).await;
+}
+
+#[tokio::test]
+async fn a_view_only_accept_that_failed_can_be_tried_again() {
+    failed_accept_can_be_tried_again(ShareType::ViewOnly).await;
+}
+
+async fn failed_accept_can_be_tried_again(share_type: ShareType) {
+    let env = setup().await;
+    let alice = account(&env, "Alice", 1).await;
+    let bob = account(&env, "Bob", 2).await;
+    check(&env, &alice, &bob).await;
+    let share = send(&env, &alice, &bob, share_type).await;
+
+    run_sql(&env.pool, BREAK_ACCEPT).await;
+    let failed = accept(&env, &bob, &share, share_type).await.unwrap_err();
+    assert!(failed.contains("disk said no"), "{failed}");
+    assert_eq!(status(&env, &share).await, "pending");
+    run_sql(&env.pool, "DROP TRIGGER fail_accept").await;
+
+    accept(&env, &bob, &share, share_type).await.unwrap();
+    assert_eq!(status(&env, &share).await, "accepted");
+
+    set_column(&env, &share, "status", "pending").await;
+    assert_eq!(
+        accept(&env, &bob, &share, share_type).await.unwrap_err(),
+        "This share has already been accepted."
+    );
+}
+
+async fn keys_sql(me: &Account, sql: &str) {
+    let mut keys = identity_store::open(&me.id, &me.key).await.unwrap();
+    sqlx::query(sql).execute(&mut keys).await.unwrap();
+}
+
+async fn record(me: &Account, share: &str) -> ShareRecord {
+    let mut keys = identity_store::open(&me.id, &me.key).await.unwrap();
+    identity_store::share_conn(&mut keys, share)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn personas_of(env: &Env, me: &Account) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM user_personas WHERE user_id = ?")
+        .bind(&me.id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap()
+}
+
+async fn contact(me: &Account, persona: &str) {
+    crate::persistence::entity_store::create_entity(
+        &me.id,
+        persona,
+        &me.key,
+        "person",
+        "Contact",
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+async fn entities(me: &Account, persona: &str) -> i64 {
+    let mut conn = crate::persistence::personal_store::open_personal_db(&me.id, persona, &me.key)
+        .await
+        .unwrap();
+    sqlx::query_scalar("SELECT COUNT(*) FROM entities")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+}
+
+/// The write between the record and shared.db, the Persona's registry entry.
+#[tokio::test]
+async fn a_synced_accept_that_failed_at_the_registry_makes_one_persona() {
+    let env = setup().await;
+    let alice = account(&env, "Alice", 1).await;
+    let bob = account(&env, "Bob", 2).await;
+    contact(&alice, &alice.persona).await;
+    check(&env, &alice, &bob).await;
+    let share = send(&env, &alice, &bob, ShareType::Synced).await;
+    let before = personas_of(&env, &bob).await;
+
+    keys_sql(
+        &bob,
+        "CREATE TRIGGER fail_registry BEFORE INSERT ON persona_registry \
+         BEGIN SELECT RAISE(ABORT, 'disk said no'); END",
+    )
+    .await;
+    accept(&env, &bob, &share, ShareType::Synced)
+        .await
+        .unwrap_err();
+    let filed = record(&bob, &share).await;
+    assert!(filed.accept_completed_at.is_none());
+    assert_eq!(personas_of(&env, &bob).await, before);
+    keys_sql(&bob, "DROP TRIGGER fail_registry").await;
+
+    accept(&env, &bob, &share, ShareType::Synced).await.unwrap();
+    let done = record(&bob, &share).await;
+    assert!(done.accept_completed_at.is_some());
+    assert_eq!(done.persona_id, filed.persona_id);
+    assert_eq!(personas_of(&env, &bob).await, before + 1);
+    assert_eq!(entities(&bob, &done.persona_id.unwrap()).await, 1);
+}
+
+/// A stop after shared.db and before the mark, then shared.db set back: the
+/// accept goes through again and brings nothing back.
+#[tokio::test]
+async fn an_unmarked_accept_tried_again_imports_nothing() {
+    let env = setup().await;
+    let alice = account(&env, "Alice", 1).await;
+    let bob = account(&env, "Bob", 2).await;
+    contact(&alice, &alice.persona).await;
+    check(&env, &alice, &bob).await;
+    let share = send(&env, &alice, &bob, ShareType::Synced).await;
+    accept(&env, &bob, &share, ShareType::Synced).await.unwrap();
+    let persona = record(&bob, &share).await.persona_id.unwrap();
+    let personas = personas_of(&env, &bob).await;
+    // What the recipient did with the copy since.
+    let mut conn =
+        crate::persistence::personal_store::open_personal_db(&bob.id, &persona, &bob.key)
+            .await
+            .unwrap();
+    sqlx::query("DELETE FROM entities")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    keys_sql(
+        &bob,
+        "UPDATE persona_share_keys SET accept_completed_at = NULL",
+    )
+    .await;
+    set_column(&env, &share, "status", "pending").await;
+    // A retry that fails leaves the Persona's name where it was.
+    run_sql(&env.pool, BREAK_ACCEPT).await;
+    accept(&env, &bob, &share, ShareType::Synced)
+        .await
+        .unwrap_err();
+    run_sql(&env.pool, "DROP TRIGGER fail_accept").await;
+    let mut keys = crate::persistence::persona_registry_store::open(&bob.id, &bob.key)
+        .await
+        .unwrap();
+    assert!(
+        crate::persistence::persona_registry_store::get_conn(&mut keys, &persona)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(keys);
+    accept(&env, &bob, &share, ShareType::Synced).await.unwrap();
+
+    assert_eq!(entities(&bob, &persona).await, 0);
+    assert_eq!(personas_of(&env, &bob).await, personas);
+    assert_eq!(status(&env, &share).await, "accepted");
+}
+
+#[tokio::test]
+async fn an_unfinished_record_is_checked_before_it_is_taken_up() {
+    let env = setup().await;
+    let alice = account(&env, "Alice", 1).await;
+    let bob = account(&env, "Bob", 2).await;
+    check(&env, &alice, &bob).await;
+    for share_type in TYPES {
+        for (change, refusal) in [
+            // An update was applied, so it was accepted.
+            ("last_sequence = 1", "This share has already been accepted."),
+            ("share_key = zeroblob(32)", NOT_SIGNED),
+            ("peer_user_id = 'someone'", NOT_SIGNED),
+        ] {
+            let share = send(&env, &alice, &bob, share_type).await;
+            run_sql(&env.pool, BREAK_ACCEPT).await;
+            accept(&env, &bob, &share, share_type).await.unwrap_err();
+            run_sql(&env.pool, "DROP TRIGGER fail_accept").await;
+            keys_sql(
+                &bob,
+                &format!("UPDATE persona_share_keys SET {change} WHERE share_id = '{share}'"),
+            )
+            .await;
+            assert_eq!(
+                accept(&env, &bob, &share, share_type).await.unwrap_err(),
+                refusal,
+                "{change}"
+            );
+            assert_eq!(status(&env, &share).await, "pending");
+        }
+    }
+}
+
+/// The sign-in pull of an accepted share marks one the accept did not.
+#[tokio::test]
+async fn the_pull_marks_an_accept_that_stopped_before_its_mark() {
+    let env = setup().await;
+    let alice = account(&env, "Alice", 1).await;
+    let bob = account(&env, "Bob", 2).await;
+    check(&env, &alice, &bob).await;
+    for share_type in TYPES {
+        let share = send(&env, &alice, &bob, share_type).await;
+        accept(&env, &bob, &share, share_type).await.unwrap();
+        keys_sql(
+            &bob,
+            "UPDATE persona_share_keys SET accept_completed_at = NULL",
+        )
+        .await;
+        match share_type {
+            ShareType::Synced => {
+                crate::persona_sync::engine::pull_all_accepted_shares_on_login(
+                    &env.pool, &bob.id, &bob.key,
+                )
+                .await
+            }
+            ShareType::ViewOnly => {
+                crate::persona_view_sync::engine::pull_all_accepted_view_shares_on_login(
+                    &env.pool, &bob.id, &bob.key,
+                )
+                .await
+            }
+        }
+        assert!(record(&bob, &share).await.accept_completed_at.is_some());
+    }
+}

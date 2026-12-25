@@ -28,6 +28,11 @@ paths:
   database set aside loses identity, contacts and share keys together: a new code, shares made again.
 - A GRANT (auth/persona_grant.rs, payload version 2.0) is signed and carries the share's own key K.
   Both accept paths go through persona_grant::open. No consent is carried or applied.
+- ACCEPT ORDER, both paths: content, then the recipient's record, then shared.db, then
+  accept_completed_at on the record (persona_grant::complete; the pull of an accepted share sets it
+  too). A record without it is an unfinished accept: a retry does only what is left and imports
+  nothing. A new write in an accept goes in that order and must be safe to repeat. With the mark, or
+  an applied update, the share is refused however shared.db reads.
 - UPDATES AND REVOKES (auth/persona_update.rs, file format 3) are sealed under K, signed, and carry a
   sequence number that only rises. persona_share_keys (keys_010), not shared.db, says with whom, which
   Persona, and whether revoked: a row in shared.db with no record there does nothing. A new push,

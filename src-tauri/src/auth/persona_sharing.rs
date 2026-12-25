@@ -418,6 +418,7 @@ pub async fn send_persona_share(
             share_key,
             last_sequence: 0,
             revoked_at: None,
+            accept_completed_at: None,
         },
     )
     .await?;
@@ -555,156 +556,167 @@ pub async fn accept_persona_share(
     let payload: PersonaSharePayload = serde_json::from_str(&grant.content)
         .map_err(|e| PersonaSharingError::CorruptPayload(share_id.to_owned(), e))?;
 
-    let persona_id = uuid::Uuid::new_v4().to_string();
     let now = crate::providers::utils::now();
+    // An earlier attempt that stopped has the content on disk already, under
+    // the Persona id its record names.
+    let persona_id = match &grant.unfinished {
+        Some(record) => record.persona_id.clone().ok_or_else(|| {
+            PersonaSharingError::from(persona_identity::IdentityError::AlreadyAccepted)
+        })?,
+        None => uuid::Uuid::new_v4().to_string(),
+    };
 
-    // --- personal.db: entities, entity_facts, voice_profiles -----------
-    let mut personal_conn = personal_store::open_personal_db(
-        recipient_user_id,
-        &persona_id,
-        recipient_personal_key_hex,
-    )
-    .await?;
-
-    sqlx::query("SAVEPOINT accept_persona_share")
-        .execute(&mut personal_conn)
+    if grant.unfinished.is_none() {
+        // --- personal.db: entities, entity_facts, voice_profiles -----------
+        let mut personal_conn = personal_store::open_personal_db(
+            recipient_user_id,
+            &persona_id,
+            recipient_personal_key_hex,
+        )
         .await?;
 
-    let content_step: Result<(), sqlx::Error> = async {
-        // entities.parent_entity_id is a real, enforced FK (sqlx enables
-        // PRAGMA foreign_keys by default) -- a single insert pass in
-        // payload order could violate it if a child sorts before its
-        // parent, and a parent excluded from the payload (e.g. archived,
-        // filtered out by send_persona_share) would violate it permanently.
-        // Two passes avoids both: pass 1 inserts every entity with
-        // parent_entity_id forced NULL (never violates the FK); pass 2
-        // fills in parent_entity_id only where that parent actually made
-        // it into this payload -- a parent that didn't is correctly left
-        // NULL, since it doesn't exist anywhere in the recipient's new
-        // personal.db either.
-        let included_entity_ids: std::collections::HashSet<&str> =
-            payload.entities.iter().map(|e| e.id.as_str()).collect();
+        sqlx::query("SAVEPOINT accept_persona_share")
+            .execute(&mut personal_conn)
+            .await?;
 
-        for entity in &payload.entities {
-            let aliases_json =
-                serde_json::to_string(&entity.aliases).unwrap_or_else(|_| "[]".to_owned());
-            let extra_metadata_json = entity.extra_metadata.to_string();
-            sqlx::query(
-                "INSERT INTO entities
+        let content_step: Result<(), sqlx::Error> = async {
+            // entities.parent_entity_id is a real, enforced FK (sqlx enables
+            // PRAGMA foreign_keys by default) -- a single insert pass in
+            // payload order could violate it if a child sorts before its
+            // parent, and a parent excluded from the payload (e.g. archived,
+            // filtered out by send_persona_share) would violate it permanently.
+            // Two passes avoids both: pass 1 inserts every entity with
+            // parent_entity_id forced NULL (never violates the FK); pass 2
+            // fills in parent_entity_id only where that parent actually made
+            // it into this payload -- a parent that didn't is correctly left
+            // NULL, since it doesn't exist anywhere in the recipient's new
+            // personal.db either.
+            let included_entity_ids: std::collections::HashSet<&str> =
+                payload.entities.iter().map(|e| e.id.as_str()).collect();
+
+            for entity in &payload.entities {
+                let aliases_json =
+                    serde_json::to_string(&entity.aliases).unwrap_or_else(|_| "[]".to_owned());
+                let extra_metadata_json = entity.extra_metadata.to_string();
+                sqlx::query(
+                    "INSERT INTO entities
                  (id, entity_type, display_name, aliases, parent_entity_id, status,
                   modification_state, source_registry_id, source_url, created_at,
                   extra_metadata, redact_identification, hide_from_shared_surfaces)
                  VALUES (?, ?, ?, ?, NULL, ?, 'user_created', NULL, ?, ?, ?, ?, ?)",
-            )
-            .bind(&entity.id)
-            .bind(&entity.entity_type)
-            .bind(&entity.display_name)
-            .bind(&aliases_json)
-            .bind(&entity.status)
-            .bind(&entity.source_url)
-            .bind(&entity.created_at)
-            .bind(&extra_metadata_json)
-            .bind(entity.redact_identification)
-            .bind(entity.hide_from_shared_surfaces)
-            .execute(&mut personal_conn)
-            .await?;
-        }
-
-        for entity in &payload.entities {
-            let Some(parent_id) = entity.parent_entity_id.as_deref() else {
-                continue;
-            };
-            if !included_entity_ids.contains(parent_id) {
-                continue;
-            }
-            sqlx::query("UPDATE entities SET parent_entity_id = ? WHERE id = ?")
-                .bind(parent_id)
+                )
                 .bind(&entity.id)
+                .bind(&entity.entity_type)
+                .bind(&entity.display_name)
+                .bind(&aliases_json)
+                .bind(&entity.status)
+                .bind(&entity.source_url)
+                .bind(&entity.created_at)
+                .bind(&extra_metadata_json)
+                .bind(entity.redact_identification)
+                .bind(entity.hide_from_shared_surfaces)
                 .execute(&mut personal_conn)
                 .await?;
-        }
+            }
 
-        for fact in &payload.entity_facts {
-            let extra_metadata_json = fact.extra_metadata.to_string();
-            sqlx::query(
-                "INSERT INTO entity_facts
+            for entity in &payload.entities {
+                let Some(parent_id) = entity.parent_entity_id.as_deref() else {
+                    continue;
+                };
+                if !included_entity_ids.contains(parent_id) {
+                    continue;
+                }
+                sqlx::query("UPDATE entities SET parent_entity_id = ? WHERE id = ?")
+                    .bind(parent_id)
+                    .bind(&entity.id)
+                    .execute(&mut personal_conn)
+                    .await?;
+            }
+
+            for fact in &payload.entity_facts {
+                let extra_metadata_json = fact.extra_metadata.to_string();
+                sqlx::query(
+                    "INSERT INTO entity_facts
                  (id, entity_id, field_name, field_value, sensitivity,
                   abstraction_tier2, abstraction_tier3, source, valid_from,
                   created_at, extra_metadata, source_persona_id,
                   cross_persona_export, origin_persona_id)
                  VALUES (?, ?, ?, ?, ?, ?, ?, 'synced_share', ?, ?, ?, ?, 0, NULL)",
-            )
-            .bind(&fact.id)
-            .bind(&fact.entity_id)
-            .bind(&fact.field_name)
-            .bind(&fact.field_value)
-            .bind(&fact.sensitivity)
-            .bind(&fact.abstraction_tier2)
-            .bind(&fact.abstraction_tier3)
-            .bind(&fact.valid_from)
-            .bind(&fact.created_at)
-            .bind(&extra_metadata_json)
-            .bind(&persona_id)
-            .execute(&mut personal_conn)
-            .await?;
-        }
+                )
+                .bind(&fact.id)
+                .bind(&fact.entity_id)
+                .bind(&fact.field_name)
+                .bind(&fact.field_value)
+                .bind(&fact.sensitivity)
+                .bind(&fact.abstraction_tier2)
+                .bind(&fact.abstraction_tier3)
+                .bind(&fact.valid_from)
+                .bind(&fact.created_at)
+                .bind(&extra_metadata_json)
+                .bind(&persona_id)
+                .execute(&mut personal_conn)
+                .await?;
+            }
 
-        for entry in &payload.voice_profile_entries {
-            let extra_metadata_json = entry.extra_metadata.to_string();
-            sqlx::query(
-                "INSERT INTO voice_profiles
+            for entry in &payload.voice_profile_entries {
+                let extra_metadata_json = entry.extra_metadata.to_string();
+                sqlx::query(
+                    "INSERT INTO voice_profiles
                  (id, persona_id, source_id, precedence, attribute, value,
                   created_at, updated_at, extra_metadata, modification_state)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'user_created')",
-            )
-            .bind(&entry.id)
-            .bind(&persona_id)
-            .bind(&entry.source_id)
-            .bind(entry.precedence)
-            .bind(&entry.attribute)
-            .bind(&entry.value)
-            .bind(&entry.created_at)
-            .bind(&entry.updated_at)
-            .bind(&extra_metadata_json)
-            .execute(&mut personal_conn)
-            .await?;
-        }
-
-        Ok(())
-    }
-    .await;
-
-    match content_step {
-        Ok(()) => {
-            sqlx::query("RELEASE accept_persona_share")
+                )
+                .bind(&entry.id)
+                .bind(&persona_id)
+                .bind(&entry.source_id)
+                .bind(entry.precedence)
+                .bind(&entry.attribute)
+                .bind(&entry.value)
+                .bind(&entry.created_at)
+                .bind(&entry.updated_at)
+                .bind(&extra_metadata_json)
                 .execute(&mut personal_conn)
                 .await?;
+            }
+
+            Ok(())
         }
-        Err(e) => {
-            rollback_to_and_release(&mut personal_conn, "accept_persona_share").await;
-            return Err(PersonaSharingError::Database(e));
+        .await;
+
+        match content_step {
+            Ok(()) => {
+                sqlx::query("RELEASE accept_persona_share")
+                    .execute(&mut personal_conn)
+                    .await?;
+            }
+            Err(e) => {
+                rollback_to_and_release(&mut personal_conn, "accept_persona_share").await;
+                return Err(PersonaSharingError::Database(e));
+            }
         }
+
+        drop(personal_conn);
+
+        // What this account may do with the share, filed before it is accepted.
+        let mut shares =
+            identity_store::open(recipient_user_id, recipient_personal_key_hex).await?;
+        identity_store::insert_share_conn(
+            &mut shares,
+            share_id,
+            &ShareRecord {
+                owner: false,
+                share_type: ShareType::Synced.as_str().to_owned(),
+                persona_id: Some(persona_id.clone()),
+                peer_user_id: grant.sender_user_id.clone(),
+                share_key: grant.share_key.clone(),
+                last_sequence: 0,
+                revoked_at: None,
+                accept_completed_at: None,
+            },
+        )
+        .await?;
+        drop(shares);
     }
-
-    drop(personal_conn);
-
-    // What this account may do with the share, filed before it is accepted.
-    let mut shares = identity_store::open(recipient_user_id, recipient_personal_key_hex).await?;
-    identity_store::insert_share_conn(
-        &mut shares,
-        share_id,
-        &ShareRecord {
-            owner: false,
-            share_type: ShareType::Synced.as_str().to_owned(),
-            persona_id: Some(persona_id.clone()),
-            peer_user_id: grant.sender_user_id.clone(),
-            share_key: grant.share_key.clone(),
-            last_sequence: 0,
-            revoked_at: None,
-        },
-    )
-    .await?;
-    drop(shares);
 
     // --- encrypted registry: the Persona's name and type ----------------
     // Written BEFORE the shared.db rows (the order of items.id=614), so a
@@ -713,17 +725,24 @@ pub async fn accept_persona_share(
     let mut keys_conn = persona_registry_store::open(recipient_user_id, recipient_personal_key_hex)
         .await
         .map_err(registry_error)?;
-    persona_registry_store::insert_conn(
-        &mut keys_conn,
-        &PersonaRegistryEntry {
-            persona_id: persona_id.clone(),
-            display_name: payload.source_persona_display_name.clone(),
-            persona_type: payload.source_persona_type.clone(),
-            color: None,
-            created_at: now.clone(),
-        },
-    )
-    .await?;
+    // There already if an attempt stopped after writing it: then it stays, and
+    // a failure below does not remove it.
+    let registered = persona_registry_store::get_conn(&mut keys_conn, &persona_id)
+        .await?
+        .is_some();
+    if !registered {
+        persona_registry_store::insert_conn(
+            &mut keys_conn,
+            &PersonaRegistryEntry {
+                persona_id: persona_id.clone(),
+                display_name: payload.source_persona_display_name.clone(),
+                persona_type: payload.source_persona_type.clone(),
+                color: None,
+                created_at: now.clone(),
+            },
+        )
+        .await?;
+    }
 
     // --- shared.db: personas, user_personas, share status ---------------
 
@@ -732,18 +751,20 @@ pub async fn accept_persona_share(
         .await?;
 
     let registration_step: Result<(), sqlx::Error> = async {
-        sqlx::query("INSERT INTO personas (id, created_at) VALUES (?, ?)")
+        sqlx::query("INSERT OR IGNORE INTO personas (id, created_at) VALUES (?, ?)")
             .bind(&persona_id)
             .bind(&now)
             .execute(&mut *shared_conn)
             .await?;
 
-        sqlx::query("INSERT INTO user_personas (user_id, persona_id, joined_at) VALUES (?, ?, ?)")
-            .bind(recipient_user_id)
-            .bind(&persona_id)
-            .bind(&now)
-            .execute(&mut *shared_conn)
-            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO user_personas (user_id, persona_id, joined_at) VALUES (?, ?, ?)",
+        )
+        .bind(recipient_user_id)
+        .bind(&persona_id)
+        .bind(&now)
+        .execute(&mut *shared_conn)
+        .await?;
 
         // materialized_persona_id (items.id=303, shared_009.sql): durable
         // record of which persona this share became, so the sync engine can
@@ -769,11 +790,21 @@ pub async fn accept_persona_share(
     // it goes back to the pool outside any transaction (items.id=822).
     let registration_step = registration_step.map_err(PersonaSharingError::Database);
     if let Err(e) = end_savepoint(shared_conn, "accept_persona_share", registration_step).await {
-        if let Err(cleanup) = persona_registry_store::delete_conn(&mut keys_conn, &persona_id).await
-        {
-            log::warn!("accept_persona_share: could not remove registry entry: {cleanup}");
+        if !registered {
+            if let Err(cleanup) =
+                persona_registry_store::delete_conn(&mut keys_conn, &persona_id).await
+            {
+                log::warn!("accept_persona_share: could not remove registry entry: {cleanup}");
+            }
         }
         return Err(e);
+    }
+    // The share is accepted: a failure here is not the accept's. The pull
+    // marks it again.
+    if let Err(e) =
+        persona_grant::complete(recipient_user_id, recipient_personal_key_hex, share_id).await
+    {
+        log::warn!("accept_persona_share: could not mark share={share_id} finished: {e}");
     }
 
     Ok(persona_id)

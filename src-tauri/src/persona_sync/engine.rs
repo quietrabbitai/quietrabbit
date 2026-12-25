@@ -90,6 +90,7 @@ use sqlx::SqliteConnection;
 use thiserror::Error;
 use x25519_dalek::StaticSecret;
 
+use crate::auth::persona_grant;
 use crate::auth::persona_identity::IdentityError;
 use crate::auth::persona_sharing::{ShareType, SharedEntityFact, SharedVoiceProfileEntry};
 use crate::auth::persona_update::{self, UpdateKind};
@@ -641,6 +642,13 @@ async fn pull_all_accepted_shares(
     };
 
     for (share_id, persona_id) in shares {
+        // shared.db has it as accepted: an accept that stopped just before
+        // saying so is finished now.
+        if let Err(e) =
+            persona_grant::complete(recipient_user_id, recipient_personal_key_hex, &share_id).await
+        {
+            log::warn!("persona_sync: could not mark share={share_id} finished: {e}");
+        }
         let result = pull_if_newer(
             recipient_user_id,
             &persona_id,

@@ -247,67 +247,72 @@ pub async fn accept_persona_view_share(
         ))
     })?;
 
-    let mut cache_conn = view_cache_store::open_view_cache_db(
-        recipient_user_id,
-        share_id,
-        recipient_personal_key_hex,
-    )
-    .await?;
-
-    sqlx::query("SAVEPOINT accept_persona_view_share")
-        .execute(&mut cache_conn)
-        .await?;
-
-    let now = crate::providers::utils::now();
-    let step: Result<(), PersonaViewSyncError> = async {
-        view_cache_store::init_meta_conn(
-            &mut cache_conn,
+    // An earlier attempt that stopped has the cache and the record already.
+    if grant.unfinished.is_none() {
+        let mut cache_conn = view_cache_store::open_view_cache_db(
+            recipient_user_id,
             share_id,
-            &payload.source_persona_display_name,
-            &payload.source_persona_type,
+            recipient_personal_key_hex,
         )
         .await?;
-        view_cache_store::replace_content_conn(
-            &mut cache_conn,
-            &payload.entities,
-            &payload.entity_facts,
-            &payload.voice_profile_entries,
-            &now,
+
+        sqlx::query("SAVEPOINT accept_persona_view_share")
+            .execute(&mut cache_conn)
+            .await?;
+
+        let now = crate::providers::utils::now();
+        let step: Result<(), PersonaViewSyncError> = async {
+            view_cache_store::init_meta_conn(
+                &mut cache_conn,
+                share_id,
+                &payload.source_persona_display_name,
+                &payload.source_persona_type,
+            )
+            .await?;
+            view_cache_store::replace_content_conn(
+                &mut cache_conn,
+                &payload.entities,
+                &payload.entity_facts,
+                &payload.voice_profile_entries,
+                &now,
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        match step {
+            Ok(()) => {
+                sqlx::query("RELEASE accept_persona_view_share")
+                    .execute(&mut cache_conn)
+                    .await?;
+            }
+            Err(e) => {
+                rollback_to_and_release(&mut cache_conn, "accept_persona_view_share").await;
+                return Err(e);
+            }
+        }
+        drop(cache_conn);
+
+        let mut shares =
+            identity_store::open(recipient_user_id, recipient_personal_key_hex).await?;
+        identity_store::insert_share_conn(
+            &mut shares,
+            share_id,
+            &ShareRecord {
+                owner: false,
+                share_type: persona_sharing::ShareType::ViewOnly.as_str().to_owned(),
+                persona_id: None,
+                peer_user_id: grant.sender_user_id.clone(),
+                share_key: grant.share_key.clone(),
+                last_sequence: 0,
+                revoked_at: None,
+                accept_completed_at: None,
+            },
         )
         .await?;
-        Ok(())
+        drop(shares);
     }
-    .await;
-
-    match step {
-        Ok(()) => {
-            sqlx::query("RELEASE accept_persona_view_share")
-                .execute(&mut cache_conn)
-                .await?;
-        }
-        Err(e) => {
-            rollback_to_and_release(&mut cache_conn, "accept_persona_view_share").await;
-            return Err(e);
-        }
-    }
-    drop(cache_conn);
-
-    let mut shares = identity_store::open(recipient_user_id, recipient_personal_key_hex).await?;
-    identity_store::insert_share_conn(
-        &mut shares,
-        share_id,
-        &ShareRecord {
-            owner: false,
-            share_type: persona_sharing::ShareType::ViewOnly.as_str().to_owned(),
-            persona_id: None,
-            peer_user_id: grant.sender_user_id.clone(),
-            share_key: grant.share_key.clone(),
-            last_sequence: 0,
-            revoked_at: None,
-        },
-    )
-    .await?;
-    drop(shares);
 
     let responded_at = crate::providers::utils::now();
     sqlx::query(
@@ -319,6 +324,11 @@ pub async fn accept_persona_view_share(
     .bind(recipient_user_id)
     .execute(&mut *shared_conn)
     .await?;
+    if let Err(e) =
+        persona_grant::complete(recipient_user_id, recipient_personal_key_hex, share_id).await
+    {
+        log::warn!("accept_persona_view_share: could not mark share={share_id} finished: {e}");
+    }
 
     Ok(())
 }
@@ -634,6 +644,13 @@ async fn pull_all_accepted_view_shares(
     };
 
     for share_id in shares {
+        // shared.db has it as accepted: an accept that stopped just before
+        // saying so is finished now.
+        if let Err(e) =
+            persona_grant::complete(recipient_user_id, recipient_personal_key_hex, &share_id).await
+        {
+            log::warn!("persona_view_sync: could not mark share={share_id} finished: {e}");
+        }
         let result = pull_if_newer_view(
             recipient_user_id,
             recipient_personal_key_hex,

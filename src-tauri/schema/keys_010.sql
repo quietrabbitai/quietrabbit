@@ -11,7 +11,9 @@
 --                       in, and the identity key pinned for it
 --   persona_share_keys  each share this account sent or accepted: its key K,
 --                       the other account, the Persona, the highest sequence
---                       number, and when it was revoked. shared.db says which
+--                       number, when it was revoked, and on the recipient's
+--                       side when the accept finished (NULL until shared.db
+--                       has it, so a failed accept can be tried again). shared.db says which
 --                       shares exist, and these rows say what they are allowed
 --                       to do, because shared.db can be edited without a key
 --
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS persona_share_keys (
     share_key           BLOB NOT NULL CHECK (length(share_key) = 32),
     last_sequence       INTEGER NOT NULL DEFAULT 0,
     revoked_at          TEXT,
+    accept_completed_at TEXT,
     created_at          TEXT NOT NULL
 );
 

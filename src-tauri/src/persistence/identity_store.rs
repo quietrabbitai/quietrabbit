@@ -197,6 +197,9 @@ pub struct ShareRecord {
     pub share_key: Zeroizing<[u8; 32]>,
     pub last_sequence: u64,
     pub revoked_at: Option<String>,
+    /// Recipient only: set once shared.db has the share as accepted. A record
+    /// without it is an accept that did not finish.
+    pub accept_completed_at: Option<String>,
 }
 
 pub async fn share_conn(
@@ -205,7 +208,7 @@ pub async fn share_conn(
 ) -> Result<Option<ShareRecord>, IdentityStoreError> {
     let row = sqlx::query(
         "SELECT role, share_type, persona_id, peer_user_id, share_key, last_sequence,
-         revoked_at FROM persona_share_keys WHERE share_id = ?",
+         revoked_at, accept_completed_at FROM persona_share_keys WHERE share_id = ?",
     )
     .bind(share_id)
     .fetch_optional(&mut *conn)
@@ -220,6 +223,7 @@ pub async fn share_conn(
             share_key: Zeroizing::new(array(key.to_vec())?),
             last_sequence: row.try_get::<i64, _>("last_sequence")?.max(0) as u64,
             revoked_at: row.try_get("revoked_at")?,
+            accept_completed_at: row.try_get("accept_completed_at")?,
         })
     })
     .transpose()
@@ -234,8 +238,8 @@ pub async fn insert_share_conn(
     sqlx::query(
         "INSERT INTO persona_share_keys
          (share_id, role, share_type, persona_id, peer_user_id, share_key, last_sequence,
-          revoked_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          revoked_at, accept_completed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(share_id)
     .bind(if record.owner { "owner" } else { "recipient" })
@@ -245,6 +249,7 @@ pub async fn insert_share_conn(
     .bind(record.share_key.as_slice())
     .bind(record.last_sequence as i64)
     .bind(&record.revoked_at)
+    .bind(&record.accept_completed_at)
     .bind(crate::providers::utils::now())
     .execute(&mut *conn)
     .await?;
@@ -279,6 +284,22 @@ pub async fn mark_share_revoked_conn(
         .bind(share_id)
         .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+/// Marks a recipient's accept as finished, once.
+pub async fn complete_accept_conn(
+    conn: &mut SqliteConnection,
+    share_id: &str,
+) -> Result<(), IdentityStoreError> {
+    sqlx::query(
+        "UPDATE persona_share_keys SET accept_completed_at = ?
+         WHERE share_id = ? AND role = 'recipient' AND accept_completed_at IS NULL",
+    )
+    .bind(crate::providers::utils::now())
+    .bind(share_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

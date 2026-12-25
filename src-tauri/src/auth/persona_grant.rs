@@ -9,6 +9,12 @@
 //!
 //! A grant from someone whose code was not entered stays pending. Both accept
 //! paths come through `open`.
+//!
+//! An accept writes two files, so it can stop between them. The recipient's
+//! content is written first, then its record of the share, then shared.db, and
+//! only then is the record marked finished (`complete`). A retry of an
+//! unfinished one imports nothing again: it only does what is left. A finished
+//! one is refused, whatever shared.db says.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,7 +24,7 @@ use zeroize::Zeroizing;
 use crate::auth::persona_identity::{self, canonical, ContactState, Identity, IdentityError};
 use crate::auth::persona_sharing::{PersonaSharingError, ShareType};
 use crate::auth::sharing_keypair;
-use crate::persistence::identity_store::{self, hex_array, hex_encode};
+use crate::persistence::identity_store::{self, hex_array, hex_encode, ShareRecord};
 
 /// pending_persona_shares.payload_schema_version of a signed grant. Older ones
 /// carry no proof of sender and are refused.
@@ -103,6 +109,20 @@ pub(crate) struct OpenedGrant {
     pub sender_user_id: String,
     pub share_key: Zeroizing<[u8; 32]>,
     pub content: String,
+    /// The record an earlier attempt filed before it stopped: the content is
+    /// already on disk.
+    pub unfinished: Option<ShareRecord>,
+}
+
+/// Marks the accept of a share finished. Called after shared.db has it, and by
+/// the pull of an accepted share in case that call was never reached.
+pub(crate) async fn complete(
+    user_id: &str,
+    key_hex: &str,
+    share_id: &str,
+) -> Result<(), IdentityError> {
+    let mut conn = identity_store::open(user_id, key_hex).await?;
+    Ok(identity_store::complete_accept_conn(&mut conn, share_id).await?)
 }
 
 /// The pending row as shared.db has it.
@@ -152,16 +172,17 @@ pub(crate) async fn open(
         }
     };
     let me = persona_identity::ensure_identity(pool, recipient_user_id, recipient_key_hex).await?;
-    // shared.db can be set back to pending: an accepted share is not taken
-    // again, so an old grant cannot bring back old content.
+    // shared.db can be set back to pending: a share that was really accepted
+    // is not taken again. An applied update also shows that it was.
     let mut shares = identity_store::open(recipient_user_id, recipient_key_hex).await?;
-    if identity_store::share_conn(&mut shares, row.share_id)
-        .await?
-        .is_some()
+    let unfinished = identity_store::share_conn(&mut shares, row.share_id).await?;
+    drop(shares);
+    if unfinished
+        .as_ref()
+        .is_some_and(|r| r.owner || r.accept_completed_at.is_some() || r.last_sequence > 0)
     {
         return Err(IdentityError::AlreadyAccepted.into());
     }
-    drop(shares);
 
     let plaintext = Zeroizing::new(sharing_keypair::decrypt_own_envelope(
         sharing_private_key,
@@ -191,7 +212,15 @@ pub(crate) async fn open(
     if recipient_identity != me.public_key() {
         return Err(IdentityError::ForEarlierCode(name).into());
     }
+    if unfinished.as_ref().is_some_and(|r| {
+        r.share_type != row.share_type.as_str()
+            || r.peer_user_id != sender_user_id
+            || r.share_key != share_key
+    }) {
+        return Err(unsigned());
+    }
     Ok(OpenedGrant {
+        unfinished,
         sender_user_id,
         share_key,
         content: grant.content,
