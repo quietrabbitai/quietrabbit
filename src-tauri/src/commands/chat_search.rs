@@ -328,7 +328,11 @@ impl SearchTermsPage {
 /// Opens a licence page in the default browser.
 #[tauri::command]
 #[specta::specta]
-pub async fn open_chat_search_terms(page: SearchTermsPage) -> Result<(), String> {
+pub async fn open_chat_search_terms(
+    page: SearchTermsPage,
+    key_registry: State<'_, KeyRegistry>,
+) -> Result<(), String> {
+    crate::auth::session::require_session(&key_registry).await?;
     tokio::task::spawn_blocking(move || open_with(&SystemOpener, page.url()))
         .await
         .map_err(|_| "open_failed".to_owned())?

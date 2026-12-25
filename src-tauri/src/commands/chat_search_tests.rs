@@ -239,8 +239,11 @@ async fn the_index_holds_no_text_outside_the_encryption() {
             if !path.to_string_lossy().contains("messages.db") {
                 continue;
             }
+            // A journal file can close away between the listing and the read.
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
             files += 1;
-            let bytes = std::fs::read(&path).unwrap();
             assert!(
                 !bytes.windows(9).any(|w| w == b"xylophone"),
                 "plain text in {path:?}"

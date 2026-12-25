@@ -1614,6 +1614,7 @@ mod tests {
         ("model_install::disable_local_model", SESSION_CHECK_ONLY),
         ("model_install::delete_local_model", SESSION_CHECK_ONLY),
         ("model_install::download_chat_search_model", SESSION_CHECK_ONLY),
+        ("chat_search::open_chat_search_terms", SESSION_CHECK_ONLY),
     ];
 
     /// Non-test source files that spawn work and take no lease, each with why.
