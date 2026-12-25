@@ -285,19 +285,27 @@ where
 }
 
 /// The reply to a typed answer that does not say which. The check, `message_id`,
-/// is shown again after it so that it is still the last thing said.
+/// is shown again under it so that it is still the last thing said.
 pub async fn say_not_followed(
     chat: &ChatRef<'_>,
     message_id: &str,
-    said: &str,
+    record: &CheckRecord,
 ) -> Result<(), ApplyError> {
+    let said = record
+        .items
+        .iter()
+        .find(|i| i.state == fact_check_chat::ItemState::Open)
+        .map_or("it", |i| i.said.as_str());
     let mut messages = message_store::open_messages_db(chat.user_id, chat.persona_id, chat.key_hex)
         .await
         .map_err(store)?;
     message_store::repeat_check_message(
         &mut messages,
         message_id,
-        &format!("I didn't follow that. Use the buttons, or tell me what {said} should be."),
+        &format!(
+            "I didn't follow that. Use the buttons, or tell me what {said} should be.\n{}",
+            fact_check_chat::message_text(record)
+        ),
     )
     .await
     .map_err(store)

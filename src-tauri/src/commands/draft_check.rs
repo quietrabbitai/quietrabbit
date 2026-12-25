@@ -7,7 +7,7 @@ use crate::auth::registry::{key_hex, KeyRegistry};
 use crate::commands::messages::{list_messages, MessageInfo};
 use crate::conductor::fact_check_answer::{read_typed, CheckAnswer};
 use crate::conductor::fact_check_apply::{self, Applied};
-use crate::conductor::fact_check_chat::{record_of, ChatRef, CheckState, ItemState};
+use crate::conductor::fact_check_chat::{record_of, ChatRef, CheckState};
 use crate::persistence::message_store;
 use crate::providers::ollama_client::OllamaClient;
 use crate::providers::types::{GenerateOptions, GenerateRequest};
@@ -194,12 +194,7 @@ async fn typed(chat: &ChatRef<'_>, pool: &sqlx::SqlitePool, text: &str) -> Resul
             apply(chat, pool, &last.id, &answers, false).await?;
         }
         None => {
-            let said = record
-                .items
-                .iter()
-                .find(|i| i.state == ItemState::Open)
-                .map_or("it", |i| i.said.as_str());
-            fact_check_apply::say_not_followed(chat, &last.id, said)
+            fact_check_apply::say_not_followed(chat, &last.id, &record)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -234,3 +229,7 @@ pub async fn rewrite_draft_from_facts(
             FAILED.to_owned()
         })
 }
+
+#[cfg(test)]
+#[path = "draft_check_tests.rs"]
+mod tests;
