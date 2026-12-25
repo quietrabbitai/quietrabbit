@@ -8,6 +8,7 @@ import { useTranslation } from 'react-i18next'
 import { commands, type ChatInfo, type ChatSearchHit, type ChatWordResults } from '../bindings'
 import { latestReads } from '../lib/reads'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
+import { ChatSearchDownload } from './ChatSearchDownload'
 import './ChatSearch.css'
 
 const PAGE = 5
@@ -37,6 +38,7 @@ export function ChatSearch({ personaId, query, onQueryChange, onOpen }: ChatSear
       {asked !== '' && (
         <ChatSearchResults key={asked} personaId={personaId} query={asked} onOpen={onOpen} />
       )}
+      <ChatSearchDownload searching={asked !== ''} />
     </div>
   )
 }

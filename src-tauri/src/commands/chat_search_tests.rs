@@ -7,6 +7,7 @@ use tauri::Manager;
 use super::*;
 use crate::auth::kdf::MASTER_KEY_LEN;
 use crate::persistence::{chat_store, message_store};
+use crate::providers::loopback_test_server::{Canned, LoopbackServer};
 use crate::test_support::ENV_MUTEX;
 
 const USER: &str = "user-a";
@@ -244,4 +245,91 @@ async fn the_index_holds_no_text_outside_the_encryption() {
         }
     }
     assert!(files > 0, "no messages.db was looked at");
+}
+
+/// Sends the sidecar address to a loopback server for one test.
+struct Sidecar {
+    server: LoopbackServer,
+    _port: crate::ollama_sidecar::ForcedPortGuard,
+}
+
+impl Sidecar {
+    fn answering(answers: Vec<Canned>) -> Self {
+        let server = LoopbackServer::start(answers);
+        let port = server.port();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        Self {
+            server,
+            _port: crate::ollama_sidecar::ForcedPortGuard::set(port),
+        }
+    }
+}
+
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        crate::ollama_sidecar::force_trust_for_test(false);
+    }
+}
+
+fn tags(digest: &str) -> Canned {
+    Canned::json(
+        200,
+        &format!(r#"{{"models":[{{"name":"{SEARCH_MODEL_TAG}","digest":"{digest}"}}]}}"#),
+    )
+}
+
+#[tokio::test]
+async fn the_search_model_counts_as_installed_only_under_its_pinned_digest() {
+    let _lock = ENV_MUTEX.lock().await;
+    let pin = crate::providers::curated_models::pinned_digest(SEARCH_MODEL_TAG).unwrap();
+    for (answer, want) in [
+        (tags(pin), SearchModelState::Installed),
+        (tags(&"0".repeat(64)), SearchModelState::NotInstalled),
+        (
+            Canned::json(200, r#"{"models":[]}"#),
+            SearchModelState::NotInstalled,
+        ),
+        (Canned::json(500, "no"), SearchModelState::Unavailable),
+    ] {
+        let sidecar = Sidecar::answering(vec![answer]);
+        assert_eq!(model_state(&OllamaClient::new()).await, want);
+        assert_eq!(sidecar.server.captured().len(), 1);
+    }
+    crate::ollama_sidecar::force_trust_for_test(false);
+    assert_eq!(
+        model_state(&OllamaClient::new()).await,
+        SearchModelState::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn not_now_is_remembered_for_the_account_that_said_it() {
+    let env = env().await;
+    env.app
+        .manage(tokio::sync::Mutex::new(PullCancellationRegistry::default()));
+    env.app.manage(OllamaClient::new());
+    let status = || {
+        chat_search_model_status(
+            env.app.state(),
+            env.app.state(),
+            env.app.state(),
+            env.app.state(),
+        )
+    };
+    let pool = env.app.state::<sqlx::SqlitePool>();
+    sqlx::query("CREATE TABLE instance_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        .execute(pool.inner())
+        .await
+        .unwrap();
+    assert!(!status().await.unwrap().offer_hidden);
+    hide_chat_search_offer(env.app.state(), env.app.state())
+        .await
+        .unwrap();
+    assert!(status().await.unwrap().offer_hidden);
+    let other: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM instance_config WHERE key = ?")
+        .bind(offer_key("user-b"))
+        .fetch_one(pool.inner())
+        .await
+        .unwrap();
+    assert_eq!(other.0, 0);
 }

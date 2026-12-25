@@ -9,7 +9,10 @@ use tauri::State;
 use crate::auth::registry::{key_hex, KeyRegistry};
 use crate::chat_search::{self, words};
 use crate::commands::chats::{to_chat_info, ChatInfo};
+use crate::commands::model_install::PullCancellationRegistry;
 use crate::persistence::{chat_binding_store, chat_search_store};
+use crate::providers::curated_models::SEARCH_MODEL_TAG;
+use crate::providers::ollama_client::{trusted_base_url, OllamaClient, PinCheck};
 
 /// The most messages one search returns in a group.
 pub(crate) const MAX_HITS: u32 = 30;
@@ -101,6 +104,97 @@ pub async fn search_chat_words(
         every_word: found.every_word,
         hits: to_hits(&user_id, &persona_id, &key_hex, placed).await?,
     })
+}
+
+/// Whether search by meaning can be had on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchModelState {
+    Installed,
+    NotInstalled,
+    Downloading,
+    /// The local AI could not be asked.
+    Unavailable,
+}
+
+#[derive(Debug, Serialize, Type)]
+pub struct SearchModelStatus {
+    pub state: SearchModelState,
+    /// The running download, to follow its progress.
+    pub task_id: Option<String>,
+    /// This account answered "Not now".
+    pub offer_hidden: bool,
+}
+
+fn offer_key(user_id: &str) -> String {
+    format!("chat_search_offer_hidden:{user_id}")
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_search_model_status(
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+    pulls: State<'_, tokio::sync::Mutex<PullCancellationRegistry>>,
+    client: State<'_, OllamaClient>,
+) -> Result<SearchModelStatus, String> {
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let offer_hidden: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM instance_config WHERE key = ?")
+            .bind(offer_key(&user_id))
+            .fetch_optional(pool.inner())
+            .await
+            .map_err(|_| SEARCH_FAILED.to_owned())?;
+    let task_id = pulls.lock().await.search_download();
+    let state = if task_id.is_some() {
+        SearchModelState::Downloading
+    } else {
+        model_state(&client).await
+    };
+    Ok(SearchModelStatus {
+        state,
+        task_id,
+        offer_hidden: offer_hidden.is_some(),
+    })
+}
+
+/// What the sidecar holds now. A model under another digest counts as not
+/// installed: nothing runs it.
+pub(crate) async fn model_state(client: &OllamaClient) -> SearchModelState {
+    let Some(base) = trusted_base_url() else {
+        return SearchModelState::Unavailable;
+    };
+    match client.check_pinned_digest(&base, SEARCH_MODEL_TAG).await {
+        PinCheck::Matches => SearchModelState::Installed,
+        PinCheck::Unreadable => SearchModelState::Unavailable,
+        PinCheck::NotInstalled | PinCheck::Mismatch(_) | PinCheck::NotPinned => {
+            SearchModelState::NotInstalled
+        }
+    }
+}
+
+/// "Not now": this account is not offered the download again.
+#[tauri::command]
+#[specta::specta]
+pub async fn hide_chat_search_offer(
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    sqlx::query("INSERT OR REPLACE INTO instance_config (key, value) VALUES (?, '1')")
+        .bind(offer_key(&user_id))
+        .execute(pool.inner())
+        .await
+        .map_err(|_| SEARCH_FAILED.to_owned())?;
+    Ok(())
 }
 
 #[cfg(test)]

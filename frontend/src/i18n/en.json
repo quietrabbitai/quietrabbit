@@ -831,7 +831,19 @@
       "showMore": "Show more",
       "you": "You",
       "reply": "Reply",
-      "failed": "Search didn't work. Try again."
+      "failed": "Search didn't work. Try again.",
+      "offer": "Quiet Rabbit can also find messages that say it another way. This needs a one-time download of about 620 MB.",
+      "download": "Download",
+      "notNow": "Not now",
+      "terms": "Terms",
+      "what": "EmbeddingGemma, made by Google. About 620 MB. It runs on this computer.",
+      "termsApply": "Google's Gemma Terms of Use and Gemma Prohibited Use Policy apply to it:",
+      "cancel": "Cancel",
+      "setUp": "Set up search by meaning",
+      "downloading": "Downloading: {{percent}}%. Word search works in the meantime.",
+      "downloadFailed": "The download didn't finish.",
+      "tryAgain": "Try again",
+      "remove": "Remove the search download"
     },
     "personaBox": {
       "buttonLabel": "Active persona",

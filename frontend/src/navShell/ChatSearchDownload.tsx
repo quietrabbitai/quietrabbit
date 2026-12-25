@@ -1,0 +1,170 @@
+// items.id=1098: the optional download that search by meaning needs. Nothing
+// downloads until the user has seen its name, maker, size and terms and said
+// so.
+
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { commands, type SearchModelStatus } from '../bindings'
+import { latestReads } from '../lib/reads'
+import { downloadPercent, downloadView } from './searchDownloadView'
+
+const POLL_MS = 2000
+const TERMS_URL = 'ai.google.dev/gemma/terms'
+const POLICY_URL = 'ai.google.dev/gemma/prohibited_use_policy'
+
+/** task_progress::TaskProgressPayload, kept in step by hand: it is emitted,
+ *  not returned by a command, so bindings.ts does not have it. */
+interface Progress {
+  task_id: string
+  current: number | null
+  total: number | null
+}
+
+export function ChatSearchDownload({ searching }: { searching: boolean }) {
+  const { t } = useTranslation()
+  const [status, setStatus] = useState<SearchModelStatus | null>(null)
+  const [details, setDetails] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [percent, setPercent] = useState(0)
+  const [reads] = useState(latestReads)
+  /** A download was running and the user has not cancelled it. */
+  const expecting = useRef(false)
+  const taskId = useRef<string | null>(null)
+
+  const refresh = useCallback(() => {
+    const read = reads.begin()
+    commands.chatSearchModelStatus().then((result) => {
+      if (read.stale || result.status !== 'ok') return
+      const next = result.data
+      taskId.current = next.task_id
+      if (next.state === 'downloading') {
+        expecting.current = true
+      } else {
+        if (expecting.current && next.state === 'not_installed') setFailed(true)
+        expecting.current = false
+        setPercent(0)
+      }
+      setStatus(next)
+    })
+  }, [reads])
+
+  useEffect(() => {
+    refresh()
+    return () => reads.cancel()
+  }, [refresh, reads])
+
+  const downloading = status?.state === 'downloading'
+  useEffect(() => {
+    if (!downloading) return
+    const timer = window.setInterval(refresh, POLL_MS)
+    let unlisten: UnlistenFn | undefined
+    let gone = false
+    listen<Progress>('task-progress', ({ payload }) => {
+      if (payload.task_id !== taskId.current) return
+      setPercent((p) => downloadPercent(p, payload.current, payload.total))
+    }).then((fn) => {
+      if (gone) fn()
+      else unlisten = fn
+    })
+    return () => {
+      gone = true
+      window.clearInterval(timer)
+      unlisten?.()
+    }
+  }, [downloading, refresh])
+
+  const download = () => {
+    setDetails(false)
+    setFailed(false)
+    commands.downloadChatSearchModel().then((result) => {
+      if (result.status !== 'ok') {
+        setFailed(true)
+        return
+      }
+      expecting.current = true
+      refresh()
+    })
+  }
+  const cancel = () => {
+    const id = taskId.current
+    if (id === null) return
+    expecting.current = false
+    commands.cancelLocalModelInstall(id).then(refresh)
+  }
+  const notNow = () => {
+    commands.hideChatSearchOffer().then(refresh)
+  }
+  const remove = () => {
+    commands.removeChatSearchModel().then(refresh)
+  }
+
+  const view = downloadView({ status, searching, details, failed })
+  if (view === 'none') return null
+  return (
+    <div className="chat-search__download">
+      {view === 'offer' && (
+        <>
+          <p>{t('navShell.chatSearch.offer')}</p>
+          <div className="chat-search__actions">
+            <button type="button" onClick={() => setDetails(true)}>
+              {t('navShell.chatSearch.download')}
+            </button>
+            <button type="button" onClick={notNow}>
+              {t('navShell.chatSearch.notNow')}
+            </button>
+            <button type="button" onClick={() => setDetails(true)}>
+              {t('navShell.chatSearch.terms')}
+            </button>
+          </div>
+        </>
+      )}
+      {view === 'link' && (
+        <button type="button" className="chat-search__more" onClick={() => setDetails(true)}>
+          {t('navShell.chatSearch.setUp')}
+        </button>
+      )}
+      {view === 'details' && (
+        <>
+          <p>{t('navShell.chatSearch.what')}</p>
+          <p>{t('navShell.chatSearch.termsApply')}</p>
+          <p>{TERMS_URL}</p>
+          <p>{POLICY_URL}</p>
+          <div className="chat-search__actions">
+            <button type="button" onClick={download}>
+              {t('navShell.chatSearch.download')}
+            </button>
+            <button type="button" onClick={() => setDetails(false)}>
+              {t('navShell.chatSearch.cancel')}
+            </button>
+          </div>
+        </>
+      )}
+      {view === 'downloading' && (
+        <>
+          <output>{t('navShell.chatSearch.downloading', { percent })}</output>
+          <div className="chat-search__actions">
+            <button type="button" onClick={cancel}>
+              {t('navShell.chatSearch.cancel')}
+            </button>
+          </div>
+        </>
+      )}
+      {view === 'failed' && (
+        <>
+          <p role="alert">{t('navShell.chatSearch.downloadFailed')}</p>
+          <div className="chat-search__actions">
+            <button type="button" onClick={() => setDetails(true)}>
+              {t('navShell.chatSearch.tryAgain')}
+            </button>
+          </div>
+        </>
+      )}
+      {view === 'remove' && (
+        <button type="button" className="chat-search__more" onClick={remove}>
+          {t('navShell.chatSearch.remove')}
+        </button>
+      )}
+    </div>
+  )
+}

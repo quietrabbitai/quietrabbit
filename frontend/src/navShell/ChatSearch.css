@@ -92,3 +92,32 @@
   flex-direction: column;
   gap: 2px;
 }
+
+.chat-search__download {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.chat-search__download p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.chat-search__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-search__actions button {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}

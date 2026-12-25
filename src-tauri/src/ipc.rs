@@ -200,6 +200,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::chats::list_chats,
         commands::chats::archive_chat,
         commands::chat_search::search_chat_words,
+        commands::chat_search::chat_search_model_status,
+        commands::chat_search::hide_chat_search_offer,
+        commands::model_install::download_chat_search_model,
+        commands::model_install::remove_chat_search_model,
         // Group 24 -- Local model install/management (items.id=436)
         commands::model_install::list_local_models,
         commands::model_install::install_local_model,

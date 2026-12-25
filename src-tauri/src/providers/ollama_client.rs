@@ -935,7 +935,9 @@ impl OllamaClient {
             );
             return Err(OllamaModelError::CloudModelRefused);
         }
-        if !crate::providers::curated_models::is_curated_local_model_tag(tag) {
+        if !crate::providers::curated_models::is_curated_local_model_tag(tag)
+            && tag != crate::providers::curated_models::SEARCH_MODEL_TAG
+        {
             log::warn!(
                 "ollama_client: refusing to pull '{tag}': not in the curated local model set \
                  (items.id=856, decisions.id=840)"

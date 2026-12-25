@@ -1000,6 +1000,17 @@ export const commands = {
 	archiveChat: (personaId: string, chatId: string) => typedError<null, string>(__TAURI_INVOKE("archive_chat", { personaId, chatId })),
 	/**  Messages of this Persona's chats that hold the words typed. */
 	searchChatWords: (personaId: string, query: string) => typedError<ChatWordResults, string>(__TAURI_INVOKE("search_chat_words", { personaId, query })),
+	chatSearchModelStatus: () => typedError<SearchModelStatus, string>(__TAURI_INVOKE("chat_search_model_status")),
+	/**  "Not now": this account is not offered the download again. */
+	hideChatSearchOffer: () => typedError<null, string>(__TAURI_INVOKE("hide_chat_search_offer")),
+	/**
+	 *  items.id=1098: starts the download of the search model, or returns the one
+	 *  already running. Progress comes on "task-progress" as for a local model,
+	 *  and `cancel_local_model_install` stops it. Nothing else starts it.
+	 */
+	downloadChatSearchModel: () => typedError<string, string>(__TAURI_INVOKE("download_chat_search_model")),
+	/**  items.id=1098: removes the search model from this computer. */
+	removeChatSearchModel: () => typedError<null, string>(__TAURI_INVOKE("remove_chat_search_model")),
 	listLocalModels: () => typedError<LocalModelSummary[], string>(__TAURI_INVOKE("list_local_models")),
 	/**
 	 *  Starts a background pull and returns a `task_id` immediately -- the
@@ -3548,6 +3559,19 @@ export type SavedProviderKey = {
 };
 
 export type ScopeKind = "all" | "provider" | "persona" | "focus";
+
+/**  Whether search by meaning can be had on this computer. */
+export type SearchModelState = "installed" | "not_installed" | "downloading" | 
+/**  The local AI could not be asked. */
+"unavailable";
+
+export type SearchModelStatus = {
+	state: SearchModelState,
+	/**  The running download, to follow its progress. */
+	task_id: string | null,
+	/**  This account answered "Not now". */
+	offer_hidden: boolean,
+};
 
 export type SectionView = {
 	id: string,
