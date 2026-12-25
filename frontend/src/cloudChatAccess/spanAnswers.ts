@@ -61,13 +61,27 @@ export function editCarriesOriginal(span: SpanLike, text: string): boolean {
   return !releaseAvailable(span) && carriesValue(text, span.original_text)
 }
 
-/** The save_for_persona flag sent for a span: only with a fact key, only when ticked,
- *  and never for a release the span may not remember. */
-export function saveForPersonaFor(
+/** A span has something to remember: a fact key that is not a joined span's
+ *  (items.id=1089; gate3::JOINED_KEY_PREFIX, keep in sync by hand). */
+export function canRemember(span: { fact_key: string | null }): boolean {
+  return span.fact_key !== null && !span.fact_key.startsWith('joined:')
+}
+
+/** Who a remembered release is for. Keep private counts everywhere whatever is
+ *  chosen, and a copy review saves for copies only: the server decides both. */
+export type RememberFor = 'this' | 'all'
+
+export type RememberChoice = 'no' | RememberFor
+
+/** The `remember` value sent for a span: 'no' without a fact key, unticked, or for a
+ *  release the span may not remember. */
+export function rememberChoiceFor(
   span: SpanLike,
   decision: 'generalize' | 'keep_private' | 'release_original',
   ticked: boolean,
-): boolean {
-  if (span.fact_key === null || !ticked) return false
-  return decision !== 'release_original' || rememberReleaseAvailable(span)
+  rememberFor: RememberFor,
+): RememberChoice {
+  if (!canRemember(span) || !ticked) return 'no'
+  if (decision === 'release_original' && !rememberReleaseAvailable(span)) return 'no'
+  return decision === 'keep_private' ? 'this' : rememberFor
 }

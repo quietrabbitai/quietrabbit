@@ -40,7 +40,8 @@ use sqlx::SqliteConnection;
 use thiserror::Error;
 
 use crate::conductor::privacy::output_scan::OutputScanResult;
-use crate::conductor::privacy::types::{ElementDecision, ElementDecisionKind};
+use crate::conductor::privacy::types::{ElementDecision, ElementDecisionKind, RememberChoice};
+use crate::persistence::personal_store::RememberScope;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1817,8 +1818,33 @@ pub async fn write_element_consent_decisions(
     run_id: &str,
     decisions_json: &str,
 ) -> Result<u32, OutputStoreError> {
+    write_consent_decisions_asked_of(user_id, persona_id, key_hex, run_id, decisions_json, None)
+        .await
+}
+
+/// `asked_of` names the provider of a review that keeps no step_reviews row (API
+/// Chat). A step review's provider comes from its own row.
+async fn write_consent_decisions_asked_of(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    run_id: &str,
+    decisions_json: &str,
+    asked_of: Option<&str>,
+) -> Result<u32, OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
     let decisions = write_element_consent_decisions_conn(&mut conn, run_id, decisions_json).await?;
+    // items.id=1089: who a remembered release is for comes from the review's own
+    // record on this side, never from the webview.
+    let asked_for = crate::persistence::step_review_store::asked_span_providers(&mut conn, run_id)
+        .await
+        .map_err(|e| OutputStoreError::Validation(format!("step reviews unreadable: {e}")))?;
+    let mentions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT fact_key, original_text FROM pf_fact_mentions WHERE focus_run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_all(&mut conn)
+    .await?;
 
     // items.id=406 (decisions.id=756): "remember this for [Persona]" --
     // explicit, off-by-default opt-in (D5-152 pattern reuse). Written here,
@@ -1829,18 +1855,46 @@ pub async fn write_element_consent_decisions(
     // fact none of the three deterministic layers resolved.
     let mut remember_failed: u32 = 0;
     for d in &decisions {
-        if !d.save_for_persona {
+        if d.remember == RememberChoice::No {
             continue;
         }
         let Some(fact_key) = &d.fact_key else {
             continue;
         };
+        // items.id=1089: a span joined from overlapping details is never remembered.
+        if fact_key.starts_with(crate::conductor::privacy::gate3::JOINED_KEY_PREFIX) {
+            continue;
+        }
         let decision_str = match d.decision {
             ElementDecisionKind::Generalize => "generalize",
             ElementDecisionKind::KeepPrivate => "keep_private",
             ElementDecisionKind::ReleaseOriginal => "release_original",
         };
-        if let Err(e) = crate::persistence::personal_store::write_standing_preference(
+        let scope = if run_id.starts_with(COPY_REVIEW_RUN_ID_PREFIX) {
+            Some(RememberScope::Copy)
+        } else {
+            asked_for
+                .get(&d.span_id)
+                .map(String::as_str)
+                .or(asked_of)
+                .map(|p| match d.remember {
+                    RememberChoice::All => RememberScope::Online,
+                    _ => RememberScope::Provider(p),
+                })
+        };
+        // With no provider on record a release has nobody to be for: it is not
+        // saved, and the user is told. Keep private counts everywhere.
+        let Some(scope) = scope.or_else(|| {
+            matches!(d.decision, ElementDecisionKind::KeepPrivate).then_some(RememberScope::Online)
+        }) else {
+            remember_failed = remember_failed.saturating_add(1);
+            continue;
+        };
+        let detail = mentions
+            .iter()
+            .find(|(k, _)| k == fact_key)
+            .map(|(_, text)| text.as_str());
+        if let Err(e) = crate::persistence::personal_store::remember_answer(
             user_id,
             persona_id,
             key_hex,
@@ -1849,10 +1903,12 @@ pub async fn write_element_consent_decisions(
             decision_str,
             d.suggestion_text.as_deref(),
             d.user_modified_text.as_deref(),
+            detail,
+            scope,
         )
         .await
         {
-            log::warn!("failed to write standing preference for fact_key={fact_key}: {e}");
+            log::warn!("failed to remember an answer for fact_key={fact_key}: {e}");
             remember_failed = remember_failed.saturating_add(1);
         }
     }
@@ -1973,12 +2029,21 @@ pub async fn write_chat_copy_consent_decisions(
     key_hex: &str,
     run_id: &str,
     decisions_json: &str,
+    asked_of: Option<&str>,
 ) -> Result<u32, OutputStoreError> {
     {
         let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
         ensure_copy_review_run_conn(&mut conn, run_id).await?;
     }
-    write_element_consent_decisions(user_id, persona_id, key_hex, run_id, decisions_json).await
+    write_consent_decisions_asked_of(
+        user_id,
+        persona_id,
+        key_hex,
+        run_id,
+        decisions_json,
+        asked_of,
+    )
+    .await
 }
 
 async fn write_element_consent_decisions_conn(
@@ -2020,13 +2085,13 @@ async fn write_element_consent_decisions_conn(
         .bind(run_id)
         .bind(decision_str)
         // items.id=406: save_preference now carries ElementDecision's own
-        // save_for_persona flag for element_consent rows (previously always
+        // remember flag for element_consent rows (previously always
         // NULL here -- 'floor' rows are the only other user of this column
         // and are unaffected). The actual standing-preference write happens
         // in write_element_consent_decisions (the caller of this function),
         // after this SAVEPOINT commits -- this bound value is audit-trail
         // parity, not the write path itself.
-        .bind(d.save_for_persona as i64)
+        .bind((d.remember != RememberChoice::No) as i64)
         .bind(&d.span_id)
         .bind(&d.suggestion_text)
         .bind(&d.user_modified_text)
@@ -3610,14 +3675,14 @@ mod tests {
 
         // Third element deliberately omits suggestion_text/user_modified_text/
         // fact_key -- the fully-NULL-optionals shape must be accepted, not
-        // just the all-fields-populated case. save_for_persona relies on its
+        // just the all-fields-populated case. remember relies on its
         // #[serde(default)] (false) when omitted, same reasoning.
         let decisions_json = r#"[
             {"span_id": "span-1", "decision": "generalize", "category": "private_person",
              "suggestion_text": "[person]", "user_modified_text": null, "fact_key": null},
             {"span_id": "span-2", "decision": "release_original", "category": "private_email",
              "suggestion_text": null, "user_modified_text": "edited value",
-             "fact_key": "abc123", "save_for_persona": true},
+             "fact_key": "abc123", "remember": "this"},
             {"span_id": "span-3", "decision": "keep_private", "category": "secret",
              "suggestion_text": null, "user_modified_text": null}
         ]"#;
@@ -3653,15 +3718,11 @@ mod tests {
         );
 
         // items.id=406: save_preference now carries ElementDecision's own
-        // save_for_persona flag for element_consent rows (previously always
+        // remember flag for element_consent rows (previously always
         // NULL) -- span-2 opted in, span-3 didn't specify (defaults false).
         let save_preference_2: Option<i64> = rows[1].try_get("save_preference").unwrap();
         let fact_key_2: Option<String> = rows[1].try_get("fact_key").unwrap();
-        assert_eq!(
-            save_preference_2,
-            Some(1),
-            "span-2 set save_for_persona: true"
-        );
+        assert_eq!(save_preference_2, Some(1), "span-2 set remember: this");
         assert_eq!(fact_key_2.as_deref(), Some("abc123"));
 
         let abstraction_tier: Option<i64> = rows[2].try_get("abstraction_tier").unwrap();
@@ -3672,7 +3733,7 @@ mod tests {
         assert_eq!(
             save_preference,
             Some(0),
-            "span-3 omitted save_for_persona -- defaults false, not NULL"
+            "span-3 omitted remember -- defaults false, not NULL"
         );
         assert!(
             suggestion_text_3.is_none() && user_modified_text_3.is_none(),

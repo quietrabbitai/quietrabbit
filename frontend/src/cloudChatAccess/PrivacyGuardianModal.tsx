@@ -94,7 +94,9 @@ import {
 } from './reviewGroups'
 import {
   releaseAvailable,
+  canRemember,
   rememberReleaseAvailable,
+  type RememberFor,
   type SpanAllowedAnswers,
 } from './spanAnswers'
 import './PrivacyGuardianModal.css'
@@ -157,7 +159,11 @@ export interface PrivacyGuardianModalProps {
    *  everything private does not stop that review: the request goes without it).
    *  Each falls back to this modal's own copy-review text. */
   labels?: PrivacyGuardianModalLabels
+  /** items.id=1089: where the reviewed text goes, which words the remember box. */
+  destination: ReviewDestination
 }
+
+export type ReviewDestination = { kind: 'copy' } | { kind: 'provider'; name: string | null }
 
 export interface PrivacyGuardianModalLabels {
   focusContext?: string
@@ -173,9 +179,17 @@ interface RowState {
    *  off by default -- only meaningful (and only shown) when the span has
    *  a fact_key; ignored server-side otherwise. */
   saveForPersona: boolean
+  /** items.id=1089: preselected to the narrower of the two. */
+  rememberFor: RememberFor
 }
 
-const EMPTY_ROW: RowState = { decision: null, editing: false, editedText: null, saveForPersona: false }
+const EMPTY_ROW: RowState = {
+  decision: null,
+  editing: false,
+  editedText: null,
+  saveForPersona: false,
+  rememberFor: 'this',
+}
 
 const NO_ROWS: ReviewRows<RowState> = { review: null, rows: {} }
 
@@ -227,6 +241,7 @@ export function PrivacyGuardianModal({
   onCancel,
   onDecline,
   labels,
+  destination,
 }: PrivacyGuardianModalProps) {
   const { t } = useTranslation()
   const [answers, setAnswers] = useState<ReviewRows<RowState>>(NO_ROWS)
@@ -327,6 +342,10 @@ export function PrivacyGuardianModal({
       ...prev,
       [spanId]: { ...prev[spanId], saveForPersona: !prev[spanId].saveForPersona },
     }))
+  }
+
+  const setRememberFor = (spanId: string, rememberFor: RememberFor) => {
+    setRows((prev) => ({ ...prev, [spanId]: { ...prev[spanId], rememberFor } }))
   }
 
   const startEditing = (spanId: string) => {
@@ -459,6 +478,8 @@ export function PrivacyGuardianModal({
                 onCancelEditing={cancelEditing}
                 onCommitEditing={commitEditing}
                 onToggleSaveForPersona={toggleSaveForPersona}
+                onSetRememberFor={setRememberFor}
+                destination={destination}
                 t={t}
               />
             )
@@ -516,6 +537,8 @@ interface PgSectionProps {
   onCancelEditing: (spanId: string) => void
   onCommitEditing: (spanId: string, text: string) => void
   onToggleSaveForPersona: (spanId: string) => void
+  onSetRememberFor: (spanId: string, rememberFor: RememberFor) => void
+  destination: ReviewDestination
   t: (key: string, opts?: Record<string, unknown>) => string
 }
 
@@ -533,6 +556,8 @@ function PgSection({
   onCancelEditing,
   onCommitEditing,
   onToggleSaveForPersona,
+  onSetRememberFor,
+  destination,
   t,
 }: PgSectionProps) {
   const { defaultKind, overrideTop, overrideBottom } = cellLayoutForTier(tier)
@@ -575,6 +600,8 @@ function PgSection({
               onCancelEditing={() => onCancelEditing(span.span_id)}
               onCommitEditing={(text) => onCommitEditing(span.span_id, text)}
               onToggleSaveForPersona={() => onToggleSaveForPersona(span.span_id)}
+              onSetRememberFor={(scope) => onSetRememberFor(span.span_id, scope)}
+              destination={destination}
               t={t}
             />
           )
@@ -609,6 +636,8 @@ interface PgRowProps {
   onCancelEditing: () => void
   onCommitEditing: (text: string) => void
   onToggleSaveForPersona: () => void
+  onSetRememberFor: (rememberFor: RememberFor) => void
+  destination: ReviewDestination
   t: (key: string, opts?: Record<string, unknown>) => string
 }
 
@@ -625,6 +654,8 @@ function PgRow({
   onCancelEditing,
   onCommitEditing,
   onToggleSaveForPersona,
+  onSetRememberFor,
+  destination,
   t,
 }: PgRowProps) {
   return (
@@ -692,7 +723,7 @@ function PgRow({
       {/* items.id=406 (decisions.id=756): "remember this for [Persona]" --
           only shown when gate3 resolved a stable fact_key for this span;
           a plain checkbox for now, visual placement is a Chat-BRAND pass. */}
-      {span.fact_key !== null &&
+      {canRemember(span) &&
         row.decision !== null &&
         (row.decision === 'release_original' && !rememberReleaseAvailable(span) ? (
           // items.id=924: a remembered release of this span is never applied (D3).
@@ -704,10 +735,47 @@ function PgRow({
             </span>
           </label>
         ) : (
-          <label className="pg-modal__remember-for-persona">
-            <input type="checkbox" checked={row.saveForPersona} onChange={onToggleSaveForPersona} />
-            {t('privacyGuardianModal.rememberForPersona')}
-          </label>
+          <>
+            <label className="pg-modal__remember-for-persona">
+              <input
+                type="checkbox"
+                checked={row.saveForPersona}
+                onChange={onToggleSaveForPersona}
+              />
+              {destination.kind === 'copy' && row.decision !== 'keep_private'
+                ? t('privacyGuardianModal.rememberForCopies')
+                : t('privacyGuardianModal.rememberForPersona')}
+            </label>
+            {row.saveForPersona && row.decision === 'keep_private' && (
+              <p className="pg-modal__answer-note">
+                {t('privacyGuardianModal.keptPrivateEverywhere')}
+              </p>
+            )}
+            {row.saveForPersona && row.decision !== 'keep_private' && destination.kind === 'provider' && (
+              <fieldset className="pg-modal__remember-scope">
+                {(['this', 'all'] as const).map((scope) => (
+                  <label key={scope}>
+                    <input
+                      type="radio"
+                      name={`pg-remember-${span.span_id}`}
+                      checked={row.rememberFor === scope}
+                      onChange={() => onSetRememberFor(scope)}
+                    />
+                    {scope === 'all'
+                      ? t('privacyGuardianModal.rememberForAllOnline')
+                      : destination.name
+                        ? t('privacyGuardianModal.rememberForProvider', {
+                            provider: destination.name,
+                          })
+                        : t('privacyGuardianModal.rememberForThisProvider')}
+                  </label>
+                ))}
+                <p className="pg-modal__answer-note">
+                  {t('privacyGuardianModal.copiesAskedSeparately')}
+                </p>
+              </fieldset>
+            )}
+          </>
         ))}
     </li>
   )

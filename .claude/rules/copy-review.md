@@ -24,6 +24,12 @@ paths:
   and says so, for a remembered answer on a silent Ctrl+C too. When no letter or digit is left
   outside the removed places (copyDecisions.resolveCopyText) nothing is written and the clipboard
   stays as it was.
+- SAVED DETAILS (items.id=1089). The Persona's saved city, job title, employer and industry are
+  asked about wherever they occur in the copied text, with or without the Privacy Filter
+  (carry_scan::saved_detail_hits, passed to gate3 as source spans). All three answers; nothing is
+  removed without one. Text match only; a value under 4 characters is missed. A dev build with no
+  filter blocks a copy that holds one (Check 2c). Unreadable facts refuse the copy. A remembered
+  answer for copies is kept apart from online answers; keep private counts everywhere.
 - Over 128 KiB the review refuses (gate3 MAX_REVIEW_BYTES); a smaller selection works.
 - NOT REVIEWED: My Facts and the device library (items.id=1087); web search text and the review
   window's originals stay copyable (Jason); collapsed chat snippet and titles.

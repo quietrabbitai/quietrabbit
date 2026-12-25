@@ -25,6 +25,7 @@ import {
   type SharedLogWindow,
 } from '../bindings'
 import {
+  COPY_GROUP_ID,
   clearedDate,
   dayCount,
   dayLabel,
@@ -379,7 +380,9 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
                   <option key={f.id} value={f.id}>
                     {f.plain_chat
                       ? t('navShell.shared.plainChat')
-                      : (f.name ?? t('navShell.shared.aFocus'))}
+                      : f.id === COPY_GROUP_ID
+                        ? t('navShell.shared.copiedText')
+                        : (f.name ?? t('navShell.shared.aFocus'))}
                   </option>
                 ))}
               </select>

@@ -242,6 +242,11 @@ export const commands = {
 	 *  run_id that is not a copy-review key. No messages row is involved.
 	 */
 	submitChatCopyConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<ConsentRecorded, string>(__TAURI_INVOKE("submit_chat_copy_consent_decision", { request })),
+	/**
+	 *  items.id=1089: records that reviewed text is about to go to the clipboard. The
+	 *  frontend writes the clipboard only after this succeeds.
+	 */
+	recordClipboardCopy: (personaId: string) => typedError<null, string>(__TAURI_INVOKE("record_clipboard_copy", { personaId })),
 	getOnboardingFocusSuggestions: (personas: string[]) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_onboarding_focus_suggestions", { personas })),
 	submitOnboardingPersonaSelection: (personas: string[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_persona_selection", { personas })),
 	submitOnboardingFocusSelection: (focusSelections: NotImplementedPlaceholder[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_focus_selection", { focusSelections })),
@@ -3731,6 +3736,8 @@ export type SharedLogGroup = {
 	choices: number,
 	/**  Background checks, shown only under "Show background checks". */
 	background: number,
+	/**  items.id=1089: reviewed copies to the clipboard. */
+	copies: number,
 };
 
 export type SharedLogItem = {
@@ -3771,6 +3778,7 @@ export type SharedLogMonth = {
 	runs: number,
 	sends: number,
 	kept_back: number,
+	copies: number,
 	groups: SharedLogGroup[],
 };
 
@@ -3800,7 +3808,7 @@ export type SharedLogSummary = {
 	cleared_on: string | null,
 };
 
-export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden";
+export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied";
 
 export type SharedLogWindow = "last30" | "last7" | "everything";
 

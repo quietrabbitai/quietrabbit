@@ -363,6 +363,16 @@
   opacity: 0.6;
 }
 
+.pg-modal__remember-scope {
+  border: 0;
+  margin: 0;
+  padding: 0 0 0 1.5em;
+}
+
+.pg-modal__remember-scope label {
+  display: block;
+}
+
 .pg-modal__answer-note {
   display: block;
   font-size: 0.8em;

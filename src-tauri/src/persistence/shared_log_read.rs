@@ -189,11 +189,12 @@ pub async fn disclosure_aggregates(
     let holds = sql_list(&HOLD_EVENTS);
     let marks = sql_list(&REVIEW_MARK_EVENTS);
     let approvals = sql_list(&["gate3_promotion_approved", "gate3_pf_no_spans"]);
+    let took_out = took_out_predicate();
     let sql = format!(
         "WITH t AS MATERIALIZED (
              SELECT {ROW_COLUMNS}
              FROM disclosure_log
-             WHERE routing_tier > 1
+             WHERE (routing_tier > 1 OR {took_out})
                AND (?2 IS NULL OR created_at >= ?2))
          SELECT 'E' AS kind, day, focus_run_id, '' AS action_id, ev AS event_type, provider,
                 override_declined, COUNT(*) AS n, SUM(shared_n) AS shared_n,
@@ -333,6 +334,7 @@ pub async fn disclosure_details(
             continue;
         }
         let marks = vec!["?"; chunk.len()].join(",");
+        let took_out = took_out_predicate();
         let sql = format!(
             "SELECT focus_run_id, action_id, date(created_at, ?) AS day, created_at,
                     CASE WHEN json_valid(extra_metadata)
@@ -349,7 +351,7 @@ pub async fn disclosure_details(
                         AS withheld_names,
                     search_query
              FROM disclosure_log
-             WHERE routing_tier > 1
+             WHERE (routing_tier > 1 OR {took_out})
                AND focus_run_id IN ({marks})
              ORDER BY created_at ASC, rowid ASC"
         );
@@ -377,6 +379,19 @@ pub async fn disclosure_details(
         }
     }
     Ok(out)
+}
+
+/// items.id=1089: the tier-1 rows the view lists too, what the user took out of the
+/// app. Named one by one (conductor::clipboard_copy).
+fn took_out_predicate() -> String {
+    format!(
+        "CASE WHEN json_valid(extra_metadata)
+              THEN COALESCE(json_extract(extra_metadata, '$.event_type'), '') IN {}
+              ELSE 0 END",
+        crate::commands::shared_log_deck::sql_list(
+            &crate::conductor::clipboard_copy::USER_TOOK_OUT_EVENTS
+        )
+    )
 }
 
 /// A JSON array of strings, or empty for anything else.

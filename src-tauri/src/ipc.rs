@@ -67,6 +67,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::consent::get_pending_cross_persona_confirmations,
         commands::consent::request_chat_copy_gate3_review,
         commands::consent::submit_chat_copy_consent_decision,
+        commands::consent::record_clipboard_copy,
         // Group 3 -- Onboarding
         commands::onboarding::get_onboarding_focus_suggestions,
         commands::onboarding::submit_onboarding_persona_selection,
