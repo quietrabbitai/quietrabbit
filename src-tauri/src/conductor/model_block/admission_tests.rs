@@ -116,7 +116,6 @@ const PINNED_KEYS: &[&str] = &[
     "tone",
     "top_p",
     "voice",
-    "whole",
 ];
 
 const FORBIDDEN_SUBSTRINGS: &[&str] = &[

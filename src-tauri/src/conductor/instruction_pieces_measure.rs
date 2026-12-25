@@ -58,6 +58,8 @@ fn record(sender: &str, content: &str) -> MessageRecord {
         model_id: None,
         reply_status: ReplyStatus::Complete,
         outbound_content: None,
+        kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
+        check_json: None,
     }
 }
 

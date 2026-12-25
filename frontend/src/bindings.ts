@@ -2553,6 +2553,10 @@ export type MessageInfo = {
 	/**  items.id=716: the provider and model that produced an API Chat reply. */
 	provider_id: string | null,
 	model_id: string | null,
+	/**  items.id=908: "text", or "fact_check" for a draft check message. */
+	kind: string,
+	/**  items.id=908: a check message's state (CheckRecord as JSON). */
+	check_json: string | null,
 };
 
 export type ModeAlternativeView = {

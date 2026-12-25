@@ -91,6 +91,10 @@ pub struct MessageInfo {
     /// items.id=716: the provider and model that produced an API Chat reply.
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
+    /// items.id=908: "text", or "fact_check" for a draft check message.
+    pub kind: String,
+    /// items.id=908: a check message's state (CheckRecord as JSON).
+    pub check_json: Option<String>,
 }
 
 /// Push event payload for "message-content-ready" (items.id=320). Emitted
@@ -134,6 +138,8 @@ fn to_message_info(r: message_store::MessageRecord) -> MessageInfo {
         reply_status: r.reply_status.as_str().to_owned(),
         provider_id: r.provider_id,
         model_id: r.model_id,
+        kind: r.kind,
+        check_json: r.check_json,
     }
 }
 
@@ -246,20 +252,32 @@ pub(crate) fn build_user_turns_prompt(history: &[message_store::MessageRecord]) 
 /// without a label: what a first draft reads beside its brief. Taken from the rows, not
 /// from a fold, so a message holding `User: ` or `Assistant: ` lines is left whole.
 pub(crate) fn build_user_messages(history: &[message_store::MessageRecord]) -> Vec<String> {
-    let start = history.len().saturating_sub(HISTORY_WINDOW);
-    history[start..]
-        .iter()
+    window(history)
+        .into_iter()
         .filter(|m| m.sender == "user" && !m.is_error && !m.content.is_empty())
         .map(|m| m.content.clone())
         .collect()
 }
 
+/// The last HISTORY_WINDOW messages a model may read. items.id=908: a check message
+/// is written by code and repeats words of a draft, so it is taken out before the
+/// window is counted.
+fn window(history: &[message_store::MessageRecord]) -> Vec<&message_store::MessageRecord> {
+    let mut rows: Vec<_> = history
+        .iter()
+        .rev()
+        .filter(|m| m.kind == message_store::KIND_TEXT)
+        .take(HISTORY_WINDOW)
+        .collect();
+    rows.reverse();
+    rows
+}
+
 /// The one fold behind both forms. `with_assistant` false drops every row that is not
 /// a user turn (a model reply, a placeholder, a failure message).
 fn fold_window(history: &[message_store::MessageRecord], with_assistant: bool) -> String {
-    let start = history.len().saturating_sub(HISTORY_WINDOW);
     let mut prompt = String::new();
-    for m in &history[start..] {
+    for m in window(history) {
         // items.id=587: an is_error row is a plain-language failure message
         // shown to the user, never something the model actually said --
         // replaying it back as an "Assistant:" turn would be fabricating
@@ -1105,6 +1123,8 @@ mod tests {
             model_id: None,
             reply_status: message_store::ReplyStatus::Complete,
             outbound_content: None,
+            kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
+            check_json: None,
         }
     }
 
@@ -2280,6 +2300,8 @@ mod tests {
             model_id: None,
             reply_status: message_store::ReplyStatus::Complete,
             outbound_content: None,
+            kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
+            check_json: None,
         };
         let info = to_message_info(record);
         assert!(info.personal_flagged);
@@ -2287,5 +2309,52 @@ mod tests {
         assert_eq!(info.provider_id, None);
         assert_eq!(info.id, "id-1");
         assert_eq!(info.focus_run_id.as_deref(), Some("run-1"));
+    }
+}
+
+#[cfg(test)]
+mod check_message_history_tests {
+    use super::*;
+
+    /// items.id=908: a check message is never history a model reads, and takes no
+    /// place in the window.
+    #[test]
+    fn a_check_message_is_not_history_and_takes_no_place_in_the_window() {
+        let row = |sender: &str, content: &str, kind: &str| message_store::MessageRecord {
+            id: content.to_owned(),
+            context_key: "c".to_owned(),
+            sender: sender.to_owned(),
+            content: content.to_owned(),
+            focus_run_id: None,
+            created_at: String::new(),
+            is_error: false,
+            personal_flagged: false,
+            provider_id: None,
+            model_id: None,
+            reply_status: message_store::ReplyStatus::Complete,
+            outbound_content: None,
+            kind: kind.to_owned(),
+            check_json: None,
+        };
+        let mut history = vec![row("user", "first", message_store::KIND_TEXT)];
+        history.extend(
+            (1..HISTORY_WINDOW)
+                .map(|i| row("assistant", &format!("reply {i}"), message_store::KIND_TEXT)),
+        );
+        history.extend((0..HISTORY_WINDOW).map(|_| {
+            row(
+                "assistant",
+                "The draft says 13 March.",
+                message_store::KIND_FACT_CHECK,
+            )
+        }));
+        for prompt in [
+            build_conversation_prompt(&history),
+            build_user_turns_prompt(&history),
+        ] {
+            assert!(prompt.starts_with("User: first\n"), "{prompt}");
+            assert!(!prompt.contains("13 March"), "{prompt}");
+        }
+        assert_eq!(build_user_messages(&history), ["first"]);
     }
 }

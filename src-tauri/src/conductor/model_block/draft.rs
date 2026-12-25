@@ -319,7 +319,10 @@ mod tests {
         );
         // items.id=908 ruling 1: the type is framed, and at its own latitude a
         // letter is still asked for in the strict words.
-        assert!(t.contains("Use only the points and facts supplied here."), "{t}");
+        assert!(
+            t.contains("Use only the points and facts supplied here."),
+            "{t}"
+        );
         assert!(!t.contains("frame the supplied points"), "{t}");
         assert!(t.contains("Write it as a whole letter or message"), "{t}");
         assert!(t.contains("{writer_context}"));

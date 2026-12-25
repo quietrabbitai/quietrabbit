@@ -185,3 +185,15 @@ fn hostile_text_is_read_without_panic() {
         check(text, &[]);
     }
 }
+
+/// A comma or full stop after a value is punctuation, never part of it: the words
+/// are shown to the user and swapped in the draft.
+#[test]
+fn a_value_ends_before_the_punctuation_after_it() {
+    let said: Vec<String> = check("Pay $45, then 3 days, then 12.", &["Nothing."])
+        .into_iter()
+        .map(|f| f.said)
+        .collect();
+    assert_eq!(said, ["$45", "3 days", "12"]);
+    assert_eq!(missing("None.", &["I paid $1, $2."]), ["$1", "$2"]);
+}

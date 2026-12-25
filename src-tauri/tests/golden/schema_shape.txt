@@ -321,6 +321,8 @@ TABLE messages
   model_id TEXT notnull=0 pk=0 default=None
   reply_status TEXT notnull=1 pk=0 default=Some("'complete'")
   outbound_content TEXT notnull=0 pk=0 default=None
+  kind TEXT notnull=1 pk=0 default=Some("'text'")
+  check_json TEXT notnull=0 pk=0 default=None
 TABLE migration_lock
   id INTEGER notnull=0 pk=1 default=None
   locked_at TEXT notnull=0 pk=0 default=None

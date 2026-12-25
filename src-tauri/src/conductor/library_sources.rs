@@ -193,6 +193,13 @@ impl PassSources {
         }
     }
 
+    /// Each source's title and text (items.id=908: what a draft may take facts from).
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.docs
+            .iter()
+            .flat_map(|(title, text)| [title.as_str(), text.as_str()])
+    }
+
     /// The level every output of this pass is at least saved at.
     pub fn severity(&self) -> u8 {
         self.severity

@@ -346,17 +346,19 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         clock24: re(r"\b([01]?\d|2[0-3]):([0-5]\d)\b"),
         named_time: re(r"(?i)\b(noon|midday|midnight)\b"),
         phone: re(r"\+?\d[\d ()-]{8,}\d"),
-        money_sign: re(r"([£€$])\s?(\d[\d,]*(?:\.\d+)?)"),
-        money_word: re(r"(?i)\b(\d[\d,]*(?:\.\d+)?)\s?(pounds?|euros?|dollars?|gbp|eur|usd)\b"),
+        money_sign: re(r"([£€$])\s?(\d(?:[\d,]*\d)?(?:\.\d+)?)"),
+        money_word: re(
+            r"(?i)\b(\d(?:[\d,]*\d)?(?:\.\d+)?)\s?(pounds?|euros?|dollars?|gbp|eur|usd)\b",
+        ),
         address: re(
             r"(?i)\b\d+[a-z]?[ \t]+((?:[\p{L}'’]+[ \t]+){1,2}?)(street|st|road|rd|avenue|ave|lane|drive|close|way|court|place|crescent)\b",
         ),
         postcode: re(r"(?i)\b[a-z]{1,2}\d[a-z\d]?[ \t]?\d[a-z]{2}\b"),
         token: re(r"\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\b"),
         count: re(&format!(
-            r"(?i)\b(\d[\d,]*(?:\.\d+)?|{words}|one|an?)[\s-]+(?:(?:more|late|full|whole|small|new|young)\s+)?({units})s?\b"
+            r"(?i)\b(\d(?:[\d,]*\d)?(?:\.\d+)?|{words}|one|an?)[\s-]+(?:(?:more|late|full|whole|small|new|young)\s+)?({units})s?\b"
         )),
-        digits: re(r"\b(\d[\d,]*(?:\.\d+)?)(?:st|nd|rd|th)?\b"),
+        digits: re(r"\b(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:st|nd|rd|th)?\b"),
         words: re(&format!(r"(?i)\b({words})\b")),
         weekday: re(r"(?i)\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b"),
         month: re(

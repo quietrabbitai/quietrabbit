@@ -5236,6 +5236,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
         }
 
+        self.check_the_draft(&output_id).await;
+
         self._output_id = Some(output_id.clone());
         self.purge_snapshots().await;
         self.write_run_history(&output_id, &output_type).await;
@@ -5250,6 +5252,80 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             failure: None,
             crisis_resource_block,
         })
+    }
+
+    /// The reply of this pass, when it is a Writing Assistant draft that was
+    /// written whole: the last step on the track is one of the voice rows, which
+    /// close every drafting path, handed on unchanged or not.
+    fn written_draft(&self) -> Option<&str> {
+        if self.focus_id != "writing-assistant" || self.crisis_floor_triggered {
+            return None;
+        }
+        let step = self.task_track.as_ref()?.steps().last()?;
+        (step.action_id.ends_with("_voice") && !step.truncated).then_some(step.content.as_str())
+    }
+
+    /// items.id=908: compare the saved draft with what the user wrote and say in
+    /// the chat what does not match (conductor::fact_check_chat). Best effort: the
+    /// draft stands either way, and nothing of it is logged.
+    async fn check_the_draft(&self, output_id: &str) {
+        let (Some(draft), Some(context_key), Some(key_hex)) = (
+            self.written_draft(),
+            self.context_key.as_deref(),
+            self.key_hex.as_deref(),
+        ) else {
+            return;
+        };
+        let checked = async {
+            let mut conn = crate::persistence::output_store::open_outputs_db_retrying(
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            // In quick mode the notes are never shown, so they are not the user's.
+            let notes = if self.launch.mode.as_deref() == Some("quick") {
+                None
+            } else {
+                crate::persistence::pass_artifact_store::get_artifact(
+                    &mut conn,
+                    context_key,
+                    &self.focus_id,
+                    crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            let library = crate::conductor::library_sources::read_for_pass(
+                &mut conn,
+                &self.pool,
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+                context_key,
+                &self.focus_id,
+            )
+            .await?;
+            crate::conductor::fact_check_chat::post(
+                &crate::conductor::fact_check_chat::ChatRef {
+                    user_id: &self.user_id,
+                    persona_id: &self.persona_id,
+                    key_hex,
+                    context_key,
+                },
+                output_id,
+                draft,
+                notes.as_ref().map(|n| n.content.as_str()),
+                &library.texts().collect::<Vec<_>>(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(e) = checked {
+            log::warn!("lifecycle: the draft was not checked against the chat: {e}");
+        }
     }
 
     /// Map sensitivity_ceiling integer to canonical string.
@@ -8337,6 +8413,128 @@ mod tests {
         assert_eq!(highest_tier_used(&odd), 1);
         odd.add_step(tiered("y", 9));
         assert_eq!(highest_tier_used(&odd), 3);
+    }
+
+    /// items.id=908: a saved Writing Assistant draft is checked against the user's
+    /// words, and only such a draft: not a reply of another Focus or step, a cut
+    /// draft, or one that carries the crisis block. In quick mode the notes are
+    /// never shown, so a value that is only in them is still asked about.
+    #[tokio::test]
+    async fn only_a_whole_writing_assistant_draft_is_checked() {
+        use crate::persistence::message_store;
+        with_temp_data_root(async {
+            let cases = [
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    false,
+                    None,
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    false,
+                    Some("quick"),
+                    true,
+                ),
+                (
+                    "writing-assistant",
+                    "brief_reply",
+                    false,
+                    false,
+                    Some("quick"),
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    true,
+                    false,
+                    Some("quick"),
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    true,
+                    Some("quick"),
+                    false,
+                ),
+                ("f", "draft_voice", false, false, Some("quick"), false),
+            ];
+            for (i, (focus, action, truncated, crisis, mode, asked)) in
+                cases.into_iter().enumerate()
+            {
+                let mut run = tier3_ready_run(crisis);
+                let chat = format!("chat-908-{i}");
+                run.focus_id = focus.to_owned();
+                run.context_key = Some(chat.clone());
+                run.launch.mode = mode.map(str::to_owned);
+                let mut step = tiered(action, 1);
+                step.content = "I paid $45.".to_owned();
+                step.truncated = truncated;
+                run.task_track.as_mut().unwrap().add_step(step);
+                crate::persistence::output_store::test_seed_focus_run(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    run.focus_run_id.as_deref().unwrap(),
+                    "f",
+                )
+                .await
+                .unwrap_or_default();
+                let mut conn = crate::persistence::output_store::open_outputs_db(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                )
+                .await
+                .unwrap();
+                crate::persistence::pass_artifact_store::put_artifact(
+                    &mut conn,
+                    &crate::persistence::pass_artifact_store::ArtifactWrite {
+                        context_key: &chat,
+                        focus_id: focus,
+                        kind: crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief,
+                        content: "- Paid $45",
+                        written_by_run: "r0",
+                        expected_version: None,
+                    },
+                )
+                .await
+                .unwrap();
+                message_store::save_message(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    &chat,
+                    "user",
+                    "Ask them for a repair.",
+                    None,
+                )
+                .await
+                .unwrap();
+                run.output().await.unwrap();
+                let rows = message_store::list_messages(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    &chat,
+                )
+                .await
+                .unwrap();
+                let checks = rows
+                    .iter()
+                    .filter_map(crate::conductor::fact_check_chat::record_of)
+                    .count();
+                assert_eq!(checks, usize::from(asked), "case {i}");
+            }
+        })
+        .await;
     }
 
     /// items.id=922: the output-creation scan logs the tier the run's steps used, not the
@@ -13397,7 +13595,7 @@ mod tests {
             // Seeded row agrees with the file.
             let def = load_focus_definition(&pool, "writing-assistant").await.unwrap();
             assert_eq!(def.max_routing_tier, ExternalAccess::AnonymousRequired);
-            assert_eq!(def.steps.len(), 39);
+            assert_eq!(def.steps.len(), 26);
 
             // A widened DB row cannot widen the Focus.
             sqlx::query("UPDATE focuses SET max_routing_tier = 'unrestricted' WHERE focus_id = 'writing-assistant'")
