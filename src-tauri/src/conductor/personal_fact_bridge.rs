@@ -218,6 +218,7 @@ mod tests {
             source_persona_id: source.to_owned(),
             cross_persona_export: false,
             origin_persona_id: None,
+            restricted: None,
         }
     }
 

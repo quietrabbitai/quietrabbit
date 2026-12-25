@@ -1244,6 +1244,48 @@ pub fn check_fact(label: &str, value: &str) -> Findings {
     found
 }
 
+// ---------------------------------------------------------------------------
+// The one test a reader makes (items.id=973, decisions.id=1012)
+// ---------------------------------------------------------------------------
+
+/// Why a saved fact stays on this computer. `kind` is None when only the mark
+/// says so (a new value of a marked fact). Never holds the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub kind: Option<Kind>,
+    /// Whether the user's word may make it an ordinary fact.
+    pub releasable: bool,
+}
+
+/// Whether a saved fact is held back from online services, other people and other
+/// Personas. `mark` is entity_facts.restricted. A recovery phrase is held whatever
+/// the mark says.
+pub fn held(label: &str, value: &str, mark: Option<i64>) -> Option<Held> {
+    let found = check_fact(label, value);
+    let fixed = found
+        .kinds()
+        .find(|(k, _)| !k.may_be_denied())
+        .map(|(k, _)| k);
+    if let Some(kind) = fixed {
+        return Some(Held {
+            kind: Some(kind),
+            releasable: false,
+        });
+    }
+    if mark == Some(0) {
+        return None;
+    }
+    // A secret or a security code is named before the number shape beside it.
+    let kind = found
+        .kinds()
+        .map(|(k, _)| k)
+        .max_by_key(|k| k.class() != Class::HighRisk);
+    (kind.is_some() || mark == Some(1)).then_some(Held {
+        kind,
+        releasable: true,
+    })
+}
+
 #[cfg(test)]
 #[path = "high_risk_tests.rs"]
 mod tests;

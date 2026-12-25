@@ -540,6 +540,7 @@ mod tests {
             include_str!("../../schema/personal_002.sql"),
             include_str!("../../schema/personal_003.sql"),
             include_str!("../../schema/personal_011.sql"),
+            include_str!("../../schema/personal_019.sql"),
         ] {
             for stmt in parse_statements(schema) {
                 sqlx::query(&stmt)

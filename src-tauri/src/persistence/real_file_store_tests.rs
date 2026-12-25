@@ -811,7 +811,7 @@ async fn a_merged_copy_keeps_the_facts_export_mark_and_policy() {
     .unwrap();
 
     let expected = format!(
-        "medical|not_permitted|range_only|{PERSONA}|1|other-persona|notes|extract_confirm|\
+        "medical|not_permitted|range_only|{PERSONA}|1|other-persona|-|notes|extract_confirm|\
          2020-01-02T00:00:00Z|{{\"k\":1}}|fork-214|2020-01-03T00:00:00Z"
     );
     assert_eq!(column(&row(&winner)).await, std::slice::from_ref(&expected));

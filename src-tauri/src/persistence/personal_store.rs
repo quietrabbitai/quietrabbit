@@ -1000,7 +1000,7 @@ pub async fn load_entity_facts_for_context(
 
     let rows = sqlx::query(
         "SELECT id, entity_id, field_name, field_value, sensitivity, sensitivity_severity,
-         source_persona_id, cross_persona_export, origin_persona_id
+         source_persona_id, cross_persona_export, origin_persona_id, restricted
          FROM entity_facts WHERE valid_until IS NULL
          AND (entity_id IS NULL
               OR entity_id NOT IN (SELECT id FROM entities WHERE owner_focus IS NOT NULL))
@@ -1022,6 +1022,7 @@ pub async fn load_entity_facts_for_context(
             source_persona_id: row.try_get("source_persona_id")?,
             cross_persona_export: cross_persona_export != 0,
             origin_persona_id: row.try_get("origin_persona_id")?,
+            restricted: row.try_get("restricted")?,
         });
     }
 
@@ -1319,7 +1320,7 @@ pub async fn list_pending_cross_persona_exports(
 
     let rows = sqlx::query(
         "SELECT id, entity_id, field_name, field_value, sensitivity, sensitivity_severity,
-         source_persona_id, cross_persona_export, origin_persona_id
+         source_persona_id, cross_persona_export, origin_persona_id, restricted
          FROM entity_facts WHERE valid_until IS NULL AND cross_persona_export = 1
          AND (entity_id IS NULL
               OR entity_id NOT IN (SELECT id FROM entities WHERE owner_focus IS NOT NULL))
@@ -1341,6 +1342,7 @@ pub async fn list_pending_cross_persona_exports(
             source_persona_id: row.try_get("source_persona_id")?,
             cross_persona_export: cross_persona_export != 0,
             origin_persona_id: row.try_get("origin_persona_id")?,
+            restricted: row.try_get("restricted")?,
         });
     }
 
