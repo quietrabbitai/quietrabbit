@@ -337,9 +337,17 @@ async fn a_burst_of_requests_queues_one_copy() {
             .filter(|p| p.starts_with(root.path()))
             .count()
     };
+    // Nothing has been awaited since, so no task has ended in between.
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
     for _ in 0..20 {
         request(&pool);
     }
+    assert_eq!(tasks() - before, 1);
     assert_eq!(mine(), 1);
     drop(held);
     settle().await;
@@ -385,4 +393,27 @@ fn the_other_tightening_writes_keep_the_spare_current() {
     ] {
         assert_eq!(source.matches(call).count(), times, "{call}");
     }
+}
+
+/// VACUUM copies a row that breaks a CHECK without a word: the copy is judged
+/// before it takes the good spare's place.
+#[tokio::test]
+async fn a_copy_that_fails_its_check_does_not_replace_the_spare() {
+    let (root, pool) = root_with("alice").await;
+    refresh(&pool).await;
+    let good = std::fs::read(spare_path(root.path())).unwrap();
+    // One connection: the pragma is its own.
+    let mut one = pool.acquire().await.unwrap();
+    for sql in [
+        "CREATE TABLE t (n INTEGER CHECK (n > 0))",
+        "PRAGMA ignore_check_constraints = ON",
+        "INSERT INTO t VALUES (-1)",
+    ] {
+        sqlx::query(sql).execute(&mut *one).await.unwrap();
+    }
+    drop(one);
+
+    refresh(&pool).await;
+    assert_eq!(std::fs::read(spare_path(root.path())).unwrap(), good);
+    assert!(!root.path().join("instance/shared.spare.tmp").exists());
 }
