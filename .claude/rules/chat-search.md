@@ -43,6 +43,9 @@ words typed (every word, else any word), then messages that may mean the same, w
   model call goes in `other_background_work` (items.id=1099's is not there yet).
 - Drops its request within 100 ms when any of those starts, on lock, sign-out and key rotation. One
   batch holds one Sweep lease and reads the key fresh.
+- With no model installed, each Persona's database is opened and cleared once per unlocked account,
+  then left alone; one that could not be cleared is tried again. The task then looks once a minute.
+  A model that has arrived waits out a full quiet period before anything is sent.
 - A piece the model refuses gets an empty vector and is not asked for again. At most 64 pieces of a
   message are indexed.
 

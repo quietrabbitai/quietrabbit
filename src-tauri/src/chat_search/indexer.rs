@@ -7,6 +7,7 @@
 //! waits for at most one batch. Lock and sign-out stop it within [`WATCH`].
 //! Nothing here logs message text.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -120,6 +121,14 @@ pub struct Indexer {
     last_busy: Option<Instant>,
     /// Set when there was nothing to do: no look before this.
     rest_until: Option<Instant>,
+    /// The last look found no model.
+    absent: bool,
+    /// While the model is not installed: the Personas whose files have been
+    /// cleared since this account was unlocked. They are not opened again.
+    cleared: HashSet<String>,
+    /// Messages databases this indexer has tried to open.
+    #[cfg(test)]
+    opens: usize,
 }
 
 impl Indexer {
@@ -129,6 +138,10 @@ impl Indexer {
             quiet,
             last_busy: None,
             rest_until: None,
+            absent: false,
+            cleared: HashSet::new(),
+            #[cfg(test)]
+            opens: 0,
         }
     }
 
@@ -136,6 +149,7 @@ impl Indexer {
     pub async fn step(&mut self, world: &World<'_>) -> Tick {
         let Some(user_id) = world.keys.user_id().await else {
             self.rest_until = None;
+            self.cleared.clear();
             return Tick::NoAccount;
         };
         if busy(world, &user_id) {
@@ -168,6 +182,7 @@ impl Indexer {
             return Tick::NoAccount;
         }
         let Some(base) = trusted_base_url() else {
+            self.absent = true;
             return Tick::NoModel;
         };
         let installed = self
@@ -176,7 +191,20 @@ impl Indexer {
             .await;
         let remove_all = installed == PinCheck::NotInstalled;
         if installed != PinCheck::Matches && !remove_all {
+            self.absent = true;
             return Tick::NoModel;
+        }
+        if remove_all {
+            self.absent = true;
+        } else {
+            // Vectors can be made again, so a removal clears again.
+            self.cleared.clear();
+            if std::mem::take(&mut self.absent) {
+                // The task slept and did not watch for other work: the quiet
+                // period starts now.
+                self.last_busy = Some(Instant::now());
+                return Tick::NotQuiet;
+            }
         }
         let Ok(personas) = persona_store::list_persona_ids_for_user(world.pool, user_id).await
         else {
@@ -188,25 +216,35 @@ impl Indexer {
             if !may_go_on(world, user_id, &lease).await {
                 return Tick::Interrupted;
             }
+            if remove_all && self.cleared.contains(&persona_id) {
+                continue;
+            }
             // Never creates a database: a Persona without one has no chats.
             if !has_messages_db(user_id, &persona_id) {
                 continue;
+            }
+            #[cfg(test)]
+            {
+                self.opens += 1;
             }
             let Ok(mut conn) = message_store::open_messages_db(user_id, &persona_id, &key).await
             else {
                 log::warn!("chat_search: a messages database could not be opened");
                 continue;
             };
-            let found = if remove_all {
-                // The model was removed: so are the vectors it made.
-                store::clear_vectors(&mut conn).await.map(|()| Vec::new())
-            } else {
-                match store::drop_other_marks(&mut conn, &mark).await {
-                    Ok(()) => {
-                        store::pending(&mut conn, &persona_id, &mark, MESSAGES_PER_BATCH).await
-                    }
-                    Err(e) => Err(e),
+            if remove_all {
+                // The model was removed: so are the vectors it made. One
+                // that fails stays off the list and is tried again.
+                let done = store::clear_vectors(&mut conn).await;
+                let _ = conn.close().await;
+                if done.is_ok() {
+                    self.cleared.insert(persona_id);
                 }
+                continue;
+            }
+            let found = match store::drop_other_marks(&mut conn, &mark).await {
+                Ok(()) => store::pending(&mut conn, &persona_id, &mark, MESSAGES_PER_BATCH).await,
+                Err(e) => Err(e),
             };
             let _ = conn.close().await;
             let Ok(found) = found else {
@@ -333,6 +371,17 @@ pub async fn remove_all_vectors(
     result
 }
 
+/// How long the task sleeps after a look.
+fn pause_after(tick: Tick) -> Duration {
+    match tick {
+        // Straight on while there is work: a batch is small.
+        Tick::Indexed(_) => WATCH,
+        // Most computers: no model. One look a minute notices a download.
+        Tick::NoModel => REST,
+        _ => TICK,
+    }
+}
+
 /// The task main.rs supervises.
 pub async fn run(app: tauri::AppHandle) {
     use tauri::Manager;
@@ -348,11 +397,8 @@ pub async fn run(app: tauri::AppHandle) {
             other_work: other_background_work,
         };
         // Straight on while there is work: a batch is small.
-        let wait = match indexer.step(&world).await {
-            Tick::Indexed(_) => WATCH,
-            _ => TICK,
-        };
-        tokio::time::sleep(wait).await;
+        let tick = indexer.step(&world).await;
+        tokio::time::sleep(pause_after(tick)).await;
     }
 }
 

@@ -377,3 +377,154 @@ async fn vectors_are_stored_only_under_the_encryption_and_leave_on_removal() {
     remove_all_vectors(&env.pool, USER, &key()).await.unwrap();
     assert!(env.rows().await.is_empty());
 }
+
+fn no_model() -> Canned {
+    Canned::json(200, r#"{"models":[]}"#)
+}
+
+/// A look that does not wait out the rest after the last one.
+async fn look(env: &Env, indexer: &mut Indexer) -> Tick {
+    indexer.rest_until = None;
+    env.step(indexer).await
+}
+
+const PLANTED: &str = "INSERT INTO message_vectors VALUES ('m1', 0, 'planted', 1, x'00000000')";
+
+#[tokio::test]
+async fn without_the_model_the_files_are_cleared_once_and_then_left_alone() {
+    let env = Env::new().await;
+    env.say("m1", "text").await;
+    env.run(PLANTED).await;
+    let (server, _port) = sidecar(vec![no_model(), no_model(), no_model()]);
+    let mut indexer = no_wait();
+    assert_eq!(env.step(&mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 1);
+    assert!(env.rows().await.is_empty());
+
+    env.run(PLANTED).await;
+    for _ in 0..2 {
+        assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    }
+    assert_eq!(indexer.opens, 1);
+    assert_eq!(env.rows().await.len(), 1);
+    assert_eq!(paths(&server).len(), 3);
+}
+
+#[tokio::test]
+async fn a_model_that_was_there_and_is_removed_is_cleared_after_again() {
+    let env = Env::new().await;
+    env.say("m1", "text").await;
+    // The embed call reads the digest itself: two reads for one batch.
+    let (_server, _port) = sidecar(vec![
+        no_model(),
+        pinned(),
+        pinned(),
+        pinned(),
+        vectors(1),
+        no_model(),
+    ]);
+    let mut indexer = no_wait();
+    assert_eq!(env.step(&mut indexer).await, Tick::NoModel);
+    // It has arrived: the quiet period starts before anything is sent.
+    assert_eq!(look(&env, &mut indexer).await, Tick::NotQuiet);
+    assert_eq!(env.step(&mut indexer).await, Tick::Indexed(1));
+    assert_eq!(env.rows().await.len(), 1);
+    assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    assert!(env.rows().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_database_that_could_not_be_cleared_is_tried_again() {
+    const BROKEN: &str = "66666666-6666-4666-8666-666666666666";
+    let env = Env::new().await;
+    env.say("m1", "text").await;
+    crate::test_support::grant_persona(&env.pool, USER, BROKEN).await;
+    let dir = crate::persistence::path_segment::persona_dir(USER, BROKEN).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("messages.db");
+    std::fs::write(&db, b"not a database").unwrap();
+
+    let (_server, _port) = sidecar(vec![no_model(), no_model(), no_model(), no_model()]);
+    let mut indexer = no_wait();
+    assert_eq!(env.step(&mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 2);
+    // Only the one that failed.
+    assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 3);
+    std::fs::remove_file(&db).unwrap();
+    crate::persistence::migrations::forget_migrated_for_test(&db);
+    drop(
+        message_store::open_messages_db(USER, BROKEN, &key())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 4);
+    assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 4);
+}
+
+#[tokio::test]
+async fn another_account_unlocked_later_gets_its_own_turn() {
+    const SECOND: &str = "indexer-user-2";
+    const THEIRS: &str = "77777777-7777-4777-8777-777777777777";
+    let env = Env::new().await;
+    env.say("m1", "text").await;
+    crate::test_support::grant_persona(&env.pool, SECOND, THEIRS).await;
+    chat_store::ensure_chat_and_bump_activity(SECOND, THEIRS, &key(), "chat-1", None)
+        .await
+        .unwrap();
+
+    let (_server, _port) = sidecar(vec![no_model(), no_model(), no_model()]);
+    let mut indexer = no_wait();
+    assert_eq!(env.step(&mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 1);
+    env.keys().clear().await;
+    assert_eq!(env.step(&mut indexer).await, Tick::NoAccount);
+    crate::test_support::populate_registry(&env.keys(), SECOND, KEY).await;
+    assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 2);
+
+    // The first account again, after a lock: its own turn once more.
+    env.keys().clear().await;
+    assert_eq!(env.step(&mut indexer).await, Tick::NoAccount);
+    crate::test_support::populate_registry(&env.keys(), USER, KEY).await;
+    assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 3);
+}
+
+#[test]
+fn with_no_model_the_task_wakes_once_a_minute() {
+    assert_eq!(pause_after(Tick::NoModel), REST);
+    assert_eq!(pause_after(Tick::Indexed(1)), WATCH);
+    for tick in [
+        Tick::NoAccount,
+        Tick::NotQuiet,
+        Tick::UpToDate,
+        Tick::Failed,
+    ] {
+        assert_eq!(pause_after(tick), TICK, "{tick:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_delete_that_failed_is_tried_again() {
+    let env = Env::new().await;
+    env.say("m1", "text").await;
+    env.run(PLANTED).await;
+    env.run(
+        "CREATE TRIGGER planted_stop BEFORE DELETE ON message_vectors \
+         BEGIN SELECT RAISE(ABORT, 'planted'); END",
+    )
+    .await;
+    let (_server, _port) = sidecar(vec![no_model(), no_model(), no_model()]);
+    let mut indexer = no_wait();
+    assert_eq!(env.step(&mut indexer).await, Tick::NoModel);
+    assert_eq!(env.rows().await.len(), 1);
+
+    env.run("DROP TRIGGER planted_stop").await;
+    assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    assert!(env.rows().await.is_empty());
+    assert_eq!(look(&env, &mut indexer).await, Tick::NoModel);
+    assert_eq!(indexer.opens, 2);
+}
