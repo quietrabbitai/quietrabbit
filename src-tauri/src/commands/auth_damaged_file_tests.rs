@@ -413,23 +413,40 @@ async fn sign_in_finishes_a_replacement_that_was_stopped() {
 /// made.
 #[tokio::test]
 async fn an_emptied_account_list_never_offers_a_new_account() {
-    let account = Account::new().await;
-    sqlx::query("DELETE FROM users")
-        .execute(&account.env.pool)
+    let _lock = crate::test_support::ENV_MUTEX.lock().await;
+    let saved = std::env::var("QR_DATA_ROOT").ok();
+    let root = tempfile::tempdir().unwrap();
+    std::env::set_var("QR_DATA_ROOT", root.path());
+    crate::persistence::migrations::migrate_shared_db()
         .await
         .unwrap();
-    let asked = crate::commands::auth::get_bootstrap_state(account.app.state()).await;
+    let pool =
+        sqlx::SqlitePool::connect_with(crate::providers::utils::connect_options_unencrypted(
+            &crate::providers::utils::db_path_shared(),
+        ))
+        .await
+        .unwrap();
+    let folder = crate::persistence::path_segment::user_dir("u1").unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("signed_in"), b"").unwrap();
+    let app = mock_app_with_registry(pool.clone());
+    let asked = crate::commands::auth::get_bootstrap_state(app.state()).await;
     assert_eq!(asked.map(drop), Err("account_list_lost".to_owned()));
     let made = crate::commands::auth::create_account(
         "Bob".to_owned(),
         "a long enough passphrase".to_owned(),
         "a long enough passphrase".to_owned(),
-        account.app.state(),
-        account.app.state(),
-        account.app.state(),
+        app.state(),
+        app.state(),
+        app.state(),
     )
     .await;
     assert_eq!(made, Err("account_list_lost".to_owned()));
+    pool.close().await;
+    match saved {
+        Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+        None => std::env::remove_var("QR_DATA_ROOT"),
+    }
 }
 
 /// A damaged file of one Persona is listed, set aside only when asked, and the
