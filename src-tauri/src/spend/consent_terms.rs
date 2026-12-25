@@ -109,10 +109,14 @@ pub const PROVIDER_COLUMNS: &[(&str, Handling)] = {
         ("free_tier", Told),
         ("plan_inclusion", Told),
         ("activation_status", Told),
-        // The Cloud Chat pane's address and sign-in hosts: no consent record
-        // covers the pane, and an API call never uses them.
+        // The next three belong to the Cloud Chat pane, which has no consent
+        // record. None is read for an API send (commands/cloud_chat_pane.rs,
+        // chat_destinations.rs and model_install.rs are the only readers).
+        // The page the pane loads. An API send goes to base_url_template.
         ("launch_url", Ignored),
+        // Hosts the pane may sign in on. No API send reads them.
         ("login_hosts", Ignored),
+        // Whether a picker lists the row. It sends nothing.
         ("cloud_chat_visible", Ignored),
         ("last_reviewed_at", Ignored),
         ("review_trigger_note", Ignored),

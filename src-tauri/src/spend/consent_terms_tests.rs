@@ -584,3 +584,101 @@ fn the_document_holds_every_asking_provider_column() {
         assert!(text.contains(&format!("\"{key}\":")), "{column}");
     }
 }
+
+#[test]
+fn an_equal_retention_or_a_newly_stated_one_is_covered() {
+    let mut cat = Cat::new();
+    cat.provider.retains_data = true;
+    assert_eq!(
+        after(&cat, |c| c.provider.retention_days = Some(30)),
+        Verdict::Covered
+    );
+    assert_eq!(
+        after(&cat, |c| c.models[0].retention_days_override = Some(30)),
+        Verdict::Covered
+    );
+    cat.provider.retention_days = Some(30);
+    assert_eq!(after(&cat, |_| {}), Verdict::Covered);
+}
+
+#[test]
+fn a_provider_term_the_agreement_does_not_hold_counts_as_different() {
+    let now = json!({"a": 1, "b": 2});
+    assert!(!provider_worse(&now, &now));
+    assert!(provider_worse(&now, &json!({"a": 1})));
+    assert!(provider_worse(&json!({"a": 1}), &now));
+    assert!(provider_worse(&now, &json!({"a": 1, "c": 2})));
+    assert!(provider_worse(&now, &json!("not terms")));
+}
+
+#[test]
+fn a_tier_with_an_upper_bound_is_compared_at_the_bound() {
+    let mut cat = Cat::new();
+    let tiered = r#"{"input_per_mtok":2,"output_per_mtok":8,
+        "tiers":[{"prompt_tokens_up_to":1000,"input_per_mtok":1,"output_per_mtok":4}]}"#;
+    cat.price("fixture-model-a", Some(tiered));
+    for (text, verdict) in [
+        // The cheap rate now ends one token sooner.
+        (tiered.replace("1000", "999"), asks(AskReason::PriceHigher)),
+        (tiered.replace("1000", "1001"), Verdict::Covered),
+        (tiered.to_owned(), Verdict::Covered),
+    ] {
+        assert_eq!(
+            after(&cat, |c| c.price("fixture-model-a", Some(&text))),
+            verdict,
+            "{text}"
+        );
+    }
+    let over = r#"{"input_per_mtok":1,"output_per_mtok":4,
+        "tiers":[{"prompt_tokens_over":1000,"input_per_mtok":2,"output_per_mtok":8}]}"#;
+    cat.price("fixture-model-a", Some(over));
+    assert_eq!(
+        after(&cat, |c| c
+            .price("fixture-model-a", Some(&over.replace("1000", "999")))),
+        asks(AskReason::PriceHigher)
+    );
+}
+
+#[test]
+fn a_model_agreed_in_an_older_row_is_held_to_that_agreement() {
+    let mut cat = Cat::new();
+    cat.add("fixture-model-b", Some(PAID));
+    let older = agreement(&cat.doc("fixture-model-a"));
+    let latest = agreement(&cat.doc("fixture-model-b"));
+    let rows = [latest, older];
+    let mut dearer = cat.clone();
+    dearer.price(
+        "fixture-model-a",
+        Some(r#"{"input_per_mtok":9,"output_per_mtok":9}"#),
+    );
+    assert_eq!(
+        consent_covers(&rows, None, &dearer.doc("fixture-model-a")),
+        asks(AskReason::PriceHigher)
+    );
+    let mut gone = cat.clone();
+    gone.models.remove(0);
+    assert_eq!(
+        consent_covers(&rows, None, &gone.doc("fixture-model-a")),
+        asks(AskReason::ModelRowGone)
+    );
+}
+
+/// The reason is the first line of the rule that applies.
+#[test]
+fn the_first_line_that_applies_names_the_reason() {
+    let cat = Cat::new();
+    assert_eq!(
+        after(&cat, |c| {
+            c.provider.trains_on_data_by_default = true;
+            c.models[0].status = ModelStatus::Retired;
+        }),
+        asks(AskReason::ProviderTerms)
+    );
+    assert_eq!(
+        after(&cat, |c| {
+            c.models[0].trains_on_data_override = Some(true);
+            c.price("fixture-model-a", None);
+        }),
+        asks(AskReason::ModelPrivacy)
+    );
+}
