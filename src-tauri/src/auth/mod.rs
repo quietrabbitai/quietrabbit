@@ -7,6 +7,7 @@
 // separation persistence/personal_store.rs already uses relative to
 // commands/personal.rs.
 
+pub mod account_files;
 pub mod data_key;
 pub mod envelope_payload;
 pub mod envelope_signing;

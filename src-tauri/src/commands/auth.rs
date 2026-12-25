@@ -57,6 +57,7 @@ use std::sync::OnceLock;
 
 use tauri::State;
 
+use crate::auth::account_files::{self, AccountFile};
 use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
@@ -67,6 +68,7 @@ use crate::auth::user_store;
 use crate::commands::key_rotation::{
     answers_match, random_positions, NewRecoveryPhrase, WordAnswer,
 };
+use crate::persistence::migrations::MigrationError;
 use crate::persistence::persona_store;
 use crate::persistence::recovery_confirmation_store;
 
@@ -598,9 +600,12 @@ pub async fn login(
                 // items.id=630: register the epoch BEFORE any database is
                 // opened, so its subkey is derived for the right epoch.
                 epoch_guard::set_resident(&user.id, wrapper.key_epoch);
-                if let Err(e) = establish_account_dbs(&user.id, &dek).await {
+                if let Err((file, e)) = establish_account_dbs(&user.id, &dek).await {
+                    let answer =
+                        account_files::sign_in_answer(&user.id, &dek, wrapper.key_epoch, file, &e)
+                            .await;
                     epoch_guard::clear_resident_for(&user.id);
-                    return Err(e);
+                    return Err(answer);
                 }
                 finish_login(
                     &user.id,
@@ -797,7 +802,9 @@ async fn create_account_atomically(
     epoch_guard::set_resident(user_id, key_epoch);
 
     let result = async {
-        establish_account_dbs(user_id, &material.dek).await?;
+        establish_account_dbs(user_id, &material.dek)
+            .await
+            .map_err(|(_, e)| e.to_string())?;
 
         // items.id=289, decisions.id=677: derived once here purely to get
         // the public key for the shared.db write below (create_user_with_wrapper
@@ -856,25 +863,20 @@ async fn discard_half_built_account(user_id: &str) {
 async fn establish_account_dbs(
     user_id: &str,
     dek: &[u8; kdf::MASTER_KEY_LEN],
-) -> Result<(), String> {
+) -> Result<(), (AccountFile, MigrationError)> {
     let dek_hex = zeroize::Zeroizing::new(key_hex(dek));
     // Establishes integration_keys.db under the real key (migrate_keys_db is
     // create-or-migrate).
     crate::persistence::migrations::migrate_keys_db(user_id, &dek_hex)
         .await
-        // MigrationError's Display impl (via #[error(...)] on each
-        // variant) already produces a message -- only the Failed
-        // variant carries a plain_language field specifically,
-        // matching it alone would miss Locked/Sqlx/Io. e.to_string()
-        // via Display covers all four correctly.
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (AccountFile::Keys, e))?;
 
     // Establishes cloud_chat_cookies.db, same create-or-migrate call shape
     // as integration_keys.db just above (items.id=224 resolution,
     // decisions.id=711) -- see tier3_cookies_001.sql's own header.
     crate::persistence::migrations::migrate_tier3_cookies_db(user_id, &dek_hex)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (AccountFile::Cookies, e))?;
     Ok(())
 }
 
@@ -1720,6 +1722,10 @@ pub async fn get_session(
 }
 
 #[cfg(test)]
+#[path = "auth_damaged_file_tests.rs"]
+mod damaged_file_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::registry::UnlockedGroupKey;
@@ -1743,11 +1749,11 @@ mod tests {
     /// 15 bytes with the id, the kernel's limit for a thread name).
     const FIXTURE_THREADS: &str = "qrfx-auth-";
 
-    struct TestEnv {
+    pub(super) struct TestEnv {
         _tempdir: tempfile::TempDir,
         _lock: tokio::sync::MutexGuard<'static, ()>,
         saved_root: Option<String>,
-        pool: sqlx::SqlitePool,
+        pub(super) pool: sqlx::SqlitePool,
     }
 
     impl Drop for TestEnv {
@@ -1763,7 +1769,7 @@ mod tests {
         }
     }
 
-    async fn setup() -> TestEnv {
+    pub(super) async fn setup() -> TestEnv {
         let lock = ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
 
@@ -1799,7 +1805,9 @@ mod tests {
     /// file (verified against tauri 2.11.x docs this session). Commands
     /// are called directly as functions, not through the IPC layer -- this
     /// tests login()/logout_core()'s own logic, not Tauri's invoke plumbing.
-    fn mock_app_with_registry(pool: sqlx::SqlitePool) -> tauri::App<tauri::test::MockRuntime> {
+    pub(super) fn mock_app_with_registry(
+        pool: sqlx::SqlitePool,
+    ) -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_app();
         app.manage(KeyRegistry::default());
         app.manage(GroupKeyRegistry::default());
@@ -2603,7 +2611,7 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    async fn do_login(
+    pub(super) async fn do_login(
         app: &tauri::App<tauri::test::MockRuntime>,
         name: &str,
         password: &str,

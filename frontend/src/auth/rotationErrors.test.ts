@@ -128,6 +128,17 @@ assert.equal(
   classifyLoginError("This account was created before the data-key format and can't be opened"),
   'legacyAccount',
 )
+// items.id=1083: an account file that can't be opened.
+for (const [answer, problem] of [
+  ['account_file_damaged_use_phrase', 'fileDamagedUsePhrase'],
+  ['account_file_damaged', 'fileDamaged'],
+  ['account_file_busy', 'fileBusy'],
+  ['disk_full', 'diskFull'],
+  ['account_file_unreadable', 'fileUnreadable'],
+] as const) {
+  assert.equal(classifyLoginError(answer), problem)
+  assert.equal(loginErrorSuffix(problem), problem)
+}
 assert.equal(classifyLoginError("couldn't verify credentials: unsupported key wrapper format 1"), 'other')
 assert.equal(classifyLoginError('internal error: account exists with no salt record'), 'other')
 assert.equal(classifyLoginError(''), 'other')
