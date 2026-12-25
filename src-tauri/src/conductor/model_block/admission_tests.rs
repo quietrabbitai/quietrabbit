@@ -98,6 +98,7 @@ const PINNED_KEYS: &[&str] = &[
     "name",
     "need",
     "needs_recipient",
+    "open_length",
     "output_size",
     "output_var",
     "pacing",
@@ -115,6 +116,7 @@ const PINNED_KEYS: &[&str] = &[
     "tone",
     "top_p",
     "voice",
+    "whole",
 ];
 
 const FORBIDDEN_SUBSTRINGS: &[&str] = &[

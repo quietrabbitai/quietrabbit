@@ -3579,6 +3579,13 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 continue;
             }
 
+            // items.id=908: with no voice profile and no voice setting of the user's
+            // own, the voice step hands the draft on as it is, with no model call.
+            if self.pass_voice_step_on(&step) {
+                self.skipped_steps += 1;
+                continue;
+            }
+
             // items.id=129: a block step is internal bookkeeping, not
             // something the user is waiting on. It emits neither a start nor a
             // completion event: its verdict is advisory text and must not
@@ -4091,6 +4098,19 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         if let Some((var, id)) = done.published {
             self.store_vars.insert(var, id);
         }
+        // items.id=908: in quick mode the notes are written and drafted from in one
+        // pass, so what was just stored is seeded now and not only at the next pass.
+        // Every other mode shows the notes and waits.
+        if let Some(text) = done.stored_brief {
+            if self.launch.mode.as_deref() == Some("quick") {
+                self.store_tokens.seeds.insert(
+                    crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief
+                        .as_str()
+                        .to_owned(),
+                    text,
+                );
+            }
+        }
         // items.id=906: brief_show's text is the pass's reply. No model wrote it.
         if let Some(text) = done.reply {
             if let Some(track) = self.task_track.as_mut() {
@@ -4200,6 +4220,73 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             producer: None,
         });
         Ok(None)
+    }
+
+    /// items.id=908 (Jason's ruling): the voice step runs when the Persona has a
+    /// voice profile for this document type, or the user changed tone, formality,
+    /// directness or pacing from the type's default. Otherwise, for a cb-13 apply
+    /// row, the input is recorded under the row's output name and no model is asked.
+    /// Returns true when the row was handled that way.
+    fn pass_voice_step_on(&mut self, step: &ActionDefinition) -> bool {
+        use crate::conductor::model_block::voice::VoiceMode;
+        use crate::conductor::model_block::BlockSpec;
+
+        let input_var = self.focus_def.as_ref().and_then(|def| {
+            def.model_origins
+                .iter()
+                .find(|o| o.action_id == step.action_id)
+                .and_then(|o| match &o.parsed.spec {
+                    BlockSpec::Voice(v) if v.mode == VoiceMode::Apply => v.input_var.clone(),
+                    _ => None,
+                })
+        });
+        let (Some(input_var), Some(output_var)) = (input_var, step.output_var.clone()) else {
+            return false;
+        };
+        let document_type = self.launch.document_type.clone();
+        let has_profile = self
+            .personal_track
+            .as_ref()
+            .is_some_and(|t| !t.voice_profile_for(document_type.as_deref()).is_empty());
+        if has_profile || self.voice_settings_changed() {
+            return false;
+        }
+        let Some(track) = self.task_track.as_mut() else {
+            return false;
+        };
+        let Some(input) = track
+            .steps()
+            .iter()
+            .rev()
+            .find(|s| s.output_var.as_deref() == Some(input_var.as_str()))
+        else {
+            return false;
+        };
+        let mut passed = input.clone();
+        passed.action_id = step.action_id.clone();
+        passed.output_var = Some(output_var);
+        track.add_step(passed);
+        true
+    }
+
+    /// Whether the run's tone, formality, directness or pacing is not its document
+    /// type's default (a saved adjustment or a change for this run).
+    fn voice_settings_changed(&self) -> bool {
+        let (Some(run), Some(id)) = (&self.launch.settings, &self.launch.document_type) else {
+            return false;
+        };
+        let Ok(registry) = crate::conductor::model_block::document_type::registry() else {
+            return false;
+        };
+        registry
+            .types
+            .iter()
+            .find(|t| &t.id == id)
+            .is_some_and(|t| {
+                let d = &t.settings;
+                (&d.tone, &d.formality, &d.directness, &d.pacing)
+                    != (&run.tone, &run.formality, &run.directness, &run.pacing)
+            })
     }
 
     /// items.id=129: run a composition-authored block step. Pure over the
@@ -13113,7 +13200,7 @@ mod tests {
         include_str!("../../../app/core_artifacts/focuses/writing-assistant.focus");
 
     /// items.id=903: the Writing Assistant's enumerated guard paths (constraint 5).
-    const WRITING_ASSISTANT_PATHS: usize = 216;
+    const WRITING_ASSISTANT_PATHS: usize = 180;
 
     /// The seeded writing-assistant row, loaded through the DB path only (no
     /// bundled-file cross-check).
@@ -13122,6 +13209,96 @@ mod tests {
             .await
             .expect("seeded writing-assistant must load")
             .expect("shared_038 seeds a writing-assistant row")
+    }
+
+    /// items.id=908: the voice step runs for a voice profile or a voice setting the
+    /// user changed; otherwise the draft is handed on unchanged with no model call.
+    #[tokio::test]
+    async fn the_voice_step_runs_only_for_a_profile_or_a_changed_setting() {
+        with_temp_data_root(async {
+            let pool = block_load_pool().await;
+            let def = seeded_wa(&pool).await;
+            let voice = def
+                .steps
+                .iter()
+                .find(|s| s.action_id == "draft_voice")
+                .unwrap()
+                .clone();
+            let draft = def
+                .steps
+                .iter()
+                .find(|s| s.action_id == "draft")
+                .unwrap()
+                .clone();
+            let registry = crate::conductor::model_block::document_type::registry().unwrap();
+            let shipped = registry
+                .document_type("rma_letter")
+                .unwrap()
+                .settings
+                .clone();
+            let run_with = |tone: Option<&str>, profile: &[(&str, Option<&str>)]| {
+                let mut run = run_with_persona("p");
+                run.focus_def = Some(def.clone());
+                let mut settings = shipped.clone();
+                if let Some(t) = tone {
+                    settings.tone = t.to_owned();
+                }
+                run.launch.settings = Some(settings);
+                run.launch.document_type = Some("rma_letter".to_owned());
+                let mut personal = PersonalTrack::new();
+                personal
+                    .set_voice_rows(
+                        profile
+                            .iter()
+                            .map(|(value, document_type)| crate::conductor::types::VoiceRow {
+                                precedence: 0,
+                                document_type: document_type.map(str::to_owned),
+                                attribute: "tone".to_owned(),
+                                value: (*value).to_owned(),
+                            })
+                            .collect(),
+                    )
+                    .unwrap();
+                run.personal_track = Some(personal);
+                let mut track = TaskTrack::new();
+                track.add_step(TaskStep {
+                    action_id: "draft".to_owned(),
+                    output_var: Some("draft_text".to_owned()),
+                    content: "Dear Ana".to_owned(),
+                    sensitivity_severity: 3,
+                    routing_tier_used: 1,
+                    personal_flagged: true,
+                    audit_unavailable: false,
+                    truncated: true,
+                    producer: None,
+                });
+                run.task_track = Some(track);
+                run
+            };
+
+            let mut plain = run_with(None, &[]);
+            assert!(plain.pass_voice_step_on(&voice));
+            let track = plain.task_track.as_ref().unwrap();
+            assert_eq!(track.get_output("final_text"), Some("Dear Ana"));
+            // What the draft carried, the handed-on copy carries.
+            let last = track.steps().last().unwrap();
+            assert_eq!(last.action_id, "draft_voice");
+            assert_eq!(last.sensitivity_severity, 3);
+            assert!(last.personal_flagged && last.truncated);
+
+            // A row for another document type is not this run's profile.
+            assert!(run_with(None, &[("dry", Some("essay_section"))]).pass_voice_step_on(&voice));
+            for mut voiced in [
+                run_with(None, &[("dry", None)]),
+                run_with(None, &[("dry", Some("rma_letter"))]),
+                run_with(Some("warm"), &[]),
+            ] {
+                assert!(!voiced.pass_voice_step_on(&voice));
+                assert_eq!(voiced.task_track.unwrap().get_output("final_text"), None);
+            }
+            assert!(!run_with(None, &[]).pass_voice_step_on(&draft));
+        })
+        .await;
     }
 
     /// items.id=903: the .focus file is display metadata and a local fallback. The DB
@@ -13179,7 +13356,6 @@ mod tests {
                 [
                     "brief",
                     "draft",
-                    "draft_again",
                     "high_revise",
                     "once_draft",
                     "quick_draft",

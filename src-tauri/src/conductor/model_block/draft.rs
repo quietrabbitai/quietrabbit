@@ -126,23 +126,42 @@ pub(crate) fn expand(
         )
     })?;
 
+    // items.id=908: a letter or note at its own length is asked for whole, with no
+    // word count. A length the user chose is asked for as before.
+    let open = t.open_length && settings.length == t.settings.length;
+    // Ruling 1: letters and notes get the strict wording, unless the user moved
+    // latitude for this run or this type.
+    let latitude = if t.open_length && settings.latitude == t.settings.latitude {
+        crate::conductor::model_block::document_type::Latitude::Strict
+    } else {
+        settings.latitude
+    };
     let mut lines: Vec<String> = vec![
         fill(&p.lead, &[("form", &t.form)]),
-        p.latitude(settings.latitude).to_owned(),
+        p.latitude(latitude).to_owned(),
+    ];
+    if open {
+        lines.push(p.whole.clone());
+    }
+    lines.extend([
         fill(&p.output_only, &[("form", &t.form)]),
         String::new(),
         format!("{} {}", p.format_label, t.format_note),
-        fill(
+    ]);
+    if !open {
+        lines.push(fill(
             &p.length,
             &[
                 ("min_words", &length.min_words.to_string()),
                 ("max_words", &length.max_words.to_string()),
             ],
-        ),
+        ));
+    }
+    lines.extend([
         String::new(),
         p.brief_label.clone(),
         format!("{{{}}}", spec.brief_var),
-    ];
+    ]);
     if let Some(v) = &spec.sender_var {
         lines.extend([String::new(), p.sender_label.clone(), format!("{{{v}}}")]);
     }
@@ -276,7 +295,9 @@ mod tests {
         );
         assert!(t.contains("Use only the points and facts supplied here."));
         assert!(t.contains("Output only the letter itself"));
-        assert!(t.contains("Aim for between 150 and 250 words."));
+        // items.id=908: a letter is asked for whole, with no word count.
+        assert!(t.contains("Write it as a whole letter or message"), "{t}");
+        assert!(!t.contains("Aim for between"), "{t}");
         assert!(t.contains("{content_brief}") && t.contains("{sender_details}"));
         assert!(!t.contains("{user_input}") && !t.contains("{persona_context}"));
         // Strict: no framing allowance, no invention.
@@ -289,19 +310,18 @@ mod tests {
     }
 
     #[test]
-    fn framed_cover_letter_uses_the_framed_sentence_and_names_the_context() {
+    fn a_cover_letter_gets_the_strict_wording_and_names_the_context() {
         let step = expand_json(&cover_letter(), false, ExternalAccess::AnonymousRequired).unwrap();
         let t = &step.prompt_template;
         assert!(
             t.starts_with("Write a plain, complete cover letter from the points below."),
             "{t}"
         );
-        assert!(
-            t.contains("You may frame the supplied points persuasively"),
-            "{t}"
-        );
-        assert!(t.contains("Do not add any new fact"));
-        assert!(!t.contains("Use only the points and facts supplied here."));
+        // items.id=908 ruling 1: the type is framed, and at its own latitude a
+        // letter is still asked for in the strict words.
+        assert!(t.contains("Use only the points and facts supplied here."), "{t}");
+        assert!(!t.contains("frame the supplied points"), "{t}");
+        assert!(t.contains("Write it as a whole letter or message"), "{t}");
         assert!(t.contains("{writer_context}"));
         assert_eq!(
             step.declared_inputs,
@@ -344,8 +364,6 @@ mod tests {
         let strict = expand_json(&example(), false, ExternalAccess::LocalOnly).unwrap();
         assert!(strict.prompt_template.contains(polish));
         assert_eq!(strict.prompt_template.matches(polish).count(), 1);
-        let framed = expand_json(&cover_letter(), false, ExternalAccess::LocalOnly).unwrap();
-        assert!(!framed.prompt_template.contains(polish));
         let mut free = example();
         free["spec"]["document_type"] = json!("creative_story");
         free["spec"]["sender_var"] = Value::Null;
