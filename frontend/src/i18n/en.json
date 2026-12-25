@@ -473,6 +473,8 @@
       "replyDidNotFinish": "That reply didn't finish.",
       "replyStopped": "This reply was stopped.",
       "replyStoppedPartway": "This reply was stopped. It shows what was written up to then.",
+      "replyLengthLimit": "This reply reached its length limit.",
+      "continueButton": "Continue",
       "stop": "Stop",
       "stopLabel": "Stop writing the reply",
       "stopError": "The reply couldn't be stopped: {{message}}",
@@ -735,7 +737,11 @@
       "tagKeptBack": "Kept back",
       "tagChoice": "Your choice",
       "tagBackground": "Background check",
-      "quickChat": "Quick chat",
+      "tagCopied": "Copied",
+      "copiedText": "Copied text",
+      "copiesOne": "{{count}} copy",
+      "copiesOther": "{{count}} copies",
+      "plainChat": "Quiet Rabbit Chat",
       "aFocus": "A Focus",
       "runsOne": "{{count}} run",
       "runsOther": "{{count}} runs",
@@ -803,7 +809,8 @@
         "choiceOutputChecked": "A finished draft was checked for private details before it was shown.",
         "sentWebSearch": "You opened a web search in DuckDuckGo.",
         "sentWebSearchPrivate": "You opened a web search in DuckDuckGo that included private details.",
-        "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent."
+        "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent.",
+        "tookCopied": "You copied text after a privacy check. Quiet Rabbit can't tell where it went."
       }
     },
     "webSearch": {
@@ -901,12 +908,16 @@
     "cloudChatAccessPane": {
       "heading": "Cloud Chat",
       "qrBannerName": "Quiet Rabbit — this conversation",
+      "newChatButton": "New chat",
       "loadingProviders": "Loading providers…",
       "providerError": "Could not load providers: {{message}}",
       "openError": "Could not open pane(s): {{message}}",
       "contentEmptyPrompt": "Select a provider to start a Cloud Chat.",
       "contentCloseButton": "Close this session",
       "popupCloseButton": "Close popup",
+      "notLoadedMessage": "This page was not loaded, because data left from an earlier session could not be cleared first.",
+      "notLoadedRetry": "Try again",
+      "notLoadedClose": "Close",
       "contentHeadReclaimTitle": "Click to collapse Cloud Chat and bring Quiet Rabbit chat forward"
     }
   },
@@ -931,6 +942,12 @@
     "cellKeepPrivate": "Keep private",
     "cellReleaseOriginal": "Release original",
     "keepEverythingPrivate": "Keep everything private",
+    "rememberForCopies": "Remember this decision for copies",
+    "rememberForProvider": "Only for {{provider}}",
+    "rememberForThisProvider": "Only for this online service",
+    "rememberForAllOnline": "For all online services",
+    "copiesAskedSeparately": "Copies are asked about separately.",
+    "keptPrivateEverywhere": "Kept private everywhere, including copies.",
     "confirmKeepAllPrivate": "Confirm — keep all private?",
     "selectAllGeneralize": "Select all: Generalize",
     "confirmSelectAll": "Confirm — select all?",

@@ -135,7 +135,7 @@ export function applyAllCopyDecisions(
     user_modified_text: a.user_modified_text,
     category: '',
     fact_key: null,
-    save_for_persona: false,
+    remember: 'no',
   }))
   return applyCopyDecisions(
     text,

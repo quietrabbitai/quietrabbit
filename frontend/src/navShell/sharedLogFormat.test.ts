@@ -37,13 +37,14 @@ const t: T = (key, params) => {
 
 const group = (over: Partial<SharedLogGroup> = {}): SharedLogGroup => ({
   day: '2026-11-20',
-  focus: { id: 'writing-assistant', name: 'Writing Assistant', quick_chat: false },
+  focus: { id: 'writing-assistant', name: 'Writing Assistant', plain_chat: false },
   runs: 1,
   sends: 1,
   all_reviewed: true,
   providers: [{ id: 'p', name: 'Claude', mode: 'web' }],
   kept_back: 0,
   choices: 0,
+  copies: 0,
   background: 0,
   ...over,
 })
@@ -74,12 +75,12 @@ assert.equal(
   groupSummary(group({ sends: 0, providers: [], kept_back: 1, all_reviewed: false }), t),
   'Writing Assistant: 1 run · nothing left this computer · 1 thing kept back',
 )
-// Quick chat, an unresolved Focus and an unnamed provider.
+// Quiet Rabbit Chat, an unresolved Focus and an unnamed provider.
 assert.match(
-  groupSummary(group({ focus: { id: 'quick-ask', name: null, quick_chat: true } }), t),
-  /^Quick chat: /,
+  groupSummary(group({ focus: { id: 'quiet-rabbit-chat', name: null, plain_chat: true } }), t),
+  /^Quiet Rabbit Chat: /,
 )
-assert.match(groupSummary(group({ focus: { id: '', name: null, quick_chat: false } }), t), /^A Focus: /)
+assert.match(groupSummary(group({ focus: { id: '', name: null, plain_chat: false } }), t), /^A Focus: /)
 assert.match(
   groupSummary(group({ providers: [{ id: 'gone', name: null, mode: 'unknown' }] }), t),
   /send to an outside service/,
@@ -87,11 +88,11 @@ assert.match(
 
 // Months and days.
 assert.equal(
-  monthSummary({ month: '2026-10', runs: 2, sends: 1, kept_back: 0 }, t),
+  monthSummary({ month: '2026-10', runs: 2, sends: 1, kept_back: 0, copies: 0 }, t),
   'October 2026: 2 runs · 1 send · nothing kept back',
 )
 assert.equal(
-  monthSummary({ month: '2026-09', runs: 1, sends: 0, kept_back: 0 }, t),
+  monthSummary({ month: '2026-09', runs: 1, sends: 0, kept_back: 0, copies: 0 }, t),
   'September 2026: 1 run · nothing sent · nothing kept back',
 )
 assert.equal(dayLabel('2026-11-20'), 'Friday 20 Nov')
@@ -134,7 +135,7 @@ for (const raw of ['gate1_pass', 'something.new', '']) {
 // Every sentence key the Rust deck can send translates to a real, non-unknown string.
 const deck = fs.readFileSync(path.join(HERE, '..', '..', '..', 'src-tauri', 'src', 'commands', 'shared_log_deck.rs'), 'utf8')
 const production = deck.split('#[cfg(test)]')[0]
-const keys = new Set([...production.matchAll(/"((?:sent|held|bg|choice)\.[A-Za-z]+)"/g)].map((m) => m[1]))
+const keys = new Set([...production.matchAll(/"((?:sent|held|bg|choice|took)\.[A-Za-z]+)"/g)].map((m) => m[1]))
 assert.ok(keys.size >= 30, `found only ${keys.size} sentence keys in the deck`)
 for (const k of keys) {
   if (k === 'bg.unknown') continue
@@ -146,5 +147,21 @@ assert.equal(sentenceKey('bg.unknown'), 'navShell.shared.sentence.bgUnknown')
 // Hidden items split off (shown only under "Show background checks").
 const parts = splitItems([sent, { ...sent, tag: 'hidden' }])
 assert.deepEqual([parts.visible.length, parts.background.length], [1, 1])
+
+// items.id=1089: a line holding only copies never says nothing left this computer.
+const onlyCopies = group({
+  focus: { id: 'clipboard-copy', name: null, plain_chat: false },
+  runs: 0,
+  sends: 0,
+  providers: [],
+  kept_back: 0,
+  choices: 0,
+  copies: 2,
+  all_reviewed: false,
+})
+assert.equal(groupSummary(onlyCopies, t), 'Copied text: 2 copies')
+assert.equal(dayCount([onlyCopies], t), '2 copies')
+assert.equal(dayCount([group({ sends: 0 }), onlyCopies], t), '1 Focus · 2 copies')
+assert.equal(sentenceKey('took.copied'), 'navShell.shared.sentence.tookCopied')
 
 console.log('sharedLogFormat.test.ts: all assertions passed')

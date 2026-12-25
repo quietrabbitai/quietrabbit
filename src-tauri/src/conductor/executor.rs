@@ -231,7 +231,7 @@ pub struct StepContext {
     pub persona_context: String, // rendered MemoryBroker output (Phase 3)
     /// items.id=406: identity fields PG_GATE_3 needs to open outputs.db/
     /// personal.db for the fact-identity persistence cascade (prior-decision
-    /// query, pf_fact_mentions, pf_standing_preferences). Already present on
+    /// query, pf_fact_mentions, pf_remembered_answers). Already present on
     /// FocusRun (lifecycle.rs) — StepContext previously carried "step
     /// metadata only" and left identity to be borrowed separately alongside
     /// it, but gate3 itself now needs these directly, not just the logger
@@ -832,9 +832,7 @@ impl StepExecutor {
                 &prompt,
                 &ctx.store_tokens.device_seed,
             ));
-            let prompt = if hits.remove.is_empty() {
-                prompt
-            } else {
+            if !hits.remove.is_empty() {
                 privacy_gateway
                     .logger
                     .write(DisclosureLogEntry {
@@ -855,9 +853,8 @@ impl StepExecutor {
                     .map_err(|e| ConductorError::DisclosureLogWrite {
                         plain_language: e.plain_language.clone(),
                     })?;
-                crate::conductor::carry_scan::remove_values(&prompt, &hits.remove)
-            };
-            let spans = crate::conductor::carry_scan::source_spans(&prompt, &hits.ask);
+            }
+            let (prompt, spans) = crate::conductor::carry_scan::apply(&prompt, &hits);
             (prompt, spans)
         } else {
             (prompt, Vec::new())
@@ -11027,9 +11024,9 @@ mod tests {
     }
 
     /// items.id=1078: the shipped plain-chat template as it loads.
-    fn quick_ask_template() -> String {
+    fn plain_chat_template() -> String {
         let doc: serde_json::Value = serde_saphyr::from_str(include_str!(
-            "../../../app/core_artifacts/focuses/quick-ask.focus"
+            "../../../app/core_artifacts/focuses/quiet-rabbit-chat.focus"
         ))
         .unwrap();
         doc["steps"]["draft"]["prompt_template"]
@@ -11057,7 +11054,7 @@ mod tests {
         let latest = "Find out the fee and write to the council about it.";
         let fold = format!("User: Hello\nAssistant: Hi.\nUser: {latest}\n");
         let mut ctx = hosted_ctx(RunAttendance::Attended, "unused");
-        ctx.step.prompt_template = quick_ask_template();
+        ctx.step.prompt_template = plain_chat_template();
         ctx.user_input = fold.clone();
         ctx.user_messages = vec!["Hello".to_owned(), latest.to_owned()];
         let local = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
@@ -11076,7 +11073,7 @@ mod tests {
     #[test]
     fn the_external_render_never_holds_an_instruction_piece() {
         let mut ctx = hosted_ctx(RunAttendance::Attended, "unused");
-        ctx.step.prompt_template = quick_ask_template();
+        ctx.step.prompt_template = plain_chat_template();
         ctx.external_input = "User: Write the price today\n".to_owned();
         ctx.user_messages = vec!["Write the price today".to_owned()];
         let external =
@@ -11196,9 +11193,7 @@ mod tests {
             let mut rendered_by_tier = Vec::new();
             for tier in [1, 2] {
                 let mut slice = MemoryBroker::new()
-                    .assemble_context(
-                        user, persona, focus, None, &key_hex, tier, 8192, false, None, None,
-                    )
+                    .assemble_context(user, persona, focus, None, &key_hex, tier, 8192, None, None)
                     .await;
                 let scopes: Vec<String> = slice
                     .retrieved_blocks
@@ -12241,7 +12236,7 @@ mod tests {
     async fn the_shipped_focuses_load_and_no_template_names_persona_context() {
         with_temp_shared_db(|pool| async move {
             for focus in [
-                "quick-ask",
+                "quiet-rabbit-chat",
                 "writing-assistant",
                 "research-and-buy",
                 "role-assessment",

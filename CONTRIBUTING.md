@@ -55,7 +55,7 @@ Use the correct terms in all contributions:
 | **Action** | Task, Step |
 | **Guide** | Specialist, Agent, Assistant |
 | **Cloud Chat** | Tier 2 chat, Tier 3 chat |
-| **Quick Ask** | Quick Draft |
+| **Quiet Rabbit Chat** | Quick Ask, Quick Draft, Quick chat |
 | **Library** | Output store, Asset store |
 | **Optimizer** | Path Optimizer |
 | **.focus file** | .path file |

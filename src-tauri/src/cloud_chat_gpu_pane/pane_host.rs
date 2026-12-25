@@ -54,9 +54,9 @@
 //! `tao`'s own blocking GTK loop to notice a second, GTK-invisible
 //! winit/Wayland connection). With no second event loop, there is no second
 //! connection for `tao` to be blind to -- GTK's own main loop already owns
-//! the GLArea's draw cycle as a first-class `GSource` (the periodic
-//! `glib::timeout_add_local` in main.rs, and the GLArea's own `render`/`resize`
-//! signals). This is the expected, structural consequence of removing the
+//! the GLArea's draw cycle as a first-class `GSource` (the periodic redraw
+//! of `RedrawTimer`, running only while a pane is open, and the GLArea's own
+//! `render`/`resize` signals). This is the expected, structural consequence of removing the
 //! thing that caused the freeze bug -- worth verifying under sustained use,
 //! not just asserting from the argument (see the harness's own manual
 //! verification).
@@ -70,7 +70,7 @@
 //! `ClientBuilder`, `LifeSpanHandler`) are all untouched -- already correctly
 //! keyed by `PaneKey`, already orthogonal to windowing.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -105,8 +105,8 @@ use crate::cloud_chat_gpu_pane::render::{
 };
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
 use crate::commands::cloud_chat_pane::{
-    PaneKeyEventType, PaneLayoutState, PaneMouseButton, PaneRectFraction, PopupClosedPayload,
-    PopupOpenedPayload, ZoomDirection,
+    PaneKeyEventType, PaneLayoutState, PaneMouseButton, PaneNotLoadedPayload, PaneRectFraction,
+    PopupClosedPayload, PopupOpenedPayload, ZoomDirection,
 };
 
 /// Lifecycle of one pane's CEF browser -- unchanged from the prior design.
@@ -197,9 +197,10 @@ impl BrowserLifecycle {
         }
     }
 
-    /// The clear was not answered: the page is not loaded (the pane stays
-    /// blank; closing it and opening it again tries the clear again). The
-    /// other queued actions still apply.
+    /// The clear was not answered: the page is not loaded. The frontend says so
+    /// in the pane's place (items.id=1093); closing the pane and opening it
+    /// again, its "Try again", sends the clear again. The other queued actions
+    /// still apply.
     fn drop_first_load(&mut self) {
         self.first_load_refused = true;
         self.pending
@@ -443,6 +444,56 @@ pub(super) enum FocusTarget {
     Popup(PaneKey),
 }
 
+/// items.id=1093: which of these panes never loaded their page.
+fn unloaded_panes<'a>(
+    panes: impl Iterator<Item = (&'a PaneKey, &'a BrowserLifecycle)>,
+) -> Vec<PaneKey> {
+    panes
+        .filter(|(_, pane)| pane.first_load_refused)
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// How often an open pane is redrawn (~60 fps, CEF's own
+/// `WINDOWLESS_FRAME_RATE`). Each redraw runs `PaneHost::tick` and sends the
+/// panes their begin frames, so a pane with no redraws freezes.
+const REDRAW_EVERY: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// The periodic redraw, running only while a pane is open (items.id=1093: it
+/// ran for the app's whole life, waking the main thread ~62 times a second
+/// with no pane at all). `pane_opened` is the only place the open-pane count
+/// goes up, so a pane cannot be counted without the timer running. The timer
+/// ends itself on the first tick that finds no pane. Main thread only, so no
+/// open can fall between that check and the disarm.
+#[derive(Default)]
+struct RedrawTimer {
+    armed: Rc<Cell<bool>>,
+}
+
+impl RedrawTimer {
+    /// Counts one more open pane and starts the timer if it is not running.
+    fn pane_opened(&self, surface: &Rc<dyn PaneSurface>, open_panes: &Arc<AtomicUsize>) {
+        open_panes.fetch_add(1, Ordering::Relaxed);
+        if self.armed.replace(true) {
+            return;
+        }
+        let armed = self.armed.clone();
+        let open_panes = open_panes.clone();
+        let target = surface.clone();
+        surface.run_on_main_every(
+            REDRAW_EVERY,
+            Box::new(move || {
+                if open_panes.load(Ordering::Relaxed) == 0 {
+                    armed.set(false);
+                    return false;
+                }
+                target.request_redraw();
+                true
+            }),
+        );
+    }
+}
+
 /// One shared render target's worth of pane bookkeeping. Not a
 /// `winit::ApplicationHandler` anymore -- a plain struct, driven by the
 /// platform surface's render ticks instead of a winit event loop.
@@ -459,10 +510,13 @@ pub(super) struct PaneManager {
         PaneKey,
         crate::cloud_chat_gpu_pane::site_data::FirstLoadClear,
     )>,
-    /// Live count -- incremented on `Open`, decremented on `Close`. Shared
-    /// with main.rs's GLib timeout so it can gate the redraw heartbeat on
-    /// whether any pane is actually open right now (items.id=223).
+    /// items.id=1093: panes refused their page since the last tick, to be
+    /// reported to the frontend.
+    newly_unloaded: Vec<PaneKey>,
+    /// Live count -- incremented on `Open`, decremented on `Close`. The
+    /// redraw timer runs while it is above zero.
     pub(super) open_pane_count: Arc<AtomicUsize>,
+    redraw: RedrawTimer,
     /// Set on pointer-down inside a pane's rect, resolved by the frontend's
     /// own DOM hit-testing and forwarded via `forward_pane_mouse_click`
     /// (items.id=257, Path B redesign -- see `PaneHost::dispatch`'s
@@ -673,7 +727,8 @@ impl PaneManager {
                 generation,
             },
         );
-        self.open_pane_count.fetch_add(1, Ordering::Relaxed);
+        self.redraw
+            .pane_opened(&self.surface, &self.open_pane_count);
         Ok(())
     }
 
@@ -984,7 +1039,7 @@ impl PaneManager {
             }
         };
         self.first_load_clear = None;
-        for pane in self.panes.values_mut() {
+        for (key, pane) in self.panes.iter_mut() {
             if !pane.browser_lifecycle.is_holding_first_load() {
                 continue;
             }
@@ -992,6 +1047,7 @@ impl PaneManager {
                 pane.browser_lifecycle.release_first_load();
             } else {
                 pane.browser_lifecycle.drop_first_load();
+                self.newly_unloaded.push(key.clone());
             }
         }
     }
@@ -1517,7 +1573,9 @@ fn build_pane_manager(
     Rc::new(RefCell::new(PaneManager {
         panes: IndexMap::new(),
         first_load_clear: None,
+        newly_unloaded: Vec::new(),
         open_pane_count: Arc::new(AtomicUsize::new(0)),
+        redraw: RedrawTimer::default(),
         last_focus: None,
         pastes: PendingPastes::default(),
         compositions: Default::default(),
@@ -1823,6 +1881,7 @@ impl PaneHost {
     /// oversized at a GTK scale of 2).
     pub(super) fn tick(&self, layout: &HashMap<PaneKey, PaneRectFraction>, view_size: (u32, u32)) {
         sync_frame_sizes(&self.manager, view_size, layout);
+        self.emit_unloaded_panes();
         // items.id=1006: after the sizes, which also deliver newly created
         // browsers.
         let k = self.surface.pane_scale();
@@ -1830,6 +1889,28 @@ impl PaneHost {
         let app_handle = self.manager.borrow().app_handle.clone();
         drain_and_emit_popup_notifications(&self.manager, &app_handle, view_size, layout);
         drain_and_show_context_menus(self, &app_handle, view_size, layout);
+    }
+
+    /// items.id=1093: tells the frontend which panes were just refused their
+    /// page. Emitted with the manager released.
+    fn emit_unloaded_panes(&self) {
+        use tauri::Emitter;
+        let (app_handle, newly) = {
+            let mut mgr = self.manager.borrow_mut();
+            (
+                mgr.app_handle.clone(),
+                std::mem::take(&mut mgr.newly_unloaded),
+            )
+        };
+        for provider_id in newly {
+            let payload = PaneNotLoadedPayload { provider_id };
+            if let Err(e) = app_handle.emit("cloud-chat-pane-not-loaded", &payload) {
+                log::warn!(
+                    "cloud_chat_gpu_pane::pane_host: failed to emit \
+                     cloud-chat-pane-not-loaded: {e}"
+                );
+            }
+        }
     }
 
     pub(super) fn pump_begin_frames(&self) {
@@ -2426,14 +2507,14 @@ impl PaneHost {
         self.manager.borrow().panes.keys().cloned().collect()
     }
 
-    /// Shared with main.rs's GLib timeout -- see `PaneManager::open_pane_count`'s
-    /// doc for why this is a live count, not a one-shot latch.
+    /// The live count, for the debug rig hooks -- see
+    /// `PaneManager::open_pane_count`.
     pub fn open_pane_count(&self) -> Arc<AtomicUsize> {
         self.open_pane_count.clone()
     }
 
-    /// Asks the platform surface for a frame -- called from main.rs's
-    /// redraw timer, gated on `open_pane_count() > 0`, and from
+    /// Asks the platform surface for a frame -- called from CEF's paint
+    /// callbacks and from
     /// `set_pane_layout` (commands/cloud_chat_pane.rs) for an immediate resync
     /// the moment the frontend reports new layout fractions.
     pub fn queue_draw(&self) {
@@ -2467,8 +2548,8 @@ thread_local! {
 
 /// Installs the process-wide pane host. Must run once, on the main thread,
 /// after the main Tauri window exists (the Linux surface needs
-/// `WebviewWindow::gtk_window()`/`default_vbox()`). Returns the live open-pane-count handle so main.rs's
-/// GLib timeout can read it without reaching back into the thread-local.
+/// `WebviewWindow::gtk_window()`/`default_vbox()`). Returns the live open-pane-count handle for the
+/// debug rig hooks, which run off the main thread.
 /// `None` when the host was skipped (items.id=1010).
 pub fn install(
     window: &tauri::WebviewWindow,
@@ -2494,6 +2575,25 @@ pub fn popups() -> Vec<(PaneKey, PaneRectFraction)> {
         h.borrow()
             .as_ref()
             .map(PaneHost::popups)
+            .unwrap_or_default()
+    })
+}
+
+/// The process-wide host's panes whose page was not loaded (items.id=1093).
+/// Main thread only, like `dispatch`.
+pub fn unloaded() -> Vec<PaneKey> {
+    HOST.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(|host| {
+                unloaded_panes(
+                    host.manager
+                        .borrow()
+                        .panes
+                        .iter()
+                        .map(|(key, pane)| (key, &pane.browser_lifecycle)),
+                )
+            })
             .unwrap_or_default()
     })
 }
@@ -2938,11 +3038,180 @@ mod first_load_tests {
         assert!(a_new_pane_must_wait(&[&first]));
     }
 
+    /// items.id=1093: what "Try again" relies on. With the refused pane closed
+    /// (gone from the list), its replacement is held for a new clear.
+    #[test]
+    fn only_a_refused_pane_is_reported_and_its_replacement_waits() {
+        let refused_key = "duckai".to_string();
+        let loading_key = "gemini".to_string();
+        let held_key = "claude".to_string();
+        let mut refused = BrowserLifecycle::new();
+        refused.hold_first_load();
+        refused.drop_first_load();
+        let loading = BrowserLifecycle::new();
+        let mut held = BrowserLifecycle::new();
+        held.hold_first_load();
+        assert_eq!(
+            super::unloaded_panes(
+                [
+                    (&refused_key, &refused),
+                    (&loading_key, &loading),
+                    (&held_key, &held)
+                ]
+                .into_iter()
+            ),
+            std::slice::from_ref(&refused_key)
+        );
+        assert!(a_new_pane_must_wait(&[]));
+    }
+
     #[test]
     fn a_pane_that_is_loading_keeps_the_listed_data() {
         let loading = BrowserLifecycle::new();
         let mut held = BrowserLifecycle::new();
         held.hold_first_load();
         assert!(!a_new_pane_must_wait(&[&loading, &held]));
+    }
+}
+
+#[cfg(test)]
+mod redraw_timer_tests {
+    //! items.id=1093: the timer runs exactly while a pane is open.
+
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{RedrawTimer, REDRAW_EVERY};
+    use crate::cloud_chat_gpu_pane::platform::{NativeMenu, PaneSurface};
+    use crate::cloud_chat_gpu_pane::render::LogicalSize;
+    use crate::commands::cloud_chat_pane::PaneEventModifiers;
+
+    type Tick = Box<dyn FnMut() -> bool>;
+
+    #[derive(Default)]
+    struct FakeSurface {
+        /// The running timers, as the platform's main loop holds them.
+        timers: RefCell<Vec<(Duration, Tick)>>,
+        redraws: Cell<usize>,
+    }
+
+    impl FakeSurface {
+        /// One pass of the main loop: every timer fires, and those that
+        /// answer false are dropped. Returns how many are left.
+        fn fire(&self) -> usize {
+            let mut timers = self.timers.borrow_mut();
+            timers.retain_mut(|(_, tick)| tick());
+            timers.len()
+        }
+    }
+
+    impl PaneSurface for FakeSurface {
+        fn view_size_for_open(&self) -> Option<LogicalSize> {
+            None
+        }
+        fn pane_scale(&self) -> f64 {
+            1.0
+        }
+        fn request_redraw(&self) {
+            self.redraws.set(self.redraws.get() + 1);
+        }
+        fn release_pointer_grab(&self) {}
+        fn present_context_menu(&self, _menu: NativeMenu) {}
+        fn run_on_main_every(&self, interval: Duration, tick: Tick) {
+            self.timers.borrow_mut().push((interval, tick));
+        }
+        fn read_clipboard_text(&self, _done: Box<dyn FnOnce(Option<String>)>) {}
+        fn is_command_modifier(&self, _modifiers: &PaneEventModifiers) -> bool {
+            false
+        }
+        fn native_key_code(&self, _dom_code: &str) -> i32 {
+            0
+        }
+    }
+
+    fn rig() -> (
+        RedrawTimer,
+        Rc<FakeSurface>,
+        Rc<dyn PaneSurface>,
+        Arc<AtomicUsize>,
+    ) {
+        let fake = Rc::new(FakeSurface::default());
+        let surface: Rc<dyn PaneSurface> = fake.clone();
+        (
+            RedrawTimer::default(),
+            fake,
+            surface,
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    fn close(open_panes: &AtomicUsize) {
+        open_panes.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn no_timer_runs_until_a_pane_opens() {
+        let (_timer, fake, _surface, _open) = rig();
+        assert!(fake.timers.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_open_pane_is_redrawn_on_every_tick() {
+        let (timer, fake, surface, open) = rig();
+        timer.pane_opened(&surface, &open);
+        assert_eq!(open.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.timers.borrow()[0].0, REDRAW_EVERY);
+        for _ in 0..100 {
+            assert_eq!(fake.fire(), 1);
+        }
+        assert_eq!(fake.redraws.get(), 100);
+    }
+
+    #[test]
+    fn a_second_pane_shares_the_timer_and_keeps_it_after_the_first_closes() {
+        let (timer, fake, surface, open) = rig();
+        timer.pane_opened(&surface, &open);
+        timer.pane_opened(&surface, &open);
+        assert_eq!(fake.timers.borrow().len(), 1);
+        close(&open);
+        assert_eq!(fake.fire(), 1);
+        assert_eq!(fake.redraws.get(), 1);
+    }
+
+    #[test]
+    fn the_last_close_ends_the_timer_and_the_next_open_starts_it_again() {
+        let (timer, fake, surface, open) = rig();
+        timer.pane_opened(&surface, &open);
+        close(&open);
+        assert_eq!(fake.fire(), 0);
+        assert_eq!(fake.redraws.get(), 0);
+        timer.pane_opened(&surface, &open);
+        assert_eq!(fake.fire(), 1);
+        assert_eq!(fake.redraws.get(), 1);
+    }
+
+    /// Close and reopen inside one interval: the timer never saw zero.
+    #[test]
+    fn a_reopen_before_the_next_tick_does_not_start_a_second_timer() {
+        let (timer, fake, surface, open) = rig();
+        timer.pane_opened(&surface, &open);
+        close(&open);
+        timer.pane_opened(&surface, &open);
+        assert_eq!(fake.fire(), 1);
+        assert_eq!(fake.redraws.get(), 1);
+    }
+
+    /// A pane counted any other way would never be redrawn.
+    #[test]
+    fn the_open_pane_count_goes_up_only_in_pane_opened() {
+        let source = include_str!("pane_host.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split always yields a first part");
+        assert_eq!(production.matches("fetch_add(1").count(), 1);
     }
 }

@@ -11,7 +11,8 @@ Everything here is for scratch runs only. Nothing in it reads or writes the real
 - Node.js 22 or newer (the scripts use the built-in `WebSocket` and `fetch`; no npm install).
 - Linux with `ss` (iproute2), `pgrep`, `du`, `df`, and `unshare` (only for `--ns`).
 - A built debug app: `src-tauri/target/debug/quietrabbit` (or set `RIG_APP_BIN`).
-- For the CDP scripts, the app launched with `--remote-debugging-port=N`; for the net-log parser, with
+- For the CDP scripts, the app launched with `--remote-debugging-port=N` (a release build refuses it and
+  runs without Cloud Chat); for the net-log parser, with
   `--log-net-log=PATH`. `scratch-run.sh` always passes the net-log flag and passes any other app
   arguments through, so `scratch-run.sh DIR -- --remote-debugging-port=9333` gives you both.
 

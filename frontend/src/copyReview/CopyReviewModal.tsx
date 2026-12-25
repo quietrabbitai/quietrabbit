@@ -21,6 +21,7 @@ export function CopyReviewModal({
       onCancel={review.decline}
       onDecline={review.decline}
       labels={labels}
+      destination={{ kind: 'copy' }}
     />
   )
 }

@@ -157,6 +157,11 @@ assert.equal(classifyRunStatus(null), 'inactive', 'an unknown run_id (Ok(None) f
     'an empty stopped reply has its own notice',
   )
   assert.equal(
+  isIncompleteReply(msg({ sender: 'assistant', content: 'Long', reply_status: 'truncated' })),
+  true,
+  'a reply at its length limit says so',
+)
+assert.equal(
     isIncompleteReply(msg({ sender: 'assistant', content: 'Done.', reply_status: 'complete' })),
     false,
     'a finished reply has no note',

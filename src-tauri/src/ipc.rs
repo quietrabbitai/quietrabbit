@@ -67,6 +67,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::consent::get_pending_cross_persona_confirmations,
         commands::consent::request_chat_copy_gate3_review,
         commands::consent::submit_chat_copy_consent_decision,
+        commands::consent::record_clipboard_copy,
         // Group 3 -- Onboarding
         commands::onboarding::get_onboarding_focus_suggestions,
         commands::onboarding::submit_onboarding_persona_selection,
@@ -165,6 +166,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // items.id=853 -- user-driven popup close (button, Ctrl+W)
         commands::cloud_chat_pane::close_cloud_chat_popup,
         commands::cloud_chat_pane::list_pane_popups,
+        commands::cloud_chat_pane::list_unloaded_panes,
         // Group 14 -- Messages/transcript (ChatPane.tsx backing)
         commands::messages::send_message,
         commands::messages::list_messages,

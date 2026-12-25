@@ -68,6 +68,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::State;
 
+use crate::api_chat::review::ReviewRegistry;
 use crate::auth::registry::{key_hex, KeyRegistry};
 use crate::commands::persona::PrivacyPreference;
 use crate::conductor::extract;
@@ -758,12 +759,11 @@ pub async fn get_pending_cross_persona_confirmations(
         .collect())
 }
 
-/// The focus_id every gate3-reviewed drafted message is generated under.
-/// cloud_frontier access has no dedicated Focus of its own -- FOCUS_ROADMAP.md:346
-/// ("Tier 3 -- shared infrastructure, built on-demand, not standalone
-/// Focuses") and TIER3_ACCESS_MODEL.md:413 both confirm the starter-drafting
-/// pre-conversation reuses the same "quick-ask" path Persona hub chat uses.
-const CLOUD_FRONTIER_DRAFT_FOCUS_ID: &str = "quick-ask";
+/// The key of the ceiling a chat copy is reviewed under: Cloud Chat's own, not
+/// a Focus (items.id=1079). The ceiling never blocks a copy (see below), but a
+/// Persona without the row is refused.
+const CLOUD_FRONTIER_DRAFT_FOCUS_ID: &str =
+    crate::persistence::persona_store::CLOUD_CHAT_SETTINGS_ID;
 
 /// items.id=416 (decisions.id=766): extends Gate3 review to every native
 /// copy path on ChatPane's transcript (Ctrl+C / right-click-copy), not just
@@ -872,11 +872,21 @@ pub async fn request_chat_copy_gate3_review(
         uuid::Uuid::new_v4()
     );
 
+    // items.id=1089: the Persona's saved details are asked about wherever they
+    // occur, whether or not the filter finds them. Unreadable facts refuse the copy.
+    let saved = saved_detail_spans(
+        &request.user_id,
+        &request.persona_id,
+        &key_hex_str,
+        &request.content_text,
+    )
+    .await?;
+
     let result = gateway
         .gate3(
             "chat-copy",
             &synthetic_key,
-            "Quick Ask",
+            "Quiet Rabbit Chat",
             &synthetic_key,
             &request.content_text,
             1, // content_sensitivity_severity
@@ -898,7 +908,7 @@ pub async fn request_chat_copy_gate3_review(
             // kept-private details removed; the screen says so, and copies
             // nothing when nothing else is left.
             crate::conductor::privacy::gate3::KeptPrivate::RemovesSpans,
-            &[],
+            &saved,
             // No provider: the copy goes to the user's own clipboard and a Cloud Chat
             // pane, so there is no provider to name (items.id=958).
             None,
@@ -922,6 +932,7 @@ pub async fn submit_chat_copy_consent_decision(
     mut request: SubmitElementConsentDecisionRequest,
     key_registry: State<'_, KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
+    review_registry: State<'_, ReviewRegistry>,
 ) -> Result<ConsentRecorded, String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
@@ -936,12 +947,16 @@ pub async fn submit_chat_copy_consent_decision(
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
 
+    // items.id=1089: an API Chat review names its provider here, never the webview.
+    let asked_of =
+        review_registry.provider_of(&request.run_id, &request.user_id, &request.persona_id);
     let remember_failed = output_store::write_chat_copy_consent_decisions(
         &request.user_id,
         &request.persona_id,
         &key_hex_str,
         &request.run_id,
         &request.decisions_json,
+        asked_of.as_deref(),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -951,6 +966,50 @@ pub async fn submit_chat_copy_consent_decision(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// items.id=1089: records that reviewed text is about to go to the clipboard. The
+/// frontend writes the clipboard only after this succeeds.
+#[tauri::command]
+#[specta::specta]
+pub async fn record_clipboard_copy(
+    persona_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let key_hex_str = key_registry
+        .with_key(|k| key_hex(&k.data_key))
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    crate::persistence::disclosure_log_store::write_one(
+        &user_id,
+        &persona_id,
+        &key_hex_str,
+        crate::conductor::clipboard_copy::entry(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|_| "copy_not_recorded".to_owned())
+}
+
+/// items.id=1089: the spans for the saved details that occur in `content`.
+async fn saved_detail_spans(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    content: &str,
+) -> Result<Vec<crate::conductor::privacy::gate3::SourceSpan>, String> {
+    let facts = personal_store::load_entity_facts_for_context(user_id, persona_id, key_hex)
+        .await
+        .map_err(|e| e.to_string())?;
+    let hits = crate::conductor::carry_scan::saved_detail_hits(&facts)?;
+    Ok(crate::conductor::carry_scan::apply(content, &hits).1)
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -1019,22 +1078,22 @@ mod tests {
         }
     }
 
-    /// CLOUD_FRONTIER_DRAFT_FOCUS_ID must stay "quick-ask" -- a silent rename here
-    /// would desync request_chat_copy_gate3_review's focus_settings lookup from
-    /// the actual focus_id ChatPane drafts against
-    /// (app/core_artifacts/focuses/quick-ask.focus) without any compiler
-    /// error to catch it.
+    /// The copy review reads Cloud Chat's own ceiling row, and a new Persona is
+    /// given one. A rename of the key alone would refuse every copy.
     #[test]
-    fn cloud_frontier_draft_focus_id_is_quick_ask() {
-        assert_eq!(CLOUD_FRONTIER_DRAFT_FOCUS_ID, "quick-ask");
+    fn the_copy_review_reads_a_seeded_key_of_its_own() {
+        use crate::persistence::persona_store::{PLAIN_CHAT_FOCUS_ID, SEEDED_FOCUS_IDS};
+        assert_eq!(CLOUD_FRONTIER_DRAFT_FOCUS_ID, "cloud-chat");
+        assert!(SEEDED_FOCUS_IDS.contains(&CLOUD_FRONTIER_DRAFT_FOCUS_ID));
+        assert!(SEEDED_FOCUS_IDS.contains(&PLAIN_CHAT_FOCUS_ID));
     }
 
     /// Guards the focus_settings lookup shape request_chat_copy_gate3_review
-    /// depends on (get_focus_settings(persona_id, "quick-ask")) without
+    /// depends on (get_focus_settings(persona_id, "cloud-chat")) without
     /// needing an AppHandle -- confirms a real row round-trips the
     /// max_permitted_tier value the command reads as space_max_permitted_tier.
     #[tokio::test]
-    async fn quick_ask_focus_settings_round_trip_max_permitted_tier() {
+    async fn cloud_chat_settings_round_trip_max_permitted_tier() {
         let _env = setup().await;
         crate::persistence::migrations::migrate_shared_db()
             .await
@@ -1068,7 +1127,7 @@ mod tests {
         .await
         .expect("create_persona must succeed in test setup");
 
-        // create_persona already seeds a "quick-ask" focus_settings row
+        // create_persona already seeds a "cloud-chat" focus_settings row
         // (persona_store::SEEDED_FOCUS_IDS) -- update it rather than
         // create_focus_settings, which would collide with that seeded PK.
         focus_settings_store::update_focus_settings(
@@ -1132,7 +1191,7 @@ mod tests {
         )
         .await
         .expect("create_persona must succeed in test setup");
-        // create_persona already seeds a "quick-ask" focus_settings row
+        // create_persona already seeds a "cloud-chat" focus_settings row
         // (persona_store::SEEDED_FOCUS_IDS) with exactly these defaults
         // (bidirectional/shared/privacy_tier=2/AnonymousRequired/open) --
         // no separate create_focus_settings call needed here.
@@ -1297,7 +1356,7 @@ mod tests {
             &logger,
             "chat-copy",
             "clipboard-copy-chat-p-1",
-            "Quick Ask",
+            "Quiet Rabbit Chat",
             "clipboard-copy-chat-p-1",
             "an ordinary sentence",
             1,
@@ -1337,7 +1396,7 @@ mod tests {
             &TestLogger::new(),
             "draft",
             "run-1",
-            "Quick Ask",
+            "Quiet Rabbit Chat",
             "msg-1",
             "an ordinary sentence",
             1,
@@ -1392,7 +1451,7 @@ mod tests {
         .expect("shared.db pool must connect")
     }
 
-    /// shared.db with the test user and Persona (and so the seeded "quick-ask"
+    /// shared.db with the test user and Persona (and so the seeded "quiet-rabbit-chat"
     /// focus_settings row), as the friction-gate tests above set it up.
     async fn shared_pool_with_persona() -> sqlx::SqlitePool {
         let pool = shared_pool().await;
@@ -1450,7 +1509,7 @@ mod tests {
             .expect("outputs.db opens");
         sqlx::query(
             "INSERT INTO focus_runs (id, focus_id, status, started_at, user_input)
-             VALUES (?, 'quick-ask', ?, ?, 'window text')",
+             VALUES (?, 'quiet-rabbit-chat', ?, ?, 'window text')",
         )
         .bind(run_id)
         .bind(status)
@@ -1530,7 +1589,7 @@ mod tests {
             "user_modified_text": null,
             "category": "private_person",
             "fact_key": fact_key,
-            "save_for_persona": save,
+            "remember": if save { "this" } else { "no" },
         })
         .to_string()
     }
@@ -1845,7 +1904,7 @@ mod tests {
     // ----- submit_element_consent_decision ----------------------------------
 
     /// Positive: one element_consent row per span, read back by the reader
-    /// gate3 and the outbound review use. No save_for_persona, no standing
+    /// gate3 and the outbound review use. No remember, no standing
     /// preference.
     #[tokio::test]
     async fn submit_element_consent_decision_records_one_row_per_span() {
@@ -1885,7 +1944,7 @@ mod tests {
                     .await
                     .unwrap()
                     .is_none(),
-                "no standing preference without save_for_persona"
+                "no standing preference without a remember choice"
             );
         }
     }
@@ -1918,7 +1977,7 @@ mod tests {
         let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
             .await
             .unwrap();
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pf_standing_preferences")
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pf_remembered_answers")
             .fetch_one(&mut conn)
             .await
             .unwrap();
@@ -1978,6 +2037,231 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(recorded.remember_failed, 0);
+    }
+
+    /// items.id=1089: "all" covers every online service and not copies. A copy
+    /// review saves for copies whatever it is sent.
+    #[tokio::test]
+    async fn the_remember_choice_sets_who_a_release_is_for() {
+        use crate::persistence::personal_store::Destination;
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        let api_key = format!(
+            "{}{}-x",
+            output_store::API_SEND_REVIEW_RUN_ID_PREFIX,
+            PERSONA_ID
+        );
+        let registry = app.state::<ReviewRegistry>();
+        registry.hold(
+            &api_key,
+            crate::api_chat::review::HeldReview::new(
+                USER_ID,
+                PERSONA_ID,
+                "chat-1",
+                "text",
+                vec![],
+                vec![],
+            ),
+        );
+        registry.set_provider(&api_key, "prov-api");
+        for (key, review, choice) in [
+            ("narrow", api_key.clone(), "this"),
+            ("wide", api_key.clone(), "all"),
+            ("copy", copy_review_key(), "all"),
+        ] {
+            let json = format!(
+                "[{}]",
+                element_json("s1", "release_original", Some(key), true)
+                    .replace("\"this\"", &format!("\"{choice}\""))
+            );
+            submit_chat_copy_consent_decision(
+                element_request(&review, &json),
+                app.state(),
+                app.state(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+        }
+        for (key, to, want) in [
+            ("narrow", Destination::Provider("other"), false),
+            ("narrow", Destination::Copy, false),
+            ("wide", Destination::Provider("other"), true),
+            ("wide", Destination::Copy, false),
+            ("copy", Destination::Copy, true),
+            ("copy", Destination::Provider("other"), false),
+        ] {
+            let found = personal_store::find_remembered_answer(
+                USER_ID,
+                PERSONA_ID,
+                &key_hex_str(),
+                key,
+                to,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found.is_some(), want, "{key} {to:?}");
+        }
+    }
+
+    /// items.id=1089: a span joined from overlapping details is never remembered.
+    #[tokio::test]
+    async fn a_joined_span_is_never_remembered() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let json = format!(
+            "[{}]",
+            element_json("s1", "keep_private", Some("joined:abc"), true)
+        );
+        submit_element_consent_decision(element_request(RUN_ID, &json), app.state(), app.state())
+            .await
+            .unwrap();
+        let saved = personal_store::find_standing_preference(
+            USER_ID,
+            PERSONA_ID,
+            &key_hex_str(),
+            "joined:abc",
+        )
+        .await
+        .unwrap();
+        assert!(saved.is_none());
+    }
+
+    /// items.id=1089: a release is saved only for a provider this side has on
+    /// record. A review with none saves nothing and says so.
+    #[tokio::test]
+    async fn a_remembered_release_needs_a_provider_on_record() {
+        use crate::persistence::personal_store::Destination;
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        seed_run(RUN_ID, "awaiting_user").await;
+        let api_key = format!(
+            "{}{}-x",
+            output_store::API_SEND_REVIEW_RUN_ID_PREFIX,
+            PERSONA_ID
+        );
+        let registry = app.state::<ReviewRegistry>();
+        registry.hold(
+            &api_key,
+            crate::api_chat::review::HeldReview::new(
+                USER_ID,
+                PERSONA_ID,
+                "chat-1",
+                "text",
+                vec![],
+                vec![],
+            ),
+        );
+        registry.set_provider(&api_key, "prov-api");
+
+        let json = |key: &str| {
+            format!(
+                "[{}]",
+                element_json("s1", "release_original", Some(key), true)
+            )
+        };
+        let none = submit_element_consent_decision(
+            element_request(RUN_ID, &json("fact-none")),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none.remember_failed, 1);
+        let api = submit_chat_copy_consent_decision(
+            element_request(&api_key, &json("fact-api")),
+            app.state(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(api.remember_failed, 0);
+
+        for (key, to, want) in [
+            ("fact-none", Destination::Unnamed, false),
+            ("fact-api", Destination::Provider("prov-api"), true),
+            ("fact-api", Destination::Provider("other"), false),
+        ] {
+            let found = personal_store::find_remembered_answer(
+                USER_ID,
+                PERSONA_ID,
+                &key_hex_str(),
+                key,
+                to,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found.is_some(), want, "{key} {to:?}");
+        }
+    }
+
+    /// items.id=1089: one row per copy, holding no content, listed by What QR
+    /// shared although its tier is 1. A copy that cannot be recorded is an error.
+    #[tokio::test]
+    async fn every_copy_is_recorded_and_an_unrecorded_one_fails() {
+        let _env = setup().await;
+        let app = logged_in_app(shared_pool().await).await;
+        for _ in 0..2 {
+            record_clipboard_copy(PERSONA_ID.to_owned(), app.state(), app.state())
+                .await
+                .unwrap();
+        }
+        let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT routing_tier, fields_shared, fields_withheld,
+                    json_extract(extra_metadata, '$.event_type')
+               FROM disclosure_log",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        for r in &rows {
+            assert_eq!((r.0, r.3.as_str()), (1, "clipboard_copy"));
+            assert!(r.1.len() <= 2 && r.2.len() <= 2, "no field names: {r:?}");
+        }
+        sqlx::query(
+            "CREATE TRIGGER no_log BEFORE INSERT ON disclosure_log
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let err = record_clipboard_copy(PERSONA_ID.to_owned(), app.state(), app.state())
+            .await
+            .unwrap_err();
+        assert_eq!(err, "copy_not_recorded");
+    }
+
+    /// items.id=1089: the copy review is given the saved details of this Persona.
+    #[tokio::test]
+    async fn the_copy_review_reads_the_saved_details_from_the_store() {
+        let _env = setup().await;
+        let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO entity_facts
+                 (id, field_name, field_value, sensitivity, source_persona_id,
+                  created_at)
+             VALUES ('city', 'location_city', 'Leeds', 'personal', ?, 't')",
+        )
+        .bind(PERSONA_ID)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let spans = saved_detail_spans(USER_ID, PERSONA_ID, &key_hex_str(), "Bikes in Leeds")
+            .await
+            .unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].entity.span_text, "Leeds");
+        assert!(saved_detail_spans(USER_ID, PERSONA_ID, "", "Leeds")
+            .await
+            .is_err());
     }
 
     /// Already answered: a later answer for the same span wins in the reader.
@@ -2074,9 +2358,14 @@ mod tests {
         let key = copy_review_key();
         let json = format!("[{}]", element_json("s1", "keep_private", None, false));
 
-        submit_chat_copy_consent_decision(element_request(&key, &json), app.state(), app.state())
-            .await
-            .expect("copy decisions are recorded");
+        submit_chat_copy_consent_decision(
+            element_request(&key, &json),
+            app.state(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("copy decisions are recorded");
 
         let mut conn = open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
             .await
@@ -2110,6 +2399,7 @@ mod tests {
             element_request(RUN_ID, &json),
             app.state(),
             app.state(),
+            app.state(),
         )
         .await
         .expect_err("not a review key");
@@ -2132,9 +2422,14 @@ mod tests {
         );
         let json = format!("[{}]", element_json("s1", "generalize", None, false));
 
-        submit_chat_copy_consent_decision(element_request(&key, &json), app.state(), app.state())
-            .await
-            .expect("an API Chat review key is accepted");
+        submit_chat_copy_consent_decision(
+            element_request(&key, &json),
+            app.state(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .expect("an API Chat review key is accepted");
         assert_eq!(consent_rows(&key).await.len(), 1);
     }
 
@@ -2147,6 +2442,7 @@ mod tests {
 
         let err = submit_chat_copy_consent_decision(
             element_request(&key, &json),
+            app.state(),
             app.state(),
             app.state(),
         )
@@ -2260,7 +2556,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn quick_ask_ceiling(pool: &sqlx::SqlitePool) -> ExternalAccess {
+    async fn cloud_chat_ceiling(pool: &sqlx::SqlitePool) -> ExternalAccess {
         focus_settings_store::get_focus_settings(pool, PERSONA_ID, CLOUD_FRONTIER_DRAFT_FOCUS_ID)
             .await
             .unwrap()
@@ -2274,7 +2570,7 @@ mod tests {
         let _env = setup().await;
         let pool = shared_pool_with_persona().await;
         let app = logged_in_app(pool.clone()).await;
-        let before = quick_ask_ceiling(&pool).await;
+        let before = cloud_chat_ceiling(&pool).await;
         assert_ne!(before, ExternalAccess::Unrestricted);
 
         let applied = submit_friction_gate_decision(
@@ -2286,7 +2582,7 @@ mod tests {
         .expect("cancel is recorded");
 
         assert!(applied.is_none(), "cancel returns no settings");
-        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(cloud_chat_ceiling(&pool).await, before, "nothing applied");
         assert_eq!(
             friction_rows(&pool).await,
             vec![("cancel".to_owned(), Some("unrestricted".to_owned()))]
@@ -2300,7 +2596,7 @@ mod tests {
         let _env = setup().await;
         let pool = shared_pool_with_persona().await;
         let app = logged_in_app(pool.clone()).await;
-        let before = quick_ask_ceiling(&pool).await;
+        let before = cloud_chat_ceiling(&pool).await;
 
         let err = submit_friction_gate_decision(
             decision_request("approved".to_owned(), loosen_ceiling_request()),
@@ -2334,7 +2630,7 @@ mod tests {
         .expect_err("nothing tripped the gate");
 
         assert!(friction_rows(&pool).await.is_empty());
-        assert_eq!(quick_ask_ceiling(&pool).await, before);
+        assert_eq!(cloud_chat_ceiling(&pool).await, before);
     }
 
     /// items.id=1047 (D3): with nobody logged in, the decision is refused
@@ -2350,7 +2646,7 @@ mod tests {
             app.state::<KeyRegistry>().user_id().await.is_none(),
             "nobody is logged in"
         );
-        let before = quick_ask_ceiling(&pool).await;
+        let before = cloud_chat_ceiling(&pool).await;
 
         for decision in ["proceed", "cancel"] {
             let err = submit_friction_gate_decision(
@@ -2363,7 +2659,7 @@ mod tests {
             assert_eq!(err, "not logged in", "{decision}");
         }
 
-        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(cloud_chat_ceiling(&pool).await, before, "nothing applied");
         assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
     }
 
@@ -2378,7 +2674,7 @@ mod tests {
         let pool = shared_pool_with_persona().await;
         let app = logged_in_app(pool.clone()).await;
         crate::test_support::grant_persona(&pool, USER_ID, OTHER_PERSONA).await;
-        let before = quick_ask_ceiling(&pool).await;
+        let before = cloud_chat_ceiling(&pool).await;
         let refused = crate::commands::friction_nonce::NONCE_REFUSED;
 
         let submit = |decision: &str, nonce: String| SubmitFrictionGateDecisionRequest {
@@ -2428,7 +2724,7 @@ mod tests {
             assert_eq!(err, refused, "other change, {decision}");
         }
         assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
-        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(cloud_chat_ceiling(&pool).await, before, "nothing applied");
 
         // Reused: the first answer is taken, the same nonce a second time is not.
         let nonce = crate::commands::friction_nonce::issue(USER_ID, &loosen_ceiling_request());
@@ -2444,7 +2740,7 @@ mod tests {
             vec![("cancel".to_owned(), Some("unrestricted".to_owned()))],
             "only the first answer was recorded"
         );
-        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(cloud_chat_ceiling(&pool).await, before, "nothing applied");
     }
 
     // ----- submit_extract_confirm: the layer it calls ------------------------

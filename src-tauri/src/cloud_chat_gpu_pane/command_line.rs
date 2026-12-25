@@ -71,11 +71,10 @@ fn merge_component_updater(existing: &str) -> String {
     parts.join(",")
 }
 
-/// Size caps for the browser's caches, which live on a tmpfs (profile_dir.rs).
+/// Size cap for the browser's disk cache, which lives on a tmpfs (profile_dir.rs).
 /// Measured with four providers open: 22 MB of cache uncapped, about 50 MB for
 /// the whole profile.
 pub(crate) const DISK_CACHE_SIZE_BYTES: u64 = 64 * 1024 * 1024;
-pub(crate) const MEDIA_CACHE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Features turned off through `--disable-features`. Names were verified against
 /// the libcef 151 binary's strings, and re-verified on libcef 156 (items.id=872,
@@ -128,8 +127,7 @@ pub(crate) const MEDIA_CACHE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
 /// same method: every name reads as it did on 156, SoftNavigationDetection
 /// still absent. Three trusted-click soft navigations on a local single-page
 /// app, each reported by the `soft-navigation` performance observer, did not
-/// crash. The `media-cache-size` switch that `apply` adds is in neither the
-/// 156 nor the 158 binary.
+/// crash.
 const DISABLED_FEATURES: &[&str] = &[
     "SoftNavigationDetection",
     "AutofillServerCommunication",
@@ -222,16 +220,12 @@ pub(crate) fn apply(command_line: &mut cef::CommandLine) {
     );
 
     // items.id=622: the profile is on a tmpfs, so the caches are
-    // capped. See DISK_CACHE_SIZE_BYTES.
-    for (name, bytes) in [
-        ("disk-cache-size", DISK_CACHE_SIZE_BYTES),
-        ("media-cache-size", MEDIA_CACHE_SIZE_BYTES),
-    ] {
-        command_line.append_switch_with_value(
-            Some(&cef::CefString::from(name)),
-            Some(&bytes.to_string().as_str().into()),
-        );
-    }
+    // capped. See DISK_CACHE_SIZE_BYTES. There is no media cache switch:
+    // Chromium knows none (items.id=1091).
+    command_line.append_switch_with_value(
+        Some(&cef::CefString::from("disk-cache-size")),
+        Some(&DISK_CACHE_SIZE_BYTES.to_string().as_str().into()),
+    );
 
     // items.id=327 diagnostic only. Confirms whether CEF's OSR
     // compositor is using hardware WebGL or has fallen back to

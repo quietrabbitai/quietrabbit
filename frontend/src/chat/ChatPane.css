@@ -71,6 +71,25 @@
   color: var(--text-muted);
 }
 
+/* items.id=1079: under the newest reply. */
+.chat-pane__continue {
+  align-self: flex-start;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.chat-pane__continue:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
 .chat-pane__message--unsent {
   opacity: 0.6;
 }

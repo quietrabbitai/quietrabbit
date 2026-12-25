@@ -831,7 +831,7 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert!(get_artifact(&mut conn, CHAT, "quick-ask", BRIEF)
+        assert!(get_artifact(&mut conn, CHAT, "quiet-rabbit-chat", BRIEF)
             .await
             .unwrap()
             .is_none());

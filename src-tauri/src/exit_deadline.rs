@@ -186,6 +186,7 @@ mod tests {
             serve.as_os_str(),
             vec!["30".into()],
             vec![],
+            None,
         )
         .await
         .expect("spawn should succeed");

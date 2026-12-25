@@ -115,11 +115,17 @@ pub async fn ensure_chat_and_bump_activity(
     context_key: &str,
     title_candidate: Option<&str>,
 ) -> Result<bool, ChatStoreError> {
-    if !context_key.starts_with("chat-") {
-        return Ok(false);
-    }
-
     let mut conn = message_store::open_messages_db(user_id, persona_id, key_hex).await?;
+    if !context_key.starts_with("chat-") {
+        // items.id=1079: a row filed by file_unlisted_chats moves up in History
+        // when the chat goes on. No row is made here for such a key.
+        let bumped = sqlx::query("UPDATE chats SET last_message_at = ? WHERE context_key = ?")
+            .bind(crate::providers::utils::now())
+            .bind(context_key)
+            .execute(&mut conn)
+            .await?;
+        return Ok(bumped.rows_affected() > 0);
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let timestamp = crate::providers::utils::now();
 
@@ -141,6 +147,71 @@ pub async fn ensure_chat_and_bump_activity(
     .await?;
 
     Ok(true)
+}
+
+/// items.id=1079: at sign-in, a History entry for each chat that holds messages
+/// and could not be reached. Two kinds:
+/// - `cut_off`: the chats of runs the app was stopped in (lifecycle::
+///   cut_off_chat_keys). Filed with the question alone. This is not the failed
+///   reply of decisions.id=844, which was shown as failed while the app ran.
+/// - the unnamed chat shown after sign-in before this item, under
+///   "tier3-access-{persona_id}": filed once it holds a reply.
+///
+/// A chat that has a row, archived or not, is left as it is. Returns the number
+/// of rows made.
+pub async fn file_unlisted_chats(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    cut_off: &[String],
+) -> Result<u64, ChatStoreError> {
+    let unnamed = format!("tier3-access-{persona_id}");
+    let mut keys: Vec<&str> = cut_off.iter().map(String::as_str).collect();
+    keys.push(&unnamed);
+    keys.sort_unstable();
+    keys.dedup();
+
+    let mut filed = 0;
+    for context_key in keys {
+        if !context_key.starts_with("chat-") && context_key != unnamed {
+            continue;
+        }
+        let messages =
+            message_store::list_messages(user_id, persona_id, key_hex, context_key).await?;
+        let was_cut_off = cut_off.iter().any(|k| k == context_key);
+        let has_reply = messages
+            .iter()
+            .any(|m| m.sender == "assistant" && !m.is_error && !m.content.is_empty());
+        let Some(question) = messages.iter().find(|m| m.sender == "user") else {
+            continue;
+        };
+        if !was_cut_off && !has_reply {
+            continue;
+        }
+        let last_at = messages
+            .last()
+            .map_or(&question.created_at, |m| &m.created_at);
+
+        let mut conn = message_store::open_messages_db(user_id, persona_id, key_hex).await?;
+        let made = sqlx::query(
+            "INSERT INTO chats
+             (id, persona_id, context_key, title, archived_at, created_at, last_message_at)
+             VALUES (?, ?, ?, ?, NULL, ?, ?)
+             ON CONFLICT(context_key) DO NOTHING",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(persona_id)
+        .bind(context_key)
+        .bind(crate::commands::messages::derive_chat_title(
+            &question.content,
+        ))
+        .bind(&messages[0].created_at)
+        .bind(last_at)
+        .execute(&mut conn)
+        .await?;
+        filed += made.rows_affected();
+    }
+    Ok(filed)
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +448,23 @@ mod tests {
             chats.is_empty(),
             "no row should exist for a non-chat context_key"
         );
+    }
+
+    /// items.id=1079: an unnamed chat that never got a reply is not listed, as a
+    /// failed reply is not (decisions.id=844).
+    #[tokio::test]
+    async fn the_unnamed_chat_with_no_reply_is_not_filed() {
+        let _env = setup().await;
+        let unnamed = format!("tier3-access-{PERSONA_ID}");
+        message_store::save_message(
+            USER_ID, PERSONA_ID, KEY_HEX, &unnamed, "user", "hello", None,
+        )
+        .await
+        .unwrap();
+        let filed = file_unlisted_chats(USER_ID, PERSONA_ID, KEY_HEX, &[])
+            .await
+            .unwrap();
+        assert_eq!(filed, 0);
     }
 
     #[tokio::test]

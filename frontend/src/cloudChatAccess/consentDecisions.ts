@@ -25,8 +25,8 @@ export interface ElementDecision {
    *  null when gate3 couldn't resolve a stable identity for this span. */
   fact_key: string | null
   /** items.id=406 (decisions.id=756): "remember this for [Persona]" opt-in,
-   *  off by default. Ignored server-side when fact_key is null. */
-  save_for_persona: boolean
+   *  off by default ('no'). Ignored server-side when fact_key is null. */
+  remember: 'no' | 'this' | 'all'
 }
 
 export function isAllKeptPrivate(decisions: ElementDecision[]): boolean {
