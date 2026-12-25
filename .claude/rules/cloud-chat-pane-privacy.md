@@ -21,8 +21,12 @@ paths:
   look like it had left-over data.
 - Left-over data: origins still listed with no pane free to load are cleared before a new pane's first
   page (pane_host settle_first_loads). One clear at a time, through one waiting pane's browser; its
-  answer releases or stops every waiting pane, and an unanswered clear (3 s) leaves them blank. A pane
+  answer releases or stops every waiting pane, and an unanswered clear (3 s) loads nothing. A pane
   that is holding or was refused does not count as using the data. Cookies are never part of a clear.
+- A refused pane is reported (event `cloud-chat-pane-not-loaded`, and `list_unloaded_panes` for a view
+  mounted later, items.id=1093). The view sends no layout for it, so its blank browser is not drawn over
+  the message. "Try again" closes it and opens a new pane, which is held for its own clear: never load
+  the page into the refused browser.
 - Pane and popup clients swallow page console messages; release builds write no Chromium log, and a
   debug build's log stays in the profile.
 - Topics is off (feature and preference) and WebRTC uses the default public interface only.
