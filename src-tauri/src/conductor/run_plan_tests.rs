@@ -275,7 +275,7 @@ async fn no_shipped_focus_but_the_writing_assistant_has_a_model_block_or_a_plan(
         // items.id=903: the Writing Assistant is built on model blocks (its plan is
         // tested with the Focus); every other shipped Focus has none.
         let mut ids: Vec<String> = [
-            "quick-ask",
+            "quiet-rabbit-chat",
             "research-and-buy",
             "role-assessment",
             "qr-admin",

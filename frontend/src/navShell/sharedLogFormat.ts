@@ -218,9 +218,9 @@ export function tagLabel(item: SharedLogItem, t: T): string {
   }
 }
 
-/** The Focus display name ("Quick chat" for quick-ask, "A Focus" when unresolved). */
+/** The Focus display name ("Quiet Rabbit Chat" for plain chat, "A Focus" when unresolved). */
 export function focusName(g: Pick<SharedLogGroup, 'focus'>, t: T): string {
-  if (g.focus.quick_chat) return t('navShell.shared.quickChat')
+  if (g.focus.plain_chat) return t('navShell.shared.plainChat')
   return g.focus.name ?? t('navShell.shared.aFocus')
 }
 

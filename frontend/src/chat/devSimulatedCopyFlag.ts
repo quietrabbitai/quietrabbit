@@ -137,7 +137,7 @@ export function buildSimulatedFlag(text: string, runId: string, mode: 1 | 2 | 3)
   return {
     payload: {
       focus_run_id: runId,
-      focus_name: 'Quick Ask',
+      focus_name: 'Quiet Rabbit Chat',
       review_tier: spans.some((s) => s.review_tier === 'high') ? 'high' : 'medium',
       spans,
     },

@@ -1215,6 +1215,8 @@ struct RecoverySummary {
     personas_failed: usize,
     /// Focus runs moved to paused across all personas.
     runs_demoted: u64,
+    /// History entries made for chats that had none (items.id=1079).
+    chats_filed: u64,
     /// Parked runs whose snapshots had expired and were cancelled (items.id=681).
     runs_expired: u64,
     /// Personas not attempted because the loop stopped early (session no
@@ -1291,6 +1293,25 @@ async fn recover_interrupted_runs(
                      persona={persona_id}: {e} -- skipping this persona"
                 );
             }
+        }
+        // items.id=1079: a History entry for the chat of a run that was cut off,
+        // so the question can be reached, and for the old unnamed chat. Before
+        // the expiry, which cancels long-paused runs. Best effort.
+        let filed = match crate::conductor::lifecycle::cut_off_chat_keys(
+            user_id, persona_id, key_hex,
+        )
+        .await
+        {
+            Ok(keys) => crate::persistence::chat_store::file_unlisted_chats(
+                user_id, persona_id, key_hex, &keys,
+            )
+            .await
+            .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match filed {
+            Ok(n) => summary.chats_filed += n,
+            Err(e) => log::warn!("finish_login: couldn't file chats for persona={persona_id}: {e}"),
         }
         // items.id=681: one expiry pass right after the demote, so a run a crash
         // paused long ago does not wait for the first hourly tick. Best effort; a
@@ -1476,13 +1497,14 @@ fn spawn_interrupted_run_recovery(
         let summary = recover_interrupted_runs(&user_id, &key_hex, key_epoch, &persona_ids).await;
         log::info!(
             "finish_login: interrupted-run recovery for user={user_id} took {} ms: {} personas \
-             done, {} deferred, {} failed, {} skipped, {} runs paused, {} parked runs expired",
+             done, {} deferred, {} failed, {} skipped, {} runs paused, {} chats filed, {} parked runs expired",
             started.elapsed().as_millis(),
             summary.personas_done,
             summary.personas_deferred,
             summary.personas_failed,
             summary.personas_skipped,
             summary.runs_demoted,
+            summary.chats_filed,
             summary.runs_expired
         );
         log_blob_sweep(&summary);
@@ -4499,6 +4521,102 @@ mod tests {
             "running",
             "the recovery was skipped; it runs again at the next login"
         );
+    }
+
+    /// items.id=1079: the sign-in repair that pauses a cut-off reply also lists
+    /// its chat, so the question can be reached. A reply that failed while the
+    /// app ran stays out (decisions.id=844). The old unnamed chat is listed once
+    /// it holds a reply.
+    #[tokio::test]
+    async fn the_repair_lists_a_cut_off_chat_and_the_old_unnamed_one_and_no_failed_one() {
+        use crate::persistence::{chat_store, message_store, output_store};
+
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let (user_id, key_hex, epoch) = first_login(&app).await;
+        let (persona_id, _) =
+            seed_persona_with_stale_run(&_env.pool, &user_id, &key_hex, None).await;
+        let unnamed = format!("tier3-access-{persona_id}");
+        let ids = vec![persona_id.clone()];
+
+        let mut conn = output_store::open_outputs_db(&user_id, &persona_id, &key_hex)
+            .await
+            .unwrap();
+        for (run, status, chat) in [
+            ("run-cut", "running", "chat-cut"),
+            ("run-failed", "failed", "chat-failed"),
+        ] {
+            sqlx::query(
+                "INSERT INTO focus_runs (id, focus_id, status, started_at, context_key)
+                 VALUES (?, 'quiet-rabbit-chat', ?, ?, ?)",
+            )
+            .bind(run)
+            .bind(status)
+            .bind((chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339())
+            .bind(chat)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        for (chat, sender, content) in [
+            ("chat-cut", "user", "the question that was cut off"),
+            ("chat-cut", "assistant", ""),
+            ("chat-failed", "user", "a question that failed"),
+            (unnamed.as_str(), "user", "asked before the upgrade"),
+            (unnamed.as_str(), "assistant", "answered"),
+        ] {
+            message_store::save_message(
+                &user_id,
+                &persona_id,
+                &key_hex,
+                chat,
+                sender,
+                content,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let listed = || async {
+            let mut keys: Vec<(String, Option<String>)> =
+                chat_store::list_chats(&user_id, &persona_id, &key_hex)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| (c.context_key, c.title))
+                    .collect();
+            keys.sort();
+            keys
+        };
+        assert!(listed().await.is_empty(), "unreachable before the repair");
+
+        let summary = recover_interrupted_runs(&user_id, &key_hex, epoch, &ids).await;
+        assert_eq!(summary.chats_filed, 2);
+        let after = listed().await;
+        assert_eq!(
+            after,
+            vec![
+                (
+                    "chat-cut".to_owned(),
+                    Some("the question that was cut off".to_owned())
+                ),
+                (unnamed.clone(), Some("asked before the upgrade".to_owned())),
+            ]
+        );
+        // A second sign-in makes no second row.
+        let summary = recover_interrupted_runs(&user_id, &key_hex, epoch, &ids).await;
+        assert_eq!(summary.chats_filed, 0);
+        assert_eq!(listed().await, after);
+        // The old chat, opened from History and continued, keeps its one row.
+        assert!(chat_store::ensure_chat_and_bump_activity(
+            &user_id,
+            &persona_id,
+            &key_hex,
+            &unnamed,
+            None
+        )
+        .await
+        .unwrap());
     }
 
     /// items.id=794: with a reply or Focus run alive, every persona's demote is

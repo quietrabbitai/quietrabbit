@@ -758,12 +758,11 @@ pub async fn get_pending_cross_persona_confirmations(
         .collect())
 }
 
-/// The focus_id every gate3-reviewed drafted message is generated under.
-/// cloud_frontier access has no dedicated Focus of its own -- FOCUS_ROADMAP.md:346
-/// ("Tier 3 -- shared infrastructure, built on-demand, not standalone
-/// Focuses") and TIER3_ACCESS_MODEL.md:413 both confirm the starter-drafting
-/// pre-conversation reuses the same "quick-ask" path Persona hub chat uses.
-const CLOUD_FRONTIER_DRAFT_FOCUS_ID: &str = "quick-ask";
+/// The key of the ceiling a chat copy is reviewed under: Cloud Chat's own, not
+/// a Focus (items.id=1079). The ceiling never blocks a copy (see below), but a
+/// Persona without the row is refused.
+const CLOUD_FRONTIER_DRAFT_FOCUS_ID: &str =
+    crate::persistence::persona_store::CLOUD_CHAT_SETTINGS_ID;
 
 /// items.id=416 (decisions.id=766): extends Gate3 review to every native
 /// copy path on ChatPane's transcript (Ctrl+C / right-click-copy), not just
@@ -876,7 +875,7 @@ pub async fn request_chat_copy_gate3_review(
         .gate3(
             "chat-copy",
             &synthetic_key,
-            "Quick Ask",
+            "Quiet Rabbit Chat",
             &synthetic_key,
             &request.content_text,
             1, // content_sensitivity_severity
@@ -1019,22 +1018,22 @@ mod tests {
         }
     }
 
-    /// CLOUD_FRONTIER_DRAFT_FOCUS_ID must stay "quick-ask" -- a silent rename here
-    /// would desync request_chat_copy_gate3_review's focus_settings lookup from
-    /// the actual focus_id ChatPane drafts against
-    /// (app/core_artifacts/focuses/quick-ask.focus) without any compiler
-    /// error to catch it.
+    /// The copy review reads Cloud Chat's own ceiling row, and a new Persona is
+    /// given one. A rename of the key alone would refuse every copy.
     #[test]
-    fn cloud_frontier_draft_focus_id_is_quick_ask() {
-        assert_eq!(CLOUD_FRONTIER_DRAFT_FOCUS_ID, "quick-ask");
+    fn the_copy_review_reads_a_seeded_key_of_its_own() {
+        use crate::persistence::persona_store::{PLAIN_CHAT_FOCUS_ID, SEEDED_FOCUS_IDS};
+        assert_eq!(CLOUD_FRONTIER_DRAFT_FOCUS_ID, "cloud-chat");
+        assert!(SEEDED_FOCUS_IDS.contains(&CLOUD_FRONTIER_DRAFT_FOCUS_ID));
+        assert!(SEEDED_FOCUS_IDS.contains(&PLAIN_CHAT_FOCUS_ID));
     }
 
     /// Guards the focus_settings lookup shape request_chat_copy_gate3_review
-    /// depends on (get_focus_settings(persona_id, "quick-ask")) without
+    /// depends on (get_focus_settings(persona_id, "cloud-chat")) without
     /// needing an AppHandle -- confirms a real row round-trips the
     /// max_permitted_tier value the command reads as space_max_permitted_tier.
     #[tokio::test]
-    async fn quick_ask_focus_settings_round_trip_max_permitted_tier() {
+    async fn cloud_chat_settings_round_trip_max_permitted_tier() {
         let _env = setup().await;
         crate::persistence::migrations::migrate_shared_db()
             .await
@@ -1068,7 +1067,7 @@ mod tests {
         .await
         .expect("create_persona must succeed in test setup");
 
-        // create_persona already seeds a "quick-ask" focus_settings row
+        // create_persona already seeds a "cloud-chat" focus_settings row
         // (persona_store::SEEDED_FOCUS_IDS) -- update it rather than
         // create_focus_settings, which would collide with that seeded PK.
         focus_settings_store::update_focus_settings(
@@ -1132,7 +1131,7 @@ mod tests {
         )
         .await
         .expect("create_persona must succeed in test setup");
-        // create_persona already seeds a "quick-ask" focus_settings row
+        // create_persona already seeds a "cloud-chat" focus_settings row
         // (persona_store::SEEDED_FOCUS_IDS) with exactly these defaults
         // (bidirectional/shared/privacy_tier=2/AnonymousRequired/open) --
         // no separate create_focus_settings call needed here.
@@ -1297,7 +1296,7 @@ mod tests {
             &logger,
             "chat-copy",
             "clipboard-copy-chat-p-1",
-            "Quick Ask",
+            "Quiet Rabbit Chat",
             "clipboard-copy-chat-p-1",
             "an ordinary sentence",
             1,
@@ -1337,7 +1336,7 @@ mod tests {
             &TestLogger::new(),
             "draft",
             "run-1",
-            "Quick Ask",
+            "Quiet Rabbit Chat",
             "msg-1",
             "an ordinary sentence",
             1,
@@ -1392,7 +1391,7 @@ mod tests {
         .expect("shared.db pool must connect")
     }
 
-    /// shared.db with the test user and Persona (and so the seeded "quick-ask"
+    /// shared.db with the test user and Persona (and so the seeded "quiet-rabbit-chat"
     /// focus_settings row), as the friction-gate tests above set it up.
     async fn shared_pool_with_persona() -> sqlx::SqlitePool {
         let pool = shared_pool().await;
@@ -1450,7 +1449,7 @@ mod tests {
             .expect("outputs.db opens");
         sqlx::query(
             "INSERT INTO focus_runs (id, focus_id, status, started_at, user_input)
-             VALUES (?, 'quick-ask', ?, ?, 'window text')",
+             VALUES (?, 'quiet-rabbit-chat', ?, ?, 'window text')",
         )
         .bind(run_id)
         .bind(status)
@@ -2260,7 +2259,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn quick_ask_ceiling(pool: &sqlx::SqlitePool) -> ExternalAccess {
+    async fn cloud_chat_ceiling(pool: &sqlx::SqlitePool) -> ExternalAccess {
         focus_settings_store::get_focus_settings(pool, PERSONA_ID, CLOUD_FRONTIER_DRAFT_FOCUS_ID)
             .await
             .unwrap()
@@ -2274,7 +2273,7 @@ mod tests {
         let _env = setup().await;
         let pool = shared_pool_with_persona().await;
         let app = logged_in_app(pool.clone()).await;
-        let before = quick_ask_ceiling(&pool).await;
+        let before = cloud_chat_ceiling(&pool).await;
         assert_ne!(before, ExternalAccess::Unrestricted);
 
         let applied = submit_friction_gate_decision(
@@ -2286,7 +2285,7 @@ mod tests {
         .expect("cancel is recorded");
 
         assert!(applied.is_none(), "cancel returns no settings");
-        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(cloud_chat_ceiling(&pool).await, before, "nothing applied");
         assert_eq!(
             friction_rows(&pool).await,
             vec![("cancel".to_owned(), Some("unrestricted".to_owned()))]
@@ -2300,7 +2299,7 @@ mod tests {
         let _env = setup().await;
         let pool = shared_pool_with_persona().await;
         let app = logged_in_app(pool.clone()).await;
-        let before = quick_ask_ceiling(&pool).await;
+        let before = cloud_chat_ceiling(&pool).await;
 
         let err = submit_friction_gate_decision(
             decision_request("approved".to_owned(), loosen_ceiling_request()),
@@ -2334,7 +2333,7 @@ mod tests {
         .expect_err("nothing tripped the gate");
 
         assert!(friction_rows(&pool).await.is_empty());
-        assert_eq!(quick_ask_ceiling(&pool).await, before);
+        assert_eq!(cloud_chat_ceiling(&pool).await, before);
     }
 
     /// items.id=1047 (D3): with nobody logged in, the decision is refused
@@ -2350,7 +2349,7 @@ mod tests {
             app.state::<KeyRegistry>().user_id().await.is_none(),
             "nobody is logged in"
         );
-        let before = quick_ask_ceiling(&pool).await;
+        let before = cloud_chat_ceiling(&pool).await;
 
         for decision in ["proceed", "cancel"] {
             let err = submit_friction_gate_decision(
@@ -2363,7 +2362,7 @@ mod tests {
             assert_eq!(err, "not logged in", "{decision}");
         }
 
-        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(cloud_chat_ceiling(&pool).await, before, "nothing applied");
         assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
     }
 
@@ -2378,7 +2377,7 @@ mod tests {
         let pool = shared_pool_with_persona().await;
         let app = logged_in_app(pool.clone()).await;
         crate::test_support::grant_persona(&pool, USER_ID, OTHER_PERSONA).await;
-        let before = quick_ask_ceiling(&pool).await;
+        let before = cloud_chat_ceiling(&pool).await;
         let refused = crate::commands::friction_nonce::NONCE_REFUSED;
 
         let submit = |decision: &str, nonce: String| SubmitFrictionGateDecisionRequest {
@@ -2428,7 +2427,7 @@ mod tests {
             assert_eq!(err, refused, "other change, {decision}");
         }
         assert!(friction_rows(&pool).await.is_empty(), "nothing recorded");
-        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(cloud_chat_ceiling(&pool).await, before, "nothing applied");
 
         // Reused: the first answer is taken, the same nonce a second time is not.
         let nonce = crate::commands::friction_nonce::issue(USER_ID, &loosen_ceiling_request());
@@ -2444,7 +2443,7 @@ mod tests {
             vec![("cancel".to_owned(), Some("unrestricted".to_owned()))],
             "only the first answer was recorded"
         );
-        assert_eq!(quick_ask_ceiling(&pool).await, before, "nothing applied");
+        assert_eq!(cloud_chat_ceiling(&pool).await, before, "nothing applied");
     }
 
     // ----- submit_extract_confirm: the layer it calls ------------------------

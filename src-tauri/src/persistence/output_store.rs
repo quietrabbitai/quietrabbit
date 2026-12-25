@@ -4738,9 +4738,15 @@ mod tests {
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
         let focus_run_id = "run-fact-cascade-1";
 
-        test_seed_focus_run(user_id, persona_id, key_hex, focus_run_id, "quick-ask")
-            .await
-            .expect("seed focus_run must succeed");
+        test_seed_focus_run(
+            user_id,
+            persona_id,
+            key_hex,
+            focus_run_id,
+            "quiet-rabbit-chat",
+        )
+        .await
+        .expect("seed focus_run must succeed");
 
         // load_fact_mentions_for_run on an empty conversation: no mentions yet.
         let empty = load_fact_mentions_for_run(user_id, persona_id, key_hex, focus_run_id)
@@ -4832,10 +4838,10 @@ mod tests {
         let persona_id = "fact-scope-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quiet-rabbit-chat")
             .await
             .unwrap();
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-b", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-b", "quiet-rabbit-chat")
             .await
             .unwrap();
 
@@ -4890,7 +4896,7 @@ mod tests {
         std::env::set_var("QR_DATA_ROOT", tempdir.path());
         let (user_id, persona_id) = ("tie-user", "tie-persona");
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quiet-rabbit-chat")
             .await
             .unwrap();
         for decision in ["keep_private", "release_original"] {

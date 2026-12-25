@@ -385,7 +385,7 @@ mod tests {
             "INSERT INTO focus_runs
              (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input,
               external_input, started_at)
-             VALUES (?, 'quick-ask', ?, 0, 1, NULL, 'window text', 'user turns', ?)",
+             VALUES (?, 'quiet-rabbit-chat', ?, 0, 1, NULL, 'window text', 'user turns', ?)",
         )
         .bind(id)
         .bind(status)
