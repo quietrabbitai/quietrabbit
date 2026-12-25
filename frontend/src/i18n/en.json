@@ -437,6 +437,8 @@
       "replyDidNotFinish": "That reply didn't finish.",
       "replyStopped": "This reply was stopped.",
       "replyStoppedPartway": "This reply was stopped. It shows what was written up to then.",
+      "replyLengthLimit": "This reply reached its length limit.",
+      "continueButton": "Continue",
       "stop": "Stop",
       "stopLabel": "Stop writing the reply",
       "stopError": "The reply couldn't be stopped: {{message}}",

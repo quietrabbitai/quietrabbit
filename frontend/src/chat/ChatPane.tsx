@@ -22,6 +22,7 @@ import {
   isIncompleteReply,
   findInFlightAssistantMessage,
 } from './lateReplyRecovery'
+import { CONTINUE_MESSAGE, continuableReplyId } from './continueReply'
 import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
 import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
@@ -904,6 +905,16 @@ export function ChatPane({
       })
   }, [draft, personaId, contextKey, focusId, resolveCrossPersonaConfirmation, sendGuard, chatReads])
 
+  // items.id=1079: the button under a reply that reached its length limit or was
+  // stopped. It leaves with the press, so focus goes to the message box: the next
+  // thing to type, and Stop is the next stop after it.
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const continuableId = continuableReplyId(messages, isGenerating || sending)
+  const handleContinue = () => {
+    inputRef.current?.focus()
+    handleSend(CONTINUE_MESSAGE)
+  }
+
   // items.id=1080: stop the reply being written. What was read is kept.
   const handleStop = useCallback((runId: string) => {
     setStoppingRunId(runId)
@@ -1475,13 +1486,21 @@ export function ChatPane({
                     <span className="chat-pane__incomplete-note">
                       {m.reply_status === 'cancelled'
                         ? t('navShell.chat.replyStoppedPartway')
-                        : t('navShell.chat.replyIncomplete')}
+                        : m.reply_status === 'truncated'
+                          ? t('navShell.chat.replyLengthLimit')
+                          : t('navShell.chat.replyIncomplete')}
                     </span>
                   )}
                 </li>
               )
             })}
           </ul>
+          {/* items.id=1079: after the list, so a copied selection never holds its label. */}
+          {continuableId !== null && (
+            <button type="button" className="chat-pane__continue" onClick={handleContinue}>
+              {t('navShell.chat.continueButton')}
+            </button>
+          )}
           {copyState.phase !== 'idle' && copyState.source === 'native' && (
             <CopyReviewNotice review={copyReview} />
           )}
@@ -1635,6 +1654,7 @@ export function ChatPane({
           {t('navShell.chat.inputLabel')}
         </label>
         <textarea
+          ref={inputRef}
           id={`chat-pane-input-${contextKey}`}
           className="chat-pane__input"
           rows={inputRows(draft)}

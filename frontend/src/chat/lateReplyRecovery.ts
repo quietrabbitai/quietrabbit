@@ -69,13 +69,14 @@ export function emptyReplyNotice(
 
 /** Handoff 5 task 21 (items.id=576): a reply that kept its text but did not
  *  finish -- a sign-out stopped the run after earlier paid steps, or a stream
- *  was stopped or cut. It shows its text with a note under it, so it is not
- *  read as a finished answer. Read from the saved row. */
+ *  was stopped or cut. items.id=1079: so is one that reached its length limit.
+ *  It shows its text with a note under it, so it is not read as a finished
+ *  answer. Read from the saved row. */
 export function isIncompleteReply(m: MessageInfo): boolean {
   return (
     m.sender === 'assistant' &&
     !m.is_error &&
     m.content !== '' &&
-    (m.reply_status === 'cancelled' || m.reply_status === 'cut')
+    (m.reply_status === 'cancelled' || m.reply_status === 'cut' || m.reply_status === 'truncated')
   )
 }
