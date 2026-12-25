@@ -1819,7 +1819,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_dropped_fixture_leaves_no_connection_or_descriptor_open() {
-        use crate::test_support::{descriptors_under, settles, threads_named};
+        use crate::test_support::{
+            connections_returned, descriptors_under, settles, threads_named,
+        };
         let env = setup().await;
         let dir = env._tempdir.path().to_path_buf();
         let app = mock_app_with_registry(env.pool.clone());
@@ -1842,6 +1844,12 @@ mod tests {
             "the counts see the fixture's connections: {} threads, {} descriptors",
             threads_named(FIXTURE_THREADS),
             descriptors_under(&dir)
+        );
+        // The sign-in's last connection may still be on its way back, and it
+        // can only get there while this runtime runs: not during Drop.
+        assert!(
+            connections_returned(&env.pool).await,
+            "the sign-in kept a shared.db connection checked out"
         );
         drop(app);
         drop(env);

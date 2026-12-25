@@ -69,6 +69,12 @@ pub fn mock_app_with_registry(pool: sqlx::SqlitePool) -> tauri::App<tauri::test:
 /// sqlx worker thread and up to three descriptors each) open for the rest of the
 /// test binary. Closing any clone closes the pool for every clone.
 ///
+/// LIMIT (items.id=685 found it): a dropped `PoolConnection` goes back to the
+/// pool in a task sqlx spawns on the runtime that dropped it. A current-thread
+/// test runtime cannot run that task while this function blocks its thread, so
+/// that connection is not closed until the runtime goes away. A test that counts
+/// what is left calls [`connections_returned`] first.
+///
 /// Runs on a thread of its own with its own runtime, so it works from a sync
 /// Drop whatever runtime (or none) the dropping test runs on. Waits at most
 /// `CLOSE_WAIT` for connections still checked out (a task a test left running
@@ -95,6 +101,20 @@ pub fn close_pool_on_drop(pool: &sqlx::SqlitePool) {
         })
         .expect("a thread to close the fixture pool");
     let _ = closer.join();
+}
+
+/// Lets the current runtime run until every connection of `pool` is back in it
+/// (see the LIMIT on [`close_pool_on_drop`]). False if one is still out after
+/// about two seconds. Only for an open pool: `close` leaves `num_idle` stale.
+#[cfg(test)]
+pub async fn connections_returned(pool: &sqlx::SqlitePool) -> bool {
+    for _ in 0..2000 {
+        if pool.num_idle() == pool.size() as usize {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    false
 }
 
 /// The fixture's connection threads, by the name prefix its connect options
