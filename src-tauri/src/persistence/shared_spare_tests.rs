@@ -214,10 +214,17 @@ async fn a_tightened_setting_and_a_withdrawn_consent_survive_a_restore() {
     )
     .await
     .unwrap();
+    let one = std::time::Instant::now();
     refresh(&pool).await;
+    eprintln!(
+        "one refresh: {:?}, {} bytes",
+        one.elapsed(),
+        std::fs::metadata(&main).unwrap().len()
+    );
 
+    // Each change asks for its own copy, so the spare is read after each.
+    let spare = spare_path(root.path());
     // Tightened after that copy.
-    let started = std::time::Instant::now();
     settings::update_focus_settings(
         &pool,
         "p1",
@@ -231,6 +238,11 @@ async fn a_tightened_setting_and_a_withdrawn_consent_survive_a_restore() {
     )
     .await
     .unwrap();
+    settle().await;
+    assert_eq!(
+        in_file(&spare, "SELECT max_permitted_tier FROM focus_settings").await,
+        "local_only"
+    );
     settings::set_collection_consent(
         &pool,
         "p1",
@@ -240,17 +252,22 @@ async fn a_tightened_setting_and_a_withdrawn_consent_survive_a_restore() {
     )
     .await
     .unwrap();
+    settle().await;
+    assert_eq!(
+        in_file(&spare, "SELECT collection_consent FROM focus_settings").await,
+        "withdrawn"
+    );
     criteria::set_criteria(&pool, "writing-assistant", true, true, true, &[], &[])
         .await
         .unwrap();
     settle().await;
-    eprintln!("three changes and their copies: {:?}", started.elapsed());
-    let one = std::time::Instant::now();
-    refresh(&pool).await;
-    eprintln!(
-        "one refresh: {:?}, {} bytes",
-        one.elapsed(),
-        std::fs::metadata(&main).unwrap().len()
+    assert_eq!(
+        in_file(
+            &spare,
+            "SELECT CAST(require_is_local AS TEXT) FROM focus_provider_criteria"
+        )
+        .await,
+        "1"
     );
     pool.close().await;
 
@@ -327,4 +344,45 @@ async fn a_burst_of_requests_queues_one_copy() {
     drop(held);
     settle().await;
     assert!(spare_path(root.path()).is_file());
+}
+
+async fn in_file(path: &Path, sql: &str) -> String {
+    let mut conn = crate::providers::utils::quiet_connect_options()
+        .filename(path)
+        .connect()
+        .await
+        .unwrap();
+    let value = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    value
+}
+
+/// The other places that must ask for a copy, or remove it, pinned by text:
+/// none of them is reached by a test that could read the spare afterwards.
+#[test]
+fn the_other_tightening_writes_keep_the_spare_current() {
+    for (source, call, times) in [
+        (
+            include_str!("../auth/group_membership.rs"),
+            "shared_spare::request(",
+            2,
+        ),
+        (
+            include_str!("../provider_catalog/flow.rs"),
+            "shared_spare::request(",
+            2,
+        ),
+        (
+            include_str!("../auth/key_rotation.rs"),
+            "shared_spare::refresh_after_key_change(",
+            2,
+        ),
+        (
+            include_str!("../persona_view_sync/engine.rs"),
+            "shared_spare::record_withdrawal(",
+            1,
+        ),
+    ] {
+        assert_eq!(source.matches(call).count(), times, "{call}");
+    }
 }
