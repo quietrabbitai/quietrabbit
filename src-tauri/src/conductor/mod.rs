@@ -9,6 +9,8 @@ pub mod check_block;
 pub mod checkin;
 pub mod collection_consent_text;
 pub mod concurrency;
+#[cfg(test)]
+mod continue_reply_measure;
 pub mod conversation_fit;
 pub mod crisis;
 pub mod declared_inputs;

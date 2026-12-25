@@ -23,13 +23,13 @@ function msg(overrides: Partial<MessageInfo>): MessageInfo {
 }
 
 assert.equal(continuableReplyId([msg({})], false), 'r1')
-assert.equal(continuableReplyId([msg({ reply_status: 'cancelled' })], false), 'r1')
 assert.equal(continuableReplyId([], false), null)
 assert.equal(continuableReplyId([msg({})], true), null, 'busy')
 for (const [why, other] of Object.entries({
   'a finished reply': msg({ reply_status: 'complete' }),
   'a broken reply': msg({ reply_status: 'cut' }),
-  'a stopped reply with no text': msg({ content: '', reply_status: 'cancelled' }),
+  'a stopped reply (measured, under the mark)': msg({ reply_status: 'cancelled' }),
+  'a cut reply with no text': msg({ content: '' }),
   'a failure message': msg({ is_error: true }),
   'a provider reply': msg({ provider_id: 'p1' }),
   "the user's own message": msg({ sender: 'user' }),
