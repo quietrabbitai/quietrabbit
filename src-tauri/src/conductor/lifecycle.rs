@@ -6035,6 +6035,23 @@ async fn demote_interrupted_runs_since(
     Ok(Some(result.rows_affected()))
 }
 
+/// The chats of the runs the app was stopped in. demote_interrupted_runs is the
+/// only writer of `paused` (items.id=1079).
+pub(crate) async fn cut_off_chat_keys(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<String>, LifecycleError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let keys = sqlx::query_scalar(
+        "SELECT DISTINCT context_key FROM focus_runs
+         WHERE status = 'paused' AND context_key IS NOT NULL",
+    )
+    .fetch_all(&mut conn)
+    .await?;
+    Ok(keys)
+}
+
 // ---------------------------------------------------------------------------
 // rehydrate_focus_run
 // ---------------------------------------------------------------------------

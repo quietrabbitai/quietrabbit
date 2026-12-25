@@ -198,7 +198,7 @@ async fn update_message_content_logged(
 /// persisting an empty title forever.
 const CHAT_TITLE_MAX_CHARS: usize = 60;
 
-fn derive_chat_title(content: &str) -> Option<String> {
+pub(crate) fn derive_chat_title(content: &str) -> Option<String> {
     let collapsed: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
