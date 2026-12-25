@@ -4,7 +4,7 @@
 // component for both (items.id=501 slice 3 removed the gate3Track flag, the
 // only behavioral difference, along with the per-reply review it fed).
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { SearchCard } from '../webSearch/SearchCard'
 import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
@@ -24,6 +24,7 @@ import {
 } from './lateReplyRecovery'
 import { CONTINUE_MESSAGE, continuableReplyId } from './continueReply'
 import { PLAIN_CHAT_FOCUS_ID } from './plainChat'
+import { openAtMessage, requestToServe } from './openAtMessage'
 import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
 import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
@@ -1026,6 +1027,25 @@ export function ChatPane({
     if (followEndRef.current) el.scrollTop = el.scrollHeight
   }, [collapsed, messages, shownContent])
 
+  // items.id=1098: a search result opened this chat at one message. Declared
+  // after the two follow effects above, so it has the last word on where the
+  // transcript stands once the message is there.
+  const messageRequest = useSyncExternalStore(openAtMessage.subscribe, openAtMessage.current)
+  const [foundMessageId, setFoundMessageId] = useState<string | null>(null)
+  useEffect(() => {
+    if (collapsed) return
+    const serve = requestToServe(messageRequest, contextKey, messages)
+    if (!serve) return
+    const row = Array.from(
+      messageListRef.current?.querySelectorAll<HTMLLIElement>('li[data-message-id]') ?? [],
+    ).find((li) => li.dataset.messageId === serve.messageId)
+    if (!row) return
+    followEndRef.current = false
+    row.scrollIntoView({ block: 'center' })
+    setFoundMessageId(serve.messageId)
+    openAtMessage.done(serve)
+  }, [collapsed, contextKey, messages, messageRequest])
+
   // items.id=939: the web search card under the transcript shortens it, which
   // would hide the end of the reply. A transcript that was at its end stays there.
   useEffect(() => {
@@ -1453,6 +1473,7 @@ export function ChatPane({
                   key={m.id}
                   className={`chat-pane__message chat-pane__message--${m.sender}`}
                   data-message-id={m.id}
+                  data-found={m.id === foundMessageId ? '' : undefined}
                 >
                   {noticeFor(m, { get: finalFailureOf }) && resumingNow?.runId !== m.focus_run_id ? (
                     <FinalFailureNotice

@@ -1015,6 +1015,27 @@ export const commands = {
 	 *  implicit or bundled with create_chat -- see that command's own doc.
 	 */
 	archiveChat: (personaId: string, chatId: string) => typedError<null, string>(__TAURI_INVOKE("archive_chat", { personaId, chatId })),
+	/**  Messages of this Persona's chats that hold the words typed. */
+	searchChatWords: (personaId: string, query: string) => typedError<ChatWordResults, string>(__TAURI_INVOKE("search_chat_words", { personaId, query })),
+	/**  Messages of this Persona's chats that may mean what was typed. */
+	searchChatMeaning: (personaId: string, query: string) => typedError<ChatMeaningResults, string>(__TAURI_INVOKE("search_chat_meaning", { personaId, query })),
+	chatSearchModelStatus: () => typedError<SearchModelStatus, string>(__TAURI_INVOKE("chat_search_model_status")),
+	/**  "Not now": this account is not offered the download again. */
+	hideChatSearchOffer: () => typedError<null, string>(__TAURI_INVOKE("hide_chat_search_offer")),
+	/**  Opens a licence page in the default browser. */
+	openChatSearchTerms: (page: SearchTermsPage) => typedError<null, string>(__TAURI_INVOKE("open_chat_search_terms", { page })),
+	/**
+	 *  items.id=1098: starts the download of the search model, or returns the one
+	 *  already running. Progress comes on "task-progress" as for a local model,
+	 *  and `cancel_local_model_install` stops it. Nothing else starts it.
+	 */
+	downloadChatSearchModel: () => typedError<string, string>(__TAURI_INVOKE("download_chat_search_model")),
+	/**
+	 *  items.id=1098: removes the search model from this computer, and with it
+	 *  the signed-in account's vectors. Another account's are removed by the
+	 *  indexer when that account is next unlocked.
+	 */
+	removeChatSearchModel: () => typedError<null, string>(__TAURI_INVOKE("remove_chat_search_model")),
 	listLocalModels: () => typedError<LocalModelSummary[], string>(__TAURI_INVOKE("list_local_models")),
 	/**
 	 *  Starts a background pull and returns a `task_id` immediately -- the
@@ -1471,6 +1492,29 @@ export type ChatInfo = {
 	/**  The provider and model an API Chat is bound to; None for a QR chat. */
 	provider_id: string | null,
 	model_id: string | null,
+};
+
+export type ChatMeaningResults = {
+	state: MeaningState,
+	hits: ChatSearchHit[],
+	/**  Messages that have vectors, of those that should. */
+	ready: number,
+	total: number,
+};
+
+export type ChatSearchHit = {
+	chat: ChatInfo,
+	message_id: string,
+	/**  "user" or "assistant". */
+	sender: string,
+	created_at: string,
+	excerpt: string,
+};
+
+export type ChatWordResults = {
+	hits: ChatSearchHit[],
+	/**  False when no message held every word, so these hold some of them. */
+	every_word: boolean,
 };
 
 /**  What happened to the key check. */
@@ -2548,6 +2592,13 @@ export type LocalModelSummary = {
 	hardware_requirement: string | null,
 };
 
+/**  Whether a search by meaning could be made. */
+export type MeaningState = "ok" | 
+/**  The search model is not installed. The screen offers it. */
+"no_model" | 
+/**  The local AI did not answer. */
+"unavailable";
+
 export type MemberStatusView = "invited" | "active" | "removed";
 
 export type MessageInfo = {
@@ -3563,6 +3614,25 @@ export type SavedProviderKey = {
 };
 
 export type ScopeKind = "all" | "provider" | "persona" | "focus";
+
+/**  Whether search by meaning can be had on this computer. */
+export type SearchModelState = "installed" | "not_installed" | "downloading" | 
+/**  The local AI could not be asked. */
+"unavailable";
+
+export type SearchModelStatus = {
+	state: SearchModelState,
+	/**  The running download, to follow its progress. */
+	task_id: string | null,
+	/**  This account answered "Not now". */
+	offer_hidden: boolean,
+};
+
+/**
+ *  A licence page of the search model. The screen names one; the addresses
+ *  are held here.
+ */
+export type SearchTermsPage = "terms" | "prohibited_use";
 
 export type SectionView = {
 	id: string,

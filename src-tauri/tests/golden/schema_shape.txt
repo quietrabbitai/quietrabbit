@@ -329,6 +329,12 @@ TABLE chats
   archived_at TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
   last_message_at TEXT notnull=1 pk=0 default=None
+TABLE message_vectors
+  message_id TEXT notnull=1 pk=1 default=None
+  piece INTEGER notnull=1 pk=2 default=None
+  mark TEXT notnull=1 pk=0 default=None
+  dims INTEGER notnull=1 pk=0 default=None
+  vector BLOB notnull=1 pk=0 default=None
 TABLE messages
   id TEXT notnull=0 pk=1 default=None
   context_key TEXT notnull=1 pk=0 default=None
@@ -343,6 +349,21 @@ TABLE messages
   model_id TEXT notnull=0 pk=0 default=None
   reply_status TEXT notnull=1 pk=0 default=Some("'complete'")
   outbound_content TEXT notnull=0 pk=0 default=None
+TABLE messages_fts
+  content  notnull=0 pk=0 default=None
+TABLE messages_fts_config
+  k  notnull=1 pk=1 default=None
+  v  notnull=0 pk=0 default=None
+TABLE messages_fts_data
+  id INTEGER notnull=0 pk=1 default=None
+  block BLOB notnull=0 pk=0 default=None
+TABLE messages_fts_docsize
+  id INTEGER notnull=0 pk=1 default=None
+  sz BLOB notnull=0 pk=0 default=None
+TABLE messages_fts_idx
+  segid  notnull=1 pk=1 default=None
+  term  notnull=1 pk=2 default=None
+  pgno  notnull=0 pk=0 default=None
 TABLE migration_lock
   id INTEGER notnull=0 pk=1 default=None
   locked_at TEXT notnull=0 pk=0 default=None
