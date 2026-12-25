@@ -287,6 +287,14 @@ pub struct PopupClosedPayload {
     pub provider_id: String,
 }
 
+/// Payload for `cloud-chat-pane-not-loaded` (items.id=1093): the pane is open
+/// but its page was not loaded, because left-over site data could not be
+/// cleared first. An event payload, hand-declared on the frontend.
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+pub struct PaneNotLoadedPayload {
+    pub provider_id: String,
+}
+
 // ---------------------------------------------------------------------------
 // cef::Cookie <-> StoredCookie conversions
 // ---------------------------------------------------------------------------
@@ -1605,6 +1613,30 @@ pub async fn list_pane_popups(
         .into_iter()
         .map(|(provider_id, rect)| PopupOpenedPayload { provider_id, rect })
         .collect())
+}
+
+/// items.id=1093: the panes whose page was not loaded, for a view that mounts
+/// after their `cloud-chat-pane-not-loaded` events. Empty where Cloud Chat is
+/// unavailable.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_unloaded_panes(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<String>, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    if ensure_cef_available().is_err() {
+        return Ok(Vec::new());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app_handle
+        .run_on_main_thread(move || {
+            // A send error means this command is gone: nothing to tell.
+            let _ = tx.send(pane_host::unloaded());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

@@ -105,8 +105,8 @@ use crate::cloud_chat_gpu_pane::render::{
 };
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
 use crate::commands::cloud_chat_pane::{
-    PaneKeyEventType, PaneLayoutState, PaneMouseButton, PaneRectFraction, PopupClosedPayload,
-    PopupOpenedPayload, ZoomDirection,
+    PaneKeyEventType, PaneLayoutState, PaneMouseButton, PaneNotLoadedPayload, PaneRectFraction,
+    PopupClosedPayload, PopupOpenedPayload, ZoomDirection,
 };
 
 /// Lifecycle of one pane's CEF browser -- unchanged from the prior design.
@@ -197,9 +197,10 @@ impl BrowserLifecycle {
         }
     }
 
-    /// The clear was not answered: the page is not loaded (the pane stays
-    /// blank; closing it and opening it again tries the clear again). The
-    /// other queued actions still apply.
+    /// The clear was not answered: the page is not loaded. The frontend says so
+    /// in the pane's place (items.id=1093); closing the pane and opening it
+    /// again, its "Try again", sends the clear again. The other queued actions
+    /// still apply.
     fn drop_first_load(&mut self) {
         self.first_load_refused = true;
         self.pending
@@ -443,6 +444,16 @@ pub(super) enum FocusTarget {
     Popup(PaneKey),
 }
 
+/// items.id=1093: which of these panes never loaded their page.
+fn unloaded_panes<'a>(
+    panes: impl Iterator<Item = (&'a PaneKey, &'a BrowserLifecycle)>,
+) -> Vec<PaneKey> {
+    panes
+        .filter(|(_, pane)| pane.first_load_refused)
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
 /// How often an open pane is redrawn (~60 fps, CEF's own
 /// `WINDOWLESS_FRAME_RATE`). Each redraw runs `PaneHost::tick` and sends the
 /// panes their begin frames, so a pane with no redraws freezes.
@@ -499,6 +510,9 @@ pub(super) struct PaneManager {
         PaneKey,
         crate::cloud_chat_gpu_pane::site_data::FirstLoadClear,
     )>,
+    /// items.id=1093: panes refused their page since the last tick, to be
+    /// reported to the frontend.
+    newly_unloaded: Vec<PaneKey>,
     /// Live count -- incremented on `Open`, decremented on `Close`. The
     /// redraw timer runs while it is above zero.
     pub(super) open_pane_count: Arc<AtomicUsize>,
@@ -1025,7 +1039,7 @@ impl PaneManager {
             }
         };
         self.first_load_clear = None;
-        for pane in self.panes.values_mut() {
+        for (key, pane) in self.panes.iter_mut() {
             if !pane.browser_lifecycle.is_holding_first_load() {
                 continue;
             }
@@ -1033,6 +1047,7 @@ impl PaneManager {
                 pane.browser_lifecycle.release_first_load();
             } else {
                 pane.browser_lifecycle.drop_first_load();
+                self.newly_unloaded.push(key.clone());
             }
         }
     }
@@ -1558,6 +1573,7 @@ fn build_pane_manager(
     Rc::new(RefCell::new(PaneManager {
         panes: IndexMap::new(),
         first_load_clear: None,
+        newly_unloaded: Vec::new(),
         open_pane_count: Arc::new(AtomicUsize::new(0)),
         redraw: RedrawTimer::default(),
         last_focus: None,
@@ -1865,6 +1881,7 @@ impl PaneHost {
     /// oversized at a GTK scale of 2).
     pub(super) fn tick(&self, layout: &HashMap<PaneKey, PaneRectFraction>, view_size: (u32, u32)) {
         sync_frame_sizes(&self.manager, view_size, layout);
+        self.emit_unloaded_panes();
         // items.id=1006: after the sizes, which also deliver newly created
         // browsers.
         let k = self.surface.pane_scale();
@@ -1872,6 +1889,28 @@ impl PaneHost {
         let app_handle = self.manager.borrow().app_handle.clone();
         drain_and_emit_popup_notifications(&self.manager, &app_handle, view_size, layout);
         drain_and_show_context_menus(self, &app_handle, view_size, layout);
+    }
+
+    /// items.id=1093: tells the frontend which panes were just refused their
+    /// page. Emitted with the manager released.
+    fn emit_unloaded_panes(&self) {
+        use tauri::Emitter;
+        let (app_handle, newly) = {
+            let mut mgr = self.manager.borrow_mut();
+            (
+                mgr.app_handle.clone(),
+                std::mem::take(&mut mgr.newly_unloaded),
+            )
+        };
+        for provider_id in newly {
+            let payload = PaneNotLoadedPayload { provider_id };
+            if let Err(e) = app_handle.emit("cloud-chat-pane-not-loaded", &payload) {
+                log::warn!(
+                    "cloud_chat_gpu_pane::pane_host: failed to emit \
+                     cloud-chat-pane-not-loaded: {e}"
+                );
+            }
+        }
     }
 
     pub(super) fn pump_begin_frames(&self) {
@@ -2540,6 +2579,25 @@ pub fn popups() -> Vec<(PaneKey, PaneRectFraction)> {
     })
 }
 
+/// The process-wide host's panes whose page was not loaded (items.id=1093).
+/// Main thread only, like `dispatch`.
+pub fn unloaded() -> Vec<PaneKey> {
+    HOST.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(|host| {
+                unloaded_panes(
+                    host.manager
+                        .borrow()
+                        .panes
+                        .iter()
+                        .map(|(key, pane)| (key, &pane.browser_lifecycle)),
+                )
+            })
+            .unwrap_or_default()
+    })
+}
+
 /// Runs `command` against the process-wide pane host. Must be called from
 /// the main thread -- the intended call site is inside an
 /// `AppHandle::run_on_main_thread` closure (see
@@ -2978,6 +3036,33 @@ mod first_load_tests {
         first.hold_first_load();
         first.drop_first_load();
         assert!(a_new_pane_must_wait(&[&first]));
+    }
+
+    /// items.id=1093: what "Try again" relies on. With the refused pane closed
+    /// (gone from the list), its replacement is held for a new clear.
+    #[test]
+    fn only_a_refused_pane_is_reported_and_its_replacement_waits() {
+        let refused_key = "duckai".to_string();
+        let loading_key = "gemini".to_string();
+        let held_key = "claude".to_string();
+        let mut refused = BrowserLifecycle::new();
+        refused.hold_first_load();
+        refused.drop_first_load();
+        let loading = BrowserLifecycle::new();
+        let mut held = BrowserLifecycle::new();
+        held.hold_first_load();
+        assert_eq!(
+            super::unloaded_panes(
+                [
+                    (&refused_key, &refused),
+                    (&loading_key, &loading),
+                    (&held_key, &held)
+                ]
+                .into_iter()
+            ),
+            std::slice::from_ref(&refused_key)
+        );
+        assert!(a_new_pane_must_wait(&[]));
     }
 
     #[test]

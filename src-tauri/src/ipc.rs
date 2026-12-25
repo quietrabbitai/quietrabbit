@@ -163,6 +163,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // items.id=853 -- user-driven popup close (button, Ctrl+W)
         commands::cloud_chat_pane::close_cloud_chat_popup,
         commands::cloud_chat_pane::list_pane_popups,
+        commands::cloud_chat_pane::list_unloaded_panes,
         // Group 14 -- Messages/transcript (ChatPane.tsx backing)
         commands::messages::send_message,
         commands::messages::list_messages,

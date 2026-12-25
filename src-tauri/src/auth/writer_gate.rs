@@ -1515,6 +1515,10 @@ mod tests {
             "takes KeyRegistry only for the session guard: reads the pane host's popup rects, writes nothing",
         ),
         (
+            "cloud_chat_pane::list_unloaded_panes",
+            "takes KeyRegistry only for the session guard: reads which panes did not load, writes nothing",
+        ),
+        (
             "group::list_group_members",
             "read-only (items.id=659 step 8): reads the Persona's own group.db and the Persona names, writes nothing, so a rotation cannot lose a write of it",
         ),

@@ -75,6 +75,11 @@ interface PopupClosedPayload {
   provider_id: string
 }
 
+// items.id=1093 -- hand-declared like PopupClosedPayload.
+interface PaneNotLoadedPayload {
+  provider_id: string
+}
+
 export interface CloudChatAccessPaneProps {
   /** The currently-active Persona (navShellConfig.ts's NavState.activePersonaId,
    *  a standing field independent of which top-level screen is showing --
@@ -206,9 +211,16 @@ export function CloudChatAccessPane({
     setOpenError,
     activate,
     close,
+    reload,
     reclaimChat,
     markCloudChatReady,
   } = useDominancePair(pair, onUpdatePair)
+
+  // items.id=1093: panes whose page was not loaded (left-over site data could
+  // not be cleared first). Such a pane is not drawn, so the message in its
+  // place is visible.
+  const [notLoaded, setNotLoaded] = useState<Record<string, true>>({})
+  const activeNotLoaded = activeProviderId !== null && activeProviderId in notLoaded
 
   // items.id=501 slice 2: true while ChatPane's flagged-copy Privacy
   // Guardian modal is open. A native provider pane draws above the webview,
@@ -265,7 +277,7 @@ export function CloudChatAccessPane({
 
   const syncPaneLayout = useCallback(() => {
     const body = contentBodyRef.current
-    if (!body || panesHidden) {
+    if (!body || panesHidden || activeNotLoaded) {
       // items.id=501 slice 2: copyModalOpen also lands here -- see its
       // declaration. items.id=391: reachable via the ResizeObserver effect's own
       // requestAnimationFrame callback (below) if .content-body unmounts
@@ -287,7 +299,7 @@ export function CloudChatAccessPane({
         setOpenError(result.error)
       }
     })
-  }, [activeProviderId, setOpenError, panesHidden])
+  }, [activeProviderId, setOpenError, panesHidden, activeNotLoaded])
 
   useEffect(() => {
     const body = contentBodyRef.current
@@ -455,10 +467,23 @@ export function CloudChatAccessPane({
   // items.id=1026: providers whose popup state is newer than a list being
   // fetched (popupSync.ts).
   const popupChanged = useRef(new Set<string>())
+  const notLoadedChanged = useRef(new Set<string>())
+
+  /** The pane is gone: nothing about it is left to show. */
+  const forgetPane = useCallback((providerId: string) => {
+    notLoadedChanged.current.add(providerId)
+    setNotLoaded((panes) => {
+      if (!(providerId in panes)) return panes
+      const next = { ...panes }
+      delete next[providerId]
+      return next
+    })
+  }, [])
 
   const handleClose = useCallback(
     (providerId: string) => {
       close(providerId, () => {
+        forgetPane(providerId)
         // items.id=234: close_pane's own popup teardown is synchronous on
         // the Rust side, not queued through the same per-tick drain that
         // fires cloud-chat-popup-closed for the other close paths (self-close,
@@ -474,8 +499,46 @@ export function CloudChatAccessPane({
         })
       })
     },
-    [close],
+    [close, forgetPane],
   )
+
+  const handleRetry = useCallback(
+    (providerId: string) => {
+      reload(providerId, () => forgetPane(providerId))
+    },
+    [reload, forgetPane],
+  )
+
+  // items.id=1093: told when a pane's page is not loaded, and asked on mount
+  // for the panes it happened to while this view was not mounted.
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined
+    let cancelled = false
+    const changed = notLoadedChanged.current
+    changed.clear()
+
+    listen<PaneNotLoadedPayload>('cloud-chat-pane-not-loaded', (event) => {
+      const { provider_id } = event.payload
+      changed.add(provider_id)
+      setNotLoaded((panes) => ({ ...panes, [provider_id]: true }))
+    }).then(async (fn) => {
+      if (cancelled) {
+        fn()
+        return
+      }
+      unlisten = fn
+      const result = await commands.listUnloadedPanes()
+      // A refusal (signed out) leaves nothing to show.
+      if (cancelled || result.status !== 'ok') return
+      const listed = result.data.map((provider_id) => ({ provider_id, rect: true as const }))
+      setNotLoaded((panes) => mergeListedPopups(panes, listed, changed))
+    })
+
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [])
 
   // items.id=234: cancelled/unlisten idiom per CLAUDE.md (Tauri listeners
   // detached on unmount). cloud-chat-popup-opened/-closed are the two popup-close
@@ -1084,6 +1147,19 @@ export function CloudChatAccessPane({
                 <p className="cloud-chat-access-pane__content-empty">
                   {t('navShell.cloudChatAccessPane.contentEmptyPrompt')}
                 </p>
+              )}
+              {activeNotLoaded && (
+                <div className="cloud-chat-access-pane__content-not-loaded" role="alert">
+                  <p>{t('navShell.cloudChatAccessPane.notLoadedMessage')}</p>
+                  <div>
+                    <button type="button" onClick={() => handleRetry(activeProviderId)}>
+                      {t('navShell.cloudChatAccessPane.notLoadedRetry')}
+                    </button>
+                    <button type="button" onClick={() => handleClose(activeProviderId)}>
+                      {t('navShell.cloudChatAccessPane.notLoadedClose')}
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
           </div>
