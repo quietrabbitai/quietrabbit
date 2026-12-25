@@ -1847,6 +1847,11 @@ mod tests {
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
         (
+            "persistence/shared_spare.rs::request",
+            "items.id=1083: copies shared.db to its spare; it opens no account store and holds \
+             no account key, so a key change has nothing to wait for",
+        ),
+        (
             "persistence/untrusted_folder_io.rs::blocking",
             "items.id=1038: file work on the user's chosen share folder, awaited by its caller. \
              It opens no account store; the data root is opened only to compare locations.",

@@ -392,6 +392,7 @@ pub async fn apply_staged(
     )
     .await?;
     tx.commit().await?;
+    crate::persistence::shared_spare::request(pool);
     Ok(outcome)
 }
 
@@ -412,6 +413,7 @@ pub async fn rollback_latest(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Ou
     let outcome = rollback(&mut tx, &undo).await?;
     store::record_rollback(&mut tx, latest.version, &now.to_rfc3339()).await?;
     tx.commit().await?;
+    crate::persistence::shared_spare::request(pool);
     Ok(outcome)
 }
 

@@ -313,7 +313,7 @@ pub async fn revoke_persona_view_share(
     owner_user_id: &str,
     share_id: &str,
 ) -> Result<(), PersonaViewSyncError> {
-    let mut conn = pool.acquire().await?;
+    let mut conn = pool.begin().await?;
     let now = crate::providers::utils::now();
 
     let result = sqlx::query(
@@ -332,8 +332,12 @@ pub async fn revoke_persona_view_share(
             "Persona share '{share_id}' is not an accepted VIEW-ONLY share owned by user '{owner_user_id}'"
         )));
     }
-    drop(conn);
-    // items.id=1083: a spare from before would forget the withdrawal.
+    // items.id=1083: a spare from before would forget the withdrawal, so it is
+    // on record before it is committed.
+    crate::persistence::shared_spare::record_withdrawal(pool, share_id, &now).map_err(|e| {
+        PersonaViewSyncError::Validation(format!("the withdrawal could not be recorded: {e}"))
+    })?;
+    conn.commit().await?;
     crate::persistence::shared_spare::refresh(pool).await;
 
     Ok(())
