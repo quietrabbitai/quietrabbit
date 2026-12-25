@@ -340,6 +340,38 @@ pub fn openable(raw: &str) -> Option<(String, String)> {
     Some((url.as_str().to_owned(), host))
 }
 
+/// items.id=1093: the longest host shown whole in a menu. One label (63 at
+/// most), a dot before it and a suffix such as `.co.uk` fit, so a cut never
+/// hides part of the name that says whose site it is.
+const HOST_SHOWN_MAX: usize = 71;
+
+/// items.id=1093: a right-clicked link that may go to the system browser. No
+/// `Debug`: the URL is never logged.
+pub struct ExternalLink {
+    pub url: String,
+    /// ASCII (punycode), so a look-alike name shows as what it is.
+    pub host: String,
+}
+
+impl ExternalLink {
+    /// None for anything `openable` refuses.
+    pub fn of(raw: &str) -> Option<ExternalLink> {
+        openable(raw).map(|(url, host)| ExternalLink { url, host })
+    }
+
+    /// The menu entry. The text is literal: the platform must not read a mark in
+    /// it (`_` in GTK, `&` in Windows) as a shortcut.
+    pub fn menu_label(&self) -> String {
+        // ASCII, so a byte is a character. The start is what gets cut: the end
+        // of a host is the part that says whose it is.
+        let host = match self.host.len().checked_sub(HOST_SHOWN_MAX) {
+            None | Some(0) => self.host.clone(),
+            Some(over) => format!("\u{2026}{}", &self.host[over + 1..]),
+        };
+        format!("Open {host} in your browser")
+    }
+}
+
 /// Rule 3 (decisions.id=934 addendum 2): a link that opens a new TAB from a user
 /// click goes to the system browser. A sized popup stays in the pane. A tab with
 /// no user gesture, or with a target that is not an openable http(s) URL (a blank
@@ -695,6 +727,80 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    fn label(url: &str) -> String {
+        ExternalLink::of(url).expect(url).menu_label()
+    }
+
+    #[test]
+    fn a_web_link_gives_its_exact_url_and_host() {
+        for (url, host) in [
+            ("https://a.test/p/q?x=1&y=%20#f", "a.test"),
+            ("http://sub.a.test:8080/", "sub.a.test"),
+            ("https://a_b.a.test/", "a_b.a.test"),
+        ] {
+            let link = ExternalLink::of(url).expect(url);
+            assert_eq!(link.url, url);
+            assert_eq!(link.host, host);
+            assert_eq!(link.menu_label(), format!("Open {host} in your browser"));
+        }
+    }
+
+    #[test]
+    fn a_link_that_may_not_leave_the_pane_gives_none() {
+        for url in [
+            "",
+            "not a url",
+            "/relative",
+            "mailto:a@a.test",
+            "blob:https://a.test/1234",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///etc/passwd",
+            "ftp://a.test/",
+            "chrome://settings/",
+            "https://127.0.0.1/",
+            "https://2130706433/",
+            "https://[::1]/",
+            "https://user@a.test/",
+            "https://user:pw@a.test/",
+            "https://:pw@a.test/",
+            "https://a..test/",
+        ] {
+            assert!(ExternalLink::of(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_look_alike_host_is_shown_in_punycode() {
+        // The first letter is Cyrillic.
+        let shown = label("https://\u{430}pple.com/login");
+        assert_eq!(shown, "Open xn--pple-43d.com in your browser");
+    }
+
+    #[test]
+    fn a_very_long_host_keeps_its_end() {
+        let whole = format!("a.{}.co.uk", "r".repeat(63));
+        assert_eq!(whole.len(), 71);
+        assert_eq!(
+            label(&format!("https://{whole}/")),
+            format!("Open {whole} in your browser")
+        );
+        let long = format!(
+            "accounts.google.com.{}.{}.evil.co.uk",
+            "x".repeat(63),
+            "y".repeat(63)
+        );
+        let shown = label(&format!("https://{long}/"));
+        let host = shown
+            .strip_prefix("Open ")
+            .and_then(|s| s.strip_suffix(" in your browser"))
+            .expect("the label's shape");
+        assert_eq!(host.chars().count(), 71);
+        assert!(host.starts_with('\u{2026}'));
+        assert!(long.ends_with(host.trim_start_matches('\u{2026}')));
+        assert!(host.ends_with(".evil.co.uk"));
     }
 
     #[test]

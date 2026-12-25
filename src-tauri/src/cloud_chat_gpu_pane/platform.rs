@@ -51,8 +51,10 @@ pub(super) struct NativeMenu {
     /// Where to open, in view pixels of the content area.
     pub(super) x: i32,
     pub(super) y: i32,
-    /// Label and CEF command, in order. Never empty.
-    pub(super) items: Vec<(&'static str, MenuId)>,
+    /// Label and command, in order. Never empty. A label is literal text: it can
+    /// hold a host name, so the platform must not read a mark in it (`_` in GTK,
+    /// `&` in Windows) as a shortcut.
+    pub(super) items: Vec<(String, MenuId)>,
     /// Call exactly once: the chosen command, or `None` for a menu that was
     /// dismissed or could not be shown.
     pub(super) choose: Rc<dyn Fn(Option<MenuId>)>,
