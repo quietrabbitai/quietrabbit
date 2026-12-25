@@ -89,8 +89,7 @@ fn canonicalize_url(raw_text: &str) -> Option<String> {
 /// `None` if unparseable -- honest rather than a mediocre partial
 /// normalization (items.id=406 planning note). Supports:
 ///   YYYY-MM-DD (already canonical)
-///   MM/DD/YYYY
-///   M/D/YYYY
+///   a/b/yyyy (see below: the order is read from the numbers or left unknown)
 fn canonicalize_date(raw_text: &str) -> Option<String> {
     let trimmed = raw_text.trim();
 
@@ -111,20 +110,50 @@ fn canonicalize_date(raw_text: &str) -> Option<String> {
         return None;
     }
 
-    // MM/DD/YYYY or M/D/YYYY.
-    let slash_parts: Vec<&str> = trimmed.split('/').collect();
-    if slash_parts.len() == 3 {
-        let (m, d, y): (u32, u32, u32) = (
-            slash_parts[0].parse().ok()?,
-            slash_parts[1].parse().ok()?,
-            slash_parts[2].parse().ok()?,
-        );
-        if (1..=12).contains(&m) && (1..=31).contains(&d) && y >= 1000 {
-            return Some(format!("{y:04}-{m:02}-{d:02}"));
-        }
+    // Slash dates. items.id=1089: the order is not in the text. A number over 12
+    // is the day; two equal numbers read one way; otherwise the order is unknown
+    // and the key is made from the date as written, never equal to an ISO date.
+    let (a, b, y) = slash_date(trimmed)?;
+    let (m, d) = if a > 12 {
+        (b, a)
+    } else if b > 12 || a == b {
+        (a, b)
+    } else {
+        return Some(format!("slash:{a}/{b}/{y}"));
+    };
+    if (1..=12).contains(&m) && (1..=31).contains(&d) {
+        return Some(format!("{y:04}-{m:02}-{d:02}"));
     }
 
     None
+}
+
+/// The three numbers of an a/b/yyyy date, a and b each 1 to 31.
+fn slash_date(trimmed: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let a: u32 = parts[0].parse().ok()?;
+    let b: u32 = parts[1].parse().ok()?;
+    let y: u32 = parts[2].parse().ok()?;
+    ((1..=31).contains(&a) && (1..=31).contains(&b) && y >= 1000).then_some((a, b, y))
+}
+
+/// For a slash date of unknown order, the fact keys of both ISO readings. A
+/// keep-private saved under either still counts (keeping back never sends
+/// anything); a release saved under one does not. Empty for anything else.
+pub fn both_date_readings(category: &str, raw_text: &str) -> Vec<String> {
+    if category != "private_date" {
+        return Vec::new();
+    }
+    match slash_date(raw_text.trim()) {
+        Some((a, b, y)) if a <= 12 && b <= 12 && a != b => [(a, b), (b, a)]
+            .iter()
+            .map(|(m, d)| fact_hash(category, &format!("{y:04}-{m:02}-{d:02}")))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// SHA-256 of "category:canonical", hex digest. Follows the same
@@ -229,9 +258,59 @@ mod tests {
     #[test]
     fn date_mm_dd_yyyy_normalizes_to_iso() {
         assert_eq!(
-            canonicalize_fact("private_date", "3/5/2026"),
-            Some("2026-03-05".to_owned())
+            canonicalize_fact("private_date", "3/25/2026"),
+            Some("2026-03-25".to_owned())
         );
+    }
+
+    // items.id=1089: a slash date has no order of its own. One number over 12
+    // settles it; otherwise it never equals an ISO date.
+    #[test]
+    fn a_slash_date_with_one_number_over_12_reads_that_number_as_the_day() {
+        for text in ["25/12/2026", "12/25/2026"] {
+            assert_eq!(
+                canonicalize_fact("private_date", text),
+                Some("2026-12-25".to_owned()),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            canonicalize_fact("private_date", "4/4/2026"),
+            Some("2026-04-04".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_slash_date_of_unknown_order_never_equals_an_iso_date() {
+        let written = canonicalize_fact("private_date", "03/04/2026").expect("kept");
+        for iso in ["2026-03-04", "2026-04-03"] {
+            assert_ne!(
+                Some(written.clone()),
+                canonicalize_fact("private_date", iso)
+            );
+            assert!(!matches_entity_fact("private_date", "03/04/2026", iso));
+        }
+        assert_eq!(
+            canonicalize_fact("private_date", "3/4/2026"),
+            Some(written.clone())
+        );
+        assert_ne!(
+            canonicalize_fact("private_date", "04/03/2026"),
+            Some(written)
+        );
+    }
+
+    #[test]
+    fn a_slash_date_of_unknown_order_names_both_readings() {
+        assert_eq!(
+            both_date_readings("private_date", " 03/04/2026 "),
+            vec![
+                fact_hash("private_date", "2026-03-04"),
+                fact_hash("private_date", "2026-04-03")
+            ]
+        );
+        assert!(both_date_readings("private_date", "25/12/2026").is_empty());
+        assert!(both_date_readings("private_email", "03/04/2026").is_empty());
     }
 
     #[test]

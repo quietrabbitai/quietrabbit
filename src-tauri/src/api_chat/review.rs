@@ -120,6 +120,9 @@ pub struct HeldReview {
     content_sha: [u8; 32],
     pub spans: Vec<SpanRef>,
     pub auto: Vec<SpanDecision>,
+    /// items.id=1089: the provider the reviewed turn is for, so a remembered
+    /// release is saved for it.
+    provider_id: Option<String>,
     held_at: Instant,
 }
 
@@ -143,6 +146,7 @@ impl HeldReview {
             content_sha: sha(content),
             spans,
             auto,
+            provider_id: None,
             held_at: Instant::now(),
         }
     }
@@ -189,6 +193,21 @@ impl ReviewRegistry {
         // A poisoned lock still holds consistent data (every critical section
         // is a few map operations).
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// items.id=1089: names the provider a held review is for.
+    pub fn set_provider(&self, review_key: &str, provider_id: &str) {
+        if let Some(held) = self.lock().get_mut(review_key) {
+            held.provider_id = Some(provider_id.to_owned());
+        }
+    }
+
+    /// The provider of a review this account and Persona have waiting.
+    pub fn provider_of(&self, review_key: &str, user_id: &str, persona_id: &str) -> Option<String> {
+        self.lock()
+            .get(review_key)
+            .filter(|h| h.user_id == user_id && h.persona_id == persona_id)
+            .and_then(|h| h.provider_id.clone())
     }
 
     pub fn hold(&self, review_key: &str, held: HeldReview) {

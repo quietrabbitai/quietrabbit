@@ -84,6 +84,18 @@ export interface FlowDeps<P extends FlowPayload> {
   simulate?(text: string): { auto: AutoResolved[]; payload: P | null } | null
 }
 
+/** items.id=1089: the copy is recorded first. No record, no copy. */
+export function recordedWrite(
+  record: () => Promise<{ status: string }>,
+  write: (text: string) => Promise<void>,
+): (text: string) => Promise<void> {
+  return async (text) => {
+    const recorded = await record()
+    if (recorded.status !== 'ok') throw new Error('copy not recorded')
+    await write(text)
+  }
+}
+
 export function createCopyReviewFlow<P extends FlowPayload>(deps: FlowDeps<P>) {
   let state: CopyReviewState<P> = { phase: 'idle' }
   let clearTimer: number | null = null

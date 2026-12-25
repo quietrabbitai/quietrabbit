@@ -33,7 +33,9 @@
 // Isolation invariant (ADR-013 Section 8.9, D6-301):
 //   Privacy isolation scoped to (focus_id, topic_id).
 //   Storage resolution additionally requires persona_id.
-//   Persona is not a privacy boundary — Focus is the privacy container (D6-291).
+//   This broker scopes retrieval by Focus and Topic (D6-291). Personas stay a
+//   privacy boundary: facts never cross one without the user's export and a
+//   confirmation each session (decisions.id=546).
 //   Non-empty string assertions applied before any retrieval — fail closed.
 //
 // highest_sensitivity on ContextSlice:

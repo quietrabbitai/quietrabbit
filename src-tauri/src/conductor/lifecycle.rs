@@ -3190,8 +3190,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// row before it enters PersonalTrack. decisions.id=546 exact spec:
     ///
     ///   - same-Persona facts (source_persona_id == this run's persona_id)
-    ///     include normally.
-    ///   - cross_persona_export=true facts require an explicit per-session
+    ///     that carry no export mark include normally.
+    ///   - cross_persona_export=true facts, whichever Persona they sit in, require an explicit per-session
     ///     confirmation before entering assembled context, no persisted
     ///     consent.
     ///   - any fact with mismatched source_persona_id and
@@ -3220,14 +3220,9 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         track: &mut PersonalTrack,
         fact: crate::conductor::types::EntityFact,
     ) -> Result<(), LifecycleError> {
-        if fact.source_persona_id == self.persona_id {
-            // Same-Persona — include normally.
-            track
-                .add_entity_fact(fact)
-                .map_err(|e| LifecycleError::PersonalStore(e.to_string()))?;
-            return Ok(());
-        }
-
+        // items.id=1089: the export mark is read FIRST. An exported copy lives in
+        // this Persona (source_persona_id is where the row is, personal_001.sql),
+        // so a same-Persona shortcut ahead of it let the copy in unconfirmed.
         if fact.cross_persona_export {
             if self.confirmed_cross_persona_fact_ids.contains(&fact.id) {
                 // User confirmed this export via the pre-Focus-start IPC
@@ -3323,6 +3318,14 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 fact.field_name,
                 fact.origin_persona_id,
             );
+            return Ok(());
+        }
+
+        if fact.source_persona_id == self.persona_id {
+            // This Persona's own fact: include normally.
+            track
+                .add_entity_fact(fact)
+                .map_err(|e| LifecycleError::PersonalStore(e.to_string()))?;
             return Ok(());
         }
 
@@ -7859,6 +7862,37 @@ mod tests {
             omitted[0].origin_persona_id.as_deref(),
             Some("persona-student")
         );
+    }
+
+    // items.id=1089: the shape a real exported copy has. It lives in this Persona
+    // (source = this Persona) and carries the export mark (personal_001.sql).
+    #[tokio::test]
+    async fn provenance_exported_copy_in_this_persona_unconfirmed_is_omitted() {
+        let run = run_with_persona("persona-work");
+        let mut track = PersonalTrack::new();
+        let fact = make_fact("fact-1", "persona-work", true, Some("persona-student"));
+
+        run.apply_entity_fact_provenance_check(&mut track, fact)
+            .await
+            .expect("an omission is not an error");
+
+        assert_eq!(track.entity_facts().len(), 0);
+        assert_eq!(track.omitted_cross_persona_facts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn provenance_exported_copy_in_this_persona_confirmed_includes() {
+        let confirmed = std::collections::HashSet::from(["fact-1".to_owned()]);
+        let run = run_with_persona_and_confirmed("persona-work", confirmed);
+        let mut track = PersonalTrack::new();
+        let fact = make_fact("fact-1", "persona-work", true, Some("persona-student"));
+
+        run.apply_entity_fact_provenance_check(&mut track, fact)
+            .await
+            .expect("confirmed");
+
+        assert_eq!(track.entity_facts().len(), 1);
+        assert_eq!(track.omitted_cross_persona_facts().len(), 0);
     }
 
     #[tokio::test]

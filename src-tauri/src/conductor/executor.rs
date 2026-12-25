@@ -231,7 +231,7 @@ pub struct StepContext {
     pub persona_context: String, // rendered MemoryBroker output (Phase 3)
     /// items.id=406: identity fields PG_GATE_3 needs to open outputs.db/
     /// personal.db for the fact-identity persistence cascade (prior-decision
-    /// query, pf_fact_mentions, pf_standing_preferences). Already present on
+    /// query, pf_fact_mentions, pf_remembered_answers). Already present on
     /// FocusRun (lifecycle.rs) — StepContext previously carried "step
     /// metadata only" and left identity to be borrowed separately alongside
     /// it, but gate3 itself now needs these directly, not just the logger
@@ -832,9 +832,7 @@ impl StepExecutor {
                 &prompt,
                 &ctx.store_tokens.device_seed,
             ));
-            let prompt = if hits.remove.is_empty() {
-                prompt
-            } else {
+            if !hits.remove.is_empty() {
                 privacy_gateway
                     .logger
                     .write(DisclosureLogEntry {
@@ -855,9 +853,8 @@ impl StepExecutor {
                     .map_err(|e| ConductorError::DisclosureLogWrite {
                         plain_language: e.plain_language.clone(),
                     })?;
-                crate::conductor::carry_scan::remove_values(&prompt, &hits.remove)
-            };
-            let spans = crate::conductor::carry_scan::source_spans(&prompt, &hits.ask);
+            }
+            let (prompt, spans) = crate::conductor::carry_scan::apply(&prompt, &hits);
             (prompt, spans)
         } else {
             (prompt, Vec::new())

@@ -187,12 +187,14 @@ lets a local step's output carry a raw value into a hosted step, the hosted step
     field's abstraction at that tier when it differs from the raw value (a summarize label), else none.
   - EVERY OCCURRENCE in the final prompt is covered, THE USER'S OWN TYPED TEXT INCLUDED: a user-typed
     occurrence of a flagged value is raised (or removed) too, because leaving one would send the value
-    anyway. Overlapping values: the longest wins.
+    anyway. Overlapping values are grouped
+    (carry_scan::clusters, items.id=1089): all are found before any is removed, a removed one takes its
+    group with it, and a partial overlap is one joined span.
   - THE REVIEW: ReviewInput.source_spans -> ReviewScanner::scan -> gate3's new `source_spans` argument,
-    merged into the filter's spans BEFORE the partition (gate3::merge_source_spans; a filter span overlapping
-    one is dropped), so remembered answers, the step_reviews record, the consent request and the removal take
-    the ordinary path; a hit is an asked span, never a new park code. Only the outbound review passes any
-    (scan only_the_outbound_review_passes_source_spans; every other gate3 caller passes &[]). Check 2c: a
+    merged into the filter's spans BEFORE the partition (gate3::merge_source_spans; an overlapping filter span
+    is covered or joined, never dropped, items.id=1089), so remembered answers, the step_reviews record, the consent request and the removal take
+    the ordinary path; a hit is an asked span, never a new park code. Only the outbound review and the copy
+    review (saved_detail_hits) pass any (scan only_the_outbound_and_copy_reviews_pass_source_spans). Check 2c: a
     source span off the Privacy Filter path blocks (gate3_source_spans_unreviewed); the outbound review parks
     first when the filter is unavailable, so this is a backstop.
   - REMEMBERED ANSWERS: a carried span has no Layer-1 fact hash; Layer 3 resolves it to the bridged fact
