@@ -202,6 +202,7 @@
       "cancel": "Cancel",
       "noticeTitle": "Some data couldn't be carried over",
       "noticeFooter": "Quiet Rabbit kept each damaged file without changing it, but can no longer open it. Everything else was carried over.",
+      "noticeFooterSettings": "Quiet Rabbit kept each damaged file without changing it. Check your limits and providers before you go on.",
       "ok": "OK",
       "unnamedPersona": "one of your Personas",
       "confirm": {
@@ -211,9 +212,18 @@
         "focusNotes": "The notes for a Focus in {{persona}} are damaged and can't be carried over.",
         "topicState": "The working state of a Topic in {{persona}} is damaged and can't be carried over.",
         "sharedCopy": "A copy of a Persona shared with you is damaged and can't be carried over. It only comes back after the person sharing it changes something.",
-        "savedConnections": "Your saved connections, keys and Persona names are damaged and can't be carried over.",
+        "savedConnections": "Your settings file is damaged. Only the parts that can still be read are carried over, and you'll be asked again before an online provider is used.",
         "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and can't be carried over.",
-        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and can't be carried over."
+        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and can't be carried over.",
+        "settingsFile": "Your settings file was damaged, so Quiet Rabbit made a new one.",
+        "consentsAskedAgain": "Quiet Rabbit will ask you again before it uses an online provider.",
+        "choicesAgain": "Choose your providers again. The ones you turned down stay turned down.",
+        "keysLost": "Some saved provider keys couldn't be read. Add them again.",
+        "limitsLost": "Some spending limits couldn't be read. Set them again.",
+        "usageLow": "Some spending records couldn't be read, so your totals may be too low.",
+        "namesLost": "Some Persona names couldn't be read. Those Personas are treated as protected.",
+        "foldersLost": "Some sharing folders couldn't be read, so that sharing is paused. If you had withdrawn a share, the other person may not have been told.",
+        "otherSettingsLost": "Some other settings couldn't be read."
       },
       "notice": {
         "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
@@ -224,7 +234,16 @@
         "sharedCopy": "A copy of a Persona shared with you is damaged and couldn't be carried over. It only comes back after the person sharing it changes something.",
         "savedConnections": "Your saved connections, keys and Persona names are damaged and couldn't be carried over.",
         "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and couldn't be carried over.",
-        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and couldn't be carried over."
+        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and couldn't be carried over.",
+        "settingsFile": "Your settings file was damaged, so Quiet Rabbit made a new one.",
+        "consentsAskedAgain": "Quiet Rabbit will ask you again before it uses an online provider.",
+        "choicesAgain": "Choose your providers again. The ones you turned down stay turned down.",
+        "keysLost": "Some saved provider keys couldn't be read. Add them again.",
+        "limitsLost": "Some spending limits couldn't be read. Set them again.",
+        "usageLow": "Some spending records couldn't be read, so your totals may be too low.",
+        "namesLost": "Some Persona names couldn't be read. Those Personas are treated as protected.",
+        "foldersLost": "Some sharing folders couldn't be read, so that sharing is paused. If you had withdrawn a share, the other person may not have been told.",
+        "otherSettingsLost": "Some other settings couldn't be read."
       }
     },
     "rotationErrors": {

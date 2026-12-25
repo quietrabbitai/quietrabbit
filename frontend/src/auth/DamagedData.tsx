@@ -96,7 +96,11 @@ export function DamagedDataNotice() {
           </li>
         ))}
       </ul>
-      <p className="damaged-data__footer">{t('auth.damagedData.noticeFooter')}</p>
+      <p className="damaged-data__footer">
+        {items.some((item) => item.kind === 'settings_file')
+          ? t('auth.damagedData.noticeFooterSettings')
+          : t('auth.damagedData.noticeFooter')}
+      </p>
       <div className="damaged-data__buttons">
         <button type="button" onClick={dismiss}>
           {t('auth.damagedData.ok')}

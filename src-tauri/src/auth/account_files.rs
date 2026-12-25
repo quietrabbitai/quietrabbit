@@ -224,7 +224,11 @@ pub async fn recover(
             .await
             .map(drop),
         // Nothing in it is worth reading back: the websites are signed in again.
-        AccountFile::Cookies => io::set_aside(&path, epoch).map_err(SalvageError::from),
+        AccountFile::Cookies => path
+            .parent()
+            .map_or(Ok(()), |dir| keys_salvage::add_notice(dir, &["cookies"]))
+            .and_then(|()| io::set_aside(&path, epoch))
+            .map_err(SalvageError::from),
     };
     match done {
         Ok(()) => {

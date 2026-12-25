@@ -107,6 +107,58 @@ async fn set_aside_view_caches(
     Ok(())
 }
 
+/// What the person is still to be told (items.id=1083): codes, one a line, in
+/// the account folder. No name, path or secret. A file and not a row, because
+/// the database that would hold it is the one that was damaged.
+const NOTICE_FILE: &str = "account_files.notice";
+
+pub fn read_notice(user_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(user_dir.join(NOTICE_FILE))
+        .map(|s| s.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Add codes to what is already waiting.
+pub fn add_notice(user_dir: &Path, codes: &[&str]) -> std::io::Result<()> {
+    let mut all = read_notice(user_dir);
+    for code in codes {
+        if !all.iter().any(|c| c == code) {
+            all.push((*code).to_owned());
+        }
+    }
+    std::fs::write(user_dir.join(NOTICE_FILE), all.join("\n"))
+}
+
+pub fn dismiss_notice(user_dir: &Path) -> std::io::Result<()> {
+    io::remove_if_exists(&user_dir.join(NOTICE_FILE)).map(drop)
+}
+
+impl Salvage {
+    /// The codes of what the person is told.
+    fn notice_codes(&self) -> Vec<&'static str> {
+        let mut codes = vec!["settings_file"];
+        if self.consents_lost {
+            codes.push("consents");
+        }
+        if self.choices_lost {
+            codes.push("choices");
+        }
+        for table in &self.incomplete {
+            codes.push(match *table {
+                "integration_keys" => "keys",
+                "provider_limits" => "limits",
+                "provider_usage_ledger" | "price_overrides" => "usage",
+                "persona_registry" => "names",
+                "group_sync_settings"
+                | "persona_share_sync_settings"
+                | "persona_view_share_settings" => "folders",
+                _ => "other",
+            });
+        }
+        codes
+    }
+}
+
 /// What did not come across.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Salvage {
@@ -202,6 +254,9 @@ pub async fn replace(
     let salvage = copy_rows(&aside, old_key, &mut new).await?;
     if salvage.incomplete.contains(VIEW_SHARE_TABLE) {
         set_aside_view_caches(path, &mut new, epoch).await?;
+    }
+    if let Some(dir) = path.parent() {
+        add_notice(dir, &salvage.notice_codes())?;
     }
     // One file, with nothing beside it, so that renaming it moves all of it.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")

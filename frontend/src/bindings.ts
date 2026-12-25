@@ -1673,7 +1673,12 @@ export type DamagedData = {
 /**  What a damaged database or document held. No path or id. */
 export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins" | 
 /**  A saved result's file (a document no key opens). R29-3, items.id=1047. */
-"saved_result_files";
+"saved_result_files" | 
+/**
+ *  The keys database was set aside and made again (items.id=1083). The
+ *  kinds below say what of it did not come across.
+ */
+"settings_file" | "consents_asked_again" | "choices_again" | "keys_lost" | "limits_lost" | "usage_low" | "names_lost" | "folders_lost" | "other_settings_lost";
 
 /**  What the user can do about a reason. */
 export type DestinationFix = "install_model" | "enable_model" | "add_key" | "choose_model" | "raise_ceiling" | "raise_limit";

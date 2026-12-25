@@ -342,6 +342,44 @@ async fn sign_in_carries_the_safe_rows_into_the_new_keys_file() {
     }
 }
 
+async fn notice_kinds(account: &Account) -> Vec<crate::commands::key_rotation::DamagedKind> {
+    crate::commands::key_rotation::get_damaged_data_notice(account.app.state(), account.app.state())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.kind)
+        .collect()
+}
+
+/// The person is told what was lost, until they say they have read it.
+#[tokio::test]
+async fn sign_in_says_what_was_lost_until_dismissed() {
+    use crate::commands::key_rotation::DamagedKind as K;
+    let account = Account::new().await;
+    break_first_page(&account.keys());
+    break_first_page(&account.cookies());
+    account.add_persona_facts_file("p-proof").await;
+    account.sign_in(PASSWORD).await.unwrap();
+    let told = notice_kinds(&account).await;
+    for kind in [
+        K::SettingsFile,
+        K::ConsentsAskedAgain,
+        K::KeysLost,
+        K::LimitsLost,
+        K::FoldersLost,
+        K::CloudChatSignIns,
+    ] {
+        assert!(told.contains(&kind), "{kind:?} missing from {told:?}");
+    }
+    crate::commands::key_rotation::dismiss_damaged_data_notice(
+        account.app.state(),
+        account.app.state(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(notice_kinds(&account).await, []);
+}
+
 /// The app stopped with the keys file set aside and no new one in place yet.
 #[tokio::test]
 async fn sign_in_finishes_a_replacement_that_was_stopped() {
