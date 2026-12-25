@@ -9,7 +9,7 @@ paths:
 ## Web Search (items.id=939, decisions.id=1007 and its two addenda)
 QR drafts a search, the user sees the exact text and approves, edits or cancels, and QR opens it in
 DuckDuckGo in the system browser. QR reads and stores no results. No key, account or cost. QR chat
-(Focus quick-ask) only.
+(Focus quiet-rabbit-chat) only.
 - PATH. send_message cancels any detection, then after a saved ordinary reply (status awaiting_feedback,
   no crisis flag on the turn) detect.rs runs in its own task: intent call, ceiling, private-detail check,
   card. web-search-card (persona_id, context_key, no text) tells the webview to fetch it.
@@ -27,7 +27,7 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
 - CHECK (check.rs). Privacy Filter spans plus every current entity_facts value. Fails closed in debug
   builds too: no filter, a failure or unreadable values give a one-line notice and nothing to send. Only
   the filter's types and saved values are caught (a health topic with no name is not).
-- CEILING. focus_settings(persona, quick-ask).max_permitted_tier. local_only or unreadable: one line, no
+- CEILING. focus_settings(persona, quiet-rabbit-chat).max_permitted_tier. local_only or unreadable: one line, no
   search; checked again at open. The .focus max_routing_tier is not read here (it would forbid all).
 - APPROVAL. Memory only, single use, per user, Persona, chat and run. No command takes an address, and
   answer_web_search takes an id and a button, not text. An edit is checked again and becomes a new offer.
