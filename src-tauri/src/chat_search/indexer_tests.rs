@@ -289,8 +289,17 @@ async fn another_digest_runs_nothing_and_keeps_what_is_there() {
 async fn another_mark_is_rebuilt_and_a_removed_model_takes_its_vectors() {
     let env = Env::new().await;
     env.say("m1", "text").await;
-    env.run("INSERT INTO message_vectors VALUES ('m1', 0, 'an older model', 1, x'00000000')")
+    // A failure notice is never indexed again, so only the removal of other
+    // marks takes its old vector away.
+    env.say("m0", "a notice").await;
+    env.run("UPDATE messages SET is_error = 1 WHERE id = 'm0'")
         .await;
+    for id in ["m0", "m1"] {
+        env.run(&format!(
+            "INSERT INTO message_vectors VALUES ('{id}', 0, 'an older model', 1, x'00000000')"
+        ))
+        .await;
+    }
     {
         let (_server, _port) = sidecar(vec![pinned(), pinned(), vectors(1)]);
         assert_eq!(env.step(&mut no_wait()).await, Tick::Indexed(1));
