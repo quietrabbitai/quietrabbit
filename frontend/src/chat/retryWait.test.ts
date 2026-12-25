@@ -24,7 +24,7 @@ import {
 function payload(overrides: Partial<RetryWaitPayload> = {}): RetryWaitPayload {
   return {
     focus_run_id: 'run-1',
-    focus_name: 'Quick Ask',
+    focus_name: 'Quiet Rabbit Chat',
     step_display_name: 'Draft',
     provider_id: 'prov-1',
     model_id: 'model-1',
@@ -71,7 +71,7 @@ const T0 = 1_000_000
   assert.equal(first?.reason, 'busy')
   assert.equal(first?.providerId, 'prov-1')
   assert.equal(first?.modelId, 'model-1')
-  assert.equal(first?.focusName, 'Quick Ask')
+  assert.equal(first?.focusName, 'Quiet Rabbit Chat')
   assert.equal(first?.stepDisplayName, 'Draft')
 }
 

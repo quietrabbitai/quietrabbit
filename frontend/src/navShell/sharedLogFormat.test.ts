@@ -37,7 +37,7 @@ const t: T = (key, params) => {
 
 const group = (over: Partial<SharedLogGroup> = {}): SharedLogGroup => ({
   day: '2026-11-20',
-  focus: { id: 'writing-assistant', name: 'Writing Assistant', quick_chat: false },
+  focus: { id: 'writing-assistant', name: 'Writing Assistant', plain_chat: false },
   runs: 1,
   sends: 1,
   all_reviewed: true,
@@ -75,12 +75,12 @@ assert.equal(
   groupSummary(group({ sends: 0, providers: [], kept_back: 1, all_reviewed: false }), t),
   'Writing Assistant: 1 run · nothing left this computer · 1 thing kept back',
 )
-// Quick chat, an unresolved Focus and an unnamed provider.
+// Quiet Rabbit Chat, an unresolved Focus and an unnamed provider.
 assert.match(
-  groupSummary(group({ focus: { id: 'quick-ask', name: null, quick_chat: true } }), t),
-  /^Quick chat: /,
+  groupSummary(group({ focus: { id: 'quiet-rabbit-chat', name: null, plain_chat: true } }), t),
+  /^Quiet Rabbit Chat: /,
 )
-assert.match(groupSummary(group({ focus: { id: '', name: null, quick_chat: false } }), t), /^A Focus: /)
+assert.match(groupSummary(group({ focus: { id: '', name: null, plain_chat: false } }), t), /^A Focus: /)
 assert.match(
   groupSummary(group({ providers: [{ id: 'gone', name: null, mode: 'unknown' }] }), t),
   /send to an outside service/,
@@ -150,7 +150,7 @@ assert.deepEqual([parts.visible.length, parts.background.length], [1, 1])
 
 // items.id=1089: a line holding only copies never says nothing left this computer.
 const onlyCopies = group({
-  focus: { id: 'clipboard-copy', name: null, quick_chat: false },
+  focus: { id: 'clipboard-copy', name: null, plain_chat: false },
   runs: 0,
   sends: 0,
   providers: [],

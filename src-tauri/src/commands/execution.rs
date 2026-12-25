@@ -38,7 +38,6 @@
 //
 // is_fast_lane: always false at IPC boundary (Phase 2 "Promote to Focus"
 //   pre-population per CLAUDE.md). Oracle default: False.
-// is_quick_ask: inferred from focus_id == "quick-ask" (oracle pattern).
 //
 // State injection:
 //   app_handle: tauri::AppHandle — auto-injected by Tauri.
@@ -227,7 +226,6 @@ pub(crate) async fn load_and_authorize_run(
     external_input: Option<String>,
     request: SubmitFocusRunRequest,
 ) -> Result<LoadOutcome, String> {
-    let is_quick_ask = is_quick_ask_focus(&request.focus_id);
     let plan_token = request.plan_token.clone();
     let scheduler = Arc::clone(&*scheduler);
     let confirmed_cross_persona_fact_ids: std::collections::HashSet<String> = request
@@ -251,7 +249,6 @@ pub(crate) async fn load_and_authorize_run(
         false, // is_fast_lane: always false at IPC boundary
         Some(key_hex),
         request.topic_id,
-        is_quick_ask,
         confirmed_cross_persona_fact_ids,
         Some(app_handle),
     );
@@ -348,7 +345,6 @@ pub(crate) fn plan_probe_run(
     focus_id: String,
     context_key: Option<String>,
 ) -> FocusRun {
-    let is_quick_ask = is_quick_ask_focus(&focus_id);
     let mut run: FocusRun = FocusRun::new(
         user_id,
         persona_id,
@@ -359,20 +355,12 @@ pub(crate) fn plan_probe_run(
         false,
         Some(key_hex),
         None,
-        is_quick_ask,
         std::collections::HashSet::new(),
         None,
     );
     run.context_key = context_key;
     run.plan_memory = Some(plan_memory);
     run
-}
-
-/// Whether a run's Focus id is the retired Quick Ask Focus. Pulled out so a
-/// test can pin that an API Chat run (`api-chat`) never counts as one
-/// (items.id=716).
-fn is_quick_ask_focus(focus_id: &str) -> bool {
-    focus_id == "quick-ask"
 }
 
 #[tauri::command]
@@ -868,7 +856,7 @@ pub async fn resume_run(
         // run (demote_interrupted_runs() sweeps stale 'running'/'initializing'
         // to 'paused'), or a very recent crash not yet swept: all four collapse
         // to the same handling. rehydrate_focus_run() rebuilds a live FocusRun
-        // from the focus_runs row (focus_id/user_input/topic_id/is_quick_ask)
+        // from the focus_runs row (focus_id/user_input/topic_id)
         // plus the latest focus_run_snapshots row plus a fresh PersonalTrack
         // fetch, deriving the correct resume index from the row's own
         // persisted status itself -- see that function's doc comment for why
@@ -1214,16 +1202,6 @@ pub async fn reenter_step(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// items.id=716: an API Chat run never counts as Quick Ask (a retired
-    /// concept, decisions.id=804), so `is_quick_ask` is never set for it.
-    #[test]
-    fn only_the_quick_ask_focus_id_is_quick_ask() {
-        assert!(is_quick_ask_focus("quick-ask"));
-        assert!(!is_quick_ask_focus(crate::api_chat::API_CHAT_FOCUS_ID));
-        assert!(!is_quick_ask_focus("writing-assistant"));
-        assert!(!is_quick_ask_focus(""));
-    }
 
     // -- items.id=816: cancel_run ----------------------------------------------
     //

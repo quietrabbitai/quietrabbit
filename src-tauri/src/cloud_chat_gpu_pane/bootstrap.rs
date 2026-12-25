@@ -30,7 +30,6 @@
 use cef::{self, args::Args, *};
 
 use super::command_line;
-#[cfg(target_os = "linux")]
 use super::sandbox;
 
 /// Runs CEF's own subprocess entry point if this invocation of the QR
@@ -126,6 +125,8 @@ pub enum CefInitError {
     InitializeFailed(i32),
     #[error("the command-line switch --{0} turns off or weakens the browser sandbox")]
     SandboxSwitch(&'static str),
+    #[error("the command-line switch --{0} is not accepted by a release build")]
+    ReleaseSwitch(&'static str),
     #[cfg(target_os = "linux")]
     #[error("the browser sandbox cannot start on this system: {0}")]
     SandboxUnavailable(#[from] sandbox::ProbeFailure),
@@ -155,6 +156,19 @@ fn subprocess_helper(
     match helper {
         None if release => Err(CefInitError::HelperMissing),
         found => Ok(found),
+    }
+}
+
+/// items.id=1091: a release build does not start CEF when the command line
+/// asks for remote debugging or turns off web security or certificate checks
+/// (see `sandbox::refused_release_switch`). Every platform.
+fn release_switch_check(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    release: bool,
+) -> Result<(), CefInitError> {
+    match sandbox::refused_release_switch(args, release, cfg!(windows)) {
+        Some(name) => Err(CefInitError::ReleaseSwitch(name)),
+        None => Ok(()),
     }
 }
 
@@ -250,6 +264,10 @@ pub fn initialize_cef_with_pump_setting(
     root_cache_path: &std::path::Path,
     _external_message_pump_ignored: bool,
 ) -> Result<CefInitResult, CefInitError> {
+    release_switch_check(std::env::args_os(), !cfg!(debug_assertions)).inspect_err(|e| {
+        log::error!("cloud_chat_gpu_pane::bootstrap: {e} -- Cloud Chat is unavailable this run");
+    })?;
+
     // items.id=647: fail closed. cef::initialize is not reached, and the
     // sandbox is never turned off instead.
     #[cfg(target_os = "linux")]
@@ -692,14 +710,12 @@ mod tests {
     }
 
     #[test]
-    fn cache_caps_are_64_and_16_mib() {
+    fn the_disk_cache_cap_is_64_mib() {
         assert_eq!(command_line::DISK_CACHE_SIZE_BYTES, 67_108_864);
-        assert_eq!(command_line::MEDIA_CACHE_SIZE_BYTES, 16_777_216);
-        // the tmpfs floor must leave room for both caches plus the profile
+        // the tmpfs floor must leave room for the cache plus the profile
         #[cfg(target_os = "linux")]
         const _: () = assert!(
-            super::super::profile_dir::MIN_FREE_BYTES
-                > command_line::DISK_CACHE_SIZE_BYTES + command_line::MEDIA_CACHE_SIZE_BYTES
+            super::super::profile_dir::MIN_FREE_BYTES > command_line::DISK_CACHE_SIZE_BYTES
         );
     }
 
@@ -755,6 +771,35 @@ mod tests {
             result,
             Err(CefInitError::SandboxSwitch("no-sandbox"))
         ));
+    }
+
+    #[test]
+    fn a_release_switch_refuses_cef_in_a_release_build_only() {
+        let args = ["quietrabbit", "--remote-debugging-port=9222"];
+        assert!(matches!(
+            release_switch_check(args.map(Into::into), true),
+            Err(CefInitError::ReleaseSwitch("remote-debugging-port"))
+        ));
+        assert!(release_switch_check(args.map(Into::into), false).is_ok());
+    }
+
+    /// The check runs on the process's own arguments, before cef::initialize.
+    #[test]
+    fn the_release_switch_check_comes_before_cef_initialize() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/cloud_chat_gpu_pane/bootstrap.rs"
+        ))
+        .unwrap();
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let body = &src[src
+            .find("pub fn initialize_cef_with_pump_setting(")
+            .unwrap()..];
+        let check = body
+            .find("release_switch_check(std::env::args_os(), !cfg!(debug_assertions))")
+            .expect("the check runs");
+        assert!(check < body.find("cef::initialize(").unwrap());
+        assert!(!body[..check].contains("#[cfg("), "on every platform");
     }
 
     #[cfg(target_os = "linux")]

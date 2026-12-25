@@ -3621,8 +3621,8 @@ export type SendMessageRequest = {
 	 *  Threaded straight into SubmitFocusRunRequest — previously hardcoded to
 	 *  vec![] here, which silently omitted every legitimate cross-Persona
 	 *  export on every QR Chat message (decisions.id=815's rescoping of this
-	 *  item). No is_quick_ask branch: decisions.id=815 holds Quick Ask to the
-	 *  identical standard as a named Focus run.
+	 *  item). decisions.id=815: a plain chat is
+	 *  held to the identical standard as a named Focus run.
 	 */
 	confirmed_cross_persona_fact_ids: string[],
 };
@@ -3699,8 +3699,8 @@ export type SharedLogFocus = {
 	id: string,
 	/**  None when the Focus cannot be resolved: the view says "A Focus". */
 	name: string | null,
-	/**  True for quick-ask, shown as "Quick chat". */
-	quick_chat: boolean,
+	/**  True for plain chat, shown as "Quiet Rabbit Chat" (it has no focuses row). */
+	plain_chat: boolean,
 };
 
 export type SharedLogGroup = {

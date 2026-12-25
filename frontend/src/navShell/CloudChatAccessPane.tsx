@@ -41,6 +41,7 @@ import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { commands, type PopupOpenedPayload, type ChatInfo, type PaneRectFraction, type PersonaInfo } from '../bindings'
 import { ChatPane } from '../chat/ChatPane'
+import { PLAIN_CHAT_FOCUS_ID } from '../chat/plainChat'
 import { ChatHistoryList } from '../chat/ChatHistoryList'
 import { PersonaBox } from './persona/PersonaBox'
 import { autoSelectStep, firstUseName } from './firstPersona'
@@ -48,8 +49,7 @@ import { isBlockingOverlayActive, subscribeBlockingOverlay } from '../auth/block
 import { requireCurrentUserId, type DominancePairState } from './navShellConfig'
 import { CloudChatCollapsedStrip } from './CloudChatCollapsedStrip'
 import { useDominancePair } from './useDominancePair'
-import { keepActiveChatForPersona } from './keepActiveChatForPersona'
-import { createUnsentChat, returnStep, type ReturnStepState } from './unsentChat'
+import { chatForPersona, createUnsentChat } from './unsentChat'
 import {
   computeActivePaneRect,
   pixelRectToFraction,
@@ -161,16 +161,9 @@ export function CloudChatAccessPane({
   const { t } = useTranslation()
   const [providers, setProviders] = useState<Provider[]>([])
   const [providerError, setProviderError] = useState<string | null>(null)
-  // items.id=384 slice 7 (decisions.id=739): null means "the pre-existing
-  // flat tier3-access-{personaId} conversation" -- the default view, not
-  // a loading state. Set to a real ChatInfo by either starting a new chat
-  // (PersonaBox's onChange, wired to handleStartNewChat -- items.id=543
-  // retired the standalone NewChatPersonaPicker this used to say) or
-  // picking a past one (ChatHistoryList).
-  // Deliberately NOT persisted to NavState -- unlike `pair`, losing this
-  // selection on a Board-toggle remount just means the default view
-  // reappears, not any data loss (nothing here is hidden/torn down the
-  // way a live CEF pane would be).
+  // items.id=384 slice 7 (decisions.id=739): the chat shown. Set by a Persona
+  // pick, the "New chat" button, History, or below (items.id=1079). Null only
+  // while no Persona is chosen. Deliberately NOT persisted to NavState.
   const [activeChat, setActiveChat] = useState<ChatInfo | null>(null)
 
   // items.id=543: PersonaBox's selector popover -- controlled here (not
@@ -180,23 +173,11 @@ export function CloudChatAccessPane({
   // Section 2.1).
   const [personaBoxOpen, setPersonaBoxOpen] = useState(false)
 
-  // A chat belongs to exactly one Persona (decisions.id=741) -- if
-  // personaId changes out from under this component (the Persona hub's
-  // own Persona buttons still work independently of this pane, per
-  // navShellConfig.ts's setActivePersonaId doc comment), whatever chat
-  // was showing belongs to the OLD Persona and must not keep showing
-  // under the new one. Falls back to the new Persona's own default view,
-  // same as a fresh mount would.
-  //
-  // items.id=584: only a chat owned by a DIFFERENT Persona is stale.
-  // handleStartNewChat sets a fresh chat for the NEW Persona and calls
-  // onPersonaChange in the same tick, so this effect used to fire right
-  // after it and discard that chat, dropping the user into the persistent
-  // flat tier3-access-{personaId} thread instead of the fresh one
-  // decisions.id=823 requires. See keepActiveChatForPersona.ts.
-  useEffect(() => {
-    setActiveChat((prev) => keepActiveChatForPersona(prev, personaId))
-  }, [personaId])
+  // A chat belongs to one Persona (decisions.id=741). Set while rendering, so
+  // the pane never shows another chat for a frame (items.id=1079). A chat
+  // picked in History is applied by its effect below and wins.
+  const shownChat = chatForPersona(activeChat, personaId)
+  if (shownChat !== activeChat) setActiveChat(shownChat)
 
   const {
     dominant,
@@ -539,8 +520,7 @@ export function CloudChatAccessPane({
    *  switching activePersonaId too. Originally NewChatPersonaPicker's one
    *  action (a standalone dot-picker, now retired); this is now
    *  PersonaBox's onChange, both the expanded and floor-mode instances
-   *  below. Still the ONLY way to start a new chat in this build (no
-   *  separate "New chat" button) -- but only for an ACTUAL persona
+   *  below. It starts a new chat only for an ACTUAL persona
    *  switch. Confirmed live (Jason, click-through): reselecting the
    *  already-active persona in PersonaBox's popover used to still call
    *  commands.createChat, silently replacing whatever conversation was
@@ -571,8 +551,8 @@ export function CloudChatAccessPane({
   )
 
   // items.id=685: the only Persona of an account is selected once per load, with
-  // a new chat, exactly as picking it would (never the flat tier3-access
-  // thread). A choice already made is never overridden.
+  // a new chat, exactly as picking it would. A choice already made is never
+  // overridden.
   const autoSelectSettledRef = useRef(false)
   useEffect(() => {
     const step = autoSelectStep(
@@ -593,41 +573,11 @@ export function CloudChatAccessPane({
     setActiveChat(chat)
   }, [])
 
-  // items.id=584 follow-up 3: fed by ChatPane's onGenerating below -- the
-  // one existing signal for "a reply is in flight," reused rather than
-  // inventing a new one.
-  const [isGenerating, setIsGenerating] = useState(false)
-
-  // items.id=584: leaving Chat (Board/Library becomes the dominant rail, i.e.
-  // floor) and coming back starts a fresh unsent chat for the current Persona,
-  // instead of resuming whatever was open -- e.g. a past chat opened from
-  // History. Only the floor -> not-floor transition: Cloud Chat also collapses
-  // QR but its second-opinion review is OF the current chat, so that path
-  // must keep it. Declared BEFORE the pendingChatSelection effect below so
-  // History's "resume this chat" (which flips floor in the same commit as
-  // setting pendingChatSelection) still ends up on the chosen chat.
-  //
-  // items.id=584 follow-up 3 (decisions.id=843): "a chat in progress should
-  // not be filed to history since the user may never see the response" --
-  // so the fresh-reset above must not fire while a reply is still
-  // generating, or one finished while away and hasn't been seen yet.
-  // returnStep (unsentChat.ts) is the single pure function holding that
-  // decision AND the hasUnseenReply bookkeeping together, in the right
-  // order (decide, then update) -- this effect just carries its state in a
-  // ref and calls it.
-  const returnStateRef = useRef<ReturnStepState>({
-    floor,
-    isGenerating: false,
-    personaId,
-    hasUnseenReply: false,
-  })
-  useEffect(() => {
-    const { startFresh, next } = returnStep(returnStateRef.current, { floor, isGenerating, personaId })
-    returnStateRef.current = next
-    if (startFresh && personaId) {
-      setActiveChat(createUnsentChat(personaId))
-    }
-  }, [floor, isGenerating, personaId])
+  /** items.id=1079: a new chat for the current Persona. The one left is in
+   *  History once it has a reply. */
+  const handleNewChat = useCallback(() => {
+    if (personaId) setActiveChat(createUnsentChat(personaId))
+  }, [personaId])
 
   // items.id=404: History's "resume this chat" row-action lands here --
   // WorkspaceShell sets pendingChatSelection and dominantRail='chat' in
@@ -661,23 +611,6 @@ export function CloudChatAccessPane({
     activeProviderId !== null && activeProviderId in popupRects
       ? { [activeProviderId]: popupRects[activeProviderId] }
       : {}
-
-  // items.id=384 slice 7: ChatPane's own `contextKey` prop already covers
-  // this -- no chatId prop was added to ChatPane itself (its own doc
-  // comment already calls contextKey "the caller-owned transcript
-  // identity," which is exactly what this is). activeChat === null is
-  // the pre-existing flat conversation's context_key, unchanged from
-  // before this slice. items.id=546: a real chat's own context_key
-  // ("chat-{uuid}") is now minted client-side by handleStartNewChat above,
-  // not assigned server-side by a create-chat call -- the `chats` row
-  // itself is only created lazily, server-side, on the first message
-  // actually sent under that context_key.
-  // items.id=534 (Option B): this literal is a persisted context_key
-  // format (messages_001.sql/messages_002.sql), intentionally kept
-  // unchanged by the tier-vocabulary rename -- do not "fix" it to
-  // cloud-chat-access-{personaId}, that would orphan every existing
-  // user's default-view chat history.
-  const chatContextKey = activeChat ? activeChat.context_key : `tier3-access-${personaId}`
 
   // items.id=501 slice 1: see the empty-persona body below.
   const handleEmptyPersonaBodyActivate = () => {
@@ -740,6 +673,11 @@ export function CloudChatAccessPane({
             </span>
             <div className="cloud-chat-access-pane__section-header-controls">
               {personaId && (
+                <button type="button" className="chat-history-list__toggle" onClick={handleNewChat}>
+                  {t('navShell.cloudChatAccessPane.newChatButton')}
+                </button>
+              )}
+              {personaId && (
                 <ChatHistoryList
                   onOpenHistory={() => onOpenHistory({ personaId })}
                 />
@@ -785,11 +723,10 @@ export function CloudChatAccessPane({
             // "pick your first Persona" case), which this branch by
             // definition never is.
             <ChatPane
-              contextKey={chatContextKey}
+              contextKey={shownChat?.context_key ?? ''}
               userId={requireCurrentUserId()}
               personaId={personaId}
-              focusId="quick-ask"
-              onGenerating={setIsGenerating}
+              focusId={PLAIN_CHAT_FOCUS_ID}
               collapsed={floor || dominant === 'cloudChat'}
               onExpand={floor ? onFloorExpand : reclaimChatAndPromote}
               onCopyModalOpenChange={setCopyModalOpen}

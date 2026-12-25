@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "kinds": {
+    "card_number": { "fact_labels": ["card number", "credit card", "debit card", "card no"], "text_labels": [] },
+    "bank_account": {
+      "fact_labels": ["bank account", "bank acct", "account number", "account no", "acct number", "acct no", "iban"],
+      "text_labels": ["bank account", "bank acct"],
+      "text_labels_needing_bank_words": ["account number", "account no", "acct number", "acct no", "a/c no", "account"]
+    },
+    "iban": { "fact_labels": [], "text_labels": [] },
+    "passport": { "fact_labels": ["passport"], "text_labels": ["passport"] },
+    "drivers_licence": {
+      "fact_labels": ["driver's licence", "driver's license", "drivers licence", "drivers license", "driver licence", "driver license", "driving licence", "driving license", "dl number", "dl no"],
+      "text_labels": ["driver's licence", "driver's license", "drivers licence", "drivers license", "driver licence", "driver license", "driving licence", "driving license", "dl number", "dl no"]
+    },
+    "national_id": {
+      "fact_labels": ["national id", "national identity card", "identity card", "id card", "national identification card"],
+      "text_labels": ["national id", "national identity card", "identity card", "id card", "national identification card"]
+    },
+    "national_identity_number": {
+      "fact_labels": ["social security", "ssn", "national insurance", "social insurance", "aadhaar", "national identification number", "national identity number", "personal identity number", "tax identification number"],
+      "text_labels": ["social security", "ssn", "national insurance", "social insurance", "aadhaar", "national identification number", "national identity number", "personal identity number", "tax identification number"]
+    },
+    "visa_number": {
+      "fact_labels": ["visa number", "visa no", "visa grant number"],
+      "text_labels": ["visa number", "visa no", "visa grant number"]
+    },
+    "password": {
+      "fact_labels": ["password", "passwd", "passcode", "passphrase", "pwd"],
+      "text_labels": ["password", "passwd", "passcode", "passphrase", "pwd"]
+    },
+    "pin": { "fact_labels": ["pin", "pin number", "pin code"], "text_labels": ["pin", "pin number", "pin code"] },
+    "api_key": {
+      "fact_labels": ["api key", "api token", "access token", "secret key", "client secret", "auth token", "access key", "private key"],
+      "text_labels": ["api key", "api token", "access token", "secret key", "client secret", "auth token", "access key"]
+    },
+    "recovery_phrase": {
+      "fact_labels": ["recovery", "seed", "mnemonic", "phrase"],
+      "text_labels": ["recovery", "seed", "mnemonic", "phrase"]
+    },
+    "security_code": {
+      "fact_labels": ["cvv", "cvc", "cvv2", "cvc2", "card security code", "card verification"],
+      "text_labels": ["cvv", "cvc", "cvv2", "cvc2", "card security code", "card verification"]
+    }
+  },
+  "fact_label_vetoes": ["expiry", "expires", "expiration", "date", "hint", "manager", "changed", "updated", "policy"],
+  "id_label_vetoes": ["issued", "country", "office", "renewal", "photo", "type", "student"],
+  "number_shape_vetoes": ["serial", "imei", "tracking", "order", "invoice", "reference", "consignment", "parcel", "barcode", "isbn"],
+  "bank_words": ["bank", "sort code", "routing", "iban", "swift", "bsb"]
+}

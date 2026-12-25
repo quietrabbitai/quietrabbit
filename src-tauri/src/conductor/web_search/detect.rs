@@ -17,7 +17,7 @@ use crate::conductor::tokens::ExternalAccess;
 use crate::providers::types::{GenerateOptions, GenerateRequest};
 
 /// The Focus whose chat has web search: the QR chat.
-pub const FOCUS_ID: &str = "quick-ask";
+pub const FOCUS_ID: &str = crate::persistence::persona_store::PLAIN_CHAT_FOCUS_ID;
 
 /// The Tauri event that says a chat's card changed. It carries no text.
 pub const CARD_EVENT: &str = "web-search-card";

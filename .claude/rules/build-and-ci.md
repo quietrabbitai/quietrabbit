@@ -23,7 +23,7 @@ paths:
 directory you invoke it from (items.id=316). find_focus_file() in
 src-tauri/src/conductor/lifecycle.rs resolves the dev-workflow Focus-file
 path relative to CARGO_MANIFEST_DIR (compile-time, fixed to src-tauri),
-not CWD, so this no longer breaks quick-ask/chat under `cargo tauri dev` —
+not CWD, so this no longer breaks chat under `cargo tauri dev` —
 but keep it in mind if you add other CWD-relative paths in this codebase.
 
 On Linux, SIGINT, SIGTERM and SIGHUP exit the app through the window-close path

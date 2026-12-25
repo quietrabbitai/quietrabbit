@@ -2,7 +2,7 @@
 paths:
   - "src-tauri/src/conductor/instruction_pieces*.rs"
   - "src-tauri/block_data/instruction_pieces.json"
-  - "app/core_artifacts/focuses/quick-ask.focus"
+  - "app/core_artifacts/focuses/quiet-rabbit-chat.focus"
   - "src-tauri/tests/fixtures/instruction_pieces_cases.json"
   - "scripts/instruction_pieces/**"
 ---
@@ -11,7 +11,7 @@ paths:
 A local chat call starts with pieces chosen by CODE, never by a model. The same user
 messages give the same pieces.
 - HOW A STEP GETS THEM. Its template names {instruction_pieces}. Nothing depends on a
-  Focus id (plain chat is quick-ask today). render_prompt (local) alone fills the token;
+  Focus id (plain chat is quiet-rabbit-chat, items.id=1079). render_prompt (local) alone fills the token;
   render_prompt_with_disclosure never does (decisions.id=1008 point 8: local calls only),
   and tests pin both. The layout that was measured is: the picked texts one per line, the
   items.id=939 line, a blank line, the conversation.

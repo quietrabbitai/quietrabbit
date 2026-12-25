@@ -44,7 +44,10 @@ use crate::persistence::shared_log_read::{
 };
 
 /// The Focus whose display name is "Quick chat" (CloudChatAccessPane's hardcoded id).
-const QUICK_ASK: &str = "quick-ask";
+const PLAIN_CHAT: &str = crate::persistence::persona_store::PLAIN_CHAT_FOCUS_ID;
+/// items.id=1079: plain chat's id before the rename. History rows are never
+/// rewritten (consent_audit_records), so it still names plain chat.
+const RETIRED_PLAIN_CHAT: &str = "quick-ask";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -86,8 +89,8 @@ pub struct SharedLogFocus {
     pub id: String,
     /// None when the Focus cannot be resolved: the view says "A Focus".
     pub name: Option<String>,
-    /// True for quick-ask, shown as "Quick chat".
-    pub quick_chat: bool,
+    /// True for plain chat, shown as "Quiet Rabbit Chat" (it has no focuses row).
+    pub plain_chat: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -196,7 +199,7 @@ impl Lookups {
         SharedLogFocus {
             id: id.to_owned(),
             name: self.focus_names.get(id).cloned(),
-            quick_chat: id == QUICK_ASK,
+            plain_chat: id == PLAIN_CHAT || id == RETIRED_PLAIN_CHAT,
         }
     }
 
@@ -938,6 +941,19 @@ pub async fn clear_consent_history(
 
 #[cfg(test)]
 mod tests {
+    /// items.id=1079: history rows keep the old id and still read as plain chat.
+    #[test]
+    fn both_plain_chat_ids_are_named_as_plain_chat() {
+        let lookups = Lookups {
+            focus_names: HashMap::new(),
+            providers: HashMap::new(),
+        };
+        for id in ["quiet-rabbit-chat", "quick-ask"] {
+            assert!(lookups.focus(id).plain_chat, "{id}");
+        }
+        assert!(!lookups.focus("writing-assistant").plain_chat);
+    }
+
     use super::*;
     use crate::persistence::migrations::parse_statements;
     use crate::persistence::output_store::API_SEND_REVIEW_RUN_ID_PREFIX;
@@ -1071,7 +1087,7 @@ mod tests {
             ],
             run_focus: HashMap::from([
                 ("r1".to_owned(), "writing-assistant".to_owned()),
-                ("r2".to_owned(), "quick-ask".to_owned()),
+                ("r2".to_owned(), "quiet-rabbit-chat".to_owned()),
                 ("r3".to_owned(), "writing-assistant".to_owned()),
                 ("r5".to_owned(), "writing-assistant".to_owned()),
             ]),
@@ -1090,7 +1106,7 @@ mod tests {
     #[test]
     fn groups_are_one_row_per_day_and_focus_with_counts() {
         let s = build_summary(&raw(), &lookups(), SharedLogWindow::Last30, today(), &NONE);
-        // 11-20: writing-assistant and quick-ask. 11-19 is background only: dropped.
+        // 11-20: writing-assistant and plain-chat. 11-19 is background only: dropped.
         let days: Vec<(&str, &str)> = s
             .groups
             .iter()
@@ -1099,7 +1115,7 @@ mod tests {
         assert_eq!(
             days,
             vec![
-                ("2026-11-20", "quick-ask"),
+                ("2026-11-20", "quiet-rabbit-chat"),
                 ("2026-11-20", "writing-assistant")
             ]
         );
@@ -1117,8 +1133,12 @@ mod tests {
         assert_eq!(wa.providers.len(), 1);
         assert_eq!(wa.providers[0].name.as_deref(), Some("Provider A"));
         assert_eq!(wa.providers[0].mode, SharedLogMode::Web);
-        let q = s.groups.iter().find(|g| g.focus.id == "quick-ask").unwrap();
-        assert!(q.focus.quick_chat && q.focus.name.is_none());
+        let q = s
+            .groups
+            .iter()
+            .find(|g| g.focus.id == "quiet-rabbit-chat")
+            .unwrap();
+        assert!(q.focus.plain_chat && q.focus.name.is_none());
         // An unresolved provider has no name.
         assert_eq!(q.providers[0].name, None);
     }
@@ -1178,7 +1198,7 @@ mod tests {
     #[test]
     fn a_focus_filter_narrows_and_the_options_stay_whole() {
         let f = Filters {
-            focus_id: Some("quick-ask"),
+            focus_id: Some("quiet-rabbit-chat"),
             provider_id: None,
         };
         let s = build_summary(&raw(), &lookups(), SharedLogWindow::Last30, today(), &f);
@@ -2020,7 +2040,7 @@ mod tests {
             let run = format!("run-{}", i / 5);
             run_focus.insert(
                 run.clone(),
-                ["writing-assistant", "quick-ask", "research-and-buy"][i % 3].to_owned(),
+                ["writing-assistant", "quiet-rabbit-chat", "research-and-buy"][i % 3].to_owned(),
             );
             if i % 4 < 2 {
                 // Sends: a plain one and a reviewed one, one action each.

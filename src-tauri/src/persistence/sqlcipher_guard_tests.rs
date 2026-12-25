@@ -65,10 +65,35 @@ fn a_query_error_is_refused() {
     assert!(refused(answer).contains("version query failed"));
 }
 
+/// items.id=1091 (L-4): an older SQLCipher than any QR is built or tested
+/// with is refused, and so is an answer that names no version.
+#[test]
+fn only_the_floor_and_newer_pass() {
+    let answer = |v: &str| verdict(Ok(vec![Some(v.to_owned())]));
+    for good in [
+        "4.18.0 community",
+        "4.18.1 community",
+        "4.19.0",
+        "4.21.0 community",
+        "5.0.0-beta community",
+        "10.0.0",
+    ] {
+        answer(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+    for old in ["3.4.1", "4.5.6 community", "4.14.0 community", "4.17.99"] {
+        let message = answer(old).unwrap_err().to_string();
+        assert!(message.contains("older than 4.18.0"), "{old}: {message}");
+    }
+    for unreadable in ["community", "4", "4.18", "v4.21.0", "4.x.0"] {
+        let message = answer(unreadable).unwrap_err().to_string();
+        assert!(message.contains("no version"), "{unreadable}: {message}");
+    }
+}
+
 #[test]
 fn the_gate_remembers_a_pass_and_never_a_failure() {
     let gate = Gate::new();
-    let version = || Ok(vec![Some("4.14.0 community".to_owned())]);
+    let version = || Ok(vec![Some("4.18.0 community".to_owned())]);
     gate.ensure_with(|| Ok(Vec::new())).unwrap_err();
     gate.ensure_with(|| Err("open failed".to_owned()))
         .unwrap_err();

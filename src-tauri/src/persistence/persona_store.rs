@@ -83,20 +83,24 @@ pub struct Persona {
 /// translated string.
 pub(crate) const PERSONAL_PERSONA_NAME: &str = "Personal";
 
+/// Plain chat's Focus id, shown as "Quiet Rabbit Chat" (items.id=1079).
+pub(crate) const PLAIN_CHAT_FOCUS_ID: &str = "quiet-rabbit-chat";
+
+/// The key of Cloud Chat's per-Persona ceiling: a focus_settings row only, there
+/// is no Focus of this id (commands::consent::request_chat_copy_gate3_review).
+pub(crate) const CLOUD_CHAT_SETTINGS_ID: &str = "cloud-chat";
+
 /// Focuses provisioned with default focus_settings for every persona at
-/// creation time (create_persona below). Mirrors shared_001.sql's original
-/// three-Focus seed (research-and-buy, quick-ask, writing-assistant), which
-/// only ever seeded the first-created persona (`ORDER BY created_at LIMIT 1`
-/// -- a dev-only fixture, by its own comment) and provisioned no later
-/// persona. quick-ask is the permanent shared Cloud Chat drafting path
-/// (FOCUS_ROADMAP.md, TIER3_ACCESS_MODEL.md), so any persona missing this
-/// row hits a hard AUTHORIZE-equivalent failure the first time it drafts a
-/// Cloud Chat (commands::consent::request_chat_copy_gate3_review). Does NOT
-/// include role-assessment -- that Focus's shared_001.sql seed already
-/// covers every persona (`FROM personas p`, no LIMIT), so it isn't part of
-/// this gap.
-pub(crate) const SEEDED_FOCUS_IDS: [&str; 3] =
-    ["research-and-buy", "quick-ask", "writing-assistant"];
+/// creation time (create_persona below). The two chat keys stay whatever
+/// starter set items.id=687 picks: a Persona without its row cannot chat, or
+/// cannot copy for a Cloud Chat. role-assessment is not here: shared_001.sql's
+/// seed covers every persona for it.
+pub(crate) const SEEDED_FOCUS_IDS: [&str; 4] = [
+    "research-and-buy",
+    PLAIN_CHAT_FOCUS_ID,
+    CLOUD_CHAT_SETTINGS_ID,
+    "writing-assistant",
+];
 
 // ---------------------------------------------------------------------------
 // Constraint error classifier

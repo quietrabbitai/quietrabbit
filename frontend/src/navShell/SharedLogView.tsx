@@ -378,8 +378,8 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
                 <option value="">{t('navShell.shared.allFocuses')}</option>
                 {summary.focuses.map((f) => (
                   <option key={f.id} value={f.id}>
-                    {f.quick_chat
-                      ? t('navShell.shared.quickChat')
+                    {f.plain_chat
+                      ? t('navShell.shared.plainChat')
                       : f.id === COPY_GROUP_ID
                         ? t('navShell.shared.copiedText')
                         : (f.name ?? t('navShell.shared.aFocus'))}

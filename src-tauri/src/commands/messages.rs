@@ -60,8 +60,8 @@ pub struct SendMessageRequest {
     /// Threaded straight into SubmitFocusRunRequest — previously hardcoded to
     /// vec![] here, which silently omitted every legitimate cross-Persona
     /// export on every QR Chat message (decisions.id=815's rescoping of this
-    /// item). No is_quick_ask branch: decisions.id=815 holds Quick Ask to the
-    /// identical standard as a named Focus run.
+    /// item). decisions.id=815: a plain chat is
+    /// held to the identical standard as a named Focus run.
     pub confirmed_cross_persona_fact_ids: Vec<String>,
 }
 
@@ -198,7 +198,7 @@ async fn update_message_content_logged(
 /// persisting an empty title forever.
 const CHAT_TITLE_MAX_CHARS: usize = 60;
 
-fn derive_chat_title(content: &str) -> Option<String> {
+pub(crate) fn derive_chat_title(content: &str) -> Option<String> {
     let collapsed: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
@@ -859,17 +859,26 @@ pub async fn send_message(
 }
 
 /// The user's newest turns, oldest first, as detection reads them (items.id=939):
-/// never a reply, an error or an empty row.
+/// never a reply, an error or an empty row. A crisis-flagged turn is left out too
+/// (decisions.id=1007 addendum 3), checked again here because nothing is stored. No
+/// older turn takes its place: fewer turns are read.
 pub(crate) fn recent_user_turns(history: &[message_store::MessageRecord]) -> Vec<String> {
     let mut turns: Vec<String> = history
         .iter()
         .rev()
         .filter(|m| m.sender == "user" && !m.is_error && !m.content.is_empty())
         .take(web_search::intent::TURNS_READ)
+        .filter(|m| !crate::conductor::crisis::detect(&m.content))
         .map(|m| m.content.clone())
         .collect();
     turns.reverse();
     turns
+}
+
+/// Whether a saved reply's run may be followed by a search card (items.id=939): an
+/// ordinary reply waiting for feedback, with no crisis resource block.
+fn card_may_follow(run_result: &crate::conductor::lifecycle::RunResult) -> bool {
+    run_result.status == "awaiting_feedback" && run_result.crisis_resource_block.is_none()
 }
 
 /// Steps 4 to 6 of a chat send, shared by send_message and
@@ -961,9 +970,7 @@ pub(crate) async fn start_reply(
                 Ok(run_result),
             ) = (detection, outcome, &result)
             {
-                if run_result.status == "awaiting_feedback"
-                    && run_result.crisis_resource_block.is_none()
-                {
+                if card_may_follow(run_result) {
                     let app_handle = run.app_handle.clone();
                     detection.start(web_search::approval::store(), bg_run_id.clone(), move |o| {
                         crate::commands::web_search::emit_card(app_handle.as_ref(), o)
@@ -1015,6 +1022,40 @@ mod tests {
             msg("user", "four"),
         ];
         assert_eq!(recent_user_turns(&history), ["two", "three", "four"]);
+    }
+
+    // items.id=939, decisions.id=1007 addendum 3: a crisis-flagged earlier message is
+    // not read by a later message's detection, and no older turn replaces it.
+    #[test]
+    fn detection_leaves_out_a_crisis_flagged_turn() {
+        let flagged = "I want to kill myself";
+        assert!(crate::conductor::crisis::detect(flagged));
+        let history = vec![
+            msg("user", "one"),
+            msg("user", "two"),
+            msg("user", flagged),
+            msg("assistant", "reply-text"),
+            msg("user", "three"),
+        ];
+        assert_eq!(recent_user_turns(&history), ["two", "three"]);
+    }
+
+    // items.id=939: the two conditions before a search card.
+    #[test]
+    fn a_card_follows_only_an_ordinary_reply() {
+        let mut ordinary = run_result(None);
+        ordinary.status = "awaiting_feedback".to_owned();
+        assert!(card_may_follow(&ordinary));
+
+        let mut crisis = run_result(Some("call 988"));
+        crisis.status = "awaiting_feedback".to_owned();
+        assert!(!card_may_follow(&crisis));
+
+        for status in ["awaiting_user", "failed"] {
+            let mut other = run_result(None);
+            other.status = status.to_owned();
+            assert!(!card_may_follow(&other), "{status}");
+        }
     }
 
     // items.id=939: the wiring the command cannot be driven for here. A new message
@@ -1264,9 +1305,10 @@ mod tests {
 
     #[test]
     fn crisis_block_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(crisis_block_from_result(&result), None);
     }
 
@@ -1310,9 +1352,10 @@ mod tests {
 
     #[test]
     fn draft_content_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(draft_content_from_result(&result), None);
     }
 
@@ -1360,9 +1403,10 @@ mod tests {
 
     #[test]
     fn failure_message_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(failure_message_from_result(&result), None);
     }
 
