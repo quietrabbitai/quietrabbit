@@ -304,3 +304,9 @@
   resize: none;
   line-height: 1.4;
 }
+
+/* items.id=1098: the message a search result opened. */
+.chat-pane__message[data-found] {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

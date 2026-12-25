@@ -998,6 +998,8 @@ export const commands = {
 	 *  implicit or bundled with create_chat -- see that command's own doc.
 	 */
 	archiveChat: (personaId: string, chatId: string) => typedError<null, string>(__TAURI_INVOKE("archive_chat", { personaId, chatId })),
+	/**  Messages of this Persona's chats that hold the words typed. */
+	searchChatWords: (personaId: string, query: string) => typedError<ChatWordResults, string>(__TAURI_INVOKE("search_chat_words", { personaId, query })),
 	listLocalModels: () => typedError<LocalModelSummary[], string>(__TAURI_INVOKE("list_local_models")),
 	/**
 	 *  Starts a background pull and returns a `task_id` immediately -- the
@@ -1454,6 +1456,21 @@ export type ChatInfo = {
 	/**  The provider and model an API Chat is bound to; None for a QR chat. */
 	provider_id: string | null,
 	model_id: string | null,
+};
+
+export type ChatSearchHit = {
+	chat: ChatInfo,
+	message_id: string,
+	/**  "user" or "assistant". */
+	sender: string,
+	created_at: string,
+	excerpt: string,
+};
+
+export type ChatWordResults = {
+	hits: ChatSearchHit[],
+	/**  False when no message held every word, so these hold some of them. */
+	every_word: boolean,
 };
 
 /**  What happened to the key check. */

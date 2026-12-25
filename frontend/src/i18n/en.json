@@ -824,6 +824,15 @@
       "empty": "No past chats yet.",
       "untitled": "Untitled chat"
     },
+    "chatSearch": {
+      "box": "Search these chats",
+      "wordsTitle": "Messages with your words",
+      "noWords": "No messages have those words.",
+      "showMore": "Show more",
+      "you": "You",
+      "reply": "Reply",
+      "failed": "Search didn't work. Try again."
+    },
     "personaBox": {
       "buttonLabel": "Active persona",
       "popoverGroupLabel": "Choose a persona",

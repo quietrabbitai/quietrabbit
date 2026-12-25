@@ -1,0 +1,94 @@
+/* items.id=1098: ChatSearch.tsx. Colors come from index.css. */
+
+.chat-search {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.chat-search__box {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.chat-search__title {
+  margin: 4px 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.chat-search__hits {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+/* Result text is not selectable: copying happens in the opened chat, where
+ * every copy is reviewed. */
+.chat-search__hit {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.chat-search__hit:hover {
+  background: var(--surface-hover);
+}
+
+.chat-search__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chat-search__chat {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.chat-search__excerpt {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.chat-search__more {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.chat-search__none {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
+.chat-search__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
