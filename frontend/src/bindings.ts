@@ -1713,7 +1713,9 @@ export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | 
 /**  shared.db was replaced by its spare copy. */
 "main_file_restored" | 
 /**  The keys database was made again and nothing of the old one was read. */
-"settings_unreadable";
+"settings_unreadable" | 
+/**  The sharing identity, checked codes or share keys did not all cross. */
+"sharing_lost";
 
 /**  What the user can do about a reason. */
 export type DestinationFix = "install_model" | "enable_model" | "add_key" | "choose_model" | "raise_ceiling" | "raise_limit";

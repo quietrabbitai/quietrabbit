@@ -25,6 +25,7 @@ const SUFFIX: Record<DamagedKind, string> = {
   names_lost: 'namesLost',
   folders_lost: 'foldersLost',
   other_settings_lost: 'otherSettingsLost',
+  sharing_lost: 'sharingLost',
   main_file_restored: 'mainFileRestored',
   settings_unreadable: 'settingsUnreadable',
 }

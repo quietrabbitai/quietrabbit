@@ -74,6 +74,11 @@ const TABLES: &[(&str, Carry)] = &[
     ("recovery_confirmations", Carry::All),
     ("user_local_models", Carry::All),
     ("model_speed", Carry::Nothing),
+    // The sharing identity and the share keys cross together or not at all
+    // (`drop_half_a_sharing_identity`). A checked code is about another account.
+    ("identity_key", Carry::All),
+    ("identity_contacts", Carry::All),
+    ("persona_share_keys", Carry::All),
 ];
 
 const VIEW_SHARE_TABLE: &str = "persona_view_share_settings";
@@ -155,6 +160,7 @@ impl Salvage {
                 "group_sync_settings"
                 | "persona_share_sync_settings"
                 | "persona_view_share_settings" => "folders",
+                "identity_key" | "identity_contacts" | "persona_share_keys" => "sharing",
                 _ => "other",
             });
         }
@@ -347,7 +353,37 @@ async fn copy_rows(
             salvage.incomplete.insert(table);
         }
     }
+    drop_half_a_sharing_identity(new, &mut salvage).await?;
     Ok(salvage)
+}
+
+/// items.id=1038 (decisions.id=1015): the identity key and the share keys are
+/// only right together. A share record that is lost while the identity stays
+/// lets an old grant be accepted again, from sequence zero and as never
+/// withdrawn; a record that stays while the identity is lost would be used
+/// under a new one. With a new identity every old grant is refused, and without
+/// records nothing is sent or applied.
+async fn drop_half_a_sharing_identity(
+    new: &mut SqliteConnection,
+    salvage: &mut Salvage,
+) -> Result<(), SalvageError> {
+    const PAIR: [&str; 2] = ["identity_key", "persona_share_keys"];
+    let orphaned: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM persona_share_keys)
+         AND NOT EXISTS (SELECT 1 FROM identity_key)",
+    )
+    .fetch_one(&mut *new)
+    .await?;
+    if orphaned == 0 && !PAIR.iter().any(|t| salvage.incomplete.contains(t)) {
+        return Ok(());
+    }
+    for table in PAIR {
+        sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *new)
+            .await?;
+        salvage.incomplete.insert(table);
+    }
+    Ok(())
 }
 
 /// Whether the count is above zero, or cannot be told.

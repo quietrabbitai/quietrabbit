@@ -225,8 +225,9 @@
         "namesLost": "Some Persona names couldn't be read. Those Personas are treated as protected.",
         "foldersLost": "Some sharing folders couldn't be read, so that sharing is paused. If you had withdrawn a share, the other person may not have been told.",
         "otherSettingsLost": "Some other settings couldn't be read.",
+        "sharingLost": "Your sharing code or your shares may be lost. If so, your code is new: check codes again with each person and share again.",
         "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them.",
-        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names and your sharing folders."
+        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names, your sharing code and your sharing folders."
       },
       "notice": {
         "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
@@ -247,8 +248,9 @@
         "namesLost": "Some Persona names couldn't be read. Those Personas are treated as protected.",
         "foldersLost": "Some sharing folders couldn't be read, so that sharing is paused. If you had withdrawn a share, the other person may not have been told.",
         "otherSettingsLost": "Some other settings couldn't be read.",
+        "sharingLost": "Your sharing code or your shares may be lost. If so, your code is new: check codes again with each person and share again.",
         "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them.",
-        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names and your sharing folders."
+        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names, your sharing code and your sharing folders."
       }
     },
     "rotationErrors": {

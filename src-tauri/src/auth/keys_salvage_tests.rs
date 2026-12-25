@@ -232,3 +232,112 @@ async fn a_view_copy_whose_folder_was_lost_is_set_aside() {
         );
     }
 }
+
+// items.id=1038: the sharing identity, the checked codes and the share keys.
+
+const SHARING: [&str; 3] = ["identity_key", "identity_contacts", "persona_share_keys"];
+
+async fn with_sharing_rows() -> (tempfile::TempDir, PathBuf) {
+    let (dir, path) = filled().await;
+    let mut conn = open(&path, OLD).await;
+    for sql in [
+        "INSERT INTO identity_key (id, seed, replaced_previous, created_at) \
+         VALUES (1, zeroblob(32), 0, 'n')",
+        "INSERT INTO identity_contacts (user_id, code, public_key_hex, sharing_epoch, checked_at) \
+         VALUES ('peer', 'code', 'ab', 3, 'n')",
+        "INSERT INTO persona_share_keys (share_id, role, share_type, persona_id, peer_user_id, \
+         share_key, last_sequence, revoked_at, accept_completed_at, created_at) \
+         VALUES ('s', 'owner', 'view_only', 'pe', 'peer', zeroblob(32), 9, 'then', 'done', 'n')",
+    ] {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    conn.close().await.unwrap();
+    (dir, path)
+}
+
+/// Flip bytes in the one page of `table`.
+async fn damage_table(path: &Path, table: &str) {
+    let mut conn = open(path, OLD).await;
+    let page: i64 = sqlx::query_scalar("SELECT rootpage FROM sqlite_master WHERE name = ?")
+        .bind(table)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    let at = (page as usize - 1) * 4096 + 100;
+    bytes[at..at + 16].iter_mut().for_each(|b| *b ^= 0xA5);
+    std::fs::write(path, &bytes).unwrap();
+}
+
+/// How many rows of each sharing table the new file has.
+async fn sharing_rows(path: &Path) -> [i64; 3] {
+    let mut new = open(path, OLD).await;
+    let mut rows = [0; 3];
+    for (n, table) in rows.iter_mut().zip(SHARING) {
+        *n = count(&mut new, &format!("SELECT count(*) FROM {table}")).await;
+    }
+    rows
+}
+
+#[tokio::test]
+async fn the_sharing_identity_codes_and_share_keys_cross_whole() {
+    let (_dir, path) = with_sharing_rows().await;
+    let salvage = replace(&path, OLD, OLD, 3).await.unwrap().unwrap();
+    assert_eq!(salvage.incomplete, BTreeSet::new());
+    assert_eq!(sharing_rows(&path).await, [1, 1, 1]);
+    let mut new = open(&path, OLD).await;
+    for sql in [
+        "SELECT count(*) FROM identity_contacts WHERE public_key_hex = 'ab' AND sharing_epoch = 3",
+        "SELECT count(*) FROM persona_share_keys WHERE last_sequence = 9 \
+         AND revoked_at = 'then' AND accept_completed_at = 'done'",
+    ] {
+        assert_eq!(count(&mut new, sql).await, 1, "{sql}");
+    }
+}
+
+/// A lost share record with the identity kept would let an old grant be taken
+/// again, at sequence zero. So the identity goes too, and with it every record
+/// signed for or by it. The checked codes are about other people and stay.
+#[tokio::test]
+async fn the_identity_and_the_share_keys_cross_together_or_not_at_all() {
+    for damaged in ["persona_share_keys", "identity_key"] {
+        let (_dir, path) = with_sharing_rows().await;
+        damage_table(&path, damaged).await;
+        let salvage = replace(&path, OLD, OLD, 3).await.unwrap().unwrap();
+        assert_eq!(sharing_rows(&path).await, [0, 1, 0], "{damaged}");
+        assert_eq!(
+            salvage.incomplete,
+            BTreeSet::from(["identity_key", "persona_share_keys"]),
+            "{damaged}"
+        );
+        assert_eq!(
+            read_notice(path.parent().unwrap()),
+            ["settings_file", "consents", "choices", "sharing"],
+        );
+    }
+}
+
+/// Share records without the identity they were made under join nothing.
+#[tokio::test]
+async fn share_keys_with_no_identity_do_not_cross() {
+    let (_dir, path) = with_sharing_rows().await;
+    let mut conn = open(&path, OLD).await;
+    sqlx::query("DELETE FROM identity_key")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    replace(&path, OLD, OLD, 3).await.unwrap().unwrap();
+    assert_eq!(sharing_rows(&path).await, [0, 1, 0]);
+}
+
+/// A lost contact is a code to type again: nothing is sent or applied meanwhile.
+#[tokio::test]
+async fn lost_contacts_leave_the_identity_and_the_share_keys() {
+    let (_dir, path) = with_sharing_rows().await;
+    damage_table(&path, "identity_contacts").await;
+    let salvage = replace(&path, OLD, OLD, 3).await.unwrap().unwrap();
+    assert_eq!(salvage.incomplete, BTreeSet::from(["identity_contacts"]));
+    assert_eq!(sharing_rows(&path).await, [1, 0, 1]);
+}

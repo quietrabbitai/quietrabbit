@@ -136,6 +136,8 @@ pub enum DamagedKind {
     MainFileRestored,
     /// The keys database was made again and nothing of the old one was read.
     SettingsUnreadable,
+    /// The sharing identity, checked codes or share keys did not all cross.
+    SharingLost,
 }
 
 /// The lines for the codes keys_salvage left.
@@ -156,6 +158,7 @@ fn settings_lines(codes: &[String]) -> Vec<DamagedData> {
                 "cookies" => DamagedKind::CloudChatSignIns,
                 "main_restored" => DamagedKind::MainFileRestored,
                 "settings_unreadable" => DamagedKind::SettingsUnreadable,
+                "sharing" => DamagedKind::SharingLost,
                 _ => return None,
             })
         })
