@@ -17,8 +17,9 @@
 //!   those. `ingest_pending` runs once per frame, `draw_into` once per target.
 //! - **Install.** A constructor of its own that returns a
 //!   `PaneHost::new(surface, app_handle)`.
-//! - **Redraw.** Calling `tick` and drawing when asked (`request_redraw`), and
-//!   a periodic redraw while `open_pane_count` is above zero.
+//! - **Redraw.** Calling `tick` and drawing when asked (`request_redraw`). The
+//!   shared host asks periodically itself while a pane is open, through
+//!   `run_on_main_every` (items.id=1093).
 //! - **Lifecycle** (main.rs, bootstrap.rs): CEF initialisation and its message
 //!   pump, the profile directory, quit, signals, and the order at exit
 //!   (`close_all_panes` before `cef::shutdown`).

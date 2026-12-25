@@ -904,6 +904,9 @@
       "contentEmptyPrompt": "Select a provider to start a Cloud Chat.",
       "contentCloseButton": "Close this session",
       "popupCloseButton": "Close popup",
+      "notLoadedMessage": "This page was not loaded, because data left from an earlier session could not be cleared first.",
+      "notLoadedRetry": "Try again",
+      "notLoadedClose": "Close",
       "contentHeadReclaimTitle": "Click to collapse Cloud Chat and bring QR chat forward"
     }
   },

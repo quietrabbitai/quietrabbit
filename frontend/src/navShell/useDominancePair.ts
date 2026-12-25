@@ -79,6 +79,10 @@ export interface DominancePairHandle {
    *  `dominant` -- see this file's header comment on why the rail must
    *  stay visible after closing the active pane. */
   close: (providerId: string, onClosed?: () => void) => void
+  /** items.id=1093: closes the provider's pane and opens a new one, for a page
+   *  that did not load. The new pane is held until the left-over site data is
+   *  cleared, as the first one was (Rust). `onClosed` as in `close`. */
+  reload: (providerId: string, onClosed?: () => void) => void
   /** decisions.id=735's symmetric transition: reclaims Chat dominance
    *  without closing anything -- same behavior as the pre-extraction
    *  handleExpandQR. */
@@ -99,17 +103,10 @@ export function useDominancePair(
   // pane that finishes opening after a later choice does not take the focus.
   const [choices] = useState(latestReads)
 
-  const activate = useCallback(
-    (providerId: string) => {
-      setOpenError(null)
-      const choice = choices.begin()
-      if (pair.openProviderIds.includes(providerId)) {
-        setPair((prev) => ({ ...prev, dominant: 'cloudChat', activeProviderId: providerId }))
-        commands.setActivePane(providerId).then((result) => {
-          if (result.status !== 'ok') setOpenError(result.error)
-        })
-        return
-      }
+  /** Opens a new pane for `providerId` and puts it in front, unless the person
+   *  chose something else while it was opening. */
+  const openPane = useCallback(
+    (providerId: string, choice: { readonly stale: boolean }) => {
       commands.openCloudChatPanes([providerId]).then((result) => {
         if (result.status !== 'ok') {
           setOpenError(result.error)
@@ -123,7 +120,23 @@ export function useDominancePair(
         })
       })
     },
-    [pair.openProviderIds, setPair, choices],
+    [setPair],
+  )
+
+  const activate = useCallback(
+    (providerId: string) => {
+      setOpenError(null)
+      const choice = choices.begin()
+      if (pair.openProviderIds.includes(providerId)) {
+        setPair((prev) => ({ ...prev, dominant: 'cloudChat', activeProviderId: providerId }))
+        commands.setActivePane(providerId).then((result) => {
+          if (result.status !== 'ok') setOpenError(result.error)
+        })
+        return
+      }
+      openPane(providerId, choice)
+    },
+    [pair.openProviderIds, setPair, choices, openPane],
   )
 
   const close = useCallback(
@@ -142,6 +155,18 @@ export function useDominancePair(
       })
     },
     [setPair],
+  )
+
+  const reload = useCallback(
+    (providerId: string, onClosed?: () => void) => {
+      setOpenError(null)
+      const choice = choices.begin()
+      close(providerId, () => {
+        onClosed?.()
+        openPane(providerId, choice)
+      })
+    },
+    [close, openPane, choices],
   )
 
   const reclaimChat = useCallback(() => {
@@ -164,6 +189,7 @@ export function useDominancePair(
     setOpenError,
     activate,
     close,
+    reload,
     reclaimChat,
     markCloudChatReady,
   }

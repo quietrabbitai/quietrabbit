@@ -63,6 +63,13 @@ paths:
 - A popup opens no popup: CEF's default was a native window sharing the first
   popup's client. A new tab from a click still goes to the system browser.
 
+### Redraw timer (items.id=1093)
+- The pane host redraws every 16 ms only while a pane is open (`RedrawTimer`, pane_host.rs); with
+  none, the main thread does not wake for Cloud Chat. Each redraw runs `tick` and the panes' begin
+  frames, so a pane with no timer freezes.
+- `RedrawTimer::pane_opened` is the only place the open-pane count goes up. Do not count a pane open
+  any other way (a test scans for it).
+
 ### Failures
 - A missing libGLESv2 or libEGL, or a wgpu setup error or panic, in the GLArea's
   realize handler turns Cloud Chat off (`mark_pane_host_skipped`) and hides the

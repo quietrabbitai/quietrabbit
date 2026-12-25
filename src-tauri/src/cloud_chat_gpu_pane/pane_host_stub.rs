@@ -28,6 +28,10 @@ pub fn popups() -> Vec<(PaneKey, PaneRectFraction)> {
     Vec::new()
 }
 
+pub fn unloaded() -> Vec<PaneKey> {
+    Vec::new()
+}
+
 pub fn report_webview_scale(_device_pixel_ratio: f64) {}
 
 pub fn queue_draw() {}
