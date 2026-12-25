@@ -40,8 +40,8 @@ paths:
 - While the app is open without a confirmed phrase, navShell/PhraseReminder.tsx stays at the top. It has
   no dismiss, and it is in the layout column so the native Cloud Chat pane starts under it.
   After a check that never answered it says so and has no button: a new phrase could replace a good one.
-- An unreadable integration_keys.db stops at sign-in, before the gate (login migrates it); a restore by
-  phrase sets it aside, and the gate then asks for a new phrase.
+- A damaged integration_keys.db is set aside and made again at sign-in and inside a restore (items.id=1083,
+  below). Its confirmation row is carried if readable; a restore records it into the new file.
 - Nothing exports, imports or syncs the table (a scan test). It goes with the account folder.
 
 ## Account lockout (items.id=632, decisions.id=856 and 975)
@@ -133,6 +133,27 @@ shared.db is plaintext and writable by anything running as the user.
 - The staged MAC is checked before promotion; the read-back checks the live one. A rotation that
   staged none (promoted before shared_051) owes none, or it could never finish.
 - sharing_keypair envelopes refuse a low-order recipient or ephemeral key (was_contributory).
+
+## Damaged account files (items.id=1083)
+- Sign-in (auth/account_files.rs): a damaged integration_keys.db or cloud_chat_cookies.db is renamed
+  `<name>.damaged-e<epoch>` and made again. Pages that do not authenticate count only when another database
+  opens under the key; a structure-only failure proves the key itself. Busy, disk full and a newer schema
+  move nothing. Never tell a wrong password as damage.
+- auth/keys_salvage.rs copies what can be read, table by table, on a fresh connection each (SQLCipher answers
+  nothing more after one bad page). TABLES lists what each table may carry: never a consent, never an
+  unattended approval, only refusals of providers, no push hash. A NEW KEYS TABLE MUST BE ADDED THERE (a
+  test fails otherwise). The set-aside file is opened read-only. `.salvage` and `.rebuild` make it
+  repeatable after a stop.
+- A restore or resume must salvage inside set_aside_damaged, before the old key is gone, and must not replace
+  a keys file that already opens under the new key.
+- What was lost is told from users/<id>/account_files.notice (codes only), merged into the damaged-data
+  notice.
+- One damaged Persona file: commands/persona_files.rs, only on the person's click. Setting personal.db aside
+  deletes its owner share rows first.
+- persistence/shared_spare.rs: instance/shared.spare.db, written at startup, sign-in, after a key change and
+  after a view-share withdrawal; used only when shared.db is damaged, missing or without accounts while
+  account folders exist. A failed write removes the old spare (it may hold a dead password wrap). No new
+  account is offered or made while account folders exist (`account_list_lost`).
 
 ## Files in use during a key change (items.id=798, review AUTH-7)
 - On Windows, OS errors 5, 32 and 33 (another program has the file open) are transient: the item's

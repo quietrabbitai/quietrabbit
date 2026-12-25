@@ -135,4 +135,5 @@ A hosted call requires the provider's address to equal the one this build's own 
 (providers/seeded_address.rs runs them into an in-memory database; no list in code, decisions.id=872
 point 7). A migration that changes an address needs no code change. The address, headers and required
 options are part of the consent hash, so changing them asks for consent again.
-
+- macOS full sync (items.id=1083): quiet_connect_options sets `fullfsync` and `checkpoint_fullfsync` on
+  macOS. Every writing opener must build on it. Its speed cost is not measured.
