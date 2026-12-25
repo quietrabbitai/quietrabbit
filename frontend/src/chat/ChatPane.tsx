@@ -72,9 +72,6 @@ export interface ChatPaneProps {
   userId: string
   personaId: string
   focusId: string
-  /** Lets the caller compute MiddleZone's isGenerating prop for real,
-   *  replacing today's hardcoded false at both call sites. */
-  onGenerating?: (isGenerating: boolean) => void
   /** items.id=359 (decisions.id=731): when true, renders only a minimal
    *  floor -- QR's mark, the latest assistant response as a snippet, and
    *  the existing entry bar below (kept mounted and focusable either
@@ -188,7 +185,6 @@ export function ChatPane({
   userId,
   personaId,
   focusId,
-  onGenerating,
   collapsed = false,
   onExpand,
   onCopyModalOpenChange,
@@ -338,10 +334,6 @@ export function ChatPane({
   // active one; once the run has ended (a reply, or a new failure, is in the
   // reply row) nothing is being replaced any more.
   const resumingNow = resuming !== null && resuming.runId === activeRunId ? resuming : null
-
-  useEffect(() => {
-    onGenerating?.(isGenerating)
-  }, [isGenerating, onGenerating])
 
   // items.id=939: leaving a chat ends its web search card and any detection.
   useEffect(

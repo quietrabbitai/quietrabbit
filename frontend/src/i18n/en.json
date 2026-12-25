@@ -867,6 +867,7 @@
     "cloudChatAccessPane": {
       "heading": "Cloud Chat",
       "qrBannerName": "Quiet Rabbit — this conversation",
+      "newChatButton": "New chat",
       "loadingProviders": "Loading providers…",
       "providerError": "Could not load providers: {{message}}",
       "openError": "Could not open pane(s): {{message}}",
