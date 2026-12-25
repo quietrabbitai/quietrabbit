@@ -196,6 +196,7 @@ TABLE persona_share_keys
   share_key BLOB notnull=1 pk=0 default=None
   last_sequence INTEGER notnull=1 pk=0 default=Some("0")
   revoked_at TEXT notnull=0 pk=0 default=None
+  accept_completed_at TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
 TABLE persona_share_sync_settings
   persona_id TEXT notnull=1 pk=1 default=None
