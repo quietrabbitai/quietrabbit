@@ -34,6 +34,17 @@ pub struct SessionExempt {
 
 pub const SESSION_EXEMPT: &[SessionExempt] = &[
     SessionExempt {
+        command: "auth::get_bootstrap_state",
+        reason: "the start screen chooses between Create account and Log in; answers only \
+                 whether an account exists",
+        signed_off: true,
+    },
+    SessionExempt {
+        command: "auth::create_account",
+        reason: "creates the first account and its session; refuses once an account exists",
+        signed_off: true,
+    },
+    SessionExempt {
         command: "auth::login",
         reason: "creates the session",
         signed_off: true,
@@ -214,9 +225,10 @@ mod tests {
 
     /// Every exempt entry is one Chat-PM signed off (items.id=638: the five
     /// on 2026-10-09, the eight from handoff 7 and release_primary_selection on
-    /// 2026-12-14). A new entry fails here until it is signed off and added.
+    /// 2026-12-14, get_bootstrap_state and create_account on 2026-12-24 for
+    /// items.id=637). A new entry fails here until it is signed off and added.
     #[test]
-    fn the_exempt_list_is_the_chat_pm_signed_off_fourteen() {
+    fn the_exempt_list_is_the_chat_pm_signed_off_sixteen() {
         let listed: Vec<(&str, bool)> = SESSION_EXEMPT
             .iter()
             .map(|e| (e.command, e.signed_off))
@@ -224,6 +236,8 @@ mod tests {
         assert_eq!(
             listed,
             [
+                ("auth::get_bootstrap_state", true),
+                ("auth::create_account", true),
                 ("auth::login", true),
                 ("auth::get_session", true),
                 ("system::get_health", true),

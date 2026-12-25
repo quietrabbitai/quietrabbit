@@ -433,19 +433,46 @@ export const commands = {
 	 */
 	getQrHostedProviderPreferences: () => typedError<UserProviderPreference[], string>(__TAURI_INVOKE("get_qr_hosted_provider_preferences")),
 	dismissNotification: (notificationId: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_notification", { notificationId })),
+	/**
+	 *  Whether this install has an account (items.id=637).
+	 * 
+	 *  RUNS BEFORE SIGN-IN: the start screen has to choose between Create account
+	 *  and Log in, and there is no session on an install with no account. It
+	 *  answers that one bit and nothing about any account.
+	 */
+	getBootstrapState: () => typedError<BootstrapState, string>(__TAURI_INVOKE("get_bootstrap_state")),
+	/**
+	 *  Create the install's first account and sign it in (items.id=637,
+	 *  decisions.id=858). The password is the key, so it is typed twice and judged
+	 *  here (auth::password_policy) whatever the screen did.
+	 * 
+	 *  RUNS BEFORE SIGN-IN: there is nobody to sign in as yet. It refuses once any
+	 *  account exists, so on an install in use it reveals that one fact, which
+	 *  get_bootstrap_state already tells.
+	 */
+	createAccount: (displayName: string, password: string, passwordConfirmation: string) => typedError<null, string>(__TAURI_INVOKE("create_account", { displayName, password, passwordConfirmation })),
 	login: (displayName: string, password: string) => typedError<null, string>(__TAURI_INVOKE("login", { displayName, password })),
 	logout: () => typedError<null, string>(__TAURI_INVOKE("logout")),
 	/**
-	 *  Return the new account's 24-word recovery phrase for its ONE-TIME
-	 *  display (items.id=629, decisions.id=893, Architecture 8.5). The phrase is
-	 *  independent 256-bit recovery entropy generated at account creation, not
-	 *  the data key, and it is held only in KeyRegistry's pending slot: this
-	 *  command takes it, so a second call (or a call after logout) finds
-	 *  nothing. QR keeps no copy once this returns. Requires a resident session
-	 *  the same way qr_hosted::get_qr_hosted_config does; "not logged in" is the
-	 *  same error string for the same reason.
+	 *  The just-created account's 24-word recovery phrase and the word positions
+	 *  to confirm (items.id=629, 637, decisions.id=893, Architecture 8.5). The
+	 *  phrase is independent 256-bit recovery entropy generated at account
+	 *  creation, not the data key, and it is held only in KeyRegistry's pending
+	 *  slot. It can be asked for again, with the same words and positions, until
+	 *  it is confirmed; after that, or once the session ends, it is gone. QR
+	 *  never stores it. Requires a resident session.
 	 */
-	getRecoveryKeyDisplay: () => typedError<RecoveryKeyDisplay, string>(__TAURI_INVOKE("get_recovery_key_display")),
+	getRecoveryKeyDisplay: () => typedError<NewRecoveryPhrase, string>(__TAURI_INVOKE("get_recovery_key_display")),
+	/**
+	 *  Whether the signed-in account has confirmed its recovery phrase
+	 *  (items.id=637). The app asks after every sign-in and after a reload.
+	 */
+	getRecoveryPhraseStatus: () => typedError<RecoveryPhraseStatus, string>(__TAURI_INVOKE("get_recovery_phrase_status")),
+	/**
+	 *  Confirm the first recovery phrase by re-entering the asked-for words
+	 *  (items.id=637). A wrong answer changes nothing and locks nothing.
+	 */
+	confirmFirstRecoveryPhrase: (answers: WordAnswer[]) => typedError<null, string>(__TAURI_INVOKE("confirm_first_recovery_phrase", { answers })),
 	/**
 	 *  Read back the current session's identity (items.id=267), if any.
 	 *  `Ok(None)` -- not `Err` -- is the expected result on every cold app
@@ -1091,6 +1118,15 @@ export const commands = {
 	 */
 	cancelOauthConnect: (sessionId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_oauth_connect", { sessionId })),
 	cancelChatStream: (runId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_chat_stream", { runId })),
+	/**
+	 *  The words so far of a reply being written, for a chat screen that opens part
+	 *  way through (items.id=1080). None for a run with no reply being written and
+	 *  for another user's. The words are display text: never log them.
+	 */
+	getReplyStream: (runId: string) => typedError<{
+	text: string,
+	next_seq: number,
+} | null, string>(__TAURI_INVOKE("get_reply_stream", { runId })),
 	createApiChat: (request: CreateApiChatRequest) => typedError<CreateApiChatResponse, string>(__TAURI_INVOKE("create_api_chat", { request })),
 	sendApiChatMessage: (request: SendApiChatRequest) => typedError<SendApiChatOutcome, string>(__TAURI_INVOKE("send_api_chat_message", { request })),
 	listChatDestinations: (personaId: string) => typedError<ChatDestination[], string>(__TAURI_INVOKE("list_chat_destinations", { personaId })),
@@ -1128,8 +1164,7 @@ export const commands = {
 	/**
 	 *  items.id=952: sets the device's privacy level ("normal", "sensitive" or
 	 *  "private") for future outside requests. A stricter level stops the Focus's live
-	 *  runs first (up to a minute); Err("runs_still_running") means one ignored the stop
-	 *  and NOTHING was changed: try again.
+	 *  runs as it is saved and waits for none of them: a slow run never refuses it.
 	 */
 	setDeviceVisibility: (personaId: string, focusId: string, device: string, level: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("set_device_visibility", { personaId, focusId, device, level })),
 	getHandoffState: (personaId: string, contextKey: string, focusId: string) => typedError<HandoffState, string>(__TAURI_INVOKE("get_handoff_state", { personaId, contextKey, focusId })),
@@ -1282,6 +1317,14 @@ export type AutoResolvedSpan = {
 export type Availability = "available" | 
 /**  Not set up: the rail does not list it. */
 "hidden" | "blocked";
+
+/**
+ *  What the sign-in screen needs before anyone is signed in: whether to show
+ *  Create account or Log in. One bit, and nothing else about any account.
+ */
+export type BootstrapState = {
+	has_users: boolean,
+};
 
 export type CalibrationDto = {
 	/**  1000 = 1.0. The factor in force (neutral until enough samples). */
@@ -2580,7 +2623,7 @@ export type NewRecoveryPhrase = {
  *  longer uses this placeholder -- four of the original five remain unbuilt.
  * 
  *  UPDATE (items.id=229, 2026-08-09): auth::get_recovery_key_display also
- *  stopped using this placeholder (commands::auth::RecoveryKeyDisplay) --
+ *  stopped using this placeholder (it returns a real type) --
  *  it was never one of the original five (it started using this type later,
  *  in commit dddc086/items.id=205, after this doc comment was written), so
  *  its removal doesn't change the "four of five" count above.
@@ -3253,13 +3296,15 @@ export type RecordConsentRequest = {
 	cap: CapChoice | null,
 };
 
-/**
- *  One-time recovery mnemonic display. Never persisted anywhere past this
- *  response -- QR holds no copy of `mnemonic` or the entropy it was derived
- *  from once this call returns (Section 5/8.5 invariant).
- */
-export type RecoveryKeyDisplay = {
-	mnemonic: string,
+/**  Where the signed-in account stands with its recovery phrase (items.id=637). */
+export type RecoveryPhraseStatus = {
+	/**  The live recovery key was confirmed. False: ask before the app opens. */
+	confirmed: boolean,
+	/**
+	 *  The first phrase of a just-created account is still in memory, so it
+	 *  can be shown. False and unconfirmed: a new phrase has to be made.
+	 */
+	first_phrase_available: boolean,
 };
 
 export type ReenterStepRequest = {
@@ -3315,6 +3360,15 @@ export type RemovedSection = {
 	 */
 	fact_count: number,
 	stopped_at: string,
+};
+
+/**
+ *  What a pane that opens part way through a reply is given: the words so
+ *  far, and the `seq` of the next delta it has not got.
+ */
+export type ReplyStreamSnapshot = {
+	text: string,
+	next_seq: number,
 };
 
 /**

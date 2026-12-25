@@ -21,9 +21,15 @@ export interface AccountSecurityScreenProps {
   onClose: () => void
   /** Sign the user out (optionally leaving a message on the login screen). */
   onSignOut: (notice?: SignOutNotice) => void
+  /** Open on the recovery phrase section, at its first step (items.id=637). */
+  openRecoveryPhrase?: boolean
 }
 
-export function AccountSecurityScreen({ onClose, onSignOut }: AccountSecurityScreenProps) {
+export function AccountSecurityScreen({
+  onClose,
+  onSignOut,
+  openRecoveryPhrase = false,
+}: AccountSecurityScreenProps) {
   const { t } = useTranslation()
   const panelRef = useRef<HTMLDialogElement>(null)
   // One flag per flow (handoff 4 task 16, G5-4): one flow finishing must not
@@ -32,7 +38,7 @@ export function AccountSecurityScreen({ onClose, onSignOut }: AccountSecurityScr
   const [phraseBusy, setPhraseBusy] = useState(false)
   const busy = passwordBusy || phraseBusy
   const [displayName, setDisplayName] = useState('')
-  const [newPhraseOpen, setNewPhraseOpen] = useState(false)
+  const [newPhraseOpen, setNewPhraseOpen] = useState(openRecoveryPhrase)
 
   useEffect(() => acquireBlockingOverlay(), [])
 
@@ -53,6 +59,10 @@ export function AccountSecurityScreen({ onClose, onSignOut }: AccountSecurityScr
   }, [busy, onClose])
   // While busy the rotation overlay owns the keyboard.
   useDialogFocus(panelRef, !busy, handleEscape)
+  // After the dialog's own focus, which goes to the first field.
+  useEffect(() => {
+    if (openRecoveryPhrase) document.getElementById('new-phrase-password')?.focus()
+  }, [openRecoveryPhrase])
 
   return (
     <div className="account-security">

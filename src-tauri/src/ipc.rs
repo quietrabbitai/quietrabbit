@@ -112,9 +112,13 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // wired items.id=229, 2026-08-09; get_session wired items.id=267,
         // 2026-08-15; record_activity wired items.id=311, 2026-08-22 --
         // none of the five are stubs now)
+        commands::auth::get_bootstrap_state,
+        commands::auth::create_account,
         commands::auth::login,
         commands::auth::logout,
         commands::auth::get_recovery_key_display,
+        commands::auth::get_recovery_phrase_status,
+        commands::auth::confirm_first_recovery_phrase,
         commands::auth::get_session,
         commands::auth::record_activity,
         // items.id=630 -- the three credential changes (data-key rotations)
@@ -239,6 +243,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 29 -- Streamed chat reply cancellation (items.id=715,
         // decisions.id=874, 883)
         commands::chat_stream::cancel_chat_stream,
+        commands::chat_stream::get_reply_stream,
         // Group 30 -- API Chat: a conversation bound to one provider and model
         // (items.id=716, decisions.id=874, 875)
         commands::api_chat::create_api_chat,

@@ -99,9 +99,9 @@ Focus and items.id=916 flips it; the hard purge ships before that.
   first, then refresh_subject_label of PRIMARY-subject cases; a retry completes it),
   set_device_fact, clear_device_fact, set_device_visibility (items.id=952: the privacy level
   "normal", "sensitive" or "private" as the two decisions.id=513 flags through
-  owned_entity_store::set_owned_visibility; a STRICTER level stops the Focus's live runs first and
-  refuses with nothing changed, runs_still_running; the list and sheet carry privacy_level and each fact
-  kept_out). Devices are named by E- handle. Codes: persona_not_found, invalid_focus_id,
+  owned_entity_store::set_owned_visibility; a STRICTER level is written at
+  once, under a stop of the Focus's live runs that is never awaited and never a reason to refuse, see "A stricter
+  level" below; the list and sheet carry privacy_level and each fact kept_out). Devices are named by E- handle. Codes: persona_not_found, invalid_focus_id,
   device_not_found, invalid_device_name, name_in_use, unknown_field, invalid_value (also a level that is
   not one of the three), runs_still_running, catalogue_unavailable. NOT in R1: archive, manual create,
   per-case/delta delete, editing the case and change parts of the sheet, flag inheritance. The flags
@@ -115,7 +115,29 @@ Focus and items.id=916 flips it; the hard purge ships before that.
   The purge confirmations say what they delete (what QuietRabbit recorded: facts, tickets and
   configuration changes) and that chat history, earlier replies and the choice record are NOT
   deleted (tests pin it). Dev simulation: localStorage['qr.devSimulateDeviceLibrary'] = empty,
-  devices or runs_blocked, behind import.meta.env.DEV, absent from the production bundle.
+  devices, runs_blocked (a purge is refused) or level_fails (saving a level fails), behind
+  import.meta.env.DEV, absent from the production bundle.
+- A stricter level (items.id=952, Jason's ruling: the user never has to remember to set it again).
+  writer_gate::hold_focus_stop asks every live run of the Persona and Focus to stop and, while held, stops
+  every run that binds; the level is written; the hold is dropped. Nothing is waited for. A run that
+  starts after the write seeds the new level. A stopped run sends nothing more: spend::gate::
+  metered_generate checks the run's STOP token (not the paid token, so a sign-out still lets the call in
+  flight finish) before every poll of the send; a request already on its way is not called back, and its
+  reservation is settled as sent. Retries go through the same function. The streamed route is API Chat,
+  which seeds no device, and is not gated this way. A paused run is refused at resume by the seed pin,
+  which includes each device's level. LIMITS: the stop is asked just before the write, so a save that
+  fails has already stopped the live runs; a crash between the two leaves the old level, and nothing was
+  confirmed; a run already past the lifecycle's stop check can still write a local hand-off draft from its
+  old seed (nothing is sent).
+- A save that fails is also said on the device list (levelSaveStore, module level, so closing the screen
+  keeps it) until it is dismissed or a level is saved for that device.
+- Late answers (items.id=952, deviceLibraryRules.ts): an answer for a device the user has left shows no
+  sheet, error, confirmation or busy state (settleWrite, settlePreview, settlePurge); the write stays
+  done (a failed level save is the exception: the list line above says it). A write that worked is read again if its device is the selected one, also on a later visit (A, B,
+  A). confirmPurge runs only when the sheet and the preview are both the selected device's (canPurge). A
+  refusal that arrives after the user left is otherwise not shown. A write that lands after the user went
+  back to the list or to another device reads the list again (name, level mark, counts). Text typed into a
+  device's forms belongs to one visit (formsFor): leaving the device by any path drops it.
 - Six-intent fixture (conductor/tech_support_draft.rs): 35 rows, 138 of 256 paths (items.id=914: the
   event and closure routers fall back on ne, with an "unclear" value answered by its own reply row; it
   was 33 rows and 126 paths), 2..6 local calls

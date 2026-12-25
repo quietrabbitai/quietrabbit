@@ -138,7 +138,7 @@ impl StreamSink for NullSink {
 
 /// Batches tiny deltas so the front end is not flooded, and guarantees the
 /// last words are passed on even if the provider then goes quiet.
-struct Coalescer<'a> {
+pub(crate) struct Coalescer<'a> {
     sink: &'a dyn StreamSink,
     buf: String,
     seq: u32,
@@ -146,7 +146,7 @@ struct Coalescer<'a> {
 }
 
 impl<'a> Coalescer<'a> {
-    fn new(sink: &'a dyn StreamSink) -> Self {
+    pub(crate) fn new(sink: &'a dyn StreamSink) -> Self {
         Self {
             sink,
             buf: String::new(),
@@ -155,7 +155,7 @@ impl<'a> Coalescer<'a> {
         }
     }
 
-    fn push(&mut self, text: &str) {
+    pub(crate) fn push(&mut self, text: &str) {
         self.buf.push_str(text);
         let due = match self.last_flush {
             None => true,
@@ -167,14 +167,14 @@ impl<'a> Coalescer<'a> {
     }
 
     /// When the waiting text must go out, if any is waiting.
-    fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         if self.buf.is_empty() {
             return None;
         }
         self.last_flush.map(|t| t + FLUSH_INTERVAL)
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.buf.is_empty() {
             return;
         }
@@ -600,7 +600,7 @@ impl Loop<'_> {
     }
 }
 
-async fn sleep_until_opt(at: Option<Instant>) {
+pub(crate) async fn sleep_until_opt(at: Option<Instant>) {
     match at {
         Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
         None => std::future::pending::<()>().await,

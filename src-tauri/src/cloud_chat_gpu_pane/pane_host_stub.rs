@@ -37,3 +37,7 @@ pub fn clear_site_data_all(_tracker: &Arc<Tracker>) -> Option<Vec<String>> {
 }
 
 pub fn close_all_panes() {}
+
+pub fn wait_for_browsers_closed(_bound: std::time::Duration) -> usize {
+    0
+}

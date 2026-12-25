@@ -33,9 +33,10 @@ export const DEV_SIMULATE_DEVICE_LIBRARY_KEY = 'qr.devSimulateDeviceLibrary'
 /** empty           no devices
  *  devices         three devices (no facts, partial, full) with cases and changes;
  *                  the router starts at the Sensitive level (items.id=952)
- *  runs_blocked    the same devices, but a purge or a stricter level is refused
- *                  with runs_still_running (a chat is still going) */
-export const SIMULATED_MODES = ['empty', 'devices', 'runs_blocked'] as const
+ *  runs_blocked    the same devices, but a purge is refused with runs_still_running
+ *                  (a chat is still going)
+ *  level_fails     the same devices, but saving a privacy level fails (items.id=952) */
+export const SIMULATED_MODES = ['empty', 'devices', 'runs_blocked', 'level_fails'] as const
 export type SimulatedMode = (typeof SIMULATED_MODES)[number]
 
 type Result<T> = { status: 'ok'; data: T } | { status: 'error'; error: string }
@@ -46,7 +47,6 @@ const err = <T>(error: string): Result<T> => ({ status: 'error', error })
 // PERSONAL stands in for the catalogue's sensitivity tag (items.id=952): the backend
 // sends kept_out, the screen never decides it.
 const PERSONAL = new Set(['serial_number'])
-const STRICTNESS: Record<DevicePrivacyLevel, number> = { normal: 0, sensitive: 1, private: 2 }
 // items.id=952 follow-up J1, as the backend's kept_out: Sensitive keeps the personal
 // fields out, Private every field.
 const keptOutAt = (level: DevicePrivacyLevel, field: string): boolean =>
@@ -107,10 +107,12 @@ function initialDevices(mode: SimulatedMode): SimDevice[] {
 export class SimulatedDeviceLibrary {
   private devices: SimDevice[]
   private readonly blocked: boolean
+  private readonly levelFails: boolean
 
   constructor(mode: SimulatedMode) {
     this.devices = initialDevices(mode)
     this.blocked = mode === 'runs_blocked'
+    this.levelFails = mode === 'level_fails'
   }
 
   private find(handle: string): SimDevice | undefined {
@@ -231,7 +233,7 @@ export class SimulatedDeviceLibrary {
     const d = this.find(handle)
     if (!d) return err('device_not_found')
     if (level !== 'normal' && level !== 'sensitive' && level !== 'private') return err('invalid_value')
-    if (this.blocked && STRICTNESS[level] > STRICTNESS[d.level]) return err('runs_still_running')
+    if (this.levelFails) return err('simulated save failure')
     d.level = level
     return ok(this.summary(d))
   }

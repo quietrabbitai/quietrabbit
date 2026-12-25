@@ -124,6 +124,35 @@ fn code_of(r: Result<Vec<LimitNotice>, SpendBlock>) -> &'static str {
     }
 }
 
+/// items.id=952: a send is never polled once a stop token is tripped, not even the
+/// poll the trip itself causes.
+#[tokio::test]
+async fn a_tripped_stop_token_ends_a_send_without_polling_it_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let token = CancellationToken::new();
+    let polls = AtomicUsize::new(0);
+    let send = |trip: bool| {
+        let (token, polls) = (&token, &polls);
+        std::future::poll_fn(move |cx| {
+            // A second poll finishes, so a send driven after the trip fails the test.
+            if polls.fetch_add(1, Ordering::SeqCst) > 0 {
+                return std::task::Poll::Ready(());
+            }
+            if trip {
+                token.cancel();
+                cx.waker().wake_by_ref();
+            }
+            std::task::Poll::Pending
+        })
+    };
+    let stops = [token.clone()];
+    assert_eq!(unless_stopped(&stops, send(true)).await, Err(true));
+    assert_eq!(polls.load(Ordering::SeqCst), 1, "not polled after the trip");
+    assert_eq!(unless_stopped(&stops, send(false)).await, Err(false));
+    assert_eq!(polls.load(Ordering::SeqCst), 1, "never started");
+    assert_eq!(unless_stopped(&[], std::future::ready(7)).await, Ok(7));
+}
+
 // ---------------------------------------------------------------------------
 // Attendance default
 // ---------------------------------------------------------------------------

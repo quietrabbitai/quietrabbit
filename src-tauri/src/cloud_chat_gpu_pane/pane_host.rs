@@ -82,6 +82,8 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[cfg(debug_assertions)]
 use crate::cloud_chat_gpu_pane::diag;
+use crate::cloud_chat_gpu_pane::live_browsers::BROWSERS;
+use crate::cloud_chat_gpu_pane::mailbox::Dispose;
 use cef::{
     ImplBrowser, ImplBrowserHost, ImplFrame, ImplRunContextMenuCallback, MenuId, MouseButtonType,
     MouseEvent,
@@ -617,6 +619,7 @@ impl PaneManager {
         }
         let (tx, rx) = mailbox();
         browser_lifecycle.start_creation();
+        BROWSERS.asked();
         let created = cef::browser_host_create_browser(
             Some(&window_info),
             Some(&mut ClientBuilder::build(
@@ -640,6 +643,7 @@ impl PaneManager {
             "cloud_chat_gpu_pane::pane_host: browser_host_create_browser (async, pane={key}) dispatched -> {created}"
         );
         if created == 0 {
+            BROWSERS.refused();
             crate::cloud_chat_gpu_pane::render::forget_pane(&key, generation);
             return Err(OPEN_FAILED_MESSAGE.to_string());
         }
@@ -2563,6 +2567,21 @@ pub fn close_all_panes() {
     // drops anything left over, so no selected text or paint outlives
     // sign-out.
     crate::cloud_chat_gpu_pane::render::forget_all_pane_caches();
+}
+
+/// Waits for every pane and popup browser to have closed, at most `bound`, and
+/// returns how many were left (items.id=992). For the exit handler only, after
+/// `close_all_panes` and before `cef::shutdown()`. It blocks the calling
+/// thread; CEF closes browsers on its own UI thread.
+///
+/// Every browser still open is asked to close first: one whose last-pane
+/// site-data clear is waiting on a main-thread timer (`site_data`) would
+/// otherwise sit out the bound, as that timer cannot run during this wait.
+pub fn wait_for_browsers_closed(bound: std::time::Duration) -> usize {
+    for browser in BROWSERS.open() {
+        browser.dispose();
+    }
+    BROWSERS.wait_for_none(bound)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 // src-tauri/src/commands/chat_stream.rs
 //
-// Group 29 -- Streamed chat reply cancellation (items.id=715, decisions.id=
-// 874, 875, 883). Command: cancel_chat_stream.
+// Group 29 -- Streamed chat replies (items.id=715, 1080, decisions.id=874,
+// 875, 883). Commands: cancel_chat_stream, get_reply_stream.
 //
 // Stops a streamed reply's HTTP read. The owner is the logged-in session's
 // user, read from the KeyRegistry - never an id the front end supplies - so a
@@ -14,7 +14,7 @@
 use tauri::State;
 
 use crate::auth::registry::KeyRegistry;
-use crate::chat_stream::{CancelError, ChatStreamRegistry};
+use crate::chat_stream::{CancelError, ChatStreamRegistry, ReplyStreamSnapshot};
 
 /// Error text for an unknown or foreign run.
 pub const STREAM_NOT_FOUND: &str = "stream_not_found";
@@ -43,6 +43,25 @@ pub async fn cancel_chat_stream(
         .await
         .ok_or_else(|| "not logged in".to_owned())?;
     cancel_for_user(&registry, &user, &run_id)
+}
+
+/// The words so far of a reply being written, for a chat screen that opens part
+/// way through (items.id=1080). None for a run with no reply being written and
+/// for another user's. The words are display text: never log them.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_reply_stream(
+    registry: State<'_, ChatStreamRegistry>,
+    key_registry: State<'_, KeyRegistry>,
+    run_id: String,
+) -> Result<Option<ReplyStreamSnapshot>, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    let user = key_registry
+        .with_key(|k| k.user_id.clone())
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    Ok(registry.snapshot(&user, &run_id))
 }
 
 #[cfg(test)]

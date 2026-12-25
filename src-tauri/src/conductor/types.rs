@@ -608,6 +608,20 @@ pub struct TaskStep {
     pub producer: Option<StepProducer>,
 }
 
+/// Numbers about one streamed local reply (items.id=1080), in milliseconds but
+/// for the token count. No text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTiming {
+    /// From the user's message arriving to the first words leaving for the
+    /// screen.
+    pub first_words_ms: Option<u64>,
+    /// From the model request to its first piece.
+    pub model_first_words_ms: Option<u64>,
+    pub load_ms: Option<u64>,
+    pub output_tokens: Option<u32>,
+    pub generation_ms: Option<u64>,
+}
+
 /// items.id=592: who produced a step's reply. Internal: never crosses IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepProducer {
@@ -626,6 +640,9 @@ pub struct StepProducer {
     /// names none and for a hosted step.
     #[serde(default)]
     pub instruction_pieces: Vec<crate::conductor::instruction_pieces::PieceRef>,
+    /// How long a streamed local reply took (items.id=1080).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<ReplyTiming>,
 }
 
 // ---------------------------------------------------------------------------
@@ -841,6 +858,10 @@ mod tests {
                     name: "core".to_owned(),
                     version: 1,
                 }],
+                timing: Some(ReplyTiming {
+                    first_words_ms: Some(1),
+                    ..ReplyTiming::default()
+                }),
             }),
         };
         let json = serde_json::to_string(&step).unwrap();

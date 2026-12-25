@@ -4,7 +4,7 @@
 // component for both (items.id=501 slice 3 removed the gate3Track flag, the
 // only behavioral difference, along with the per-reply review it fed).
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { SearchCard } from '../webSearch/SearchCard'
 import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
@@ -22,6 +22,8 @@ import {
   isIncompleteReply,
   findInFlightAssistantMessage,
 } from './lateReplyRecovery'
+import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
+import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
 import { useRetryWait } from './useRetryWait'
 import {
@@ -316,6 +318,20 @@ export function ChatPane({
   const [sending, setSending] = useState(false)
 
   const isGenerating = activeRunId !== null
+  // items.id=1080: the reply being written, when this run shows its words as
+  // they arrive. null for a run that answers whole.
+  const streamed = useReplyStream(activeRunId)
+  const streamedText = streamed?.text ?? ''
+  const shownContent = liveContent || streamedText
+  const news = replyNews(streamed)
+  const [replyTold, setReplyTold] = useState<ReplyNews | null>(null)
+  // Kept after the run ends, so the last thing told is not taken back.
+  if (news !== null && news !== replyTold) setReplyTold(news)
+  /** The run whose Stop was clicked, and why a Stop did not work. */
+  const [stoppingRunId, setStoppingRunId] = useState<string | null>(null)
+  const [stopError, setStopError] = useState<{ runId: string; message: string } | null>(null)
+  /** Whether the transcript is being read at its end, so it follows new words. */
+  const followEndRef = useRef(true)
   // items.id=831: Try again's bookkeeping counts only while its run is the
   // active one; once the run has ended (a reply, or a new failure, is in the
   // reply row) nothing is being replaced any more.
@@ -351,6 +367,9 @@ export function ChatPane({
     setContentTimedOut(false)
     setDeadRunIds(new Set())
     setProvenanceOmitted(false)
+    setReplyTold(null)
+    setStopError(null)
+    followEndRef.current = true
     // G5-6: a cross-Persona prompt raised for the chat being left is
     // answered as cancelled, which stops that send and keeps its draft.
     crossPersonaResolverRef.current?.(null)
@@ -432,7 +451,9 @@ export function ChatPane({
                     mountRecheckTimeoutIds.push(
                       window.setTimeout(tryContent, CONTENT_POLL_INTERVAL_MS),
                     )
-                  } else if (runClass === 'dead') {
+                  } else if (runClass === 'dead' || status === 'paused') {
+                    // items.id=1080: 'paused' with an empty reply is a run that
+                    // a crash or a quit interrupted.
                     setDeadRunIds((prev) => new Set(prev).add(runId))
                   }
                 })
@@ -632,8 +653,8 @@ export function ChatPane({
           onActive?.()
           return
         }
-        if (runClass === 'inactive') return
-        // runClass === 'dead' from here down.
+        if (runClass === 'inactive' && status !== 'paused') return
+        // runClass === 'dead', or an interrupted run, from here down.
         chatApi.listMessages(personaId, contextKey).then((result) => {
           if (cancelled || settled) return
           const liveRow =
@@ -827,6 +848,7 @@ export function ChatPane({
 
     setSendError(null)
     setCrossPersonaCheckError(null)
+    followEndRef.current = true
     resolveCrossPersonaConfirmation()
       .then(async (confirmedFactIds) => {
         if (confirmedFactIds === null || chat.stale) {
@@ -882,6 +904,19 @@ export function ChatPane({
       })
   }, [draft, personaId, contextKey, focusId, resolveCrossPersonaConfirmation, sendGuard, chatReads])
 
+  // items.id=1080: stop the reply being written. What was read is kept.
+  const handleStop = useCallback((runId: string) => {
+    setStoppingRunId(runId)
+    setStopError(null)
+    void commands.cancelChatStream(runId).then((result) => {
+      // 'stream_not_found': the reply finished first, so there is nothing to say.
+      if (result.status === 'error' && result.error !== 'stream_not_found') {
+        setStopError({ runId, message: result.error })
+        setStoppingRunId(null)
+      }
+    })
+  }, [])
+
   // The transcript row that should render liveContent instead of its own
   // (still-empty, not-yet-backfilled) content -- the placeholder assistant
   // message whose focus_run_id matches the currently-active run.
@@ -911,8 +946,8 @@ export function ChatPane({
     )
   const snippetCodeRow = lastAssistantMessage ? codeRowOf(lastAssistantMessage, null) : null
   const lastAssistantSnippet = lastAssistantMessage
-    ? lastAssistantMessage.id === liveMessageId && liveContent
-      ? liveContent
+    ? lastAssistantMessage.id === liveMessageId && shownContent
+      ? shownContent
       : snippetCodeRow === null
         ? lastAssistantMessage.content
         : snippetCodeRow === 'didNotFinish'
@@ -968,12 +1003,24 @@ export function ChatPane({
   // at (the newest message) is immediately visible, no manual scrolling
   // needed before they can even find the copy button.
   const transcriptRef = useRef<HTMLDivElement>(null)
+  // items.id=1080: it follows only a reader who is at the end, so scrolling up
+  // to read while a reply is written stays put. Sending and re-expanding go back.
   useEffect(() => {
+    followEndRef.current = true
+    const el = transcriptRef.current
+    if (collapsed || !el) return
+    const noteScroll = () => {
+      followEndRef.current = atEnd(el)
+    }
+    el.addEventListener('scroll', noteScroll)
+    return () => el.removeEventListener('scroll', noteScroll)
+  }, [collapsed])
+  useLayoutEffect(() => {
     if (collapsed) return
     const el = transcriptRef.current
     if (!el) return
-    el.scrollTop = el.scrollHeight
-  }, [collapsed, messages])
+    if (followEndRef.current) el.scrollTop = el.scrollHeight
+  }, [collapsed, messages, shownContent])
 
   // items.id=939: the web search card under the transcript shortens it, which
   // would hide the end of the reply. A transcript that was at its end stays there.
@@ -1068,6 +1115,17 @@ export function ChatPane({
         max: retryRow.maxAttempts,
       })
     : ''
+
+  const replyAnnouncement =
+    replyTold === 'writing'
+      ? t('navShell.chat.replyWriting')
+      : replyTold === 'ready'
+        ? t('navShell.chat.replyReady')
+        : replyTold === 'stopped'
+          ? t('navShell.chat.replyStoppedNews')
+          : replyTold === 'didNotFinish'
+            ? t('navShell.chat.replyFailedNews')
+            : ''
 
   // The newest final failure's sentence, for the one polite announcement.
   const announced = [...messages].reverse().find((m) => noticeFor(m, { get: finalFailureOf }) !== undefined)
@@ -1367,7 +1425,10 @@ export function ChatPane({
           </span>
         </button>
       ) : (
-        <div className="chat-pane__transcript" ref={transcriptRef}>
+        <div
+          className="chat-pane__transcript"
+          ref={transcriptRef}
+        >
           {loadError && (
             <p role="alert">
               {t('navShell.chat.loadError', { message: sharedErrorText(t, loadError) })}
@@ -1399,8 +1460,8 @@ export function ChatPane({
                     <span className="chat-pane__message-content">
                       {resumingNow?.runId === m.focus_run_id && m.is_error
                         ? ''
-                        : m.id === liveMessageId && liveContent
-                          ? liveContent
+                        : m.id === liveMessageId && shownContent
+                          ? shownContent
                           : codeRow !== null
                             ? codeText
                             : emptyReplyNotice(m, deadRunIds) === 'stopped'
@@ -1412,7 +1473,9 @@ export function ChatPane({
                   )}
                   {isIncompleteReply(m) && m.id !== liveMessageId && (
                     <span className="chat-pane__incomplete-note">
-                      {t('navShell.chat.replyIncomplete')}
+                      {m.reply_status === 'cancelled'
+                        ? t('navShell.chat.replyStoppedPartway')
+                        : t('navShell.chat.replyIncomplete')}
                     </span>
                   )}
                 </li>
@@ -1429,6 +1492,9 @@ export function ChatPane({
           {/* items.id=831: one polite announcement when a reply becomes a final
               failure. Stays mounted, so the change is read as an update. */}
           <output className="chat-pane__sr-only">{finalFailureAnnouncement}</output>
+          {/* items.id=1080: one polite announcement as a reply starts and ends;
+              the words themselves are not read out as they arrive. */}
+          <output className="chat-pane__sr-only">{replyAnnouncement}</output>
           {isGenerating && retryRow ? (
             <div className="chat-pane__retry-wait">
               <p className="chat-pane__retry-wait-why">{retryWhy}</p>
@@ -1448,8 +1514,13 @@ export function ChatPane({
               </button>
             </div>
           ) : (
-            isGenerating && (
-              <p className="chat-pane__generating" aria-live="polite">
+            isGenerating &&
+            !streamedText && (
+              <p
+                className="chat-pane__generating"
+                aria-live="polite"
+                aria-hidden={canStop(streamed) || undefined}
+              >
                 {liveStepDisplayName
                   ? t('navShell.chat.generatingWithStep', {
                       step: liveStepDisplayName,
@@ -1458,6 +1529,11 @@ export function ChatPane({
                   : t('navShell.chat.generating', { elapsed: elapsedSeconds })}
               </p>
             )
+          )}
+          {stopError && stopError.runId === activeRunId && (
+            <p role="alert" className="chat-pane__send-error">
+              {t('navShell.chat.stopError', { message: sharedErrorText(t, stopError.message) })}
+            </p>
           )}
           {tryAgainError && (
             <p role="alert" className="chat-pane__send-error">
@@ -1498,7 +1574,7 @@ export function ChatPane({
               })}
             </p>
           )}
-          {contentTimedOut && (
+          {contentTimedOut && !streamedText && (
             <p role="alert" className="chat-pane__content-timeout">
               {t('navShell.chat.contentTimeout')}
             </p>
@@ -1584,6 +1660,17 @@ export function ChatPane({
         <button type="submit" disabled={draft.trim().length === 0 || sending}>
           {t('navShell.chat.sendButton')}
         </button>
+        {/* items.id=1080: here so it is in reach in the compact floor too. */}
+        {activeRunId !== null && canStop(streamed) && (
+          <button
+            type="button"
+            aria-label={t('navShell.chat.stopLabel')}
+            disabled={stoppingRunId === activeRunId}
+            onClick={() => handleStop(activeRunId)}
+          >
+            {t('navShell.chat.stop')}
+          </button>
+        )}
       </form>
       {/* items.id=501 slice 2: the generic copy affordance, in the expanded
           chat and the compact floor alike. Its label is the feedback, except
