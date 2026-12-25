@@ -339,6 +339,8 @@ async fn seed(persona: &str, outputs: &[(&str, &str, Option<&str>)]) {
         .unwrap();
     for (id, model, provider) in outputs {
         let meta = OutputCreationMetadata {
+            timing: None,
+            instruction_pieces: Vec::new(),
             producing_model_id: Some((*model).to_owned()),
             producing_provider_id: provider.map(str::to_owned),
             producing_task_type: Some("generate".to_owned()),
@@ -808,6 +810,8 @@ async fn seed_one(user: &str, persona: &str, id: &str) {
         .await
         .unwrap();
     let meta = OutputCreationMetadata {
+        timing: None,
+        instruction_pieces: Vec::new(),
         producing_model_id: Some("llama3.2:3b".to_owned()),
         producing_provider_id: None,
         producing_task_type: Some("generate".to_owned()),

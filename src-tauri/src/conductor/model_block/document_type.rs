@@ -291,6 +291,10 @@ pub struct DraftPhrases {
     /// Slots: %min_words%, %max_words%.
     pub length: String,
     pub brief_label: String,
+    /// items.id=906: the line before the user's messages in a draft prompt, and the one
+    /// in a section draft's.
+    pub conversation_label: String,
+    pub conversation_section_label: String,
     pub sender_label: String,
     pub context_label: String,
     /// items.id=903: the sentence after the brief in a section pass's next_section
@@ -340,6 +344,19 @@ pub struct ElicitPhrases {
     pub request_label: String,
 }
 
+/// items.id=906: the lines around the chosen Library sources in a prompt
+/// (conductor::library_sources).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePhrases {
+    pub heading: String,
+    /// Holds %n% and %title%.
+    pub item: String,
+    pub cut: String,
+    pub unavailable: String,
+    pub left_out: String,
+}
+
 /// The labels a structured brief is rendered with (brief.rs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -347,6 +364,9 @@ pub struct BriefPhrases {
     pub task_label: String,
     pub recipient_label: String,
     pub points_label: String,
+    /// items.id=906: the sentences before and after the stored brief when it is shown.
+    pub shown_lead: String,
+    pub shown_close: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +377,7 @@ pub struct Phrases {
     pub revise: RevisePhrases,
     pub brief: BriefPhrases,
     pub elicit: ElicitPhrases,
+    pub sources: SourcePhrases,
 }
 
 impl DraftPhrases {
@@ -398,6 +419,12 @@ impl Phrases {
             ("draft.format_label", &d.format_label, none),
             ("draft.length", &d.length, words),
             ("draft.brief_label", &d.brief_label, none),
+            ("draft.conversation_label", &d.conversation_label, none),
+            (
+                "draft.conversation_section_label",
+                &d.conversation_section_label,
+                none,
+            ),
             ("draft.sender_label", &d.sender_label, none),
             ("draft.context_label", &d.context_label, none),
             ("draft.section_label", &d.section_label, none),
@@ -422,8 +449,10 @@ impl Phrases {
             ("brief.task_label", &b.task_label, none),
             ("brief.recipient_label", &b.recipient_label, none),
             ("brief.points_label", &b.points_label, none),
+            ("brief.shown_lead", &b.shown_lead, none),
+            ("brief.shown_close", &b.shown_close, none),
             ("elicit.lead", &e.lead, form),
-            ("elicit.shape", &e.shape, none),
+            ("elicit.shape", &e.shape, form),
             ("elicit.only_supplied", &e.only_supplied, none),
             ("elicit.output_only", &e.output_only, none),
             ("elicit.request_label", &e.request_label, none),
@@ -560,6 +589,10 @@ pub struct DocumentType {
     /// flag is checked) and is tighten-only against `based_on` like the flag.
     #[serde(default)]
     pub citation_markers: CitationMarkers,
+    /// items.id=906: a brief for this type is incomplete without someone it is for,
+    /// so the opening step asks.
+    #[serde(default)]
+    pub needs_recipient: bool,
     /// Custom types only: the shipped type this one was made from.
     pub based_on: Option<String>,
 }

@@ -2217,12 +2217,28 @@ mod tests {
         walk(&root, &mut files);
         assert!(files.len() > 50, "the scan did not find the source tree");
 
+        // A file whose `mod` line in a sibling sits under #[cfg(test)] is test code
+        // from its first line. Anything not proven so is still scanned.
+        let test_only = |path: &std::path::Path| {
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let gated = format!("#[cfg(test)]\nmod {stem};");
+            stem.ends_with("_tests")
+                && files.iter().any(|f| {
+                    f.parent() == path.parent()
+                        && std::fs::read_to_string(f).unwrap().contains(&gated)
+                })
+        };
+        assert!(test_only(
+            &root.join("persistence/real_file_store_tests.rs")
+        ));
+        assert!(!test_only(&root.join("persistence/personal_store.rs")));
+
         let mut saw_loaders = 0;
-        for path in files {
-            if path.ends_with("persistence/entity_store.rs") {
+        for path in &files {
+            if path.ends_with("persistence/entity_store.rs") || test_only(path) {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).unwrap();
+            let text = std::fs::read_to_string(path).unwrap();
             // Non-test part only: tests may build any filter.
             let prod = text.split("#[cfg(test)]").next().unwrap();
             let lines: Vec<&str> = prod.lines().collect();

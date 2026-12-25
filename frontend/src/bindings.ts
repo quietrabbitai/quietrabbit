@@ -312,12 +312,6 @@ export const commands = {
 	 */
 	deleteOutput: (outputId: string, personaId: string, deepPurge: boolean | null) => typedError<null, string>(__TAURI_INVOKE("delete_output", { outputId, personaId, deepPurge })),
 	/**
-	 *  Thin IPC wrapper -- the actual system-clipboard write via
-	 *  tauri-plugin-clipboard-manager. See prepare_clipboard_copy for the real
-	 *  (tested) logic.
-	 */
-	copyOutputToClipboard: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("copy_output_to_clipboard", { outputId, personaId })),
-	/**
 	 *  Fires the Library Export action (decisions.id=421/826, items.id=557):
 	 *  finalized -> potentially-stale, stamps exported_at. Same shape as
 	 *  delete_output above -- no is_protected check, matching that command's
@@ -434,19 +428,46 @@ export const commands = {
 	 */
 	getQrHostedProviderPreferences: () => typedError<UserProviderPreference[], string>(__TAURI_INVOKE("get_qr_hosted_provider_preferences")),
 	dismissNotification: (notificationId: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_notification", { notificationId })),
+	/**
+	 *  Whether this install has an account (items.id=637).
+	 * 
+	 *  RUNS BEFORE SIGN-IN: the start screen has to choose between Create account
+	 *  and Log in, and there is no session on an install with no account. It
+	 *  answers that one bit and nothing about any account.
+	 */
+	getBootstrapState: () => typedError<BootstrapState, string>(__TAURI_INVOKE("get_bootstrap_state")),
+	/**
+	 *  Create the install's first account and sign it in (items.id=637,
+	 *  decisions.id=858). The password is the key, so it is typed twice and judged
+	 *  here (auth::password_policy) whatever the screen did.
+	 * 
+	 *  RUNS BEFORE SIGN-IN: there is nobody to sign in as yet. It refuses once any
+	 *  account exists, so on an install in use it reveals that one fact, which
+	 *  get_bootstrap_state already tells.
+	 */
+	createAccount: (displayName: string, password: string, passwordConfirmation: string) => typedError<null, string>(__TAURI_INVOKE("create_account", { displayName, password, passwordConfirmation })),
 	login: (displayName: string, password: string) => typedError<null, string>(__TAURI_INVOKE("login", { displayName, password })),
 	logout: () => typedError<null, string>(__TAURI_INVOKE("logout")),
 	/**
-	 *  Return the new account's 24-word recovery phrase for its ONE-TIME
-	 *  display (items.id=629, decisions.id=893, Architecture 8.5). The phrase is
-	 *  independent 256-bit recovery entropy generated at account creation, not
-	 *  the data key, and it is held only in KeyRegistry's pending slot: this
-	 *  command takes it, so a second call (or a call after logout) finds
-	 *  nothing. QR keeps no copy once this returns. Requires a resident session
-	 *  the same way qr_hosted::get_qr_hosted_config does; "not logged in" is the
-	 *  same error string for the same reason.
+	 *  The just-created account's 24-word recovery phrase and the word positions
+	 *  to confirm (items.id=629, 637, decisions.id=893, Architecture 8.5). The
+	 *  phrase is independent 256-bit recovery entropy generated at account
+	 *  creation, not the data key, and it is held only in KeyRegistry's pending
+	 *  slot. It can be asked for again, with the same words and positions, until
+	 *  it is confirmed; after that, or once the session ends, it is gone. QR
+	 *  never stores it. Requires a resident session.
 	 */
-	getRecoveryKeyDisplay: () => typedError<RecoveryKeyDisplay, string>(__TAURI_INVOKE("get_recovery_key_display")),
+	getRecoveryKeyDisplay: () => typedError<NewRecoveryPhrase, string>(__TAURI_INVOKE("get_recovery_key_display")),
+	/**
+	 *  Whether the signed-in account has confirmed its recovery phrase
+	 *  (items.id=637). The app asks after every sign-in and after a reload.
+	 */
+	getRecoveryPhraseStatus: () => typedError<RecoveryPhraseStatus, string>(__TAURI_INVOKE("get_recovery_phrase_status")),
+	/**
+	 *  Confirm the first recovery phrase by re-entering the asked-for words
+	 *  (items.id=637). A wrong answer changes nothing and locks nothing.
+	 */
+	confirmFirstRecoveryPhrase: (answers: WordAnswer[]) => typedError<null, string>(__TAURI_INVOKE("confirm_first_recovery_phrase", { answers })),
 	/**
 	 *  Read back the current session's identity (items.id=267), if any.
 	 *  `Ok(None)` -- not `Err` -- is the expected result on every cold app
@@ -726,13 +747,10 @@ export const commands = {
 	 *  being deprecated, it still follows the long-standing web-platform
 	 *  convention of matching Windows virtual-key codes across engines, which is
 	 *  exactly what CEF's `KeyEvent::windows_key_code` expects regardless of
-	 *  platform. There is no real native/hardware keycode available here (input
-	 *  arrives over IPC from a DOM event, not a native GTK/X11 event) --
-	 *  `pane_host.rs`'s dispatch arm mirrors `windows_key_code` into CEF's
-	 *  `native_key_code` as a documented best-effort stand-in rather than
-	 *  leaving it zeroed or building a DOM-`code`-to-X11-keycode lookup table,
-	 *  per items.id=332's scoping: enough to type into a login form, not
-	 *  accelerator-perfect native-scancode fidelity.
+	 *  platform. `dom_code` is the DOM `KeyboardEvent.code`; the platform host
+	 *  turns it into CEF's `native_key_code` (`PaneSurface::native_key_code`,
+	 *  items.id=1076), from which the page's `event.code` comes. Neither it nor
+	 *  `character` is ever logged.
 	 * 
 	 *  `character` is 0 for non-printable keys (arrows, Enter, Backspace, ...)
 	 *  and the key's single UTF-16 code unit otherwise -- the frontend sends a
@@ -742,7 +760,7 @@ export const commands = {
 	 * 
 	 *  Same no-op-on-already-closed-pane contract as `forward_pane_mouse_click`.
 	 */
-	forwardPaneKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_pane_key", { providerId, eventType, windowsKeyCode, character, modifiers })),
+	forwardPaneKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, domCode: string, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_pane_key", { providerId, eventType, windowsKeyCode, domCode, character, modifiers })),
 	/**
 	 *  items.id=364: steps an open pane's CEF zoom level up/down/reset (a
 	 *  per-pane `f64` tracked in `PaneState`, see `pane_host.rs`) by forwarding
@@ -769,7 +787,7 @@ export const commands = {
 	forwardPopupMouseWheel: (providerId: string, x: number | null, y: number | null, deltaX: number | null, deltaY: number | null, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_popup_mouse_wheel", { providerId, x, y, deltaX, deltaY, modifiers })),
 	/**
 	 *  items.id=367: popup counterpart to `forward_pane_key` -- same
-	 *  windows_key_code/character/RawKeyDown-then-Char contract, see that
+	 *  windows_key_code/dom_code/character/RawKeyDown-then-Char contract, see that
 	 *  command's own doc. Missing entirely until now: `PopupHitLayer.tsx` only
 	 *  ever forwarded mouse click/move/wheel (items.id=234's original scope),
 	 *  so a popup could be clicked into and focused but never actually typed
@@ -778,7 +796,17 @@ export const commands = {
 	 *  even via a plain in-app pane switch away and back, not just after an
 	 *  OS-level focus round-trip).
 	 */
-	forwardPopupKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_popup_key", { providerId, eventType, windowsKeyCode, character, modifiers })),
+	forwardPopupKey: (providerId: string, eventType: PaneKeyEventType, windowsKeyCode: number, domCode: string, character: number, modifiers: PaneEventModifiers) => typedError<null, string>(__TAURI_INVOKE("forward_popup_key", { providerId, eventType, windowsKeyCode, domCode, character, modifiers })),
+	/**
+	 *  items.id=1076: composed text for a pane, in the order the input method
+	 *  reported it (`key_input::TextInput`). Keys go to `forward_pane_key`.
+	 */
+	forwardPaneText: (providerId: string, input: TextInput) => typedError<null, string>(__TAURI_INVOKE("forward_pane_text", { providerId, input })),
+	/**
+	 *  items.id=1076: `forward_pane_text` for the pane's popup; `provider_id` is
+	 *  the parent pane's.
+	 */
+	forwardPopupText: (providerId: string, input: TextInput) => typedError<null, string>(__TAURI_INVOKE("forward_popup_text", { providerId, input })),
 	/**
 	 *  items.id=853: the user closes `provider_id`'s popup (the content-head
 	 *  "Close popup" button, or Ctrl+W while one is open). `provider_id` names the
@@ -1085,6 +1113,15 @@ export const commands = {
 	 */
 	cancelOauthConnect: (sessionId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_oauth_connect", { sessionId })),
 	cancelChatStream: (runId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_chat_stream", { runId })),
+	/**
+	 *  The words so far of a reply being written, for a chat screen that opens part
+	 *  way through (items.id=1080). None for a run with no reply being written and
+	 *  for another user's. The words are display text: never log them.
+	 */
+	getReplyStream: (runId: string) => typedError<{
+	text: string,
+	next_seq: number,
+} | null, string>(__TAURI_INVOKE("get_reply_stream", { runId })),
 	createApiChat: (request: CreateApiChatRequest) => typedError<CreateApiChatResponse, string>(__TAURI_INVOKE("create_api_chat", { request })),
 	sendApiChatMessage: (request: SendApiChatRequest) => typedError<SendApiChatOutcome, string>(__TAURI_INVOKE("send_api_chat_message", { request })),
 	listChatDestinations: (personaId: string) => typedError<ChatDestination[], string>(__TAURI_INVOKE("list_chat_destinations", { personaId })),
@@ -1122,8 +1159,7 @@ export const commands = {
 	/**
 	 *  items.id=952: sets the device's privacy level ("normal", "sensitive" or
 	 *  "private") for future outside requests. A stricter level stops the Focus's live
-	 *  runs first (up to a minute); Err("runs_still_running") means one ignored the stop
-	 *  and NOTHING was changed: try again.
+	 *  runs as it is saved and waits for none of them: a slow run never refuses it.
 	 */
 	setDeviceVisibility: (personaId: string, focusId: string, device: string, level: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("set_device_visibility", { personaId, focusId, device, level })),
 	getHandoffState: (personaId: string, contextKey: string, focusId: string) => typedError<HandoffState, string>(__TAURI_INVOKE("get_handoff_state", { personaId, contextKey, focusId })),
@@ -1172,6 +1208,8 @@ export const commands = {
 	getFactPolicies: (personaId: string) => typedError<FactPolicyInfo[], string>(__TAURI_INVOKE("get_fact_policies", { personaId })),
 	setFactPolicy: (personaId: string, fieldName: string, tier: number, policy: string) => typedError<FactPolicyInfo, string>(__TAURI_INVOKE("set_fact_policy", { personaId, fieldName, tier, policy })),
 	setDocumentPrivacyFlag: (personaId: string, contextKey: string, focusId: string, flag: DocumentPrivacyFlag, outputId: string | null) => typedError<DocumentSessionView, string>(__TAURI_INVOKE("set_document_privacy_flag", { personaId, contextKey, focusId, flag, outputId })),
+	setDocumentSources: (personaId: string, contextKey: string, focusId: string, outputIds: string[]) => typedError<DocumentSourcesView, string>(__TAURI_INVOKE("set_document_sources", { personaId, contextKey, focusId, outputIds })),
+	getDocumentSources: (personaId: string, contextKey: string, focusId: string) => typedError<DocumentSourcesView, string>(__TAURI_INVOKE("get_document_sources", { personaId, contextKey, focusId })),
 	requestDocumentCeilingRaise: (personaId: string, contextKey: string, focusId: string, target: ExternalAccess) => typedError<RaiseChallengeView, string>(__TAURI_INVOKE("request_document_ceiling_raise", { personaId, contextKey, focusId, target })),
 	confirmDocumentCeilingRaise: (token: string, acknowledged: boolean) => typedError<DocumentRaiseView, string>(__TAURI_INVOKE("confirm_document_ceiling_raise", { token, acknowledged })),
 	getSharedLogSummary: (personaId: string, window: SharedLogWindow, utcOffsetMinutes: number, focusId: string | null, providerId: string | null) => typedError<SharedLogSummary, string>(__TAURI_INVOKE("get_shared_log_summary", { personaId, window, utcOffsetMinutes, focusId, providerId })),
@@ -1189,6 +1227,16 @@ export const commands = {
 	useAgainFact: (personaId: string, factId: string) => typedError<null, string>(__TAURI_INVOKE("use_again_fact", { personaId, factId })),
 	/**  Use a stopped section again. Returns how many facts came back. */
 	useAgainSection: (personaId: string, sectionId: string) => typedError<number, string>(__TAURI_INVOKE("use_again_section", { personaId, sectionId })),
+	/**  The card waiting in this chat, if any. */
+	getWebSearchCard: (personaId: string, contextKey: string) => typedError<
+/**  Nothing private was found. */
+{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "check_not_ready" } | { kind: "check_failed" } | null, string>(__TAURI_INVOKE("get_web_search_card", { personaId, contextKey })),
+	/**  Answer an offer. A search opens in DuckDuckGo in the system browser. */
+	answerWebSearch: (personaId: string, contextKey: string, searchId: string, choice: WebSearchChoice) => typedError<WebSearchResult, string>(__TAURI_INVOKE("answer_web_search", { personaId, contextKey, searchId, choice })),
+	/**  The user's own wording of an offered search: checked again and offered anew. */
+	editWebSearch: (personaId: string, contextKey: string, searchId: string, text: string) => typedError<WebSearchCard, string>(__TAURI_INVOKE("edit_web_search", { personaId, contextKey, searchId, text })),
+	/**  The chat was closed: its card and any detection end. */
+	dismissWebSearch: (personaId: string, contextKey: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_web_search", { personaId, contextKey })),
 };
 
 /* Types */
@@ -1264,6 +1312,14 @@ export type AutoResolvedSpan = {
 export type Availability = "available" | 
 /**  Not set up: the rail does not list it. */
 "hidden" | "blocked";
+
+/**
+ *  What the sign-in screen needs before anyone is signed in: whether to show
+ *  Create account or Log in. One bit, and nothing else about any account.
+ */
+export type BootstrapState = {
+	has_users: boolean,
+};
 
 export type CalibrationDto = {
 	/**  1000 = 1.0. The factor in force (neutral until enough samples). */
@@ -1502,6 +1558,9 @@ export type CollectionConsentState = {
 	/**  The promise ids the current text cites. Prose is i18n copy keyed by id. */
 	promises: string[],
 };
+
+/**  Text an input method is composing or has composed. */
+export type Composed = string;
 
 export type ConsentAction = "consent" | "revoke";
 
@@ -1809,6 +1868,20 @@ export type DocumentSettingsView = {
 	chosen: Settings | null,
 	/**  The settings where chosen differs from usual, in ALL order. */
 	changed: DocumentSettingName[],
+};
+
+/**  One chosen source. */
+export type DocumentSourceView = {
+	output_id: string,
+	/**  None when the document is no longer usable. */
+	title: string | null,
+	available: boolean,
+};
+
+/**  The chat's sources, as stored. */
+export type DocumentSourcesView = {
+	focus_id: string,
+	sources: DocumentSourceView[],
 };
 
 /**
@@ -2545,7 +2618,7 @@ export type NewRecoveryPhrase = {
  *  longer uses this placeholder -- four of the original five remain unbuilt.
  * 
  *  UPDATE (items.id=229, 2026-08-09): auth::get_recovery_key_display also
- *  stopped using this placeholder (commands::auth::RecoveryKeyDisplay) --
+ *  stopped using this placeholder (it returns a real type) --
  *  it was never one of the original five (it started using this type later,
  *  in commit dddc086/items.id=205, after this doc comment was written), so
  *  its removal doesn't change the "four of five" count above.
@@ -3218,13 +3291,15 @@ export type RecordConsentRequest = {
 	cap: CapChoice | null,
 };
 
-/**
- *  One-time recovery mnemonic display. Never persisted anywhere past this
- *  response -- QR holds no copy of `mnemonic` or the entropy it was derived
- *  from once this call returns (Section 5/8.5 invariant).
- */
-export type RecoveryKeyDisplay = {
-	mnemonic: string,
+/**  Where the signed-in account stands with its recovery phrase (items.id=637). */
+export type RecoveryPhraseStatus = {
+	/**  The live recovery key was confirmed. False: ask before the app opens. */
+	confirmed: boolean,
+	/**
+	 *  The first phrase of a just-created account is still in memory, so it
+	 *  can be shown. False and unconfirmed: a new phrase has to be made.
+	 */
+	first_phrase_available: boolean,
 };
 
 export type ReenterStepRequest = {
@@ -3280,6 +3355,15 @@ export type RemovedSection = {
 	 */
 	fact_count: number,
 	stopped_at: string,
+};
+
+/**
+ *  What a pane that opens part way through a reply is given: the words so
+ *  far, and the `seq` of the next delta it has not got.
+ */
+export type ReplyStreamSnapshot = {
+	text: string,
+	next_seq: number,
 };
 
 /**
@@ -3641,6 +3725,11 @@ export type SharedLogItem = {
 	document_type: string | null,
 	/**  A consent record's fixed description, shown under Details only. */
 	summary: string | null,
+	/**
+	 *  The text of an approved web search (items.id=939), the one stored value
+	 *  this view shows.
+	 */
+	search: string | null,
 };
 
 export type SharedLogLabel = {
@@ -3814,6 +3903,17 @@ export type SubmitFrictionGateDecisionRequest = {
 
 export type SubscriptionStatus = "free" | "paid";
 
+/**  One step of a composition, as the frontend forwards it. */
+export type TextInput = 
+/**  The composition as it reads now. */
+{ step: "Compose"; text: Composed } | 
+/**  Enter this text, in place of the composition if there is one. */
+{ step: "Commit"; text: Composed } | 
+/**  Drop the composition. */
+{ step: "Cancel" } | 
+/**  Keep the composition as entered text. */
+{ step: "Finish" };
+
 export type TopicInfo = {
 	id: string,
 	focus_id: string,
@@ -3942,6 +4042,20 @@ export type WarningDto = {
 
 /**  How loudly a warning should be presented. Ordered: None < Notice < Strong. */
 export type WarningTier = "none" | "notice" | "strong";
+
+/**
+ *  What the card shows. The frontend answers with `id` and a button, never with
+ *  a text or an address.
+ */
+export type WebSearchCard = 
+/**  Nothing private was found. */
+{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "check_not_ready" } | { kind: "check_failed" };
+
+/**  The button pressed. */
+export type WebSearchChoice = "search" | "cleaned" | "as_written" | "cancel";
+
+/**  What happened. `query` is for the card's Copy button. */
+export type WebSearchResult = { kind: "opened"; query: string } | { kind: "open_failed"; query: string } | { kind: "cancelled" };
 
 /**  One re-entered word. */
 export type WordAnswer = {

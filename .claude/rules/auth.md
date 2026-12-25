@@ -7,9 +7,50 @@ paths:
 
 ## Key Architectural Decisions
 
-- Account creation order (items.id=614, 630): an account row is written only after its first per-account databases (integration_keys.db, cloud_chat_cookies.db) exist, and a failed first-run bootstrap removes users/<user_id>/ and leaves no row. A later login recreates a missing first database under the same data key.
+- Account creation order (items.id=614, 630): an account row is written only after its first per-account databases (integration_keys.db, cloud_chat_cookies.db) exist, and a failed account creation removes users/<user_id>/ and leaves no row. A later login recreates a missing first database under the same data key.
+
+- First-run Persona (items.id=685, decisions.id=867): finish_login creates "Personal" (standard) only when called with first_run (create_account), when the account has none, under its writer lease and after install_session. One attempt; a failure is logged and never fails the sign-in. Never at a later sign-in: the frontend's empty-state card (navShell/persona/FirstPersonaCard.tsx) covers an account with none, and navShell/firstPersona.ts holds the once-per-load selection of an only Persona (through handleStartNewChat, never by setting the Persona alone). The seeded Focus set is provisional: compare with SEEDED_FOCUS_IDS.
 
 - Recovery key: BIP39 mnemonic of 256-bit recovery entropy, independent of the data key. The app stores only the derived recovery public key and the data key sealed to it; every password change, restore and new recovery phrase rotates the data key. See AUTH_MULTIUSER_ARCHITECTURE.md Sections 4.0 and 5.1.
+
+## Creating the account and confirming the phrase (items.id=637)
+- login() creates nothing: an empty install answers `no_account`. create_account makes the first
+  account only (a process lock, and an insert that refuses when a users row exists). Display names are
+  trimmed and NFC; sign-in, restore and cancel try the typed text first (user_store::find_login_user),
+  and lockout is counted under the stored name.
+- get_bootstrap_state and create_account run before sign-in (Chat-PM signed off). Nothing else about
+  accounts may be added to them.
+- CONFIRMED means integration_keys.db holds a row for the LIVE recovery public key (keys_009,
+  recovery_confirmation_store). No row, no database, a changed key: not confirmed. A failed check is
+  never read as confirmed. The store never creates the database (a restore proves the data key by
+  opening an existing one).
+- The first phrase stays in KeyRegistry until confirmed or the session ends. A wrong word check says
+  nothing about which word and counts toward no lock.
+- A new phrase and a restore by phrase record the key BEFORE rotating, under the old data key, so an
+  interrupted change finished at sign-in keeps it. Cancelling an interrupted change by phrase records
+  nothing.
+- The frontend waits behind auth/PhraseGate.tsx after every sign-in and reload. The gate is in the webview
+  only: no command refuses an unconfirmed account. The new-phrase flow is forced when there is no first
+  phrase to show.
+- NOBODY IS SHUT OUT, AND NOBODY SKIPS WHILE A PHRASE CAN BE MADE (Jason). "Open without a phrase for
+  now" appears only after a real failure at this sign-in, lasts for the session and is not counted:
+  the change refused at either step or stuck on a running task (auth/firstRun.ts isRefusal,
+  isStuckPrompt), or the check failing twice (not for a gone session or a key change under way;
+  firstRun.ts holds those backend texts). A new way for the flow to fail must be classed there.
+- While the app is open without a confirmed phrase, navShell/PhraseReminder.tsx stays at the top. It has
+  no dismiss, and it is in the layout column so the native Cloud Chat pane starts under it.
+  After a check that never answered it says so and has no button: a new phrase could replace a good one.
+- An unreadable integration_keys.db stops at sign-in, before the gate (login migrates it); a restore by
+  phrase sets it aside, and the gate then asks for a new phrase.
+- Nothing exports, imports or syncs the table (a scan test). It goes with the account folder.
+
+## Password-hash cost bounds (items.id=1091)
+The cost in user_salts is read from the unencrypted shared.db, so auth/kdf.rs derive_password_key
+refuses one outside 19 MiB to 1 GiB, 2 to 10 passes, at most 16 lanes (AuthError::CostOutOfRange),
+before it allocates, and never substitutes its own. Every account was written with DEFAULT_ARGON2_*
+(64 MiB, 3, 4). Raising a default past a cap needs the cap raised; lowering one under the floor locks
+accounts out. The floor is off under cfg(test) (unit tests derive cheaply); the shipped floor is
+checked by tests/kdf_cost_bounds.rs. The cap always holds.
 
 ## Account lockout (items.id=632, decisions.id=856 and 975)
 - The policy is auth/lockout.rs: 5 counted failures in 15 minutes lock a key for 5 minutes; each further

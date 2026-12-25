@@ -2,6 +2,13 @@
  * notice. Existing tokens only (standing rule 17): no new colour. The privacy chip's
  * fill comes from the shared helpers in cloudChatAccessConfig.ts. */
 
+/* items.id=1068: #root centres its text, and these must not inherit it wherever they are
+ * hosted (the chooser sits outside the transcript, so it did). */
+.run-plan,
+.run-stop {
+  text-align: left;
+}
+
 .run-plan {
   display: flex;
   flex-direction: column;

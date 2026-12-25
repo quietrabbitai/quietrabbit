@@ -260,10 +260,19 @@ pub fn is_status_op(op: Op) -> bool {
 /// G1-1: whether `word` is a status word the row that publishes `var` can publish.
 pub fn status_word_ok(steps: &[ActionDefinition], var: &str, word: &str) -> bool {
     use crate::conductor::store_writer::{
-        APPENDED, APPEND_NO_SECTION, APPEND_TOO_LONG, BRIEF_INVALID, BRIEF_STORED,
+        APPENDED, APPEND_NO_SECTION, APPEND_TOO_LONG, BRIEF_INVALID, BRIEF_NEED_BOTH,
+        BRIEF_NEED_POINTS, BRIEF_NEED_PURPOSE, BRIEF_NEED_RECIPIENT, BRIEF_STORED,
     };
     match publishing_op(steps, var) {
-        Some(Op::BriefPut) => [BRIEF_STORED, BRIEF_INVALID].contains(&word),
+        Some(Op::BriefPut) => [
+            BRIEF_STORED,
+            BRIEF_INVALID,
+            BRIEF_NEED_PURPOSE,
+            BRIEF_NEED_RECIPIENT,
+            BRIEF_NEED_POINTS,
+            BRIEF_NEED_BOTH,
+        ]
+        .contains(&word),
         Some(Op::ArtifactAppend) => [APPENDED, APPEND_TOO_LONG, APPEND_NO_SECTION].contains(&word),
         _ => false,
     }

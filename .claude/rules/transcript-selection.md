@@ -2,16 +2,18 @@
 paths:
   - "frontend/src/chat/transcriptSelection.ts"
   - "frontend/src/chat/transcriptDragOut.test.ts"
+  - "frontend/src/copyReview/useCopyGestures.ts"
+  - "frontend/src/library/LibraryPane.tsx"
   - "frontend/src/chat/ChatPane.tsx"
   - "src-tauri/src/primary_selection.rs"
 ---
 
-## Transcript text and the Linux PRIMARY selection (items.id=1035, M-15)
+## Saved text and the Linux PRIMARY selection (items.id=1035, 498, M-15)
 - Selecting text offers it to other apps through PRIMARY (middle-click paste) with no copy event, so the
-  copy review never sees it. ChatPane reports every selection that intersects the transcript list (the
-  copy review's own test) to release_primary_selection, which clears PRIMARY only when a window of this
-  app owns it.
-- Transcript only, never the whole app (Jason): releasing PRIMARY makes WebKitGTK drop the selection in
+  copy review never sees it. useCopyGestures reports every selection that intersects a guarded element
+  (the copy review's own test) to release_primary_selection, which clears PRIMARY only when a window of
+  this app owns it. Guarded: the chat transcript list and the Library's document text (items.id=498).
+- Guarded elements only, never the whole app (Jason): releasing PRIMARY makes WebKitGTK drop the selection in
   a text box. Text typed in a box stays on PRIMARY.
 - The release collapses a selection in page text too (seen on WebKitGTK 2.54.4, KDE Wayland; not every
   time: the first release after a page load and a release of a restored selection did not). Without a

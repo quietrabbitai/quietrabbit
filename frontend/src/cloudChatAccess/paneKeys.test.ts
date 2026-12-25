@@ -11,23 +11,25 @@ import { fileURLToPath } from 'node:url'
 import { createInputQueue } from './inputQueue.ts'
 import { keyDownStrokes, keyUpStrokes } from './paneKeys.ts'
 
-const ev = (key: string, keyCode: number, isComposing = false) => ({ key, keyCode, isComposing })
+const ev = (key: string, keyCode: number, isComposing = false, code = 'KeyA') => ({ key, keyCode, code, isComposing })
 const chars = (key: string, keyCode: number) =>
   keyDownStrokes(ev(key, keyCode))
     .filter((s) => s.type === 'Char')
     .map((s) => [s.keyCode, s.character])
 
 // Enter (and Shift+Enter, numpad Enter: the same key) sends Char 13.
-assert.deepEqual(keyDownStrokes(ev('Enter', 13)), [
-  { type: 'RawKeyDown', keyCode: 13, character: 0 },
-  { type: 'Char', keyCode: 13, character: 13 },
+// Every stroke names the physical key (items.id=1076).
+const enter = ev('Enter', 13, false, 'NumpadEnter')
+assert.deepEqual(keyDownStrokes(enter), [
+  { type: 'RawKeyDown', keyCode: 13, code: 'NumpadEnter', character: 0 },
+  { type: 'Char', keyCode: 13, code: 'NumpadEnter', character: 13 },
 ])
-assert.deepEqual(keyUpStrokes(ev('Enter', 13)), [{ type: 'KeyUp', keyCode: 13, character: 0 }])
+assert.deepEqual(keyUpStrokes(enter), [{ type: 'KeyUp', keyCode: 13, code: 'NumpadEnter', character: 0 }])
 
 // A printable key is its own character, after the key-down.
 assert.deepEqual(keyDownStrokes(ev('a', 65)), [
-  { type: 'RawKeyDown', keyCode: 65, character: 97 },
-  { type: 'Char', keyCode: 65, character: 97 },
+  { type: 'RawKeyDown', keyCode: 65, code: 'KeyA', character: 97 },
+  { type: 'Char', keyCode: 65, code: 'KeyA', character: 97 },
 ])
 
 // Keys with no character send no Char.

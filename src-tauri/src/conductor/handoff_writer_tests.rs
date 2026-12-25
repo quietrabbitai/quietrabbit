@@ -101,6 +101,8 @@ fn ctx<'a>(turn: Option<&'a CurrentTurn>, collection: Collection) -> WriterConte
         user_id: USER,
         data_key: Some(SecretHex::new(KEY_HEX)),
         turn_text: turn.map(|t| t.lend()),
+        document_type: None,
+        go_ahead: false,
     }
 }
 

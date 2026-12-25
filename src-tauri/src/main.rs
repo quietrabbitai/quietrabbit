@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::sync::{Mutex, RwLock};
 
@@ -136,6 +136,10 @@ fn main() {
     // at once unless this process was started as the probe.
     #[cfg(target_os = "linux")]
     quietrabbit_lib::cloud_chat_gpu_pane::sandbox::dispatch_probe_mode();
+
+    // items.id=1080: the interrupted-run recovery at sign-in takes every run
+    // left live that started before this moment.
+    quietrabbit_lib::providers::utils::record_process_start();
 
     // Audit M-9: nothing QR writes is readable by another local user. umask
     // 077 before any thread, file or child process, so the data root, the
@@ -321,6 +325,14 @@ async fn async_main() {
                     .clone();
                 app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
                     .on_key_leave(move |left| memory.clear_user(&left.user_id));
+                // items.id=1080: nor is any word of a reply sent to the window.
+                // The reply itself finishes and is saved as before (items.id=576).
+                let streams = app
+                    .state::<quietrabbit_lib::chat_stream::ChatStreamRegistry>()
+                    .inner()
+                    .clone();
+                app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
+                    .on_key_leave(move |left| streams.mute_user(&left.user_id));
                 // items.id=903: and no raise challenge outlives it either.
                 let challenges = app
                     .state::<quietrabbit_lib::conductor::document_raise::RaiseChallenges>()
@@ -350,6 +362,20 @@ async fn async_main() {
                                 .await;
                             log::info!("main: key left, {unloaded} local model unload(s) sent");
                         });
+                    });
+            }
+            // items.id=715, 1080: reply words go to the main window only.
+            {
+                let handle = app.handle().clone();
+                app.state::<quietrabbit_lib::chat_stream::ChatStreamRegistry>()
+                    .set_emitter(move |payload| {
+                        if let Err(e) = handle.emit_to(
+                            "main",
+                            quietrabbit_lib::chat_stream::MESSAGE_DELTA_EVENT,
+                            payload,
+                        ) {
+                            log::warn!("main: a reply event was not sent: {e}");
+                        }
                     });
             }
             // items.id=630: data-key rotation progress goes to the webview on
@@ -1274,6 +1300,8 @@ async fn async_main() {
             if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() {
                 log::info!("main: RunEvent::Exit — closing panes and shutting down CEF");
                 quietrabbit_lib::cloud_chat_gpu_pane::pane_host::close_all_panes();
+                // items.id=992: the closes above are only asked for.
+                wait_for_browsers_to_close();
                 cef::shutdown();
             }
             // items.id=1012: WebKitGTK's helper processes are children of this
@@ -1375,6 +1403,23 @@ async fn async_main() {
             install_exit_signal_handlers(app_handle.clone());
         }
     });
+}
+
+/// How long the exit waits for CEF's browsers to close (items.id=992).
+const BROWSER_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits for the browsers to close and logs the outcome, in numbers only.
+fn wait_for_browsers_to_close() {
+    let started = std::time::Instant::now();
+    let left = quietrabbit_lib::cloud_chat_gpu_pane::pane_host::wait_for_browsers_closed(
+        BROWSER_CLOSE_WAIT,
+    );
+    let ms = started.elapsed().as_millis();
+    if left == 0 {
+        log::info!("main: RunEvent::Exit — CEF browsers closed in {ms} ms");
+    } else {
+        log::warn!("main: RunEvent::Exit — {left} CEF browser(s) still open after {ms} ms");
+    }
 }
 
 /// Signals that stop the app through the normal exit path (items.id=842).
@@ -1573,6 +1618,46 @@ mod tests {
         let first_cleanup = at("quietrabbit_lib::privacy_model::runtime::cancel();");
         assert!(handler < limit && limit < off_screen && off_screen < first_cleanup);
         assert!(production.contains("display.flush();"));
+    }
+
+    /// items.id=992: the exit waits, between asking the panes to close and
+    /// shutting CEF down. A textual check of this file.
+    #[test]
+    fn the_exit_handler_waits_for_browsers_before_cef_shutdown() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let handler = production
+            .split("if let tauri::RunEvent::Exit = event {")
+            .nth(1)
+            .expect("the exit handler");
+        let at = |needle: &str| {
+            handler
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+        let close = at("pane_host::close_all_panes();");
+        let wait = at("wait_for_browsers_to_close();");
+        let shutdown = at("cef::shutdown();");
+        assert!(close < wait && wait < shutdown);
+        assert!(production.contains("from_secs(2);"));
+    }
+
+    /// items.id=1080: the process start is recorded in main(), before Tauri
+    /// exists and so before any command can write a run.
+    #[test]
+    fn the_process_start_is_recorded_before_the_app_is_built() {
+        let main = include_str!("main.rs");
+        let main = &main[..main.find("#[cfg(test)]").expect("test module")];
+        let record = main
+            .find("quietrabbit_lib::providers::utils::record_process_start();")
+            .expect("main() must record the process start");
+        let builder = main
+            .find("tauri::Builder::default()")
+            .expect("the Tauri builder");
+        assert!(record < builder);
     }
 
     /// items.id=667: the single-instance plugin must be registered after both

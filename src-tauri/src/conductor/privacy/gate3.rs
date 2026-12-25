@@ -113,12 +113,13 @@ const LOW_TIER_CATEGORIES: &[&str] = &["private_email", "private_phone", "accoun
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeptPrivate {
     /// The interactive Gate 3 promotion rule (PRIVACY_GUARDIAN_GATE_SPEC.md: "Run
-    /// stops if all content is kept private"): blocked. Step 13 and the copy review.
+    /// stops if all content is kept private"): blocked. Step 13.
     StopsContent,
     /// The text is sent with those spans removed, exactly as a live keep_private
     /// answer is: approved, with the spans in auto_resolved for the caller to
     /// remove. The outbound review and API Chat, which build the sent text from the
-    /// decisions server side.
+    /// decisions server side, and the copy review, which builds the clipboard text
+    /// from them (items.id=498, decisions.id=1011).
     RemovesSpans,
 }
 
@@ -3745,7 +3746,7 @@ mod tests {
     /// decisions remove kept-private spans; every other gate3 caller keeps the
     /// promotion rule (the run stops if all is kept private).
     #[test]
-    fn only_the_outbound_review_and_api_chat_remove_kept_private_spans() {
+    fn which_callers_remove_kept_private_spans_is_fixed() {
         fn production(src: &str) -> &str {
             src.split("#[cfg(test)]\nmod tests {").next().unwrap()
         }
@@ -3758,19 +3759,17 @@ mod tests {
                 "commands/api_chat.rs",
                 include_str!("../../commands/api_chat.rs"),
             ),
+            (
+                "commands/consent.rs",
+                include_str!("../../commands/consent.rs"),
+            ),
         ];
         for (name, src) in removes {
             let p = production(src);
             assert_eq!(p.matches("KeptPrivate::RemovesSpans").count(), 1, "{name}");
             assert_eq!(p.matches("KeptPrivate::StopsContent").count(), 0, "{name}");
         }
-        let stops = [
-            ("conductor/executor.rs", include_str!("../executor.rs")),
-            (
-                "commands/consent.rs",
-                include_str!("../../commands/consent.rs"),
-            ),
-        ];
+        let stops = [("conductor/executor.rs", include_str!("../executor.rs"))];
         for (name, src) in stops {
             let p = production(src);
             assert_eq!(p.matches("KeptPrivate::StopsContent").count(), 1, "{name}");

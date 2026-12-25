@@ -66,6 +66,12 @@ impl CurrentTurn {
         CurrentTurn(text)
     }
 
+    /// items.id=906: whether the turn says to go ahead with what was given
+    /// (conductor::go_ahead). Only the yes or no leaves this module.
+    pub(crate) fn is_go_ahead(&self) -> bool {
+        crate::conductor::go_ahead::is_go_ahead(&self.0)
+    }
+
     /// A borrow for one writer context. The text is still unreadable outside this
     /// module.
     pub(crate) fn lend(&self) -> TurnText<'_> {

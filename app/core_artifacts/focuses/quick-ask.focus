@@ -30,9 +30,11 @@ brief:
     Produce a useful first draft from a short user request.
   # items.id=674: each constraint is in the words of the step prompt that carries
   # it (tests/focus_files.rs checks this). The brief stays inert at runtime.
+  # items.id=1078: the words are in the core instruction piece
+  # (src-tauri/block_data/instruction_pieces.json), picked in by code.
   constraints:
-    - Keep the response focused on the request
-    - Do not add unnecessary preamble
+    - keep to what was asked
+    - Write anything the user wants written here in full
 
 steps:
   draft:
@@ -42,11 +44,12 @@ steps:
     step_type: generate
     output_var: draft_output
     prompt_template: >
-      Write a clear, well-structured draft based on the following request.
-      Be direct and useful. Keep the response focused on the request.
-      Do not add unnecessary preamble.
+      {instruction_pieces}
 
-      Request: {user_input}
+      Continue this conversation as the assistant. Reply to the last User message.
+
+
+      {user_input}
     field_requirements: []
     options_override:
       temperature: 0.4

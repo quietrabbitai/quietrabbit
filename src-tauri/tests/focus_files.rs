@@ -37,6 +37,19 @@ fn contains_words(hay: &str, needle: &str) -> bool {
     !needle.is_empty() && format!(" {hay} ").contains(&format!(" {needle} "))
 }
 
+fn core_piece() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("block_data/instruction_pieces.json");
+    let data: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let core = data["pieces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "core")
+        .expect("the core piece");
+    core["text"].as_str().unwrap().to_owned()
+}
+
 /// The lint itself: every problem in one Focus file's text, empty when it passes.
 fn lint(name: &str, text: &str) -> Vec<String> {
     let doc: serde_json::Value = match serde_saphyr::from_str(text) {
@@ -47,7 +60,7 @@ fn lint(name: &str, text: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut problems = Vec::new();
-    let prompts: Vec<String> = match doc.get("steps") {
+    let mut prompts: Vec<String> = match doc.get("steps") {
         Some(serde_json::Value::Object(steps)) => steps
             .values()
             .filter_map(|s| s.get("prompt_template").and_then(|p| p.as_str()))
@@ -60,6 +73,11 @@ fn lint(name: &str, text: &str) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     };
+    // items.id=1078: a template that names {instruction_pieces} is also sent the core
+    // piece, always. The other pieces are conditional, so they carry no constraint.
+    if text.contains("{instruction_pieces}") {
+        prompts.push(normalise(&core_piece()));
+    }
     let constraints: Vec<String> = match brief.get("constraints") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Array(items)) => items
@@ -219,6 +237,29 @@ steps:
     prompt_template: Write a long essay.
 ";
     assert_eq!(lint("fixture", uncovered).len(), 1);
+}
+
+/// items.id=1078: the core piece counts for a template that names the token, and only
+/// for one; a constraint it does not say still fails.
+#[test]
+fn the_core_piece_carries_constraints_of_a_template_that_names_the_pieces() {
+    let text = "\
+id: x
+brief:
+  constraints:
+    - keep to what was asked
+    - Never mention the weather
+steps:
+  a:
+    prompt_template: \"{instruction_pieces} Reply.\"
+";
+    let problems = lint("fixture", text);
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(problems[0].contains("Never mention the weather"));
+    assert_eq!(
+        lint("fixture", &text.replace("{instruction_pieces} ", "")).len(),
+        2
+    );
 }
 
 /// Case, whitespace, line wrapping and punctuation do not matter; a fragment of a

@@ -89,7 +89,6 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::library::list_outputs,
         commands::library::get_output,
         commands::library::delete_output,
-        commands::library::copy_output_to_clipboard,
         commands::library::export_output,
         commands::library::archive_output,
         commands::library::restore_output,
@@ -112,9 +111,13 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // wired items.id=229, 2026-08-09; get_session wired items.id=267,
         // 2026-08-15; record_activity wired items.id=311, 2026-08-22 --
         // none of the five are stubs now)
+        commands::auth::get_bootstrap_state,
+        commands::auth::create_account,
         commands::auth::login,
         commands::auth::logout,
         commands::auth::get_recovery_key_display,
+        commands::auth::get_recovery_phrase_status,
+        commands::auth::confirm_first_recovery_phrase,
         commands::auth::get_session,
         commands::auth::record_activity,
         // items.id=630 -- the three credential changes (data-key rotations)
@@ -155,6 +158,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::cloud_chat_pane::forward_popup_mouse_move,
         commands::cloud_chat_pane::forward_popup_mouse_wheel,
         commands::cloud_chat_pane::forward_popup_key,
+        commands::cloud_chat_pane::forward_pane_text,
+        commands::cloud_chat_pane::forward_popup_text,
         // items.id=853 -- user-driven popup close (button, Ctrl+W)
         commands::cloud_chat_pane::close_cloud_chat_popup,
         commands::cloud_chat_pane::list_pane_popups,
@@ -237,6 +242,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 29 -- Streamed chat reply cancellation (items.id=715,
         // decisions.id=874, 883)
         commands::chat_stream::cancel_chat_stream,
+        commands::chat_stream::get_reply_stream,
         // Group 30 -- API Chat: a conversation bound to one provider and model
         // (items.id=716, decisions.id=874, 875)
         commands::api_chat::create_api_chat,
@@ -303,6 +309,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // chat's document: the user's own label, stored for the chat and Focus and
         // stamped on a saved output (items.id=903, decisions.id=942 Q14 to Q16)
         commands::document_session::set_document_privacy_flag,
+        // items.id=906: the Library documents the chat's document takes as sources
+        commands::document_session::set_document_sources,
+        commands::document_session::get_document_sources,
         // Group 39 in this list -- The one-document ceiling raise: a challenge with a
         // fixed disclosure, a minimum wait and a single-use token, then the audited
         // confirm (items.id=903, decisions.id=942 Q14 Path B, decisions.id=944)
@@ -323,6 +332,12 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::my_facts::stop_using_section,
         commands::my_facts::use_again_fact,
         commands::my_facts::use_again_section,
+        // Group 43 -- Web Search: the card under a QR chat reply, the user's answer
+        // to it, and nothing that takes an address (items.id=939, decisions.id=1007)
+        commands::web_search::get_web_search_card,
+        commands::web_search::answer_web_search,
+        commands::web_search::edit_web_search,
+        commands::web_search::dismiss_web_search,
     ])
 }
 

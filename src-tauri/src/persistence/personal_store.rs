@@ -48,7 +48,8 @@ use sqlx::SqliteConnection;
 use thiserror::Error;
 
 use crate::conductor::types::{
-    EntityFact, PersonalDBDecryptionError, PersonalField, PersonalTrack,
+    resolve_voice_rows, EntityFact, PersonalDBDecryptionError, PersonalField, PersonalTrack,
+    VoiceRow,
 };
 
 // ---------------------------------------------------------------------------
@@ -264,9 +265,9 @@ pub async fn load_personal_track(
     // abstraction_tier2/tier3 columns are never read for it (a scan test in
     // personal_fact_bridge.rs pins both).
 
-    let profile = resolve_voice_profile_conn(&mut conn, persona_id).await?;
+    let rows = load_voice_rows_conn(&mut conn, persona_id).await?;
     track
-        .set_voice_profile(profile)
+        .set_voice_rows(rows)
         .map_err(|e| PersonalStoreError::Validation(e.to_string()))?;
 
     // persona_context is empty at INITIALIZE.
@@ -281,15 +282,14 @@ pub async fn load_personal_track(
 // Voice profile (read)
 // ---------------------------------------------------------------------------
 
-async fn resolve_voice_profile_conn(
+async fn load_voice_rows_conn(
     conn: &mut SqliteConnection,
     persona_id: &str,
-) -> Result<indexmap::IndexMap<String, String>, PersonalStoreError> {
-    // ORDER BY precedence ASC — lower-precedence rows processed first,
-    // higher-precedence rows overwrite for same attribute key.
+) -> Result<Vec<VoiceRow>, PersonalStoreError> {
+    // Every document type: types::resolve_voice_rows chooses and orders.
     // VOICE_PRECEDENCE_WRITING_CONTEXT (5) applied at Step 8 — not loaded here.
     let rows = sqlx::query(
-        "SELECT attribute, value FROM voice_profiles
+        "SELECT precedence, document_type, attribute, value FROM voice_profiles
          WHERE persona_id = ? OR persona_id IS NULL
          ORDER BY precedence ASC",
     )
@@ -297,20 +297,27 @@ async fn resolve_voice_profile_conn(
     .fetch_all(conn)
     .await?;
 
-    let mut profile: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
+    let mut voice_rows = Vec::with_capacity(rows.len());
     for row in rows {
-        profile.insert(row.try_get("attribute")?, row.try_get("value")?);
+        voice_rows.push(VoiceRow {
+            precedence: row.try_get("precedence")?,
+            document_type: row.try_get("document_type")?,
+            attribute: row.try_get("attribute")?,
+            value: row.try_get("value")?,
+        });
     }
-    Ok(profile)
+    Ok(voice_rows)
 }
 
+/// The untyped layer only: a row for one document type is never part of it.
 pub async fn load_voice_profile(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
 ) -> Result<indexmap::IndexMap<String, String>, PersonalStoreError> {
     let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
-    resolve_voice_profile_conn(&mut conn, persona_id).await
+    let rows = load_voice_rows_conn(&mut conn, persona_id).await?;
+    Ok(resolve_voice_rows(&rows, None))
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,6 +1028,27 @@ pub async fn load_entity_facts_for_context(
     Ok(facts)
 }
 
+/// Every current fact value of this Persona (items.id=939): what a web search is
+/// matched against before it is offered. Device facts included.
+pub async fn list_active_fact_values(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<String>, PersonalStoreError> {
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    let rows = sqlx::query(
+        "SELECT CAST(field_value AS TEXT) AS field_value FROM entity_facts
+         WHERE valid_until IS NULL",
+    )
+    .fetch_all(&mut conn)
+    .await?;
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        values.push(row.try_get("field_value")?);
+    }
+    Ok(values)
+}
+
 // ---------------------------------------------------------------------------
 // items.id=406 (decisions.id=756) -- Privacy Guardian Persona-scoped
 // standing preference ("remember this for [Persona]", opt-in, off by
@@ -1320,7 +1348,8 @@ fn validate_voice_profile_value(attribute: &str, value: &str) -> Result<(), Pers
 
 /// Write a voice profile entry at the specified precedence level.
 /// VOICE_PRECEDENCE_GLOBAL (3) entries store persona_id = NULL.
-/// Upserts on composite key: (stored_persona_id, source_id, precedence, attribute).
+/// Upserts on composite key: (stored_persona_id, source_id, precedence, attribute,
+/// document_type). document_type None is the row for every type (items.id=1059).
 ///
 /// Atomic: SAVEPOINT wraps the upsert and the modification_state flip
 /// together, same guarantee entity_store::update_entity's own wrapper gives
@@ -1344,6 +1373,7 @@ pub async fn save_voice_profile_entry(
     value: &str,
     precedence: i32,
     source_id: Option<&str>,
+    document_type: Option<&str>,
     extra_metadata: Option<serde_json::Value>,
 ) -> Result<String, PersonalStoreError> {
     validate_voice_profile_value(attribute, value)?;
@@ -1375,7 +1405,7 @@ pub async fn save_voice_profile_entry(
             "SELECT id FROM voice_profiles
              WHERE (persona_id = ? OR (persona_id IS NULL AND ? IS NULL))
              AND (source_id = ? OR (source_id IS NULL AND ? IS NULL))
-             AND precedence = ? AND attribute = ?",
+             AND precedence = ? AND attribute = ? AND document_type IS ?",
         )
         .bind(stored_persona_id)
         .bind(stored_persona_id)
@@ -1383,6 +1413,7 @@ pub async fn save_voice_profile_entry(
         .bind(source_id)
         .bind(precedence)
         .bind(attribute)
+        .bind(document_type)
         .fetch_optional(&mut conn)
         .await?;
 
@@ -1411,8 +1442,8 @@ pub async fn save_voice_profile_entry(
                 "INSERT INTO voice_profiles
                  (id, persona_id, source_id, precedence,
                   attribute, value, created_at, updated_at, extra_metadata,
-                  modification_state)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'user_created')",
+                  modification_state, document_type)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'user_created', ?)",
             )
             .bind(&new_id)
             .bind(stored_persona_id)
@@ -1423,6 +1454,7 @@ pub async fn save_voice_profile_entry(
             .bind(&timestamp)
             .bind(&timestamp)
             .bind(&metadata_json)
+            .bind(document_type)
             .execute(&mut conn)
             .await?;
             new_id
@@ -1453,6 +1485,7 @@ pub async fn delete_voice_profile_entry(
     attribute: &str,
     precedence: i32,
     source_id: Option<&str>,
+    document_type: Option<&str>,
 ) -> Result<bool, PersonalStoreError> {
     let stored_persona_id: Option<&str> = if precedence == VOICE_PRECEDENCE_GLOBAL {
         None
@@ -1466,7 +1499,7 @@ pub async fn delete_voice_profile_entry(
         "SELECT id FROM voice_profiles
          WHERE (persona_id = ? OR (persona_id IS NULL AND ? IS NULL))
          AND (source_id = ? OR (source_id IS NULL AND ? IS NULL))
-         AND precedence = ? AND attribute = ?",
+         AND precedence = ? AND attribute = ? AND document_type IS ?",
     )
     .bind(stored_persona_id)
     .bind(stored_persona_id)
@@ -1474,6 +1507,7 @@ pub async fn delete_voice_profile_entry(
     .bind(source_id)
     .bind(precedence)
     .bind(attribute)
+    .bind(document_type)
     .fetch_optional(&mut conn)
     .await?;
 
@@ -2058,6 +2092,70 @@ mod tests {
             .unwrap()
     }
 
+    /// items.id=1059: a typed row and the untyped row of one attribute are two
+    /// rows, each saved and deleted on its own. get_voice_profile's read is the
+    /// untyped layer, and the run's track can choose by type.
+    #[tokio::test]
+    async fn a_typed_voice_row_lives_beside_the_untyped_one() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+
+        let (user, persona) = ("vp-type-user", "vp-type-persona");
+        let key = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
+        let save = |value: &'static str, document_type: Option<&'static str>| {
+            save_voice_profile_entry(
+                user,
+                persona,
+                key,
+                "tone",
+                value,
+                4,
+                None,
+                document_type,
+                None,
+            )
+        };
+        let plain = save("plain", None).await.unwrap();
+        let typed = save("formal", Some("cover_letter")).await.unwrap();
+        assert_ne!(plain, typed);
+        assert_eq!(
+            save("very formal", Some("cover_letter")).await.unwrap(),
+            typed
+        );
+
+        let untyped = load_voice_profile(user, persona, key).await.unwrap();
+        let track = load_personal_track(user, persona, key).await.unwrap();
+        let for_letter = track.voice_profile_for(Some("cover_letter"));
+
+        assert!(delete_voice_profile_entry(
+            user,
+            persona,
+            key,
+            "tone",
+            4,
+            None,
+            Some("cover_letter")
+        )
+        .await
+        .unwrap());
+        let after = load_personal_track(user, persona, key).await.unwrap();
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+
+        assert_eq!(untyped["tone"], "plain");
+        assert_eq!(for_letter["tone"], "very formal");
+        assert_eq!(
+            after.voice_profile_for(Some("cover_letter"))["tone"],
+            "plain"
+        );
+    }
+
     #[tokio::test]
     async fn save_voice_profile_entry_new_row_is_user_created() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -2076,6 +2174,7 @@ mod tests {
             "formality",
             "casual",
             4,
+            None,
             None,
             None,
         )
@@ -2116,6 +2215,7 @@ mod tests {
             4,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2141,6 +2241,7 @@ mod tests {
             "formality",
             "recipient's own value",
             4,
+            None,
             None,
             None,
         )
@@ -2182,6 +2283,7 @@ mod tests {
             4,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2197,6 +2299,7 @@ mod tests {
             "formality",
             "still not synced",
             4,
+            None,
             None,
             None,
         )

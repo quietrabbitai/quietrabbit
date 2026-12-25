@@ -445,6 +445,24 @@ fn combine_values(rule: CombineRule, winner: Option<&str>, loser: Option<&str>) 
     })
 }
 
+/// Whether the loser's text goes into what combine_values returns for two values,
+/// so whether the loser's settings must be joined into the winner's fact. Equal
+/// text counts under every rule: the same words were also held to the loser's
+/// settings.
+fn takes_loser(rule: CombineRule, winner: &str, loser: &str) -> bool {
+    if winner.trim() == loser.trim() {
+        return true;
+    }
+    match rule {
+        CombineRule::KeepWinner => false,
+        CombineRule::Max => match (winner.trim().parse::<f64>(), loser.trim().parse::<f64>()) {
+            (Ok(w), Ok(l)) => !matches!(w.partial_cmp(&l), Some(std::cmp::Ordering::Greater)),
+            _ => true,
+        },
+        CombineRule::ConcatenateWithAttribution | CombineRule::Union | CombineRule::Sum => true,
+    }
+}
+
 /// Render a combined number without a trailing ".0" on whole values, so a
 /// cook count reads "7" rather than "7.0".
 fn format_number(n: f64) -> String {
@@ -757,11 +775,12 @@ pub async fn resolve_candidate(
     resolution: Resolution,
 ) -> Result<(), PersonalStoreError> {
     let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
-    resolve_candidate_conn(&mut conn, decl, candidate_id, resolution).await
+    resolve_candidate_conn(&mut conn, persona_id, decl, candidate_id, resolution).await
 }
 
 pub(crate) async fn resolve_candidate_conn(
     conn: &mut SqliteConnection,
+    persona_id: &str,
     decl: &FocusDedupDeclaration,
     candidate_id: &str,
     resolution: Resolution,
@@ -805,7 +824,7 @@ pub(crate) async fn resolve_candidate_conn(
                 ))
             })?;
 
-            carry_user_fields_conn(conn, decl, &winner, &loser).await?;
+            carry_user_fields_conn(conn, persona_id, decl, &winner, &loser).await?;
 
             if winner.entity.source_url.is_none() {
                 if let Some(url) = loser.entity.source_url.as_deref() {
@@ -848,69 +867,233 @@ pub(crate) async fn resolve_candidate_conn(
     }
 }
 
+// ---------------------------------------------------------------------------
+// The settings of a carried fact
+// ---------------------------------------------------------------------------
+//
+// Every entity_facts column is in exactly one of the three lists below, or is
+// generated (sensitivity_severity). A test compares them with the real table, so a
+// migration that adds a column fails until the column is placed here. A new
+// SETTING belongs in JOINED_COLUMNS, with its join rule in FactSettings::join.
+
+/// Made new for the row the merge writes. valid_until stays NULL: the row is the
+/// value in use. Only the column test reads this list.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const FRESH_COLUMNS: [&str; 5] = [
+    "id",
+    "entity_id",
+    "field_value",
+    "created_at",
+    "valid_until",
+];
+
+/// Settings and provenance that two joined facts can disagree on. A copy takes the
+/// source row's. A join takes the stricter (decisions.id=546, decisions.id=956 D7).
+pub(crate) const JOINED_COLUMNS: [&str; 6] = [
+    "sensitivity",
+    "abstraction_tier2",
+    "abstraction_tier3",
+    "source_persona_id",
+    "cross_persona_export",
+    "origin_persona_id",
+];
+
+/// Taken unchanged from the row the new one is made from: the loser's for a copy,
+/// the winner's when a join needs a new row. `source` says how the value was
+/// entered and restricts nothing, so a joined fact keeps the winner's.
+pub(crate) const AS_IS_COLUMNS: [&str; 6] = [
+    "field_name",
+    "source",
+    "valid_from",
+    "extra_metadata",
+    "forked_from_instance_id",
+    "forked_at",
+];
+
+/// One active entity_facts row's JOINED_COLUMNS, with its id.
+#[derive(Debug, Clone, PartialEq)]
+struct FactSettings {
+    id: String,
+    sensitivity: String,
+    abstraction_tier2: String,
+    abstraction_tier3: String,
+    source_persona_id: String,
+    cross_persona_export: bool,
+    origin_persona_id: Option<String>,
+}
+
+impl FactSettings {
+    /// What one fact holding both texts is held to. `self` is the winner's row.
+    ///
+    /// - sensitivity: the more severe (library_sources::severity_of).
+    /// - abstraction tiers: personal_fact_bridge::stricter, which ranks a word it
+    ///   does not know (range_only included) as omit.
+    /// - cross_persona_export (this row was exported into this Persona from another,
+    ///   personal_001.sql and decisions.id=546): set if either is.
+    /// - origin_persona_id (the Persona it was first written in, set only with the
+    ///   flag): the one there is. When both have one and they differ no single value
+    ///   is right. Neither shares less, as both are gated by the flag alone, so the
+    ///   winner's stays.
+    /// - source_persona_id (the Persona the row lives in, `persona_id` for every
+    ///   native row): another Persona's id on either side stays, the winner's first.
+    fn join(&self, loser: &Self, persona_id: &str) -> Self {
+        let severity = crate::conductor::library_sources::severity_of;
+        let stricter = crate::conductor::personal_fact_bridge::stricter;
+        Self {
+            id: self.id.clone(),
+            sensitivity: if severity(&loser.sensitivity) > severity(&self.sensitivity) {
+                loser.sensitivity.clone()
+            } else {
+                self.sensitivity.clone()
+            },
+            abstraction_tier2: stricter(&self.abstraction_tier2, &loser.abstraction_tier2)
+                .to_owned(),
+            abstraction_tier3: stricter(&self.abstraction_tier3, &loser.abstraction_tier3)
+                .to_owned(),
+            source_persona_id: if self.source_persona_id == persona_id {
+                loser.source_persona_id.clone()
+            } else {
+                self.source_persona_id.clone()
+            },
+            cross_persona_export: self.cross_persona_export || loser.cross_persona_export,
+            origin_persona_id: self
+                .origin_persona_id
+                .clone()
+                .or_else(|| loser.origin_persona_id.clone()),
+        }
+    }
+
+    /// Whether `other` differs in a column no UPDATE may touch
+    /// (trg_entity_facts_provenance_immutable).
+    fn provenance_differs(&self, other: &Self) -> bool {
+        self.source_persona_id != other.source_persona_id
+            || self.cross_persona_export != other.cross_persona_export
+            || self.origin_persona_id != other.origin_persona_id
+    }
+}
+
+async fn active_settings_conn(
+    conn: &mut SqliteConnection,
+    entity_id: &str,
+    field_name: &str,
+) -> Result<Option<FactSettings>, PersonalStoreError> {
+    let row = sqlx::query(
+        "SELECT id, sensitivity, abstraction_tier2, abstraction_tier3,
+                source_persona_id, cross_persona_export, origin_persona_id
+         FROM entity_facts
+         WHERE entity_id = ? AND field_name = ? AND valid_until IS NULL",
+    )
+    .bind(entity_id)
+    .bind(field_name)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    row.map(|r| {
+        Ok(FactSettings {
+            id: r.try_get("id")?,
+            sensitivity: r.try_get("sensitivity")?,
+            abstraction_tier2: r.try_get("abstraction_tier2")?,
+            abstraction_tier3: r.try_get("abstraction_tier3")?,
+            source_persona_id: r.try_get("source_persona_id")?,
+            cross_persona_export: r.try_get::<i64, _>("cross_persona_export")? != 0,
+            origin_persona_id: r.try_get("origin_persona_id")?,
+        })
+    })
+    .transpose()
+}
+
+/// Write a new active row on `entity_id`: AS_IS_COLUMNS from the row
+/// `settings.id`, JOINED_COLUMNS from `settings`.
+async fn insert_from_conn(
+    conn: &mut SqliteConnection,
+    entity_id: &str,
+    value: &str,
+    settings: &FactSettings,
+) -> Result<(), PersonalStoreError> {
+    let joined = JOINED_COLUMNS.join(", ");
+    let as_is = AS_IS_COLUMNS.join(", ");
+    let marks = ["?"; JOINED_COLUMNS.len()].join(", ");
+    sqlx::query(&format!(
+        "INSERT INTO entity_facts (id, entity_id, field_value, created_at, {joined}, {as_is})
+         SELECT ?, ?, ?, ?, {marks}, {as_is} FROM entity_facts WHERE id = ?"
+    ))
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(entity_id)
+    .bind(value)
+    .bind(crate::providers::utils::now())
+    // JOINED_COLUMNS order.
+    .bind(&settings.sensitivity)
+    .bind(&settings.abstraction_tier2)
+    .bind(&settings.abstraction_tier3)
+    .bind(&settings.source_persona_id)
+    .bind(i64::from(settings.cross_persona_export))
+    .bind(&settings.origin_persona_id)
+    .bind(&settings.id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Combine each declared user-generated field from loser onto winner.
 ///
-/// Where the winner already holds the field, its active fact is updated in
-/// place. Where it does not, the loser's fact is copied across, preserving
-/// the original sensitivity and source_persona_id so Cross-Persona
-/// provenance (decisions.id=546) is not laundered by a merge.
+/// Where the winner does not hold the field, the loser's fact is copied across
+/// with all its settings and provenance. Where it does, and the loser's text goes
+/// into the result (takes_loser), the winner's fact is held to the stricter of the
+/// two on every point (FactSettings::join). It is updated in place, unless the join
+/// changes a provenance column: those cannot be updated, so the winner's row is
+/// ended and a new one written.
 async fn carry_user_fields_conn(
     conn: &mut SqliteConnection,
+    persona_id: &str,
     decl: &FocusDedupDeclaration,
     winner: &DedupRecord,
     loser: &DedupRecord,
 ) -> Result<(), PersonalStoreError> {
     for field in &decl.user_generated_fields {
         let name = field.field_name.as_str();
-        let combined = combine_values(field.combine, winner.field(name), loser.field(name));
-
-        let combined = match combined {
-            Some(v) => v,
-            None => continue,
+        let Some(theirs) = loser.field(name) else {
+            continue;
+        };
+        let Some(combined) = combine_values(field.combine, winner.field(name), Some(theirs)) else {
+            continue;
+        };
+        let Some(loser_row) = active_settings_conn(conn, &loser.entity.id, name).await? else {
+            continue;
         };
 
-        if winner.fields.contains_key(name) {
-            if winner.field(name) == Some(combined.as_str()) {
-                continue;
-            }
-            sqlx::query(
-                "UPDATE entity_facts SET field_value = ?
-                 WHERE entity_id = ? AND field_name = ? AND valid_until IS NULL",
-            )
-            .bind(&combined)
-            .bind(&winner.entity.id)
-            .bind(name)
-            .execute(&mut *conn)
-            .await?;
+        let Some(ours) = winner.field(name) else {
+            insert_from_conn(conn, &winner.entity.id, &combined, &loser_row).await?;
+            continue;
+        };
+        if !takes_loser(field.combine, ours, theirs) {
+            continue;
+        }
+        let Some(winner_row) = active_settings_conn(conn, &winner.entity.id, name).await? else {
+            continue;
+        };
+        let joined = winner_row.join(&loser_row, persona_id);
+        if joined == winner_row && combined == ours {
+            continue;
+        }
+
+        if winner_row.provenance_differs(&joined) {
+            sqlx::query("UPDATE entity_facts SET valid_until = ? WHERE id = ?")
+                .bind(crate::providers::utils::now())
+                .bind(&winner_row.id)
+                .execute(&mut *conn)
+                .await?;
+            insert_from_conn(conn, &winner.entity.id, &combined, &joined).await?;
         } else {
-            // Copy the loser's row so provenance travels with the value.
-            let source: Option<(String, String)> = sqlx::query_as(
-                "SELECT sensitivity, source_persona_id FROM entity_facts
-                 WHERE entity_id = ? AND field_name = ? AND valid_until IS NULL",
-            )
-            .bind(&loser.entity.id)
-            .bind(name)
-            .fetch_optional(&mut *conn)
-            .await?;
-
-            let (sensitivity, source_persona_id) = match source {
-                Some(pair) => pair,
-                None => continue,
-            };
-
             sqlx::query(
-                "INSERT INTO entity_facts
-                 (id, entity_id, field_name, field_value, sensitivity,
-                  created_at, source_persona_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "UPDATE entity_facts SET field_value = ?, sensitivity = ?,
+                        abstraction_tier2 = ?, abstraction_tier3 = ?
+                 WHERE id = ?",
             )
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(&winner.entity.id)
-            .bind(name)
             .bind(&combined)
-            .bind(&sensitivity)
-            .bind(crate::providers::utils::now())
-            .bind(&source_persona_id)
+            .bind(&joined.sensitivity)
+            .bind(&joined.abstraction_tier2)
+            .bind(&joined.abstraction_tier3)
+            .bind(&winner_row.id)
             .execute(&mut *conn)
             .await?;
         }
@@ -1274,6 +1457,7 @@ mod tests {
             .clone();
         resolve_candidate_conn(
             &mut conn,
+            "persona-1",
             &cooking_decl(),
             &candidate,
             Resolution::ConfirmedDistinct,
@@ -1385,9 +1569,15 @@ mod tests {
             Resolution::KeepB
         };
 
-        resolve_candidate_conn(&mut conn, &cooking_decl(), &candidate, resolution)
-            .await
-            .unwrap();
+        resolve_candidate_conn(
+            &mut conn,
+            "persona-1",
+            &cooking_decl(),
+            &candidate,
+            resolution,
+        )
+        .await
+        .unwrap();
 
         let winner = load_record_conn(&mut conn, &a).await.unwrap().unwrap();
         let notes = winner.field("notes").unwrap();
@@ -1434,9 +1624,15 @@ mod tests {
             .clone();
         let winner_id = candidate.record_id_a.clone();
 
-        resolve_candidate_conn(&mut conn, &cooking_decl(), &candidate.id, Resolution::KeepA)
-            .await
-            .unwrap();
+        resolve_candidate_conn(
+            &mut conn,
+            "persona-1",
+            &cooking_decl(),
+            &candidate.id,
+            Resolution::KeepA,
+        )
+        .await
+        .unwrap();
 
         let winner = load_record_conn(&mut conn, &winner_id)
             .await
@@ -1456,6 +1652,7 @@ mod tests {
 
         resolve_candidate_conn(
             &mut conn,
+            "persona-1",
             &cooking_decl(),
             &candidate,
             Resolution::ConfirmedDistinct,
@@ -1480,13 +1677,25 @@ mod tests {
         let mut conn = test_db().await;
         let (candidate, _, _) = a_pair_with_user_data(&mut conn).await;
 
-        resolve_candidate_conn(&mut conn, &cooking_decl(), &candidate, Resolution::KeepA)
-            .await
-            .unwrap();
+        resolve_candidate_conn(
+            &mut conn,
+            "persona-1",
+            &cooking_decl(),
+            &candidate,
+            Resolution::KeepA,
+        )
+        .await
+        .unwrap();
         assert!(
-            resolve_candidate_conn(&mut conn, &cooking_decl(), &candidate, Resolution::KeepB)
-                .await
-                .is_err(),
+            resolve_candidate_conn(
+                &mut conn,
+                "persona-1",
+                &cooking_decl(),
+                &candidate,
+                Resolution::KeepB
+            )
+            .await
+            .is_err(),
             "re-resolving would act on a judgement the user did not make"
         );
     }
@@ -1494,11 +1703,15 @@ mod tests {
     #[tokio::test]
     async fn resolving_an_unknown_candidate_errors() {
         let mut conn = test_db().await;
-        assert!(
-            resolve_candidate_conn(&mut conn, &cooking_decl(), "nope", Resolution::KeepA)
-                .await
-                .is_err()
-        );
+        assert!(resolve_candidate_conn(
+            &mut conn,
+            "persona-1",
+            &cooking_decl(),
+            "nope",
+            Resolution::KeepA
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -1522,9 +1735,15 @@ mod tests {
         } else {
             Resolution::KeepB
         };
-        resolve_candidate_conn(&mut conn, &cooking_decl(), &candidate.id, resolution)
-            .await
-            .unwrap();
+        resolve_candidate_conn(
+            &mut conn,
+            "persona-1",
+            &cooking_decl(),
+            &candidate.id,
+            resolution,
+        )
+        .await
+        .unwrap();
 
         let winner = get_entity_conn(&mut conn, &a).await.unwrap().unwrap();
         assert_eq!(
@@ -1538,9 +1757,15 @@ mod tests {
     async fn a_tombstoned_record_is_excluded_from_later_scans() {
         let mut conn = test_db().await;
         let (candidate, a, b) = a_pair_with_user_data(&mut conn).await;
-        resolve_candidate_conn(&mut conn, &cooking_decl(), &candidate, Resolution::KeepA)
-            .await
-            .unwrap();
+        resolve_candidate_conn(
+            &mut conn,
+            "persona-1",
+            &cooking_decl(),
+            &candidate,
+            Resolution::KeepA,
+        )
+        .await
+        .unwrap();
 
         // A third identical record arrives. It must pair with the survivor
         // only, never with the tombstone.

@@ -385,6 +385,9 @@ pub async fn submit_focus_run(
     plan_memory: State<'_, PlanMemory>,
     mut request: SubmitFocusRunRequest,
 ) -> Result<SubmitFocusRunResponse, String> {
+    // items.id=939: other local model work cancels a web search detection, so
+    // that detection never delays it.
+    crate::conductor::web_search::approval::store().cancel_detection();
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
@@ -806,6 +809,9 @@ pub async fn resume_run(
     key_registry: State<'_, KeyRegistry>,
     mut request: ResumeRunRequest,
 ) -> Result<String, String> {
+    // items.id=939: other local model work cancels a web search detection, so
+    // that detection never delays it.
+    crate::conductor::web_search::approval::store().cancel_detection();
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?

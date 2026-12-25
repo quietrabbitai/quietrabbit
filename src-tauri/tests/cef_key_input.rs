@@ -1,5 +1,12 @@
 // src-tauri/tests/cef_key_input.rs
 //
+// items.id=1076: what the page sees as `event.code` and `event.key`, with the
+// native key code taken from the app's own table (`keycodes::x11_keycode`,
+// what the Linux host's `native_key_code` returns).
+//
+// items.id=1076: composed text through `key_input::send_text`, and the caret
+// position the page's composition reports.
+//
 // items.id=1026: what a forwarded key does on a real CEF 158 off-screen
 // browser, built by the app's own `key_input::cef_key_event`; and that a
 // browser whose pane closed during its creation does not stay alive
@@ -17,19 +24,27 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cef::*;
-use quietrabbit_lib::cloud_chat_gpu_pane::key_input::{cef_key_event, chord, Chord, KeyInput};
+use quietrabbit_lib::cloud_chat_gpu_pane::key_input::{
+    cef_key_event, chord, send_text, Chord, Composed, Compositions, KeyInput, TextInput,
+};
+use quietrabbit_lib::cloud_chat_gpu_pane::keycodes::{x11_keycode, X11_KEYCODES};
 use quietrabbit_lib::cloud_chat_gpu_pane::mailbox::{mailbox, MailSender};
-use quietrabbit_lib::commands::cloud_chat_pane::{PaneEventModifiers, PaneKeyEventType};
+use quietrabbit_lib::commands::cloud_chat_pane::{
+    PaneCaretPayload, PaneEventModifiers, PaneKeyEventType,
+};
 
 const DEADLINE: Duration = Duration::from_secs(90);
 const PAGE: &str = "<!doctype html><textarea id=t></textarea>\
-<form onsubmit=\"console.log('submitted');return false\"><input id=f></form>";
+<form onsubmit=\"console.log('submitted');return false\"><input id=f></form>\
+<script>addEventListener('keydown',e=>console.log('key '+JSON.stringify([e.code,e.key])),true)</script>";
 
 #[derive(Clone)]
 struct Seen {
     console: Arc<Mutex<Vec<String>>>,
     loaded: Arc<Mutex<bool>>,
     closed: Arc<Mutex<bool>>,
+    /// The last caret the composition reported.
+    caret: Arc<Mutex<Option<PaneCaretPayload>>>,
     /// Where `on_after_created` delivers the browser, as the app's does.
     created: MailSender<Browser>,
 }
@@ -40,6 +55,7 @@ impl Seen {
             console: Arc::default(),
             loaded: Arc::default(),
             closed: Arc::default(),
+            caret: Arc::default(),
             created,
         }
     }
@@ -70,8 +86,19 @@ wrap_app! {
 }
 
 wrap_render_handler! {
-    struct Render { marker: (), }
+    struct Render { seen: Seen, }
     impl RenderHandler {
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            if let Some(caret) = PaneCaretPayload::at_end_of("p", false, character_bounds) {
+                *self.seen.caret.lock().unwrap() = Some(caret);
+            }
+        }
+
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
                 rect.width = 800;
@@ -126,7 +153,7 @@ wrap_life_span_handler! {
 wrap_client! {
     struct TestClient { seen: Seen, }
     impl Client {
-        fn render_handler(&self) -> Option<RenderHandler> { Some(Render::new(())) }
+        fn render_handler(&self) -> Option<RenderHandler> { Some(Render::new(self.seen.clone())) }
         fn load_handler(&self) -> Option<LoadHandler> { Some(Load::new(self.seen.clone())) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(Display::new(self.seen.clone())) }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(Life::new(self.seen.clone())) }
@@ -184,14 +211,16 @@ impl Page {
     fn key(
         &self,
         event_type: PaneKeyEventType,
-        code: i32,
+        windows_key_code: i32,
+        dom_code: &str,
         character: u16,
         ctrl: bool,
         shift: bool,
     ) {
         let input = KeyInput {
             event_type,
-            windows_key_code: code,
+            windows_key_code,
+            native_key_code: x11_keycode(dom_code),
             character,
             modifiers: PaneEventModifiers {
                 shift,
@@ -200,15 +229,48 @@ impl Page {
                 meta: false,
             },
         };
-        self.host.send_key_event(Some(&cef_key_event(&input, code)));
+        self.host.send_key_event(Some(&cef_key_event(&input)));
         pump(60);
     }
 
-    fn enter(&self, shift: bool) {
+    /// The strokes paneKeys.ts sends for one DOM key.
+    fn stroke(&self, key: &str, windows_key_code: i32, dom_code: &str, shift: bool) {
         use PaneKeyEventType::{Char, KeyUp, RawKeyDown};
-        self.key(RawKeyDown, 13, 0, false, shift);
-        self.key(Char, 13, 13, false, shift);
-        self.key(KeyUp, 13, 0, false, shift);
+        let text = match key {
+            "Enter" => "\r",
+            k if k.chars().count() == 1 => k,
+            _ => "",
+        };
+        let own = match key.encode_utf16().collect::<Vec<_>>()[..] {
+            [unit] => unit,
+            _ => 0,
+        };
+        self.key(RawKeyDown, windows_key_code, dom_code, own, false, shift);
+        for unit in text.encode_utf16() {
+            self.key(Char, windows_key_code, dom_code, unit, false, shift);
+        }
+        self.key(KeyUp, windows_key_code, dom_code, own, false, shift);
+    }
+
+    fn enter(&self, shift: bool) {
+        use PaneKeyEventType::{KeyUp, RawKeyDown};
+        if shift {
+            self.key(RawKeyDown, 16, "ShiftLeft", 0, false, true);
+        }
+        self.stroke("Enter", 13, "Enter", shift);
+        if shift {
+            self.key(KeyUp, 16, "ShiftLeft", 0, false, false);
+        }
+    }
+
+    /// `[event.code, event.key]` of each key-down since the last `typed`.
+    fn key_downs(&self) -> Vec<(String, String)> {
+        let console = self.seen.console.lock().unwrap();
+        console
+            .iter()
+            .filter_map(|l| l.strip_prefix("key "))
+            .map(|l| serde_json::from_str(l).expect("a key line"))
+            .collect()
     }
 
     fn insert(&self, text: &str) {
@@ -234,6 +296,75 @@ impl Page {
         let line = console.iter().rev().find(|l| l.starts_with("value "));
         serde_json::from_str(&line.expect("the page's value")[6..]).unwrap()
     }
+}
+
+/// What the frontend sends for one composition, sent as the host sends it.
+fn composed_text_reaches_the_page_once(page: &Page) {
+    use TextInput::{Cancel, Commit, Finish};
+    let compose = |t: &str| TextInput::Compose(Composed::new(t));
+    let commit = |t: &str| Commit(Composed::new(t));
+    let mut live = Compositions::<u8>::default();
+    let mut send = |p: &Page, input: TextInput| {
+        if live.admit(&1, 1, &input) {
+            send_text(&p.host, &input);
+            pump(120);
+        }
+    };
+    for element in ["t", "f"] {
+        let pinyin = page.typed(element, |p| {
+            send(p, compose("n"));
+            send(p, compose("ni"));
+            send(p, commit("\u{4f60}"));
+        });
+        assert_eq!(pinyin, "\u{4f60}", "the composition is replaced");
+        let korean = page.typed(element, |p| {
+            send(p, compose("\u{d55c}"));
+            send(p, commit("\u{d55c}"));
+            send(p, compose("\u{ae00}"));
+            send(p, Finish);
+            send(p, Cancel);
+        });
+        assert_eq!(korean, "\u{d55c}\u{ae00}", "Finish keeps the text");
+        let cancelled = page.typed(element, |p| {
+            send(p, commit("a"));
+            send(p, compose("ni"));
+            send(p, Cancel);
+        });
+        assert_eq!(cancelled, "a", "Cancel leaves nothing");
+    }
+
+    // With nothing composing, a cancel would delete what is selected.
+    let select = "t.value='kept';t.focus();t.select()";
+    let value = |p: &Page| {
+        p.js("console.log('now '+t.value)");
+        let console = p.seen.console.lock().unwrap();
+        let line = console.iter().rev().find(|l| l.starts_with("now "));
+        line.expect("the value")[4..].to_owned()
+    };
+    for nothing_live in [Cancel, Finish, compose("")] {
+        page.js(select);
+        send(page, nothing_live);
+        assert_eq!(value(page), "kept", "the selection is left alone");
+    }
+    page.js(select);
+    send_text(&page.host, &compose(""));
+    pump(200);
+    assert_eq!(value(page), "", "what `Compositions` is there to prevent");
+
+    // The caret follows the composition.
+    let mut ends = Vec::new();
+    page.typed("t", |p| {
+        for text in ["mm", "mmmmmm"] {
+            *p.seen.caret.lock().unwrap() = None;
+            send(p, compose(text));
+            pump(400);
+            let caret = p.seen.caret.lock().unwrap().clone().expect("a caret");
+            assert!(caret.width > 0 && caret.height > 0, "{caret:?}");
+            ends.push(caret.x + caret.width);
+        }
+        send(p, Cancel);
+    });
+    assert!(ends[1] > ends[0], "the caret moved right: {ends:?}");
 }
 
 fn keys_behave(url: &str) {
@@ -262,6 +393,10 @@ fn keys_behave(url: &str) {
         p.insert("b");
     });
     assert_eq!(shift_enter, "a\nb", "Shift+Enter types a line break");
+    assert_eq!(
+        page.key_downs(),
+        pairs(&[("ShiftLeft", "Shift"), ("Enter", "Enter")])
+    );
 
     page.typed("f", |p| p.enter(false));
     assert!(
@@ -276,8 +411,8 @@ fn keys_behave(url: &str) {
     // Why a paste chord is held back: CEF pastes on the key-down by itself.
     // This is also the path an image paste takes.
     let by_cef = page.typed("t", |p| {
-        p.key(RawKeyDown, 0x56, 0, true, false);
-        p.key(KeyUp, 0x56, 0, true, false);
+        p.key(RawKeyDown, 0x56, "KeyV", 0, true, false);
+        p.key(KeyUp, 0x56, "KeyV", 0, true, false);
     });
     assert_eq!(by_cef, "CLIP", "CEF's own paste on Ctrl+V");
 
@@ -285,12 +420,80 @@ fn keys_behave(url: &str) {
     assert_eq!(chord(RawKeyDown, true, 0x56), Chord::Paste);
     let by_qr = page.typed("t", |p| {
         p.insert("CLIP");
-        p.key(KeyUp, 0x56, 0, true, false);
+        p.key(KeyUp, 0x56, "KeyV", 0, true, false);
     });
     assert_eq!(by_qr, "CLIP", "one paste");
 
+    pages_see_the_key_pressed(&page);
+    every_table_row_is_its_own_code(&page);
+    composed_text_reaches_the_page_once(&page);
+
     page.host.close_browser(1);
     pump_until("close", || *seen.closed.lock().unwrap());
+}
+
+fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+    of.iter()
+        .map(|(code, key)| (code.to_string(), key.to_string()))
+        .collect()
+}
+
+/// (DOM key, DOM keyCode, DOM code, shift, `event.key` in the page, value).
+/// The keyCode of each is what WebKitGTK gives for that key and layout.
+const TYPED: &[(&str, i32, &str, bool, &str, &str)] = &[
+    ("Enter", 13, "NumpadEnter", false, "Enter", "\n"),
+    ("a", 65, "KeyA", false, "a", "a"),
+    ("!", 49, "Digit1", true, "!", "!"),
+    ("4", 52, "Digit4", false, "4", "4"),
+    ("/", 191, "Slash", false, "/", "/"),
+    (" ", 32, "Space", false, " ", " "),
+    ("z", 90, "KeyY", false, "z", "z"),
+    // German AltGr. QR forwards no Alt for it: WebKitGTK reports it as
+    // AltGraph with altKey false.
+    ("@", 50, "KeyQ", false, "2", "@"),
+    ("\u{20ac}", 0, "KeyE", false, "\0", "\u{20ac}"),
+    // A `code` outside the table gives no native key; the key still works.
+    ("a", 65, "Unidentified", false, "a", "a"),
+];
+
+fn pages_see_the_key_pressed(page: &Page) {
+    for &(key, keycode, code, shift, seen_key, value) in TYPED {
+        let typed = page.typed("t", |p| p.stroke(key, keycode, code, shift));
+        assert_eq!(typed, value, "{code} enters its text once");
+        let seen_code = if code == "Unidentified" { "" } else { code };
+        assert_eq!(page.key_downs(), pairs(&[(seen_code, seen_key)]), "{code}");
+    }
+    // AltGr itself, held around the character it types.
+    let typed = page.typed("t", |p| {
+        use PaneKeyEventType::{KeyUp, RawKeyDown};
+        p.key(RawKeyDown, 0, "AltRight", 0, false, false);
+        p.stroke("@", 50, "KeyQ", false);
+        p.key(KeyUp, 0, "AltRight", 0, false, false);
+    });
+    assert_eq!(typed, "@", "AltGr+Q enters @ once");
+    let codes: Vec<String> = page.key_downs().into_iter().map(|(c, _)| c).collect();
+    assert_eq!(codes, ["AltRight", "KeyQ"]);
+}
+
+fn every_table_row_is_its_own_code(page: &Page) {
+    use PaneKeyEventType::{KeyUp, RawKeyDown};
+    page.typed("t", |p| {
+        for (code, _) in X11_KEYCODES {
+            p.key(RawKeyDown, 0, code, 0, false, false);
+            p.key(KeyUp, 0, code, 0, false, false);
+        }
+    });
+    let seen: Vec<String> = page.key_downs().into_iter().map(|(c, _)| c).collect();
+    // Chromium's own names for the two Super keys.
+    let expected: Vec<&str> = X11_KEYCODES
+        .iter()
+        .map(|(code, _)| match *code {
+            "OSLeft" => "MetaLeft",
+            "OSRight" => "MetaRight",
+            other => other,
+        })
+        .collect();
+    assert_eq!(seen, expected);
 }
 
 fn closed_during_creation_leaves_no_browser(url: &str) {

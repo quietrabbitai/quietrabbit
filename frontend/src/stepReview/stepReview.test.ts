@@ -307,6 +307,56 @@ assert.equal(errorKeyOf('anything else'), 'step_review_unavailable')
   }
 }
 
+// -- items.id=952: the host hands the modal one payload per review ------------------
+{
+  const dir = path.dirname(fileURLToPath(import.meta.url))
+  const host = fs.readFileSync(path.join(dir, 'StepReviewHost.tsx'), 'utf8')
+  assert.match(host, /const payload = useMemo\(/)
+  assert.ok(host.includes('payload={payload}'))
+  assert.equal(host.includes('payload={modalPayload('), false)
+}
+
+// -- items.id=952: what is on screen stays there; others wait in showable order --------
+{
+  const A = 'run-a'
+  const B = 'run-b'
+  const C = 'run-c'
+  const ready = (runId: string, id = `rv-${runId}`): HostEvent => ({
+    type: 'pulled',
+    runId,
+    review: review(id, 'ready', runId),
+  })
+  const waiting = (runId: string): HostEvent => ({ type: 'pulled', runId, review: review('old', 'needs_resume', runId) })
+  const on = (state: HostState) => shown(state)?.runId
+  // A was seen first but is resuming; B is showable first and stays when A comes back.
+  const bShown = run([waiting(A), ready(B)]).state
+  assert.equal(on(bShown), B)
+  const both = run([ready(A), ready(C)], bShown).state
+  assert.equal(on(both), B, 'an earlier run whose review comes back does not take over')
+  assert.deepEqual(both.queue, [B, A, C], 'in the order they became showable')
+  // B's error notice keeps the screen, and so does its retry.
+  const failed = run([{ type: 'answer', runId: B, decisions: [] }, { type: 'send_failed', runId: B, message: 'x' }], both).state
+  assert.equal(shown(failed)?.kind, 'error')
+  assert.equal(on(failed), B)
+  assert.equal(on(run([{ type: 'retry_send', runId: B }], failed).state), B)
+  // Finished, dismissed, or ended elsewhere: the next one is shown, none waits for ever.
+  assert.equal(on(run([{ type: 'dismiss', runId: B }], failed).state), A)
+  for (const end of [
+    { type: 'run_status', runId: B, status: 'cancelled' },
+    { type: 'pulled', runId: B, review: null },
+  ] as HostEvent[]) {
+    const next = run([end], both).state
+    assert.equal(on(next), A, end.type)
+    const last = run([{ type: 'run_status', runId: A, status: 'failed' }], next).state
+    assert.equal(on(last), C)
+    assert.equal(shown(run([{ type: 'pulled', runId: C, review: null }], last).state), null)
+  }
+  // A shown review that goes back to being asked again leaves its place.
+  const reasked = run([waiting(B)], both).state
+  assert.equal(on(reasked), A)
+  assert.deepEqual(run([ready(B)], reasked).state.queue, [A, C, B])
+}
+
 console.log('stepReview.test.ts: all assertions passed')
 
 // -- OUT-1 (handoff 4 task 10): the review names its provider when it is known -------

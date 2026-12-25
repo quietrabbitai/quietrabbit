@@ -1,5 +1,45 @@
 {
   "auth": {
+    "createAccount": {
+      "heading": "Create your account",
+      "intro": "Your password is the key to your data. Quiet Rabbit can't reset it or recover it.",
+      "confirmLabel": "Type the password again",
+      "submit": "Create account",
+      "submitting": "Creating your account…",
+      "failed": "Couldn't create your account: {{message}}",
+      "noAccount": "There is no account on this computer yet. Create one.",
+      "checkFailed": "Quiet Rabbit couldn't check whether an account exists: {{message}}",
+      "tryAgain": "Try again",
+      "errors": {
+        "exists": "An account already exists on this computer. Sign in instead.",
+        "nameEmpty": "Enter a display name.",
+        "passwordEmpty": "Enter a password.",
+        "tooShort": "That password is too short. Use at least 15 characters; a phrase of a few words works well.",
+        "blocked": "That password is on a list of passwords that are too common or have appeared in data breaches. Choose a different one; a phrase of a few words works well.",
+        "mismatch": "The two passwords don't match. Type them again."
+      }
+    },
+    "phraseReminder": {
+      "text": "You don't have a recovery phrase. If you forget your password, your data is lost.",
+      "makeOne": "Make one now",
+      "unchecked": "Quiet Rabbit couldn't check your recovery phrase. It will check again next time you sign in."
+    },
+    "phraseGate": {
+      "checking": "Checking your recovery phrase…",
+      "checkFailed": "Couldn't check your recovery phrase: {{message}}",
+      "tryAgain": "Try again",
+      "signOut": "Sign out",
+      "heading": "Your recovery phrase",
+      "intro": "Write these 24 words down in order and keep them somewhere safe and offline. They are the only way back in if you forget your password.",
+      "warning": "Anyone who has these words can unlock your data. After you confirm them, Quiet Rabbit can't show them again. There is no copy button on purpose.",
+      "confirm": "Confirm",
+      "wrongWords": "Those words don't match. Check the word numbers and try again.",
+      "shownAgain": "That didn't match three times. Here are the words again. Check what you wrote down.",
+      "newHeading": "Make a recovery phrase",
+      "newIntro": "You haven't confirmed a recovery phrase for this account. Without one, a forgotten password means your data is lost. You'll see 24 new words and re-enter a few of them. Then your data is locked under a new key and you sign in again with the same password. Any words you wrote down before will stop working.",
+      "skipNote": "You can open Quiet Rabbit now and make the phrase next time you sign in.",
+      "skip": "Open without a phrase for now"
+    },
     "checkingSession": "Checking for an existing session…",
     "displayNameLabel": "Display name",
     "passwordLabel": "Password",
@@ -145,6 +185,7 @@
       "keyEpochChanged": "Your account was changed from another window or session. Sign in again to continue.",
       "generic": "You were signed out. Sign in again to continue.",
       "passwordChanged": "Your password was changed. Sign in with your new password.",
+      "recoveryPhraseSet": "Your recovery phrase is set. Sign in again to continue.",
       "recoveryPhraseChanged": "Your recovery phrase was changed. Sign in again with your password.",
       "changeUnfinished": "Your change did not finish. Sign in to finish it: use your new password, or your current password if you were creating a new recovery phrase."
     },
@@ -373,8 +414,16 @@
       "chatPlaceholder": "Chat -- not yet wired for this screen.",
       "cloudChatUnavailable": "Choose a Persona to start chatting."
     },
+    "firstPersona": {
+      "title": "Create your first space",
+      "body": "Your chats and documents are kept in a Persona. Create one called Personal to get started.",
+      "create": "Create Personal",
+      "creating": "Creating...",
+      "error": "Couldn't create it: {{message}}"
+    },
     "chat": {
       "emptyTranscript": "No messages yet.",
+      "firstUseLine": "You're in your {{name}} space.",
       "loadError": "Could not load messages: {{message}}",
       "sendError": "Could not send: {{message}}",
       "inputLabel": "Message",
@@ -387,6 +436,14 @@
       "contentTimeout": "This is taking longer than expected. Still working -- the reply will appear here as soon as it's ready.",
       "replyDidNotFinish": "That reply didn't finish.",
       "replyStopped": "This reply was stopped.",
+      "replyStoppedPartway": "This reply was stopped. It shows what was written up to then.",
+      "stop": "Stop",
+      "stopLabel": "Stop writing the reply",
+      "stopError": "The reply couldn't be stopped: {{message}}",
+      "replyWriting": "Writing a reply.",
+      "replyReady": "Reply ready.",
+      "replyStoppedNews": "Reply stopped.",
+      "replyFailedNews": "The reply didn't finish.",
       "replyIncomplete": "This reply didn't finish. It shows what was ready when it stopped.",
       "finalFailure": {
         "tryAgain": "Try again",
@@ -496,6 +553,7 @@
         "addLabel": "Add a fact",
         "addChoose": "Choose what to add",
         "addValueLabel": "Value to add",
+        "levelUnsaved": "The privacy level of {{name}} couldn't be saved, so it is still {{level}}.",
         "dismiss": "OK",
         "factsHeading": "What is recorded",
         "noFacts": "Nothing recorded about this device yet.",
@@ -537,7 +595,6 @@
           "unknownField": "That kind of information can't be saved.",
           "invalidValue": "That value can't be saved. Check its length and that it is on one line.",
           "runsRunning": "A Tech Support chat is still going, so nothing was deleted. Wait a moment and try again.",
-          "runsRunningLevel": "A Tech Support chat is still going, so the setting was not changed. Wait a moment and try again.",
           "unavailable": "Devices can't be shown right now.",
           "other": "Something went wrong ({{message}}). Try again."
         }
@@ -554,8 +611,7 @@
       "itemLabel": "{{type}} -- {{date}}",
       "detailLoadError": "Could not load this output: {{message}}",
       "viewButton": "View",
-      "copyButton": "Copy to clipboard",
-      "copySuccess": "Copied to clipboard.",
+      "copyButton": "Copy document",
       "importButton": "Import new version",
       "importPending": "Importing…",
       "importSuccess": "Imported as a new version.",
@@ -590,7 +646,7 @@
     "shared": {
       "button": "What QR shared",
       "title": "What QR shared from {{persona}}",
-      "purpose": "What left this computer, what was kept back, and the choices you made. Only summaries are shown, never the content itself.",
+      "purpose": "What left this computer, what was kept back, and the choices you made. Only summaries are shown, never the content itself, apart from the web searches you approved.",
       "loading": "Loading…",
       "loadError": "Could not load this view: {{message}}",
       "itemsError": "Could not load the details of this group.",
@@ -614,6 +670,7 @@
       "hideDetails": "Hide details",
       "showBackground": "Show background checks ({{count}})",
       "hideBackground": "Hide background checks",
+      "detailSearch": "Search:",
       "detailWhen": "When",
       "detailWhat": "What happened",
       "detailRecorded": "Recorded",
@@ -707,8 +764,39 @@
         "choiceSensitiveOverride": "You chose to send something that was marked sensitive.",
         "choiceGenerated": "{{provider}} wrote a draft after you approved it.",
         "choiceChecked": "{{provider}} checked a draft after you approved it.",
-        "choiceOutputChecked": "A finished draft was checked for private details before it was shown."
+        "choiceOutputChecked": "A finished draft was checked for private details before it was shown.",
+        "sentWebSearch": "You opened a web search in DuckDuckGo.",
+        "sentWebSearchPrivate": "You opened a web search in DuckDuckGo that included private details.",
+        "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent."
       }
+    },
+    "webSearch": {
+      "title": "Search the web?",
+      "plain": "Quiet Rabbit can open this search in DuckDuckGo in your browser. Nothing has been sent yet.",
+      "sensitive": "This search may include private details. Choose which one to send, or edit it.",
+      "labelCleaned": "Without private details",
+      "labelAsWritten": "As written",
+      "search": "Search",
+      "edit": "Edit",
+      "cancel": "Cancel",
+      "searchCleaned": "Search without private details",
+      "searchAsWritten": "Search as written",
+      "check": "Check this search",
+      "copy": "Copy search",
+      "history": "Your browser will keep this search in its history, like any search you type yourself.",
+      "editedPrivate": "Your changes include private details. Choose which one to send, or edit again.",
+      "opened": "Search opened in your browser. If nothing opened, copy the search and paste it into your browser.",
+      "pasteHint": "For help with what you find, paste it into this chat.",
+      "copied": "Copied.",
+      "cancelled": "Search cancelled. Nothing was sent.",
+      "openFailed": "Your browser could not be opened. Copy the search and paste it into your browser.",
+      "localOnly": "Web search is off because this chat is set to stay on this device.",
+      "checkNotReady": "Web search is not available until the privacy check is ready. Nothing was sent.",
+      "checkFailed": "Quiet Rabbit could not check this search for private details, so it was not sent.",
+      "errorNotWaiting": "This search is no longer waiting. Nothing was sent. Ask again to search.",
+      "errorRecordFailed": "Quiet Rabbit could not record this search, so it was not sent.",
+      "errorTooLong": "This search is too long. Shorten it to 500 characters or fewer.",
+      "errorEmpty": "Type something to search for."
     },
     "activeBoardPane": {
       "loadError": "Could not load the board: {{message}}",
@@ -785,6 +873,14 @@
       "popupCloseButton": "Close popup",
       "contentHeadReclaimTitle": "Click to collapse Cloud Chat and bring QR chat forward"
     }
+  },
+  "copyReview": {
+    "focusContext": "This came up while copying text from your Library.",
+    "ready": "The privacy check is done.",
+    "copyNow": "Copy now",
+    "removed": "Details you always keep private were replaced with [removed].",
+    "nothingLeft": "Nothing was copied. Everything in this text is kept private.",
+    "noText": "This document has no text content to copy -- open it to view the original file."
   },
   "privacyGuardianModal": {
     "headerTitle": "PRIVACY GUARDIAN",
@@ -900,7 +996,11 @@
       "no_document_type": "This assistant does not write documents.",
       "invalid_output_id": "That document is not part of this chat.",
       "one_time_chat": "This is a one-time session, so the label was not saved.",
-      "document_unavailable": "Couldn't save the document label. Try again in a moment."
+      "document_unavailable": "Couldn't save the document label. Try again in a moment.",
+      "source_not_found": "That document is not in your Library.",
+      "too_many_sources": "Choose up to five documents.",
+      "source_no_text": "Quiet Rabbit can't read any text in that document.",
+      "document_started": "This chat already has a document. Start a new chat to choose other sources."
     },
     "raise_error": {
       "persona_not_found": "This persona is not available.",

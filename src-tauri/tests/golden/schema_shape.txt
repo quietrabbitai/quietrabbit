@@ -162,6 +162,10 @@ TABLE migration_lock
   id INTEGER notnull=0 pk=1 default=None
   locked_at TEXT notnull=0 pk=0 default=None
   locked_by TEXT notnull=0 pk=0 default=None
+TABLE model_speed
+  model TEXT notnull=1 pk=1 default=None
+  samples_json TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE persona_import_aliases
   source_persona_id TEXT notnull=0 pk=1 default=None
   persona_id TEXT notnull=1 pk=0 default=None
@@ -252,10 +256,21 @@ TABLE provider_usage_ledger
   outcome TEXT notnull=1 pk=0 default=Some("'ok'")
   usage_source TEXT notnull=1 pk=0 default=Some("'reported'")
   reserved_micros INTEGER notnull=0 pk=0 default=None
+TABLE recovery_confirmations
+  recovery_public_key_hex TEXT notnull=0 pk=1 default=None
+  confirmed_at TEXT notnull=1 pk=0 default=None
 TABLE schema_version
   version INTEGER notnull=0 pk=1 default=None
   applied_at TEXT notnull=1 pk=0 default=None
   description TEXT notnull=1 pk=0 default=None
+TABLE user_local_models
+  name TEXT notnull=1 pk=1 default=None
+  pin TEXT notnull=1 pk=0 default=None
+  size_bytes INTEGER notnull=1 pk=0 default=None
+  licence_sha256 TEXT notnull=0 pk=0 default=None
+  context_length INTEGER notnull=0 pk=0 default=None
+  think_enabled INTEGER notnull=1 pk=0 default=Some("0")
+  added_at TEXT notnull=1 pk=0 default=None
 TABLE user_provider_preference
   id TEXT notnull=0 pk=1 default=None
   user_id TEXT notnull=1 pk=0 default=None
@@ -676,6 +691,7 @@ TABLE disclosure_log
   abstraction_tier INTEGER notnull=0 pk=0 default=None
   category TEXT notnull=0 pk=0 default=None
   fact_key TEXT notnull=0 pk=0 default=None
+  search_query TEXT notnull=0 pk=0 default=None
 TABLE document_forks
   id TEXT notnull=1 pk=1 default=None
   title TEXT notnull=1 pk=0 default=None
@@ -686,6 +702,14 @@ TABLE document_forks
   created_at TEXT notnull=1 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
   extra_metadata TEXT notnull=1 pk=0 default=Some("'{}'")
+TABLE document_type_preferences
+  focus_id TEXT notnull=1 pk=1 default=None
+  document_type TEXT notnull=1 pk=2 default=None
+  launch_mode TEXT notnull=0 pk=0 default=None
+  strategy TEXT notnull=0 pk=0 default=None
+  origin TEXT notnull=1 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE entities
   id TEXT notnull=0 pk=1 default=None
   entity_type TEXT notnull=1 pk=0 default=None
@@ -803,6 +827,7 @@ TABLE voice_profiles
   updated_at TEXT notnull=1 pk=0 default=None
   extra_metadata TEXT notnull=1 pk=0 default=Some("'{}'")
   modification_state TEXT notnull=1 pk=0 default=Some("'user_created'")
+  document_type TEXT notnull=0 pk=0 default=None
 === plan_state ===
 TABLE handoff_tokens
   id TEXT notnull=0 pk=1 default=None

@@ -161,22 +161,6 @@
   background: var(--surface);
 }
 
-/* items.id=416: native-copy Gate3 review UX (scanning/passed/blocked/
-   needs-review/failed) -- same treatment as send-error. */
-.chat-pane__copy-review-notice {
-  font-size: 14px;
-  color: var(--text-muted);
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.chat-pane__copy-review-notice--blocked,
-.chat-pane__copy-review-notice--failed {
-  border-color: var(--danger);
-}
-
 /* items.id=501 slice 2: "Copy last response" -- an outlined secondary
  * button on its own row under the input, existing tokens only. Sits inside
  * the compact floor's bordered card too (the card has no top divider for
@@ -316,4 +300,7 @@
   background: var(--surface);
   color: var(--text);
   font: inherit;
+  /* items.id=939: a multi-line box that grows with its text (rows). */
+  resize: none;
+  line-height: 1.4;
 }

@@ -42,7 +42,7 @@ use specta::Type;
 /// longer uses this placeholder -- four of the original five remain unbuilt.
 ///
 /// UPDATE (items.id=229, 2026-08-09): auth::get_recovery_key_display also
-/// stopped using this placeholder (commands::auth::RecoveryKeyDisplay) --
+/// stopped using this placeholder (it returns a real type) --
 /// it was never one of the original five (it started using this type later,
 /// in commit dddc086/items.id=205, after this doc comment was written), so
 /// its removal doesn't change the "four of five" count above.
@@ -94,3 +94,4 @@ pub mod shared_log_deck;
 pub mod step_review;
 pub mod system;
 pub mod turn_marker;
+pub mod web_search;

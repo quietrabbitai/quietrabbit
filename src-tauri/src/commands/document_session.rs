@@ -14,6 +14,16 @@
 //       restricted_ceiling), until the one-document raise of unit D applies.
 //       Returns the stored state.
 //
+// items.id=906: the LIBRARY SOURCES of a chat's document (no screen, items.id=912).
+//
+//   set_document_sources(persona_id, context_key, focus_id, output_ids)
+//       the documents the opening step takes as sources (conductor::library_sources):
+//       at most five, each checked there; one bad id refuses the whole call. An empty
+//       list removes the selection, not the sensitivity level it reached. Refused once
+//       the chat has a brief or a draft, which would never read a late selection.
+//   get_document_sources(persona_id, context_key, focus_id)
+//       the chosen ids with their title, and whether each is still usable.
+//
 // WHAT THIS NEVER DOES: raise a ceiling, approve a hosted or metered step, or edit
 // focus_settings. A flag only labels and tightens. A source scan pins that this module
 // never names the spend gate, a provider, a plan or the raise.
@@ -29,7 +39,8 @@
 // ERROR CODES (ERROR_CODES, each with a placeholder key document.error.<code> in the
 // frontend's en.json; wording is Chat-BRAND's): persona_not_found, invalid_focus_id,
 // invalid_context_key, no_document_type, invalid_output_id, one_time_chat,
-// document_unavailable.
+// document_unavailable, source_not_found, too_many_sources, source_no_text,
+// document_started.
 
 use serde::Serialize;
 use specta::Type;
@@ -38,15 +49,17 @@ use tauri::State;
 use crate::auth::registry::KeyRegistry;
 use crate::commands::persona::session_user_and_key;
 use crate::conductor::launch_config::{self, SLOT_DOCUMENT_TYPE};
+use crate::conductor::library_sources::{self, Refusal, MAX_SOURCES};
 use crate::conductor::model_block::document_type::registry;
 use crate::persistence::document_session_store::{
     self, DocumentPrivacyFlag, DocumentSession, DocumentSessionError,
 };
+use crate::persistence::pass_artifact_store::{self, ArtifactKind, PassArtifactError};
 use crate::persistence::session_store::LatchError;
 use crate::persistence::{launch_answer_store, output_store, session_store};
 
 /// Every error string this module returns.
-pub const ERROR_CODES: [&str; 7] = [
+pub const ERROR_CODES: [&str; 11] = [
     "persona_not_found",
     "invalid_focus_id",
     "invalid_context_key",
@@ -54,6 +67,10 @@ pub const ERROR_CODES: [&str; 7] = [
     "invalid_output_id",
     "one_time_chat",
     "document_unavailable",
+    "source_not_found",
+    "too_many_sources",
+    "source_no_text",
+    "document_started",
 ];
 
 /// The chat's document state, as stored.
@@ -200,6 +217,181 @@ pub(crate) async fn set_document_privacy_flag_for_session(
     .await
     .map_err(store_error)?;
     Ok(view(&session))
+}
+
+/// One chosen source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct DocumentSourceView {
+    pub output_id: String,
+    /// None when the document is no longer usable.
+    pub title: Option<String>,
+    pub available: bool,
+}
+
+/// The chat's sources, as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct DocumentSourcesView {
+    pub focus_id: String,
+    pub sources: Vec<DocumentSourceView>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_document_sources(
+    persona_id: String,
+    context_key: String,
+    focus_id: String,
+    output_ids: Vec<String>,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<DocumentSourcesView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    set_document_sources_for_session(
+        &pool,
+        &user_id,
+        &key_hex,
+        &persona_id,
+        &context_key,
+        &focus_id,
+        output_ids,
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_document_sources(
+    persona_id: String,
+    context_key: String,
+    focus_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<DocumentSourcesView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    get_document_sources_for_session(
+        &pool,
+        &user_id,
+        &key_hex,
+        &persona_id,
+        &context_key,
+        &focus_id,
+    )
+    .await
+}
+
+fn record_error(e: PassArtifactError) -> String {
+    match e {
+        PassArtifactError::Latch(LatchError::Suppressed) => "one_time_chat".to_owned(),
+        other => unavailable("source record", other),
+    }
+}
+
+pub(crate) async fn set_document_sources_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    context_key: &str,
+    focus_id: &str,
+    output_ids: Vec<String>,
+) -> Result<DocumentSourcesView, String> {
+    require_persona(pool, user_id, persona_id).await?;
+    require_focus_id(focus_id)?;
+    session_store::validate_context_key(context_key)
+        .map_err(|_| "invalid_context_key".to_owned())?;
+    // Only a Focus that writes documents has sources (the rule of the flag command).
+    let reg = registry().map_err(|e| unavailable("document types", e))?;
+    launch_config::read_validated(pool, focus_id, reg)
+        .await
+        .map_err(|e| unavailable("launch config", e))?
+        .as_ref()
+        .and_then(|c| c.question_for_slot(SLOT_DOCUMENT_TYPE))
+        .ok_or_else(|| "no_document_type".to_owned())?;
+    let mut ids: Vec<String> = Vec::new();
+    for id in output_ids {
+        if id.is_empty() || id.len() > 128 {
+            return Err("source_not_found".to_owned());
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() > MAX_SOURCES {
+        return Err("too_many_sources".to_owned());
+    }
+    let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
+        .await
+        .map_err(|e| unavailable("open outputs.db", e))?;
+    for kind in [ArtifactKind::ContentBrief, ArtifactKind::WorkingDraft] {
+        let found = pass_artifact_store::get_artifact(&mut conn, context_key, focus_id, kind)
+            .await
+            .map_err(record_error)?;
+        if found.is_some() {
+            return Err("document_started".to_owned());
+        }
+    }
+    let mut severity = 0;
+    for id in &ids {
+        let resolved = library_sources::resolve_source(pool, user_id, persona_id, key_hex, id)
+            .await
+            .map_err(|e| unavailable("read a source", e))?;
+        match resolved {
+            Ok(doc) => severity = doc.severity.max(severity),
+            Err(Refusal::NotFound) => return Err("source_not_found".to_owned()),
+            Err(Refusal::NoText) => return Err("source_no_text".to_owned()),
+        }
+    }
+    library_sources::store(&mut conn, context_key, focus_id, ids, severity)
+        .await
+        .map_err(record_error)?;
+    drop(conn);
+    get_document_sources_for_session(pool, user_id, key_hex, persona_id, context_key, focus_id)
+        .await
+}
+
+pub(crate) async fn get_document_sources_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    context_key: &str,
+    focus_id: &str,
+) -> Result<DocumentSourcesView, String> {
+    require_persona(pool, user_id, persona_id).await?;
+    require_focus_id(focus_id)?;
+    session_store::validate_context_key(context_key)
+        .map_err(|_| "invalid_context_key".to_owned())?;
+    let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
+        .await
+        .map_err(|e| unavailable("open outputs.db", e))?;
+    let record = library_sources::load(&mut conn, context_key, focus_id)
+        .await
+        .map_err(record_error)?;
+    drop(conn);
+    let mut sources = Vec::new();
+    for id in record.map(|r| r.output_ids).unwrap_or_default() {
+        let doc = library_sources::resolve_source(pool, user_id, persona_id, key_hex, &id)
+            .await
+            .map_err(|e| unavailable("read a source", e))?
+            .ok();
+        sources.push(DocumentSourceView {
+            output_id: id,
+            available: doc.is_some(),
+            title: doc.map(|d| d.title),
+        });
+    }
+    Ok(DocumentSourcesView {
+        focus_id: focus_id.to_owned(),
+        sources,
+    })
 }
 
 #[cfg(test)]

@@ -109,6 +109,7 @@ fn ctx(
         focus_run_id: "canary-run".to_owned(),
         user_input: user_input.to_owned(),
         external_input: user_input.to_owned(),
+        user_messages: Vec::new(),
         persona_context: String::new(),
         focus_external_access: ExternalAccess::LocalOnly,
         effective_access: ExternalAccess::LocalOnly,
@@ -321,6 +322,7 @@ async fn no_canary_reaches_the_extraction_request() {
             &def.steps,
             &row_vars,
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .expect("seeding");
@@ -419,6 +421,7 @@ async fn without_a_bound_name_every_step_is_offered_to_extraction() {
             &def.steps,
             &row_vars,
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .expect("no bound name: no store, no chat needed");
@@ -450,6 +453,7 @@ async fn a_user_turn_cannot_pull_a_store_value_into_an_unnamed_step() {
             &def.steps,
             &row_vars,
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap();
@@ -549,6 +553,7 @@ async fn no_device_canary_reaches_the_extraction_request() {
             &def.steps,
             &row_vars,
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .expect("seeding");
@@ -669,7 +674,7 @@ async fn no_artifact_canary_reaches_the_extraction_request() {
         ]);
         let row_vars: Vec<Option<String>> =
             def.steps.iter().map(|s| s.output_var.clone()).collect();
-        let tokens = seed_pass(USER, PERSONA, KEY, Some(CHAT), FOCUS, &def.steps, &row_vars, &LaunchResolution::default())
+        let tokens = seed_pass(USER, PERSONA, KEY, Some(CHAT), FOCUS, &def.steps, &row_vars, &LaunchResolution::default(), &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap())
             .await
             .expect("seeding");
         for (name, canary) in [

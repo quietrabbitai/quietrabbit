@@ -18,13 +18,10 @@ Migration: personal_002.sql (complete, entities + entity_facts). D6-459 addition
 (source_registry, deduplication, modification_state, soft-delete tombstone) also
 complete -- see personal_002.sql. CORRECTED 2026-09-12 (items.id=477's
 schema-shape golden-snapshot test build surfaced this while iterating
-SCHEMA_FILES): the personal_*.sql sequence was NOT consolidated to 2 files --
-personal_005.sql through personal_008.sql are real, embedded in SCHEMA_FILES,
-and exercised (an existing migrations.rs test asserts personal.db applies all
-8 real versions on first open). The prior "consolidated from 7 planned files
-to 2, do not search for those files" note here was accurate as of 2026-08-01
-but has since gone stale as personal_005-008.sql were actually built. Current
-count: 8 files, personal_001.sql through personal_008.sql, all live.
+SCHEMA_FILES): the personal_*.sql sequence was NOT consolidated to 2 files.
+Every file is embedded in SCHEMA_FILES and applied on first open; the list
+there is the current count (migrations.rs tests pin it). items.id=633 folds
+them into one baseline.
 
 Key facts:
 - entities: self-referential (parent_entity_id — PENDING DROP, not yet scheduled),
@@ -50,6 +47,11 @@ Key facts:
 - parent_entity_id: DROP in a future migration (not yet scheduled). Confirm no
   Rust code references this column first. entity_relationships is the canonical
   relationship store.
+
+## Merging duplicates keeps a fact's settings (items.id=214)
+persistence/dedup_store.rs places every stored entity_facts column in FRESH_COLUMNS, JOINED_COLUMNS
+or AS_IS_COLUMNS; a test fails when a migration adds a column that is in none. A new setting goes in
+JOINED_COLUMNS with its rule in FactSettings::join, which takes the stricter side on every point.
 
 ## My Facts: browse, stop using, use again (items.id=959, decisions.id=968, 969)
 The Library's Facts button. Add and change are items.id=961; sharing choices are the next section.
@@ -92,7 +94,7 @@ The Library's Facts button. Add and change are items.id=961; sharing choices are
 - Provenance words: user_confirmed, ipc, extract_confirm = "You confirmed this"; corrected,
   conversation, extracted have their own; anything else (interview, synced_share) shows none.
   Production writers set ipc (commands/personal.rs) and extract_confirm (conductor/extract.rs);
-  dedup_store's merge insert omits source, so it gets the column default interview.
+  a dedup merge keeps the source of the row it copies or joins into.
 - extra_metadata TRAP: personal_store::create_entity_fact_with_policy_conn (and so
   create_entity_fact_with_provenance*) stores the JSON text `null`, not `{}`, when no metadata is
   passed (Option<Value>::unwrap_or_default is Value::Null). json_set and json_insert on it are
@@ -132,8 +134,9 @@ The Library's Facts button. Add and change are items.id=961; sharing choices are
     active rows only).
   - LIMIT: if the owner's database goes back to an earlier state, so a row the recipient has ended
     is active there again, the recipient skips it and keeps what it has, with no error.
-  - An in-place change under the same id (dedup_store::carry_user_fields_conn writes field_value;
-    resolve_candidate had no outside caller when checked) does not sync, active row or ended.
+  - An in-place change under the same id (dedup_store::carry_user_fields_conn writes field_value,
+    sensitivity and the abstraction tiers; resolve_candidate had no outside caller when checked)
+    does not sync, active row or ended. A merge that changes a provenance column writes a new row.
   - No IPC command creates a synced share today.
 
 ### UI copy rule

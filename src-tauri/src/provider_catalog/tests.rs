@@ -1483,7 +1483,7 @@ async fn the_baseline_catalog_agrees_with_the_migrated_database() {
         // before the first calibration read (2026-11-13). The baseline version
         // itself is unchanged (nothing has ever been signed and published).
         let mut tx = pool.begin().await.unwrap();
-        let out = apply_catalog(&mut tx, &d, NaiveDate::from_ymd_opt(2026, 11, 20).unwrap())
+        let out = apply_catalog(&mut tx, &d, NaiveDate::from_ymd_opt(2026, 12, 24).unwrap())
             .await
             .expect("baseline applies");
         tx.commit().await.unwrap();
@@ -2040,16 +2040,21 @@ fn a_catalog_with_capabilities_must_say_the_app_needs_the_table() {
 #[test]
 fn the_baseline_carries_the_seeded_capability_cells() {
     let d = parse_catalog(BASELINE_CATALOG_JSON.as_bytes()).unwrap();
-    assert_eq!(d.capabilities.len(), 21);
+    assert_eq!(d.capabilities.len(), 23);
     assert!(d
         .capabilities
         .iter()
         .all(|c| c.subject == crate::conductor::model_capability::CapabilitySubject::Local));
-    // items.id=899: every cell is Jason's read, from the calibration run.
-    assert!(d
-        .capabilities
-        .iter()
-        .all(|c| c.provenance == crate::conductor::model_capability::Provenance::JasonRead));
+    // items.id=899: every cell is Jason's read, from the calibration run, but
+    // items.id=906's two for the brief step, which are the harness's.
+    for c in &d.capabilities {
+        let expected = if c.task_type.as_str() == "structured_output" {
+            crate::conductor::model_capability::Provenance::HarnessLocal
+        } else {
+            crate::conductor::model_capability::Provenance::JasonRead
+        };
+        assert_eq!(c.provenance, expected, "{c:?}");
+    }
     let bar = |model: &str, task: &str, profile: Option<&str>| {
         d.capabilities
             .iter()
@@ -2081,6 +2086,16 @@ fn the_baseline_carries_the_seeded_capability_cells() {
     assert_eq!(bar("llama3.2:3b", "quick_response", None), Some("standard"));
     assert_eq!(bar("llama3.1:8b", "quick_response", None), Some("basic"));
     assert_eq!(bar("qwen2.5:7b", "quick_response", None), Some("basic"));
+    // items.id=906.
+    assert_eq!(
+        bar("llama3.2:3b", "structured_output", None),
+        Some("below_basic")
+    );
+    assert_eq!(
+        bar("llama3.1:8b", "structured_output", None),
+        Some("standard")
+    );
+    assert_eq!(bar("qwen2.5:7b", "structured_output", None), None);
 }
 
 // ---------------------------------------------------------------------------

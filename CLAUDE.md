@@ -116,8 +116,15 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [cloud-chat-pane-input](.claude/rules/cloud-chat-pane-input.md) — Cloud Chat pane: paste, key strokes, input order, open failure and GPU failure, popup resync
 - [cloud-chat-pane-privacy](.claude/rules/cloud-chat-pane-privacy.md) — Cloud Chat pane: gated caches, host-only logs, origin clearing, console and Chromium log, topics and WebRTC
 - [group-sync](.claude/rules/group-sync.md) — Group sync: signed documents and manifests, versions, owner changes, removal point, limits
+- [copy-review](.claude/rules/copy-review.md) — Copying chat and Library text: shared review code, slow reviews, kept-private removal, what is not reviewed
 - [transcript-selection](.claude/rules/transcript-selection.md) — Transcript text and the Linux PRIMARY selection: release command, ownership check, limits
+- [web-search](.claude/rules/web-search.md) — Web search card: detection model and cancellation, private-detail check, approval, address, disclosure row
 - [nightly-quality](.claude/rules/nightly-quality.md) — Nightly quality pass: run conditions, limits, local judge, stored scores, no routing
+- [instruction-pieces](.claude/rules/instruction-pieces.md) — Instruction pieces of a local chat: the pick, paste rule, shipped texts, record, measurement
+- [library-models](.claude/rules/library-models.md) — User-added library models: name parser, per-user pins and model speed (keys_008)
+- [persona-share](.claude/rules/persona-share.md) — Persona shares: synced against view-only, the share folder, pause and resume, what is still open
+- [local-reply-stream](.claude/rules/local-reply-stream.md) — Local chat replies shown as written: eligibility, events, Stop, the row, times
+- [high-risk-details](.claude/rules/high-risk-details.md) — Check for card, ID, bank and secret details: rules, routes, pass marks (no caller yet)
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

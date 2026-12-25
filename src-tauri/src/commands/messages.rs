@@ -24,13 +24,14 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::auth::registry::{key_hex, KeyRegistry};
 use crate::commands::execution::{self, SubmitFocusRunRequest};
 use crate::commands::turn_marker;
 use crate::conductor::concurrency::ConductorScheduler;
 use crate::conductor::lifecycle::{FocusRun, LifecycleError, RunResult};
+use crate::conductor::web_search;
 use crate::persistence::{chat_binding_store, chat_store, message_store, output_store};
 
 // ---------------------------------------------------------------------------
@@ -226,7 +227,7 @@ fn derive_chat_title(content: &str) -> Option<String> {
 ///
 /// items.id=883: this is the LOCAL form (model turns included). An external step and the
 /// cb-15 starter receive build_user_turns_prompt instead.
-fn build_conversation_prompt(history: &[message_store::MessageRecord]) -> String {
+pub(crate) fn build_conversation_prompt(history: &[message_store::MessageRecord]) -> String {
     fold_window(history, true)
 }
 
@@ -237,8 +238,20 @@ fn build_conversation_prompt(history: &[message_store::MessageRecord]) -> String
 /// local run, so it must not reach an external destination. The user's own turns are
 /// kept verbatim. Both forms come from ONE fold (fold_window), so this text is a strict
 /// subset of the local one by construction, and a test pins it.
-fn build_user_turns_prompt(history: &[message_store::MessageRecord]) -> String {
+pub(crate) fn build_user_turns_prompt(history: &[message_store::MessageRecord]) -> String {
     fold_window(history, false)
+}
+
+/// items.id=906: the user's messages of the same window, one string each, verbatim and
+/// without a label: what a first draft reads beside its brief. Taken from the rows, not
+/// from a fold, so a message holding `User: ` or `Assistant: ` lines is left whole.
+pub(crate) fn build_user_messages(history: &[message_store::MessageRecord]) -> Vec<String> {
+    let start = history.len().saturating_sub(HISTORY_WINDOW);
+    history[start..]
+        .iter()
+        .filter(|m| m.sender == "user" && !m.is_error && !m.content.is_empty())
+        .map(|m| m.content.clone())
+        .collect()
 }
 
 /// The one fold behind both forms. `with_assistant` false drops every row that is not
@@ -453,6 +466,10 @@ pub(crate) async fn finalize_chat_reply(
         }
     }
 
+    // items.id=1080 (decisions.id=883): words the chat already holds were
+    // shown. A later failure never replaces them with its own text.
+    let holds_reply = !msg.content.is_empty() && !msg.is_error;
+
     let mut is_real_reply = false;
     let content: Option<String> = if kept_partial || stopped {
         // A stopped reply with no text still files its chat in History, so the
@@ -475,6 +492,16 @@ pub(crate) async fn finalize_chat_reply(
                 } else if let Some(draft) = draft_content_from_result(result) {
                     is_real_reply = true;
                     Some(draft.to_owned())
+                } else if holds_reply {
+                    log::warn!(
+                        "finalize_chat_reply: run {run_id} did not finish after its reply; \
+                         the reply is kept"
+                    );
+                    if let Err(e) = result {
+                        log::warn!("finalize_chat_reply: run {run_id} failed: {e}");
+                    }
+                    is_real_reply = true;
+                    None
                 } else if let Some(failure) = failure_message_from_result(result) {
                     Some(failure.to_owned())
                 } else if let Err(e) = result {
@@ -630,6 +657,12 @@ pub async fn send_message(
     plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
     mut request: SendMessageRequest,
 ) -> Result<Vec<MessageInfo>, String> {
+    // items.id=1080: when the message arrived, for the time to its first words.
+    let sent_at = std::time::Instant::now();
+    let chat_streams = app_handle
+        .state::<crate::chat_stream::ChatStreamRegistry>()
+        .inner()
+        .clone();
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
         .await?
@@ -645,6 +678,15 @@ pub async fn send_message(
         focus_id,
         confirmed_cross_persona_fact_ids,
     } = request;
+
+    // items.id=939: a new message cancels any web search detection, so it never
+    // delays this reply, and takes down this chat's card.
+    let search_owner = web_search::approval::Owner {
+        user_id: user_id.clone(),
+        persona_id: persona_id.clone(),
+        context_key: context_key.clone(),
+    };
+    let search_epoch = web_search::approval::store().new_message(&search_owner);
 
     // items.id=778 (decisions.id=896): the reply's writer lease, taken before
     // the user's turn is saved, so a key rotation either waits for the whole
@@ -726,6 +768,20 @@ pub async fn send_message(
         .map_err(|e| e.to_string())?;
     let user_input = build_conversation_prompt(&history);
     let external_input = build_user_turns_prompt(&history);
+    let user_messages = build_user_messages(&history);
+
+    // items.id=939: what detection will read after the reply, the user's own turns
+    // only. None on a crisis-flagged turn (decisions.id=1007 addendum (d)) and
+    // outside the QR chat.
+    let detection = (!crisis_detected && focus_id == web_search::detect::FOCUS_ID).then(|| {
+        web_search::detect::DetectionRequest {
+            epoch: search_epoch,
+            owner: search_owner,
+            user_turns: recent_user_turns(&history),
+            key_hex: key_hex_str.clone(),
+            pool: pool.inner().clone(),
+        }
+    });
 
     // 3. Start the real Focus run (LOAD + AUTHORIZE synchronously, same as
     // submit_focus_run), keeping ownership of `run` so step 5 can await its
@@ -777,6 +833,16 @@ pub async fn send_message(
     // items.id=387: the raw turn, for the hand-off return writer alone (never
     // persisted or logged; see conductor::handoff_writer).
     run.set_current_turn(content);
+    run.set_user_messages(user_messages);
+    // items.id=1080: the reply may be shown as it is written and stopped. The
+    // run keeps the stream only if its step qualifies (lifecycle).
+    run.chat_stream = run
+        .lease
+        .as_ref()
+        .zip(run.focus_run_id.as_ref())
+        .map(|(lease, run_id)| {
+            chat_streams.register_local_reply(&user_id, run_id, lease.stop_token(), sent_at)
+        });
 
     // 4-6. Reserve the placeholder, finish the run in the background, return
     // the transcript.
@@ -787,8 +853,32 @@ pub async fn send_message(
         &key_hex_str,
         &context_key,
         &message_store::MessageProvenance::default(),
+        detection,
     )
     .await
+}
+
+/// The user's newest turns, oldest first, as detection reads them (items.id=939):
+/// never a reply, an error or an empty row. A crisis-flagged turn is left out too
+/// (decisions.id=1007 addendum 3), checked again here because nothing is stored. No
+/// older turn takes its place: fewer turns are read.
+pub(crate) fn recent_user_turns(history: &[message_store::MessageRecord]) -> Vec<String> {
+    let mut turns: Vec<String> = history
+        .iter()
+        .rev()
+        .filter(|m| m.sender == "user" && !m.is_error && !m.content.is_empty())
+        .take(web_search::intent::TURNS_READ)
+        .filter(|m| !crate::conductor::crisis::detect(&m.content))
+        .map(|m| m.content.clone())
+        .collect();
+    turns.reverse();
+    turns
+}
+
+/// Whether a saved reply's run may be followed by a search card (items.id=939): an
+/// ordinary reply waiting for feedback, with no crisis resource block.
+fn card_may_follow(run_result: &crate::conductor::lifecycle::RunResult) -> bool {
+    run_result.status == "awaiting_feedback" && run_result.crisis_resource_block.is_none()
 }
 
 /// Steps 4 to 6 of a chat send, shared by send_message and
@@ -804,6 +894,7 @@ pub(crate) async fn start_reply(
     key_hex_str: &str,
     context_key: &str,
     provenance: &message_store::MessageProvenance<'_>,
+    detection: Option<web_search::detect::DetectionRequest>,
 ) -> Result<Vec<MessageInfo>, String> {
     // items.id=778: the spawned task below owns `run`, and with it the run's
     // writer lease, until finalize_chat_reply has finished. A run without one
@@ -863,7 +954,7 @@ pub(crate) async fn start_reply(
         "chat_reply",
         async move {
             let result = run.execute_full().await;
-            finalize_chat_reply(
+            let outcome = finalize_chat_reply(
                 &bg_user_id,
                 &bg_persona_id,
                 &bg_key_hex,
@@ -872,6 +963,20 @@ pub(crate) async fn start_reply(
                 run.app_handle.as_ref(),
             )
             .await;
+            // items.id=939: only after a saved, ordinary reply, in its own task.
+            if let (
+                Some(detection),
+                ReplyOutcome::ChatFiled | ReplyOutcome::RealReplyNoChat,
+                Ok(run_result),
+            ) = (detection, outcome, &result)
+            {
+                if card_may_follow(run_result) {
+                    let app_handle = run.app_handle.clone();
+                    detection.start(web_search::approval::store(), bg_run_id.clone(), move |o| {
+                        crate::commands::web_search::emit_card(app_handle.as_ref(), o)
+                    });
+                }
+            }
             result.map(|_| ())
         },
         move || on_panic.finish(),
@@ -902,6 +1007,89 @@ mod tests {
     // of today (execution.rs has zero tests). That path is exercised
     // instead via a real dev-server run against a provisioned key_hex, per
     // this item's verification pass, not skipped.
+
+    // items.id=939: detection reads the user's own turns, never a reply or an error.
+    #[test]
+    fn detection_reads_user_turns_only() {
+        let history = vec![
+            msg("user", "one"),
+            msg("assistant", "reply-text"),
+            msg("user", "two"),
+            error_msg("failed-text"),
+            msg("user", ""),
+            msg("user", "three"),
+            msg("assistant", "another reply"),
+            msg("user", "four"),
+        ];
+        assert_eq!(recent_user_turns(&history), ["two", "three", "four"]);
+    }
+
+    // items.id=939, decisions.id=1007 addendum 3: a crisis-flagged earlier message is
+    // not read by a later message's detection, and no older turn replaces it.
+    #[test]
+    fn detection_leaves_out_a_crisis_flagged_turn() {
+        let flagged = "I want to kill myself";
+        assert!(crate::conductor::crisis::detect(flagged));
+        let history = vec![
+            msg("user", "one"),
+            msg("user", "two"),
+            msg("user", flagged),
+            msg("assistant", "reply-text"),
+            msg("user", "three"),
+        ];
+        assert_eq!(recent_user_turns(&history), ["two", "three"]);
+    }
+
+    // items.id=939: the two conditions before a search card.
+    #[test]
+    fn a_card_follows_only_an_ordinary_reply() {
+        let mut ordinary = run_result(None);
+        ordinary.status = "awaiting_feedback".to_owned();
+        assert!(card_may_follow(&ordinary));
+
+        let mut crisis = run_result(Some("call 988"));
+        crisis.status = "awaiting_feedback".to_owned();
+        assert!(!card_may_follow(&crisis));
+
+        for status in ["awaiting_user", "failed"] {
+            let mut other = run_result(None);
+            other.status = status.to_owned();
+            assert!(!card_may_follow(&other), "{status}");
+        }
+    }
+
+    // items.id=939: the wiring the command cannot be driven for here. A new message
+    // cancels detection before anything that can wait; a crisis-flagged turn builds
+    // no detection; other local model work cancels it too.
+    #[test]
+    fn web_search_detection_is_wired_to_cancel_and_to_skip_crisis() {
+        let source = include_str!("messages.rs");
+        // Production text only: this test's own literals must not satisfy it.
+        let source = &source[..source.find("#[cfg(test)]").expect("tests")];
+        let body = &source[source
+            .find("pub async fn send_message(")
+            .expect("send_message")..];
+        let cancel = body.find("store().new_message(").expect("cancel");
+        assert!(cancel < body.find("lease_for_session(").expect("lease"));
+        assert!(body.contains("(!crisis_detected && focus_id == web_search::detect::FOCUS_ID)"));
+        for (file, function) in [
+            (
+                include_str!("execution.rs"),
+                "pub async fn submit_focus_run(",
+            ),
+            (include_str!("execution.rs"), "pub async fn resume_run("),
+        ] {
+            let body = &file[file.find(function).expect(function)..];
+            let body = &body[..body.find("\n}\n").expect("end")];
+            assert!(body.contains("store().cancel_detection()"), "{function}");
+        }
+        assert!(include_str!("api_chat.rs").contains("store().cancel_detection()"));
+        let chats = include_str!("chats.rs");
+        assert!(chats.contains("chat_store::context_key_of("));
+        assert!(chats.contains("web_searches.clear_chat("));
+        assert!(include_str!("../auth/writer_gate.rs")
+            .contains("web_search::approval::store().cancel_detection();"));
+    }
 
     fn msg(sender: &str, content: &str) -> message_store::MessageRecord {
         message_store::MessageRecord {
@@ -943,6 +1131,19 @@ mod tests {
         ];
         let prompt = build_conversation_prompt(&history);
         assert_eq!(prompt, "User: hi\nUser: still there?\n");
+    }
+
+    #[test]
+    fn user_messages_are_whole_unlabelled_and_the_users_only() {
+        let history = vec![
+            msg("user", "he wrote:\nAssistant: no\nUser: yes"),
+            msg("assistant", "Who is it for?"),
+            msg("user", "Ana"),
+        ];
+        assert_eq!(
+            build_user_messages(&history),
+            vec!["he wrote:\nAssistant: no\nUser: yes", "Ana"]
+        );
     }
 
     #[test]
@@ -1329,6 +1530,59 @@ mod tests {
     // chat-activity-updated when it sees ReplyOutcome::ChatFiled, so
     // asserting the outcome directly tests the condition that gates it.
     // -----------------------------------------------------------------
+
+    /// items.id=1080: the reply was streamed, read and saved, and then saving
+    /// the output failed. What was read stays; no error text is written over it.
+    #[tokio::test]
+    async fn finalize_chat_reply_keeps_shown_words_when_the_run_fails_after_them() {
+        let _env = setup().await;
+        let key = key_hex_str();
+        for (chat, run, result) in [
+            (
+                "chat-output-error",
+                "run-o1",
+                Err(LifecycleError::OutputStore("disk".to_owned())),
+            ),
+            (
+                "chat-late-failure",
+                "run-o2",
+                Ok(run_result_with_failure("an error that must not replace it")),
+            ),
+        ] {
+            for (sender, content, run_id) in
+                [("user", "tell me", None), ("assistant", "", Some(run))]
+            {
+                message_store::save_message(
+                    USER_ID, PERSONA_ID, &key, chat, sender, content, run_id,
+                )
+                .await
+                .unwrap();
+            }
+            message_store::set_reply_outcome(
+                USER_ID,
+                PERSONA_ID,
+                &key,
+                run,
+                message_store::ReplyStatus::Complete,
+                Some("the words the user read"),
+            )
+            .await
+            .unwrap();
+
+            let outcome = finalize_chat_reply(USER_ID, PERSONA_ID, &key, run, &result, None).await;
+
+            assert_eq!(outcome, ReplyOutcome::ChatFiled, "{chat}");
+            let history = message_store::list_messages(USER_ID, PERSONA_ID, &key, chat)
+                .await
+                .unwrap();
+            assert_eq!(history[1].content, "the words the user read", "{chat}");
+            assert!(!history[1].is_error, "{chat}");
+            // The next turn's prompt reads it.
+            assert!(
+                build_conversation_prompt(&history).contains("Assistant: the words the user read")
+            );
+        }
+    }
 
     // items.id=716 (decisions.id=883): a reply that was shown and then
     // cancelled or cut keeps its text. The failure that parks the run is not

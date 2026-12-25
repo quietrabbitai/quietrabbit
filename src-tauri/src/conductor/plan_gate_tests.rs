@@ -206,6 +206,55 @@ async fn a_plan_that_may_go_hosted_needs_an_approval_and_a_verified_one_lets_the
     .await;
 }
 
+/// items.id=1059 D5 (decisions.id=942 Q3): a remembered paid strategy for this
+/// Focus and document type approves nothing. The gate still asks.
+#[tokio::test]
+async fn a_remembered_paid_strategy_still_needs_a_plan_approval() {
+    use crate::persistence::document_type_preference_store::{
+        get_document_type_preference, set_document_type_preference, DocumentTypePreference,
+        PreferenceOrigin,
+    };
+    with_temp_shared_db(|pool| async move {
+        let key_hex = fixture_key_hex();
+        hosted_rig(&pool, Some(crate::conductor::run_plan::tests::PRICE_TEXT)).await;
+        let remembered = DocumentTypePreference {
+            launch_mode: Some("high".to_owned()),
+            strategy: Some(crate::conductor::run_plan::StrategyKind::PaidApi),
+            origin: PreferenceOrigin::UserSet,
+        };
+        set_document_type_preference(
+            SPEND_USER,
+            PERSONA,
+            &key_hex,
+            FOCUS,
+            "cover_letter",
+            &remembered,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            get_document_type_preference(SPEND_USER, PERSONA, &key_hex, FOCUS, "cover_letter")
+                .await
+                .unwrap(),
+            Some(remembered),
+            "the preference is there to be read"
+        );
+
+        let mut run = run_for(
+            pool.clone(),
+            hosted_steps(),
+            &key_hex,
+            Some(PlanMemory::default()),
+        );
+        run.launch.document_type = Some("cover_letter".to_owned());
+        let plan = required_plan(&mut run).await;
+        assert!(plan.needs_approval);
+        assert!(run.plan.is_none());
+        assert!(run.focus_run_id.is_none());
+    })
+    .await;
+}
+
 /// A latched chat keeps its approval in memory and the gate reads it from there.
 #[tokio::test]
 async fn an_approval_in_the_memory_home_of_a_latched_chat_is_read_by_the_gate() {

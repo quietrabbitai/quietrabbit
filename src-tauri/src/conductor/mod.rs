@@ -9,6 +9,7 @@ pub mod check_block;
 pub mod checkin;
 pub mod collection_consent_text;
 pub mod concurrency;
+pub mod conversation_fit;
 pub mod crisis;
 pub mod declared_inputs;
 pub mod device_fields;
@@ -23,12 +24,17 @@ pub mod extract;
 pub mod failure;
 pub mod focus_dev;
 pub mod focus_display;
+pub mod go_ahead;
 pub mod guard;
 pub mod handoff_render;
 pub mod handoff_writer;
 #[cfg(test)]
 mod handoff_writer_tests;
+pub mod instruction_pieces;
+#[cfg(test)]
+mod instruction_pieces_measure;
 pub mod launch_config;
+pub mod library_sources;
 pub mod lifecycle;
 pub mod memory_broker;
 pub mod model_block;
@@ -58,6 +64,7 @@ pub mod scheduled_sweep;
 mod scheduled_sweep_tests;
 pub mod sections;
 pub mod seeding;
+pub mod signoff;
 pub mod step_review;
 #[cfg(test)]
 mod step_review_provider_tests;
@@ -75,5 +82,6 @@ pub mod tier_manifest;
 pub mod tokens;
 pub mod types;
 pub mod visibility;
+pub mod web_search;
 #[cfg(test)]
 mod writing_assistant_tests;

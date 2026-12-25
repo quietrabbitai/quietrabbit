@@ -386,15 +386,12 @@ fn row_to_output_record(r: &sqlx::sqlite::SqliteRow) -> Result<OutputRecord, sql
 ///
 /// scan_result (items.id=416, decisions.id=767): the real Privacy Guardian
 /// scan (output_scan::scan_output, ScanIntensity::Full) computed by the
-/// caller at creation time, persisted alongside so later reads (e.g.
-/// commands::library::prepare_clipboard_copy) never need to re-scan
-/// immutable content. lifecycle.rs::output() always passes Some(&result) --
-/// None is reserved for callers with no creation-time scan to report (test
-/// seeding not exercising the cache, or a future non-Focus-run creation
-/// path); a None row simply reads back as "never scanned"
-/// (pg_scan_completed_at NULL), which callers must treat as cache-miss, not
-/// as scan_result.blocked == false. A scan that FAILED (timed_out or pf_error,
-/// items.id=809) is stored as such and is also a cache-miss for callers.
+/// caller at creation time and persisted alongside. Nothing reads it back to
+/// decide anything since copying a document goes through the copy review
+/// (items.id=498); items.id=1086 removes this creation-time scan.
+/// lifecycle.rs::output() always passes Some(&result); None is for callers with
+/// no creation-time scan to report, and reads back as "never scanned"
+/// (pg_scan_completed_at NULL), not as scan_result.blocked == false.
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
 pub async fn save_output(
     user_id: &str,
@@ -429,6 +426,8 @@ pub async fn save_output(
 /// without them has no keys and is skipped there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputCreationMetadata {
+    /// items.id=1080: present for a streamed local reply only.
+    pub timing: Option<crate::conductor::types::ReplyTiming>,
     /// The model that produced the content (key `producing_model_id`).
     pub producing_model_id: Option<String>,
     /// The hosted provider it was called at (key `producing_provider_id`,
@@ -436,12 +435,16 @@ pub struct OutputCreationMetadata {
     pub producing_provider_id: Option<String>,
     /// That step's task type (key `producing_task_type`).
     pub producing_task_type: Option<String>,
+    /// items.id=1078: the instruction pieces sent with it, names and versions only
+    /// (key `instruction_pieces`); empty, and no key, when the step sent none.
+    pub instruction_pieces: Vec<crate::conductor::instruction_pieces::PieceRef>,
 }
 
 /// The JSON key names, one place (items.id=592).
 pub const PRODUCING_MODEL_ID_KEY: &str = "producing_model_id";
 pub const PRODUCING_TASK_TYPE_KEY: &str = "producing_task_type";
 pub const PRODUCING_PROVIDER_ID_KEY: &str = "producing_provider_id";
+pub const INSTRUCTION_PIECES_KEY: &str = "instruction_pieces";
 
 impl OutputCreationMetadata {
     /// The extra_metadata text: a JSON object with only the keys that are set.
@@ -455,6 +458,25 @@ impl OutputCreationMetadata {
         }
         if let Some(p) = &self.producing_provider_id {
             map.insert(PRODUCING_PROVIDER_ID_KEY.to_owned(), p.clone().into());
+        }
+        if !self.instruction_pieces.is_empty() {
+            map.insert(
+                INSTRUCTION_PIECES_KEY.to_owned(),
+                serde_json::json!(self.instruction_pieces),
+            );
+        }
+        if let Some(t) = &self.timing {
+            for (key, value) in [
+                ("first_words_ms", t.first_words_ms),
+                ("model_first_words_ms", t.model_first_words_ms),
+                ("load_ms", t.load_ms),
+                ("output_tokens", t.output_tokens.map(u64::from)),
+                ("generation_ms", t.generation_ms),
+            ] {
+                if let Some(v) = value {
+                    map.insert(key.to_owned(), v.into());
+                }
+            }
         }
         serde_json::Value::Object(map).to_string()
     }
@@ -552,62 +574,6 @@ pub async fn save_output_with_metadata(
     Ok(oid)
 }
 
-/// items.id=416: backfills the pg_scan_* columns for a row that was created
-/// before this cache existed (or via a creation path that doesn't call
-/// scan_output, e.g. ingestion) and just got its first live copy-time scan
-/// in commands::library::prepare_clipboard_copy's fallback branch -- so the
-/// *next* copy of the same immutable output becomes a cache hit too, per
-/// decisions.id=767's "classify once" principle, converging every output
-/// onto the creation-time model over time rather than re-scanning it forever.
-/// items.id=809: also used to store the result of re-scanning a row whose
-/// earlier scan FAILED (timed_out or pf_error). A failed re-scan is stored as
-/// failed again, so the next copy re-scans once more; a completed one becomes
-/// a normal cache.
-pub async fn backfill_scan_result(
-    user_id: &str,
-    persona_id: &str,
-    key_hex: &str,
-    output_id: &str,
-    scan_result: &OutputScanResult,
-) -> Result<(), OutputStoreError> {
-    let findings_json = serde_json::to_string(
-        &scan_result
-            .findings
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "start_byte": f.start_byte,
-                    "end_byte": f.end_byte,
-                    "label": f.label,
-                    "score": f.score,
-                })
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_else(|_| "[]".to_string());
-    let timestamp = crate::providers::utils::now();
-    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
-
-    sqlx::query(
-        "UPDATE outputs
-         SET pg_scan_blocked = ?, pg_scan_timed_out = ?, pg_scan_pf_error = ?,
-             pg_scan_plain_language = ?, pg_scan_findings_json = ?,
-             pg_scan_completed_at = ?
-         WHERE id = ?",
-    )
-    .bind(scan_result.blocked)
-    .bind(scan_result.timed_out)
-    .bind(scan_result.pf_error)
-    .bind(&scan_result.plain_language)
-    .bind(&findings_json)
-    .bind(&timestamp)
-    .bind(output_id)
-    .execute(&mut conn)
-    .await?;
-
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Read
 // ---------------------------------------------------------------------------
@@ -687,6 +653,30 @@ pub async fn get_output_for_run(
     }
 }
 
+/// The model and provider that wrote a run's newest output (items.id=939): the
+/// `producing_*` keys of extra_metadata. None when the run has no output.
+pub async fn get_producer_for_run(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+) -> Result<Option<(Option<String>, Option<String>)>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let row = sqlx::query(
+        "SELECT json_extract(extra_metadata, '$.producing_model_id') AS model_id,
+                json_extract(extra_metadata, '$.producing_provider_id') AS provider_id
+         FROM outputs WHERE focus_run_id = ? AND deleted_at IS NULL
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(focus_run_id)
+    .fetch_optional(&mut conn)
+    .await?;
+    match row {
+        None => Ok(None),
+        Some(r) => Ok(Some((r.try_get("model_id")?, r.try_get("provider_id")?))),
+    }
+}
+
 /// Fetch the current status of a focus run.
 /// Returns status string or None if focus_run_id not found.
 /// Used by UI polling endpoint.
@@ -716,32 +706,6 @@ pub async fn get_focus_run_status(
         Some(r) => Ok(Some(
             r.try_get("status").map_err(OutputStoreError::Database)?,
         )),
-    }
-}
-
-/// Fetch the routing_tier_used (the tier the run actually executed under) for
-/// a focus run. Returns None if the run isn't found or the column is NULL
-/// (routing_tier_used is nullable -- e.g. a run that never completed).
-/// Same connection-per-call shape as get_focus_run_status above.
-pub async fn get_focus_run_routing_tier(
-    user_id: &str,
-    persona_id: &str,
-    key_hex: &str,
-    focus_run_id: &str,
-) -> Result<Option<i32>, OutputStoreError> {
-    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
-
-    let row = sqlx::query("SELECT routing_tier_used FROM focus_runs WHERE id = ?")
-        .bind(focus_run_id)
-        .fetch_optional(&mut conn)
-        .await?;
-
-    match row {
-        None => Ok(None),
-        Some(r) => Ok(r
-            .try_get::<Option<i64>, _>("routing_tier_used")
-            .map_err(OutputStoreError::Database)?
-            .map(|v| v as i32)),
     }
 }
 
@@ -2605,9 +2569,8 @@ pub async fn find_ingested_duplicate(
 
 /// Backfills an ingested document's content with OCR'd text once the
 /// detached background OCR task (commands/ingest.rs, items.id=150 Part 2)
-/// finishes -- mirrors backfill_scan_result's "nullable column doubles as
-/// the pending sentinel, UPDATE fills it in later" shape above. The
-/// outputs_fts trigger fires on this UPDATE same as any other, so the row
+/// finishes: the nullable column is the pending sentinel and this UPDATE fills
+/// it in later. The outputs_fts trigger fires on this UPDATE same as any other, so the row
 /// becomes FTS5-searchable with no extra work here. The `source` guard
 /// mirrors bump_ingested_document_version's own guard below.
 ///
@@ -4225,6 +4188,28 @@ mod tests {
         } else {
             std::env::remove_var("QR_DATA_ROOT");
         }
+    }
+
+    /// items.id=1080: the reply's times are numbers under their own keys; an
+    /// unknown one writes no key.
+    #[test]
+    fn a_streamed_replys_times_are_written_as_numbers() {
+        let meta = OutputCreationMetadata {
+            timing: Some(crate::conductor::types::ReplyTiming {
+                first_words_ms: Some(900),
+                model_first_words_ms: Some(700),
+                load_ms: Some(30),
+                output_tokens: Some(12),
+                generation_ms: None,
+            }),
+            ..OutputCreationMetadata::default()
+        };
+        let json: serde_json::Value = serde_json::from_str(&meta.to_json()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"first_words_ms": 900, "model_first_words_ms": 700,
+                               "load_ms": 30, "output_tokens": 12})
+        );
     }
 
     /// items.id=592: the creation facts are written once, into extra_metadata, with

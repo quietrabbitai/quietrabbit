@@ -3,6 +3,7 @@
 // never throws: a rejected invoke becomes an error result.
 import { commands, type PendingStepReview } from '../bindings'
 import type { ElementDecision } from '../cloudChatAccess/consentDecisions'
+import { reviewDeclined } from './declined'
 
 export type Pulled =
   | { status: 'ok'; review: PendingStepReview | null }
@@ -87,6 +88,8 @@ export async function sendAnswers(
 export async function declinePendingReview(personaId: string, runId: string): Promise<Done> {
   try {
     const r = await commands.declineStepReview({ persona_id: personaId, run_id: runId })
+    // false: there was nothing to refuse, so this did not cancel the run.
+    if (r.status === 'ok' && r.data) reviewDeclined(runId)
     return r.status === 'ok' ? { status: 'ok' } : { status: 'error', error: r.error }
   } catch (e) {
     return { status: 'error', error: message(e) }

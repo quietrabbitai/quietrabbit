@@ -163,6 +163,10 @@ pub mod key_input;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+pub use linux::keycodes;
+#[cfg(target_os = "linux")]
+pub mod live_browsers;
+#[cfg(target_os = "linux")]
 pub mod mailbox;
 pub mod nav_hosts;
 mod pane_command;
@@ -185,6 +189,7 @@ pub mod session_hygiene;
 #[cfg(target_os = "linux")]
 mod signal_removal;
 pub mod site_data;
+pub mod text_input;
 
 pub use bootstrap::dispatch_cef_subprocess;
 

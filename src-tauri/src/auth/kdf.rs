@@ -97,6 +97,38 @@ pub const DEFAULT_ARGON2_MEMORY_KIB: u32 = 65536;
 pub const DEFAULT_ARGON2_ITERATIONS: u32 = 3;
 pub const DEFAULT_ARGON2_PARALLELISM: u32 = 4;
 
+/// The bounds a cost must be inside (items.id=1091, audit L-5). The cost is
+/// read from shared.db, which is not encrypted: an edited row could ask for
+/// all the memory there is, or for a key that is cheap to guess at. The floor
+/// is OWASP's minimum for Argon2id (19 MiB, 2, 1); the cap leaves room to raise
+/// the default many times over. Every account is written with the DEFAULT_*
+/// values above, which have never changed, so no existing account is outside.
+/// Raising a DEFAULT_* past a cap needs the cap raised with it, and lowering
+/// one under the floor would lock out the accounts written with it.
+const MIN_MEMORY_KIB: u32 = 19_456;
+const MIN_ITERATIONS: u32 = 2;
+const MAX_MEMORY_KIB: u32 = 1024 * 1024;
+const MAX_ITERATIONS: u32 = 10;
+const MAX_PARALLELISM: u32 = 16;
+
+fn check_cost(memory_kib: u32, iterations: u32, parallelism: u32) -> Result<(), AuthError> {
+    // The crate's own unit tests derive with tiny costs; the shipped floor is
+    // checked from outside (tests/kdf_cost_bounds.rs). The cap always holds.
+    let (min_memory_kib, min_iterations) = if cfg!(test) {
+        (0, 0)
+    } else {
+        (MIN_MEMORY_KIB, MIN_ITERATIONS)
+    };
+    if (min_memory_kib..=MAX_MEMORY_KIB).contains(&memory_kib)
+        && (min_iterations..=MAX_ITERATIONS).contains(&iterations)
+        && parallelism <= MAX_PARALLELISM
+    {
+        Ok(())
+    } else {
+        Err(AuthError::CostOutOfRange)
+    }
+}
+
 /// Errors from this module. Wraps argon2::Error and getrandom::Error rather
 /// than exposing either type directly to callers.
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +137,12 @@ pub enum AuthError {
     Derivation(String),
     #[error("could not generate random salt: {0}")]
     RandomSource(String),
+    /// Shown on the sign-in screen as it stands.
+    #[error(
+        "This account's saved password settings are outside the accepted range, so the password \
+         was not checked."
+    )]
+    CostOutOfRange,
 }
 
 /// Generate a cryptographically random salt via getrandom (OS entropy
@@ -135,6 +173,8 @@ pub fn derive_password_key(
 ) -> Result<[u8; MASTER_KEY_LEN], AuthError> {
     #[cfg(test)]
     derive_threads::record();
+    // Before anything is allocated, and never replaced by a cost of our own.
+    check_cost(memory_kib, iterations, parallelism)?;
     let params = Params::new(memory_kib, iterations, parallelism, Some(MASTER_KEY_LEN))
         .map_err(|e| AuthError::Derivation(e.to_string()))?;
     // Before Argon2::new takes the params: the memory is sized from them.

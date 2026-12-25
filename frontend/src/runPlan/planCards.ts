@@ -41,7 +41,7 @@ import type {
   PrivacyGuardianDefaultLevel,
   RunPlanView,
 } from '../bindings.ts'
-import { microsOf, roundUpToCent } from './planMoney.ts'
+import { inputUsd, microsOf, roundUpToCent } from './planMoney.ts'
 
 export type CardKind = 'local' | 'api' | 'web'
 
@@ -290,6 +290,30 @@ export function planCards(plan: RunPlanView): PlanCards {
     cards,
     preselected: everyStepLocal && local.choosable ? 'local' : null,
     weak: tooWeak ? (local.choosable ? 'can_use' : 'cannot') : null,
+  }
+}
+
+/** What the user has chosen and typed on the screen, and the plan it was for. */
+export interface PlanChoice {
+  planKey: string
+  chosen: CardKind | null
+  ceilingText: string
+}
+
+/** The choice to show for `plan` (items.id=952). `previous` is kept, the same object,
+ *  while the plan is the same in content: sending an approval, its failure and a re-read
+ *  that finds nothing new change neither the card nor the typed limit. A plan that
+ *  differs starts from its own preselection and default limit, so no figure chosen for
+ *  another plan is carried into it. `autoLocal` preselects a choosable local card. */
+export function choiceFor(previous: PlanChoice | null, plan: RunPlanView, autoLocal: boolean): PlanChoice {
+  const planKey = JSON.stringify([autoLocal, plan])
+  if (previous?.planKey === planKey) return previous
+  const cards = planCards(plan)
+  const api = cards.cards.find((c) => c.kind === 'api')
+  return {
+    planKey,
+    chosen: autoLocal && cards.cards[0].choosable ? 'local' : cards.preselected,
+    ceilingText: api?.ceiling ? inputUsd(api.ceiling.default) : '',
   }
 }
 

@@ -202,6 +202,9 @@ struct UserState {
     /// Paid-call tokens of the visible leases, by lease id (handoff 4 task 14).
     /// Tripped by an explicit sign-out (`stop_paid_calls`).
     paids: BTreeMap<u64, CancellationToken>,
+    /// Focus stops in force, by hold id (items.id=952): the (persona, Focus) a run
+    /// that binds meanwhile is stopped for. See `hold_focus_stop`.
+    holds: BTreeMap<u64, (String, String)>,
 }
 
 impl UserState {
@@ -209,7 +212,7 @@ impl UserState {
         self.phase.unwrap_or(Phase::Open)
     }
     fn is_idle(&self) -> bool {
-        self.phase() == Phase::Open && self.counts.total() == 0
+        self.phase() == Phase::Open && self.counts.total() == 0 && self.holds.is_empty()
     }
 }
 
@@ -302,6 +305,15 @@ impl WriterLease {
         if let Some(u) = gate().users.get_mut(&self.user_id) {
             u.foci
                 .insert(self.id, (persona_id.to_owned(), focus_id.to_owned()));
+            // items.id=952: a run that binds while its Focus is held starts stopped.
+            if u.holds
+                .values()
+                .any(|(p, f)| p == persona_id && f == focus_id)
+            {
+                if let Some(token) = u.stops.get(&self.id) {
+                    token.cancel();
+                }
+            }
         }
     }
 }
@@ -475,6 +487,66 @@ pub fn request_stop_for_focus(user_id: &str, persona_id: &str, focus_id: &str) -
     runs.len()
 }
 
+/// A stop of a Focus's runs that lasts while it is held (items.id=952). Dropping it
+/// ends the hold; the runs it stopped stay stopped.
+#[must_use = "runs that start are stopped only while this is held"]
+#[derive(Debug)]
+pub struct FocusStopHold {
+    user_id: String,
+    id: u64,
+}
+
+/// Ask every live run of this Persona and Focus to stop, and stop each one that
+/// binds while the hold lasts (items.id=952: a device's stricter privacy level is
+/// written under it). It waits for nothing. A run is therefore either stopped before
+/// the hold ends, or binds after it and reads what was written under it: a run
+/// binds its lease before its pass reads any device (FocusRun::attach_lease).
+pub fn hold_focus_stop(user_id: &str, persona_id: &str, focus_id: &str) -> FocusStopHold {
+    let mut g = gate();
+    g.next_id += 1;
+    let id = g.next_id;
+    let u = g.users.entry(user_id.to_owned()).or_default();
+    u.holds
+        .insert(id, (persona_id.to_owned(), focus_id.to_owned()));
+    for (_, token) in focus_runs(u, persona_id, focus_id) {
+        token.cancel();
+    }
+    FocusStopHold {
+        user_id: user_id.to_owned(),
+        id,
+    }
+}
+
+impl Drop for FocusStopHold {
+    fn drop(&mut self) {
+        {
+            let mut g = gate();
+            if let Some(u) = g.users.get_mut(&self.user_id) {
+                u.holds.remove(&self.id);
+                if u.is_idle() {
+                    g.users.remove(&self.user_id);
+                }
+            }
+        }
+        CHANGED.notify_waiters();
+    }
+}
+
+/// The stop tokens of the live leases that carry `run_id` (items.id=952: the
+/// spend gate sends nothing for a run whose token is tripped). Empty for an unknown
+/// or ended run.
+pub fn run_stop_tokens(user_id: &str, run_id: &str) -> Vec<CancellationToken> {
+    let g = gate();
+    let Some(u) = g.users.get(user_id) else {
+        return Vec::new();
+    };
+    u.runs
+        .iter()
+        .filter(|(_, bound)| *bound == run_id)
+        .filter_map(|(id, _)| u.stops.get(id).cloned())
+        .collect()
+}
+
 /// How many live runs of `user_id` belong to this Persona and Focus.
 pub fn live_runs_for_focus(user_id: &str, persona_id: &str, focus_id: &str) -> usize {
     gate()
@@ -592,6 +664,9 @@ pub fn begin_drain(user_id: &str) -> Result<DrainGuard, GateError> {
         }
         u.phase = Some(Phase::Draining);
     }
+    // items.id=939: web search detection holds no lease (it writes nothing and
+    // must not make a rotation wait), so it is stopped here instead.
+    crate::conductor::web_search::approval::store().cancel_detection();
     CHANGED.notify_waiters();
     Ok(DrainGuard {
         user_id: user_id.to_owned(),
@@ -1250,6 +1325,45 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_binds_during_a_focus_stop_hold_starts_stopped() {
+        let u = "gate-hold";
+        let live = acquire(u, Kind::FocusRun).unwrap();
+        live.bind_focus("p1", "tech-support");
+        let hold = hold_focus_stop(u, "p1", "tech-support");
+        assert!(
+            live.stop_token().is_cancelled(),
+            "the live run is asked to stop"
+        );
+        let during = acquire(u, Kind::FocusRun).unwrap();
+        during.bind_focus("p1", "tech-support");
+        assert!(during.stop_token().is_cancelled());
+        let other = acquire(u, Kind::FocusRun).unwrap();
+        other.bind_focus("p1", "writing-assistant");
+        assert!(
+            !other.stop_token().is_cancelled(),
+            "another Focus is not held"
+        );
+        drop(hold);
+        let after = acquire(u, Kind::FocusRun).unwrap();
+        after.bind_focus("p1", "tech-support");
+        assert!(!after.stop_token().is_cancelled());
+    }
+
+    /// A hold outlives the last lease of its user: the user's entry is not dropped.
+    #[test]
+    fn a_focus_stop_hold_holds_with_no_lease_live() {
+        let u = "gate-hold-alone";
+        let hold = hold_focus_stop(u, "p1", "tech-support");
+        drop(acquire(u, Kind::Command).unwrap());
+        let run = acquire(u, Kind::FocusRun).unwrap();
+        run.bind_focus("p1", "tech-support");
+        assert!(run.stop_token().is_cancelled());
+        drop(run);
+        drop(hold);
+        assert!(is_idle(u));
+    }
+
+    #[test]
     fn a_sign_out_stops_paid_calls_of_that_users_visible_work_only() {
         let u = "gate-sign-out";
         let reply = acquire(u, Kind::Reply).unwrap();
@@ -1405,6 +1519,10 @@ mod tests {
             "read-only (items.id=659 step 8): reads the Persona's own group.db and the Persona names, writes nothing, so a rotation cannot lose a write of it",
         ),
         (
+            "auth::create_account",
+            "runs before a session exists; its account-data work is inside finish_login, which takes its own lease",
+        ),
+        (
             "auth::login",
             "runs before a session exists; its account-data work is inside finish_login, which takes its own lease",
         ),
@@ -1457,6 +1575,10 @@ mod tests {
             "trips an in-memory stream token only; it must keep working while a drain waits",
         ),
         (
+            "chat_stream::get_reply_stream",
+            "reads the in-memory words of a running reply; writes nothing (items.id=1080)",
+        ),
+        (
             "cloud_chat_pane::open_cloud_chat_panes",
             "items.id=638: a session-checking wrapper; the lease is taken in open_cloud_chat_panes_unguarded, which it calls",
         ),
@@ -1474,11 +1596,13 @@ mod tests {
         ("cloud_chat_pane::forward_pane_mouse_move", SESSION_CHECK_ONLY),
         ("cloud_chat_pane::forward_pane_mouse_wheel", SESSION_CHECK_ONLY),
         ("cloud_chat_pane::forward_pane_key", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_pane_text", SESSION_CHECK_ONLY),
         ("cloud_chat_pane::adjust_pane_zoom", SESSION_CHECK_ONLY),
         ("cloud_chat_pane::forward_popup_mouse_click", SESSION_CHECK_ONLY),
         ("cloud_chat_pane::forward_popup_mouse_move", SESSION_CHECK_ONLY),
         ("cloud_chat_pane::forward_popup_mouse_wheel", SESSION_CHECK_ONLY),
         ("cloud_chat_pane::forward_popup_key", SESSION_CHECK_ONLY),
+        ("cloud_chat_pane::forward_popup_text", SESSION_CHECK_ONLY),
         ("model_install::list_local_models", SESSION_CHECK_ONLY),
         ("model_install::install_local_model", SESSION_CHECK_ONLY),
         ("model_install::cancel_local_model_install", SESSION_CHECK_ONLY),
@@ -1722,6 +1846,18 @@ mod tests {
     /// Spawn sites that sit in a function with no lease in sight, each with why
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
+        (
+            "persistence/untrusted_folder_io.rs::blocking",
+            "items.id=1038: file work on the user's chosen share folder, awaited by its caller. \
+             It opens no account store; the data root is opened only to compare locations.",
+        ),
+        (
+            "conductor/web_search/approval.rs::spawn_detection",
+            "items.id=939: web search detection. It reads the focus setting, the saved values \
+             and the reply's model, and writes nothing: its card is memory-only. It holds no \
+             lease so a key rotation never waits for it. begin_drain aborts it, and so do a \
+             new message and every lock.",
+        ),
         (
             "appimage_mount.rs::a_tool_still_open_for_writing_is_run_once_it_is_closed",
             "items.id=1054: a test. The thread only drops the test's own write handle on a \

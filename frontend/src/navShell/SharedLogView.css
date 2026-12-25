@@ -314,3 +314,10 @@
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+/* items.id=939: the approved text of a web search, under its sentence. */
+.shared-log__search {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}

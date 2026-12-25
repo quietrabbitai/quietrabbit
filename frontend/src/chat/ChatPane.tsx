@@ -4,12 +4,13 @@
 // component for both (items.id=501 slice 3 removed the gate3Track flag, the
 // only behavioral difference, along with the per-reply review it fed).
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { SearchCard } from '../webSearch/SearchCard'
+import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   commands,
-  type AutoResolvedSpan,
   type MessageInfo,
   type PendingCrossPersonaFact,
 } from '../bindings'
@@ -21,34 +22,46 @@ import {
   isIncompleteReply,
   findInFlightAssistantMessage,
 } from './lateReplyRecovery'
+import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
+import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
 import { useRetryWait } from './useRetryWait'
 import {
   finalFailureStore,
-  isFreshReply,
   noticeFor,
   type ResumeBaseline,
 } from './finalFailure'
 import { useFinalFailures } from './useFinalFailure'
 import { FinalFailureNotice } from './FinalFailureNotice'
 import { findLastCopyableReply } from './copyLastResponse'
-import { selectionTouches, watchTranscriptSelection } from './transcriptSelection'
-import { applyAllCopyDecisions, COPY_REVIEW_RUN_ID_PREFIX } from './copyDecisions'
-import { devSimulatedCopyFlag } from './devSimulatedCopyFlag'
-import {
-  PrivacyGuardianModal,
-  type ConsentRequestPayload,
-  type ElementDecision,
-} from '../cloudChatAccess/PrivacyGuardianModal'
+import { useCopyReview } from '../copyReview/useCopyReview'
+import { useCopyGestures } from '../copyReview/useCopyGestures'
+import { CopyReviewModal } from '../copyReview/CopyReviewModal'
+import { CopyReviewNotice } from '../copyReview/CopyReviewNotice'
 import { latestReads, sendGuard as newSendGuard, type ReadToken } from '../lib/reads'
 import './ChatPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { StrategyChooser } from '../runPlan/StrategyChooser'
 import { PlanApprovedChip } from '../runPlan/PlanApprovedChip'
 import { RunStopNotice } from '../runPlan/RunStopNotice'
-import { isParkCode, parkEndsWriting, stopActions, type StopAction } from '../runPlan/planStops'
+import { parkEndsWriting, mayOfferLocal, stopActions, type StopAction } from '../runPlan/planStops'
+import {
+  codeRowRunIds,
+  codeRowText,
+  findParkedRun,
+  followPlan,
+  isActiveStatus,
+  isNewReply,
+  localCanHelp,
+  parkCandidates,
+  replyRow,
+  RunMoves,
+  startedAgain,
+} from '../runPlan/parkedRun'
+import { onReviewDeclined } from '../stepReview/declined'
+import * as chatApi from '../runPlan/parkedRunApi'
 import type { CardKind } from '../runPlan/planCards'
-import { simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
+import { getRunPlan, simulatedSendNeedsPlan } from '../runPlan/runPlanApi'
 
 export interface ChatPaneProps {
   /** Matches MiddleZone's own contextKey prop verbatim -- the caller-owned
@@ -78,6 +91,9 @@ export interface ChatPaneProps {
    *  modal is open. The caller hides any native provider pane while it is,
    *  because a native pane draws above the webview and would cover the modal. */
   onCopyModalOpenChange?: (open: boolean) => void
+  /** items.id=685: the Persona's name while the account has only this one, else
+   *  null. Named in a second line under the empty transcript's notice. */
+  firstUseName?: string | null
 }
 
 /** Hand-declared, not generated: RunStatusPayload (conductor/lifecycle.rs)
@@ -165,72 +181,6 @@ const CONTENT_POLL_INTERVAL_MS = 2000
 // first appears," so the original margin still applies unchanged.
 const CONTENT_POLL_TIMEOUT_MS = 25000
 
-// items.id=416 (decisions.id=766): speed-conditional copy-review UX
-// constants. EMPIRICALLY MEASURED 2026-09-04 against this app's real
-// installed webkit2gtk-4.1 2.52.6 (confirmed via `pacman -Q webkit2gtk-4.1`
-// -- the Rust `webkit2gtk` crate version 2.0.2 in Cargo.lock is an unrelated
-// binding-crate version, not the engine): a throwaway diagnostic screen
-// swapped into main.tsx (reverted immediately after) ran
-// navigator.clipboard.writeText() at increasing delays after a real click
-// gesture, in the actual running dev window. Result: PASS through 4900ms,
-// FAIL (NotAllowedError) at 5000ms -- i.e. this webkit2gtk build's real
-// transient-activation window is essentially the commonly-cited ~5s
-// Chromium/Firefox figure, NOT the ~1s-class WebKit-family failure this
-// item's own research had flagged as a real risk (that risk does not
-// materialize on this engine/version). REVEAL_THRESHOLD_MS +
-// COPY_REVIEW_MIN_HOLD_MS (825ms total) has wide headroom under the ~4.9s
-// real deadline as a result -- the tight coupling decisions.id=766 worried
-// about does not bind here.
-/** Below this, no "Scanning..." indicator shows at all -- Nielsen's
- *  ~0.1s "feels instantaneous" threshold, converged on ~140-200ms by
- *  several independent 2024-2026 UX sources as the point below which a
- *  loading indicator is pure noise. */
-const COPY_REVIEW_REVEAL_THRESHOLD_MS = 175
-/** Once "Scanning..." is shown, it stays up at least this long before
- *  flipping to the outcome -- prevents a several-frames-only flash reading
- *  as a glitch rather than information. */
-const COPY_REVIEW_MIN_HOLD_MS = 650
-/** How long a resolved outcome (passed/blocked/needs-review/failed) stays
- *  visible before auto-clearing back to idle. */
-const COPY_REVIEW_DISPLAY_HOLD_MS = 2500
-/** Gap 2 (transient activation expiry): rather than waiting out the full
- *  PF_TIMEOUT_SECS=10 backend budget only to fail anyway, give up and
- *  surface "Copy failed" once this elapses -- gives the scanning UI a
- *  clean, honest place to terminate. Set with a ~20% safety margin below
- *  the empirically measured ~4900ms real pass/fail boundary (see comment
- *  above) -- not the full measured ceiling, since gate3's own remaining
- *  network/processing time still has to fit inside this budget too. */
-const COPY_REVIEW_TRANSIENT_ACTIVATION_CAP_MS = 4000
-
-/** Where a copy review started: the native copy event (Ctrl+C / right-click)
- *  or the "Copy last response" button. Native copies report in the
- *  transcript; button copies report on the button itself (no separate
- *  notice slot, and the compact floor has no transcript at all). */
-type CopySource = 'native' | 'button'
-
-type CopyReviewState =
-  | { phase: 'idle' }
-  | { phase: 'scanning'; source: CopySource }
-  | { phase: 'passed'; source: CopySource }
-  | { phase: 'blocked'; source: CopySource; message: string | null }
-  | { phase: 'failed'; source: CopySource }
-  /** items.id=501 slice 2 (decisions.id=846 addendum Q2): the copy review
-   *  flagged something. The Privacy Guardian modal is open; `text` is the
-   *  stored copy (completion uses it, NOT a re-run -- a re-run mints a new
-   *  review key, so the decisions would not be found). `payload` is null for
-   *  the instant between the command returning and the consent_request event
-   *  arriving (the modal shows its scanning state). Cancelling returns to
-   *  idle without touching the clipboard. */
-  | {
-      phase: 'awaiting-consent'
-      source: CopySource
-      text: string
-      payload: ConsentRequestPayload | null
-      /** Spans gate3 resolved silently from a prior/standing decision --
-       *  not in `payload`, but their decisions apply to the copied text too. */
-      autoResolved: AutoResolvedSpan[]
-    }
-
 export function ChatPane({
   contextKey,
   userId,
@@ -240,11 +190,13 @@ export function ChatPane({
   collapsed = false,
   onExpand,
   onCopyModalOpenChange,
+  firstUseName = null,
 }: ChatPaneProps) {
   const { t } = useTranslation()
   const [messages, setMessages] = useState<MessageInfo[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
+  const [searchRound, setSearchRound] = useState(0)
   const [sendError, setSendError] = useState<string | null>(null)
   /** items.id=904 (PLAN_904 D3 A): the run plan chooser, open for a send that answered
    *  plan_required (the turn is re-sent once approved) or for a parked run's stop notice
@@ -263,15 +215,19 @@ export function ChatPane({
   /** items.id=904 (design S6): the run of this chat that parked, with its code. */
   const [runStop, setRunStop] = useState<{ runId: string; code: string } | null>(null)
   const [runStopBusy, setRunStopBusy] = useState(false)
-  /** items.id=416: state machine for the native-copy Gate3 review UX --
-   *  see the CopyReviewState/COPY_REVIEW_* constants above this component. */
-  const [copyReview, setCopyReview] = useState<CopyReviewState>({ phase: 'idle' })
-  const copyReviewClearRef = useRef<number | null>(null)
-  /** A copy-review consent_request payload that arrived before the copy
-   *  command returned (the event is emitted from inside gate3, before the
-   *  command's own response) -- consumed when the copy moves to
-   *  awaiting-consent. */
-  const copyPayloadRef = useRef<ConsentRequestPayload | null>(null)
+  /** items.id=1068: finished runs (never asked about again) and what the run events
+   *  said while a parked-run read was under way. */
+  const [settledRuns] = useState(() => new Set<string>())
+  const [runMoves] = useState(() => new RunMoves())
+  /** items.id=1068: the run statuses this chat knows (events, one read per parked-code
+   *  row), the parks seen, and a run that started again and is still to be followed. */
+  const [runStatuses, setRunStatuses] = useState<Record<string, string>>({})
+  const [seenParkedRuns] = useState(() => new Set<string>())
+  const [followRunId, setFollowRunId] = useState<string | null>(null)
+  // items.id=416, 498: the copy review this screen shares with the Library.
+  const copyReview = useCopyReview(personaId, 'fail')
+  const runCopyReview = copyReview.run
+  const copyState = copyReview.state
 
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [liveStepDisplayName, setLiveStepDisplayName] = useState<
@@ -362,6 +318,20 @@ export function ChatPane({
   const [sending, setSending] = useState(false)
 
   const isGenerating = activeRunId !== null
+  // items.id=1080: the reply being written, when this run shows its words as
+  // they arrive. null for a run that answers whole.
+  const streamed = useReplyStream(activeRunId)
+  const streamedText = streamed?.text ?? ''
+  const shownContent = liveContent || streamedText
+  const news = replyNews(streamed)
+  const [replyTold, setReplyTold] = useState<ReplyNews | null>(null)
+  // Kept after the run ends, so the last thing told is not taken back.
+  if (news !== null && news !== replyTold) setReplyTold(news)
+  /** The run whose Stop was clicked, and why a Stop did not work. */
+  const [stoppingRunId, setStoppingRunId] = useState<string | null>(null)
+  const [stopError, setStopError] = useState<{ runId: string; message: string } | null>(null)
+  /** Whether the transcript is being read at its end, so it follows new words. */
+  const followEndRef = useRef(true)
   // items.id=831: Try again's bookkeeping counts only while its run is the
   // active one; once the run has ended (a reply, or a new failure, is in the
   // reply row) nothing is being replaced any more.
@@ -370,6 +340,14 @@ export function ChatPane({
   useEffect(() => {
     onGenerating?.(isGenerating)
   }, [isGenerating, onGenerating])
+
+  // items.id=939: leaving a chat ends its web search card and any detection.
+  useEffect(
+    () => () => {
+      if (focusId === 'quick-ask') void commands.dismissWebSearch(personaId, contextKey)
+    },
+    [personaId, contextKey, focusId],
+  )
 
   // Re-fetch on mount / contextKey change -- MiddleZone won't remount this
   // component for a contextKey change on its own (see this component's own
@@ -380,6 +358,8 @@ export function ChatPane({
     setPlanRequest(null)
     setPlanApproved(null)
     setRunStop(null)
+    setRunStatuses({})
+    setFollowRunId(null)
     setCrossPersonaCheckError(null)
     setActiveRunId(null)
     setLiveContent('')
@@ -387,6 +367,9 @@ export function ChatPane({
     setContentTimedOut(false)
     setDeadRunIds(new Set())
     setProvenanceOmitted(false)
+    setReplyTold(null)
+    setStopError(null)
+    followEndRef.current = true
     // G5-6: a cross-Persona prompt raised for the chat being left is
     // answered as cancelled, which stops that send and keeps its draft.
     crossPersonaResolverRef.current?.(null)
@@ -397,7 +380,7 @@ export function ChatPane({
     const mountRecheckTimeoutIds: number[] = []
 
     setLoadError(null)
-    commands.listMessages(personaId, contextKey).then(
+    chatApi.listMessages(personaId, contextKey).then(
       (result) => {
         if (read.stale) return
         if (result.status === 'ok') {
@@ -423,7 +406,7 @@ export function ChatPane({
           if (inFlight?.focus_run_id) {
             const runId = inFlight.focus_run_id
             const inFlightId = inFlight.id
-            commands.getRunStatus(runId,personaId).then((statusResult) => {
+            chatApi.getRunStatus(runId,personaId).then((statusResult) => {
               if (read.stale) return
               const status = statusResult.status === 'ok' ? statusResult.data : null
               const runClass = classifyRunStatus(status)
@@ -454,7 +437,7 @@ export function ChatPane({
               let attempt = 0
               const tryContent = () => {
                 if (read.stale) return
-                commands.listMessages(personaId, contextKey).then((recheck) => {
+                chatApi.listMessages(personaId, contextKey).then((recheck) => {
                   if (read.stale) return
                   if (recheck.status === 'ok') {
                     const freshRow = recheck.data.find((m) => m.id === inFlightId)
@@ -468,7 +451,9 @@ export function ChatPane({
                     mountRecheckTimeoutIds.push(
                       window.setTimeout(tryContent, CONTENT_POLL_INTERVAL_MS),
                     )
-                  } else if (runClass === 'dead') {
+                  } else if (runClass === 'dead' || status === 'paused') {
+                    // items.id=1080: 'paused' with an empty reply is a run that
+                    // a crash or a quit interrupted.
                     setDeadRunIds((prev) => new Set(prev).add(runId))
                   }
                 })
@@ -616,7 +601,7 @@ export function ChatPane({
 
     listen<MessageContentReadyPayload>('message-content-ready', (event) => {
       if (event.payload.focus_run_id !== activeRunId) return
-      commands.listMessages(personaId, contextKey).then(finalize)
+      chatApi.listMessages(personaId, contextKey).then(finalize)
     }).then((fn) => {
       if (cancelled) {
         fn()
@@ -659,7 +644,7 @@ export function ChatPane({
     // and let the existing poll/listener keep going untouched.
     const DEAD_STREAK_LIMIT = 2
     const checkStatusAndMaybeStop = (onActive?: () => void) => {
-      commands.getRunStatus(activeRunId,personaId).then((statusResult) => {
+      chatApi.getRunStatus(activeRunId,personaId).then((statusResult) => {
         if (cancelled || settled) return
         const status = statusResult.status === 'ok' ? statusResult.data : null
         const runClass = classifyRunStatus(status)
@@ -668,9 +653,9 @@ export function ChatPane({
           onActive?.()
           return
         }
-        if (runClass === 'inactive') return
-        // runClass === 'dead' from here down.
-        commands.listMessages(personaId, contextKey).then((result) => {
+        if (runClass === 'inactive' && status !== 'paused') return
+        // runClass === 'dead', or an interrupted run, from here down.
+        chatApi.listMessages(personaId, contextKey).then((result) => {
           if (cancelled || settled) return
           const liveRow =
             result.status === 'ok'
@@ -678,7 +663,7 @@ export function ChatPane({
                   .reverse()
                   .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
               : undefined
-          if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+          if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
             finalize(result)
             return
           }
@@ -688,11 +673,21 @@ export function ChatPane({
       })
     }
 
+    // items.id=1068: a resumed run's reply may have been saved before these listeners
+    // were attached, so the row is read once now.
+    if (resumingRef.current?.runId === activeRunId) {
+      chatApi.listMessages(personaId, contextKey).then((result) => {
+        if (cancelled || settled || result.status !== 'ok') return
+        const row = replyRow(result.data, activeRunId, contextKey)
+        if (row && isNewReply(row, activeRunId, resumingRef.current)) finalize(result)
+      })
+    }
+
     // Fallback safety net (items.id=320): protects against the event above
     // being lost outright (app restart mid-run, IPC hiccup, the backend's
     // own bounded DB-write timeout), not just late.
     pollIntervalId = window.setInterval(() => {
-      commands.listMessages(personaId, contextKey).then((result) => {
+      chatApi.listMessages(personaId, contextKey).then((result) => {
         if (cancelled || settled) return
         const liveRow =
           result.status === 'ok'
@@ -700,7 +695,7 @@ export function ChatPane({
                 .reverse()
                 .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
             : undefined
-        if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+        if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
           finalize(result)
           return
         }
@@ -709,7 +704,7 @@ export function ChatPane({
     }, CONTENT_POLL_INTERVAL_MS)
 
     pollTimeoutId = window.setTimeout(() => {
-      commands.listMessages(personaId, contextKey).then((result) => {
+      chatApi.listMessages(personaId, contextKey).then((result) => {
         if (cancelled || settled) return
         const liveRow =
           result.status === 'ok'
@@ -717,7 +712,7 @@ export function ChatPane({
                 .reverse()
                 .find((m) => m.sender === 'assistant' && m.focus_run_id === activeRunId)
             : undefined
-        if (liveRow && isFreshReply(liveRow.content, activeRunId, resumingRef.current)) {
+        if (liveRow && isNewReply(liveRow, activeRunId, resumingRef.current)) {
           // Content arrived in the same tick the timeout fired -- resolve
           // normally, same as the interval poll below would have.
           finalize(result)
@@ -853,6 +848,7 @@ export function ChatPane({
 
     setSendError(null)
     setCrossPersonaCheckError(null)
+    followEndRef.current = true
     resolveCrossPersonaConfirmation()
       .then(async (confirmedFactIds) => {
         if (confirmedFactIds === null || chat.stale) {
@@ -866,6 +862,7 @@ export function ChatPane({
         // holds this turn, so text typed meanwhile is kept.
         setDraft((current) => (current.trim() === text ? '' : current))
         setProvenanceOmitted(false)
+        setSearchRound((round) => round + 1)
         // items.id=904 step 8: the dev simulation answers the first send of a chat with
         // plan_required, so the chooser can be seen with no model-block Focus.
         if (import.meta.env.DEV && simulatedSendNeedsPlan(contextKey)) {
@@ -907,6 +904,19 @@ export function ChatPane({
       })
   }, [draft, personaId, contextKey, focusId, resolveCrossPersonaConfirmation, sendGuard, chatReads])
 
+  // items.id=1080: stop the reply being written. What was read is kept.
+  const handleStop = useCallback((runId: string) => {
+    setStoppingRunId(runId)
+    setStopError(null)
+    void commands.cancelChatStream(runId).then((result) => {
+      // 'stream_not_found': the reply finished first, so there is nothing to say.
+      if (result.status === 'error' && result.error !== 'stream_not_found') {
+        setStopError({ runId, message: result.error })
+        setStoppingRunId(null)
+      }
+    })
+  }, [])
+
   // The transcript row that should render liveContent instead of its own
   // (still-empty, not-yet-backfilled) content -- the placeholder assistant
   // message whose focus_run_id matches the currently-active run.
@@ -925,238 +935,27 @@ export function ChatPane({
   // still-streaming response shows up here too, not just a finished one.
   const lastAssistantMessage = [...messages].reverse().find((m) => m.sender === 'assistant')
 
+  // items.id=1068: a park code is never printed. The collapsed strip shows no notice,
+  // so there such a row always reads "didn't finish".
+  const codeRowOf = (m: (typeof messages)[number], noticedRunId: string | null) =>
+    codeRowText(
+      m,
+      noticedRunId,
+      runStatuses[m.focus_run_id ?? ''],
+      m.focus_run_id !== null && (m.focus_run_id === activeRunId || m.focus_run_id === followRunId),
+    )
+  const snippetCodeRow = lastAssistantMessage ? codeRowOf(lastAssistantMessage, null) : null
   const lastAssistantSnippet = lastAssistantMessage
-    ? lastAssistantMessage.id === liveMessageId && liveContent
-      ? liveContent
-      : lastAssistantMessage.content
+    ? lastAssistantMessage.id === liveMessageId && shownContent
+      ? shownContent
+      : snippetCodeRow === null
+        ? lastAssistantMessage.content
+        : snippetCodeRow === 'didNotFinish'
+          ? t('navShell.chat.replyDidNotFinish')
+          : null
     : null
 
-  // items.id=416 (decisions.id=766): shows a copy-review outcome, then
-  // auto-clears it back to idle after COPY_REVIEW_DISPLAY_HOLD_MS --
-  // same "own timeout, not on every render" shape as the other timers here.
-  const showCopyReviewOutcome = useCallback((state: CopyReviewState) => {
-    if (copyReviewClearRef.current !== null) {
-      window.clearTimeout(copyReviewClearRef.current)
-    }
-    setCopyReview(state)
-    copyReviewClearRef.current = window.setTimeout(() => {
-      setCopyReview({ phase: 'idle' })
-      copyReviewClearRef.current = null
-    }, COPY_REVIEW_DISPLAY_HOLD_MS)
-  }, [])
-
-  // items.id=416 (decisions.id=766, core mechanism): extends Gate3 review to
-  // EVERY copy of chat content (native copy and the Copy last response
-  // button alike). Cross-message selection
-  // (items.id=416 Gap 1): treated as ONE new composition -- a single
-  // combined gate3 call against the concatenated text, not fragmented
-  // per-message sub-reviews.
-  const runCopyReview = useCallback(
-    (text: string, source: CopySource) => {
-      let revealed = false
-      let settled = false
-
-      const revealTimer = window.setTimeout(() => {
-        revealed = true
-        setCopyReview({ phase: 'scanning', source })
-      }, COPY_REVIEW_REVEAL_THRESHOLD_MS)
-
-      const finish = (state: CopyReviewState) => {
-        if (revealed) {
-          window.setTimeout(() => showCopyReviewOutcome(state), COPY_REVIEW_MIN_HOLD_MS)
-        } else {
-          showCopyReviewOutcome(state)
-        }
-      }
-
-      // items.id=501 slice 2: a flagged copy hands over to the Privacy
-      // Guardian modal. No timer applies from here on -- the 4s cap below
-      // guards only the backend request (cleared when it returns), and
-      // writing the clipboard happens later, in the continuation of the
-      // modal's own confirm click (a fresh user gesture), not the copy click.
-      const awaitConsent = (
-        payload: ConsentRequestPayload | null,
-        autoResolved: AutoResolvedSpan[],
-      ) => {
-        if (copyReviewClearRef.current !== null) {
-          window.clearTimeout(copyReviewClearRef.current)
-          copyReviewClearRef.current = null
-        }
-        setCopyReview({
-          phase: 'awaiting-consent',
-          source,
-          text,
-          payload,
-          autoResolved,
-        })
-      }
-
-      const capTimer = window.setTimeout(() => {
-        if (settled) return
-        settled = true
-        window.clearTimeout(revealTimer)
-        // Gap 2 floor: never fail silently, even on a proactive give-up
-        // rather than a real writeText() rejection.
-        finish({ phase: 'failed', source })
-      }, COPY_REVIEW_TRANSIENT_ACTIVATION_CAP_MS)
-
-      copyPayloadRef.current = null
-      commands
-        .requestChatCopyGate3Review({
-          persona_id: personaId,
-          content_text: text,
-        })
-        .then((result) => {
-          if (settled) return
-          settled = true
-          window.clearTimeout(revealTimer)
-          window.clearTimeout(capTimer)
-
-          if (result.status !== 'ok') {
-            finish({ phase: 'failed', source })
-            return
-          }
-          const data = result.data
-          if (data.pending_consent) {
-            const payload = copyPayloadRef.current
-            copyPayloadRef.current = null
-            awaitConsent(payload, data.auto_resolved)
-            return
-          }
-          if (data.approved) {
-            // Dev-only: stands in for flags/silent resolutions the Privacy
-            // Filter would have produced (none exists in the dev build).
-            // `import.meta.env.DEV` is a literal Vite replaces with `false`
-            // in a production build, so this call (and the whole module)
-            // is eliminated there.
-            const sim = import.meta.env.DEV
-              ? devSimulatedCopyFlag(
-                  text,
-                  `${COPY_REVIEW_RUN_ID_PREFIX}${personaId}-sim-${Date.now()}`,
-                )
-              : null
-            const autoResolved = [...data.auto_resolved, ...(sim?.auto ?? [])]
-            if (sim?.payload) {
-              awaitConsent(sim.payload, autoResolved)
-              return
-            }
-            // Spans gate3 resolved silently (all of them, since nothing was
-            // left for the modal) still apply to the copied text -- a
-            // keep_private span must never reach the clipboard unredacted.
-            // Null (bad offsets) fails the copy; there is no fallback to
-            // the original.
-            const approvedText =
-              autoResolved.length > 0 ? applyAllCopyDecisions(text, [], [], autoResolved) : text
-            if (approvedText === null) {
-              finish({ phase: 'failed', source })
-              return
-            }
-            void navigator.clipboard
-              .writeText(approvedText)
-              .then(() => {
-                // Silent on a fast, unflagged native pass -- "no visible
-                // interruption at all" per this item's own UX spec. The
-                // button always confirms ("Copied").
-                if (revealed || source === 'button') {
-                  finish({ phase: 'passed', source })
-                }
-              })
-              .catch(() => {
-                // Gap 2 floor: writeText() rejected (transient activation
-                // expired) -- explicit failure, never a silent no-op.
-                finish({ phase: 'failed', source })
-              })
-            return
-          }
-          finish({ phase: 'blocked', source, message: data.plain_language })
-        })
-        .catch(() => {
-          if (settled) return
-          settled = true
-          window.clearTimeout(revealTimer)
-          window.clearTimeout(capTimer)
-          finish({ phase: 'failed', source })
-        })
-    },
-    [personaId, showCopyReviewOutcome],
-  )
-
-  // items.id=501 slice 2 (decisions.id=846 addendum Q2 option A): the user
-  // confirmed the flagged copy's modal. One action, one outcome: record the
-  // decisions (keyed to the copy review's synthetic key -- no message row),
-  // then write the DECIDED text to the clipboard. Both happen here, in the
-  // continuation of the modal's confirm click, so the clipboard write has a
-  // fresh user gesture even when the modal was open long past the original
-  // click's transient-activation window. Fails closed: if the decisions
-  // cannot be recorded or applied, nothing is copied.
-  const handleCopyConsentResolve = useCallback(
-    (decisions: ElementDecision[]) => {
-      const pending = copyReview
-      if (pending.phase !== 'awaiting-consent' || !pending.payload) return
-      const { source, text, payload, autoResolved } = pending
-      const finalText = applyAllCopyDecisions(text, payload.spans, decisions, autoResolved)
-      if (finalText === null) {
-        showCopyReviewOutcome({ phase: 'failed', source })
-        return
-      }
-      setCopyReview({ phase: 'scanning', source })
-      commands
-        .submitChatCopyConsentDecision({
-          run_id: payload.focus_run_id,
-          persona_id: personaId,
-          decisions_json: JSON.stringify(decisions),
-        })
-        .then((result) => {
-          if (result.status !== 'ok') {
-            showCopyReviewOutcome({ phase: 'failed', source })
-            return
-          }
-          return navigator.clipboard
-            .writeText(finalText)
-            .then(() => showCopyReviewOutcome({ phase: 'passed', source }))
-        })
-        .catch(() => showCopyReviewOutcome({ phase: 'failed', source }))
-    },
-    [copyReview, personaId, showCopyReviewOutcome],
-  )
-
-  // Cancel leaves the clipboard untouched: nothing was written before the
-  // modal (the native path already preventDefault()ed, the button never
-  // writes first), and nothing is recorded.
-  const handleCopyConsentCancel = useCallback(() => {
-    copyPayloadRef.current = null
-    setCopyReview({ phase: 'idle' })
-  }, [])
-
-  // The consent_request event carries a copy review's payload (focus_run_id
-  // = the review's synthetic key). Buffer it for the command's own response
-  // (the event fires first), or hand it to the already-open modal. Detached
-  // on unmount per CLAUDE.md.
-  useEffect(() => {
-    let unlisten: UnlistenFn | undefined
-    let cancelled = false
-    listen<ConsentRequestPayload>('consent_request', (event) => {
-      if (!event.payload.focus_run_id.startsWith(COPY_REVIEW_RUN_ID_PREFIX)) return
-      copyPayloadRef.current = event.payload
-      setCopyReview((current) =>
-        current.phase === 'awaiting-consent' && current.payload === null
-          ? { ...current, payload: event.payload }
-          : current,
-      )
-    }).then((fn) => {
-      if (cancelled) {
-        fn()
-      } else {
-        unlisten = fn
-      }
-    })
-    return () => {
-      cancelled = true
-      unlisten?.()
-    }
-  }, [])
-
-  const copyModalOpen = copyReview.phase === 'awaiting-consent'
+  const copyModalOpen = copyState.phase === 'awaiting-consent'
   useEffect(() => {
     onCopyModalOpenChange?.(copyModalOpen)
   }, [copyModalOpen, onCopyModalOpenChange])
@@ -1170,84 +969,26 @@ export function ChatPane({
     runCopyReview(reply.content, 'button')
   }, [messages, runCopyReview])
 
-  // items.id=416 (decisions.id=766, core mechanism): the native `copy`
-  // event (Ctrl+C / right-click-copy) on this transcript -- click-initiated
-  // only (this event IS the user's copy gesture), covering every copy path
-  // alongside the Copy last response button. Hard scope boundary
-  // (must be preserved): never fires on or inspects clipboard contents from
-  // outside this element, never a background poll, never
-  // navigator.clipboard.readText() -- strictly reactive to a copy gesture
-  // on QR's own rendered content, per the locked
-  // no-passive-clipboard-monitoring rule.
-  //
-  // items.id=547 fix: a native `copy` event's target/bubble path is the
-  // FOCUSED element (or body/document if nothing is focused), never the
-  // selection's own container (Clipboard API spec + confirmed live) --
-  // message content here (<li>/<span>) has no tabIndex, so a mouse-drag
-  // selection over transcript text never moves focus into a JSX
-  // `onCopy`-bound <ul>, and that handler silently never fired. Attaching
-  // at `document` instead sidesteps focus entirely -- `copy` always
-  // bubbles to `document` regardless of what's focused -- and relevance is
-  // determined the same way the per-li filter below already did: whether
-  // the actual selection Range intersects this transcript's own list
-  // element, a purely geometric check independent of focus. Deliberately
-  // does NOT preventDefault until that check passes, so a copy elsewhere
-  // in the app (including out of an <input>/<textarea>, whose own internal
-  // selection window.getSelection() can't see at all) is left completely
-  // untouched -- same passthrough-by-default safety the old bubble-scoped
-  // handler had implicitly, just made explicit now that this listens
-  // app-wide.
+  // items.id=416 (decisions.id=766): every copy of chat content is reviewed,
+  // by selection here (useCopyGestures: native copy, drag-out and PRIMARY) or
+  // by the Copy last response button. A selection across messages is ONE new
+  // composition: a single review of the concatenated text.
   const messageListRef = useRef<HTMLUListElement>(null)
-  // M-15 (handoff 4 task 10): dragging selected transcript text into another
-  // window fires no `copy` event, so it would leave without the review above.
-  // A drag out of the transcript is refused; copying goes through Ctrl+C or
-  // the Copy last response button, which are reviewed.
-  const blockTranscriptDrag = (e: React.DragEvent) => {
-    e.preventDefault()
-  }
-  // M-15 (items.id=1035): a transcript selection also leaves through the
-  // Linux PRIMARY selection (middle-click paste); see transcriptSelection.ts.
-  useEffect(
-    () =>
-      watchTranscriptSelection(
-        document,
-        () => messageListRef.current,
-        () => void commands.releasePrimarySelection(),
-        window,
-      ),
-    [],
-  )
-  useEffect(() => {
-    const handleDocumentCopy = (e: ClipboardEvent) => {
-      const listEl = messageListRef.current
-      if (!listEl) return
-
-      const selection = window.getSelection()
-      // Copy unrelated to this transcript (or nothing selected): left alone.
-      if (!selection || !selectionTouches(listEl, selection)) return
-
-      const text = selection.toString()
-      const range = selection.getRangeAt(0)
-
-      e.preventDefault() // synchronous, before any async work
-
-      const selectedMessages = Array.from(
-        listEl.querySelectorAll<HTMLLIElement>('li[data-message-id]'),
-      ).filter((li) => range.intersectsNode(li))
-
-      if (selectedMessages.length === 0) {
+  const blockTranscriptDrag = useCopyGestures(
+    () => messageListRef.current,
+    (text, range, list) => {
+      const touchesMessage = Array.from(
+        list.querySelectorAll<HTMLLIElement>('li[data-message-id]'),
+      ).some((li) => range.intersectsNode(li))
+      if (!touchesMessage) {
         // Selection touched no message content (pure chrome/whitespace) --
         // nothing Gate3-relevant to review.
         void navigator.clipboard.writeText(text)
         return
       }
-
       runCopyReview(text, 'native')
-    }
-
-    document.addEventListener('copy', handleDocumentCopy)
-    return () => document.removeEventListener('copy', handleDocumentCopy)
-  }, [runCopyReview])
+    },
+  )
 
   // items.id=391 (Jason, 2026-09-02): the transcript never auto-scrolled
   // to the newest message at all -- confirmed as the actual blocker
@@ -1262,35 +1003,63 @@ export function ChatPane({
   // at (the newest message) is immediately visible, no manual scrolling
   // needed before they can even find the copy button.
   const transcriptRef = useRef<HTMLDivElement>(null)
+  // items.id=1080: it follows only a reader who is at the end, so scrolling up
+  // to read while a reply is written stays put. Sending and re-expanding go back.
+  useEffect(() => {
+    followEndRef.current = true
+    const el = transcriptRef.current
+    if (collapsed || !el) return
+    const noteScroll = () => {
+      followEndRef.current = atEnd(el)
+    }
+    el.addEventListener('scroll', noteScroll)
+    return () => el.removeEventListener('scroll', noteScroll)
+  }, [collapsed])
+  useLayoutEffect(() => {
+    if (collapsed) return
+    const el = transcriptRef.current
+    if (!el) return
+    if (followEndRef.current) el.scrollTop = el.scrollHeight
+  }, [collapsed, messages, shownContent])
+
+  // items.id=939: the web search card under the transcript shortens it, which
+  // would hide the end of the reply. A transcript that was at its end stays there.
   useEffect(() => {
     if (collapsed) return
     const el = transcriptRef.current
     if (!el) return
-    el.scrollTop = el.scrollHeight
-  }, [collapsed, messages])
-
-  useEffect(() => {
-    return () => {
-      if (copyReviewClearRef.current !== null) {
-        window.clearTimeout(copyReviewClearRef.current)
-      }
-    }
-  }, [])
+    let height = el.clientHeight
+    const observer = new ResizeObserver(() => {
+      if (keepsEnd(el, height)) el.scrollTop = el.scrollHeight
+      height = el.clientHeight
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [collapsed])
 
   // Disabled while a reply is generating, while a copy is in flight (scan,
   // modal), and when there is no copyable newest reply.
   const copyInFlight =
-    copyReview.phase === 'scanning' ||
-    copyReview.phase === 'awaiting-consent'
+    copyState.phase === 'scanning' || copyState.phase === 'awaiting-consent'
   const copyLastDisabled = isGenerating || copyInFlight || lastCopyableReply === null
-  const copyLastLabel =
-    copyReview.phase === 'scanning' || copyReview.phase === 'awaiting-consent'
-      ? t('navShell.chat.copyLastChecking')
-      : copyReview.phase === 'passed'
-        ? t('navShell.chat.copyLastCopied')
-        : copyReview.phase === 'failed' || copyReview.phase === 'blocked'
-          ? t('navShell.chat.copyLastFailed')
-          : t('navShell.chat.copyLastButton')
+  const copyLastLabel = copyInFlight
+    ? t('navShell.chat.copyLastChecking')
+    : copyState.phase === 'passed'
+      ? t('navShell.chat.copyLastCopied')
+      : copyState.phase === 'failed' ||
+          copyState.phase === 'blocked' ||
+          copyState.phase === 'nothing-left'
+        ? t('navShell.chat.copyLastFailed')
+        : t('navShell.chat.copyLastButton')
+  // The button's label says copied or failed; a reason or a removal needs
+  // words too (audit M-7), and the floor has no transcript to hold them.
+  const copyButtonNotice =
+    copyState.phase !== 'idle' &&
+    copyState.phase !== 'scanning' &&
+    copyState.source === 'button' &&
+    (copyState.phase === 'blocked' ||
+      copyState.phase === 'nothing-left' ||
+      (copyState.phase === 'passed' && copyState.removed))
 
   // items.id=817: the words of the "waiting to retry" row. The provider name is
   // the provider row's display name (data); until it is known the row says
@@ -1347,10 +1116,27 @@ export function ChatPane({
       })
     : ''
 
+  const replyAnnouncement =
+    replyTold === 'writing'
+      ? t('navShell.chat.replyWriting')
+      : replyTold === 'ready'
+        ? t('navShell.chat.replyReady')
+        : replyTold === 'stopped'
+          ? t('navShell.chat.replyStoppedNews')
+          : replyTold === 'didNotFinish'
+            ? t('navShell.chat.replyFailedNews')
+            : ''
+
   // The newest final failure's sentence, for the one polite announcement.
-  const finalFailureAnnouncement =
-    [...messages].reverse().find((m) => noticeFor(m, { get: finalFailureOf }) !== undefined)
-      ?.content ?? ''
+  const announced = [...messages].reverse().find((m) => noticeFor(m, { get: finalFailureOf }) !== undefined)
+  const announcedCodeRow = announced ? codeRowOf(announced, null) : null
+  const finalFailureAnnouncement = !announced
+    ? ''
+    : announcedCodeRow === null
+      ? announced.content
+      : announcedCodeRow === 'didNotFinish'
+        ? t('navShell.chat.replyDidNotFinish')
+        : ''
 
   // Try again on a final failure: resume the parked run. The run was
   // checkpointed at the step that failed, so it runs that step again from a
@@ -1362,7 +1148,9 @@ export function ChatPane({
   // this chat counts: one of its replies, or the run being shown.
   const chatRunIdsRef = useRef<Set<string>>(new Set())
   const shownRunIdRef = useRef<string | null>(null)
+  const messagesRef = useRef<typeof messages>([])
   useEffect(() => {
+    messagesRef.current = messages
     const ids = new Set<string>()
     for (const m of messages) if (m.focus_run_id) ids.add(m.focus_run_id)
     if (activeRunId) ids.add(activeRunId)
@@ -1374,8 +1162,15 @@ export function ChatPane({
     let unlisten: UnlistenFn | undefined
     listen<RunStatusPayload>('run-status-update', (event) => {
       const { focus_run_id: runId, status, park_code: code, crisis_resource_block: crisis } = event.payload
+      if (status !== 'awaiting_user') runMoves.noteMoved(runId)
       if (!chatRunIdsRef.current.has(runId)) return
+      setRunStatuses((known) => (known[runId] === status ? known : { ...known, [runId]: status }))
+      if (startedAgain(status, runId, messagesRef.current, contextKey, seenParkedRuns.has(runId))) {
+        setFollowRunId(runId)
+      }
       if (status === 'awaiting_user' && typeof code === 'string' && code !== '') {
+        seenParkedRuns.add(runId)
+        runMoves.notePark()
         setRunStop({ runId, code })
         // The parked run writes nothing more until it is resumed, so the pane stops
         // showing it as writing; otherwise the notice's buttons stay disabled behind
@@ -1398,7 +1193,113 @@ export function ChatPane({
       cancelled = true
       unlisten?.()
     }
-  }, [contextKey, personaId])
+  }, [contextKey, personaId, runMoves, seenParkedRuns])
+
+  // items.id=1068: the dialog refused the review and the run is cancelled.
+  useEffect(
+    () =>
+      onReviewDeclined((runId) => {
+        if (!chatRunIdsRef.current.has(runId)) return
+        runMoves.noteMoved(runId)
+        setRunStatuses((known) => ({ ...known, [runId]: 'cancelled' }))
+        setRunStop((current) => (current?.runId === runId ? null : current))
+        setActiveRunId((current) => (current === runId ? null : current))
+        setFollowRunId((current) => (current === runId ? null : current))
+      }),
+    [runMoves],
+  )
+
+  // items.id=1068: the status of each parked-code row, read once. One that is already
+  // working again (resumed while this chat was not shown) is followed.
+  const unknownCodeRuns = codeRowRunIds(messages, contextKey)
+    .filter((id) => !(id in runStatuses))
+    .join(' ')
+  useEffect(() => {
+    if (unknownCodeRuns === '') return
+    let cancelled = false
+    for (const runId of unknownCodeRuns.split(' ')) {
+      chatApi.getRunStatus(runId, personaId).then((result) => {
+        if (cancelled || result.status !== 'ok') return
+        // No status: a run the backend no longer knows. It is not working.
+        const status = result.data ?? ''
+        // An event that arrived meanwhile is newer than this read.
+        setRunStatuses((known) => (runId in known ? known : { ...known, [runId]: status }))
+        if (isActiveStatus(status)) {
+          seenParkedRuns.add(runId)
+          setFollowRunId(runId)
+        }
+      })
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [unknownCodeRuns, personaId, seenParkedRuns])
+
+  // items.id=1068: a run that parked with no event for this pane (closed, another chat,
+  // before a restart, or before the run's id was known) is read while the pane is idle:
+  // the newest run of this chat that is awaiting_user.
+  const parkRunIds = parkCandidates(messages, contextKey).join(' ')
+  const idle = activeRunId === null
+  useEffect(() => {
+    if (!idle || parkRunIds === '') return
+    const reads = latestReads()
+    const read = reads.begin()
+    findParkedRun(chatApi.parkReads(personaId), parkRunIds.split(' '), settledRuns, runMoves, read).then((found) => {
+      if (read.stale || !found) return
+      seenParkedRuns.add(found.runId)
+      setRunStop((current) => (current?.runId === found.runId ? current : found))
+    })
+    return () => reads.cancel()
+  }, [personaId, contextKey, parkRunIds, idle, settledRuns, seenParkedRuns, runMoves])
+
+  // items.id=1068: "Write it on this computer" is offered only where it can help. The
+  // answer is held for the very notice it was asked for.
+  const [localHelpsFor, setLocalHelpsFor] = useState<object | null>(null)
+  useEffect(() => {
+    if (!runStop || !mayOfferLocal(runStop.code)) return
+    const reads = latestReads()
+    const read = reads.begin()
+    const api = {
+      getRunPark: chatApi.parkReads(personaId).getRunPark,
+      getRunPlan: () => getRunPlan(personaId, contextKey, focusId),
+    }
+    localCanHelp(api, runStop.runId).then((helps) => {
+      if (!read.stale && helps) setLocalHelpsFor(runStop)
+    })
+    return () => reads.cancel()
+  }, [runStop, personaId, contextKey, focusId])
+
+  /** Shows a parked run as writing again, whoever resumed it. The content polls must not
+   *  take what the parked row holds for the new reply (the same baseline Try again on a
+   *  failure sets). */
+  const followRun = useCallback((runId: string, staleContent: string) => {
+    const baseline: ResumeBaseline = { runId, staleContent }
+    resumingRef.current = baseline
+    setResuming(baseline)
+    setActiveRunId(runId)
+  }, [])
+
+  // items.id=1068: a run resumed outside this pane (the review dialog) is followed once
+  // the pane is idle; while it still tracks the run's park, this waits.
+  useEffect(() => {
+    if (followRunId === null || !idle) return
+    const reads = latestReads()
+    const read = reads.begin()
+    Promise.all([
+      chatApi.listMessages(personaId, contextKey),
+      chatApi.getRunStatus(followRunId, personaId),
+    ]).then(([listed, status]) => {
+      if (read.stale || listed.status !== 'ok') return
+      setMessages(listed.data)
+      setFollowRunId(null)
+      const plan = followPlan(
+        replyRow(listed.data, followRunId, contextKey),
+        status.status === 'ok' ? status.data : null,
+      )
+      if (plan) followRun(followRunId, plan.staleContent)
+    })
+    return () => reads.cancel()
+  }, [followRunId, idle, personaId, contextKey, followRun])
 
   /** resume_run for a parked run (the stop notice's Try again, and after an approval
    *  made from the notice). The run then reports through the normal events. */
@@ -1406,24 +1307,28 @@ export function ChatPane({
     (runId: string) => {
       setRunStopBusy(true)
       setTryAgainError(null)
-      setActiveRunId(runId)
-      commands
-        .resumeRun({ run_id: runId, persona_id: personaId })
+      runMoves.noteMoved(runId)
+      const row = [...messages].reverse().find((m) => m.sender === 'assistant' && m.focus_run_id === runId)
+      followRun(runId, row?.content ?? '')
+      const undo = (message: string) => {
+        resumingRef.current = null
+        setResuming(null)
+        setActiveRunId(null)
+        setTryAgainError({ runId, message })
+      }
+      chatApi
+        .resumeRun(runId, personaId)
         .then((result) => {
           if (result.status === 'ok') {
             setRunStop((current) => (current?.runId === runId ? null : current))
           } else {
-            setActiveRunId(null)
-            setTryAgainError({ runId, message: result.error })
+            undo(result.error)
           }
         })
-        .catch((e: unknown) => {
-          setActiveRunId(null)
-          setTryAgainError({ runId, message: e instanceof Error ? e.message : String(e) })
-        })
+        .catch((e: unknown) => undo(e instanceof Error ? e.message : String(e)))
         .finally(() => setRunStopBusy(false))
     },
-    [personaId],
+    [personaId, messages, runMoves, followRun],
   )
 
   const handleStopAction = (action: StopAction) => {
@@ -1520,7 +1425,10 @@ export function ChatPane({
           </span>
         </button>
       ) : (
-        <div className="chat-pane__transcript" ref={transcriptRef}>
+        <div
+          className="chat-pane__transcript"
+          ref={transcriptRef}
+        >
           {loadError && (
             <p role="alert">
               {t('navShell.chat.loadError', { message: sharedErrorText(t, loadError) })}
@@ -1529,8 +1437,13 @@ export function ChatPane({
           {messages.length === 0 && !loadError && (
             <p>{t('navShell.chat.emptyTranscript')}</p>
           )}
+          {messages.length === 0 && !loadError && firstUseName !== null && (
+            <p>{t('navShell.chat.firstUseLine', { name: firstUseName })}</p>
+          )}
           <ul className="chat-pane__message-list" ref={messageListRef} onDragStart={blockTranscriptDrag}>
             {messages.map((m) => {
+              const codeRow = codeRowOf(m, runStop?.runId ?? null)
+              const codeText = codeRow === 'didNotFinish' ? t('navShell.chat.replyDidNotFinish') : ''
               return (
                 <li
                   key={m.id}
@@ -1539,7 +1452,7 @@ export function ChatPane({
                 >
                   {noticeFor(m, { get: finalFailureOf }) && resumingNow?.runId !== m.focus_run_id ? (
                     <FinalFailureNotice
-                      sentence={m.content}
+                      sentence={codeRow === null ? m.content : codeText}
                       busy={isGenerating}
                       onTryAgain={() => handleTryAgain(m)}
                     />
@@ -1547,49 +1460,30 @@ export function ChatPane({
                     <span className="chat-pane__message-content">
                       {resumingNow?.runId === m.focus_run_id && m.is_error
                         ? ''
-                        : m.id === liveMessageId && liveContent
-                          ? liveContent
-                          : emptyReplyNotice(m, deadRunIds) === 'stopped'
-                            ? t('navShell.chat.replyStopped')
-                            : emptyReplyNotice(m, deadRunIds) === 'didNotFinish'
-                              ? t('navShell.chat.replyDidNotFinish')
-                              : m.content}
+                        : m.id === liveMessageId && shownContent
+                          ? shownContent
+                          : codeRow !== null
+                            ? codeText
+                            : emptyReplyNotice(m, deadRunIds) === 'stopped'
+                              ? t('navShell.chat.replyStopped')
+                              : emptyReplyNotice(m, deadRunIds) === 'didNotFinish'
+                                ? t('navShell.chat.replyDidNotFinish')
+                                : m.content}
                     </span>
                   )}
                   {isIncompleteReply(m) && m.id !== liveMessageId && (
                     <span className="chat-pane__incomplete-note">
-                      {t('navShell.chat.replyIncomplete')}
+                      {m.reply_status === 'cancelled'
+                        ? t('navShell.chat.replyStoppedPartway')
+                        : t('navShell.chat.replyIncomplete')}
                     </span>
                   )}
                 </li>
               )
             })}
           </ul>
-          {copyReview.phase === 'scanning' && copyReview.source === 'native' && (
-            <p className="chat-pane__copy-review-notice" aria-live="polite">
-              {t('navShell.chat.copyScanning')}
-            </p>
-          )}
-          {copyReview.phase === 'passed' && copyReview.source === 'native' && (
-            <p className="chat-pane__copy-review-notice" aria-live="polite">
-              {t('navShell.chat.copyScanPassed')}
-            </p>
-          )}
-          {copyReview.phase === 'blocked' && copyReview.source === 'native' && (
-            <p
-              role="alert"
-              className="chat-pane__copy-review-notice chat-pane__copy-review-notice--blocked"
-            >
-              {copyReview.message ?? t('navShell.chat.copyBlocked')}
-            </p>
-          )}
-          {copyReview.phase === 'failed' && copyReview.source === 'native' && (
-            <p
-              role="alert"
-              className="chat-pane__copy-review-notice chat-pane__copy-review-notice--failed"
-            >
-              {t('navShell.chat.copyFailed')}
-            </p>
+          {copyState.phase !== 'idle' && copyState.source === 'native' && (
+            <CopyReviewNotice review={copyReview} />
           )}
           {/* items.id=817: one polite announcement per wait. The text changes only
               when a new wait starts (never per tick), and the region stays mounted
@@ -1598,6 +1492,9 @@ export function ChatPane({
           {/* items.id=831: one polite announcement when a reply becomes a final
               failure. Stays mounted, so the change is read as an update. */}
           <output className="chat-pane__sr-only">{finalFailureAnnouncement}</output>
+          {/* items.id=1080: one polite announcement as a reply starts and ends;
+              the words themselves are not read out as they arrive. */}
+          <output className="chat-pane__sr-only">{replyAnnouncement}</output>
           {isGenerating && retryRow ? (
             <div className="chat-pane__retry-wait">
               <p className="chat-pane__retry-wait-why">{retryWhy}</p>
@@ -1617,8 +1514,13 @@ export function ChatPane({
               </button>
             </div>
           ) : (
-            isGenerating && (
-              <p className="chat-pane__generating" aria-live="polite">
+            isGenerating &&
+            !streamedText && (
+              <p
+                className="chat-pane__generating"
+                aria-live="polite"
+                aria-hidden={canStop(streamed) || undefined}
+              >
                 {liveStepDisplayName
                   ? t('navShell.chat.generatingWithStep', {
                       step: liveStepDisplayName,
@@ -1627,6 +1529,11 @@ export function ChatPane({
                   : t('navShell.chat.generating', { elapsed: elapsedSeconds })}
               </p>
             )
+          )}
+          {stopError && stopError.runId === activeRunId && (
+            <p role="alert" className="chat-pane__send-error">
+              {t('navShell.chat.stopError', { message: sharedErrorText(t, stopError.message) })}
+            </p>
           )}
           {tryAgainError && (
             <p role="alert" className="chat-pane__send-error">
@@ -1650,7 +1557,7 @@ export function ChatPane({
               code={runStop.code}
               // "Choose again" and "Write it on this computer" open the plan; Try again
               // resumes. A code this build does not know offers Try again only.
-              actions={isParkCode(runStop.code) ? stopActions(runStop.code) : stopActions('')}
+              actions={stopActions(runStop.code, localHelpsFor === runStop)}
               busy={runStopBusy || activeRunId !== null || planRequest !== null}
               onAction={handleStopAction}
             />
@@ -1667,7 +1574,7 @@ export function ChatPane({
               })}
             </p>
           )}
-          {contentTimedOut && (
+          {contentTimedOut && !streamedText && (
             <p role="alert" className="chat-pane__content-timeout">
               {t('navShell.chat.contentTimeout')}
             </p>
@@ -1679,13 +1586,7 @@ export function ChatPane({
           )}
         </div>
       )}
-      <PrivacyGuardianModal
-        open={copyReview.phase === 'awaiting-consent'}
-        payload={copyReview.phase === 'awaiting-consent' ? copyReview.payload : null}
-        onResolve={handleCopyConsentResolve}
-        onCancel={handleCopyConsentCancel}
-        onDecline={handleCopyConsentCancel}
-      />
+      <CopyReviewModal review={copyReview} />
       <CrossPersonaConfirmModal
         open={pendingCrossPersonaFacts !== null}
         facts={pendingCrossPersonaFacts ?? []}
@@ -1714,6 +1615,15 @@ export function ChatPane({
           onClose={() => setPlanRequest(null)}
         />
       )}
+      {/* items.id=939: web search, the QR chat only. Its key drops the card
+          when the chat changes or a message is sent. */}
+      {focusId === 'quick-ask' && !collapsed && (
+        <SearchCard
+          key={`${personaId}:${contextKey}:${searchRound}`}
+          personaId={personaId}
+          contextKey={contextKey}
+        />
+      )}
       <form
         className="chat-pane__input-row"
         onSubmit={(e) => {
@@ -1724,13 +1634,25 @@ export function ChatPane({
         <label className="chat-pane__input-label" htmlFor={`chat-pane-input-${contextKey}`}>
           {t('navShell.chat.inputLabel')}
         </label>
-        <input
+        <textarea
           id={`chat-pane-input-${contextKey}`}
-          type="text"
           className="chat-pane__input"
+          rows={inputRows(draft)}
           value={draft}
           placeholder={t('navShell.chat.inputPlaceholder')}
           onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            // items.id=939: Enter sends, Shift+Enter is a new line.
+            const sends = enterSends({
+              key: e.key,
+              shiftKey: e.shiftKey,
+              isComposing: e.nativeEvent.isComposing,
+            })
+            if (sends) {
+              e.preventDefault()
+              handleSend()
+            }
+          }}
           onFocus={() => {
             if (collapsed) onExpand?.()
           }}
@@ -1738,19 +1660,23 @@ export function ChatPane({
         <button type="submit" disabled={draft.trim().length === 0 || sending}>
           {t('navShell.chat.sendButton')}
         </button>
+        {/* items.id=1080: here so it is in reach in the compact floor too. */}
+        {activeRunId !== null && canStop(streamed) && (
+          <button
+            type="button"
+            aria-label={t('navShell.chat.stopLabel')}
+            disabled={stoppingRunId === activeRunId}
+            onClick={() => handleStop(activeRunId)}
+          >
+            {t('navShell.chat.stop')}
+          </button>
+        )}
       </form>
       {/* items.id=501 slice 2: the generic copy affordance, in the expanded
           chat and the compact floor alike. Its label is the feedback, except
           for a block, whose reason is shown here (audit M-7): the floor has
           no transcript, where the native copy's notice sits. */}
-      {copyReview.phase === 'blocked' && copyReview.source === 'button' && (
-        <p
-          role="alert"
-          className="chat-pane__copy-review-notice chat-pane__copy-review-notice--blocked"
-        >
-          {copyReview.message ?? t('navShell.chat.copyBlocked')}
-        </p>
-      )}
+      {copyButtonNotice && <CopyReviewNotice review={copyReview} />}
       <div className="chat-pane__copy-last-row">
         <button
           type="button"

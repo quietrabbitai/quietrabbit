@@ -169,6 +169,9 @@ pub struct StoreTokens {
     /// carry scan of a hosted step and the resume pin. In memory only; empty unless a
     /// step of the pass names a device name.
     pub device_seed: crate::conductor::device_seeding::DeviceSeed,
+    /// items.id=906: the pass's Library sources, for the executor's size rule
+    /// (library_sources::PassSources::fitting).
+    pub library: crate::conductor::library_sources::PassSources,
 }
 
 impl StoreTokens {
@@ -426,6 +429,7 @@ mod tests {
 
     fn store(seeds: &[(&str, &str)], restricted: &[&str]) -> StoreTokens {
         StoreTokens {
+            library: Default::default(),
             seeds: toks(seeds),
             restricted: restricted.iter().map(|s| (*s).to_owned()).collect(),
             user_input_backed: false,

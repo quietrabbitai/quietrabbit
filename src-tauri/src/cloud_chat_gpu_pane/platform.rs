@@ -85,7 +85,9 @@ pub(super) trait PaneSurface {
     /// copy and paste bridge.
     fn is_command_modifier(&self, modifiers: &PaneEventModifiers) -> bool;
 
-    /// CEF's `native_key_code` for a forwarded key, which arrives as a Windows
-    /// key code.
-    fn native_key_code(&self, windows_key_code: i32) -> i32;
+    /// CEF's `native_key_code` for a forwarded key, from the DOM
+    /// `KeyboardEvent.code`, which every host's webview reports
+    /// (items.id=1076). 0 for one it does not know. Never log it: it names the
+    /// key the user pressed.
+    fn native_key_code(&self, dom_code: &str) -> i32;
 }

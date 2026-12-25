@@ -763,13 +763,57 @@ pub async fn metered_generate<Tz: TimeZone>(
     spend: &SpendCall<'_>,
     tz: &Tz,
 ) -> Result<MeteredOutcome, SpendCallError> {
+    // items.id=952: a run whose stop token is tripped sends nothing more.
+    let stops = spend.run_id.map_or_else(Vec::new, |run| {
+        crate::auth::writer_gate::run_stop_tokens(spend.user_id, run)
+    });
     let (attempt, (), notices) = metered_core(call_ctx, req, spend, tz, || async {
-        (client.generate_metered(call_ctx, req).await, ())
+        let send = client.generate_metered(call_ctx, req);
+        match unless_stopped(&stops, send).await {
+            Ok(attempt) => (attempt, ()),
+            Err(started) => (stopped_attempt(call_ctx, started), ()),
+        }
     })
     .await?;
     match attempt.result {
         Ok(outcome) => Ok(MeteredOutcome { outcome, notices }),
         Err(e) => Err(SpendCallError::Provider(e)),
+    }
+}
+
+/// Drive `send` only while no token in `stops` is tripped (items.id=952). The check
+/// comes before EVERY poll, the first included, so once a token is tripped the send
+/// is never driven again: a request that has not left does not leave. `Err` says
+/// whether it had been polled at all (false: nothing can have been sent).
+async fn unless_stopped<T>(
+    stops: &[CancellationToken],
+    send: impl std::future::Future<Output = T>,
+) -> Result<T, bool> {
+    let mut send = std::pin::pin!(send);
+    let mut started = false;
+    std::future::poll_fn(|cx| {
+        if stops.iter().any(CancellationToken::is_cancelled) {
+            return std::task::Poll::Ready(Err(started));
+        }
+        started = true;
+        send.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
+/// The attempt of a send the stop ended. Never shown: the executor ends a stopped
+/// step as stopped. A send that never started is released; one that had started may
+/// have reached the provider, so its reservation is settled as such.
+fn stopped_attempt(call_ctx: &CallContext, started: bool) -> HostedAttempt {
+    HostedAttempt {
+        result: Err(ProviderError::Misconfigured {
+            provider: call_ctx.provider_id.clone(),
+            plain_language: String::new(),
+        }),
+        usage: None,
+        rate_limit: Default::default(),
+        http_status: None,
+        reached_provider: started,
     }
 }
 

@@ -224,6 +224,36 @@ impl GroupFact {
 // PersonalTrack
 // ---------------------------------------------------------------------------
 
+/// One voice_profiles row as the run holds it (items.id=1059).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceRow {
+    pub precedence: i64,
+    /// None speaks for every document type.
+    pub document_type: Option<String>,
+    pub attribute: String,
+    pub value: String,
+}
+
+/// The profile for a run of `document_type` (decisions.id=942 Q18, items.id=1059
+/// D2): precedence decides first, and at one precedence a row for this type beats
+/// an untyped row. Rows for another type are never read, and with no type only the
+/// untyped rows are.
+pub fn resolve_voice_rows(
+    rows: &[VoiceRow],
+    document_type: Option<&str>,
+) -> IndexMap<String, String> {
+    let mut applicable: Vec<&VoiceRow> = rows
+        .iter()
+        .filter(|r| r.document_type.is_none() || r.document_type.as_deref() == document_type)
+        .collect();
+    // Stable, so rows that tie keep the order they were read in. Last one wins.
+    applicable.sort_by_key(|r| (r.precedence, r.document_type.is_some()));
+    applicable
+        .into_iter()
+        .map(|r| (r.attribute.clone(), r.value.clone()))
+        .collect()
+}
+
 // NOT derived: Serialize, Deserialize — PersonalTrack is NEVER serialized.
 // INVARIANT: Re-fetched fresh from personal.db on every resume.
 // Only PersonalContextManifest (field names + hashes) goes into snapshots. The
@@ -253,7 +283,9 @@ pub struct PersonalTrack {
     /// rather than reusing its keyspace. Populated at INITIALIZE (items.id
     /// =296), read-only after seal.
     group_facts: IndexMap<String, GroupFact>,
+    /// The untyped layer: what a run with no document type reads.
     voice_profile: IndexMap<String, String>,
+    voice_rows: Vec<VoiceRow>,
     persona_context: IndexMap<String, String>,
     source_versions: IndexMap<String, String>,
     /// Cross-Persona entity_facts rows omitted this run by
@@ -272,6 +304,7 @@ impl PersonalTrack {
             entity_facts: IndexMap::new(),
             group_facts: IndexMap::new(),
             voice_profile: IndexMap::new(),
+            voice_rows: Vec::new(),
             persona_context: IndexMap::new(),
             source_versions: IndexMap::new(),
             omitted_cross_persona_facts: Vec::new(),
@@ -313,14 +346,31 @@ impl PersonalTrack {
         Ok(())
     }
 
+    /// Set an untyped profile: the same values for every document type.
     pub fn set_voice_profile(
         &mut self,
         profile: IndexMap<String, String>,
     ) -> Result<(), TrackError> {
+        let rows = profile
+            .into_iter()
+            .map(|(attribute, value)| VoiceRow {
+                precedence: 0,
+                document_type: None,
+                attribute,
+                value,
+            })
+            .collect();
+        self.set_voice_rows(rows)
+    }
+
+    /// Set every voice row of the Persona. The document type is chosen per step
+    /// (voice_profile_for), because it is not known when the track is built.
+    pub fn set_voice_rows(&mut self, rows: Vec<VoiceRow>) -> Result<(), TrackError> {
         if self.sealed {
             return Err(TrackError::SealedTrack);
         }
-        self.voice_profile = profile;
+        self.voice_profile = resolve_voice_rows(&rows, None);
+        self.voice_rows = rows;
         Ok(())
     }
 
@@ -385,6 +435,10 @@ impl PersonalTrack {
 
     pub fn voice_profile(&self) -> &IndexMap<String, String> {
         &self.voice_profile
+    }
+
+    pub fn voice_profile_for(&self, document_type: Option<&str>) -> IndexMap<String, String> {
+        resolve_voice_rows(&self.voice_rows, document_type)
     }
 
     pub fn persona_context(&self) -> &IndexMap<String, String> {
@@ -554,6 +608,20 @@ pub struct TaskStep {
     pub producer: Option<StepProducer>,
 }
 
+/// Numbers about one streamed local reply (items.id=1080), in milliseconds but
+/// for the token count. No text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTiming {
+    /// From the user's message arriving to the first words leaving for the
+    /// screen.
+    pub first_words_ms: Option<u64>,
+    /// From the model request to its first piece.
+    pub model_first_words_ms: Option<u64>,
+    pub load_ms: Option<u64>,
+    pub output_tokens: Option<u32>,
+    pub generation_ms: Option<u64>,
+}
+
 /// items.id=592: who produced a step's reply. Internal: never crosses IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepProducer {
@@ -567,6 +635,14 @@ pub struct StepProducer {
     /// recorded before this field loads with None.
     #[serde(default)]
     pub provider_id: Option<String>,
+    /// items.id=1078 (decisions.id=1008 point 2): the instruction pieces the local
+    /// render sent, by name and version, never text. Empty for a step whose template
+    /// names none and for a hosted step.
+    #[serde(default)]
+    pub instruction_pieces: Vec<crate::conductor::instruction_pieces::PieceRef>,
+    /// How long a streamed local reply took (items.id=1080).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<ReplyTiming>,
 }
 
 // ---------------------------------------------------------------------------
@@ -778,6 +854,14 @@ mod tests {
                 model_id: "model-one".to_owned(),
                 task_type: "generate".to_owned(),
                 provider_id: Some("provider-a".to_owned()),
+                instruction_pieces: vec![crate::conductor::instruction_pieces::PieceRef {
+                    name: "core".to_owned(),
+                    version: 1,
+                }],
+                timing: Some(ReplyTiming {
+                    first_words_ms: Some(1),
+                    ..ReplyTiming::default()
+                }),
             }),
         };
         let json = serde_json::to_string(&step).unwrap();
@@ -852,6 +936,41 @@ mod tests {
         let mut track = PersonalTrack::new();
         track.seal();
         assert!(track.set_voice_profile(IndexMap::new()).is_err());
+    }
+
+    /// items.id=1059 D2.
+    #[test]
+    fn voice_rows_resolve_by_precedence_first_and_type_within_it() {
+        let row = |precedence, document_type: Option<&str>, value: &str| VoiceRow {
+            precedence,
+            document_type: document_type.map(str::to_owned),
+            attribute: "tone".to_owned(),
+            value: value.to_owned(),
+        };
+        let tone =
+            |rows: &[VoiceRow], t: Option<&str>| resolve_voice_rows(rows, t).get("tone").cloned();
+        // Typed beats untyped at one precedence, whichever was read first.
+        for rows in [
+            [
+                row(4, None, "plain"),
+                row(4, Some("cover_letter"), "formal"),
+            ],
+            [
+                row(4, Some("cover_letter"), "formal"),
+                row(4, None, "plain"),
+            ],
+        ] {
+            assert_eq!(tone(&rows, Some("cover_letter")).as_deref(), Some("formal"));
+            assert_eq!(tone(&rows, Some("essay_section")).as_deref(), Some("plain"));
+            assert_eq!(tone(&rows, None).as_deref(), Some("plain"));
+        }
+        // A higher precedence untyped row beats a lower typed one.
+        let rows = [row(3, Some("cover_letter"), "global"), row(4, None, "mine")];
+        assert_eq!(tone(&rows, Some("cover_letter")).as_deref(), Some("mine"));
+        // Only typed rows: nothing without the type.
+        let rows = [row(4, Some("cover_letter"), "formal")];
+        assert_eq!(tone(&rows, None), None);
+        assert_eq!(tone(&rows, Some("essay_section")), None);
     }
 
     #[test]

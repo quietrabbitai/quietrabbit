@@ -99,6 +99,7 @@ use crate::auth::registry::{GroupKeyRegistry, KeyRegistry, NewPhraseSlot};
 use crate::auth::user_store;
 use crate::auth::writer_gate::{self, DrainError, DrainGuard, GateError};
 use crate::commands::auth::{dummy_derivation, reset_lockout, unknown_name_key};
+use crate::persistence::recovery_confirmation_store;
 use crate::provider_credentials::session::ConnectSessions;
 use crate::task_progress::{emit_progress, TaskProgressPayload};
 
@@ -847,7 +848,7 @@ const CONFIRM_WORDS: usize = 3;
 const MAX_FAILED_CONFIRMATIONS: u8 = 5;
 
 /// `CONFIRM_WORDS` distinct 1-based positions in 1..=24, chosen at random.
-fn random_positions() -> Result<Vec<u32>, KeyRotationError> {
+pub(crate) fn random_positions() -> Result<Vec<u32>, KeyRotationError> {
     let mut chosen: Vec<u32> = Vec::new();
     while chosen.len() < CONFIRM_WORDS {
         let mut byte = [0u8; 1];
@@ -917,6 +918,41 @@ pub async fn cancel_new_recovery_phrase(
 
 fn normalise_word(w: &str) -> String {
     w.trim().to_lowercase()
+}
+
+/// Whether the re-entered words are the ones at the slot's positions. One
+/// answer for the lot: nothing says which word was wrong (items.id=637).
+pub(crate) fn answers_match(slot: &NewPhraseSlot, answers: &[WordAnswer]) -> bool {
+    let words: Vec<String> = data_key::mnemonic_from_entropy(&slot.entropy)
+        .map(|m| m.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    slot.confirm_positions.iter().all(|pos| {
+        let want = words.get(*pos as usize - 1);
+        let got = answers.iter().find(|a| a.position == *pos);
+        matches!((want, got), (Some(w), Some(a)) if normalise_word(&a.word) == *w)
+    })
+}
+
+/// Note a recovery phrase as confirmed (items.id=637). Best effort: a change
+/// or a restore never fails over this record, and an account without it is
+/// asked to make a new phrase at its next sign-in.
+///
+/// Written BEFORE the rotation that adopts the key, under the old data key, so
+/// the rotation carries it and an interrupted one finished at the next sign-in
+/// keeps it. A change that is rolled back leaves a row for a key that is not
+/// the live one, which reads as nothing.
+async fn record_confirmed_phrase(
+    user_id: &str,
+    dek: &[u8; kdf::MASTER_KEY_LEN],
+    key_epoch: u64,
+    entropy: &[u8; kdf::MASTER_KEY_LEN],
+) {
+    let public = data_key::derive_recovery_keypair(entropy, user_id).1;
+    if let Err(e) =
+        recovery_confirmation_store::record(user_id, dek, key_epoch, public.as_bytes()).await
+    {
+        log::warn!("key_rotation: couldn't record the confirmed recovery phrase: {e}");
+    }
 }
 
 /// Confirm the new phrase by re-entering the asked-for words, then rotate: the
@@ -1003,14 +1039,7 @@ async fn confirm_new_recovery_phrase_inner(
     // Check the words before anything else is spent.
     let verdict = key_registry
         .with_pending_new_phrase(|slot| {
-            let words: Vec<String> = data_key::mnemonic_from_entropy(&slot.entropy)
-                .map(|m| m.split_whitespace().map(str::to_owned).collect())
-                .unwrap_or_default();
-            let correct = slot.confirm_positions.iter().all(|pos| {
-                let want = words.get(*pos as usize - 1);
-                let got = answers.iter().find(|a| a.position == *pos);
-                matches!((want, got), (Some(w), Some(a)) if normalise_word(&a.word) == *w)
-            });
+            let correct = answers_match(slot, &answers);
             if !correct {
                 slot.failed_confirmations += 1;
             }
@@ -1035,6 +1064,13 @@ async fn confirm_new_recovery_phrase_inner(
         .ok_or(KeyRotationError::NoPendingPhrase)?;
 
     let _drain = drain_writers(&resident.user_id, writers).await?;
+    record_confirmed_phrase(
+        &resident.user_id,
+        &resident.data_key,
+        resident.key_epoch,
+        &entropy,
+    )
+    .await;
     let mut env = env_for(pool, &resident.user_id, true, Some(key_registry));
     env.accepted_damage = accepted_damage;
     let outcome = key_rotation::run_rotation(
@@ -1219,10 +1255,12 @@ async fn restore_inner(
     // Unknown account and wrong words must look the same. No Argon2 on either
     // side here, so the gap is milliseconds (items.id=807). No lock check: the
     // password lock never blocks the phrase.
-    let user = user_store::find_user_by_display_name(pool, &display_name)
+    let user = user_store::find_login_user(pool, &display_name)
         .await
         .map_err(|e| internal("user", e))?
         .ok_or(KeyRotationError::InvalidCredentials)?;
+    // From here on the stored name, whatever form was typed.
+    let display_name = user.display_name.clone();
     let state = user_store::get_key_wrapper_state(pool, &user.id)
         .await
         .map_err(|e| internal("wrapper", e))?
@@ -1280,6 +1318,7 @@ async fn restore_inner(
         // accepted: suppressing the Complete would leave the overlay up for
         // good whenever the second step is refused before its first report
         // (epoch changed, rotating flag taken, writers present).
+        record_confirmed_phrase(&user.id, &finished.new_dek, finished.to_epoch, &entropy).await;
         let outcome = key_rotation::run_rotation(
             &env,
             &finished.new_dek,
@@ -1317,6 +1356,8 @@ async fn restore_inner(
     };
 
     let _drain = drain_writers(&user.id, writers).await?;
+    // The person has just shown they hold the words.
+    record_confirmed_phrase(&user.id, &old_dek, state.wrapper.key_epoch, &entropy).await;
     let env = env_for(pool, &user.id, true, None);
     let outcome = key_rotation::run_rotation(
         &env,
@@ -1367,12 +1408,12 @@ async fn cancel_pending(
         Some(_) => Some(lockout::attempt_gate().await),
         None => None,
     };
-    let Some(user) = user_store::find_user_by_display_name(pool, display_name)
+    let Some(user) = user_store::find_login_user(pool, display_name)
         .await
         .map_err(|e| internal("user", e))?
     else {
         if password.is_some() {
-            let key = unknown_name_key(pool, display_name)
+            let key = unknown_name_key(pool, &user_store::normalise_display_name(display_name))
                 .await
                 .map_err(|e| internal("name key", e))?;
             refuse_if_locked(pool, &key).await?;
@@ -1384,6 +1425,8 @@ async fn cancel_pending(
         }
         return Err(KeyRotationError::InvalidCredentials);
     };
+    // From here on the stored name, whatever form was typed.
+    let display_name = user.display_name.as_str();
     if let Some(password) = password {
         if let Err(locked) = refuse_if_locked(pool, &LockKey::account(display_name)).await {
             dummy_derivation(password)
@@ -1579,7 +1622,9 @@ mod tests {
 
     use crate::auth::key_rotation::{FaultPoint, Phase};
     use crate::commands::auth::{
-        get_recovery_key_display, login, logout_core, LOGIN_ROTATION_INTERRUPTED,
+        confirm_first_recovery_phrase, create_or_login, get_recovery_key_display,
+        get_recovery_phrase_status, logout_core, LOGIN_ROTATION_INTERRUPTED,
+        RECOVERY_NO_PENDING_PHRASE,
     };
     use crate::persistence::{message_store, personal_store};
     use crate::persistence::{migrations, persona_store};
@@ -1692,7 +1737,7 @@ mod tests {
         }
 
         async fn login(&self, password: &str) -> Result<(), String> {
-            login(
+            create_or_login(
                 "Alice".to_owned(),
                 password.to_owned(),
                 self.registry(),
@@ -2904,11 +2949,14 @@ mod tests {
         let listed = persona_store::list_personas_for_user(&h.pool(), &user_id, &key)
             .await
             .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "persona-1");
-        assert_eq!(listed[0].display_name, "Unnamed persona");
-        // It was protected. Losing the label must not permit more.
-        assert_eq!(listed[0].persona_type, "protected");
+        // The account's first-run Persona (items.id=685) and the one added above.
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|p| p.id == "persona-1"));
+        for persona in &listed {
+            assert_eq!(persona.display_name, "Unnamed persona");
+            // Losing the label must not permit more.
+            assert_eq!(persona.persona_type, "protected");
+        }
         assert!(
             persona_store::get_persona_for_user(&h.pool(), &user_id, &key, "persona-1")
                 .await
@@ -3136,6 +3184,191 @@ mod tests {
             .unwrap_err(),
             KeyRotationError::NoPendingPhrase
         );
+    }
+
+    // -- items.id=637: the confirmed recovery phrase ---------------------
+
+    async fn phrase_status(h: &Harness) -> (bool, bool) {
+        let s = get_recovery_phrase_status(h.registry(), h.pool())
+            .await
+            .unwrap();
+        (s.confirmed, s.first_phrase_available)
+    }
+
+    async fn confirm_new(h: &Harness, shown: &NewRecoveryPhrase) {
+        let (done, _) = confirm_new_recovery_phrase_core(
+            PASSWORD.to_owned(),
+            answers_for(&shown.mnemonic, &shown.confirm_positions),
+            WritersChoice::Ask,
+            None,
+            h.registry(),
+            h.groups(),
+            h.pool(),
+            h.app.state(),
+        )
+        .await;
+        done.unwrap();
+    }
+
+    /// The whole chain of closing the app on the phrase screen: the account is
+    /// usable, the first words are gone, the forced new phrase changes the data
+    /// key, and afterwards everything still opens and nothing asks again.
+    #[tokio::test]
+    async fn closing_at_the_phrase_screen_ends_in_a_confirmed_account_with_its_data() {
+        let h = Harness::new().await;
+        let first_words = h.account().await;
+        let user_id = h.user_id().await;
+        assert_eq!(phrase_status(&h).await, (false, true));
+
+        // The process stops: every key and both phrases in memory are gone.
+        h.restart().await;
+        h.login(PASSWORD).await.unwrap();
+        assert_eq!(phrase_status(&h).await, (false, false));
+        assert_eq!(
+            get_recovery_key_display(h.registry()).await.err(),
+            Some(RECOVERY_NO_PENDING_PHRASE.to_owned())
+        );
+
+        let shown = begin_new_recovery_phrase(PASSWORD.to_owned(), h.registry(), h.pool())
+            .await
+            .unwrap();
+        assert_ne!(shown.mnemonic, first_words);
+        confirm_new(&h, &shown).await;
+
+        h.login(PASSWORD).await.unwrap();
+        assert_eq!(h.registry().with_key(|k| k.key_epoch).await, Some(2));
+        assert_eq!(phrase_status(&h).await, (true, false));
+        assert!(personal_db_opens(&user_id, "persona-1", &h.key_hex().await).await);
+
+        // A password change keeps it confirmed.
+        h.change_password(PASSWORD, NEW_PASSWORD).await.unwrap();
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(phrase_status(&h).await, (true, false));
+    }
+
+    /// The first words confirmed, then a password change: still confirmed.
+    #[tokio::test]
+    async fn a_confirmed_first_phrase_stays_confirmed_across_a_password_change() {
+        let h = Harness::new().await;
+        h.account().await;
+        let shown = get_recovery_key_display(h.registry()).await.unwrap();
+        confirm_first_recovery_phrase(
+            answers_for(&shown.mnemonic, &shown.confirm_positions),
+            h.registry(),
+            h.pool(),
+        )
+        .await
+        .unwrap();
+        h.change_password(PASSWORD, NEW_PASSWORD).await.unwrap();
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(phrase_status(&h).await, (true, false));
+    }
+
+    /// A restore by phrase proves the words, so it confirms them.
+    #[tokio::test]
+    async fn a_restore_by_phrase_confirms_the_phrase() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        h.restart().await;
+        h.restore(&words, NEW_PASSWORD).await.unwrap();
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(phrase_status(&h).await, (true, false));
+    }
+
+    /// The restore that first has to finish an interrupted change records the
+    /// words too.
+    #[tokio::test]
+    async fn a_restore_over_an_interrupted_change_confirms_the_phrase() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        h.crash_a_password_change(FaultPoint::AfterAllItems).await;
+        h.restart().await;
+        h.restore(&words, "another long passphrase here")
+            .await
+            .unwrap();
+        h.login("another long passphrase here").await.unwrap();
+        assert_eq!(phrase_status(&h).await, (true, false));
+    }
+
+    /// The record is written under the old key before the change, so a change
+    /// cut off and finished at the next sign-in keeps it.
+    #[tokio::test]
+    async fn an_interrupted_new_phrase_finished_at_sign_in_is_confirmed() {
+        let h = Harness::new().await;
+        h.account().await;
+        let user_id = h.user_id().await;
+        let entropy = data_key::generate_recovery_entropy().unwrap();
+        let (dek, epoch) = h
+            .registry()
+            .with_key(|k| (Zeroizing::new(k.data_key), k.key_epoch))
+            .await
+            .unwrap();
+        record_confirmed_phrase(&user_id, &dek, epoch, &entropy).await;
+        // Not the live key yet, so it reads as nothing.
+        assert!(!phrase_status(&h).await.0);
+        let err = h
+            .run_with(
+                vec![FaultPoint::AfterItemCommitted(0)],
+                RotationRequest::NewPhrase {
+                    password: Zeroizing::new(PASSWORD.as_bytes().to_vec()),
+                    recovery_entropy: entropy,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RotationError::SimulatedCrash), "{err:?}");
+        h.restart().await;
+        h.login(PASSWORD).await.unwrap();
+        assert_eq!(phrase_status(&h).await, (true, false));
+    }
+
+    /// A change that was rolled back leaves a row for a key that never went
+    /// live: the account is as unconfirmed as before.
+    #[tokio::test]
+    async fn a_rolled_back_new_phrase_confirms_nothing() {
+        let h = Harness::new().await;
+        h.account().await;
+        let user_id = h.user_id().await;
+        let entropy = data_key::generate_recovery_entropy().unwrap();
+        let (dek, epoch) = h
+            .registry()
+            .with_key(|k| (Zeroizing::new(k.data_key), k.key_epoch))
+            .await
+            .unwrap();
+        record_confirmed_phrase(&user_id, &dek, epoch, &entropy).await;
+        h.run_with(
+            vec![FaultPoint::FailAfterItemCommitted(0)],
+            RotationRequest::NewPhrase {
+                password: Zeroizing::new(PASSWORD.as_bytes().to_vec()),
+                recovery_entropy: entropy,
+            },
+        )
+        .await
+        .unwrap_err();
+        h.restart().await;
+        h.login(PASSWORD).await.unwrap();
+        assert_eq!(h.registry().with_key(|k| k.key_epoch).await, Some(1));
+        assert!(!phrase_status(&h).await.0);
+    }
+
+    /// A name typed with stray spaces restores the same account.
+    #[tokio::test]
+    async fn restore_finds_the_name_typed_with_spaces() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        h.restart().await;
+        let (result, _) = restore_with_recovery_phrase_core(
+            "  Alice ".to_owned(),
+            words,
+            NEW_PASSWORD.to_owned(),
+            WritersChoice::Ask,
+            h.registry(),
+            h.groups(),
+            h.pool(),
+            h.app.state(),
+        )
+        .await;
+        result.unwrap();
     }
 
     #[test]

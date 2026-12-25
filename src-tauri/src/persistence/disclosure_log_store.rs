@@ -189,6 +189,47 @@ pub(crate) async fn write_conn(
     Ok(id)
 }
 
+/// One web search row (items.id=939): the event, DuckDuckGo as the provider, and
+/// for an opened search the approved text in search_query (personal_015.sql; the
+/// recorded exception of decisions.id=1007 addendum (b)). One transaction, so a
+/// row never exists without its text.
+pub async fn write_web_search(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    event_type: &str,
+    query: Option<&str>,
+) -> Result<(), PersonalStoreError> {
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    let mut tx = sqlx::Connection::begin(&mut conn).await?;
+    let entry = DisclosureLogEntry {
+        action_id: "web-search".to_owned(),
+        focus_run_id: focus_run_id.to_owned(),
+        // Above tier 1, so What QR shared lists it.
+        execution_tier: 2,
+        abstraction_tier: None,
+        provider: Some(crate::conductor::web_search::open::PROVIDER_ID.to_owned()),
+        fields_shared: Default::default(),
+        fields_abstracted: Default::default(),
+        fields_withheld: Default::default(),
+        override_declined: false,
+        event_type: event_type.to_owned(),
+        category: None,
+        fact_key: None,
+    };
+    let id = write_conn(&mut tx, user_id, persona_id, entry).await?;
+    if let Some(query) = query {
+        sqlx::query("UPDATE disclosure_log SET search_query = ? WHERE id = ?")
+            .bind(query)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

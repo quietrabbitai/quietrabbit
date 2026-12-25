@@ -11,12 +11,15 @@
 export interface PaneKeyboardEvent {
   key: string
   keyCode: number
+  /** The physical key, for the page's `event.code` (items.id=1076). */
+  code: string
   isComposing: boolean
 }
 
 export interface PaneKeyStroke {
   type: 'RawKeyDown' | 'Char' | 'KeyUp'
   keyCode: number
+  code: string
   /** One UTF-16 code unit, 0 for none. */
   character: number
 }
@@ -43,16 +46,16 @@ export function keyDownStrokes(e: PaneKeyboardEvent): PaneKeyStroke[] {
   // it takes one Char each.
   const pair = text.length === 2
   const strokes: PaneKeyStroke[] = [
-    { type: 'RawKeyDown', keyCode: e.keyCode, character: e.key.length === 1 ? e.key.charCodeAt(0) : 0 },
+    { type: 'RawKeyDown', keyCode: e.keyCode, code: e.code, character: e.key.length === 1 ? e.key.charCodeAt(0) : 0 },
   ]
   for (let i = 0; i < text.length; i += 1) {
     const keyCode = e.key === 'Enter' ? ENTER : pair ? 0 : e.keyCode
-    strokes.push({ type: 'Char', keyCode, character: text.charCodeAt(i) })
+    strokes.push({ type: 'Char', keyCode, code: e.code, character: text.charCodeAt(i) })
   }
   return strokes
 }
 
 export function keyUpStrokes(e: PaneKeyboardEvent): PaneKeyStroke[] {
   if (isComposing(e)) return []
-  return [{ type: 'KeyUp', keyCode: e.keyCode, character: e.key.length === 1 ? e.key.charCodeAt(0) : 0 }]
+  return [{ type: 'KeyUp', keyCode: e.keyCode, code: e.code, character: e.key.length === 1 ? e.key.charCodeAt(0) : 0 }]
 }

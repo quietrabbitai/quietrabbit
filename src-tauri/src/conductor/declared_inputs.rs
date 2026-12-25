@@ -105,6 +105,12 @@ pub const DEVICE_NAMES_NEVER_IN_STARTER: &[&str] = &[
     crate::conductor::bound_spec::DEVICE_LIBRARY_BRIEF,
 ];
 
+/// items.id=906: the names that are RAW LIBRARY TEXT. No external step and no hand-off
+/// starter may name or declare one, or a variable derived from one, whatever
+/// STORE_NAMES_EXTERNAL_ALLOWED says.
+pub const RAW_SOURCE_NAMES_NEVER_EXTERNAL: &[&str] =
+    &[crate::conductor::bound_spec::LIBRARY_SOURCES_TEXT];
+
 /// The system token that renders empty at an external destination (items.id=882).
 /// An external step may not name or declare it. A local step still may.
 const PERSONA_CONTEXT: &str = "persona_context";
@@ -142,6 +148,9 @@ pub enum DeclaredInputsError {
     /// A cb-15 starter names or declares a DEVICE name, or a variable derived from one
     /// (DEVICE_NAMES_NEVER_IN_STARTER). Whatever STORE_NAMES_EXTERNAL_ALLOWED says.
     DeviceNameInStarter { action_id: String, name: String },
+    /// items.id=906: an external step or a hand-off starter names or declares raw
+    /// Library text, or a variable derived from it (RAW_SOURCE_NAMES_NEVER_EXTERNAL).
+    RawSourceInExternalStep { action_id: String, name: String },
     /// An external step names or declares {persona_context} (items.id=882,
     /// decisions.id=937 point 2). It renders EMPTY at an external destination, so a
     /// template that names it, or a declaration of it, is refused rather than left as
@@ -235,6 +244,11 @@ impl std::fmt::Display for DeclaredInputsError {
                  carries session or case content, until the outbound review of external \
                  prompts exists (items.id=884)"
             ),
+            Self::RawSourceInExternalStep { action_id, name } => write!(
+                f,
+                "step '{action_id}': an external step or a hand-off starter cannot name or \
+                 declare '{name}', which carries the text of the user's own documents"
+            ),
             Self::DeviceNameInStarter { action_id, name } => write!(
                 f,
                 "step '{action_id}': a hand-off starter cannot name or declare '{name}', which \
@@ -305,6 +319,7 @@ pub(crate) fn lint_with(
     // undeclared any more than it can name the bound name itself.
     let taint = taint_closure(steps, row_vars, bound);
     let device_taint = taint_closure_of(steps, row_vars, DEVICE_NAMES_NEVER_IN_STARTER, false);
+    let raw_taint = taint_closure_of(steps, row_vars, RAW_SOURCE_NAMES_NEVER_EXTERNAL, false);
     // items.id=922: the closure of {persona_context}, a system token the store closure
     // leaves untainted. Used only by lint_persona_carry; it changes no extraction.
     let persona_taint = taint_closure_of(steps, row_vars, &[PERSONA_CONTEXT], false);
@@ -347,6 +362,7 @@ pub(crate) fn lint_with(
             // The device names never reach a hand-off starter, whatever the flag says,
             // and this is checked FIRST so the refusal is always the explicit one.
             lint_device_names(step, &device_taint).map_err(|e| e.to_string())?;
+            lint_raw_sources(step, &raw_taint).map_err(|e| e.to_string())?;
             // {persona_context} is refused in an external step, declared or not, and
             // before the undeclared-name rule so the refusal is the explicit one
             // (items.id=882).
@@ -522,6 +538,37 @@ fn lint_device_names(
         });
     match offending {
         Some(name) => Err(DeclaredInputsError::DeviceNameInStarter {
+            action_id: step.action_id.clone(),
+            name,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// items.id=906: raw Library text stays in LOCAL steps (the flag does not relax it).
+fn lint_raw_sources(step: &ActionDefinition, raw: &Taint) -> Result<(), DeclaredInputsError> {
+    if !step.is_external_for_lint() {
+        return Ok(());
+    }
+    let is_raw = |n: &str| RAW_SOURCE_NAMES_NEVER_EXTERNAL.contains(&n) || raw.vars.contains(n);
+    let offending = step
+        .declared_inputs
+        .iter()
+        .find(|d| is_raw(d))
+        .cloned()
+        .or_else(|| {
+            find_tokens(&step.prompt_template)
+                .into_iter()
+                .find(|n| is_raw(n))
+        })
+        .or_else(|| {
+            raw.actions
+                .contains(&step.action_id)
+                .then(|| tainting_name(step, raw, RAW_SOURCE_NAMES_NEVER_EXTERNAL))
+                .flatten()
+        });
+    match offending {
+        Some(name) => Err(DeclaredInputsError::RawSourceInExternalStep {
             action_id: step.action_id.clone(),
             name,
         }),
@@ -1546,6 +1593,43 @@ mod tests {
             "{e}"
         );
         assert!(run(&rows(&["draft_quality_verdict"]), &[]).is_ok());
+    }
+
+    /// items.id=906: raw Library text never leaves in a prompt or a starter, whatever
+    /// the store-name flag says, directly, through a derived variable or through
+    /// {previous_output}. A local step reads it.
+    #[test]
+    fn raw_library_text_never_reaches_an_external_step_or_a_starter() {
+        let bound = bound_names();
+        let name = "library_sources_text";
+        assert!(bound.contains(&name));
+        let template = format!("{{{name}}}");
+        let starter = |t: &str, decl: &[&str]| {
+            let mut s = step("e", EXT, t, decl, &[]);
+            s.block_stable_id = Some("cb-15".to_owned());
+            s
+        };
+        assert!(run_open(&[(step("a", LOCAL, &template, &[], &[]), Some("v"))], bound).is_ok());
+        let refused = |rows: &[(ActionDefinition, Option<&str>)]| {
+            for e in [run(rows, bound), run_open(rows, bound)] {
+                let e = e.unwrap_err();
+                assert!(e.contains("text of the user's own documents"), "{e}");
+            }
+        };
+        refused(&[(step("e", EXT, &template, &[name], &[]), None)]);
+        refused(&[(step("e", EXT, "no tokens", &[name], &[]), None)]);
+        refused(&[(starter(&template, &[name]), None)]);
+        refused(&[
+            (step("a", LOCAL, &template, &[], &[]), Some("v1")),
+            (step("e", EXT, "{v1}", &["v1"], &[]), None),
+        ]);
+        refused(&[
+            (step("a", LOCAL, &template, &[], &[]), Some("v1")),
+            (
+                step("e", EXT, "{previous_output}", &["previous_output"], &[]),
+                None,
+            ),
+        ]);
     }
 
     /// items.id=924: the two DEVICE names. An external MODEL step may name and declare

@@ -1483,6 +1483,7 @@ mod tests {
             &both,
             &rows(&both),
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap();
@@ -1501,6 +1502,7 @@ mod tests {
             &only_brief,
             &rows(&only_brief),
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap();
@@ -1514,6 +1516,7 @@ mod tests {
             &other,
             &rows(&other),
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap();
@@ -1533,6 +1536,7 @@ mod tests {
             &none,
             &rows(&none),
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap();

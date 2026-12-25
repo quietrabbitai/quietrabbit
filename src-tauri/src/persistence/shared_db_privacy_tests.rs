@@ -321,6 +321,13 @@ async fn a_fresh_installs_shared_db_contains_no_names_types_paths_or_labels() {
     .expect("send_persona_share");
 
     // The three folder-sync settings, each with an error that embeds the path.
+    // A persona-share folder must exist, outside the data root.
+    let folders = tempfile::tempdir().expect("tempdir");
+    let folder = |name: &str| {
+        let path = folders.path().join(name);
+        std::fs::create_dir_all(&path).expect("share folder");
+        path.to_str().expect("utf-8 path").to_owned()
+    };
     let ctx = GroupSyncCtx {
         user_id: &alice.user_id,
         data_key_hex: &alice.key_hex,
@@ -347,7 +354,7 @@ async fn a_fresh_installs_shared_db_contains_no_names_types_paths_or_labels() {
         &alice.persona_id,
         "share-scan-1",
         crate::persona_sync::settings_store::SyncRole::Owner,
-        "/SENTINEL/share/path",
+        &folder("SENTINEL-share-path"),
     )
     .await
     .unwrap();
@@ -355,7 +362,7 @@ async fn a_fresh_installs_shared_db_contains_no_names_types_paths_or_labels() {
         &bob.user_id,
         &bob.key_hex,
         "share-scan-2",
-        "/SENTINEL/view/path",
+        &folder("SENTINEL-view-path"),
     )
     .await
     .unwrap();

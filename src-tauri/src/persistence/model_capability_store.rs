@@ -114,14 +114,15 @@ mod tests {
         for r in &t.rows {
             assert_eq!(r.subject, CapabilitySubject::Local, "{r:?}");
             assert!(r.provider_id.is_empty());
-            assert!(
-                matches!(
-                    r.task_type,
-                    ModelTaskType::CreativeWriting | ModelTaskType::QuickResponse
-                ),
-                "{r:?}"
-            );
-            assert_eq!(r.provenance, Provenance::JasonRead);
+            // items.id=906: the brief step's cells are the harness's.
+            let expected = match r.task_type {
+                ModelTaskType::CreativeWriting | ModelTaskType::QuickResponse => {
+                    Provenance::JasonRead
+                }
+                ModelTaskType::StructuredOutput => Provenance::HarnessLocal,
+                _ => panic!("{r:?}"),
+            };
+            assert_eq!(r.provenance, expected, "{r:?}");
             assert!(r.sample_count > 0);
         }
     }

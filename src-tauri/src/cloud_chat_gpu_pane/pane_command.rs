@@ -2,6 +2,7 @@
 //! Platform-neutral (items.id=706): the Linux host and the stub for other
 //! platforms both re-export it as `pane_host::PaneCommand`.
 
+use crate::cloud_chat_gpu_pane::text_input::TextInput;
 use crate::cloud_chat_gpu_pane::PaneKey;
 use crate::commands::cloud_chat_pane::{
     PaneEventModifiers, PaneKeyEventType, PaneMouseButton, ZoomDirection,
@@ -63,6 +64,8 @@ pub enum PaneCommand {
         key: PaneKey,
         event_type: PaneKeyEventType,
         windows_key_code: i32,
+        /// DOM `KeyboardEvent.code` (items.id=1076).
+        dom_code: String,
         character: u16,
         modifiers: PaneEventModifiers,
     },
@@ -113,8 +116,20 @@ pub enum PaneCommand {
         key: PaneKey,
         event_type: PaneKeyEventType,
         windows_key_code: i32,
+        /// DOM `KeyboardEvent.code` (items.id=1076).
+        dom_code: String,
         character: u16,
         modifiers: PaneEventModifiers,
+    },
+    /// items.id=1076: composed text for the pane.
+    PaneText {
+        key: PaneKey,
+        input: TextInput,
+    },
+    /// items.id=1076: the same for its popup; `key` is the parent pane's.
+    PopupText {
+        key: PaneKey,
+        input: TextInput,
     },
     /// items.id=853: the user closes `key`'s popup (the content-head popup
     /// close button, or Ctrl+W). `key` is the *parent* pane's key, as for

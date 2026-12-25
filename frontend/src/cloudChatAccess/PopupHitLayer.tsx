@@ -68,10 +68,10 @@ function domButton(button: number): PaneMouseButton | null {
 const PROVIDER_ID_ATTR = 'data-popup-provider-id'
 
 /** items.id=367: popup counterpart to PaneHitLayer's own `forwardKeys` --
- *  see that file's doc for why `windows_key_code`/no-native-code. */
+ *  see that file's doc for what is sent about a key. */
 function forwardKeys(providerId: string, strokes: PaneKeyStroke[], modifiers: PaneEventModifiers) {
-  for (const { type, keyCode, character } of strokes) {
-    sendInput(() => commands.forwardPopupKey(providerId, type, keyCode, character, modifiers))
+  for (const { type, keyCode, code, character } of strokes) {
+    sendInput(() => commands.forwardPopupKey(providerId, type, keyCode, code, character, modifiers))
   }
 }
 

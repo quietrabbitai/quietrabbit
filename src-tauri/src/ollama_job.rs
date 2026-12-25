@@ -703,6 +703,7 @@ mod tests {
                 (OUT.into(), out.clone().into()),
                 ("HOME".into(), dir.path().into()),
             ],
+            None,
         )
         .await;
         std::env::remove_var(SECRET);

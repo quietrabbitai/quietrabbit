@@ -32,8 +32,10 @@ export const DEV_SIMULATE_RUN_PLAN_KEY = 'qr.devSimulateRunPlan'
  *  cloud      the same, the cloud option on a plan (plan_included)
  *  too_weak   local is measured below the bar; only the cloud option can be chosen
  *  one_time   as local, in a one-time chat: the approval says one_time_chat, so the
- *             chip shows its "until Quiet Rabbit is closed" line (task125 review F5) */
-export const SIMULATED_MODES = ['local', 'cloud', 'too_weak', 'one_time'] as const
+ *             chip shows its "until Quiet Rabbit is closed" line (task125 review F5)
+ *  refused    as cloud, but every approval is refused with invalid_ceiling, to see that
+ *             the chosen card and the typed limit stay (items.id=952) */
+export const SIMULATED_MODES = ['local', 'cloud', 'too_weak', 'one_time', 'refused'] as const
 export type SimulatedMode = (typeof SIMULATED_MODES)[number]
 
 type Result<T> = { status: 'ok'; data: T } | { status: 'error'; error: string }
@@ -137,6 +139,7 @@ export class SimulatedRunPlan {
 
   approve(request: ApproveRunPlanRequest): Result<RunPlanApprovalView> {
     if (request.digest !== `sim-${this.mode}`) return { status: 'error', error: 'plan_changed' }
+    if (this.mode === 'refused') return { status: 'error', error: 'invalid_ceiling' }
     if (request.context_key) this.approvedChats.add(request.context_key)
     return {
       status: 'ok',

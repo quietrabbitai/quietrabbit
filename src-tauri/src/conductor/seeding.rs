@@ -200,6 +200,7 @@ pub async fn seed_pass(
     steps: &[ActionDefinition],
     row_vars: &[Option<String>],
     launch: &LaunchResolution,
+    pool: &sqlx::SqlitePool,
 ) -> Result<StoreTokens, SeedError> {
     let (restricted, user_input_backed) = store_state(steps, row_vars);
     let names = required_names(steps);
@@ -209,6 +210,7 @@ pub async fn seed_pass(
             restricted,
             user_input_backed,
             device_seed: Default::default(),
+            library: Default::default(),
         });
     }
     // items.id=897: the launch names are seeded from the run's launch resolution,
@@ -240,12 +242,19 @@ pub async fn seed_pass(
         .iter()
         .copied()
         .partition(|n| crate::conductor::device_seeding::is_device_seed(n));
-    if store_names.is_empty() && device_names.is_empty() {
+    // items.id=906: the sources read the shared pool (the protected rule) too.
+    let wants_library = store_names.contains(&spec::LIBRARY_SOURCES_TEXT);
+    let store_names: Vec<&'static str> = store_names
+        .into_iter()
+        .filter(|n| *n != spec::LIBRARY_SOURCES_TEXT)
+        .collect();
+    if store_names.is_empty() && device_names.is_empty() && !wants_library {
         return Ok(StoreTokens {
             seeds,
             restricted,
             user_input_backed,
             device_seed: Default::default(),
+            library: Default::default(),
         });
     }
     let mut conn = crate::persistence::output_store::open_outputs_db(user_id, persona_id, key_hex)
@@ -271,11 +280,26 @@ pub async fn seed_pass(
         seeds.extend(texts);
         device_seed = seed;
     }
+    let mut library = crate::conductor::library_sources::PassSources::default();
+    if wants_library {
+        if let Some(chat) = context_key {
+            library = crate::conductor::library_sources::read_for_pass(
+                &mut conn, pool, user_id, persona_id, key_hex, chat, focus_id,
+            )
+            .await
+            .map_err(|e| store_err(spec::LIBRARY_SOURCES_TEXT, e))?;
+        }
+        seeds.insert(
+            spec::LIBRARY_SOURCES_TEXT.to_owned(),
+            library.render(spec::DERIVED_TEXT_MAX_BYTES),
+        );
+    }
     Ok(StoreTokens {
         seeds,
         restricted,
         user_input_backed,
         device_seed,
+        library,
     })
 }
 
@@ -803,6 +827,7 @@ mod tests {
             let vars: Vec<Option<String>> = focus.iter().map(|s| s.output_var.clone()).collect();
             let (restricted, user_input_backed) = store_state(&focus, &vars);
             let tokens = StoreTokens {
+                library: Default::default(),
                 seeds: HashMap::new(),
                 restricted,
                 user_input_backed,
@@ -859,13 +884,15 @@ mod tests {
     async fn an_empty_store_gives_absent_session_names_and_present_derived_names() {
         let mut conn = mem_outputs_conn().await;
         // The two device names are read by conductor::device_seeding (they need
-        // the persona's personal.db), and the launch names (items.id=897) are
+        // the persona's personal.db), library_sources_text by seed_pass itself (it
+        // needs the shared pool), and the launch names (items.id=897) are
         // seeded from the run's launch resolution, so read_seeds is given every
         // other name.
         let all: Vec<&'static str> = spec::NAMES
             .iter()
             .copied()
             .filter(|n| !crate::conductor::device_seeding::is_device_seed(n))
+            .filter(|n| *n != spec::LIBRARY_SOURCES_TEXT)
             .filter(|n| spec::spec(n).is_some_and(|s| s.source != Source::Launch))
             .collect();
         let seeds = read_seeds(&mut conn, Some(CHAT), FOCUS, &all, Utc::now())
@@ -1745,6 +1772,7 @@ mod tests {
             &steps,
             &rows,
             &resolution(&[("launch_mode", "quick"), ("document_type", "rma_letter")]),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap();
@@ -1766,6 +1794,7 @@ mod tests {
             &steps,
             &rows,
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap_err();
@@ -1780,6 +1809,7 @@ mod tests {
             &steps,
             &rows,
             &resolution(&[("launch_answer_2", "Not A Name")]),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap_err();
@@ -1800,6 +1830,7 @@ mod tests {
             &steps,
             &rows,
             &LaunchResolution::default(),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap();
@@ -1814,6 +1845,7 @@ mod tests {
             &steps,
             &rows,
             &resolution(&[("run_change", r#"{"tone":"warm"}"#)]),
+            &sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
         )
         .await
         .unwrap();

@@ -92,6 +92,8 @@ fn ctx<'a>(focus: &'a str, run: &'a str, action: &'a str) -> WriterContext<'a> {
         user_id: "",
         data_key: None,
         turn_text: None,
+        document_type: None,
+        go_ahead: false,
     }
 }
 
@@ -2093,12 +2095,13 @@ fn the_gate_classifies_every_operation_as_the_decision_says() {
     expect.sort_unstable();
     got.sort_unstable();
     assert_eq!(got, expect);
-    // Latch suppresses writes, session_clear and artifact_clear remove data: none
-    // of them is gated.
+    // Latch suppresses writes, session_clear and artifact_clear remove data,
+    // brief_show only reads: none of them is gated.
     assert!(!Op::Latch.requires_collection_consent());
     assert!(!Op::SessionClear.requires_collection_consent());
     assert!(!Op::ArtifactClear.requires_collection_consent());
-    assert_eq!(Op::ALL.len(), GATED_OPS.len() + 3, "every op is classified");
+    assert!(!Op::BriefShow.requires_collection_consent());
+    assert_eq!(Op::ALL.len(), GATED_OPS.len() + 4, "every op is classified");
 }
 
 /// Without the current consent EVERY gated operation is refused, writes nothing,
@@ -2117,10 +2120,11 @@ async fn without_consent_every_gated_writer_is_refused_and_writes_nothing() {
 
     let writers = every_writer();
     let names: Vec<&str> = writers.iter().map(|(w, _)| w.op.as_str()).collect();
-    // every_writer() plus the latch is the whole closed set.
+    // every_writer() plus the latch and brief_show (which writes nothing) is the whole
+    // closed set.
     for o in Op::ALL {
         assert!(
-            o == Op::Latch || o.is_entity_op() || names.contains(&o.as_str()),
+            o == Op::Latch || o == Op::BriefShow || o.is_entity_op() || names.contains(&o.as_str()),
             "{} is not exercised",
             o.as_str()
         );
