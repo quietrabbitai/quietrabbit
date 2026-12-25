@@ -152,6 +152,16 @@ pub(crate) async fn open(
         }
     };
     let me = persona_identity::ensure_identity(pool, recipient_user_id, recipient_key_hex).await?;
+    // shared.db can be set back to pending: an accepted share is not taken
+    // again, so an old grant cannot bring back old content.
+    let mut shares = identity_store::open(recipient_user_id, recipient_key_hex).await?;
+    if identity_store::share_conn(&mut shares, row.share_id)
+        .await?
+        .is_some()
+    {
+        return Err(IdentityError::AlreadyAccepted.into());
+    }
+    drop(shares);
 
     let plaintext = Zeroizing::new(sharing_keypair::decrypt_own_envelope(
         sharing_private_key,

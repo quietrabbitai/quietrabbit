@@ -59,6 +59,25 @@ pub enum IdentityError {
     OldVersion(String),
     #[error("This share was made for your earlier code. Ask {0} to share it again.")]
     ForEarlierCode(String),
+    #[error("An update for this share wasn't signed by {0}, so it wasn't applied.")]
+    UpdateNotSigned(String),
+    #[error("An older update was found for this share, so it wasn't applied.")]
+    OlderUpdate,
+    #[error(
+        "This computer has no record of making this share, so nothing was sent. Share it again."
+    )]
+    NoRecordToSend,
+    #[error(
+        "This computer has no record of accepting this share, so nothing was applied. Ask for it \
+         to be shared again."
+    )]
+    NoRecordToApply,
+    #[error("This share doesn't match this computer's record of it, so nothing was sent.")]
+    RecordDiffers,
+    #[error("This share has already been accepted.")]
+    AlreadyAccepted,
+    #[error("The update couldn't be sealed.")]
+    CouldNotSeal,
     #[error("You can't enter your own code.")]
     OwnCode,
     #[error("The sharing keys couldn't be read: {0}")]
@@ -110,6 +129,14 @@ pub struct Identity {
 }
 
 impl Identity {
+    #[cfg(test)]
+    pub(crate) fn for_test(fill: u8) -> Identity {
+        Identity {
+            key: SigningKey::from_bytes(&[fill; 32]),
+            replaced_previous: false,
+        }
+    }
+
     pub fn public_key(&self) -> [u8; 32] {
         self.key.verifying_key().to_bytes()
     }

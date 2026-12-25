@@ -323,3 +323,21 @@ async fn a_grant_for_an_earlier_identity_of_the_recipient_is_refused() {
         "This share was made for your earlier code. Ask Alice to share it again."
     );
 }
+
+/// shared.db can be set back to pending: the grant is not taken twice.
+#[tokio::test]
+async fn an_accepted_grant_is_not_taken_again() {
+    let env = setup().await;
+    let alice = account(&env, "Alice", 1).await;
+    let bob = account(&env, "Bob", 2).await;
+    check(&env, &alice, &bob).await;
+    for share_type in TYPES {
+        let share = send(&env, &alice, &bob, share_type).await;
+        accept(&env, &bob, &share, share_type).await.unwrap();
+        set_column(&env, &share, "status", "pending").await;
+        assert_eq!(
+            accept(&env, &bob, &share, share_type).await.unwrap_err(),
+            "This share has already been accepted."
+        );
+    }
+}

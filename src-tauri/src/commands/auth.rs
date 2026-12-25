@@ -918,7 +918,6 @@ async fn install_session(
         pool,
         user_id,
         &personal_key_hex_for_sync,
-        &sharing_private_key,
     )
     .await;
 
@@ -930,7 +929,6 @@ async fn install_session(
         pool,
         user_id,
         &personal_key_hex_for_sync,
-        &sharing_private_key,
     )
     .await;
 

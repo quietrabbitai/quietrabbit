@@ -27,6 +27,7 @@ pub mod password_policy;
 pub mod persona_grant;
 pub mod persona_identity;
 pub mod persona_sharing;
+pub mod persona_update;
 pub mod registry;
 pub mod session;
 pub mod sharing_keypair;

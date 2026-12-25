@@ -64,11 +64,13 @@ use thiserror::Error;
 use x25519_dalek::StaticSecret;
 
 use crate::auth::persona_grant;
+use crate::auth::persona_identity::IdentityError;
 use crate::auth::persona_sharing::{
-    self, PersonaSharePayload, SharedEntityFact, SharedVoiceProfileEntry,
+    self, PersonaSharePayload, ShareType, SharedEntityFact, SharedVoiceProfileEntry,
 };
+use crate::auth::persona_update::{self, UpdateKind};
 use crate::auth::registry::KeyRegistry;
-use crate::auth::sharing_keypair::{self, SharingKeypairError};
+use crate::auth::sharing_keypair::SharingKeypairError;
 use crate::persistence::entity_store::{self, Entity, EntityFilter, OwnerFilter, ParentFilter};
 use crate::persistence::identity_store::{self, ShareRecord};
 use crate::persistence::untrusted_folder_io;
@@ -121,6 +123,9 @@ pub enum PersonaViewSyncError {
     PersonalStore(#[from] crate::persistence::personal_store::PersonalStoreError),
     #[error("Validation error: {0}")]
     Validation(String),
+    /// Shown as it is.
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
 }
 
 // ---------------------------------------------------------------------------
@@ -135,11 +140,8 @@ pub enum PersonaViewSyncError {
 enum PersonaViewUpdatePayload {
     Content {
         schema_version: String,
-        /// RFC3339, stamped fresh on every push -- compared lexicographically
-        /// against the recipient's own last-applied emitted_at (view_cache_
-        /// meta.last_synced_at) to decide "is this newer". Same reasoning
-        /// persona_sync::engine's own emitted_at field gives: filesystem
-        /// mtimes are not trustworthy across heterogeneous NAS/cloud clients.
+        /// RFC3339, when this was pushed. What is newer is decided by the
+        /// file's sequence number (auth::persona_update), never by a time.
         emitted_at: String,
         entities: Vec<Entity>,
         entity_facts: Vec<SharedEntityFact>,
@@ -149,15 +151,6 @@ enum PersonaViewUpdatePayload {
         schema_version: String,
         emitted_at: String,
     },
-}
-
-impl PersonaViewUpdatePayload {
-    fn emitted_at(&self) -> &str {
-        match self {
-            PersonaViewUpdatePayload::Content { emitted_at, .. }
-            | PersonaViewUpdatePayload::Revoked { emitted_at, .. } => emitted_at,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +338,7 @@ pub async fn accept_persona_view_share(
 pub async fn revoke_persona_view_share(
     pool: &sqlx::SqlitePool,
     owner_user_id: &str,
+    owner_key_hex: &str,
     share_id: &str,
 ) -> Result<(), PersonaViewSyncError> {
     let mut conn = pool.acquire().await?;
@@ -366,6 +360,8 @@ pub async fn revoke_persona_view_share(
             "Persona share '{share_id}' is not an accepted VIEW-ONLY share owned by user '{owner_user_id}'"
         )));
     }
+    let mut shares = identity_store::open(owner_user_id, owner_key_hex).await?;
+    identity_store::mark_share_revoked_conn(&mut shares, share_id).await?;
 
     Ok(())
 }
@@ -523,6 +519,19 @@ async fn push_if_changed_view(
     };
     // Paused while the folder is not there: nothing is created, no hash.
     untrusted_folder_io::check_folder(&settings.folder_path).await?;
+    // With whom and which Persona, from this account's own record, which also
+    // keeps a revocation that shared.db no longer shows.
+    let outgoing = persona_update::outgoing(
+        pool,
+        owner_user_id,
+        owner_personal_key_hex,
+        share_id,
+        ShareType::ViewOnly,
+        owner_persona_id,
+        recipient_user_id,
+    )
+    .await?;
+    let revoked = revoked || outgoing.revoked;
 
     let (payload, hash) = if revoked {
         let payload = PersonaViewUpdatePayload::Revoked {
@@ -581,16 +590,15 @@ async fn push_if_changed_view(
         return Ok(false);
     }
 
-    let recipient_public_key = sharing_keypair::get_public_key(pool, recipient_user_id)
-        .await?
-        .ok_or_else(|| {
-            PersonaViewSyncError::Validation(format!(
-                "Recipient user '{recipient_user_id}' has no registered sharing public key"
-            ))
-        })?;
-
-    let plaintext = serde_json::to_vec(&payload)?;
-    let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &plaintext)?;
+    let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&payload)?);
+    let kind = if revoked {
+        UpdateKind::Revoke
+    } else {
+        UpdateKind::Content
+    };
+    let sequence =
+        persona_update::reserve_sequence(owner_user_id, owner_personal_key_hex, share_id).await?;
+    let envelope = outgoing.seal(share_id, kind, sequence, &plaintext)?;
 
     untrusted_folder_io::write_update(&settings.folder_path, share_id, envelope).await?;
 
@@ -614,7 +622,6 @@ async fn pull_all_accepted_view_shares(
     pool: &sqlx::SqlitePool,
     recipient_user_id: &str,
     recipient_personal_key_hex: &str,
-    sharing_private_key: &StaticSecret,
 ) {
     let shares = match list_inbound_view_shares(pool, recipient_user_id).await {
         Ok(s) => s,
@@ -631,7 +638,7 @@ async fn pull_all_accepted_view_shares(
             recipient_user_id,
             recipient_personal_key_hex,
             &share_id,
-            sharing_private_key,
+            pool,
         )
         .await;
 
@@ -660,7 +667,7 @@ async fn pull_if_newer_view(
     recipient_user_id: &str,
     recipient_personal_key_hex: &str,
     share_id: &str,
-    sharing_private_key: &StaticSecret,
+    pool: &sqlx::SqlitePool,
 ) -> Result<bool, PersonaViewSyncError> {
     let Some(settings) = settings_store::get_persona_view_share_sync_settings(
         recipient_user_id,
@@ -701,21 +708,32 @@ async fn pull_if_newer_view(
         .await?;
     }
 
+    let incoming = persona_update::incoming(
+        pool,
+        recipient_user_id,
+        recipient_personal_key_hex,
+        share_id,
+        ShareType::ViewOnly,
+        None,
+    )
+    .await?;
+
     let Some(bytes) = untrusted_folder_io::read_update(&settings.folder_path, share_id).await?
     else {
         // Nobody has pushed anything yet -- not a failure.
         return Ok(false);
     };
 
-    let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &bytes)?;
-    let payload: PersonaViewUpdatePayload = serde_json::from_slice(&plaintext)?;
-
-    let is_newer = match meta.as_ref().and_then(|m| m.last_synced_at.as_deref()) {
-        None => true,
-        Some(last) => payload.emitted_at() > last,
-    };
-    if !is_newer {
+    let (kind, sequence, plaintext) = incoming.open(share_id, &bytes)?;
+    if !incoming.is_new(sequence)? {
         return Ok(false);
+    }
+    let payload: PersonaViewUpdatePayload = serde_json::from_slice(&plaintext)?;
+    let revoke = matches!(payload, PersonaViewUpdatePayload::Revoked { .. });
+    if revoke != (kind == UpdateKind::Revoke) {
+        return Err(PersonaViewSyncError::Validation(
+            "The update's kind does not match its content".to_owned(),
+        ));
     }
 
     sqlx::query("SAVEPOINT persona_view_sync_apply_update")
@@ -760,6 +778,13 @@ async fn pull_if_newer_view(
         }
     }
 
+    persona_update::applied(
+        recipient_user_id,
+        recipient_personal_key_hex,
+        share_id,
+        sequence,
+    )
+    .await?;
     settings_store::record_pull_result(
         recipient_user_id,
         recipient_personal_key_hex,
@@ -780,12 +805,11 @@ async fn pull_if_newer_view(
 /// nobody is logged in. Called from main.rs's existing periodic timer,
 /// alongside persona_sync's own sweep -- same timer, no second interval.
 pub async fn run_periodic_sweep(pool: &sqlx::SqlitePool, key_registry: &KeyRegistry) {
-    let Some((user_id, personal_key_hex, sharing_private_key_bytes)) = key_registry
+    let Some((user_id, personal_key_hex)) = key_registry
         .with_key(|k| {
             (
                 k.user_id.clone(),
                 crate::auth::registry::key_hex(&k.data_key),
-                zeroize::Zeroizing::new(k.sharing_private_key),
             )
         })
         .await
@@ -800,10 +824,8 @@ pub async fn run_periodic_sweep(pool: &sqlx::SqlitePool, key_registry: &KeyRegis
     else {
         return;
     };
-    let sharing_private_key = StaticSecret::from(*sharing_private_key_bytes);
-
     push_all_owned_view_shares(pool, &user_id, &personal_key_hex).await;
-    pull_all_accepted_view_shares(pool, &user_id, &personal_key_hex, &sharing_private_key).await;
+    pull_all_accepted_view_shares(pool, &user_id, &personal_key_hex).await;
 }
 
 /// Pull every accepted inbound VIEW-ONLY share once, immediately. Called
@@ -814,9 +836,8 @@ pub async fn pull_all_accepted_view_shares_on_login(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     personal_key_hex: &str,
-    sharing_private_key: &StaticSecret,
 ) {
-    pull_all_accepted_view_shares(pool, user_id, personal_key_hex, sharing_private_key).await;
+    pull_all_accepted_view_shares(pool, user_id, personal_key_hex).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,7 +1220,7 @@ mod tests {
         .expect("push_if_changed_view must succeed");
         assert!(pushed);
 
-        let applied = pull_if_newer_view(&recipient_id, &recipient_key, &share_id, &recipient_priv)
+        let applied = pull_if_newer_view(&recipient_id, &recipient_key, &share_id, pool)
             .await
             .expect("pull_if_newer_view must succeed");
         assert!(applied);
@@ -1370,11 +1391,11 @@ mod tests {
         )
         .await
         .unwrap();
-        pull_if_newer_view(&recipient_id, &recipient_key, &share_id, &recipient_priv)
+        pull_if_newer_view(&recipient_id, &recipient_key, &share_id, pool)
             .await
             .unwrap();
 
-        revoke_persona_view_share(pool, &owner_id, &share_id)
+        revoke_persona_view_share(pool, &owner_id, &owner_key, &share_id)
             .await
             .expect("revoke_persona_view_share must succeed");
 
@@ -1391,7 +1412,7 @@ mod tests {
         .expect("tombstone push must succeed");
         assert!(tombstone_pushed);
 
-        let applied = pull_if_newer_view(&recipient_id, &recipient_key, &share_id, &recipient_priv)
+        let applied = pull_if_newer_view(&recipient_id, &recipient_key, &share_id, pool)
             .await
             .expect("tombstone pull must succeed");
         assert!(applied);
@@ -1415,7 +1436,7 @@ mod tests {
 
         // A terminal share must not be re-pulled even if somehow the folder
         // still holds a file -- pull_if_newer_view short-circuits on status.
-        let repeat = pull_if_newer_view(&recipient_id, &recipient_key, &share_id, &recipient_priv)
+        let repeat = pull_if_newer_view(&recipient_id, &recipient_key, &share_id, pool)
             .await
             .unwrap();
         assert!(!repeat, "an already-ended share must not be pulled again");
@@ -1449,7 +1470,7 @@ mod tests {
         .await
         .unwrap();
 
-        let result = revoke_persona_view_share(pool, &other_id, &share_id).await;
+        let result = revoke_persona_view_share(pool, &other_id, &owner_key, &share_id).await;
         assert!(matches!(result, Err(PersonaViewSyncError::Validation(_))));
     }
 
@@ -1588,7 +1609,7 @@ mod tests {
         .await
         .unwrap());
         assert!(
-            pull_if_newer_view(&recipient_id, &recipient_key, &share_id, &recipient_priv)
+            pull_if_newer_view(&recipient_id, &recipient_key, &share_id, pool)
                 .await
                 .unwrap()
         );
@@ -1694,12 +1715,12 @@ mod tests {
         crate::persona_sync::engine::run_periodic_sweep(pool, &registry).await;
         run_periodic_sweep(pool, &registry).await;
         assert!(
-            pull_if_newer_view(&recipient_id, &recipient_key, &share_id, &recipient_priv)
+            pull_if_newer_view(&recipient_id, &recipient_key, &share_id, pool)
                 .await
                 .expect("the view-only update must be readable")
         );
 
-        revoke_persona_view_share(pool, &owner_id, &share_id)
+        revoke_persona_view_share(pool, &owner_id, &owner_key, &share_id)
             .await
             .unwrap();
         run_periodic_sweep(pool, &registry).await;
@@ -1798,7 +1819,7 @@ mod tests {
                 untrusted_folder_io::ShareFolderError::Paused
             ))
         ));
-        pull_all_accepted_view_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+        pull_all_accepted_view_shares(pool, &recipient_id, &recipient_key).await;
         assert!(recipient_error()
             .await
             .unwrap()
@@ -1806,7 +1827,69 @@ mod tests {
         assert!(!folder.exists());
 
         std::fs::rename(parent.path().join("away"), &folder).unwrap();
-        pull_all_accepted_view_shares(pool, &recipient_id, &recipient_key, &recipient_priv).await;
+        pull_all_accepted_view_shares(pool, &recipient_id, &recipient_key).await;
         assert_eq!(recipient_error().await, None);
+    }
+
+    /// items.id=1038: the owner's own record keeps the revocation, so clearing
+    /// it in shared.db does not send the content again.
+    #[tokio::test]
+    async fn a_revocation_cleared_in_shared_db_stays_revoked() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x57).await;
+        let (recipient_id, recipient_key, recipient_priv) =
+            make_recipient_user(pool, "Bob", 0x67).await;
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::ViewOnly,
+        )
+        .await
+        .unwrap();
+        accept_persona_view_share(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key,
+            &recipient_priv,
+        )
+        .await
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let folder_path = folder.path().to_str().unwrap();
+        owner_settings_store::set_persona_share_sync_folder(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+            owner_settings_store::SyncRole::Owner,
+            folder_path,
+        )
+        .await
+        .unwrap();
+        revoke_persona_view_share(pool, &owner_id, &owner_key, &share_id)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pending_persona_shares SET revoked_at = NULL")
+            .execute(pool)
+            .await
+            .unwrap();
+        push_all_owned_view_shares(pool, &owner_id, &owner_key).await;
+
+        let bytes = std::fs::read(sync_file_path(folder_path, &share_id)).unwrap();
+        assert_eq!(bytes[1], UpdateKind::Revoke as u8);
     }
 }

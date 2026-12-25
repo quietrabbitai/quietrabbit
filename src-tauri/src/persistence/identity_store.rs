@@ -251,6 +251,37 @@ pub async fn insert_share_conn(
     Ok(())
 }
 
+/// Raises the share's sequence number to `at_least`, or by one if it is
+/// already there, and returns it.
+pub async fn reserve_sequence_conn(
+    conn: &mut SqliteConnection,
+    share_id: &str,
+    at_least: u64,
+) -> Result<u64, IdentityStoreError> {
+    let sequence: i64 = sqlx::query_scalar(
+        "UPDATE persona_share_keys SET last_sequence = MAX(last_sequence + 1, ?)
+         WHERE share_id = ? RETURNING last_sequence",
+    )
+    .bind(at_least as i64)
+    .bind(share_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(sequence.max(0) as u64)
+}
+
+/// Kept here as well as in shared.db, so clearing that file restarts nothing.
+pub async fn mark_share_revoked_conn(
+    conn: &mut SqliteConnection,
+    share_id: &str,
+) -> Result<(), IdentityStoreError> {
+    sqlx::query("UPDATE persona_share_keys SET revoked_at = ? WHERE share_id = ?")
+        .bind(crate::providers::utils::now())
+        .bind(share_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// The name a person is shown by, or their id when there is no row.
 pub async fn account_name(pool: &sqlx::SqlitePool, user_id: &str) -> String {
     sqlx::query_scalar::<_, String>("SELECT display_name FROM users WHERE id = ?")
