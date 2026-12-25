@@ -2967,7 +2967,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     }
 
     /// Call MemoryBroker to assemble context slice; render to string; clear slice.
-    /// Returns empty string on failure — non-fatal for unnamed/Quick Ask sessions.
+    /// Returns empty string on failure — non-fatal for unnamed/Quiet Rabbit Chat sessions.
     /// Python oracle: FocusRun._assemble_persona_context()
     ///
     /// items.id=922: assembled ONLY when some step of the Focus names {persona_context}.
@@ -6624,12 +6624,12 @@ mod tests {
 
     fn minimal_raw() -> RawFocusFile {
         RawFocusFile {
-            id: Some("quick-ask".to_owned()),
-            display_name: Some("Quick Ask".to_owned()),
+            id: Some("quiet-rabbit-chat".to_owned()),
+            display_name: Some("Quiet Rabbit Chat".to_owned()),
             description: Some("Fast single-step query".to_owned()),
             version: Some(serde_json::Value::String("1.0".to_owned())),
             max_routing_tier: Some(1),
-            output_types: Some(vec!["quick_ask".to_owned()]),
+            output_types: Some(vec!["chat".to_owned()]),
             output_type: None,
             guides: Some(vec!["quick-ask-guide".to_owned()]),
             suggest_in_focuses: None,
@@ -6644,9 +6644,9 @@ mod tests {
     #[test]
     fn parse_minimal_focus() {
         let def = parse_focus_definition(minimal_raw()).unwrap();
-        assert_eq!(def.focus_id, "quick-ask");
-        assert_eq!(def.display_name, "Quick Ask");
-        assert_eq!(def.output_type, "quick_ask");
+        assert_eq!(def.focus_id, "quiet-rabbit-chat");
+        assert_eq!(def.display_name, "Quiet Rabbit Chat");
+        assert_eq!(def.output_type, "chat");
         assert_eq!(def.version, "1.0");
         assert_eq!(def.max_routing_tier, ExternalAccess::LocalOnly);
         assert!(def.steps.is_empty());
@@ -7312,6 +7312,23 @@ mod tests {
         assert!(!msg.contains(secret), "{msg}");
     }
 
+    /// items.id=1079: the shipped plain chat has the id the code names, and reads
+    /// no facts: no {persona_context}, no personal field.
+    #[test]
+    fn the_shipped_plain_chat_reads_no_facts() {
+        let def = parse_focus_text(include_str!(
+            "../../../app/core_artifacts/focuses/quiet-rabbit-chat.focus"
+        ))
+        .unwrap();
+        assert_eq!(
+            def.focus_id,
+            crate::persistence::persona_store::PLAIN_CHAT_FOCUS_ID
+        );
+        assert_eq!(def.steps.len(), 1);
+        assert!(!def.steps[0].prompt_template.contains("{persona_context}"));
+        assert!(def.steps[0].field_requirements.is_empty());
+    }
+
     #[test]
     fn focus_files_parse_to_the_golden_snapshots() {
         let inputs = focus_parse_inputs();
@@ -7343,7 +7360,7 @@ mod tests {
         // false and external_access_override must be Some(..) for all of
         // them, exactly as before this item).
         for filename in [
-            "quick-ask.focus",
+            "quiet-rabbit-chat.focus",
             "writing-assistant.focus",
             "research-and-buy.focus",
             "role-assessment.focus",
@@ -8304,7 +8321,7 @@ mod tests {
                 &run.persona_id,
                 CRISIS_TEST_KEY_HEX,
                 &run_id,
-                "quick-ask",
+                "quiet-rabbit-chat",
             )
             .await
             .expect("test_seed_focus_run must succeed");
@@ -8705,7 +8722,7 @@ mod tests {
     #[test]
     fn only_one_plain_local_generate_step_may_stream() {
         let def = parse_focus_text(include_str!(
-            "../../../app/core_artifacts/focuses/quick-ask.focus"
+            "../../../app/core_artifacts/focuses/quiet-rabbit-chat.focus"
         ))
         .unwrap();
         let step = def.steps[0].clone();
@@ -8746,8 +8763,8 @@ mod tests {
         let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
         let registry = crate::chat_stream::ChatStreamRegistry::default();
         for (focus, crisis, want) in [
-            ("quick-ask", false, true),
-            ("quick-ask", true, false),
+            ("quiet-rabbit-chat", false, true),
+            ("quiet-rabbit-chat", true, false),
             ("writing-assistant", false, false),
         ] {
             let mut run: FocusRun = FocusRun::new(
@@ -8789,11 +8806,11 @@ mod tests {
     const RESUME_TEST_KEY_HEX: &str =
         "3344556677889900334455667788990033445566778899003344556677889900";
 
-    /// Real shared.db, migrated, with a persona for "quick-ask" --
+    /// Real shared.db, migrated, with a persona for "quiet-rabbit-chat" --
     /// rehydrate_focus_run()'s resolve_tier_config() call requires both the
     /// persona and a focus_settings row to exist (same precondition
     /// authorize() has always had). No explicit focus_settings insert here:
-    /// create_persona() below already seeds one for "quick-ask" (one of
+    /// create_persona() below already seeds one for "quiet-rabbit-chat" (one of
     /// persona_store::SEEDED_FOCUS_IDS) for every persona it creates.
     /// Mirrors commands::persona's own setup() (persona.rs:519-569).
     /// items.id=903: the four-row shape the Writing Assistant had before its rebuild
@@ -8951,7 +8968,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A paused quick-ask run row, rehydrated (twice is fine: the row is not consumed).
+    /// A paused plain-chat run row, rehydrated (twice is fine: the row is not consumed).
     async fn bridge_rehydrate(
         pool: &sqlx::SqlitePool,
         run_id: &str,
@@ -8980,7 +8997,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO focus_runs
              (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-             VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, 'input', ?)",
+             VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, 'input', ?)",
         )
         .bind(&run_id)
         .bind(now())
@@ -9237,7 +9254,7 @@ mod tests {
         .await;
     }
 
-    /// An approved field the step does not declare still counts (the quick-ask
+    /// An approved field the step does not declare still counts (the plain-chat
     /// `draft` step declares no field_requirements at all).
     #[tokio::test]
     async fn an_approved_but_undeclared_field_makes_the_resume_stale() {
@@ -9778,7 +9795,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, ?, ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, ?, ?)",
             )
             .bind(&focus_run_id)
             .bind("input")
@@ -9792,7 +9809,7 @@ mod tests {
             let mut seed_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 scheduler,
                 "input".to_owned(),
@@ -10030,7 +10047,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO focus_runs
              (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-             VALUES (?, 'quick-ask', 'awaiting_user', 0, 1, NULL, 'x', ?)",
+             VALUES (?, 'quiet-rabbit-chat', 'awaiting_user', 0, 1, NULL, 'x', ?)",
         )
         .bind(&focus_run_id)
         .bind(now())
@@ -10040,7 +10057,7 @@ mod tests {
         let mut run: FocusRun = FocusRun::new(
             user_id.to_owned(),
             persona_id.to_owned(),
-            "quick-ask".to_owned(),
+            "quiet-rabbit-chat".to_owned(),
             pool,
             Arc::new(ConductorScheduler::new()),
             "x".to_owned(),
@@ -10152,8 +10169,8 @@ mod tests {
         assert_eq!(live.matches("CheckpointPark::Running").count(), 1);
     }
 
-    /// End-to-end (minus the model call) proof that a paused quick-ask run
-    /// survives a rehydrate: real shared.db + real quick-ask.focus (the
+    /// End-to-end (minus the model call) proof that a paused plain-chat run
+    /// survives a rehydrate: real shared.db + real quiet-rabbit-chat.focus (the
     /// shipped artifact, one step: "draft") + a real checkpoint written via
     /// write_checkpoint() itself (production code, not hand-crafted JSON) +
     /// a hand-seeded focus_runs row standing in for AUTHORIZE (which never
@@ -10182,7 +10199,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, ?, ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, ?, ?)",
             )
             .bind(&focus_run_id)
             .bind("Test user input for resume")
@@ -10198,7 +10215,7 @@ mod tests {
             let mut seed_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 scheduler,
                 "Test user input for resume".to_owned(),
@@ -10246,7 +10263,7 @@ mod tests {
         .await
         .expect("rehydrate_focus_run must succeed");
 
-        assert_eq!(run.focus_id, "quick-ask");
+        assert_eq!(run.focus_id, "quiet-rabbit-chat");
         assert!(
             run.chat_binding.is_none(),
             "only an api-chat run re-derives a binding"
@@ -10258,7 +10275,7 @@ mod tests {
         assert_eq!(
             run.current_step, 1,
             "status='paused' resumes AFTER the checkpointed step -- 'draft' is \
-             quick-ask.focus's only step, at index 0, so 1 means execute() will \
+             quiet-rabbit-chat.focus's only step, at index 0, so 1 means execute() will \
              correctly find no remaining steps rather than re-running 'draft'"
         );
         assert_eq!(
@@ -10280,7 +10297,7 @@ mod tests {
 
     /// Handoff 9 task 3: the recorded steps a run rejected go with its snapshot and
     /// come back on resume, so a sign-out after the resume still never saves their
-    /// text. Seeded like the test above: a paused quick-ask run whose "draft" step was
+    /// text. Seeded like the test above: a paused plain-chat run whose "draft" step was
     /// recorded twice by a retry, the first copy rejected.
     #[tokio::test]
     async fn h9_3_a_resumed_run_keeps_its_rejected_steps() {
@@ -10300,7 +10317,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, 'input', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, 'input', ?)",
             )
             .bind(&focus_run_id)
             .bind(now())
@@ -10323,7 +10340,7 @@ mod tests {
             let mut seed_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 Arc::new(ConductorScheduler::new()),
                 "input".to_owned(),
@@ -10401,7 +10418,7 @@ mod tests {
         assert_eq!(with_rejected_steps("[]", &[1].into()), "[]");
     }
 
-    /// COND1-1: seed a quick-ask run (one step, "draft", at index 0) with `status` and
+    /// COND1-1: seed a plain-chat run (one step, "draft", at index 0) with `status` and
     /// one checkpoint of `park`'s kind, then rehydrate it. The track holds "draft"'s
     /// output for a periodic checkpoint (written AFTER the step ran) and nothing for a
     /// parking one (written AT the step before it runs).
@@ -10417,7 +10434,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', ?, 0, 1, NULL, 'input', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', ?, 0, 1, NULL, 'input', ?)",
             )
             .bind(&focus_run_id)
             .bind(status)
@@ -10430,7 +10447,7 @@ mod tests {
             let mut seed_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 Arc::new(ConductorScheduler::new()),
                 "input".to_owned(),
@@ -10682,7 +10699,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'running', 0, 1, NULL, 'input', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'running', 0, 1, NULL, 'input', ?)",
             )
             .bind(&focus_run_id)
             .bind(now())
@@ -10692,7 +10709,7 @@ mod tests {
             let mut run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 Arc::new(ConductorScheduler::new()),
                 "input".to_owned(),
@@ -10723,7 +10740,7 @@ mod tests {
             run.shared_state = Some(SharedStateTrack::new());
 
             let ended = run
-                .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
+                .handle_step_failure(promotion_consent_park("draft", "quiet-rabbit-chat"))
                 .await
                 .expect("the failure is reported, not an error");
 
@@ -10770,7 +10787,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'running', 0, 1, NULL, 'input', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'running', 0, 1, NULL, 'input', ?)",
             )
             .bind(&focus_run_id)
             .bind(now())
@@ -10782,7 +10799,7 @@ mod tests {
             let mut parked_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 Arc::new(ConductorScheduler::new()),
                 "input".to_owned(),
@@ -10813,7 +10830,7 @@ mod tests {
             // As execute() does for a step whose attempt returned a failure.
             parked_run.reject_unfinished_steps(0, true);
             let parked = parked_run
-                .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
+                .handle_step_failure(promotion_consent_park("draft", "quiet-rabbit-chat"))
                 .await
                 .expect("the park must succeed");
             assert_eq!(parked.status, "awaiting_user");
@@ -10900,7 +10917,7 @@ mod tests {
             let stale_started_at = (Utc::now() - Duration::minutes(10)).to_rfc3339();
             sqlx::query(
                 "INSERT INTO focus_runs (id, focus_id, status, started_at)
-                 VALUES (?, 'quick-ask', 'running', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'running', ?)",
             )
             .bind(&stale_run_id)
             .bind(&stale_started_at)
@@ -10910,7 +10927,7 @@ mod tests {
 
             sqlx::query(
                 "INSERT INTO focus_runs (id, focus_id, status, started_at)
-                 VALUES (?, 'quick-ask', 'running', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'running', ?)",
             )
             .bind(&fresh_run_id)
             .bind(now())
@@ -10980,7 +10997,7 @@ mod tests {
             for (id, status, started_at) in &rows {
                 sqlx::query(
                     "INSERT INTO focus_runs (id, focus_id, status, started_at)
-                     VALUES (?, 'quick-ask', ?, ?)",
+                     VALUES (?, 'quiet-rabbit-chat', ?, ?)",
                 )
                 .bind(id)
                 .bind(status)
@@ -11050,7 +11067,7 @@ mod tests {
                     .expect("open_outputs_db must succeed");
                 sqlx::query(
                     "INSERT INTO focus_runs (id, focus_id, status, started_at)
-                     VALUES (?, 'quick-ask', 'running', ?)",
+                     VALUES (?, 'quiet-rabbit-chat', 'running', ?)",
                 )
                 .bind(&run_id)
                 .bind((Utc::now() - Duration::minutes(10)).to_rfc3339())
@@ -14922,7 +14939,7 @@ steps:
     // Shipped Focuses ---------------------------------------------------------
 
     const SHIPPED_FOCUS_IDS: [&str; 6] = [
-        "quick-ask",
+        "quiet-rabbit-chat",
         "writing-assistant",
         "research-and-buy",
         "role-assessment",
@@ -21056,7 +21073,7 @@ steps:
         let mut run: FocusRun = FocusRun::new(
             user_id.to_owned(),
             persona_id.to_owned(),
-            "quick-ask".to_owned(),
+            "quiet-rabbit-chat".to_owned(),
             pool.clone(),
             Arc::new(ConductorScheduler::new()),
             WINDOW.to_owned(),
@@ -21119,7 +21136,7 @@ steps:
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input,
                   external_input, started_at)
-                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, ?, NULL, ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, ?, NULL, ?)",
             )
             .bind(&run_id)
             .bind(WINDOW)
@@ -21173,7 +21190,7 @@ steps:
         }
     }
 
-    /// A paused quick-ask run of `chat` (or of no chat), holding its window.
+    /// A paused plain-chat run of `chat` (or of no chat), holding its window.
     async fn seed_paused_chat_run(user_id: &str, persona_id: &str, chat: Option<&str>) -> String {
         let run_id = uuid::Uuid::new_v4().to_string();
         let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
@@ -21183,7 +21200,7 @@ steps:
             "INSERT INTO focus_runs
              (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input,
               external_input, started_at, context_key)
-             VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, ?, ?, ?, ?)",
+             VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, ?, ?, ?, ?)",
         )
         .bind(&run_id)
         .bind(WINDOW)
@@ -21268,7 +21285,7 @@ steps:
             crate::persistence::session_store::latch_write_suppressed(
                 &mut conn,
                 "chat-once",
-                "quick-ask",
+                "quiet-rabbit-chat",
                 "run-earlier",
             )
             .await
@@ -21621,7 +21638,7 @@ mod api_chat_focus_tests {
         assert!(def.steps.iter().all(|s| s.guide_id == "api-chat-guide"));
         assert!(
             !API_CHAT_FOCUS.to_lowercase().contains("quick"),
-            "Quick Ask is a retired concept (decisions.id=804)"
+            "Quiet Rabbit Chat is a retired concept (decisions.id=804)"
         );
     }
 }
@@ -21634,25 +21651,30 @@ mod api_chat_focus_tests {
 mod focus_search_tests {
     use super::*;
 
-    fn quick_ask_text() -> String {
+    fn plain_chat_text() -> String {
         std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../app/core_artifacts/focuses/quick-ask.focus"),
+                .join("../app/core_artifacts/focuses/quiet-rabbit-chat.focus"),
         )
-        .expect("quick-ask.focus is tracked in the repo")
+        .expect("quiet-rabbit-chat.focus is tracked in the repo")
     }
 
     #[test]
-    fn bundled_dir_resolves_quick_ask() {
+    fn bundled_dir_resolves_plain_chat() {
         let bundled = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        std::fs::write(bundled.path().join("quick-ask.focus"), quick_ask_text()).unwrap();
+        std::fs::write(
+            bundled.path().join("quiet-rabbit-chat.focus"),
+            plain_chat_text(),
+        )
+        .unwrap();
 
         let found =
-            find_focus_file_in("quick-ask", Some(bundled.path()), data.path(), None).unwrap();
-        assert_eq!(found, bundled.path().join("quick-ask.focus"));
+            find_focus_file_in("quiet-rabbit-chat", Some(bundled.path()), data.path(), None)
+                .unwrap();
+        assert_eq!(found, bundled.path().join("quiet-rabbit-chat.focus"));
         let def = parse_focus_text(&std::fs::read_to_string(found).unwrap()).unwrap();
-        assert_eq!(def.focus_id, "quick-ask");
+        assert_eq!(def.focus_id, "quiet-rabbit-chat");
     }
 
     #[test]
@@ -21663,44 +21685,44 @@ mod focus_search_tests {
         let community = data.path().join("community_artifacts/focuses");
         std::fs::create_dir_all(&community).unwrap();
         for dir in [bundled.path(), community.as_path(), dev.path()] {
-            std::fs::write(dir.join("quick-ask.focus"), "x").unwrap();
+            std::fs::write(dir.join("quiet-rabbit-chat.focus"), "x").unwrap();
         }
 
         let found = find_focus_file_in(
-            "quick-ask",
+            "quiet-rabbit-chat",
             Some(bundled.path()),
             data.path(),
             Some(dev.path()),
         )
         .unwrap();
-        assert_eq!(found, bundled.path().join("quick-ask.focus"));
+        assert_eq!(found, bundled.path().join("quiet-rabbit-chat.focus"));
 
-        std::fs::remove_file(bundled.path().join("quick-ask.focus")).unwrap();
+        std::fs::remove_file(bundled.path().join("quiet-rabbit-chat.focus")).unwrap();
         let found = find_focus_file_in(
-            "quick-ask",
+            "quiet-rabbit-chat",
             Some(bundled.path()),
             data.path(),
             Some(dev.path()),
         )
         .unwrap();
-        assert_eq!(found, community.join("quick-ask.focus"));
+        assert_eq!(found, community.join("quiet-rabbit-chat.focus"));
 
-        std::fs::remove_file(community.join("quick-ask.focus")).unwrap();
+        std::fs::remove_file(community.join("quiet-rabbit-chat.focus")).unwrap();
         let found = find_focus_file_in(
-            "quick-ask",
+            "quiet-rabbit-chat",
             Some(bundled.path()),
             data.path(),
             Some(dev.path()),
         )
         .unwrap();
-        assert_eq!(found, dev.path().join("quick-ask.focus"));
+        assert_eq!(found, dev.path().join("quiet-rabbit-chat.focus"));
     }
 
     #[test]
     fn missing_everywhere_is_focus_not_found() {
         let data = tempfile::tempdir().unwrap();
-        let err = find_focus_file_in("quick-ask", None, data.path(), None).unwrap_err();
-        assert!(matches!(err, LifecycleError::FocusNotFound(id) if id == "quick-ask"));
+        let err = find_focus_file_in("quiet-rabbit-chat", None, data.path(), None).unwrap_err();
+        assert!(matches!(err, LifecycleError::FocusNotFound(id) if id == "quiet-rabbit-chat"));
     }
 
     /// Debug builds keep the source-tree fallback that `cargo tauri dev` needs.
@@ -21708,11 +21730,11 @@ mod focus_search_tests {
     #[test]
     fn debug_build_consults_the_source_tree() {
         let dev = dev_focus_dir().expect("debug builds have a dev dir");
-        assert!(dev.join("quick-ask.focus").exists());
+        assert!(dev.join("quiet-rabbit-chat.focus").exists());
     }
 
     /// A release build must never consult the build machine's path: with no
-    /// bundled dir and an empty data root, quick-ask is not found even though
+    /// bundled dir and an empty data root, plain-chat is not found even though
     /// the file exists in this checkout.
     #[cfg(not(debug_assertions))]
     #[tokio::test]
@@ -21724,9 +21746,9 @@ mod focus_search_tests {
         assert!(dev_focus_dir().is_none());
         assert!(FOCUS_DIR.get().is_none(), "no test sets the global");
         assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../app/core_artifacts/focuses/quick-ask.focus")
+            .join("../app/core_artifacts/focuses/quiet-rabbit-chat.focus")
             .exists());
-        let err = find_focus_file("quick-ask").unwrap_err();
+        let err = find_focus_file("quiet-rabbit-chat").unwrap_err();
         assert!(matches!(err, LifecycleError::FocusNotFound(_)));
 
         std::env::remove_var("QR_DATA_ROOT");

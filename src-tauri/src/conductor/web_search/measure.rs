@@ -166,7 +166,7 @@ async fn calibration_and_timing_on_the_bundled_sidecar() {
 }
 
 /// Condition 3: the reply's own 10-message window with a long paste in it, run
-/// as a real quick-ask run on the bundled sidecar.
+/// as a real plain-chat run on the bundled sidecar.
 #[tokio::test]
 #[ignore = "needs QR's bundled Ollama and the model under QR_WEB_SEARCH_SCRATCH"]
 async fn a_long_paste_in_the_window_on_the_bundled_sidecar() {
@@ -250,7 +250,7 @@ async fn a_long_paste_in_the_window_on_the_bundled_sidecar() {
         let mut run: FocusRun = FocusRun::new(
             user.clone(),
             persona.clone(),
-            "quick-ask".to_owned(),
+            "quiet-rabbit-chat".to_owned(),
             pool.clone(),
             Arc::new(ConductorScheduler::new()),
             user_input,

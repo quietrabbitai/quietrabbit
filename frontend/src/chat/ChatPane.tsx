@@ -23,6 +23,7 @@ import {
   findInFlightAssistantMessage,
 } from './lateReplyRecovery'
 import { CONTINUE_MESSAGE, continuableReplyId } from './continueReply'
+import { PLAIN_CHAT_FOCUS_ID } from './plainChat'
 import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
 import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
@@ -345,7 +346,7 @@ export function ChatPane({
   // items.id=939: leaving a chat ends its web search card and any detection.
   useEffect(
     () => () => {
-      if (focusId === 'quick-ask') void commands.dismissWebSearch(personaId, contextKey)
+      if (focusId === PLAIN_CHAT_FOCUS_ID) void commands.dismissWebSearch(personaId, contextKey)
     },
     [personaId, contextKey, focusId],
   )
@@ -576,7 +577,7 @@ export function ChatPane({
       // live view that then visibly collapses down to just the final
       // step's content the moment the run completes and this re-fetches.
       // Currently a latent-only concern for this item's own two call
-      // sites (both "quick-ask", a single-step Focus, so there's only
+      // sites (both plain chat, a single-step Focus, so there's only
       // ever one step_content event to begin with) but a real mismatch
       // for any future multi-step Focus wired through ChatPane.
       // R1 crisis-handling floor (items.id=297): crisis_resource_block is
@@ -1636,7 +1637,7 @@ export function ChatPane({
       )}
       {/* items.id=939: web search, the QR chat only. Its key drops the card
           when the chat changes or a message is sent. */}
-      {focusId === 'quick-ask' && !collapsed && (
+      {focusId === PLAIN_CHAT_FOCUS_ID && !collapsed && (
         <SearchCard
           key={`${personaId}:${contextKey}:${searchRound}`}
           personaId={personaId}

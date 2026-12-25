@@ -6,7 +6,7 @@
 // writes at 'initializing') and change no behaviour.
 //
 // What these tests cannot reach: submit_focus_run's "not logged in" answer and
-// load_and_authorize_run's crisis and quick-ask passthrough take a
+// load_and_authorize_run's crisis and plain-chat passthrough take a
 // tauri::AppHandle<Wry>, which no test can build (see NOTES.md for task 27).
 
 use std::collections::HashSet;
@@ -282,7 +282,7 @@ fn squash(s: &str) -> String {
 /// instead (the same kind of check plan_gate_tests.rs uses): submit_focus_run answers
 /// "not logged in" from the key registry before it takes the lease, runs the crisis check or
 /// calls load_and_authorize_run; and load_and_authorize_run hands the crisis flag and the
-/// quick-ask flag to the run unchanged.
+/// plain-chat flag to the run unchanged.
 #[test]
 fn item_670_submit_focus_run_refuses_with_no_key_first_and_the_wrapper_passes_its_flags_through() {
     let src = squash(include_str!("../commands/execution.rs"));

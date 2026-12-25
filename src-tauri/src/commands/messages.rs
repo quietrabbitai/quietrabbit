@@ -1264,9 +1264,10 @@ mod tests {
 
     #[test]
     fn crisis_block_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(crisis_block_from_result(&result), None);
     }
 
@@ -1310,9 +1311,10 @@ mod tests {
 
     #[test]
     fn draft_content_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(draft_content_from_result(&result), None);
     }
 
@@ -1360,9 +1362,10 @@ mod tests {
 
     #[test]
     fn failure_message_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(failure_message_from_result(&result), None);
     }
 

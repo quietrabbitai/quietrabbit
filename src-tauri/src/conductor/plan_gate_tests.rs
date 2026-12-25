@@ -495,7 +495,7 @@ async fn a_focus_has_a_model_block_only_when_its_composition_cites_one() {
             .await
             .unwrap());
         for id in [
-            "quick-ask",
+            "quiet-rabbit-chat",
             "research-and-buy",
             "role-assessment",
             "qr-admin",
@@ -525,7 +525,9 @@ async fn a_focus_has_a_model_block_only_when_its_composition_cites_one() {
         .await
         .unwrap();
         assert!(focus_has_model_block(&pool, "model-focus").await.unwrap());
-        assert!(!focus_has_model_block(&pool, "quick-ask").await.unwrap());
+        assert!(!focus_has_model_block(&pool, "quiet-rabbit-chat")
+            .await
+            .unwrap());
     })
     .await;
 }

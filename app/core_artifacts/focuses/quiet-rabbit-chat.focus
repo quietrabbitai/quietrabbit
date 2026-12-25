@@ -1,25 +1,16 @@
-# app/core_artifacts/focuses/quick-ask.focus
-# Quick Ask — single-step Tier 1 focus.
-# No personal fields. No PG gates. Proves full Conductor pipeline.
-# Milestone: produces coherent output in outputs.db.
-#
-# guide_id is not declared per-step. The runtime parser resolves
-# ActionDefinition.guide_id from the focus-level guides list at load time.
-# Not registered in artifact_versions at Layer 3.
-# _load_guide_versions() returns {} — no crash, empty manifest versions.
-# Register in artifact_versions when Personal Specialist layer activates (Layer 5).
+# app/core_artifacts/focuses/quiet-rabbit-chat.focus
+# Quiet Rabbit Chat — plain chat, one local step (items.id=1079).
+# No personal fields and no {persona_context}: plain chat reads no facts until
+# items.id=1081.
 
-id: quick-ask
-display_name: Quick Ask
+id: quiet-rabbit-chat
+display_name: Quiet Rabbit Chat
 description: >
-  Turn a short idea or prompt into a polished draft, ready to use
-  or refine further.
+  Chat with the AI on this computer.
 version: "1.0"
 max_routing_tier: 1
-guides:
-  - quick-ask-guide
 output_types:
-  - quick_ask
+  - chat
 suggest_in_focuses:
   - writing-assistant
   - job-match
@@ -38,7 +29,7 @@ brief:
 
 steps:
   draft:
-    display_name: Writing draft...
+    display_name: Replying...
     task_type: creative_writing
     routing_tier: 1
     step_type: generate

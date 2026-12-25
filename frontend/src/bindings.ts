@@ -3694,8 +3694,8 @@ export type SharedLogFocus = {
 	id: string,
 	/**  None when the Focus cannot be resolved: the view says "A Focus". */
 	name: string | null,
-	/**  True for quick-ask, shown as "Quick chat". */
-	quick_chat: boolean,
+	/**  True for plain chat, shown as "Quiet Rabbit Chat" (it has no focuses row). */
+	plain_chat: boolean,
 };
 
 export type SharedLogGroup = {

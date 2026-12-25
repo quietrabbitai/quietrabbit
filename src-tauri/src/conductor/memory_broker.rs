@@ -150,7 +150,7 @@ pub struct MemoryBlock {
 /// loaded_block_count:     blocks successfully loaded within budget.
 /// deferred_block_count:   eligible blocks that exceeded budget (not loaded).
 /// retrieval_timestamp:    when assemble_context() ran — for manifest delta.
-/// active_topic_id:        the topic loaded, or None for unnamed/Quick Ask runs.
+/// active_topic_id:        the topic loaded, or None for unnamed/Quiet Rabbit Chat runs.
 #[derive(Debug, Default)]
 pub struct ContextSlice {
     pub retrieved_blocks: Vec<MemoryBlock>,
