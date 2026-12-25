@@ -9,7 +9,7 @@ use super::*;
 use crate::persistence::provider_spend_store::{ConsentRow, LimitSpec, UsageTotals};
 use crate::providers::hosted_client::{HostedUsage, RateLimitInfo};
 use crate::providers::types::{CompletionStatus, GenerateResponse};
-use crate::spend::disclosure::attributes_hash;
+use crate::spend::consent_terms::CatalogRows;
 use crate::spend::fixtures::{model, provider};
 use crate::spend::price::parse_pricing;
 
@@ -103,7 +103,12 @@ fn decide(
 ) -> Result<Vec<LimitNotice>, SpendBlock> {
     evaluate(&Facts {
         standing,
-        current_hash: "H",
+        // "H" stands for an agreement that still covers the model.
+        verdict: match &standing.current {
+            None => Verdict::None,
+            Some(c) if c.attributes_hash != "H" => Verdict::Ask(AskReason::ProviderTerms),
+            Some(_) => Verdict::Covered,
+        },
         quote,
         estimate,
         limits,
@@ -992,8 +997,15 @@ impl Rig {
         }
     }
 
-    fn hash(&self) -> String {
-        attributes_hash(&self.provider, &self.models, &self.texts)
+    /// The document of the rig's model as the rows now stand.
+    fn document(&self) -> String {
+        CatalogRows {
+            provider: &self.provider,
+            models: &self.models,
+            pricing_texts: &self.texts,
+        }
+        .document(&self.models[0])
+        .text()
     }
 }
 
@@ -1024,9 +1036,17 @@ fn t0() -> DateTime<Utc> {
 }
 
 async fn consent_now(conn: &mut SqliteConnection, rig: &Rig, no_cap: bool) {
-    store::insert_consent_conn(conn, &rig.provider.id, &rig.hash(), no_cap, t0())
-        .await
-        .unwrap();
+    let model_id = &rig.models[0].model_id;
+    store::insert_consent_conn(
+        conn,
+        &rig.provider.id,
+        model_id,
+        &rig.document(),
+        no_cap,
+        t0(),
+    )
+    .await
+    .unwrap();
 }
 
 async fn set_limit(conn: &mut SqliteConnection, spec: LimitSpec) {

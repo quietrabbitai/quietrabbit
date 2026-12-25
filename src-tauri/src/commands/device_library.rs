@@ -1907,11 +1907,17 @@ mod tests {
             "fixture-model".to_owned(),
             Some(r#"{"input_per_mtok":0,"output_per_mtok":0,"as_of":"2026-10-11","source":"curated"}"#.to_owned()),
         )];
-        let hash = crate::spend::disclosure::attributes_hash(&provider, &models, &texts);
         let mut conn = spend_store::open(&e.user, &e.key).await.unwrap();
-        spend_store::insert_consent_conn(&mut conn, &provider.id, &hash, true, chrono::Utc::now())
-            .await
-            .unwrap();
+        crate::spend::consent_check::consent_to_default(
+            &mut conn,
+            crate::spend::consent_terms::CatalogRows {
+                provider: &provider,
+                models: &models,
+                pricing_texts: &texts,
+            },
+            true,
+        )
+        .await;
         let server = LoopbackServer::start(vec![Canned::json(200, "{}")]);
         let route = HostedRoute {
             provider_id: "fixture-host-a".to_owned(),

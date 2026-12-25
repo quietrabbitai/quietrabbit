@@ -66,7 +66,8 @@ use crate::providers::hosted_client::{
 use crate::providers::hosted_stream::StreamSink;
 use crate::spend::calibration::{self, applied_from, CallSample};
 use crate::spend::codes::Code;
-use crate::spend::disclosure::attributes_hash;
+use crate::spend::consent_check;
+use crate::spend::consent_terms::{AskReason, CatalogRows, Verdict};
 use crate::spend::estimate::{
     actual_micros, input_tokens_estimate, worst_case, Estimate, NEUTRAL_PERMILLE,
 };
@@ -145,7 +146,8 @@ pub struct LimitFact {
 
 pub struct Facts<'a> {
     pub standing: &'a ConsentStanding,
-    pub current_hash: &'a str,
+    /// What consent_covers says of the model being sent (spend::consent_check).
+    pub verdict: Verdict,
     pub quote: &'a PriceQuote,
     pub estimate: Option<&'a Estimate>,
     pub limits: &'a [LimitFact],
@@ -185,10 +187,13 @@ pub fn evaluate(f: &Facts<'_>) -> Result<Vec<LimitNotice>, SpendBlock> {
                 },
             ))
         }
-        Some(c) if c.attributes_hash != f.current_hash => {
-            return Err(SpendBlock::new(Code::BlockReconsentRequired))
-        }
-        Some(c) => c,
+        Some(c) => match f.verdict {
+            Verdict::Covered => c,
+            Verdict::Ask(AskReason::PriceHigher) => {
+                return Err(SpendBlock::new(Code::BlockPriceIncreased))
+            }
+            _ => return Err(SpendBlock::new(Code::BlockReconsentRequired)),
+        },
     };
 
     // 2. Price.
@@ -276,7 +281,8 @@ pub struct SpendCall<'a> {
     pub key_hex: &'a str,
     pub provider: &'a Provider,
     pub model: &'a ProviderModel,
-    /// Every model row of the provider (the attributes hash spans them all).
+    /// Every model row of the provider: whether the model has a row, and
+    /// whether any live one is left, are part of what was agreed.
     pub all_models: &'a [ProviderModel],
     /// Raw `pricing` text per model (exact price parsing needs the text).
     pub pricing_texts: &'a [(String, Option<String>)],
@@ -382,7 +388,15 @@ async fn gather_and_decide<Tz: TimeZone>(
     let provider_id = call.provider.id.as_str();
     let model_id = call.model.model_id.as_str();
 
-    let current_hash = attributes_hash(call.provider, call.all_models, call.pricing_texts);
+    // items.id=731: the model actually sent, against the rows as they are now.
+    let rows = CatalogRows {
+        provider: call.provider,
+        models: call.all_models,
+        pricing_texts: call.pricing_texts,
+    };
+    let (verdict, document) = consent_check::judge(conn, rows, call.model)
+        .await
+        .map_err(ledger_down)?;
     let standing = store::consent_standing_conn(conn, provider_id)
         .await
         .map_err(ledger_down)?;
@@ -425,7 +439,7 @@ async fn gather_and_decide<Tz: TimeZone>(
 
     let notices = evaluate(&Facts {
         standing: &standing,
-        current_hash: &current_hash,
+        verdict,
         quote: &quote,
         estimate: estimate.as_ref(),
         limits: &facts,
@@ -458,6 +472,11 @@ async fn gather_and_decide<Tz: TimeZone>(
             return Err(block);
         }
     }
+
+    // The first use of a covered model records its terms, in this transaction.
+    consent_check::note_covered_model(conn, &document, provider_id, now)
+        .await
+        .map_err(ledger_down)?;
 
     let id = store::insert_reservation_conn(
         conn,

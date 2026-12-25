@@ -3293,6 +3293,12 @@ export type Recommendation = {
 export type RecordConsentRequest = {
 	provider_id: string,
 	action: ConsentAction,
+	/**
+	 *  The model the screen showed (items.id=731). Absent: the account's chosen
+	 *  model, else the one this account follows, else the catalog default, as
+	 *  `get_provider_disclosure` picks it.
+	 */
+	model_id: string | null,
 	/**  Required for `consent`: the `attributes_hash` the screen displayed. */
 	attributes_hash: string | null,
 	/**

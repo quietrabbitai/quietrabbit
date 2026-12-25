@@ -295,29 +295,35 @@ pub async fn consent_standing_conn(
     })
 }
 
+/// Append one consent. The hash is taken here, of the text that is stored, so
+/// the two can never disagree.
 pub async fn insert_consent_conn(
     conn: &mut SqliteConnection,
     provider_id: &str,
-    attributes_hash: &str,
+    model_id: &str,
+    document: &str,
     no_cap_confirmed: bool,
     now: DateTime<Utc>,
 ) -> Result<String, SpendStoreError> {
-    if provider_id.trim().is_empty() || attributes_hash.trim().is_empty() {
+    if provider_id.trim().is_empty() || model_id.trim().is_empty() || document.trim().is_empty() {
         return Err(validation(
-            "consent needs a provider and an attributes hash",
+            "consent needs a provider, a model and what was shown",
         ));
     }
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO provider_consent
-            (id, provider_id, attributes_hash, consented_at, revoked_at, no_cap_confirmed)
-         VALUES (?, ?, ?, ?, NULL, ?)",
+            (id, provider_id, attributes_hash, consented_at, revoked_at, no_cap_confirmed,
+             consented_document, model_id)
+         VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
     )
     .bind(&id)
     .bind(provider_id)
-    .bind(attributes_hash)
+    .bind(crate::spend::consent_terms::hash_text(document))
     .bind(ledger_timestamp(now))
     .bind(i64::from(no_cap_confirmed))
+    .bind(document)
+    .bind(model_id)
     .execute(&mut *conn)
     .await?;
     Ok(id)
@@ -1539,13 +1545,14 @@ mod tests {
                 .unwrap();
             assert!(none.current.is_none() && !none.any_row);
 
-            insert_consent_conn(&mut conn, "fixture-host-a", "hash-1", false, t0)
+            insert_consent_conn(&mut conn, "fixture-host-a", "m", "doc-1", false, t0)
                 .await
                 .unwrap();
             insert_consent_conn(
                 &mut conn,
                 "fixture-host-a",
-                "hash-2",
+                "m",
+                "doc-2",
                 true,
                 t0 + Duration::seconds(5),
             )
@@ -1555,11 +1562,14 @@ mod tests {
                 .await
                 .unwrap();
             let cur = s.current.unwrap();
-            assert_eq!(cur.attributes_hash, "hash-2");
+            assert_eq!(
+                cur.attributes_hash,
+                crate::spend::consent_terms::hash_text("doc-2")
+            );
             assert!(cur.no_cap_confirmed);
 
             // Another provider is unaffected by a revoke.
-            insert_consent_conn(&mut conn, "fixture-host-b", "hash-b", false, t0)
+            insert_consent_conn(&mut conn, "fixture-host-b", "m", "doc-b", false, t0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1585,7 +1595,8 @@ mod tests {
             insert_consent_conn(
                 &mut conn,
                 "fixture-host-a",
-                "hash-3",
+                "m",
+                "doc-3",
                 false,
                 t0 + Duration::seconds(20),
             )
@@ -1594,7 +1605,10 @@ mod tests {
             let again = consent_standing_conn(&mut conn, "fixture-host-a")
                 .await
                 .unwrap();
-            assert_eq!(again.current.unwrap().attributes_hash, "hash-3");
+            assert_eq!(
+                again.current.unwrap().attributes_hash,
+                crate::spend::consent_terms::hash_text("doc-3")
+            );
         })
         .await;
     }

@@ -36,6 +36,7 @@ export type StopAction = 'local' | 'retry' | 'choose'
 export const SPEND_BLOCK_CODES = [
   'spend_block.consent_required',
   'spend_block.reconsent_required',
+  'spend_block.price_increased',
   'spend_block.price_unknown',
   'spend_block.cap_required',
   'spend_block.limit_reached',

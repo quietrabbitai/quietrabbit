@@ -5760,7 +5760,6 @@ mod tests {
 
     use crate::persistence::provider_spend_store as spend_store;
     use crate::providers::loopback_test_server::{Canned, LoopbackServer};
-    use crate::spend::disclosure::attributes_hash;
 
     const SPEND_USER: &str = "user-spend";
     const PRICE_TEXT: &str =
@@ -5874,17 +5873,17 @@ mod tests {
         let texts = provider_store::list_model_pricing_text(pool, "fixture-host-a")
             .await
             .unwrap();
-        let hash = attributes_hash(&provider, &models, &texts);
         let mut conn = spend_store::open(SPEND_USER, key_hex).await.unwrap();
-        spend_store::insert_consent_conn(
+        crate::spend::consent_check::consent_to_default(
             &mut conn,
-            "fixture-host-a",
-            &hash,
+            crate::spend::consent_terms::CatalogRows {
+                provider: &provider,
+                models: &models,
+                pricing_texts: &texts,
+            },
             no_cap,
-            chrono::Utc::now(),
         )
-        .await
-        .unwrap();
+        .await;
     }
 
     async fn set_cost_limit(
