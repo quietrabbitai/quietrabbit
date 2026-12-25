@@ -435,6 +435,29 @@ fn still_resident(user_id: &str, held: Option<u64>) -> bool {
     crate::auth::epoch_guard::resident_epoch(user_id) == held
 }
 
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the pass is judging now (other background work waits).
+pub fn is_running() -> bool {
+    RUNNING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Marks the pass as running until dropped.
+struct Running;
+
+impl Running {
+    fn mark() -> Self {
+        RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// One tick of the pass. `account` is the resident account (None: no key).
 pub async fn run_tick(
     pool: &sqlx::SqlitePool,
@@ -458,6 +481,7 @@ pub async fn run_tick(
     };
     may_run(&conditions)?;
     let account = account.ok_or(Skip::NoKey)?;
+    let _running = Running::mark();
     let user = account.user_id.as_str();
     // RESIDENCY: the epoch the account is resident under now. A copy of the
     // key from another epoch than the resident one is not used at all.

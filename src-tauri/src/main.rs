@@ -1050,6 +1050,15 @@ async fn async_main() {
                 },
             );
 
+            // items.id=1098: gives past messages the vectors search by meaning
+            // compares, when nothing else runs (chat_search/indexer.rs).
+            let chat_index_handle = app.handle().clone();
+            quietrabbit_lib::task_supervision::spawn_supervised(
+                "chat_search_index",
+                true,
+                move || quietrabbit_lib::chat_search::indexer::run(chat_index_handle.clone()),
+            );
+
             Ok(())
         })
         // No Moved/Resized handling here anymore (items.id=202 real

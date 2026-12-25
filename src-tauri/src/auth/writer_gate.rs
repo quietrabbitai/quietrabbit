@@ -1610,7 +1610,6 @@ mod tests {
         ("model_install::disable_local_model", SESSION_CHECK_ONLY),
         ("model_install::delete_local_model", SESSION_CHECK_ONLY),
         ("model_install::download_chat_search_model", SESSION_CHECK_ONLY),
-        ("model_install::remove_chat_search_model", SESSION_CHECK_ONLY),
     ];
 
     /// Non-test source files that spawn work and take no lease, each with why.
@@ -1686,6 +1685,10 @@ mod tests {
         (
             "nightly_batch_sweep",
             "nightly_batch::run_periodic_sweep is shared.db only; nightly_quality::run_tick (items.id=593) takes a Sweep lease for each account-store read and each write, none held across a judge call",
+        ),
+        (
+            "chat_search_index",
+            "chat_search::indexer takes a Sweep lease per batch and reads the key fresh (items.id=1098)",
         ),
     ];
 

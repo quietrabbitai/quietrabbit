@@ -3,7 +3,7 @@
 //! Every query also names the Persona and takes listed (not archived) chats
 //! only.
 
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Connection, Row, SqliteConnection};
 
 use crate::persistence::chat_store::ChatRecord;
 use crate::persistence::message_store::{self, MessageStoreError};
@@ -108,6 +108,80 @@ pub async fn search_words(
         hits,
         every_word: false,
     })
+}
+
+/// The newest searchable messages without vectors of `mark`: id and text.
+pub async fn pending(
+    conn: &mut SqliteConnection,
+    persona_id: &str,
+    mark: &str,
+    limit: u32,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let sql = format!(
+        "SELECT m.id, m.content
+         FROM messages m JOIN chats c ON c.context_key = m.context_key
+         WHERE {SEARCHABLE}
+           AND NOT EXISTS (SELECT 1 FROM message_vectors v
+                           WHERE v.message_id = m.id AND v.mark = ?)
+         ORDER BY m.created_at DESC, m.rowid DESC
+         LIMIT ?"
+    );
+    sqlx::query_as(&sql)
+        .bind(persona_id)
+        .bind(mark)
+        .bind(limit)
+        .fetch_all(conn)
+        .await
+}
+
+/// Stores a message's vectors, all of them or none, and none if the message
+/// is gone or its text is no longer what was read.
+pub async fn save_vectors(
+    conn: &mut SqliteConnection,
+    message_id: &str,
+    content: &str,
+    mark: &str,
+    vectors: &[Vec<u8>],
+) -> Result<(), sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("DELETE FROM message_vectors WHERE message_id = ?")
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+    for (piece, vector) in vectors.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO message_vectors (message_id, piece, mark, dims, vector)
+             SELECT ?, ?, ?, ?, ?
+             WHERE EXISTS (SELECT 1 FROM messages WHERE id = ? AND content = ?)",
+        )
+        .bind(message_id)
+        .bind(i64::try_from(piece).unwrap_or(i64::MAX))
+        .bind(mark)
+        .bind(i64::try_from(vector.len() / 4).unwrap_or(0))
+        .bind(vector)
+        .bind(message_id)
+        .bind(content)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// Removes the vectors another model or piece rule made.
+pub async fn drop_other_marks(conn: &mut SqliteConnection, mark: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM message_vectors WHERE mark <> ?")
+        .bind(mark)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Removes every vector (the model was removed).
+pub async fn clear_vectors(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM message_vectors")
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

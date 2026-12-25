@@ -1009,7 +1009,11 @@ export const commands = {
 	 *  and `cancel_local_model_install` stops it. Nothing else starts it.
 	 */
 	downloadChatSearchModel: () => typedError<string, string>(__TAURI_INVOKE("download_chat_search_model")),
-	/**  items.id=1098: removes the search model from this computer. */
+	/**
+	 *  items.id=1098: removes the search model from this computer, and with it
+	 *  the signed-in account's vectors. Another account's are removed by the
+	 *  indexer when that account is next unlocked.
+	 */
 	removeChatSearchModel: () => typedError<null, string>(__TAURI_INVOKE("remove_chat_search_model")),
 	listLocalModels: () => typedError<LocalModelSummary[], string>(__TAURI_INVOKE("list_local_models")),
 	/**

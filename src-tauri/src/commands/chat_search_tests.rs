@@ -208,6 +208,9 @@ async fn messages_written_before_the_index_are_indexed_by_its_migration() {
         "DROP TRIGGER messages_fts_update",
         "DROP TRIGGER messages_fts_delete",
         "DROP TABLE messages_fts",
+        "DROP TRIGGER message_vectors_delete",
+        "DROP TRIGGER message_vectors_update",
+        "DROP TABLE message_vectors",
         "DELETE FROM schema_version WHERE version > 7",
     ] {
         run(MINE, sql).await;

@@ -176,6 +176,14 @@ impl WebSearchStore {
         inner.pending.clear();
     }
 
+    /// Whether a detection is running now.
+    pub fn detection_running(&self) -> bool {
+        self.lock()
+            .detection
+            .as_ref()
+            .is_some_and(|d| !d.is_finished())
+    }
+
     /// Run `detection` unless something was cancelled since `epoch` was read.
     pub fn spawn_detection<F>(&self, epoch: u64, detection: F) -> bool
     where

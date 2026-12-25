@@ -4,6 +4,8 @@
 //!
 //! Nothing here logs. A query, a message and an excerpt are the user's text.
 
+pub mod indexer;
+pub mod meaning;
 pub mod words;
 
 /// The most characters of a query that are searched for.

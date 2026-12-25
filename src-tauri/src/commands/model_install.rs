@@ -324,19 +324,41 @@ pub async fn download_chat_search_model(
     Ok(task_id)
 }
 
-/// items.id=1098: removes the search model from this computer.
+/// items.id=1098: removes the search model from this computer, and with it
+/// the signed-in account's vectors. Another account's are removed by the
+/// indexer when that account is next unlocked.
 #[tauri::command]
 #[specta::specta]
 pub async fn remove_chat_search_model(
     key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
     client: tauri::State<'_, OllamaClient>,
 ) -> Result<(), String> {
-    crate::auth::session::require_session(&key_registry).await?;
-    let _state_guard = ollama_install::MODEL_STATE_LOCK.lock().await;
-    client
-        .delete_model(crate::providers::curated_models::SEARCH_MODEL_TAG)
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let key_hex = key_registry
+        .with_key(|k| crate::auth::registry::key_hex(&k.data_key))
         .await
-        .map_err(|e| e.to_string())
+        .ok_or_else(|| "not logged in".to_owned())?;
+    {
+        let _state_guard = ollama_install::MODEL_STATE_LOCK.lock().await;
+        client
+            .delete_model(crate::providers::curated_models::SEARCH_MODEL_TAG)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    // The model is gone. A database that cannot be cleared now is cleared by
+    // the indexer, so it does not fail the removal.
+    if crate::chat_search::indexer::remove_all_vectors(&pool, &user_id, &key_hex)
+        .await
+        .is_err()
+    {
+        log::warn!("commands::model_install: some search vectors could not be removed yet");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
