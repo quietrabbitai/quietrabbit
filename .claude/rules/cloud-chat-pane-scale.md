@@ -81,7 +81,7 @@ names out of the shared files.
 
 ### Re-checking
 No test can see a page's size. On a change here or a CEF bump, on a real
-display: open a pane, read the page over `--remote-debugging-port` on a
+display: open a pane, read the page over `--remote-debugging-port` (debug builds only) on a
 throwaway data root, and check `devicePixelRatio` = `k` x 1.2^level and
 `innerWidth x devicePixelRatio` = pane width; then a live scale or monitor
 change, a click's `clientX/Y`, and a cross-host navigation. The QR session

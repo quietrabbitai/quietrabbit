@@ -96,6 +96,7 @@ use std::time::Duration;
 
 pub(crate) mod conn_proof;
 
+use crate::ollama_log;
 use crate::ollama_ownership;
 use crate::ollama_spawn_thread::{self, SpawnedChild};
 
@@ -368,6 +369,8 @@ pub struct OllamaSidecar {
     /// The last start ended with a child that stayed alive and silent for
     /// the whole readiness window (a slow cold start).
     timed_out_last: bool,
+    /// The HOME of the last start, where the sidecar's log is (`ollama_log`).
+    home: Option<PathBuf>,
 }
 
 impl Default for OllamaSidecar {
@@ -384,6 +387,7 @@ impl OllamaSidecar {
             ready_probes: READY_PROBES,
             stopped: false,
             timed_out_last: false,
+            home: None,
         }
     }
 
@@ -396,6 +400,7 @@ impl OllamaSidecar {
             ready_probes: READY_PROBES,
             stopped: false,
             timed_out_last: false,
+            home: None,
         }
     }
 
@@ -580,6 +585,9 @@ impl OllamaSidecar {
             withdraw_trust();
             return false;
         };
+        if let Some(home) = self.home.as_deref() {
+            ollama_log::cap(home, ollama_log::CAP_BYTES);
+        }
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
@@ -685,6 +693,9 @@ impl OllamaSidecar {
             );
             return Err(StartFailure::HomeUnavailable);
         }
+        // Once per start: the attempts on further ports append to one file.
+        ollama_log::rotate(&home);
+        self.home = Some(home);
 
         let ports = self.ports.clone();
         for &port in &ports {
@@ -731,10 +742,10 @@ impl OllamaSidecar {
     /// `SIGKILL` of this process itself, not just a normal Rust unwind.
     async fn try_start(&mut self, program: &OsStr, models_dir: &Path, port: u16) -> Attempt {
         let envs = sidecar_env(port, models_dir);
+        let output = ollama_log::open(&sidecar_home(models_dir));
+        let args = vec!["serve".into()];
         let mut child =
-            match ollama_spawn_thread::spawn_with_pdeathsig(program, vec!["serve".into()], envs)
-                .await
-            {
+            match ollama_spawn_thread::spawn_with_pdeathsig(program, args, envs, output).await {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!(
@@ -1539,6 +1550,7 @@ mod tests {
             "/bin/sh",
             vec!["-c".into(), "sleep 0.3".into()],
             vec![],
+            None,
         )
         .await
         .expect("spawn should succeed");
@@ -1595,6 +1607,7 @@ mod tests {
             "/bin/sh",
             vec!["-c".into(), "sleep 1.5".into()],
             vec![],
+            None,
         )
         .await
         .expect("spawn should succeed");
@@ -1651,6 +1664,70 @@ mod tests {
             .collect();
         let n = pids.len();
         (pids.into_iter().map(KillGroupOnDrop).collect(), n)
+    }
+
+    /// items.id=1091 (L-15): what the sidecar prints goes to its log file, not
+    /// to QR's own stderr, and the next start moves that file aside.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_sidecar_output_goes_to_its_log_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let script = root.path().join("qr-ollama");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho to-stdout-$OLLAMA_HOST\necho to-stderr >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ports = vec![free_port(), free_port()];
+        let mut sidecar = OllamaSidecar::with_ports(ports.clone());
+        let models = root.path().join("ollama_models");
+        let home = sidecar_home(&models);
+
+        sidecar.start_binary(&script, &models).await.unwrap_err();
+        let first = std::fs::read_to_string(ollama_log::path(&home)).unwrap();
+        for port in &ports {
+            assert!(
+                first.contains(&format!("to-stdout-127.0.0.1:{port}")),
+                "{first}"
+            );
+        }
+        assert_eq!(first.matches("to-stderr").count(), 2, "{first}");
+
+        sidecar.start_binary(&script, &models).await.unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(ollama_log::previous_path(&home)).unwrap(),
+            first
+        );
+    }
+
+    /// The liveness poll holds the log to its cap while the sidecar runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn liveness_tick_caps_the_sidecar_log() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let root = DataRoot::isolated();
+        let _withdraw = WithdrawOnDrop;
+        let spawned = crate::ollama_spawn_thread::spawn_with_pdeathsig(
+            "/bin/sh",
+            vec!["-c".into(), "sleep 30".into()],
+            vec![],
+            None,
+        )
+        .await
+        .expect("spawn should succeed");
+        let _kill = KillGroupOnDrop(spawned.group);
+        let mut sidecar = OllamaSidecar::with_ports(vec![]);
+        sidecar.child = Some(spawned);
+        sidecar.home = Some(root.path().to_path_buf());
+        let log = ollama_log::path(root.path());
+        std::fs::write(&log, vec![b'x'; ollama_log::CAP_BYTES as usize + 1]).unwrap();
+
+        assert!(sidecar.liveness_tick().await);
+
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
     }
 
     /// A child that stays alive without answering for the whole window is
@@ -1836,6 +1913,7 @@ mod tests {
             "/bin/sh",
             vec!["-c".into(), "sleep 30".into()],
             vec![],
+            None,
         )
         .await
         .expect("spawn should succeed");
@@ -1866,6 +1944,7 @@ mod tests {
             "/bin/sh",
             vec!["-c".into(), "sleep 30".into()],
             vec![],
+            None,
         )
         .await
         .expect("spawn should succeed");
@@ -1929,6 +2008,7 @@ mod tests {
             stub.as_os_str(),
             vec!["serve".into()],
             sidecar_env(port, &root.path().join("ollama_models")),
+            None,
         )
         .await
         .expect("spawn should succeed");

@@ -46,6 +46,10 @@ start. A refused sandbox hid it, because no zygote starts.
   `super::` and of dependencies other than `cef`.
 - `--browser-subprocess-path` on the app's command line is on sandbox.rs's
   refused list.
+- A RELEASE build also leaves CEF unstarted, on every platform, for `--remote-debugging-port`,
+  `--remote-debugging-pipe`, `--disable-web-security`, `--ignore-certificate-errors` and
+  `--ignore-certificate-errors-spki-list` (items.id=1091, sandbox::refused_release_switch). Debug builds
+  accept them, so every CDP step needs a debug build. Other switches still pass (decisions.id=935).
 - main() still calls dispatch_cef_subprocess(): it serves a debug build without
   the helper.
 - Seen on the development machine (headless KWin, debug build and a local

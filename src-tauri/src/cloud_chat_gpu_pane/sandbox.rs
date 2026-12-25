@@ -10,6 +10,11 @@
 //! 1. [`refused_switch`]: release builds keep accepting command-line arguments
 //!    (decisions.id=935), so a switch that turns off or weakens a Chromium
 //!    sandbox means CEF is not started.
+//!
+//!    [`refused_release_switch`] (items.id=1091, audit L-10) does the same in
+//!    release builds, on every platform, for the switches that open remote
+//!    debugging or turn off web security or certificate checks. Debug builds
+//!    accept them: the rig scripts drive a pane over the debugging port.
 //! 2. [`check_user_namespaces`]: this binary, run again in a hidden probe mode,
 //!    repeats `Credentials::CanCreateProcessInNewUserNS`.
 //!
@@ -83,34 +88,79 @@ fn trim_chromium(mut s: &[u8]) -> &[u8] {
     s
 }
 
+/// Switches a release build refuses (items.id=1091). A debugging port is open
+/// to every local user, not only the one who started the app, and gives full
+/// control of a signed-in provider page; the pipe form gives the same to the
+/// parent process. The others remove the checks that keep a provider page and
+/// its connection honest.
+const RELEASE_REFUSED_SWITCHES: &[&str] = &[
+    "remote-debugging-port",
+    "remote-debugging-pipe",
+    "disable-web-security",
+    "ignore-certificate-errors",
+    "ignore-certificate-errors-spki-list",
+];
+
+/// Each switch after the program name as (name, value), parsed as
+/// `base/command_line.cc` does: each argument trimmed; `--` or `-` prefix; the
+/// name ends at the first `=`; nothing after a bare `--` is a switch. With
+/// `windows`, `/` is a prefix too and the name is lowercased, as Chromium does
+/// there; elsewhere the name is case-sensitive.
+fn switches<I, S>(args: I, windows: bool) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter()
+        .skip(1)
+        .map(|arg| trim_chromium(arg.as_ref().as_encoded_bytes()).to_vec())
+        .take_while(|arg| arg != b"--")
+        .filter_map(move |arg| {
+            let switch = arg
+                .strip_prefix(b"--")
+                .or_else(|| arg.strip_prefix(b"-"))
+                .or_else(|| arg.strip_prefix(b"/").filter(|_| windows))?;
+            let mut parts = switch.splitn(2, |c| *c == b'=');
+            let mut name = parts.next().unwrap_or_default().to_vec();
+            if windows {
+                name.make_ascii_lowercase();
+            }
+            Some((name, parts.next().unwrap_or_default().to_vec()))
+        })
+}
+
 /// The first argument (after the program name) that Chromium would read as a
-/// sandbox-disabling switch, by name. Parsed as `base/command_line.cc` does on
-/// Linux: each argument trimmed; `--` or `-` prefix; the name ends at the first
-/// `=` and is case-sensitive; nothing after a bare `--` is a switch.
+/// sandbox-disabling switch, by name, parsed as on Linux.
 pub fn refused_switch<I, S>(args: I) -> Option<&'static str>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    for arg in args.into_iter().skip(1) {
-        let arg = trim_chromium(arg.as_ref().as_encoded_bytes());
-        if arg == b"--" {
-            break;
-        }
-        let Some(switch) = arg.strip_prefix(b"--").or_else(|| arg.strip_prefix(b"-")) else {
-            continue;
-        };
-        let mut parts = switch.splitn(2, |c| *c == b'=');
-        let name = parts.next().unwrap_or_default();
-        let value = parts.next().unwrap_or_default();
+    switches(args, false).find_map(|(name, value)| {
         if let Some(found) = SANDBOX_SWITCHES.iter().find(|s| s.as_bytes() == name) {
-            return Some(found);
+            return Some(*found);
         }
-        if name == FAILURES_FATAL_SWITCH.as_bytes() && value == FAILURES_FATAL_OFF {
-            return Some(FAILURES_FATAL_SWITCH);
-        }
+        (name == FAILURES_FATAL_SWITCH.as_bytes() && value == FAILURES_FATAL_OFF)
+            .then_some(FAILURES_FATAL_SWITCH)
+    })
+}
+
+/// In a release build, the first argument Chromium would read as one of
+/// [`RELEASE_REFUSED_SWITCHES`]. Always None in a debug build.
+pub fn refused_release_switch<I, S>(args: I, release: bool, windows: bool) -> Option<&'static str>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    if !release {
+        return None;
     }
-    None
+    switches(args, windows).find_map(|(name, _)| {
+        RELEASE_REFUSED_SWITCHES
+            .iter()
+            .find(|s| s.as_bytes() == name)
+            .copied()
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -546,5 +596,62 @@ mod tests {
             OsString::from_vec(b"--no-sandbox=\xff".to_vec()),
         ];
         assert_eq!(refused_switch(args), Some("no-sandbox"));
+    }
+
+    fn release_refused(args: &[&str], release: bool, windows: bool) -> Option<&'static str> {
+        let args = std::iter::once("quietrabbit").chain(args.iter().copied());
+        refused_release_switch(args, release, windows)
+    }
+
+    #[test]
+    fn a_release_build_refuses_debugging_and_security_off_switches() {
+        for name in [
+            "remote-debugging-port",
+            "remote-debugging-pipe",
+            "disable-web-security",
+            "ignore-certificate-errors",
+            "ignore-certificate-errors-spki-list",
+        ] {
+            for arg in [
+                format!("--{name}"),
+                format!("-{name}"),
+                format!(" --{name}=9222\n"),
+            ] {
+                for windows in [false, true] {
+                    let got = release_refused(&["--other", &arg], true, windows);
+                    assert_eq!(got, Some(name), "{arg:?} windows={windows}");
+                }
+                // A developer keeps them in a debug build.
+                assert_eq!(release_refused(&[&arg], false, false), None, "{arg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_build_still_accepts_other_switches() {
+        for arg in [
+            "remote-debugging-port=9222",
+            "--remote-debugging-port-extra=1",
+            "--enable-logging=stderr",
+            "--ozone-platform=x11",
+            "--url=--disable-web-security",
+        ] {
+            assert_eq!(release_refused(&[arg], true, false), None, "{arg:?}");
+        }
+        assert_eq!(
+            release_refused(&["--", "--disable-web-security"], true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_reads_a_slash_and_any_case_and_linux_does_not() {
+        for arg in ["/remote-debugging-port=1", "--Remote-Debugging-Port=1"] {
+            assert_eq!(
+                release_refused(&[arg], true, true),
+                Some("remote-debugging-port")
+            );
+            assert_eq!(release_refused(&[arg], true, false), None);
+        }
     }
 }

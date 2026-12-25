@@ -16,7 +16,7 @@
 // pins that), and each runs the same check first.
 //
 // WHAT IT PROVES: the library behind libsqlite3_sys, which is the one sqlx
-// uses, reports a SQLCipher version. That the encryption works is proven by
+// uses, reports a SQLCipher version no older than MINIMUM_VERSION. That the encryption works is proven by
 // the wrong-key tests (tests/sqlcipher_linkage.rs), not here.
 
 use std::ffi::CStr;
@@ -39,6 +39,25 @@ fn unavailable(reason: impl Into<String>) -> SqlcipherUnavailable {
     SqlcipherUnavailable {
         reason: reason.into(),
     }
+}
+
+/// The oldest SQLCipher accepted (items.id=1091): the oldest QR is built and
+/// tested with. CI, releases, Windows and macOS build the pinned 4.21.0
+/// (scripts/release/build_sqlcipher.sh); the development machine runs 4.18.0.
+const MINIMUM_VERSION: (u32, u32, u32) = (4, 18, 0);
+
+/// `major.minor.patch` from the start of a `cipher_version` answer, such as
+/// "4.21.0 community".
+fn parse_version(answer: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = answer.split_whitespace().next()?.splitn(3, '.');
+    let mut number = || {
+        let part = parts.next()?;
+        let end = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        part[..end].parse::<u32>().ok()
+    };
+    Some((number()?, number()?, number()?))
 }
 
 const VERSION_QUERY: &CStr = c"PRAGMA cipher_version";
@@ -98,14 +117,26 @@ fn query_unkeyed(target: &CStr, sql: &CStr) -> Result<Rows, String> {
     }
 }
 
-/// Passes only on a first row that is not NULL and not blank.
+/// Passes only on a first row that names MINIMUM_VERSION or a newer one.
 fn verdict(answer: Result<Rows, String>) -> Result<(), SqlcipherUnavailable> {
     let rows = answer.map_err(unavailable)?;
     match rows.first() {
         None => Err(unavailable(
             "PRAGMA cipher_version returned no rows, as plain SQLite does",
         )),
-        Some(Some(version)) if !version.trim().is_empty() => Ok(()),
+        Some(Some(version)) if !version.trim().is_empty() => match parse_version(version) {
+            Some(found) if found >= MINIMUM_VERSION => Ok(()),
+            Some((major, minor, patch)) => {
+                let (a, b, c) = MINIMUM_VERSION;
+                Err(unavailable(format!(
+                    "SQLCipher {major}.{minor}.{patch} is older than {a}.{b}.{c}, the oldest \
+                     accepted"
+                )))
+            }
+            None => Err(unavailable(
+                "PRAGMA cipher_version returned no version number",
+            )),
+        },
         Some(_) => Err(unavailable("PRAGMA cipher_version returned an empty value")),
     }
 }
@@ -140,8 +171,8 @@ impl Gate {
 
 static PROCESS_GATE: Gate = Gate::new();
 
-/// Passes only if the linked library answers `PRAGMA cipher_version` with a
-/// non-empty value on an unkeyed in-memory connection.
+/// Passes only if the linked library answers `PRAGMA cipher_version` with
+/// MINIMUM_VERSION or newer on an unkeyed in-memory connection.
 pub fn ensure_sqlcipher() -> Result<(), SqlcipherUnavailable> {
     #[cfg(test)]
     if testing::forced_unavailable() {

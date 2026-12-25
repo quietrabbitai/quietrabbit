@@ -97,7 +97,7 @@ where "Windows ownership" below says so):
   no non-loopback connection and no key read in idle, model load or chat. The
   variable is not on the inherited allowlist, so a user's own value cannot reach or
   override it. The capture was run on 0.40.13; on the pinned 0.40.19 the log line
-  "Ollama cloud disabled: true" is verified in a dev build and in the release
+  "Ollama cloud disabled: true" (in serve.log since items.id=1091) is verified in a dev build and in the release
   packages (items.id=985, 2026-12-05): idle captures on the Ubuntu 24.04 .deb,
   Fedora 45 .rpm and Ubuntu 24.04 AppImage showed no non-loopback connection by
   the sidecar.
@@ -105,6 +105,16 @@ where "Windows ownership" below says so):
   address. Ollama can only ADD to its built-in list (localhost, 127.0.0.1 and 0.0.0.0 on any port,
   app://, file://, tauri://, vscode-webview://, vscode-file://), so a page on localhost can still call
   the unauthenticated API. This stops an inherited value widening it; it is not a lock.
+  ACCEPTED FOR RELEASE 1 (Jason, 2026-12-24, decisions.id=1013): other local programs, and pages served
+  from this computer, can use the model server without a password. No per-run password is built. A
+  swapped model is caught by the digest pin (below).
+- Log (items.id=1091, ollama_log.rs): the sidecar's stdout and stderr go to
+  <QR_DATA_ROOT>/ollama_home/serve.log (0600), never to QR's own output and so not the journal. Each
+  start moves it to serve.log.1; the liveness poll copies a file past 4 MiB to serve.log.1 and empties
+  it (growth between two polls can pass the cap, and the slow-start window is not polled). The sidecar
+  holds the file itself in append mode: a pipe through QR would SIGPIPE `serve` before it stops its
+  runner. No prompt or reply text at the default level (0.40.19, checked with generate, chat and an
+  over-long prompt); OLLAMA_DEBUG* is never inherited. Re-check on a pin bump.
 OllamaClient::base_url() is always http://127.0.0.1:{ollama_sidecar::port()}
 and never reads OLLAMA_HOST or OLLAMA_PORT (items.id=616); take the port from
 ollama_sidecar::port(), never a literal. The sidecar does not inherit QR's
@@ -243,7 +253,7 @@ new connection and before anything is written, requires the server end with loca
   directory rules, THIRD_PARTY_NOTICES.md, MEMBER_EXE_NAMES against the running
   process names, on Windows llm/runner_job_windows.go and ml/path.go (above),
   OLLAMA_SUPPORT_TABLE_VERSION (a test keeps it equal to the pin),
-  and the "Ollama cloud disabled: true" log line and idle capture
+  and the "Ollama cloud disabled: true" line in serve.log and idle capture
   (decisions.id=931).
 - In a dev build the sidecar inherits cargo's LD_LIBRARY_PATH, so llama-server
   loads CEF's libvulkan.so.1 from the build directory instead of the system

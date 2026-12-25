@@ -176,6 +176,7 @@ struct SpawnRequest {
     program: OsString,
     args: Vec<OsString>,
     envs: Vec<(OsString, OsString)>,
+    output: Option<std::fs::File>,
     reply: tokio::sync::oneshot::Sender<io::Result<SpawnedChild>>,
 }
 
@@ -197,7 +198,7 @@ fn spawn_thread_sender() -> &'static std_mpsc::Sender<SpawnRequest> {
 /// `PR_SET_PDEATHSIG` armed is the entire point of this module.
 fn thread_main(rx: std_mpsc::Receiver<SpawnRequest>) {
     for req in rx {
-        let result = do_spawn(req.program, req.args, req.envs);
+        let result = do_spawn(req.program, req.args, req.envs, req.output);
         let _ = req.reply.send(result);
     }
 }
@@ -254,14 +255,31 @@ fn sidecar_command(
     cmd
 }
 
+/// Sends the child's stdout and stderr to `output`, or throws them away. Never
+/// to QR's own, which end in the journal (items.id=1091).
+fn redirect_output(
+    cmd: &mut std::process::Command,
+    output: Option<std::fs::File>,
+) -> io::Result<()> {
+    use std::process::Stdio;
+    let (out, err) = match output {
+        Some(file) => (Stdio::from(file.try_clone()?), Stdio::from(file)),
+        None => (Stdio::null(), Stdio::null()),
+    };
+    cmd.stdout(out).stderr(err);
+    Ok(())
+}
+
 /// Windows: the child is in a new Job Object before it runs (`ollama_job`).
 #[cfg(windows)]
 fn do_spawn(
     program: OsString,
     args: Vec<OsString>,
     envs: Vec<(OsString, OsString)>,
+    output: Option<std::fs::File>,
 ) -> io::Result<SpawnedChild> {
     let mut cmd = sidecar_command(&program, &args, &envs);
+    redirect_output(&mut cmd, output)?;
     // Windows also searches the current directory for libraries, so the
     // sidecar starts in its own home, not wherever QR was started from.
     if let Some((_, home)) = envs.iter().find(|(k, _)| k == "HOME") {
@@ -280,6 +298,7 @@ fn do_spawn(
     program: OsString,
     args: Vec<OsString>,
     envs: Vec<(OsString, OsString)>,
+    output: Option<std::fs::File>,
 ) -> io::Result<SpawnedChild> {
     use std::os::unix::process::CommandExt;
 
@@ -290,6 +309,7 @@ fn do_spawn(
     let expected_parent = std::process::id();
 
     let mut cmd = sidecar_command(&program, &args, &envs);
+    redirect_output(&mut cmd, output)?;
     // pgid 0 -> the kernel uses the new child's own pid as its pgid, so
     // `pid == pgid` below is guaranteed, not just usually true.
     cmd.process_group(0);
@@ -359,17 +379,20 @@ fn parent_still_matches(expected: u32) -> bool {
 }
 
 /// Spawn `program` with `args`/`envs` from the dedicated long-lived thread
-/// (see module doc comment for why).
+/// (see module doc comment for why). The child's stdout and stderr go to
+/// `output`; with `None` they are thrown away.
 pub async fn spawn_with_pdeathsig(
     program: impl Into<OsString>,
     args: Vec<OsString>,
     envs: Vec<(OsString, OsString)>,
+    output: Option<std::fs::File>,
 ) -> io::Result<SpawnedChild> {
     let (reply, reply_rx) = tokio::sync::oneshot::channel();
     let req = SpawnRequest {
         program: program.into(),
         args,
         envs,
+        output,
         reply,
     };
     spawn_thread_sender()
@@ -400,10 +423,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn child_spawned_on_dedicated_thread_is_usable_from_main_runtime() {
-        let mut short_lived =
-            spawn_with_pdeathsig("/bin/sh", vec!["-c".into(), "sleep 0.2".into()], vec![])
-                .await
-                .expect("spawn via dedicated thread should succeed");
+        let mut short_lived = spawn_with_pdeathsig(
+            "/bin/sh",
+            vec!["-c".into(), "sleep 0.2".into()],
+            vec![],
+            None,
+        )
+        .await
+        .expect("spawn via dedicated thread should succeed");
         assert_eq!(short_lived.pid, short_lived.group as u32);
 
         // Non-blocking try_wait, polled from this runtime, before exit.
@@ -425,7 +452,7 @@ mod tests {
         // than falling back to "nothing provably ours in this group".
         let dir = tempfile::tempdir().unwrap();
         let stub = crate::test_support::procs::named_sleeper(dir.path(), "qr-ollama");
-        let long_lived = spawn_with_pdeathsig(stub.as_os_str(), vec!["30".into()], vec![])
+        let long_lived = spawn_with_pdeathsig(stub.as_os_str(), vec!["30".into()], vec![], None)
             .await
             .expect("spawn via dedicated thread should succeed");
         let _kill = crate::test_support::KillGroupOnDrop(long_lived.group);
@@ -464,6 +491,7 @@ mod tests {
             "/usr/bin/python3",
             vec!["-I".into(), "-c".into(), script.into(), out.clone().into()],
             vec![],
+            None,
         )
         .await
         .expect("python3 is needed by this test");
@@ -627,6 +655,7 @@ mod tests {
                 ("OLLAMA_NO_CLOUD".into(), "1".into()),
                 ("HOME".into(), "/tmp/qr-env-test-home".into()),
             ],
+            None,
         )
         .await
         .expect("spawn should succeed");
@@ -649,6 +678,7 @@ mod tests {
             "/definitely/not/a/real/binary-quietrabbit-test",
             vec![],
             vec![],
+            None,
         )
         .await;
         assert!(result.is_err());
