@@ -198,7 +198,7 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        assert!(read_tool_panels(&pool, "quick-ask")
+        assert!(read_tool_panels(&pool, "quiet-rabbit-chat")
             .await
             .unwrap()
             .is_empty());

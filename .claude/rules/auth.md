@@ -44,6 +44,14 @@ paths:
   phrase sets it aside, and the gate then asks for a new phrase.
 - Nothing exports, imports or syncs the table (a scan test). It goes with the account folder.
 
+## Password-hash cost bounds (items.id=1091)
+The cost in user_salts is read from the unencrypted shared.db, so auth/kdf.rs derive_password_key
+refuses one outside 19 MiB to 1 GiB, 2 to 10 passes, at most 16 lanes (AuthError::CostOutOfRange),
+before it allocates, and never substitutes its own. Every account was written with DEFAULT_ARGON2_*
+(64 MiB, 3, 4). Raising a default past a cap needs the cap raised; lowering one under the floor locks
+accounts out. The floor is off under cfg(test) (unit tests derive cheaply); the shipped floor is
+checked by tests/kdf_cost_bounds.rs. The cap always holds.
+
 ## Account lockout (items.id=632, decisions.id=856 and 975)
 - The policy is auth/lockout.rs: 5 counted failures in 15 minutes lock a key for 5 minutes; each further
   lock needs 5 NEW failures and doubles, to 1 hour. No admin override and no switch in the app. Only an

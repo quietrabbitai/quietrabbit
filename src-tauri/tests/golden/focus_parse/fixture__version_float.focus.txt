@@ -18,7 +18,7 @@ FocusDefinition {
 ActionDefinition {
     action_id: "one",
     display_name: "One",
-    guide_id: "quick-ask-guide",
+    guide_id: "",
     task_type: "general",
     routing_tier: LocalOnly,
     step_type: Generate,

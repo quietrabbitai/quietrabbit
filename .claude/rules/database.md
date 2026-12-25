@@ -35,9 +35,9 @@ GATE-CRITICAL. A plain SQLite (tested: 3.54.1) accepts PRAGMA key with no error,
 writes plaintext, and returns no rows for PRAGMA cipher_version. A dynamic
 build can be bound to one at load time.
 - persistence/sqlcipher_guard.rs ensure_sqlcipher(): an unkeyed :memory:
-  connection through libsqlite3_sys; passes only on a non-empty cipher_version
-  (no rows, NULL, blank, open error and query error fail). A pass is cached, a
-  failure never is.
+  connection through libsqlite3_sys; passes only on a cipher_version of 4.18.0 or newer (MINIMUM_VERSION,
+  items.id=1091: the oldest QR is built or tested with). No rows, NULL, blank, no version number, an
+  older one, an open error and a query error all fail. A pass is cached, a failure never is.
 - It is a PROCESS gate: no query can run on a connection before its key.
 - FAIL CLOSED TWICE. main.rs runs it after the CEF helper dispatch and before
   the runtime, so before any database: one line on stderr, exit 1, no dialog.

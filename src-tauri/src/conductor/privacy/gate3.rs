@@ -1779,7 +1779,7 @@ mod tests {
             &logger,
             "chat-copy",
             "copy-run",
-            "Quick Ask",
+            "Quiet Rabbit Chat",
             "copy-run",
             "My SSN is 078-05-1120",
             1,
@@ -2054,7 +2054,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2145,7 +2145,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2216,7 +2216,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2286,7 +2286,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2358,7 +2358,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2444,7 +2444,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2531,7 +2531,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2613,7 +2613,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2703,7 +2703,7 @@ mod tests {
             F_PERSONA,
             TEST_KEY_HEX,
             F_RUN,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run");
@@ -3807,7 +3807,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -4419,7 +4419,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");

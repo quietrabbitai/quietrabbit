@@ -1685,7 +1685,6 @@ fn run_for(env: &TestEnv, focus: &str, context_key: Option<&str>) -> FocusRun {
         false,
         Some(KEY.to_owned()),
         None,
-        false,
         std::collections::HashSet::new(),
         None,
     );

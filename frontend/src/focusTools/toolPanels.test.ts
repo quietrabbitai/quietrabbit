@@ -56,7 +56,7 @@ assert.ok(!chatPane.includes('CollectionConsentSection'), 'ChatPane mounts the c
 // No frontend file decides by Focus id which panel to show.
 for (const file of ['FocusToolsSlot.tsx', 'useFocusToolPanels.ts', 'toolPanels.ts']) {
   const src = fs.readFileSync(path.join(here, file), 'utf8')
-  assert.ok(!/['"](tech-support|quick-ask|writing-assistant)['"]/.test(src), `${file} names a Focus id`)
+  assert.ok(!/['"](tech-support|quiet-rabbit-chat|writing-assistant)['"]/.test(src), `${file} names a Focus id`)
 }
 
 console.log('toolPanels.test.ts: all assertions passed')

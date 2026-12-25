@@ -18,7 +18,7 @@ FocusDefinition {
 ActionDefinition {
     action_id: "literal",
     display_name: "literal",
-    guide_id: "quick-ask-guide",
+    guide_id: "",
     task_type: "general",
     routing_tier: LocalOnly,
     step_type: Generate,
@@ -46,7 +46,7 @@ options_override: {}
 ActionDefinition {
     action_id: "folded",
     display_name: "folded",
-    guide_id: "quick-ask-guide",
+    guide_id: "",
     task_type: "general",
     routing_tier: LocalOnly,
     step_type: Generate,
@@ -74,7 +74,7 @@ options_override: {}
 ActionDefinition {
     action_id: "stripped",
     display_name: "stripped",
-    guide_id: "quick-ask-guide",
+    guide_id: "",
     task_type: "general",
     routing_tier: LocalOnly,
     step_type: Generate,
@@ -102,7 +102,7 @@ options_override: {}
 ActionDefinition {
     action_id: "kept",
     display_name: "kept",
-    guide_id: "quick-ask-guide",
+    guide_id: "",
     task_type: "general",
     routing_tier: LocalOnly,
     step_type: Generate,

@@ -317,7 +317,9 @@ CREATE TABLE IF NOT EXISTS focus_settings (
 CREATE INDEX IF NOT EXISTS idx_focus_settings_focus_id
     ON focus_settings (focus_id);
 
--- Seed focus_settings defaults for the three original Focuses (D6-303).
+-- Seed focus_settings defaults for two of the original Focuses (D6-303).
+-- items.id=1079: the quick-ask line is gone. Version 1 replays on every open,
+-- so it would put back the row shared_057 removes.
 -- All three seeded as Open profile: bidirectional, shared, yellow, max_permitted_tier=2.
 -- Dev bootstrap fixture: seeds the single first-created persona only
 -- (SELECT ... ORDER BY created_at LIMIT 1) -- correct ONLY because dev
@@ -336,7 +338,6 @@ SELECT
 FROM (SELECT id FROM personas ORDER BY created_at LIMIT 1) p
 CROSS JOIN (
     SELECT 'research-and-buy' AS focus_id UNION ALL
-    SELECT 'quick-ask'                     UNION ALL
     SELECT 'writing-assistant'
 ) f;
 

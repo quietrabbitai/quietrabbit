@@ -286,3 +286,14 @@ deleted before that, and removals that failed or were cut off.
   preserved prefix. resume_pin ignores the key.
 - Limit: a command that passed its session check before the clear but takes its lease after stop_paid_calls
   still escapes the stop (as before).
+
+## Chats History could not reach (items.id=1079)
+- A chat is filed when its first reply is saved (decisions.id=844). A reply cut off by a quit or crash
+  never gets there, so the login recovery task files it right after the demote:
+  lifecycle::cut_off_chat_keys (chats of `paused` runs; the demote is the only writer of `paused`),
+  then chat_store::file_unlisted_chats. A reply that failed while the app ran stays unlisted.
+- The same pass files the old unnamed chat "tier3-access-{persona_id}" once it holds a reply. The pane
+  no longer uses that key (navShell/unsentChat.ts chatForPersona); opened from History it goes on, and
+  ensure_chat_and_bump_activity moves its row up. It makes no row for such a key.
+- The pane keeps its chat across leaving for the Board or the Library. A new one starts on "New chat",
+  on a Persona pick and on a fresh mount.
