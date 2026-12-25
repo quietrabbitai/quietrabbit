@@ -3569,10 +3569,15 @@ async fn a_restore_no_longer_needs_the_keys_database_to_open() {
     damage_page(&path, 1);
     let damaged = std::fs::read(&path).unwrap();
     fx.forget("integration_keys.db");
+    // items.id=1083: nothing of the folder settings can be read, so a received
+    // view copy is set aside.
+    let view = "persona_view_shares/share-1/view_cache.db";
+    fx.forget(view);
 
     let request = fx.restore_request();
     let outcome = fx.rotate(request).await.expect("the restore completes");
 
+    assert!(!fx.user_dir.join(view).exists());
     // items.id=1083: a new file takes its place at once, under the new key.
     let aside = fx.user_dir.join("integration_keys.db.damaged-e1");
     assert_eq!(std::fs::read(aside).unwrap(), damaged, "kept unchanged");

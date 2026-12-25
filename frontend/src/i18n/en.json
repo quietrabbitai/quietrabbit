@@ -8,6 +8,7 @@
       "submitting": "Creating your account…",
       "failed": "Couldn't create your account: {{message}}",
       "noAccount": "There is no account on this computer yet. Create one.",
+      "listLost": "Quiet Rabbit found accounts on this computer but can't read its list of them. Don't delete anything, and ask for help.",
       "checkFailed": "Quiet Rabbit couldn't check whether an account exists: {{message}}",
       "tryAgain": "Try again",
       "errors": {
@@ -223,7 +224,8 @@
         "usageLow": "Some spending records couldn't be read, so your totals may be too low.",
         "namesLost": "Some Persona names couldn't be read. Those Personas are treated as protected.",
         "foldersLost": "Some sharing folders couldn't be read, so that sharing is paused. If you had withdrawn a share, the other person may not have been told.",
-        "otherSettingsLost": "Some other settings couldn't be read."
+        "otherSettingsLost": "Some other settings couldn't be read.",
+        "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them."
       },
       "notice": {
         "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
@@ -243,7 +245,8 @@
         "usageLow": "Some spending records couldn't be read, so your totals may be too low.",
         "namesLost": "Some Persona names couldn't be read. Those Personas are treated as protected.",
         "foldersLost": "Some sharing folders couldn't be read, so that sharing is paused. If you had withdrawn a share, the other person may not have been told.",
-        "otherSettingsLost": "Some other settings couldn't be read."
+        "otherSettingsLost": "Some other settings couldn't be read.",
+        "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them."
       }
     },
     "rotationErrors": {

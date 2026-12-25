@@ -410,3 +410,26 @@ async fn sign_in_finishes_a_replacement_that_was_stopped() {
     assert_eq!(n, 1);
     assert!(!sidecar(&keys, ".salvage").exists());
 }
+
+/// With account folders here and no account row, no new account is offered or
+/// made.
+#[tokio::test]
+async fn an_emptied_account_list_never_offers_a_new_account() {
+    let account = Account::new().await;
+    sqlx::query("DELETE FROM users")
+        .execute(&account.env.pool)
+        .await
+        .unwrap();
+    let asked = crate::commands::auth::get_bootstrap_state(account.app.state()).await;
+    assert_eq!(asked.map(drop), Err("account_list_lost".to_owned()));
+    let made = crate::commands::auth::create_account(
+        "Bob".to_owned(),
+        "a long enough passphrase".to_owned(),
+        "a long enough passphrase".to_owned(),
+        account.app.state(),
+        account.app.state(),
+        account.app.state(),
+    )
+    .await;
+    assert_eq!(made, Err("account_list_lost".to_owned()));
+}

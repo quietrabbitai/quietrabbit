@@ -332,6 +332,9 @@ pub async fn revoke_persona_view_share(
             "Persona share '{share_id}' is not an accepted VIEW-ONLY share owned by user '{owner_user_id}'"
         )));
     }
+    drop(conn);
+    // items.id=1083: a spare from before would forget the withdrawal.
+    crate::persistence::shared_spare::refresh(pool).await;
 
     Ok(())
 }

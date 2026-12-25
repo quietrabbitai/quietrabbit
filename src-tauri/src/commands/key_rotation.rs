@@ -132,6 +132,8 @@ pub enum DamagedKind {
     NamesLost,
     FoldersLost,
     OtherSettingsLost,
+    /// shared.db was replaced by its spare copy.
+    MainFileRestored,
 }
 
 /// The lines for the codes keys_salvage left.
@@ -150,6 +152,7 @@ fn settings_lines(codes: &[String]) -> Vec<DamagedData> {
                 "folders" => DamagedKind::FoldersLost,
                 "other" => DamagedKind::OtherSettingsLost,
                 "cookies" => DamagedKind::CloudChatSignIns,
+                "main_restored" => DamagedKind::MainFileRestored,
                 _ => return None,
             })
         })

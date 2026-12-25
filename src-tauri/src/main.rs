@@ -449,6 +449,38 @@ async fn async_main() {
                         // fn on a multi-thread runtime (this project's
                         // tokio dependency uses the "full" feature set,
                         // which includes rt-multi-thread).
+                        // items.id=1083: before the migration creates or
+                        // touches shared.db.
+                        let recovered = tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(
+                                quietrabbit_lib::persistence::shared_spare::recover(
+                                    &quietrabbit_lib::providers::utils::get_data_root(),
+                                ),
+                            )
+                        });
+                        use quietrabbit_lib::persistence::shared_spare::Outcome;
+                        let wrong = match recovered {
+                            Ok(Outcome::Fine | Outcome::Restored) => None,
+                            Ok(Outcome::DamagedNoSpare) => Some(
+                                "Quiet Rabbit's main file is damaged and there is no spare copy.",
+                            ),
+                            Ok(Outcome::MissingNoSpare) => Some(
+                                "Quiet Rabbit's main file is missing and there is no spare copy, \
+                                 but there are accounts on this computer.",
+                            ),
+                            Err(e) => {
+                                log::error!("main: couldn't use the spare copy: {e}");
+                                Some("Quiet Rabbit couldn't restore its main file from the spare copy.")
+                            }
+                        };
+                        if let Some(message) = wrong {
+                            abort_startup(
+                                app.handle(),
+                                message,
+                                "Don't delete anything, and ask for help.",
+                            );
+                            return Ok(());
+                        }
                         let migration_result = tokio::task::block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(
                                 quietrabbit_lib::persistence::migrations::migrate_shared_db(),
@@ -538,6 +570,11 @@ async fn async_main() {
                                 // Efficiency 1 Fix A: the key epoch check of every
                                 // store open reads through this pool.
                                 quietrabbit_lib::auth::epoch_guard::register_shared_pool(&pool);
+                                tokio::task::block_in_place(|| {
+                                    tokio::runtime::Handle::current().block_on(
+                                        quietrabbit_lib::persistence::shared_spare::refresh(&pool),
+                                    )
+                                });
                                 app.manage(pool);
                             }
                             // PROC-8: without the pool every command and sweep

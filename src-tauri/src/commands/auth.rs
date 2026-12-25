@@ -276,6 +276,18 @@ async fn refuse_legacy_store(pool: &sqlx::SqlitePool) -> Result<(), String> {
     }
 }
 
+/// There is no account row, yet account folders are on this computer
+/// (items.id=1083): a new account is never offered then.
+const ACCOUNT_LIST_LOST: &str = "account_list_lost";
+
+fn refuse_lost_account_list() -> Result<(), String> {
+    let root = crate::providers::utils::try_get_data_root();
+    if root.is_some_and(|r| crate::persistence::shared_spare::account_folders_exist(&r)) {
+        return Err(ACCOUNT_LIST_LOST.to_owned());
+    }
+    Ok(())
+}
+
 /// Whether this install has an account (items.id=637).
 ///
 /// RUNS BEFORE SIGN-IN: the start screen has to choose between Create account
@@ -290,6 +302,9 @@ pub async fn get_bootstrap_state(
     let has_users = user_store::has_any_users(&pool)
         .await
         .map_err(|e| e.to_string())?;
+    if !has_users {
+        refuse_lost_account_list()?;
+    }
     Ok(BootstrapState { has_users })
 }
 
@@ -367,6 +382,8 @@ async fn create_first_account(
     {
         return Err(CREATE_ACCOUNT_EXISTS.to_owned());
     }
+
+    refuse_lost_account_list()?;
 
     let salt = kdf::generate_salt().map_err(|e| e.to_string())?;
     let user_id = uuid::Uuid::new_v4().to_string();
@@ -914,6 +931,8 @@ pub(crate) async fn finish_login(
     pool: &sqlx::SqlitePool,
     first_run: bool,
 ) -> Result<(), String> {
+    crate::persistence::shared_spare::refresh(pool).await;
+
     // items.id=778: everything below touches the account's data (interrupted-run
     // recovery, share pulls, group-key rehydration), so it holds a lease. A
     // rotation of this account under way refuses the sign-in; the callers'

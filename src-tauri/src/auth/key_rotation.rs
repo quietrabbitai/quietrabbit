@@ -1418,6 +1418,8 @@ async fn promote_and_finish(
     run.env.fault(FaultPoint::AfterSuccessorsBeforeFinish)?;
     user_store::finish_rotation(pool, &run.rotation_id).await?;
     scrub_shared_db(pool).await;
+    // The old spare holds the old password wrap.
+    crate::persistence::shared_spare::refresh(pool).await;
     Ok(())
 }
 
@@ -2393,6 +2395,8 @@ async fn finish_promoted(run: &Run<'_>, credential: &Credential<'_>) -> Result<(
         .await
         .map_err(RotationError::from)?;
     scrub_shared_db(run.env.pool).await;
+    // The old spare holds the old password wrap.
+    crate::persistence::shared_spare::refresh(run.env.pool).await;
     Ok(())
 }
 
