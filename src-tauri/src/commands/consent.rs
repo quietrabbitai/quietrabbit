@@ -873,6 +873,16 @@ pub async fn request_chat_copy_gate3_review(
         uuid::Uuid::new_v4()
     );
 
+    // items.id=1089: the Persona's saved details are asked about wherever they
+    // occur, whether or not the filter finds them. Unreadable facts refuse the copy.
+    let saved = saved_detail_spans(
+        &request.user_id,
+        &request.persona_id,
+        &key_hex_str,
+        &request.content_text,
+    )
+    .await?;
+
     let result = gateway
         .gate3(
             "chat-copy",
@@ -899,7 +909,7 @@ pub async fn request_chat_copy_gate3_review(
             // kept-private details removed; the screen says so, and copies
             // nothing when nothing else is left.
             crate::conductor::privacy::gate3::KeptPrivate::RemovesSpans,
-            &[],
+            &saved,
             // No provider: the copy goes to the user's own clipboard and a Cloud Chat
             // pane, so there is no provider to name (items.id=958).
             None,
@@ -957,6 +967,20 @@ pub async fn submit_chat_copy_consent_decision(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// items.id=1089: the spans for the saved details that occur in `content`.
+async fn saved_detail_spans(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    content: &str,
+) -> Result<Vec<crate::conductor::privacy::gate3::SourceSpan>, String> {
+    let facts = personal_store::load_entity_facts_for_context(user_id, persona_id, key_hex)
+        .await
+        .map_err(|e| e.to_string())?;
+    let hits = crate::conductor::carry_scan::saved_detail_hits(&facts)?;
+    Ok(crate::conductor::carry_scan::apply(content, &hits).1)
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -2144,7 +2168,33 @@ mod tests {
         }
     }
 
-    /// Already answered: a later answer for the same span wins in the reader.
+    /// items.id=1089: the copy review is given the saved details of this Persona.
+    #[tokio::test]
+    async fn the_copy_review_reads_the_saved_details_from_the_store() {
+        let _env = setup().await;
+        let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO entity_facts
+                 (id, field_name, field_value, sensitivity, source_persona_id,
+                  created_at)
+             VALUES ('city', 'location_city', 'Leeds', 'personal', ?, 't')",
+        )
+        .bind(PERSONA_ID)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let spans = saved_detail_spans(USER_ID, PERSONA_ID, &key_hex_str(), "Bikes in Leeds")
+            .await
+            .unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].entity.span_text, "Leeds");
+        assert!(saved_detail_spans(USER_ID, PERSONA_ID, "", "Leeds")
+            .await
+            .is_err());
+    }
+
     #[tokio::test]
     async fn submit_element_consent_decision_later_answer_wins() {
         let _env = setup().await;

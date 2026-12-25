@@ -184,6 +184,38 @@ pub fn classify(
     hits
 }
 
+/// items.id=1089: the Persona's saved city, job title, employer and industry, for
+/// the copy review. Every occurrence is asked, with every answer: nothing is removed
+/// without one. An unreadable catalogue is an Err, so the copy is refused.
+pub fn saved_detail_hits(
+    facts: &[crate::conductor::types::EntityFact],
+) -> Result<CarryHits, String> {
+    let catalogue = crate::conductor::personal_fact_fields::registry()?;
+    let mut hits = CarryHits::default();
+    for fact in facts.iter().filter(|f| f.entity_id.is_none()) {
+        let Some(def) = catalogue.field(&fact.field_name) else {
+            continue;
+        };
+        let stored = fact.field_value.trim().to_owned();
+        let cleaned = crate::conductor::personal_fact_bridge::clean_braces(&stored);
+        let mut values = vec![stored];
+        if values[0] != cleaned {
+            values.push(cleaned);
+        }
+        for value in values {
+            hits.ask.push(CarryHit {
+                field_name: fact.field_name.clone(),
+                value,
+                suggestion: Some(format!("[{}]", def.label.to_lowercase())),
+                category: CARRIED_FIELD_CATEGORY,
+                allowed: AllowedAnswers::ALL,
+                fact_key: Some(format!("entity_facts:{}", fact.id)),
+            });
+        }
+    }
+    Ok(hits)
+}
+
 /// items.id=924 (D7): the bridged fields whose policy is ask, released raw to this step
 /// (executor::to_gate_track_asks): every occurrence of each value in `prompt` is raised,
 /// with every answer, wherever it came from (the projected field, a carried output, the
@@ -1068,5 +1100,58 @@ mod tests {
             None,
         );
         assert_eq!(classify_devices("S/N PF2ABC3D", &short).ask.len(), 1);
+    }
+
+    #[test]
+    fn a_copy_asks_about_saved_city_job_employer_and_industry_and_nothing_else() {
+        let fact = |id: &str, entity: Option<&str>, name: &str, value: &str| {
+            crate::conductor::types::EntityFact {
+                id: id.to_owned(),
+                entity_id: entity.map(str::to_owned),
+                field_name: name.to_owned(),
+                field_value: value.to_owned(),
+                sensitivity: "personal".to_owned(),
+                sensitivity_severity: 2,
+                source_persona_id: "p".to_owned(),
+                cross_persona_export: false,
+                origin_persona_id: None,
+            }
+        };
+        let facts = [
+            fact("1", None, "location_city", "Leeds"),
+            fact("2", None, "job_title", "Ferry pilot"),
+            fact("3", None, "employer", "Acme {North}"),
+            fact("4", None, "industry", "Shipping"),
+            fact("5", None, "favourite_tea", "Assam"),
+            fact("6", Some("router"), "location_city", "Hallway"),
+            fact("7", None, "location_city", "Ely"),
+        ];
+        let hits = saved_detail_hits(&facts).expect("catalogue");
+        assert!(
+            hits.remove.is_empty(),
+            "nothing is removed without an answer"
+        );
+        let text = "A ferry pilot in shipping at Acme (North), Leeds. Assam, Hallway, Ely.";
+        let (kept, spans) = apply(text, &hits);
+        assert_eq!(kept, text);
+        let got: Vec<(&str, Option<&str>, Option<&str>)> = spans
+            .iter()
+            .map(|s| {
+                (
+                    s.entity.span_text.as_str(),
+                    s.suggestion.as_deref(),
+                    s.fact_key.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("ferry pilot", Some("[job title]"), Some("entity_facts:2")),
+                ("shipping", Some("[industry]"), Some("entity_facts:4")),
+                ("Acme (North)", Some("[employer]"), Some("entity_facts:3")),
+                ("Leeds", Some("[city]"), Some("entity_facts:1")),
+            ]
+        );
     }
 }

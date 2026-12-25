@@ -4674,7 +4674,7 @@ mod tests {
     /// Scan: only the outbound review's scanner passes source spans; every other gate3
     /// call passes none.
     #[test]
-    fn only_the_outbound_review_passes_source_spans() {
+    fn only_the_outbound_and_copy_reviews_pass_source_spans() {
         fn production(src: &str) -> String {
             src.split("#[cfg(test)]\nmod tests {")
                 .next()
@@ -4696,7 +4696,13 @@ mod tests {
             assert!(!calls.is_empty(), "{name}");
             for c in calls {
                 let args = c.split(".await").next().unwrap();
-                assert!(args.contains("&[],"), "{name}: {args}");
+                // items.id=1089: the copy review passes the saved details.
+                let want = if name == "consent.rs" {
+                    "&saved,"
+                } else {
+                    "&[],"
+                };
+                assert!(args.contains(want), "{name}: {args}");
                 assert!(!args.contains("source_spans"), "{name}");
             }
         }
