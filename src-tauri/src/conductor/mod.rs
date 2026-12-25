@@ -16,6 +16,8 @@ pub mod device_fields;
 pub mod device_seeding;
 pub mod document_raise;
 pub mod draft_check;
+#[cfg(test)]
+mod draft_check_measure;
 pub mod entity_writer;
 #[cfg(test)]
 mod entity_writer_tests;
@@ -25,8 +27,6 @@ pub mod fact_check;
 pub mod fact_check_answer;
 pub mod fact_check_apply;
 pub mod fact_check_chat;
-#[cfg(test)]
-mod draft_check_measure;
 pub mod failure;
 pub mod focus_dev;
 pub mod focus_display;
