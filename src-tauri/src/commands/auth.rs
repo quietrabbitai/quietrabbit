@@ -1051,7 +1051,7 @@ async fn install_session(
     // auth::sharing_keypair's module header) so it follows data_key's own
     // single-slot lifecycle exactly -- both installed into the registry
     // together, both evicted together on logout/clear.
-    let (sharing_private_key, _) =
+    let (sharing_private_key, sharing_public_key) =
         sharing_keypair::derive_sharing_keypair(&data_key, user_id, key_epoch);
 
     key_registry
@@ -1078,11 +1078,23 @@ async fn install_session(
     let install_started = std::time::Instant::now();
     let phase_started = std::time::Instant::now();
     let personal_key_hex_for_sync = key_hex(&data_key);
+    // items.id=1038: the other accounts on this computer read this account's
+    // identity and current sharing key from shared.db.
+    if let Err(e) = crate::auth::persona_identity::publish(
+        pool,
+        user_id,
+        &personal_key_hex_for_sync,
+        sharing_public_key.as_bytes(),
+        key_epoch,
+    )
+    .await
+    {
+        log::warn!("finish_login: sharing keys not published for user={user_id}: {e}");
+    }
     crate::persona_sync::engine::pull_all_accepted_shares_on_login(
         pool,
         user_id,
         &personal_key_hex_for_sync,
-        &sharing_private_key,
     )
     .await;
 
@@ -1094,7 +1106,6 @@ async fn install_session(
         pool,
         user_id,
         &personal_key_hex_for_sync,
-        &sharing_private_key,
     )
     .await;
 

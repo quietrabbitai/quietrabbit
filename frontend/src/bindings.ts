@@ -931,6 +931,12 @@ export const commands = {
 	 *  to a real display name -- that's items.id=407's scope, not this one's.
 	 */
 	listPersonaGroupIds: (personaId: string) => typedError<string[], string>(__TAURI_INVOKE("list_persona_group_ids", { personaId })),
+	/**  This account's code, to give to the people it shares with. */
+	getMySharingCode: () => typedError<MySharingCode, string>(__TAURI_INVOKE("get_my_sharing_code")),
+	/**  Where the check of another account's code stands. */
+	getContactCodeState: (peerUserId: string) => typedError<ContactCodeState, string>(__TAURI_INVOKE("get_contact_code_state", { peerUserId })),
+	/**  Files the code a person typed for another account on this computer. */
+	enterContactCode: (peerUserId: string, code: string) => typedError<ContactCodeState, string>(__TAURI_INVOKE("enter_contact_code", { peerUserId, code })),
 	/**
 	 *  Configure (or reconfigure) this install's folder-sync destination for a
 	 *  (persona_id, share_id) pair. `role` is "owner" or "recipient" -- see
@@ -1602,6 +1608,13 @@ export type ConsentResult = {
 	consent_state: string,
 	/**  The cap limit this consent created or replaced, if any. */
 	cap_limit_id: string | null,
+};
+
+export type ContactCodeState = {
+	/**  unchecked, waiting, trusted, mismatch, changed or key_not_signed. */
+	state: string,
+	/**  Why nothing can be shared yet, as it is shown. None when trusted. */
+	message: string | null,
 };
 
 export type ContextDto = {
@@ -2590,6 +2603,14 @@ export type ModelPriceDto = {
 	is_free: boolean,
 	/**  The user's own price is in force. */
 	overridden: boolean,
+};
+
+export type MySharingCode = {
+	code: string,
+	/**  Shown to a person before they share. */
+	sharing_notice: string,
+	/**  Set when this account had another code before. */
+	code_changed_notice: string | null,
 };
 
 /**
