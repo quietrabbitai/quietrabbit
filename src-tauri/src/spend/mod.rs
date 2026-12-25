@@ -13,6 +13,7 @@
 
 pub mod calibration;
 pub mod codes;
+pub mod consent_terms;
 pub mod disclosure;
 pub mod estimate;
 #[cfg(test)]
