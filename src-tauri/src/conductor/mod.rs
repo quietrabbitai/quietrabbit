@@ -21,6 +21,7 @@ pub mod entity_writer;
 mod entity_writer_tests;
 pub mod executor;
 pub mod extract;
+pub mod fact_check;
 pub mod failure;
 pub mod focus_dev;
 pub mod focus_display;
