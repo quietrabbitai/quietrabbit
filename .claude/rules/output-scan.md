@@ -166,6 +166,10 @@ QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 cargo test --release --lib -- release_
 - Writing keep private removes the other saved answers for the detail; a release removes keep private;
   "all online services" removes the single-provider ones. Deleting a fact or device removes its answers.
 - A span joined from overlapping details (gate3::JOINED_KEY_PREFIX) is never remembered.
+- Every Privacy Filter span that overlaps a source span is one of its members, also when it lies inside
+  it. A keep-private saved or given in this run for any member keeps the whole span, and no row is then
+  filed under the whole span's key (it would keep the outer value private on its own). A member with no
+  answer adds no question.
 - A step-review row is reused only for the provider it was made for.
 - A coreference match whose text differs from the answered one does not carry a release.
 - Gate 2 and the carry scan compare in NFC. Two vectors in tests/golden/gate2.json depart from the

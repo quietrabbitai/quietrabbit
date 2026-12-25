@@ -148,8 +148,8 @@ pub struct SourceSpan {
     pub suggestion: Option<String>,
     pub allowed: AllowedAnswers,
     pub fact_key: Option<String>,
-    /// items.id=1089: the details joined into this span, when more than one
-    /// overlapped; else empty. A keep-private saved for any of them keeps all of it.
+    /// items.id=1089: the details joined into this span, the Privacy Filter's
+    /// among them; else empty. A keep-private saved for any of them keeps all of it.
     pub members: Vec<SourceMember>,
 }
 
@@ -238,10 +238,20 @@ fn merge_source_spans(
         }
         let whole =
             |e: &PfEntityDecoded| e.start_byte == cluster.start && e.end_byte == cluster.end;
-        // One source span covers everything: the filter adds nothing to it.
+        // The filter's details stay members whatever the span's shape: a
+        // keep-private saved for one of them must still be found.
+        let found = from_filter.iter().map(|e| SourceMember {
+            label: e.label.clone(),
+            text: e.span_text.clone(),
+            fact_key: None,
+        });
+        // One source span covers everything: the filter adds nothing to what is
+        // asked.
         if from_source.len() == 1 && whole(&from_source[0].entity) {
-            entities.push(from_source[0].entity.clone());
-            sources.push(from_source[0].clone());
+            let mut source = from_source[0].clone();
+            source.members.extend(found);
+            entities.push(source.entity.clone());
+            sources.push(source);
             continue;
         }
         let covering = from_filter.iter().find(|e| whole(e));
@@ -270,6 +280,7 @@ fn merge_source_spans(
                 members.extend(s.members.iter().cloned());
             }
         }
+        members.extend(found);
         sources.push(SourceSpan {
             entity: entity.clone(),
             suggestion: covering.and_then(|e| generalization_suggestion(&e.label)),
@@ -1551,7 +1562,10 @@ async fn partition_with_rule<L: DisclosureLogger>(
 
                 // Best-effort audit row -- disclosure_log above is the
                 // fatal-path write; a failure here doesn't block the gate.
-                if let Some(fk) = &fact_key {
+                // items.id=1089: not when a member decided. The row is filed
+                // under the whole span's key, and would keep the outer value
+                // private where the kept detail is not in it.
+                if let Some(fk) = fact_key.as_ref().filter(|_| !member_keeps_private) {
                     if let Err(e) =
                         crate::persistence::output_store::write_auto_reapplied_consent_decision(
                             user_id,
@@ -4427,7 +4441,7 @@ mod tests {
             .fact_key
             .as_deref()
             .is_some_and(|k| k.starts_with(JOINED_KEY_PREFIX)));
-        assert_eq!(sources[0].members.len(), 1);
+        assert_eq!(sources[0].members.len(), 2);
 
         // A filter span that covers the source keeps its own label and identity.
         let whole = filter_span(at("Dana"), at(". Also"), "private_address");
@@ -4436,14 +4450,15 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].label, "private_address");
         assert_eq!(sources[0].fact_key, None);
-        assert_eq!(sources[0].members.len(), 1);
+        assert_eq!(sources[0].members.len(), 2);
 
-        // A filter span inside the source span adds nothing.
+        // A filter span inside the source span adds nothing to what is asked, and
+        // is still a detail whose keep-private is looked up.
         let inside = filter_span(at("Dental"), at("Dental") + 6, "private_person");
         let (merged, sources) =
             merge_source_spans(text, vec![inside], std::slice::from_ref(&employer));
         assert_eq!(merged[0].label, CARRIED_FIELD_CATEGORY);
-        assert_eq!((merged.len(), sources[0].members.len()), (1, 0));
+        assert_eq!((merged.len(), sources[0].members.len()), (1, 1));
 
         assert_eq!(merge_source_spans(text, vec![], &[]).0.len(), 0);
     }
@@ -4541,6 +4556,170 @@ mod tests {
             Some(v) => std::env::set_var("QR_DATA_ROOT", v),
             None => std::env::remove_var("QR_DATA_ROOT"),
         }
+    }
+
+    // items.id=1089: a filter detail inside a saved value, or running into it. Its
+    // keep-private keeps the whole span, a remembered release of the outer value
+    // notwithstanding; with no saved answer it adds no question.
+    #[tokio::test]
+    async fn a_kept_private_filter_detail_keeps_the_saved_value_around_it() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        f_seed_run().await;
+        let text = "Ship to desk ana@example.com or sam@example.org today";
+        let saved_value = "desk ana@example.com or sam";
+        let detail = |needle: &str, label: &str| {
+            let start = text.find(needle).expect("present");
+            PfEntityDecoded {
+                span_text: needle.to_owned(),
+                ..filter_span(start, start + needle.len(), label)
+            }
+        };
+        let outer = SourceSpan {
+            fact_key: Some("device_fact:address".to_owned()),
+            ..source(8, saved_value, None)
+        };
+        let partition = |filter: Vec<PfEntityDecoded>| {
+            let (entities, sources) =
+                merge_source_spans(text, filter, std::slice::from_ref(&outer));
+            async move {
+                partition_with_rule(
+                    &TestLogger::new(),
+                    F_USER,
+                    F_PERSONA,
+                    TEST_KEY_HEX,
+                    "step-1",
+                    F_RUN,
+                    1,
+                    entities,
+                    false,
+                    KeptPrivate::RemovesSpans,
+                    &sources,
+                    None,
+                )
+                .await
+                .expect("partition")
+            }
+        };
+        let answers = |o: &PartitionOutcome| {
+            (
+                o.needs_review.len(),
+                o.auto_resolved
+                    .iter()
+                    .map(|s| (s.decision.clone(), s.start_byte, s.end_byte))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let save = |key: String, category: &'static str, decision: &'static str| async move {
+            crate::persistence::personal_store::write_standing_preference(
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                &key,
+                category,
+                decision,
+                None,
+                None,
+            )
+            .await
+            .expect("write");
+        };
+        save(
+            "device_fact:address".to_owned(),
+            CARRIED_FIELD_CATEGORY,
+            "release_original",
+        )
+        .await;
+        let inside = detail("ana@example.com", "private_email");
+        let overlap = detail("sam@example.org", "private_email");
+        let released = (0, vec![("release_original".to_owned(), 8, 35)]);
+
+        // No answer saved for the inner detail: the release applies, no question.
+        assert_eq!(answers(&partition(vec![inside.clone()]).await), released);
+
+        save(
+            expected_fact_key("private_email", "ana@example.com"),
+            "private_email",
+            "keep_private",
+        )
+        .await;
+        assert_eq!(
+            answers(&partition(vec![inside]).await),
+            (0, vec![("keep_private".to_owned(), 8, 35)])
+        );
+        // That keep-private is the inner detail's: none is filed under the outer
+        // value's key, where it would keep the value private on its own.
+        let filed = crate::persistence::output_store::find_consent_decision_for_fact(
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            F_RUN,
+            "device_fact:address",
+        )
+        .await
+        .expect("query")
+        .expect("the release was filed");
+        assert_eq!(filed.decision, "release_original");
+        assert_eq!(answers(&partition(vec![]).await), released);
+
+        // Running past the saved value: asked while nothing is saved for it, then
+        // kept private whole.
+        assert_eq!(partition(vec![overlap.clone()]).await.needs_review.len(), 1);
+        save(
+            expected_fact_key("private_email", "sam@example.org"),
+            "private_email",
+            "keep_private",
+        )
+        .await;
+        assert_eq!(
+            answers(&partition(vec![overlap]).await),
+            (0, vec![("keep_private".to_owned(), 8, 47)])
+        );
+
+        // A keep-private given in this run, nothing saved, counts the same.
+        let given = "desk ana@example.com";
+        crate::persistence::output_store::write_auto_reapplied_consent_decision(
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            F_RUN,
+            "keep_private",
+            None,
+            None,
+            "private_email",
+            &expected_fact_key("private_email", given),
+            given,
+        )
+        .await
+        .expect("row");
+        assert_eq!(
+            answers(&partition(vec![detail(given, "private_email")]).await),
+            (0, vec![("keep_private".to_owned(), 8, 35)])
+        );
+
+        // Forced High is as it was: no member's answer settles the span.
+        let (entities, sources) = merge_source_spans(
+            text,
+            vec![detail("ana@example.com", "private_email")],
+            std::slice::from_ref(&outer),
+        );
+        let forced = partition_with_rule(
+            &TestLogger::new(),
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            "step-1",
+            F_RUN,
+            1,
+            entities,
+            true,
+            KeptPrivate::RemovesSpans,
+            &sources,
+            None,
+        )
+        .await
+        .expect("partition");
+        assert_eq!(answers(&forced), (1, vec![]));
     }
 
     /// A carried span is asked with its own label and suggestion (the field's
