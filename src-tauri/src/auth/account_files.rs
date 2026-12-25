@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::auth::kdf;
 use crate::auth::key_rotation_io::{self as io, DbHealth, ItemTarget, OpenProbe, RekeyError};
+use crate::auth::keys_salvage::{self, SalvageError};
 use crate::auth::subkeys::DbPurpose;
 use crate::persistence::migrations::MigrationError;
 
@@ -218,7 +219,14 @@ pub async fn recover(
             }
         }
     }
-    match io::set_aside(&path, epoch) {
+    let done = match file {
+        AccountFile::Keys => keys_salvage::replace(&path, &key, &key, epoch)
+            .await
+            .map(drop),
+        // Nothing in it is worth reading back: the websites are signed in again.
+        AccountFile::Cookies => io::set_aside(&path, epoch).map_err(SalvageError::from),
+    };
+    match done {
         Ok(()) => {
             log::warn!(
                 "sign-in: {} was damaged and has been set aside",
@@ -226,12 +234,42 @@ pub async fn recover(
             );
             Recovery::TryAgain
         }
-        Err(e) if e.kind() == std::io::ErrorKind::StorageFull => refused(SIGN_IN_DISK_FULL),
         Err(e) => {
             log::warn!("sign-in: couldn't set {} aside: {e}", file.name());
-            refused(SIGN_IN_UNREADABLE)
+            refused(answer_for_salvage(&e))
         }
     }
+}
+
+fn answer_for_salvage(e: &SalvageError) -> &'static str {
+    let full = matches!(e, SalvageError::Io(io) if io.kind() == std::io::ErrorKind::StorageFull)
+        || e.to_string().contains("(code: 13)");
+    if full {
+        SIGN_IN_DISK_FULL
+    } else {
+        SIGN_IN_UNREADABLE
+    }
+}
+
+/// Finish a keys replacement an earlier run was stopped in, before anything
+/// makes an empty file in its place.
+pub async fn finish_replacement(
+    user_id: &str,
+    dek: &[u8; kdf::MASTER_KEY_LEN],
+    epoch: u64,
+) -> Result<(), String> {
+    let file = AccountFile::Keys;
+    let (Some(path), Some(key)) = (path_of(user_id, file), key_of(user_id, dek, epoch, file))
+    else {
+        return Ok(());
+    };
+    if keys_salvage::is_unfinished(&path) {
+        if let Err(e) = keys_salvage::replace(&path, &key, &key, epoch).await {
+            log::warn!("sign-in: couldn't finish replacing {}: {e}", file.name());
+            return Err(answer_for_salvage(&e).to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// Held while sign-in opens and, if need be, replaces the account files, so

@@ -864,6 +864,7 @@ async fn establish_or_recover_account_dbs(
     key_epoch: u64,
 ) -> Result<(), String> {
     let _one = account_files::ONE_AT_A_TIME.lock().await;
+    account_files::finish_replacement(user_id, dek, key_epoch).await?;
     // Each file is dealt with once; a settled sidecar may cost one more turn.
     let mut tried = Vec::new();
     loop {

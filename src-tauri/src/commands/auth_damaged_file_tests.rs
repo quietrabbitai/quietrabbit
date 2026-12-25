@@ -309,3 +309,66 @@ async fn a_busy_keys_file_is_not_called_damaged() {
     assert!(set_aside_of(&account.keys()).is_empty());
     other.close().await.unwrap();
 }
+
+/// items.id=1083: what can still be read comes back, and a consent does not.
+#[tokio::test]
+async fn sign_in_carries_the_safe_rows_into_the_new_keys_file() {
+    let account = Account::new().await;
+    account
+        .keys_sql(&[
+            "INSERT INTO provider_consent (id, provider_id, attributes_hash, consented_at, \
+             no_cap_confirmed) VALUES ('c', 'p', 'h', 'now', 1)",
+            "INSERT INTO persona_registry (persona_id, display_name, persona_type, created_at) \
+             VALUES ('pe', 'Kept', 'standard', 'now')",
+        ])
+        .await;
+    break_structure(&account).await;
+    account.sign_in(PASSWORD).await.unwrap();
+    let key = account.db_key(DbPurpose::IntegrationKeys);
+    let mut conn = crate::providers::utils::connect_options_encrypted(&account.keys(), &key)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    for (sql, want) in [
+        (
+            "SELECT count(*) FROM persona_registry WHERE display_name = 'Kept'",
+            1,
+        ),
+        ("SELECT count(*) FROM provider_consent", 0),
+    ] {
+        let n: i64 = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+        assert_eq!(n, want, "{sql}");
+    }
+}
+
+/// The app stopped with the keys file set aside and no new one in place yet.
+#[tokio::test]
+async fn sign_in_finishes_a_replacement_that_was_stopped() {
+    let account = Account::new().await;
+    account
+        .keys_sql(&[
+            "INSERT INTO persona_registry (persona_id, display_name, persona_type, \
+                     created_at) VALUES ('pe', 'Kept', 'standard', 'now')",
+        ])
+        .await;
+    let keys = account.keys();
+    let aside = sidecar(&keys, ".damaged-e1");
+    std::fs::write(sidecar(&keys, ".salvage"), "integration_keys.db.damaged-e1").unwrap();
+    std::fs::rename(&keys, &aside).unwrap();
+
+    account.sign_in(PASSWORD).await.unwrap();
+    let key = account.db_key(DbPurpose::IntegrationKeys);
+    let mut conn = crate::providers::utils::connect_options_encrypted(&keys, &key)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM persona_registry WHERE persona_id = 'pe'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(n, 1);
+    assert!(!sidecar(&keys, ".salvage").exists());
+}
