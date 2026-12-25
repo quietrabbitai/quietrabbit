@@ -93,7 +93,7 @@ use crate::cloud_chat_gpu_pane::key_input::{
     self, Chord, Compositions, Fallback, Input, KeyInput, PendingPastes, TextInput,
 };
 use crate::cloud_chat_gpu_pane::mailbox::{mailbox, MailReceiver};
-use crate::cloud_chat_gpu_pane::nav_hosts::HostSet;
+use crate::cloud_chat_gpu_pane::nav_hosts::{ExternalLink, HostSet};
 pub use crate::cloud_chat_gpu_pane::pane_command::PaneCommand;
 use crate::cloud_chat_gpu_pane::pane_scale::{
     css_to_view, effective_zoom_level, popup_extent, step_user_level, ZoomSync,
@@ -108,6 +108,7 @@ use crate::commands::cloud_chat_pane::{
     PaneKeyEventType, PaneLayoutState, PaneMouseButton, PaneNotLoadedPayload, PaneRectFraction,
     PopupClosedPayload, PopupOpenedPayload, ZoomDirection,
 };
+use crate::provider_credentials::opener::{SystemOpener, UrlOpener};
 
 /// Lifecycle of one pane's CEF browser -- unchanged from the prior design.
 #[allow(dead_code)] // Closing/Closed: no code path drives these yet --
@@ -1675,21 +1676,65 @@ fn drain_and_emit_popup_notifications(
 
 /// The items a right-click offers: Copy when text is selected; Cut, Paste and
 /// Select All when the target is editable.
-fn context_menu_items(is_editable: bool, has_selection: bool) -> Vec<(&'static str, MenuId)> {
+fn context_menu_items(
+    is_editable: bool,
+    has_selection: bool,
+    link: Option<&ExternalLink>,
+) -> Vec<(String, MenuId)> {
     let mut items = Vec::new();
+    if let Some(link) = link {
+        items.push((link.menu_label(), OPEN_LINK));
+    }
     if has_selection {
-        items.push(("Copy", MenuId::COPY));
+        items.push(("Copy".to_owned(), MenuId::COPY));
     }
     if is_editable {
-        items.push(("Cut", MenuId::CUT));
-        items.push(("Paste", MenuId::PASTE));
-        items.push(("Select All", MenuId::SELECT_ALL));
+        items.push(("Cut".to_owned(), MenuId::CUT));
+        items.push(("Paste".to_owned(), MenuId::PASTE));
+        items.push(("Select All".to_owned(), MenuId::SELECT_ALL));
     }
     items
 }
 
+/// The menu command of QR's own "Open ... in your browser" entry.
+const OPEN_LINK: MenuId = MenuId::USER_FIRST;
+
+/// What one answered menu does, apart from answering CEF: returns the command
+/// CEF is to run, or `None` when the request is to be cancelled.
+fn menu_choice(
+    chosen: Option<MenuId>,
+    link: Option<&ExternalLink>,
+    opener: &dyn UrlOpener,
+    copy: &dyn Fn(),
+    paste: &dyn Fn(),
+) -> Option<MenuId> {
+    let action = chosen?;
+    if action == OPEN_LINK {
+        // The system browser, not the page: nothing for CEF to run.
+        if let Some(link) = link {
+            log::info!(
+                "cloud_chat_gpu_pane::pane_host: menu link to the system browser, host={}",
+                link.host
+            );
+            if let Err(e) = opener.open(&link.url) {
+                log::warn!("cloud_chat_gpu_pane::pane_host: system browser open failed: {e}");
+            }
+        }
+        return None;
+    }
+    if action == MenuId::PASTE {
+        // items.id=1026: not CEF's own command (menu_paste).
+        paste();
+        return None;
+    }
+    if matches!(action, MenuId::COPY | MenuId::CUT) {
+        copy();
+    }
+    Some(action)
+}
+
 /// items.id=379: what a right-click request does, apart from drawing the menu:
-/// the items, the OS clipboard write, and the answer to CEF. `None`, with the
+/// the items, the OS clipboard write, the system browser, and the answer to CEF. `None`, with the
 /// request cancelled, if there is nothing to offer.
 fn build_context_menu(
     app_handle: &tauri::AppHandle,
@@ -1706,10 +1751,11 @@ fn build_context_menu(
         y,
         is_editable,
         has_selection,
+        link,
         callback,
     } = request;
 
-    let items = context_menu_items(is_editable, has_selection);
+    let items = context_menu_items(is_editable, has_selection, link.as_ref());
     if items.is_empty() {
         callback.cancel();
         return None;
@@ -1721,17 +1767,7 @@ fn build_context_menu(
     };
     let app_handle = app_handle.clone();
     let choose = move |chosen: Option<MenuId>| {
-        let Some(action) = chosen else {
-            callback.cancel();
-            return;
-        };
-        if action == MenuId::PASTE {
-            // items.id=1026: not CEF's own command (menu_paste).
-            callback.cancel();
-            paste();
-            return;
-        }
-        if matches!(action, MenuId::COPY | MenuId::CUT) {
+        let copy = || {
             // items.id=369: CEF's own Wayland clipboard *write* path is
             // structurally broken for this OSR embedding -- write through
             // Tauri's own clipboard on this real, focused surface ourselves,
@@ -1752,8 +1788,11 @@ fn build_context_menu(
                     );
                 }
             }
+        };
+        match menu_choice(chosen, link.as_ref(), &SystemOpener, &copy, &paste) {
+            Some(action) => callback.cont(action.get_raw() as i32, cef::EventFlags::default()),
+            None => callback.cancel(),
         }
-        callback.cont(action.get_raw() as i32, cef::EventFlags::default());
     };
 
     // `x`/`y` (ContextMenuParams::xcoord()/ycoord()) and `pane_offset` are both
@@ -2883,11 +2922,75 @@ mod boundary_tests {
     //! `PaneSurface`.
     use super::*;
 
-    fn labels(is_editable: bool, has_selection: bool) -> Vec<&'static str> {
-        context_menu_items(is_editable, has_selection)
-            .iter()
-            .map(|(label, _)| *label)
+    fn labels(is_editable: bool, has_selection: bool) -> Vec<String> {
+        context_menu_items(is_editable, has_selection, None)
+            .into_iter()
+            .map(|(label, _)| label)
             .collect()
+    }
+
+    fn link() -> ExternalLink {
+        ExternalLink::of("https://a.test/path?q=1#f").unwrap()
+    }
+
+    #[derive(Default)]
+    struct RecordingOpener(std::sync::Mutex<Vec<String>>);
+
+    impl UrlOpener for RecordingOpener {
+        fn open(&self, url: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(url.to_owned());
+            Ok(())
+        }
+    }
+
+    /// The URLs opened and the command left for CEF after one answered menu.
+    fn answer(
+        chosen: Option<MenuId>,
+        link: Option<&ExternalLink>,
+    ) -> (Vec<String>, Option<MenuId>) {
+        let opener = RecordingOpener::default();
+        let cef = menu_choice(chosen, link, &opener, &|| {}, &|| {});
+        let opened = opener.0.lock().unwrap().clone();
+        (opened, cef)
+    }
+
+    #[test]
+    fn a_link_adds_one_entry_first_and_leaves_the_rest() {
+        let items = context_menu_items(false, false, Some(&link()));
+        assert_eq!(
+            items,
+            [("Open a.test in your browser".to_owned(), OPEN_LINK)]
+        );
+        let all = context_menu_items(true, true, Some(&link()));
+        assert_eq!(all[0].1, OPEN_LINK);
+        assert_eq!(all[1..], context_menu_items(true, true, None)[..]);
+    }
+
+    #[test]
+    fn choosing_the_link_opens_exactly_its_url_once_and_runs_nothing_in_the_page() {
+        let (opened, cef) = answer(Some(OPEN_LINK), Some(&link()));
+        assert_eq!(opened, ["https://a.test/path?q=1#f"]);
+        assert_eq!(cef, None);
+    }
+
+    #[test]
+    fn a_dismissed_menu_or_another_entry_opens_nothing() {
+        let link = link();
+        for chosen in [
+            None,
+            Some(MenuId::COPY),
+            Some(MenuId::CUT),
+            Some(MenuId::PASTE),
+            Some(MenuId::SELECT_ALL),
+        ] {
+            assert!(answer(chosen, Some(&link)).0.is_empty());
+        }
+        assert_eq!(answer(None, Some(&link)).1, None);
+        assert_eq!(
+            answer(Some(MenuId::COPY), Some(&link)).1,
+            Some(MenuId::COPY)
+        );
+        assert_eq!(answer(Some(OPEN_LINK), None), (Vec::new(), None));
     }
 
     #[test]
@@ -2896,7 +2999,7 @@ mod boundary_tests {
         assert_eq!(labels(false, true), ["Copy"]);
         assert_eq!(labels(true, false), ["Cut", "Paste", "Select All"]);
         assert_eq!(labels(true, true), ["Copy", "Cut", "Paste", "Select All"]);
-        let commands: Vec<MenuId> = context_menu_items(true, true)
+        let commands: Vec<MenuId> = context_menu_items(true, true, None)
             .iter()
             .map(|(_, id)| *id)
             .collect();
