@@ -230,6 +230,11 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
         }}
         onConfirm={(answers) => void confirm(answers)}
         onCancel={() => onSignOut()}
+        onShowAgain={() => {
+          setMessage(null)
+          setShown(null)
+          setRound((n) => n + 1)
+        }}
         submitLabel={t('auth.phraseGate.confirm')}
         busy={busy}
         text={{
