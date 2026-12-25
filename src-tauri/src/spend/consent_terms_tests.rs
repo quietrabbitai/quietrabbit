@@ -682,3 +682,30 @@ fn the_first_line_that_applies_names_the_reason() {
         asks(AskReason::ModelPrivacy)
     );
 }
+
+/// A consented model keeps its row: a release migration or a catalog that
+/// deletes one would make every user of it ask again (rule line 5).
+#[test]
+fn no_new_schema_file_deletes_a_model_row() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schema");
+    let mut deleting: Vec<String> = std::fs::read_dir(dir)
+        .expect("schema directory")
+        .map(|e| e.expect("entry").path())
+        .filter(|path| {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let words: Vec<String> = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("--"))
+                .flat_map(str::split_whitespace)
+                .map(str::to_ascii_lowercase)
+                .collect();
+            words
+                .windows(3)
+                .any(|w| w[0] == "delete" && w[1] == "from" && w[2].starts_with("provider_models"))
+        })
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    deleting.sort();
+    // shared_026 replaced two seed rows before any user could consent to one.
+    assert_eq!(deleting, ["shared_026.sql"]);
+}

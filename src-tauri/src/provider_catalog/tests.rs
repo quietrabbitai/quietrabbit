@@ -399,7 +399,7 @@ async fn every_writable_column_exists() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_price_refresh_in_the_same_cost_class_asks_for_no_consent() {
+async fn a_price_rise_asks_for_the_model_that_got_dearer() {
     with_db(|pool| async move {
         seed(&pool).await;
         let before = col_text(&pool, "providers", HOST_A, "documentation_gate").await;
@@ -413,7 +413,11 @@ async fn a_price_refresh_in_the_same_cost_class_asks_for_no_consent() {
             "requires_paid": true
         }]}));
         let out = run(&pool, &d).await.unwrap();
-        assert!(out.consent_effects.is_empty(), "{:?}", out.consent_effects);
+        assert_eq!(
+            effect_reasons(&out, HOST_A),
+            vec![codes::CONSENT_PRICE_INCREASED]
+        );
+        assert_eq!(out.consent_effects[0].asks_models, ["model-1"]);
         let fields: Vec<&str> = out.changes.iter().map(|c| c.field).collect();
         for f in [
             "pricing",
@@ -458,7 +462,10 @@ async fn a_price_that_flips_the_cost_class_asks_for_consent_again() {
         let out = run(&pool, &d).await.unwrap();
         assert_eq!(
             effect_reasons(&out, HOST_A),
-            vec![codes::CONSENT_COST_CLASS_CHANGED]
+            vec![
+                codes::CONSENT_COST_CLASS_CHANGED,
+                codes::CONSENT_PRICE_INCREASED
+            ]
         );
         // metered -> free
         let d = doc(json!({"catalog_version": 2026101502u64, "models":[{
@@ -488,6 +495,8 @@ async fn adding_and_retiring_models_ask_for_consent_again() {
             effect_reasons(&out, HOST_A),
             vec![codes::CONSENT_MODEL_ADDED]
         );
+        // Same terms as a model already there: it asks nobody.
+        assert!(out.consent_effects[0].asks_models.is_empty());
         let id = format!("{HOST_A}:model-4");
         // No privacy override, no request option beyond the limit.
         for col in [
@@ -509,6 +518,7 @@ async fn adding_and_retiring_models_ask_for_consent_again() {
             effect_reasons(&out, HOST_A),
             vec![codes::CONSENT_MODEL_RETIRED]
         );
+        assert_eq!(out.consent_effects[0].asks_models.len(), 1);
         // A deprecation alone does not change the live set.
         let d = doc(json!({"catalog_version": 2026101503u64, "models":[{
             "provider_id": HOST_A, "model_id": "model-2", "status": "deprecated",
@@ -972,7 +982,7 @@ async fn an_unexplained_consent_change_is_refused() {
             .await
             .unwrap();
         let after = consent_snapshot(&mut conn, HOST_A).await.unwrap();
-        assert_ne!(before.hash, after.hash, "the hash moved");
+        assert_ne!(before, after, "the terms moved");
         let err = consent_effect(HOST_A, &before, &after).unwrap_err();
         assert_eq!(err.code, codes::REJECT_UNEXPLAINED_CONSENT_CHANGE);
     })
@@ -1160,7 +1170,10 @@ async fn a_preview_writes_nothing() {
         let out = preview(&pool, &d, today()).await.unwrap();
         assert_eq!(
             effect_reasons(&out, HOST_A),
-            vec![codes::CONSENT_COST_CLASS_CHANGED]
+            vec![
+                codes::CONSENT_COST_CLASS_CHANGED,
+                codes::CONSENT_PRICE_INCREASED
+            ]
         );
         assert_eq!(dump(&pool).await, before);
         let mut conn = pool.acquire().await.unwrap();
@@ -1185,15 +1198,12 @@ async fn rolling_back_before_re_consenting_restores_the_old_consent_hash() {
         apply_recorded(&pool, &d).await;
         let mut conn = pool.acquire().await.unwrap();
         let changed = consent_snapshot(&mut conn, HOST_A).await.unwrap();
-        assert_ne!(original.hash, changed.hash);
+        assert_ne!(original, changed);
         drop(conn);
         rollback_latest(&pool, now()).await.unwrap();
         let mut conn = pool.acquire().await.unwrap();
         let back = consent_snapshot(&mut conn, HOST_A).await.unwrap();
-        assert_eq!(
-            back.hash, original.hash,
-            "the stored consent compares equal again"
-        );
+        assert_eq!(back, original, "the terms compare equal again");
     })
     .await;
 }
@@ -1993,7 +2003,7 @@ async fn a_hosted_capability_cell_moves_no_consent_attribute() {
         );
         let mut conn = pool.acquire().await.unwrap();
         let after = consent_snapshot(&mut conn, HOST_A).await.unwrap();
-        assert_eq!(before.hash, after.hash);
+        assert_eq!(before, after);
     })
     .await;
 }
@@ -2109,7 +2119,7 @@ fn the_code_set_is_pinned_unique_and_prefixed() {
         assert!(c.starts_with("catalog."), "{c}");
         assert!(seen.insert(*c), "duplicate code {c}");
     }
-    assert_eq!(codes::ALL.len(), 37);
+    assert_eq!(codes::ALL.len(), 38);
 }
 
 // ---------------------------------------------------------------------------
@@ -2408,7 +2418,8 @@ mod signed {
                 reasons,
                 vec![
                     codes::CONSENT_COST_CLASS_CHANGED,
-                    codes::CONSENT_MODEL_ADDED
+                    codes::CONSENT_MODEL_ADDED,
+                    codes::CONSENT_PRICE_INCREASED
                 ]
             );
             assert_eq!(dump(&pool).await, original);

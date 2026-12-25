@@ -96,6 +96,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [external-steps](.claude/rules/external-steps.md) — External steps and chat history: user-turns-only external_input, API Chat rule C
 - [run-lifecycle](.claude/rules/run-lifecycle.md) — Parked-run retention, resume staleness, fail_run, guarded claim, post-output sweep, resume pin, archive hook, store sweep
 - [collection-consent](.claude/rules/collection-consent.md) — Collection consent for focus_level Focuses: state, gate, commands, audit, frontend confirm
+- [provider-consent](.claude/rules/provider-consent.md) — Consent per model: the rule, the column lists, stores, curator rules
 - [device-library](.claude/rules/device-library.md) — Focus-owned entities, device catalogue, entity writers, device seeding, hard purge, device library
 - [personal-fields](.claude/rules/personal-fields.md) — Personal fact bridge, single-pass render, local render of fields, carry scan, prompt authoring
 - [output-scan](.claude/rules/output-scan.md) — Persona context, output scan, external-step scoring, long-prompt review, Gate 3 riders

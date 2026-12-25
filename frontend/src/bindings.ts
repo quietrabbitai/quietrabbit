@@ -1387,8 +1387,13 @@ export type CatalogCheckDto = {
 
 export type CatalogConsentEffectDto = {
 	provider_id: string,
-	/**  `catalog.consent.model_added | model_retired | cost_class_changed`. */
+	/**
+	 *  `catalog.consent.model_added | model_retired | cost_class_changed |
+	 *  price_increased`.
+	 */
 	reasons: string[],
+	/**  Models whose use waits for a new agreement after this change. */
+	asks_models: string[],
 };
 
 export type CatalogPreviewDto = {

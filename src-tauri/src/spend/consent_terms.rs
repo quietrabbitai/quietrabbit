@@ -364,7 +364,7 @@ fn without_keys(value: Option<&Value>, keys: &[&str]) -> Value {
     }
 }
 
-fn provider_terms(p: &Provider) -> Value {
+pub(crate) fn provider_terms(p: &Provider) -> Value {
     let gate = |key: &str| p.documentation_gate.get(key).cloned().unwrap_or_default();
     json!({
         "id": p.id,
