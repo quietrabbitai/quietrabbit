@@ -37,6 +37,8 @@ pub enum Tag {
     KeptBack,
     Choice,
     Hidden,
+    /// The user copied reviewed text to the clipboard.
+    Copied,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +57,8 @@ pub const EXCLUDED_BY_TIER: [&str; 1] = ["provenance_cross_persona_omitted"];
 
 /// Every disclosure_log event_type a writer emits (read from the writers and pinned
 /// by a source scan: gate1, gate2, gate3, executor, output_scan, lifecycle).
-pub const DISCLOSURE_EVENTS: [&str; 28] = [
+pub const DISCLOSURE_EVENTS: [&str; 29] = [
+    "clipboard_copy",
     "gate1_pass",
     "gate2_contamination_detected",
     "gate3_tier_ceiling_block",
@@ -102,6 +105,8 @@ pub fn classify_disclosure(event_type: &str, override_declined: bool) -> Classif
         "websearch_opened" => item(Sent, "sent.webSearch"),
         "websearch_opened_private" => item(Sent, "sent.webSearchPrivate"),
         "websearch_cancelled" => item(Choice, "choice.webSearchCancelled"),
+        // items.id=1089: the user took text out.
+        "clipboard_copy" => item(Copied, "took.copied"),
         // Kept back
         "gate3_tier_ceiling_block" => item(KeptBack, "held.tierCeiling"),
         "gate3_sensitivity_block" => item(KeptBack, "held.sensitivity"),

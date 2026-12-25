@@ -242,6 +242,11 @@ export const commands = {
 	 *  run_id that is not a copy-review key. No messages row is involved.
 	 */
 	submitChatCopyConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<ConsentRecorded, string>(__TAURI_INVOKE("submit_chat_copy_consent_decision", { request })),
+	/**
+	 *  items.id=1089: records that reviewed text is about to go to the clipboard. The
+	 *  frontend writes the clipboard only after this succeeds.
+	 */
+	recordClipboardCopy: (personaId: string) => typedError<null, string>(__TAURI_INVOKE("record_clipboard_copy", { personaId })),
 	getOnboardingFocusSuggestions: (personas: string[]) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_onboarding_focus_suggestions", { personas })),
 	submitOnboardingPersonaSelection: (personas: string[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_persona_selection", { personas })),
 	submitOnboardingFocusSelection: (focusSelections: NotImplementedPlaceholder[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_focus_selection", { focusSelections })),
@@ -3678,8 +3683,8 @@ export type SendMessageRequest = {
 	 *  Threaded straight into SubmitFocusRunRequest — previously hardcoded to
 	 *  vec![] here, which silently omitted every legitimate cross-Persona
 	 *  export on every QR Chat message (decisions.id=815's rescoping of this
-	 *  item). No is_quick_ask branch: decisions.id=815 holds Quick Ask to the
-	 *  identical standard as a named Focus run.
+	 *  item). decisions.id=815: a plain chat is
+	 *  held to the identical standard as a named Focus run.
 	 */
 	confirmed_cross_persona_fact_ids: string[],
 };
@@ -3756,8 +3761,8 @@ export type SharedLogFocus = {
 	id: string,
 	/**  None when the Focus cannot be resolved: the view says "A Focus". */
 	name: string | null,
-	/**  True for quick-ask, shown as "Quick chat". */
-	quick_chat: boolean,
+	/**  True for plain chat, shown as "Quiet Rabbit Chat" (it has no focuses row). */
+	plain_chat: boolean,
 };
 
 export type SharedLogGroup = {
@@ -3772,6 +3777,8 @@ export type SharedLogGroup = {
 	choices: number,
 	/**  Background checks, shown only under "Show background checks". */
 	background: number,
+	/**  items.id=1089: reviewed copies to the clipboard. */
+	copies: number,
 };
 
 export type SharedLogItem = {
@@ -3812,6 +3819,7 @@ export type SharedLogMonth = {
 	runs: number,
 	sends: number,
 	kept_back: number,
+	copies: number,
 	groups: SharedLogGroup[],
 };
 
@@ -3841,7 +3849,7 @@ export type SharedLogSummary = {
 	cleared_on: string | null,
 };
 
-export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden";
+export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied";
 
 export type SharedLogWindow = "last30" | "last7" | "everything";
 

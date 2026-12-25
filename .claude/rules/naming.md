@@ -34,6 +34,7 @@ Check the Notes column for any remaining exception.
 | specialist_id        | source_id           | personal_fields, voice_profiles              |
 | specialists/ dir     | guides/ + ops/      | core_artifacts/guides/ + operators/          |
 | quick_draft          | quick_ask           | output_type and focus_id                     |
+| Quick Ask, quick_ask | Quiet Rabbit Chat   | focus id quiet-rabbit-chat, output_type chat (items.id=1079); Cloud Chat's ceiling key is cloud-chat. The is_quick_ask columns are unused. |
 | Personal Specialist  | (no named term)     | User sees: "What QR knows about you"         |
 |                      |                     | personal-specialist.operator display_name    |
 |                      |                     | needs update before Focus builds             |

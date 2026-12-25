@@ -396,6 +396,12 @@ pub(crate) async fn purge_personal_side(
         if marked.is_none() {
             return Ok::<PurgeCounts, PurgeError>(PurgeCounts::default());
         }
+        crate::persistence::personal_store::forget_answers_about_entity(
+            &mut *personal,
+            entity_id,
+            None,
+        )
+        .await?;
         let facts = sqlx::query("DELETE FROM entity_facts WHERE entity_id = ?")
             .bind(entity_id)
             .execute(&mut *personal)
@@ -593,6 +599,12 @@ pub async fn clear_owned_fact(
     crate::persistence::owned_entity_store::get_owned_active(personal, focus, entity_id)
         .await
         .map_err(|_| PurgeError::NotFound)?;
+    crate::persistence::personal_store::forget_answers_about_entity(
+        &mut *personal,
+        entity_id,
+        Some(&def.name),
+    )
+    .await?;
     let done = sqlx::query("DELETE FROM entity_facts WHERE entity_id = ? AND field_name = ?")
         .bind(entity_id)
         .bind(&def.name)
@@ -1376,6 +1388,65 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// items.id=1089: a remembered answer holds the fact's text, so clearing the
+    /// fact or purging the device removes it. Another detail's answer stays.
+    #[tokio::test]
+    async fn deleting_a_fact_or_a_device_forgets_the_answers_about_it() {
+        let _root = TestRoot::new().await;
+        let mut db = dbs().await;
+        let w = world(&mut db).await;
+        let facts: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT id, entity_id, field_name, CAST(field_value AS TEXT) FROM entity_facts",
+        )
+        .fetch_all(&mut db.personal)
+        .await
+        .unwrap();
+        let mut keys = vec![("other".to_owned(), String::new(), String::new())];
+        for (id, entity, field, value) in &facts {
+            keys.push((format!("entity_facts:{id}"), entity.clone(), field.clone()));
+            keys.push((
+                crate::conductor::device_seeding::device_fact_key(entity, field, value),
+                entity.clone(),
+                field.clone(),
+            ));
+        }
+        for (i, (key, ..)) in keys.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO pf_remembered_answers
+                     (id, persona_id, fact_key, category, scope, decision, created_at)
+                 VALUES (?, 'p', ?, 'c', 'everywhere', 'keep_private', 't')",
+            )
+            .bind(i.to_string())
+            .bind(key)
+            .execute(&mut db.personal)
+            .await
+            .unwrap();
+        }
+        let left = |keep: &dyn Fn(&str, &str) -> bool| {
+            let mut v: Vec<String> = keys
+                .iter()
+                .filter(|(_, entity, field)| keep(entity, field))
+                .map(|(k, ..)| k.clone())
+                .collect();
+            v.sort();
+            v
+        };
+        const SAVED: &str = "SELECT fact_key FROM pf_remembered_answers ORDER BY fact_key";
+
+        clear_owned_fact(&mut db.personal, FOCUS, &w.a, "firmware_version")
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&mut db.personal, SAVED).await,
+            left(&|e, f| !(e == w.a && f == "firmware_version"))
+        );
+
+        purge_entity(&mut db.personal, &mut db.outputs, FOCUS, &w.a)
+            .await
+            .unwrap();
+        assert_eq!(ids(&mut db.personal, SAVED).await, left(&|e, _| e != w.a));
     }
 
     #[tokio::test]

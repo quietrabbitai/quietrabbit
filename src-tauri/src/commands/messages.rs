@@ -60,8 +60,8 @@ pub struct SendMessageRequest {
     /// Threaded straight into SubmitFocusRunRequest — previously hardcoded to
     /// vec![] here, which silently omitted every legitimate cross-Persona
     /// export on every QR Chat message (decisions.id=815's rescoping of this
-    /// item). No is_quick_ask branch: decisions.id=815 holds Quick Ask to the
-    /// identical standard as a named Focus run.
+    /// item). decisions.id=815: a plain chat is
+    /// held to the identical standard as a named Focus run.
     pub confirmed_cross_persona_fact_ids: Vec<String>,
 }
 
@@ -198,7 +198,7 @@ async fn update_message_content_logged(
 /// persisting an empty title forever.
 const CHAT_TITLE_MAX_CHARS: usize = 60;
 
-fn derive_chat_title(content: &str) -> Option<String> {
+pub(crate) fn derive_chat_title(content: &str) -> Option<String> {
     let collapsed: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
@@ -1305,9 +1305,10 @@ mod tests {
 
     #[test]
     fn crisis_block_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(crisis_block_from_result(&result), None);
     }
 
@@ -1351,9 +1352,10 @@ mod tests {
 
     #[test]
     fn draft_content_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(draft_content_from_result(&result), None);
     }
 
@@ -1401,9 +1403,10 @@ mod tests {
 
     #[test]
     fn failure_message_from_result_absent_when_execute_full_itself_errored() {
-        let result: Result<_, crate::conductor::lifecycle::LifecycleError> = Err(
-            crate::conductor::lifecycle::LifecycleError::FocusNotFound("quick-ask".to_owned()),
-        );
+        let result: Result<_, crate::conductor::lifecycle::LifecycleError> =
+            Err(crate::conductor::lifecycle::LifecycleError::FocusNotFound(
+                "quiet-rabbit-chat".to_owned(),
+            ));
         assert_eq!(failure_message_from_result(&result), None);
     }
 

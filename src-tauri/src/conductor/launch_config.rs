@@ -982,7 +982,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(wa, 2);
-        for f in ["quick-ask", "nothing"] {
+        for f in ["quiet-rabbit-chat", "nothing"] {
             assert!(read_unvalidated(&pool, f).await.unwrap().is_none(), "{f}");
         }
     }
@@ -1105,7 +1105,7 @@ mod tests {
             let t = read_one_liner(&pool, f).await.unwrap();
             assert!(t.is_some(), "{f} has a one-liner");
         }
-        for f in ["quick-ask", "api-chat", "qr-admin"] {
+        for f in ["quiet-rabbit-chat", "api-chat", "qr-admin"] {
             assert!(read_one_liner(&pool, f).await.unwrap().is_none(), "{f}");
         }
     }

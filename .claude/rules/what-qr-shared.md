@@ -18,7 +18,7 @@ Library screen after Chat History (HistoryScreen.tsx). Placeholder copy under na
   (1) ONE personal.db statement over disclosure_log, in two parts (items.id=958 unit 2): EVENT rows grouped by
   (local day, run, event type, provider, declined) for every row that does not make a send, and ACTION rows,
   one per (run, action) with flags (gate1_pass, approval, review mark, held) and the most a gate1_pass row
-  withheld. Only routing_tier > 1 rows are read, so tier-1 rows are never listed. (2) outputs.db focus_runs.id -> focus_id for the
+  withheld. Only routing_tier > 1 rows are read, plus the named tier-1 events of COPIES below. (2) outputs.db focus_runs.id -> focus_id for the
   DISTINCT runs only (chunks of 500), (3) shared.db provider name and mode and Focus display name. The view
   loads from the summary and never pages every row; a group's items load on open. Days are the user's local
   days (the caller passes the UTC offset). fields_abstracted is read ONLY as json_each keys: no field VALUE
@@ -34,6 +34,11 @@ Library screen after Chat History (HistoryScreen.tsx). Placeholder copy under na
   writers' source for every event type and fails on one the deck does not list, so a NEW WRITER NEEDS A DECK ROW,
   a sentence key in sharedLogFormat.ts sentenceKey() and a string under navShell.shared.sentence. A frontend test
   reads the Rust deck so a key the backend can send but the frontend cannot translate fails.
+- COPIES (items.id=1089). Every reviewed copy to the clipboard writes one clipboard_copy row (no content, no
+  field name) BEFORE the clipboard is written; no row, no copy (record_clipboard_copy, copyReviewFlow
+  recordedWrite), so a clipboard write that then fails is OVER-reported. The row is tier 1 and is read only
+  because it is named in conductor::clipboard_copy::USER_TOOK_OUT_EVENTS. Tag Copied, group "Copied text"
+  (COPY_GROUP_ID, both sides), counted as neither a send nor a run, hidden under a provider filter.
 - WEB SEARCH (items.id=939). websearch_opened and websearch_opened_private are Sent rows counted by
   themselves (not through actions), count as reviewed and take the provider filter; websearch_cancelled is a
   Choice. Provider id duckduckgo has no providers row: Lookups.provider names it.
