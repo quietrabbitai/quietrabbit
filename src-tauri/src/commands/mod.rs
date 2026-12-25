@@ -78,6 +78,7 @@ pub mod my_facts;
 pub mod notifications;
 pub mod onboarding;
 pub mod persona;
+pub mod persona_files;
 pub mod persona_identity;
 pub mod persona_sync;
 pub mod persona_view_sync;

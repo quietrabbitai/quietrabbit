@@ -133,6 +133,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::key_rotation::get_rotation_status,
         commands::key_rotation::get_damaged_data_notice,
         commands::key_rotation::dismiss_damaged_data_notice,
+        commands::persona_files::list_damaged_persona_files,
+        commands::persona_files::set_aside_damaged_persona_file,
         // Group 12 -- System
         commands::system::get_health,
         commands::system::get_capability_profile,

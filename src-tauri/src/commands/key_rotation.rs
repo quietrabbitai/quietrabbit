@@ -121,6 +121,52 @@ pub enum DamagedKind {
     CloudChatSignIns,
     /// A saved result's file (a document no key opens). R29-3, items.id=1047.
     SavedResultFiles,
+    /// The keys database was set aside and made again (items.id=1083). The
+    /// kinds below say what of it did not come across.
+    SettingsFile,
+    ConsentsAskedAgain,
+    ChoicesAgain,
+    KeysLost,
+    LimitsLost,
+    UsageLow,
+    NamesLost,
+    FoldersLost,
+    OtherSettingsLost,
+    /// shared.db was replaced by its spare copy.
+    MainFileRestored,
+    /// The keys database was made again and nothing of the old one was read.
+    SettingsUnreadable,
+    /// The sharing identity, checked codes or share keys did not all cross.
+    SharingLost,
+}
+
+/// The lines for the codes keys_salvage left.
+fn settings_lines(codes: &[String]) -> Vec<DamagedData> {
+    codes
+        .iter()
+        .filter_map(|code| {
+            Some(match code.as_str() {
+                "settings_file" => DamagedKind::SettingsFile,
+                "consents" => DamagedKind::ConsentsAskedAgain,
+                "choices" => DamagedKind::ChoicesAgain,
+                "keys" => DamagedKind::KeysLost,
+                "limits" => DamagedKind::LimitsLost,
+                "usage" => DamagedKind::UsageLow,
+                "names" => DamagedKind::NamesLost,
+                "folders" => DamagedKind::FoldersLost,
+                "other" => DamagedKind::OtherSettingsLost,
+                "cookies" => DamagedKind::CloudChatSignIns,
+                "main_restored" => DamagedKind::MainFileRestored,
+                "settings_unreadable" => DamagedKind::SettingsUnreadable,
+                "sharing" => DamagedKind::SharingLost,
+                _ => return None,
+            })
+        })
+        .map(|kind| DamagedData {
+            kind,
+            persona_name: None,
+        })
+        .collect()
 }
 
 /// One line of the damaged-data list.
@@ -1064,6 +1110,7 @@ async fn confirm_new_recovery_phrase_inner(
         .ok_or(KeyRotationError::NoPendingPhrase)?;
 
     let _drain = drain_writers(&resident.user_id, writers).await?;
+    let confirmed = entropy.clone();
     record_confirmed_phrase(
         &resident.user_id,
         &resident.data_key,
@@ -1088,8 +1135,12 @@ async fn confirm_new_recovery_phrase_inner(
         &outcome,
         LockReason::RecoveryPhraseChanged,
     );
-    if let Err(e) = outcome {
-        return Err(change_error(e, &resident.user_id, &resident.data_key).await);
+    match outcome {
+        Ok(done) => {
+            record_confirmed_phrase(&resident.user_id, &done.new_dek, done.to_epoch, &confirmed)
+                .await
+        }
+        Err(e) => return Err(change_error(e, &resident.user_id, &resident.data_key).await),
     }
     // Adopted: the held words have done their job (the engine has already
     // cleared the registry, pending slots included).
@@ -1117,10 +1168,23 @@ pub async fn get_damaged_data_notice(
     let paths = key_rotation::notice_rel_paths(&pool, &resident.user_id)
         .await
         .map_err(|e| internal("notice", e))?;
-    if paths.is_empty() {
-        return Ok(Vec::new());
+    let mut lines = if paths.is_empty() {
+        Vec::new()
+    } else {
+        describe_damaged(&resident.user_id, &resident.data_key, &paths).await
+    };
+    let codes = crate::auth::keys_salvage::read_notice(&user_dir(&resident.user_id));
+    let settings = settings_lines(&codes);
+    // A key change that replaced the keys database lists it too: the detail
+    // says what became of it.
+    if !settings.is_empty() {
+        lines.retain(|line| {
+            line.kind != DamagedKind::SavedConnections
+                && !settings.iter().any(|s| s.kind == line.kind)
+        });
     }
-    Ok(describe_damaged(&resident.user_id, &resident.data_key, &paths).await)
+    lines.extend(settings);
+    Ok(lines)
 }
 
 #[tauri::command]
@@ -1133,6 +1197,8 @@ pub async fn dismiss_damaged_data_notice(
         .await
         .map_err(|_| KeyRotationError::RotationInProgress)?;
     let resident = resident(&key_registry).await?;
+    crate::auth::keys_salvage::dismiss_notice(&user_dir(&resident.user_id))
+        .map_err(|e| internal("notice", e))?;
     key_rotation::dismiss_notice(&pool, &resident.user_id)
         .await
         .map_err(|e| internal("notice", e))
@@ -1332,7 +1398,8 @@ async fn restore_inner(
         )
         .await;
         end.note(&user.id, &outcome, LockReason::PasswordChanged);
-        if outcome.is_ok() {
+        if let Ok(done) = &outcome {
+            record_confirmed_phrase(&user.id, &done.new_dek, done.to_epoch, &entropy).await;
             reset_lockout(pool, &display_name).await;
         }
         return outcome.map(drop).map_err(|e| code_for(&e));
@@ -1371,7 +1438,10 @@ async fn restore_inner(
     .await;
     end.note(&user.id, &outcome, LockReason::PasswordChanged);
     match outcome {
-        Ok(_) => {
+        Ok(done) => {
+            // Again: a keys file that was damaged could not take the row
+            // above, and the change has made a new one (items.id=1083).
+            record_confirmed_phrase(&user.id, &done.new_dek, done.to_epoch, &entropy).await;
             reset_lockout(pool, &display_name).await;
             Ok(())
         }
@@ -2963,13 +3033,10 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(
-            notice(&h).await,
-            [DamagedData {
-                kind: DamagedKind::SavedConnections,
-                persona_name: None,
-            }]
-        );
+        // items.id=1083: the new file's notice says what of it was lost.
+        let told: Vec<DamagedKind> = notice(&h).await.into_iter().map(|d| d.kind).collect();
+        assert_eq!(told, [DamagedKind::SettingsUnreadable]);
+        assert!(!told.contains(&DamagedKind::SavedConnections), "{told:?}");
     }
 
     // -- new recovery phrase --------------------------------------------
@@ -3270,6 +3337,20 @@ mod tests {
         let h = Harness::new().await;
         let words = h.account().await;
         h.restart().await;
+        h.restore(&words, NEW_PASSWORD).await.unwrap();
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(phrase_status(&h).await, (true, false));
+    }
+
+    /// items.id=1083: with the keys file damaged there is nothing to record into
+    /// until the restore has made the new one.
+    #[tokio::test]
+    async fn a_restore_with_a_damaged_keys_file_confirms_the_phrase() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        let user_id = persona_then_sign_out(&h, "Home").await;
+        let keys = user_dir(&user_id).join("integration_keys.db");
+        damage_at_rest(&user_id, &keys).await;
         h.restore(&words, NEW_PASSWORD).await.unwrap();
         h.login(NEW_PASSWORD).await.unwrap();
         assert_eq!(phrase_status(&h).await, (true, false));

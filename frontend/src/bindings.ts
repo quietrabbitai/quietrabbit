@@ -573,6 +573,13 @@ export const commands = {
 	 */
 	getDamagedDataNotice: () => typedError<DamagedData[], KeyRotationError>(__TAURI_INVOKE("get_damaged_data_notice")),
 	dismissDamagedDataNotice: () => typedError<null, KeyRotationError>(__TAURI_INVOKE("dismiss_damaged_data_notice")),
+	/**  The damaged files of one Persona. Empty almost always. */
+	listDamagedPersonaFiles: (personaId: string) => typedError<DamagedKind[], string>(__TAURI_INVOKE("list_damaged_persona_files", { personaId })),
+	/**
+	 *  Rename one damaged file of a Persona `<name>.damaged-e<epoch>`; the next
+	 *  use makes a new one.
+	 */
+	setAsideDamagedPersonaFile: (personaId: string, kind: DamagedKind) => typedError<null, string>(__TAURI_INVOKE("set_aside_damaged_persona_file", { personaId, kind })),
 	getHealth: () => typedError<HealthResponse, string>(__TAURI_INVOKE("get_health")),
 	getCapabilityProfile: () => typedError<CapabilityProfileResponse, string>(__TAURI_INVOKE("get_capability_profile")),
 	getHardwareProfile: () => typedError<HardwareProfile, string>(__TAURI_INVOKE("get_hardware_profile")),
@@ -1741,7 +1748,18 @@ export type DamagedData = {
 /**  What a damaged database or document held. No path or id. */
 export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins" | 
 /**  A saved result's file (a document no key opens). R29-3, items.id=1047. */
-"saved_result_files";
+"saved_result_files" | 
+/**
+ *  The keys database was set aside and made again (items.id=1083). The
+ *  kinds below say what of it did not come across.
+ */
+"settings_file" | "consents_asked_again" | "choices_again" | "keys_lost" | "limits_lost" | "usage_low" | "names_lost" | "folders_lost" | "other_settings_lost" | 
+/**  shared.db was replaced by its spare copy. */
+"main_file_restored" | 
+/**  The keys database was made again and nothing of the old one was read. */
+"settings_unreadable" | 
+/**  The sharing identity, checked codes or share keys did not all cross. */
+"sharing_lost";
 
 /**  What the user can do about a reason. */
 export type DestinationFix = "install_model" | "enable_model" | "add_key" | "choose_model" | "raise_ceiling" | "raise_limit";
