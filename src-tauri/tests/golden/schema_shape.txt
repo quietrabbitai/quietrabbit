@@ -144,6 +144,17 @@ TABLE group_sync_settings
   last_synced_at TEXT notnull=0 pk=0 default=None
   last_error TEXT notnull=0 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
+TABLE identity_contacts
+  user_id TEXT notnull=0 pk=1 default=None
+  code TEXT notnull=1 pk=0 default=None
+  public_key_hex TEXT notnull=0 pk=0 default=None
+  sharing_epoch INTEGER notnull=1 pk=0 default=Some("0")
+  checked_at TEXT notnull=1 pk=0 default=None
+TABLE identity_key
+  id INTEGER notnull=0 pk=1 default=None
+  seed BLOB notnull=1 pk=0 default=None
+  replaced_previous INTEGER notnull=1 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
 TABLE integration_keys
   id TEXT notnull=0 pk=1 default=None
   provider TEXT notnull=1 pk=0 default=None
@@ -175,6 +186,17 @@ TABLE persona_registry
   display_name TEXT notnull=1 pk=0 default=None
   persona_type TEXT notnull=1 pk=0 default=None
   color TEXT notnull=0 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
+TABLE persona_share_keys
+  share_id TEXT notnull=0 pk=1 default=None
+  role TEXT notnull=1 pk=0 default=None
+  share_type TEXT notnull=1 pk=0 default=None
+  persona_id TEXT notnull=0 pk=0 default=None
+  peer_user_id TEXT notnull=1 pk=0 default=None
+  share_key BLOB notnull=1 pk=0 default=None
+  last_sequence INTEGER notnull=1 pk=0 default=Some("0")
+  revoked_at TEXT notnull=0 pk=0 default=None
+  accept_completed_at TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
 TABLE persona_share_sync_settings
   persona_id TEXT notnull=1 pk=1 default=None
@@ -1055,6 +1077,13 @@ TABLE group_departures
   persona_id TEXT notnull=1 pk=2 default=None
   departed_at TEXT notnull=1 pk=0 default=None
   reason TEXT notnull=1 pk=0 default=None
+TABLE identity_public_keys
+  user_id TEXT notnull=0 pk=1 default=None
+  identity_public_key_hex TEXT notnull=1 pk=0 default=None
+  sharing_public_key_hex TEXT notnull=1 pk=0 default=None
+  sharing_key_epoch INTEGER notnull=1 pk=0 default=None
+  signature_hex TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE instance_config
   key TEXT notnull=0 pk=1 default=None
   value TEXT notnull=1 pk=0 default=None

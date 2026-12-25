@@ -182,6 +182,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_009.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 10,
+        sql: include_str!("../../schema/keys_010.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -705,6 +710,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         prefix: "shared",
         version: 57,
         sql: include_str!("../../schema/shared_057.sql"),
+    },
+    SchemaFile {
+        prefix: "shared",
+        version: 58,
+        sql: include_str!("../../schema/shared_058.sql"),
     },
     SchemaFile {
         prefix: "tier3_cookies",
@@ -3049,15 +3059,15 @@ mod tests {
             .await
             .expect("shared migration chain must apply cleanly on a fresh db");
         assert_eq!(
-            applied, 57,
-            "expected all fifty-seven shared schema versions to apply"
+            applied, 58,
+            "expected all fifty-eight shared schema versions to apply"
         );
 
         let version: (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_version")
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 57);
+        assert_eq!(version.0, 58);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3653,8 +3663,8 @@ mod tests {
             .expect("drift-healing run must succeed");
 
         assert_eq!(
-            applied, 56,
-            "shared v2 through v57 should count as newly applied from a stale v1 database"
+            applied, 57,
+            "shared v2 through v58 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -4655,8 +4665,9 @@ mod tests {
         // import aliases).
         // items.id=1061: keys_008.sql added an eighth (user-added library models
         // and model speed). items.id=637: keys_009.sql added a ninth (confirmed
-        // recovery phrases).
-        assert_eq!(result.expect("migration must apply cleanly"), 9);
+        // recovery phrases). items.id=1038: keys_010.sql added a tenth (sharing
+        // identity, checked codes, share keys).
+        assert_eq!(result.expect("migration must apply cleanly"), 10);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -5067,7 +5078,7 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=57).collect::<Vec<i64>>());
+        assert_eq!(versions, (1..=58).collect::<Vec<i64>>());
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)
@@ -8009,9 +8020,15 @@ mod tests {
             }
             let before = keys_content(&mut conn, &skip).await;
 
-            run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
-                .await
-                .unwrap();
+            run_migrations_with_steps(
+                &mut conn,
+                "keys",
+                Some(TEST_KEY_HEX),
+                None,
+                &keys_steps_up_to(confirmations_version()),
+            )
+            .await
+            .unwrap();
             assert_eq!(get_applied_version(&mut conn).await, 9, "from {from}");
             assert!(table_exists(&mut conn, "recovery_confirmations").await);
             // The file's own row, not the runner's fallback for a file that

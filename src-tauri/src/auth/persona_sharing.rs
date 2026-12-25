@@ -24,8 +24,8 @@
 // KeyRegistry.
 //
 // CONTENT SCOPE (Jason's decision, this session): "identity + facts only" --
-// entities, entity_facts, voice profiles scoped to this Persona, and
-// floor_consent_preference. Explicitly excludes outputs.db (focus_run
+// entities, entity_facts, and voice profiles scoped to this Persona. No
+// consent is carried (items.id=1038). Explicitly excludes outputs.db (focus_run
 // history) and disclosure_log (the owner's own audit trail stays with the
 // owner; a recipient's materialized instance starts its own). This governs
 // PersonaSharePayload below -- built to be full-fidelity content (unlike
@@ -68,8 +68,11 @@ use sqlx::SqliteConnection;
 use thiserror::Error;
 use x25519_dalek::StaticSecret;
 
-use crate::auth::sharing_keypair::{self, SharingKeypairError};
+use crate::auth::persona_grant;
+use crate::auth::persona_identity;
+use crate::auth::sharing_keypair::SharingKeypairError;
 use crate::persistence::entity_store::{Entity, EntityFilter, OwnerFilter, ParentFilter};
+use crate::persistence::identity_store::{self, IdentityStoreError, ShareRecord};
 use crate::persistence::persona_registry_store::{self, PersonaRegistryEntry};
 use crate::persistence::persona_store::{self, PersonaStoreError};
 use crate::persistence::personal_store::{self, PersonalStoreError};
@@ -129,8 +132,10 @@ pub enum PersonaSharingError {
     Serialization(#[from] serde_json::Error),
     #[error("Persona '{0}' is not owned by user '{1}'")]
     PersonaNotOwnedByUser(String, String),
-    #[error("Recipient user '{0}' has no registered sharing public key")]
-    RecipientHasNoSharingKey(String),
+    #[error(transparent)]
+    Identity(#[from] persona_identity::IdentityError),
+    #[error("The sharing keys couldn't be read: {0}")]
+    IdentityStore(#[from] IdentityStoreError),
     #[error("Persona share '{0}' not found")]
     NotFound(String),
     #[error("Persona share '{0}' is not pending (status: {1})")]
@@ -144,31 +149,6 @@ pub enum PersonaSharingError {
     ViewOnlyShare,
     #[error("Unknown pending_persona_shares.share_type '{0}'. Must be synced or view_only.")]
     UnknownShareType(String),
-}
-
-/// The wire form of a saved floor consent preference inside the payload
-/// (unchanged since it was read from personas.extra_metadata).
-fn floor_consent_to_json(pref: &personal_store::FloorConsentPreference) -> serde_json::Value {
-    serde_json::json!({
-        "mode": pref.mode,
-        "abstraction_tier": pref.abstraction_tier,
-        "consent_timestamp": pref.consent_timestamp,
-        "consent_version": pref.consent_version,
-    })
-}
-
-/// None when the value is not a well-formed preference: a malformed one is
-/// dropped rather than failing the whole accept, and the consent gate then
-/// fires normally (the fail-closed direction).
-fn floor_consent_from_json(
-    v: &serde_json::Value,
-) -> Option<personal_store::FloorConsentPreference> {
-    Some(personal_store::FloorConsentPreference {
-        mode: v.get("mode")?.as_str()?.to_owned(),
-        abstraction_tier: v.get("abstraction_tier").and_then(|t| t.as_i64()),
-        consent_timestamp: v.get("consent_timestamp")?.as_str()?.to_owned(),
-        consent_version: v.get("consent_version")?.as_str()?.to_owned(),
-    })
 }
 
 fn registry_error(e: impl std::fmt::Display) -> PersonaSharingError {
@@ -244,9 +224,10 @@ pub(crate) struct PersonaSharePayload {
     pub(crate) schema_version: String,
     /// The sender Persona's name and type, snapshotted at send time
     /// (items.id=661: inside the ciphertext, not in plaintext shared.db).
+    /// No consent is carried: the sender's answer is not the recipient's
+    /// (items.id=1038, decisions.id=1015).
     pub(crate) source_persona_display_name: String,
     pub(crate) source_persona_type: String,
-    pub(crate) floor_consent_preference: Option<serde_json::Value>,
     pub(crate) entities: Vec<Entity>,
     pub(crate) entity_facts: Vec<SharedEntityFact>,
     pub(crate) voice_profile_entries: Vec<SharedVoiceProfileEntry>,
@@ -371,17 +352,6 @@ pub async fn send_persona_share(
                 )
             })?;
 
-    // The sender's saved floor consent is in the Persona's encrypted
-    // personal.db (items.id=661), not in shared.db.
-    let floor_consent_preference = personal_store::read_floor_consent_preference(
-        owner_user_id,
-        source_persona_id,
-        owner_key_hex,
-    )
-    .await?
-    .as_ref()
-    .map(floor_consent_to_json);
-
     let active_entities = crate::persistence::entity_store::list_entities(
         owner_user_id,
         source_persona_id,
@@ -408,21 +378,51 @@ pub async fn send_persona_share(
         schema_version: PERSONA_SHARE_PAYLOAD_SCHEMA_VERSION.to_owned(),
         source_persona_display_name: persona.display_name.clone(),
         source_persona_type: persona.persona_type.clone(),
-        floor_consent_preference,
         entities: active_entities,
         entity_facts,
         voice_profile_entries,
     };
-    let plaintext = serde_json::to_vec(&payload)?;
+    let content = serde_json::to_string(&payload)?;
 
-    let recipient_public_key = sharing_keypair::get_public_key(pool, recipient_user_id)
-        .await?
-        .ok_or_else(|| {
-            PersonaSharingError::RecipientHasNoSharingKey(recipient_user_id.to_owned())
-        })?;
-    let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &plaintext)?;
+    // Only to a key the recipient's checked identity signed (items.id=1038):
+    // shared.db can be edited without a password.
+    let (recipient_identity, recipient_public_key) =
+        persona_identity::require_trusted(pool, owner_user_id, owner_key_hex, recipient_user_id)
+            .await?;
+    let identity = persona_identity::ensure_identity(pool, owner_user_id, owner_key_hex).await?;
 
     let id = uuid::Uuid::new_v4().to_string();
+    let mut share_key = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(share_key.as_mut())
+        .map_err(|e| persona_identity::IdentityError::Random(e.to_string()))?;
+    let envelope = persona_grant::seal(
+        &identity,
+        &id,
+        share_type,
+        &recipient_identity,
+        &recipient_public_key,
+        &share_key,
+        &content,
+    )?;
+    // Filed before the share exists: a row in shared.db with none here sends
+    // nothing.
+    let mut keys = identity_store::open(owner_user_id, owner_key_hex).await?;
+    identity_store::insert_share_conn(
+        &mut keys,
+        &id,
+        &ShareRecord {
+            owner: true,
+            share_type: share_type.as_str().to_owned(),
+            persona_id: Some(source_persona_id.to_owned()),
+            peer_user_id: recipient_user_id.to_owned(),
+            share_key,
+            last_sequence: 0,
+            revoked_at: None,
+            accept_completed_at: None,
+        },
+    )
+    .await?;
+    drop(keys);
     let created_at = crate::providers::utils::now();
 
     let mut shared_conn = pool.acquire().await?;
@@ -435,7 +435,7 @@ pub async fn send_persona_share(
     .bind(&id)
     .bind(recipient_user_id)
     .bind(source_persona_id)
-    .bind(PERSONA_SHARE_PAYLOAD_SCHEMA_VERSION)
+    .bind(persona_grant::GRANT_VERSION)
     .bind(hex_encode(&envelope))
     .bind(&created_at)
     .bind(share_type.as_str())
@@ -459,6 +459,8 @@ pub(crate) struct PendingPersonaShareRow {
     /// the other's type: accept_persona_share here, accept_persona_view_share
     /// in persona_view_sync::engine.
     pub(crate) share_type: String,
+    pub(crate) source_persona_id: String,
+    pub(crate) payload_schema_version: String,
 }
 
 /// Mirrors group_invitations.rs::fetch_pending_invitation: id + recipient
@@ -471,7 +473,8 @@ pub(crate) async fn fetch_pending_persona_share(
     conn: &mut SqliteConnection,
 ) -> Result<PendingPersonaShareRow, PersonaSharingError> {
     let row = sqlx::query(
-        "SELECT encrypted_payload, status, share_type
+        "SELECT encrypted_payload, status, share_type, source_persona_id,
+         payload_schema_version
          FROM pending_persona_shares
          WHERE id = ? AND recipient_user_id = ?",
     )
@@ -489,6 +492,8 @@ pub(crate) async fn fetch_pending_persona_share(
     Ok(PendingPersonaShareRow {
         encrypted_payload: row.try_get("encrypted_payload")?,
         share_type: row.try_get("share_type")?,
+        source_persona_id: row.try_get("source_persona_id")?,
+        payload_schema_version: row.try_get("payload_schema_version")?,
     })
 }
 
@@ -534,151 +539,184 @@ pub async fn accept_persona_share(
     }
 
     let envelope = hex_decode(share_id, &share.encrypted_payload)?;
-    let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &envelope)?;
-    let payload: PersonaSharePayload = serde_json::from_slice(&plaintext)
-        .map_err(|e| PersonaSharingError::CorruptPayload(share_id.to_owned(), e))?;
-
-    let persona_id = uuid::Uuid::new_v4().to_string();
-    let now = crate::providers::utils::now();
-
-    // --- personal.db: entities, entity_facts, voice_profiles -----------
-    let mut personal_conn = personal_store::open_personal_db(
+    let grant = persona_grant::open(
+        pool,
+        persona_grant::GrantRow {
+            share_id,
+            share_type: ShareType::Synced,
+            source_persona_id: &share.source_persona_id,
+            version: &share.payload_schema_version,
+            envelope: &envelope,
+        },
         recipient_user_id,
-        &persona_id,
         recipient_personal_key_hex,
+        sharing_private_key,
     )
     .await?;
+    let payload: PersonaSharePayload = serde_json::from_str(&grant.content)
+        .map_err(|e| PersonaSharingError::CorruptPayload(share_id.to_owned(), e))?;
 
-    sqlx::query("SAVEPOINT accept_persona_share")
-        .execute(&mut personal_conn)
+    let now = crate::providers::utils::now();
+    // An earlier attempt that stopped has the content on disk already, under
+    // the Persona id its record names.
+    let persona_id = match &grant.unfinished {
+        Some(record) => record.persona_id.clone().ok_or_else(|| {
+            PersonaSharingError::from(persona_identity::IdentityError::AlreadyAccepted)
+        })?,
+        None => uuid::Uuid::new_v4().to_string(),
+    };
+
+    if grant.unfinished.is_none() {
+        // --- personal.db: entities, entity_facts, voice_profiles -----------
+        let mut personal_conn = personal_store::open_personal_db(
+            recipient_user_id,
+            &persona_id,
+            recipient_personal_key_hex,
+        )
         .await?;
 
-    let content_step: Result<(), sqlx::Error> = async {
-        // entities.parent_entity_id is a real, enforced FK (sqlx enables
-        // PRAGMA foreign_keys by default) -- a single insert pass in
-        // payload order could violate it if a child sorts before its
-        // parent, and a parent excluded from the payload (e.g. archived,
-        // filtered out by send_persona_share) would violate it permanently.
-        // Two passes avoids both: pass 1 inserts every entity with
-        // parent_entity_id forced NULL (never violates the FK); pass 2
-        // fills in parent_entity_id only where that parent actually made
-        // it into this payload -- a parent that didn't is correctly left
-        // NULL, since it doesn't exist anywhere in the recipient's new
-        // personal.db either.
-        let included_entity_ids: std::collections::HashSet<&str> =
-            payload.entities.iter().map(|e| e.id.as_str()).collect();
+        sqlx::query("SAVEPOINT accept_persona_share")
+            .execute(&mut personal_conn)
+            .await?;
 
-        for entity in &payload.entities {
-            let aliases_json =
-                serde_json::to_string(&entity.aliases).unwrap_or_else(|_| "[]".to_owned());
-            let extra_metadata_json = entity.extra_metadata.to_string();
-            sqlx::query(
-                "INSERT INTO entities
+        let content_step: Result<(), sqlx::Error> = async {
+            // entities.parent_entity_id is a real, enforced FK (sqlx enables
+            // PRAGMA foreign_keys by default) -- a single insert pass in
+            // payload order could violate it if a child sorts before its
+            // parent, and a parent excluded from the payload (e.g. archived,
+            // filtered out by send_persona_share) would violate it permanently.
+            // Two passes avoids both: pass 1 inserts every entity with
+            // parent_entity_id forced NULL (never violates the FK); pass 2
+            // fills in parent_entity_id only where that parent actually made
+            // it into this payload -- a parent that didn't is correctly left
+            // NULL, since it doesn't exist anywhere in the recipient's new
+            // personal.db either.
+            let included_entity_ids: std::collections::HashSet<&str> =
+                payload.entities.iter().map(|e| e.id.as_str()).collect();
+
+            for entity in &payload.entities {
+                let aliases_json =
+                    serde_json::to_string(&entity.aliases).unwrap_or_else(|_| "[]".to_owned());
+                let extra_metadata_json = entity.extra_metadata.to_string();
+                sqlx::query(
+                    "INSERT INTO entities
                  (id, entity_type, display_name, aliases, parent_entity_id, status,
                   modification_state, source_registry_id, source_url, created_at,
                   extra_metadata, redact_identification, hide_from_shared_surfaces)
                  VALUES (?, ?, ?, ?, NULL, ?, 'user_created', NULL, ?, ?, ?, ?, ?)",
-            )
-            .bind(&entity.id)
-            .bind(&entity.entity_type)
-            .bind(&entity.display_name)
-            .bind(&aliases_json)
-            .bind(&entity.status)
-            .bind(&entity.source_url)
-            .bind(&entity.created_at)
-            .bind(&extra_metadata_json)
-            .bind(entity.redact_identification)
-            .bind(entity.hide_from_shared_surfaces)
-            .execute(&mut personal_conn)
-            .await?;
-        }
-
-        for entity in &payload.entities {
-            let Some(parent_id) = entity.parent_entity_id.as_deref() else {
-                continue;
-            };
-            if !included_entity_ids.contains(parent_id) {
-                continue;
-            }
-            sqlx::query("UPDATE entities SET parent_entity_id = ? WHERE id = ?")
-                .bind(parent_id)
+                )
                 .bind(&entity.id)
+                .bind(&entity.entity_type)
+                .bind(&entity.display_name)
+                .bind(&aliases_json)
+                .bind(&entity.status)
+                .bind(&entity.source_url)
+                .bind(&entity.created_at)
+                .bind(&extra_metadata_json)
+                .bind(entity.redact_identification)
+                .bind(entity.hide_from_shared_surfaces)
                 .execute(&mut personal_conn)
                 .await?;
-        }
+            }
 
-        for fact in &payload.entity_facts {
-            let extra_metadata_json = fact.extra_metadata.to_string();
-            sqlx::query(
-                "INSERT INTO entity_facts
+            for entity in &payload.entities {
+                let Some(parent_id) = entity.parent_entity_id.as_deref() else {
+                    continue;
+                };
+                if !included_entity_ids.contains(parent_id) {
+                    continue;
+                }
+                sqlx::query("UPDATE entities SET parent_entity_id = ? WHERE id = ?")
+                    .bind(parent_id)
+                    .bind(&entity.id)
+                    .execute(&mut personal_conn)
+                    .await?;
+            }
+
+            for fact in &payload.entity_facts {
+                let extra_metadata_json = fact.extra_metadata.to_string();
+                sqlx::query(
+                    "INSERT INTO entity_facts
                  (id, entity_id, field_name, field_value, sensitivity,
                   abstraction_tier2, abstraction_tier3, source, valid_from,
                   created_at, extra_metadata, source_persona_id,
                   cross_persona_export, origin_persona_id)
                  VALUES (?, ?, ?, ?, ?, ?, ?, 'synced_share', ?, ?, ?, ?, 0, NULL)",
-            )
-            .bind(&fact.id)
-            .bind(&fact.entity_id)
-            .bind(&fact.field_name)
-            .bind(&fact.field_value)
-            .bind(&fact.sensitivity)
-            .bind(&fact.abstraction_tier2)
-            .bind(&fact.abstraction_tier3)
-            .bind(&fact.valid_from)
-            .bind(&fact.created_at)
-            .bind(&extra_metadata_json)
-            .bind(&persona_id)
-            .execute(&mut personal_conn)
-            .await?;
-        }
+                )
+                .bind(&fact.id)
+                .bind(&fact.entity_id)
+                .bind(&fact.field_name)
+                .bind(&fact.field_value)
+                .bind(&fact.sensitivity)
+                .bind(&fact.abstraction_tier2)
+                .bind(&fact.abstraction_tier3)
+                .bind(&fact.valid_from)
+                .bind(&fact.created_at)
+                .bind(&extra_metadata_json)
+                .bind(&persona_id)
+                .execute(&mut personal_conn)
+                .await?;
+            }
 
-        for entry in &payload.voice_profile_entries {
-            let extra_metadata_json = entry.extra_metadata.to_string();
-            sqlx::query(
-                "INSERT INTO voice_profiles
+            for entry in &payload.voice_profile_entries {
+                let extra_metadata_json = entry.extra_metadata.to_string();
+                sqlx::query(
+                    "INSERT INTO voice_profiles
                  (id, persona_id, source_id, precedence, attribute, value,
                   created_at, updated_at, extra_metadata, modification_state)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'user_created')",
-            )
-            .bind(&entry.id)
-            .bind(&persona_id)
-            .bind(&entry.source_id)
-            .bind(entry.precedence)
-            .bind(&entry.attribute)
-            .bind(&entry.value)
-            .bind(&entry.created_at)
-            .bind(&entry.updated_at)
-            .bind(&extra_metadata_json)
-            .execute(&mut personal_conn)
-            .await?;
-        }
-
-        Ok(())
-    }
-    .await;
-
-    match content_step {
-        Ok(()) => {
-            sqlx::query("RELEASE accept_persona_share")
+                )
+                .bind(&entry.id)
+                .bind(&persona_id)
+                .bind(&entry.source_id)
+                .bind(entry.precedence)
+                .bind(&entry.attribute)
+                .bind(&entry.value)
+                .bind(&entry.created_at)
+                .bind(&entry.updated_at)
+                .bind(&extra_metadata_json)
                 .execute(&mut personal_conn)
                 .await?;
-        }
-        Err(e) => {
-            rollback_to_and_release(&mut personal_conn, "accept_persona_share").await;
-            return Err(PersonaSharingError::Database(e));
-        }
-    }
+            }
 
-    // The sender's floor consent preference goes into the new Persona's own
-    // encrypted personal.db (items.id=661), after the content is committed.
-    if let Some(pref) = payload
-        .floor_consent_preference
-        .as_ref()
-        .and_then(floor_consent_from_json)
-    {
-        personal_store::set_floor_consent_preference_conn(&mut personal_conn, &pref).await?;
+            Ok(())
+        }
+        .await;
+
+        match content_step {
+            Ok(()) => {
+                sqlx::query("RELEASE accept_persona_share")
+                    .execute(&mut personal_conn)
+                    .await?;
+            }
+            Err(e) => {
+                rollback_to_and_release(&mut personal_conn, "accept_persona_share").await;
+                return Err(PersonaSharingError::Database(e));
+            }
+        }
+
+        drop(personal_conn);
+
+        // What this account may do with the share, filed before it is accepted.
+        let mut shares =
+            identity_store::open(recipient_user_id, recipient_personal_key_hex).await?;
+        identity_store::insert_share_conn(
+            &mut shares,
+            share_id,
+            &ShareRecord {
+                owner: false,
+                share_type: ShareType::Synced.as_str().to_owned(),
+                persona_id: Some(persona_id.clone()),
+                peer_user_id: grant.sender_user_id.clone(),
+                share_key: grant.share_key.clone(),
+                last_sequence: 0,
+                revoked_at: None,
+                accept_completed_at: None,
+            },
+        )
+        .await?;
+        drop(shares);
     }
-    drop(personal_conn);
 
     // --- encrypted registry: the Persona's name and type ----------------
     // Written BEFORE the shared.db rows (the order of items.id=614), so a
@@ -687,17 +725,24 @@ pub async fn accept_persona_share(
     let mut keys_conn = persona_registry_store::open(recipient_user_id, recipient_personal_key_hex)
         .await
         .map_err(registry_error)?;
-    persona_registry_store::insert_conn(
-        &mut keys_conn,
-        &PersonaRegistryEntry {
-            persona_id: persona_id.clone(),
-            display_name: payload.source_persona_display_name.clone(),
-            persona_type: payload.source_persona_type.clone(),
-            color: None,
-            created_at: now.clone(),
-        },
-    )
-    .await?;
+    // There already if an attempt stopped after writing it: then it stays, and
+    // a failure below does not remove it.
+    let registered = persona_registry_store::get_conn(&mut keys_conn, &persona_id)
+        .await?
+        .is_some();
+    if !registered {
+        persona_registry_store::insert_conn(
+            &mut keys_conn,
+            &PersonaRegistryEntry {
+                persona_id: persona_id.clone(),
+                display_name: payload.source_persona_display_name.clone(),
+                persona_type: payload.source_persona_type.clone(),
+                color: None,
+                created_at: now.clone(),
+            },
+        )
+        .await?;
+    }
 
     // --- shared.db: personas, user_personas, share status ---------------
 
@@ -706,18 +751,20 @@ pub async fn accept_persona_share(
         .await?;
 
     let registration_step: Result<(), sqlx::Error> = async {
-        sqlx::query("INSERT INTO personas (id, created_at) VALUES (?, ?)")
+        sqlx::query("INSERT OR IGNORE INTO personas (id, created_at) VALUES (?, ?)")
             .bind(&persona_id)
             .bind(&now)
             .execute(&mut *shared_conn)
             .await?;
 
-        sqlx::query("INSERT INTO user_personas (user_id, persona_id, joined_at) VALUES (?, ?, ?)")
-            .bind(recipient_user_id)
-            .bind(&persona_id)
-            .bind(&now)
-            .execute(&mut *shared_conn)
-            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO user_personas (user_id, persona_id, joined_at) VALUES (?, ?, ?)",
+        )
+        .bind(recipient_user_id)
+        .bind(&persona_id)
+        .bind(&now)
+        .execute(&mut *shared_conn)
+        .await?;
 
         // materialized_persona_id (items.id=303, shared_009.sql): durable
         // record of which persona this share became, so the sync engine can
@@ -743,11 +790,21 @@ pub async fn accept_persona_share(
     // it goes back to the pool outside any transaction (items.id=822).
     let registration_step = registration_step.map_err(PersonaSharingError::Database);
     if let Err(e) = end_savepoint(shared_conn, "accept_persona_share", registration_step).await {
-        if let Err(cleanup) = persona_registry_store::delete_conn(&mut keys_conn, &persona_id).await
-        {
-            log::warn!("accept_persona_share: could not remove registry entry: {cleanup}");
+        if !registered {
+            if let Err(cleanup) =
+                persona_registry_store::delete_conn(&mut keys_conn, &persona_id).await
+            {
+                log::warn!("accept_persona_share: could not remove registry entry: {cleanup}");
+            }
         }
         return Err(e);
+    }
+    // The share is accepted: a failure here is not the accept's. The pull
+    // marks it again.
+    if let Err(e) =
+        persona_grant::complete(recipient_user_id, recipient_personal_key_hex, share_id).await
+    {
+        log::warn!("accept_persona_share: could not mark share={share_id} finished: {e}");
     }
 
     Ok(persona_id)
@@ -861,8 +918,8 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&envelope_hex[i..i + 2], 16).unwrap())
             .collect();
-        let plaintext = sk::decrypt_own_envelope(recipient_private_key, &envelope).unwrap();
-        serde_json::from_slice(&plaintext).unwrap()
+        let content = persona_grant::content_for_test(recipient_private_key, &envelope);
+        serde_json::from_str(&content).unwrap()
     }
 
     /// Sends a share from owner -> recipient carrying one entity, one
@@ -875,6 +932,7 @@ mod tests {
         owner_persona: &str,
         owner_key_hex: &str,
         recipient_id: &str,
+        recipient_key_hex: &str,
     ) -> (String, String) {
         let entity_id = entity_store::create_entity(
             owner_id,
@@ -917,6 +975,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            owner_id,
+            owner_key_hex,
+            recipient_id,
+            recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             owner_id,
@@ -937,7 +1003,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x11).await;
-        let (recipient_id, _recipient_persona, _, recipient_private_key) =
+        let (recipient_id, _recipient_persona, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x22).await;
 
         let entity_id = entity_store::create_entity(
@@ -981,6 +1047,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1069,8 +1143,17 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x37).await;
-        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0x38).await;
+        let (recipient_id, _, recipient_key_hex, _) =
+            make_user_with_persona(pool, "Bob", 0x38).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1111,7 +1194,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x33).await;
-        let (recipient_id, _, _, recipient_private_key) =
+        let (recipient_id, _, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x44).await;
 
         let entity_id = entity_store::create_entity(
@@ -1156,6 +1239,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1190,7 +1281,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x55).await;
-        let (recipient_id, _, _, recipient_private_key) =
+        let (recipient_id, _, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x66).await;
 
         let mut conn = personal_store::open_personal_db(&owner_id, &owner_persona, &owner_key_hex)
@@ -1212,6 +1303,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1241,7 +1340,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x77).await;
-        let (recipient_id, _, _, recipient_private_key) =
+        let (recipient_id, _, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x88).await;
 
         let mut conn = personal_store::open_personal_db(&owner_id, &owner_persona, &owner_key_hex)
@@ -1259,6 +1358,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1288,8 +1395,17 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, _, owner_key_hex, _) = make_user_with_persona(pool, "Alice", 0x99).await;
         let (_other_owner, other_persona, _, _) = make_user_with_persona(pool, "Carol", 0xAA).await;
-        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0xBB).await;
+        let (recipient_id, _, recipient_key_hex, _) =
+            make_user_with_persona(pool, "Bob", 0xBB).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let result = send_persona_share(
             pool,
             &owner_id,
@@ -1325,7 +1441,9 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(PersonaSharingError::RecipientHasNoSharingKey(_))
+            Err(PersonaSharingError::Identity(
+                persona_identity::IdentityError::EnterCodeFirst(_)
+            ))
         ));
     }
 
@@ -1344,6 +1462,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1418,6 +1537,14 @@ mod tests {
             make_user_with_persona(pool, "Alice", 0x71).await;
         let (recipient_id, _, recipient_key_hex, recipient_private_key) =
             make_user_with_persona(pool, "Bob", 0x72).await;
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1473,6 +1600,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1582,6 +1710,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1637,6 +1773,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1668,7 +1805,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn floor_consent_preference_is_embedded_in_new_persona() {
+    async fn the_senders_floor_consent_is_never_copied() {
         let _env = setup().await;
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
@@ -1691,6 +1828,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1710,10 +1848,8 @@ mod tests {
             &recipient_key_hex,
         )
         .await
-        .unwrap()
-        .expect("floor_consent_preference must be present in the new persona's personal.db");
-        assert_eq!(pref.mode, "modified");
-        assert_eq!(pref.abstraction_tier, Some(2));
+        .unwrap();
+        assert!(pref.is_none(), "the recipient answers for themselves");
     }
 
     #[tokio::test]
@@ -1763,6 +1899,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key_hex,
+            &recipient_id,
+            &recipient_key_hex,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1832,6 +1976,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1863,7 +2008,8 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key_hex, _) =
             make_user_with_persona(pool, "Alice", 0x91).await;
-        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0x92).await;
+        let (recipient_id, _, recipient_key_hex, _) =
+            make_user_with_persona(pool, "Bob", 0x92).await;
         let (other_id, _, other_key_hex, other_private_key) =
             make_user_with_persona(pool, "Carol", 0x93).await;
 
@@ -1873,6 +2019,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1903,6 +2050,7 @@ mod tests {
             &owner_persona,
             &owner_key_hex,
             &recipient_id,
+            &recipient_key_hex,
         )
         .await;
 
@@ -1964,7 +2112,8 @@ mod tests {
         let pool = &env.pool;
         let (owner_id, owner_persona, owner_key, _) =
             make_user_with_persona(pool, "Alice", 0x71).await;
-        let (recipient_id, _, _, recipient_priv) = make_user_with_persona(pool, "Bob", 0x72).await;
+        let (recipient_id, _, recipient_key, recipient_priv) =
+            make_user_with_persona(pool, "Bob", 0x72).await;
 
         entity_store::create_entity(
             &owner_id,
@@ -1989,6 +2138,14 @@ mod tests {
         )
         .await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2023,5 +2180,49 @@ mod tests {
                     && f.field_value != "SN-OWNED-1"),
             "the owned entity's facts are not shared either"
         );
+    }
+
+    /// items.id=1038: nothing is sealed or written for an account whose code
+    /// the sender has not entered.
+    #[tokio::test]
+    async fn send_is_refused_until_the_recipients_code_is_entered() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key_hex, _) =
+            make_user_with_persona(pool, "Alice", 0xD1).await;
+        let (recipient_id, _, recipient_key_hex, _) =
+            make_user_with_persona(pool, "Bob", 0xD2).await;
+        let send = || {
+            send_persona_share(
+                pool,
+                &owner_id,
+                &owner_persona,
+                &owner_key_hex,
+                &recipient_id,
+                ShareType::Synced,
+            )
+        };
+        // Bob has signed in; Alice has not typed the code.
+        let public = sk::get_public_key(pool, &recipient_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bob = persona_identity::publish(pool, &recipient_id, &recipient_key_hex, &public, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            send().await.unwrap_err().to_string(),
+            "Enter Bob's code before sharing with them."
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_persona_shares")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        persona_identity::enter_code(pool, &owner_id, &owner_key_hex, &recipient_id, &bob.code())
+            .await
+            .unwrap();
+        send().await.unwrap();
     }
 }

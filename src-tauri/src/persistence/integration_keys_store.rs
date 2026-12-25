@@ -1214,7 +1214,7 @@ mod tests {
             // is recorded above them, so its version is forgotten too: its
             // statements are all IF NOT EXISTS and re-apply harmlessly. The same
             // for keys_007 (items.id=966), keys_008 (items.id=1061) and keys_009
-            // (items.id=637).
+            // (items.id=637) and keys_010 (items.id=1038).
             for table in [
                 "provider_rate_snapshot",
                 "provider_live_models",
@@ -1225,7 +1225,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            sqlx::query("DELETE FROM schema_version WHERE version IN (3, 4, 5, 6, 7, 8, 9)")
+            sqlx::query("DELETE FROM schema_version WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10)")
                 .execute(&mut conn)
                 .await
                 .unwrap();
