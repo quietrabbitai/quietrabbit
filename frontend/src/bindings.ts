@@ -1016,6 +1016,8 @@ export const commands = {
 	chatSearchModelStatus: () => typedError<SearchModelStatus, string>(__TAURI_INVOKE("chat_search_model_status")),
 	/**  "Not now": this account is not offered the download again. */
 	hideChatSearchOffer: () => typedError<null, string>(__TAURI_INVOKE("hide_chat_search_offer")),
+	/**  Opens a licence page in the default browser. */
+	openChatSearchTerms: (page: SearchTermsPage) => typedError<null, string>(__TAURI_INVOKE("open_chat_search_terms", { page })),
 	/**
 	 *  items.id=1098: starts the download of the search model, or returns the one
 	 *  already running. Progress comes on "task-progress" as for a local model,
@@ -3604,6 +3606,12 @@ export type SearchModelStatus = {
 	/**  This account answered "Not now". */
 	offer_hidden: boolean,
 };
+
+/**
+ *  A licence page of the search model. The screen names one; the addresses
+ *  are held here.
+ */
+export type SearchTermsPage = "terms" | "prohibited_use";
 
 export type SectionView = {
 	id: string,

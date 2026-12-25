@@ -408,3 +408,13 @@ async fn search_by_meaning_ranks_within_its_persona_and_says_how_far_it_got() {
     }
     assert_eq!(ask(THEIRS).await.unwrap_err(), "persona_not_found");
 }
+
+/// The addresses a person reads on the panel are the ones its links open.
+#[test]
+fn the_panel_shows_the_addresses_its_links_open() {
+    let panel = include_str!("../../../frontend/src/navShell/ChatSearchDownload.tsx");
+    for page in [SearchTermsPage::Terms, SearchTermsPage::ProhibitedUse] {
+        let shown = page.url().strip_prefix("https://").unwrap();
+        assert!(panel.contains(&format!("'{shown}'")), "{shown}");
+    }
+}

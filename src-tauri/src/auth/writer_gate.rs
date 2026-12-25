@@ -1856,6 +1856,10 @@ mod tests {
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
         (
+            "commands/chat_search.rs::open_chat_search_terms",
+            "hands a fixed address to the browser launcher; touches no database",
+        ),
+        (
             "persistence/untrusted_folder_io.rs::blocking",
             "items.id=1038: file work on the user's chosen share folder, awaited by its caller. \
              It opens no account store; the data root is opened only to compare locations.",

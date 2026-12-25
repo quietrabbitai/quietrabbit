@@ -2,7 +2,7 @@
 //! inside one Persona of the signed-in account. Nothing found is put into a
 //! chat, and no query, message or excerpt is logged.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use sqlx::Connection;
 use tauri::State;
@@ -12,7 +12,9 @@ use crate::chat_search::indexer::has_messages_db;
 use crate::chat_search::{self, meaning, words, EXCERPT_LEAD, MAX_QUERY_CHARS};
 use crate::commands::chats::{to_chat_info, ChatInfo};
 use crate::commands::model_install::PullCancellationRegistry;
+use crate::commands::provider_credentials::open_with;
 use crate::persistence::{chat_binding_store, chat_search_store, message_store};
+use crate::provider_credentials::opener::SystemOpener;
 use crate::providers::curated_models::SEARCH_MODEL_TAG;
 use crate::providers::ollama_client::{trusted_base_url, EmbedError, OllamaClient, PinCheck};
 
@@ -303,6 +305,33 @@ pub async fn hide_chat_search_offer(
         .await
         .map_err(|_| SEARCH_FAILED.to_owned())?;
     Ok(())
+}
+
+/// A licence page of the search model. The screen names one; the addresses
+/// are held here.
+#[derive(Debug, Clone, Copy, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchTermsPage {
+    Terms,
+    ProhibitedUse,
+}
+
+impl SearchTermsPage {
+    pub(crate) fn url(self) -> &'static str {
+        match self {
+            Self::Terms => "https://ai.google.dev/gemma/terms",
+            Self::ProhibitedUse => "https://ai.google.dev/gemma/prohibited_use_policy",
+        }
+    }
+}
+
+/// Opens a licence page in the default browser.
+#[tauri::command]
+#[specta::specta]
+pub async fn open_chat_search_terms(page: SearchTermsPage) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || open_with(&SystemOpener, page.url()))
+        .await
+        .map_err(|_| "open_failed".to_owned())?
 }
 
 #[cfg(test)]

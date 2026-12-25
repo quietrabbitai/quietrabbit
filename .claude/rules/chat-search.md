@@ -32,6 +32,8 @@ words typed (every word, else any word), then messages that may mean the same, w
 - curated_models::SEARCH_MODEL_TAG (embeddinggemma:latest, 768 numbers, Gemma Terms of Use), pinned.
   Not curated, no providers row, so never offered as a chat model. Optional: downloaded only from the
   panel that shows name, maker, size and terms (commands/model_install.rs).
+- The panel's two licence addresses open in the default browser through open_chat_search_terms: the
+  screen names a page, Rust holds the address.
 - Removing it removes the signed-in account's vectors; the indexer removes another account's when that
   account is next unlocked. "Not now" is kept per account in instance_config.
 - Prompts and pieces are chat_search/meaning.rs, as measured. A change to either or to the model

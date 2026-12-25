@@ -5,13 +5,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { commands, type SearchModelStatus } from '../bindings'
+import { commands, type SearchModelStatus, type SearchTermsPage } from '../bindings'
 import { latestReads } from '../lib/reads'
 import { downloadPercent, downloadView } from './searchDownloadView'
 
 const POLL_MS = 2000
-const TERMS_URL = 'ai.google.dev/gemma/terms'
-const POLICY_URL = 'ai.google.dev/gemma/prohibited_use_policy'
+/** What is shown. Rust holds the address that opens (chat_search.rs). */
+const TERMS_PAGES: [SearchTermsPage, string][] = [
+  ['terms', 'ai.google.dev/gemma/terms'],
+  ['prohibited_use', 'ai.google.dev/gemma/prohibited_use_policy'],
+]
 
 /** task_progress::TaskProgressPayload, kept in step by hand: it is emitted,
  *  not returned by a command, so bindings.ts does not have it. */
@@ -27,6 +30,7 @@ export function ChatSearchDownload({ searching }: { searching: boolean }) {
   const [details, setDetails] = useState(false)
   const [failed, setFailed] = useState(false)
   const [percent, setPercent] = useState(0)
+  const [notOpened, setNotOpened] = useState(false)
   const [reads] = useState(latestReads)
   /** A download was running and the user has not cancelled it. */
   const expecting = useRef(false)
@@ -99,6 +103,14 @@ export function ChatSearchDownload({ searching }: { searching: boolean }) {
     commands.removeChatSearchModel().then(refresh)
   }
 
+  const openTerms = (page: SearchTermsPage) => {
+    setNotOpened(false)
+    commands.openChatSearchTerms(page).then(
+      (result) => setNotOpened(result.status !== 'ok'),
+      () => setNotOpened(true),
+    )
+  }
+
   const view = downloadView({ status, searching, details, failed })
   if (view === 'none') return null
   return (
@@ -128,8 +140,14 @@ export function ChatSearchDownload({ searching }: { searching: boolean }) {
         <>
           <p>{t('navShell.chatSearch.what')}</p>
           <p>{t('navShell.chatSearch.termsApply')}</p>
-          <p>{TERMS_URL}</p>
-          <p>{POLICY_URL}</p>
+          {TERMS_PAGES.map(([page, address]) => (
+            <p key={page}>
+              <button type="button" className="chat-search__link" onClick={() => openTerms(page)}>
+                {address}
+              </button>
+            </p>
+          ))}
+          {notOpened && <p role="alert">{t('navShell.chatSearch.notOpened')}</p>}
           <div className="chat-search__actions">
             <button type="button" onClick={download}>
               {t('navShell.chatSearch.download')}

@@ -81,6 +81,18 @@
   cursor: pointer;
 }
 
+/* The address stays selectable, to copy when the browser does not open. */
+.chat-search__link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  user-select: text;
+}
+
 .chat-search__none {
   font-size: 12px;
   color: var(--text-muted);

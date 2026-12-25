@@ -848,6 +848,7 @@
       "notNow": "Not now",
       "terms": "Terms",
       "what": "EmbeddingGemma, made by Google. About 620 MB. It runs on this computer.",
+      "notOpened": "Your browser could not be opened. Type the address into your browser.",
       "termsApply": "Google's Gemma Terms of Use and Gemma Prohibited Use Policy apply to it:",
       "cancel": "Cancel",
       "setUp": "Set up search by meaning",
