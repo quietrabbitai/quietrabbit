@@ -151,7 +151,8 @@ shared.db is plaintext and writable by anything running as the user.
 - auth/keys_salvage.rs copies what can be read, table by table, on a fresh connection each (SQLCipher answers
   nothing more after one bad page). TABLES lists what each table may carry: never a consent, never an
   unattended approval, only refusals of providers, no push hash. A NEW KEYS TABLE MUST BE ADDED THERE (a
-  test fails otherwise). The set-aside file is opened read-only. `.salvage` and `.rebuild` make it
+  test fails otherwise). The sharing identity (identity_key) and persona_share_keys cross together or not at
+  all: a lost record with the identity kept would let an old grant be accepted again. The set-aside file is opened read-only. `.salvage` and `.rebuild` make it
   repeatable after a stop.
 - A restore or resume must salvage inside set_aside_damaged, before the old key is gone, and must not replace
   a keys file that already opens under the new key.
@@ -165,7 +166,9 @@ shared.db is plaintext and writable by anything running as the user.
   criteria, catalog apply or rollback, group removal or re-key, view-share withdrawal. A NEW USER-DRIVEN WRITE
   TO shared.db THAT TIGHTENS A LIMIT, CONSENT OR SHARE MUST CALL IT. A failed write keeps the old spare,
   except after a key change (its wrap is of a dead key). A withdrawn view share is also recorded in
-  instance/shared.withdrawn before the commit and applied again on restore. No new account is offered or made
+  instance/shared.withdrawn before the commit and applied again on restore (with status accepted: the sweep
+  sends a withdrawal for accepted shares only). Synced shares have no withdrawal yet; one that is added
+  needs the same record. No new account is offered or made
   while account folders exist (`account_list_lost`).
 - With nothing of a keys file readable the notice is one sentence (`settings_unreadable`), not the list.
 
