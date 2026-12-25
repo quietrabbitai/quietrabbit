@@ -257,7 +257,6 @@ async fn a_long_paste_in_the_window_on_the_bundled_sidecar() {
             false,
             Some(key.clone()),
             None,
-            true,
             HashSet::new(),
             None,
         );

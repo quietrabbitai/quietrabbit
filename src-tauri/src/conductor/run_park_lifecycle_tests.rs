@@ -49,7 +49,6 @@ fn run_with(key: &str, memory: Option<PlanMemory>) -> FocusRun {
         false,
         Some(key.to_owned()),
         None,
-        false,
         HashSet::new(),
         None,
     );

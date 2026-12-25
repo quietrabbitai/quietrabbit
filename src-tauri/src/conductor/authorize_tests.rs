@@ -89,7 +89,6 @@ fn run_of(
         false,
         key_hex,
         None,
-        false,
         HashSet::new(),
         None,
     );
@@ -305,8 +304,10 @@ fn item_670_submit_focus_run_refuses_with_no_key_first_and_the_wrapper_passes_it
         .split("pub(crate) async fn load_and_authorize_run(")
         .nth(1)
         .expect("load_and_authorize_run exists");
-    let wrapper = wrapper.split("fn is_quick_ask_focus").next().unwrap();
-    assert!(wrapper.contains("let is_quick_ask = is_quick_ask_focus(&request.focus_id);"));
-    assert!(wrapper.contains("request.topic_id, is_quick_ask, confirmed_cross_persona_fact_ids,"));
+    let wrapper = wrapper
+        .split("pub async fn submit_focus_run(")
+        .next()
+        .unwrap();
+    assert!(wrapper.contains("request.topic_id, confirmed_cross_persona_fact_ids,"));
     assert!(wrapper.contains("run.crisis_floor_triggered = crisis_detected;"));
 }

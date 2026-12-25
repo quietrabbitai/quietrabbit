@@ -576,7 +576,7 @@ fn parse_focus_definition(raw: RawFocusFile) -> Result<FocusDefinition, Lifecycl
         .as_ref()
         .and_then(|v| v.first())
         .cloned()
-        .unwrap_or_else(|| "quick-ask-guide".to_owned());
+        .unwrap_or_default();
 
     // output_types (plural, conductor-brief preferred) -> single output_type.
     // Falls back to legacy output_type key, then "general".
@@ -830,8 +830,8 @@ pub(crate) async fn load_focus_definition_from_db(
     // No `guides` column on `focuses` (items.id=496 scope: a composition
     // row's customization JSON is expected to name guide_id explicitly --
     // there is no per-step YAML shorthand to preserve here). Falls back to
-    // the same global default RawFocusFile.guides == None already uses.
-    let default_guide_id = "quick-ask-guide";
+    // the empty default RawFocusFile.guides == None already uses.
+    let default_guide_id = "";
 
     let mut steps = Vec::with_capacity(composition_rows.len());
     let mut model_origins: Vec<crate::conductor::model_block::ModelOrigin> = Vec::new();
@@ -1882,7 +1882,6 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     pub is_fast_lane: bool,
     pub key_hex: Option<String>,
     pub topic_id: Option<String>,
-    pub is_quick_ask: bool,
 
     // Cross-Persona Data Provenance: entity_facts.id values the user confirmed
     // via the pre-Focus-start IPC flow (decisions.id=546, decisions.id=639,
@@ -2092,7 +2091,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         is_fast_lane: bool,
         key_hex: Option<String>,
         topic_id: Option<String>,
-        is_quick_ask: bool,
         confirmed_cross_persona_fact_ids: std::collections::HashSet<String>,
         app_handle: Option<tauri::AppHandle<tauri::Wry>>,
     ) -> Self {
@@ -2107,7 +2105,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             is_fast_lane,
             key_hex,
             topic_id,
-            is_quick_ask,
             confirmed_cross_persona_fact_ids,
             app_handle,
             #[cfg(test)]
@@ -2819,15 +2816,14 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             // that has a chat; it is the chat id, not user content, and is never cleared.
             sqlx::query(
                 "INSERT INTO focus_runs
-                 (id, focus_id, status, is_fast_lane, is_quick_ask,
+                 (id, focus_id, status, is_fast_lane,
                   topic_id, user_input, external_input, started_at, notes, context_key)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(focus_run_id)
             .bind(&self.focus_id)
             .bind(status)
             .bind(if self.is_fast_lane { 1i32 } else { 0i32 })
-            .bind(if self.is_quick_ask { 1i32 } else { 0i32 })
             .bind(self.topic_id.as_deref())
             .bind(keep_input.then_some(self.user_input.as_str()))
             .bind(keep_input.then_some(self.external_input.as_str()))
@@ -3009,7 +3005,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 key_hex,
                 execution_tier_ordinal(self._focus_max_permitted_tier) as i32,
                 model_context_window,
-                self.is_quick_ask,
                 None, // tier_a_ceiling — use QR_TIER_A_TOKEN_CEILING env default
                 None, // reserve_margin — use QR_MEMORY_RESERVE_MARGIN env default
             )
@@ -5217,7 +5212,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             key_hex,
             focus_run_id,
             &self.focus_id,
-            self.is_quick_ask,
             self.topic_id.as_deref(),
             Some(output_id),
             Some(output_type),
@@ -6046,7 +6040,7 @@ async fn demote_interrupted_runs_since(
 // ---------------------------------------------------------------------------
 
 /// Reconstruct a live, execute()-ready FocusRun from persisted state: the
-/// focus_runs row (focus_id, status, is_fast_lane, is_quick_ask, topic_id,
+/// focus_runs row (focus_id, status, is_fast_lane, topic_id,
 /// user_input) plus the latest focus_run_snapshots row for this run
 /// (task_track_json/shared_state_json), plus a FRESH PersonalTrack fetch.
 ///
@@ -6107,7 +6101,7 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
     let mut conn = open_outputs_db(&user_id, &persona_id, key).await?;
 
     let run_row = sqlx::query(
-        "SELECT focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input,
+        "SELECT focus_id, status, is_fast_lane, topic_id, user_input,
                 external_input, context_key
          FROM focus_runs WHERE id = ?",
     )
@@ -6119,7 +6113,6 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
     let focus_id: String = run_row.try_get("focus_id")?;
     let status: String = run_row.try_get("status")?;
     let is_fast_lane: bool = run_row.try_get::<i64, _>("is_fast_lane")? != 0;
-    let is_quick_ask: bool = run_row.try_get::<i64, _>("is_quick_ask")? != 0;
     let topic_id: Option<String> = run_row.try_get("topic_id")?;
     let user_input: String = run_row
         .try_get::<Option<String>, _>("user_input")?
@@ -6173,7 +6166,6 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
         is_fast_lane,
         Some(key.to_owned()),
         topic_id,
-        is_quick_ask,
         confirmed_cross_persona_fact_ids,
         app_handle,
     );
@@ -6903,7 +6895,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_no_guides_falls_back_to_quick_ask_guide() {
+    fn parse_no_guides_leaves_the_guide_id_empty() {
         let mut steps_map = IndexMap::new();
         steps_map.insert(
             "step_x".to_owned(),
@@ -6926,7 +6918,7 @@ mod tests {
         raw.steps = Some(steps_map);
 
         let def = parse_focus_definition(raw).unwrap();
-        assert_eq!(def.steps[0].guide_id, "quick-ask-guide");
+        assert_eq!(def.steps[0].guide_id, "");
     }
 
     // -- requires_user_handoff / external_access_override decoupling
@@ -7419,7 +7411,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7472,7 +7463,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7496,7 +7486,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7523,7 +7512,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7722,7 +7710,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             confirmed_cross_persona_fact_ids,
             None,
         )
@@ -7933,7 +7920,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7998,7 +7984,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             confirmed,
             None,
         );
@@ -8105,7 +8090,6 @@ mod tests {
             false,
             Some(CRISIS_TEST_KEY_HEX.to_owned()),
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -8574,7 +8558,6 @@ mod tests {
             false,
             Some(CRISIS_TEST_KEY_HEX.to_owned()),
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -8777,7 +8760,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -9817,7 +9799,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10066,7 +10047,6 @@ mod tests {
             false,
             Some(RESUME_TEST_KEY_HEX.to_owned()),
             None,
-            true,
             std::collections::HashSet::new(),
             None,
         );
@@ -10225,7 +10205,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10276,7 +10255,6 @@ mod tests {
             run.user_input, "Test user input for resume",
             "user_input must round-trip from focus_runs.user_input (outputs_010.sql)"
         );
-        assert!(run.is_quick_ask);
         assert_eq!(
             run.current_step, 1,
             "status='paused' resumes AFTER the checkpointed step -- 'draft' is \
@@ -10352,7 +10330,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10460,7 +10437,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10723,7 +10699,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10814,7 +10789,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -11170,7 +11144,6 @@ mod tests {
                 false,
                 Some(CRISIS_TEST_KEY_HEX.to_owned()),
                 None,
-                false,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -11251,7 +11224,6 @@ mod tests {
                 false,
                 Some(CRISIS_TEST_KEY_HEX.to_owned()),
                 None,
-                false,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -11331,7 +11303,6 @@ mod tests {
             false,
             Some(CRISIS_TEST_KEY_HEX.to_owned()),
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -11881,7 +11852,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                false,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -16838,7 +16808,6 @@ steps:
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -21094,7 +21063,6 @@ steps:
             false,
             Some(RESUME_TEST_KEY_HEX.to_owned()),
             None,
-            true,
             std::collections::HashSet::new(),
             None,
         );

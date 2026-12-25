@@ -11196,9 +11196,7 @@ mod tests {
             let mut rendered_by_tier = Vec::new();
             for tier in [1, 2] {
                 let mut slice = MemoryBroker::new()
-                    .assemble_context(
-                        user, persona, focus, None, &key_hex, tier, 8192, false, None, None,
-                    )
+                    .assemble_context(user, persona, focus, None, &key_hex, tier, 8192, None, None)
                     .await;
                 let scopes: Vec<String> = slice
                     .retrieved_blocks

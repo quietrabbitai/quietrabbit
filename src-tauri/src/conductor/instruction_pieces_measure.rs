@@ -141,7 +141,6 @@ async fn instruction_pieces_on_the_bundled_sidecar() {
                     false,
                     Some(key.clone()),
                     None,
-                    true,
                     HashSet::new(),
                     None,
                 );

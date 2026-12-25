@@ -40,7 +40,6 @@ fn run_for(
         false,
         Some(key_hex.to_owned()),
         None,
-        false,
         HashSet::new(),
         None,
     );
