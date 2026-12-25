@@ -159,10 +159,15 @@ shared.db is plaintext and writable by anything running as the user.
   notice.
 - One damaged Persona file: commands/persona_files.rs, only on the person's click. Setting personal.db aside
   deletes its owner share rows first.
-- persistence/shared_spare.rs: instance/shared.spare.db, written at startup, sign-in, after a key change and
-  after a view-share withdrawal; used only when shared.db is damaged, missing or without accounts while
-  account folders exist. A failed write removes the old spare (it may hold a dead password wrap). No new
-  account is offered or made while account folders exist (`account_list_lost`).
+- persistence/shared_spare.rs: instance/shared.spare.db, used only when shared.db is damaged, missing or
+  without accounts while account folders exist. Written at startup, sign-in, after a key change, and (in the
+  background, `request`) after a change that tightens something: Focus settings, collection consent, provider
+  criteria, catalog apply or rollback, group removal or re-key, view-share withdrawal. A NEW USER-DRIVEN WRITE
+  TO shared.db THAT TIGHTENS A LIMIT, CONSENT OR SHARE MUST CALL IT. A failed write keeps the old spare,
+  except after a key change (its wrap is of a dead key). A withdrawn view share is also recorded in
+  instance/shared.withdrawn before the commit and applied again on restore. No new account is offered or made
+  while account folders exist (`account_list_lost`).
+- With nothing of a keys file readable the notice is one sentence (`settings_unreadable`), not the list.
 
 ## Files in use during a key change (items.id=798, review AUTH-7)
 - On Windows, OS errors 5, 32 and 33 (another program has the file open) are transient: the item's
