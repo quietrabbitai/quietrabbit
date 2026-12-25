@@ -134,6 +134,8 @@ pub enum DamagedKind {
     OtherSettingsLost,
     /// shared.db was replaced by its spare copy.
     MainFileRestored,
+    /// The keys database was made again and nothing of the old one was read.
+    SettingsUnreadable,
 }
 
 /// The lines for the codes keys_salvage left.
@@ -153,6 +155,7 @@ fn settings_lines(codes: &[String]) -> Vec<DamagedData> {
                 "other" => DamagedKind::OtherSettingsLost,
                 "cookies" => DamagedKind::CloudChatSignIns,
                 "main_restored" => DamagedKind::MainFileRestored,
+                "settings_unreadable" => DamagedKind::SettingsUnreadable,
                 _ => return None,
             })
         })
@@ -3029,8 +3032,7 @@ mod tests {
         );
         // items.id=1083: the new file's notice says what of it was lost.
         let told: Vec<DamagedKind> = notice(&h).await.into_iter().map(|d| d.kind).collect();
-        assert!(told.contains(&DamagedKind::SettingsFile), "{told:?}");
-        assert!(told.contains(&DamagedKind::NamesLost), "{told:?}");
+        assert_eq!(told, [DamagedKind::SettingsUnreadable]);
         assert!(!told.contains(&DamagedKind::SavedConnections), "{told:?}");
     }
 

@@ -1698,7 +1698,9 @@ export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | 
  */
 "settings_file" | "consents_asked_again" | "choices_again" | "keys_lost" | "limits_lost" | "usage_low" | "names_lost" | "folders_lost" | "other_settings_lost" | 
 /**  shared.db was replaced by its spare copy. */
-"main_file_restored";
+"main_file_restored" | 
+/**  The keys database was made again and nothing of the old one was read. */
+"settings_unreadable";
 
 /**  What the user can do about a reason. */
 export type DestinationFix = "install_model" | "enable_model" | "add_key" | "choose_model" | "raise_ceiling" | "raise_limit";

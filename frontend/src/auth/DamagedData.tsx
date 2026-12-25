@@ -97,7 +97,9 @@ export function DamagedDataNotice() {
         ))}
       </ul>
       <p className="damaged-data__footer">
-        {items.some((item) => item.kind === 'settings_file')
+        {items.some(
+          (item) => item.kind === 'settings_file' || item.kind === 'settings_unreadable',
+        )
           ? t('auth.damagedData.noticeFooterSettings')
           : t('auth.damagedData.noticeFooter')}
       </p>

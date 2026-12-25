@@ -148,7 +148,8 @@ async fn an_unreadable_file_gives_an_empty_new_one_and_says_everything_is_lost()
 
     let salvage = replace(&path, OLD, OLD, 3).await.unwrap().unwrap();
     assert!(salvage.incomplete.contains("provider_limits"));
-    assert!(salvage.consents_lost);
+    assert!(salvage.consents_lost && salvage.unreadable);
+    assert_eq!(read_notice(path.parent().unwrap()), ["settings_unreadable"]);
     assert_eq!(std::fs::read(aside_of(&path)).unwrap(), bytes);
     let mut new = open(&path, OLD).await;
     assert_eq!(

@@ -349,7 +349,8 @@ async fn notice_kinds(account: &Account) -> Vec<crate::commands::key_rotation::D
         .collect()
 }
 
-/// The person is told what was lost, until they say they have read it.
+/// The person is told, until they say they have read it. With nothing of the
+/// settings file readable that is one sentence, not a list of losses.
 #[tokio::test]
 async fn sign_in_says_what_was_lost_until_dismissed() {
     use crate::commands::key_rotation::DamagedKind as K;
@@ -358,17 +359,9 @@ async fn sign_in_says_what_was_lost_until_dismissed() {
     break_first_page(&account.cookies());
     account.add_persona_facts_file("p-proof").await;
     account.sign_in(PASSWORD).await.unwrap();
-    let told = notice_kinds(&account).await;
-    for kind in [
-        K::SettingsFile,
-        K::ConsentsAskedAgain,
-        K::KeysLost,
-        K::LimitsLost,
-        K::FoldersLost,
-        K::CloudChatSignIns,
-    ] {
-        assert!(told.contains(&kind), "{kind:?} missing from {told:?}");
-    }
+    let mut told = notice_kinds(&account).await;
+    told.retain(|k| *k != K::CloudChatSignIns);
+    assert_eq!(told, [K::SettingsUnreadable]);
     crate::commands::key_rotation::dismiss_damaged_data_notice(
         account.app.state(),
         account.app.state(),
@@ -513,4 +506,23 @@ async fn a_damaged_persona_file_is_set_aside_when_asked() {
     let aside = set_aside_of(&personal);
     assert_eq!(aside.len(), 1);
     assert_eq!(std::fs::read(&aside[0]).unwrap(), damaged);
+}
+
+/// A file that could be read in part keeps its list.
+#[tokio::test]
+async fn a_partly_readable_keys_file_keeps_the_list_of_losses() {
+    use crate::commands::key_rotation::DamagedKind as K;
+    let account = Account::new().await;
+    account
+        .keys_sql(&[
+            "INSERT INTO provider_consent (id, provider_id, attributes_hash, consented_at, \
+             no_cap_confirmed) VALUES ('c', 'p', 'h', 'now', 1)",
+        ])
+        .await;
+    break_structure(&account).await;
+    account.sign_in(PASSWORD).await.unwrap();
+    let told = notice_kinds(&account).await;
+    assert!(told.contains(&K::SettingsFile), "{told:?}");
+    assert!(told.contains(&K::ConsentsAskedAgain), "{told:?}");
+    assert!(!told.contains(&K::SettingsUnreadable), "{told:?}");
 }

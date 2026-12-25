@@ -26,6 +26,7 @@ const SUFFIX: Record<DamagedKind, string> = {
   folders_lost: 'foldersLost',
   other_settings_lost: 'otherSettingsLost',
   main_file_restored: 'mainFileRestored',
+  settings_unreadable: 'settingsUnreadable',
 }
 
 export interface DamagedLine {

@@ -136,6 +136,9 @@ pub fn dismiss_notice(user_dir: &Path) -> std::io::Result<()> {
 impl Salvage {
     /// The codes of what the person is told.
     fn notice_codes(&self) -> Vec<&'static str> {
+        if self.unreadable {
+            return vec!["settings_unreadable"];
+        }
         let mut codes = vec!["settings_file"];
         if self.consents_lost {
             codes.push("consents");
@@ -169,6 +172,9 @@ pub struct Salvage {
     pub consents_lost: bool,
     /// The file held, or may have held, provider choices other than refusals.
     pub choices_lost: bool,
+    /// Nothing in the file could be read at all. What it held is not known, so
+    /// the person is told that and not a list of losses they may never have had.
+    pub unreadable: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -288,6 +294,7 @@ fn nothing_read() -> Salvage {
             .collect(),
         consents_lost: true,
         choices_lost: true,
+        unreadable: true,
     }
 }
 
@@ -306,7 +313,15 @@ async fn copy_rows(
     old_key: &str,
     new: &mut SqliteConnection,
 ) -> Result<Salvage, SalvageError> {
-    if open_old(aside, old_key).await?.is_none() {
+    // Its list of tables first: without that no row can be reached.
+    let listed = match open_old(aside, old_key).await? {
+        Some(mut old) => sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sqlite_master")
+            .fetch_one(&mut old)
+            .await
+            .is_ok(),
+        None => false,
+    };
+    if !listed {
         return Ok(nothing_read());
     }
     let mut salvage = Salvage {
