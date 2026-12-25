@@ -6187,6 +6187,35 @@ mod tests {
         }
     }
 
+    /// A consented model whose row is gone (a catalog rollback deletes the
+    /// rows its apply added) asks again before anything is sent.
+    #[tokio::test]
+    async fn a_consented_model_that_lost_its_row_asks_again() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+            let (key_hex, model) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            add_curated_model(
+                &pool,
+                "fixture-model-b",
+                r#"{"max_completion_tokens":64}"#,
+                "active",
+            )
+            .await;
+            grant_consent(&pool, &key_hex, true).await;
+            sqlx::query("DELETE FROM provider_models WHERE model_id = 'fixture-model-a'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let err = call_hosted(&pool, &key_hex, &model, RunAttendance::Attended)
+                .await
+                .unwrap_err();
+            assert_eq!(block_code(&err), "spend_block.reconsent_required");
+            assert_eq!(server.connections(), 0);
+        })
+        .await;
+    }
+
     /// A row written before this item holds no document: it asks, once.
     #[tokio::test]
     async fn an_old_consent_row_asks_again_and_sends_nothing() {

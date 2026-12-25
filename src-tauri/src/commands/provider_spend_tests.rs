@@ -62,7 +62,7 @@ fn consent_req(cat: &Catalog, cap: Option<CapChoice>) -> RecordConsentRequest {
         model_id: None,
         provider_id: cat.provider.id.clone(),
         action: ConsentAction::Consent,
-        attributes_hash: Some(shown_hash(&cat)),
+        attributes_hash: Some(shown_hash(cat)),
         cap,
     }
 }

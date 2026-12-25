@@ -111,7 +111,7 @@ fn a_row_with_no_document_a_changed_one_or_an_older_version_asks_once() {
     };
     for bad in [no_document, tampered, agreement(&older), junk] {
         assert_eq!(
-            consent_covers(&[bad.clone()], None, &doc),
+            consent_covers(std::slice::from_ref(&bad), None, &doc),
             asks(AskReason::NoDocument)
         );
         // An older good row does not stand in for the latest one.
@@ -151,7 +151,8 @@ fn each_provider_term_asks_when_worse_and_not_when_better() {
             p.documentation_gate["disclosures"] = json!(["Another."])
         }),
     ];
-    let better: [(&str, Change); 8] = [
+    let better: [(&str, Change); 9] = [
+        ("not for internal use", |p| p.qr_internal_eligible = false),
         ("no training", |p| p.trains_on_data_by_default = false),
         ("no retention", |p| {
             p.retains_data = false;
@@ -708,4 +709,39 @@ fn no_new_schema_file_deletes_a_model_row() {
     deleting.sort();
     // shared_026 replaced two seed rows before any user could consent to one.
     assert_eq!(deleting, ["shared_026.sql"]);
+}
+
+/// A cheap band only the agreed price had: the flat price now is dearer inside
+/// it and the same everywhere else.
+#[test]
+fn a_cheap_band_that_is_gone_is_a_higher_price() {
+    let mut cat = Cat::new();
+    let banded = r#"{"input_per_mtok":5,"output_per_mtok":5,"tiers":[
+        {"prompt_tokens_up_to":10,"input_per_mtok":5,"output_per_mtok":5},
+        {"prompt_tokens_up_to":1000,"input_per_mtok":1,"output_per_mtok":1}]}"#;
+    cat.price("fixture-model-a", Some(banded));
+    assert_eq!(
+        after(&cat, |c| c.price(
+            "fixture-model-a",
+            Some(r#"{"input_per_mtok":5,"output_per_mtok":5}"#)
+        )),
+        asks(AskReason::PriceHigher)
+    );
+}
+
+#[test]
+fn a_new_model_needs_to_match_only_one_of_the_agreed_models() {
+    let mut cat = Cat::new();
+    cat.add("fixture-model-b", Some(PAID));
+    cat.models[1].trains_on_data_override = Some(true);
+    let rows = [
+        agreement(&cat.doc("fixture-model-a")),
+        agreement(&cat.doc("fixture-model-b")),
+    ];
+    cat.add("fixture-model-c", Some(PAID));
+    cat.models[2].trains_on_data_override = Some(true);
+    assert_eq!(
+        consent_covers(&rows, None, &cat.doc("fixture-model-c")),
+        Verdict::Covered
+    );
 }

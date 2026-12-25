@@ -228,14 +228,14 @@ impl PriceTerms {
     }
 
     /// Whether any prompt size costs more here than at `agreed`, on input or
-    /// output. The rates change only at a tier boundary, so each boundary, the
-    /// size after it and the two ends cover every size.
+    /// output. A rate band starts at 0 or right after a tier's bound, in either
+    /// price, so those sizes cover every band of both.
     pub fn higher_than(&self, agreed: &PriceTerms) -> bool {
         let (now, then) = (self.as_price(), agreed.as_price());
-        let mut sizes = vec![0, 1, u64::MAX];
+        let mut sizes = vec![0];
         for t in self.tiers.iter().chain(&agreed.tiers) {
             for bound in [t.up_to, t.over].into_iter().flatten() {
-                sizes.extend([bound, bound.saturating_add(1)]);
+                sizes.push(bound.saturating_add(1));
             }
         }
         sizes.into_iter().any(|n| {
