@@ -428,14 +428,13 @@ mod tests {
         .await;
     }
 
-    /// The known limitation of keeping the selection on the preference row:
-    /// the narrower row holds a COPY of the preference. When the account-level
-    /// choice later moves to another provider, the copy still says Preferred,
-    /// two providers resolve as Preferred at that Persona, and the resolver
-    /// returns NotConfigured. It fails closed (the step asks), and other
-    /// Personas follow the new choice.
+    /// The narrower row holds a COPY of the preference. Before items.id=756 C2,
+    /// when the account-level choice later moved to another provider, the copy
+    /// still said Preferred, two providers resolved as Preferred at that Persona
+    /// and the resolver returned NotConfigured. Now the account choice demotes
+    /// the copy (D1 (b)): the newest account choice wins at that Persona too.
     #[tokio::test]
-    async fn a_stale_copy_makes_two_preferred_providers_resolve_to_not_configured() {
+    async fn a_copy_follows_a_later_account_choice() {
         use crate::persistence::user_provider_preference_store::{
             set_model_selection, SelectionScope,
         };
@@ -459,7 +458,7 @@ mod tests {
             set_account_preference(&first, UserPreference::Allowed).await;
             set_account_preference(&second, UserPreference::Preferred).await;
 
-            // At the Persona that holds the stale copy both are Preferred.
+            // At the Persona that holds the copy only the new choice is Preferred.
             let preferred =
                 crate::persistence::user_provider_preference_store::preferred_providers(
                     &mut open_keys().await,
@@ -470,11 +469,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(preferred, vec![first.clone(), second.clone()]);
+            assert_eq!(preferred, vec![second.clone()]);
             assert_eq!(
                 resolve(&pool, ExternalAccess::Unrestricted).await,
-                ExternalProviderResolution::NotConfigured,
-                "two Preferred providers fail closed and never pick one"
+                ExternalProviderResolution::Selected(second.clone()),
+                "the copy no longer makes two Preferred"
             );
 
             // Every other Persona follows the new account-level choice.

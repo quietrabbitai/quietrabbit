@@ -197,6 +197,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_012.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 13,
+        sql: include_str!("../../schema/keys_013.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -4737,8 +4742,9 @@ mod tests {
         // and model speed). items.id=637: keys_009.sql added a ninth (confirmed
         // recovery phrases). items.id=1038: keys_010.sql added a tenth (sharing
         // identity, checked codes, share keys). items.id=731: keys_011.sql an
-        // eleventh (consent per model). items.id=756: keys_012.sql a twelfth.
-        assert_eq!(result.expect("migration must apply cleanly"), 12);
+        // eleventh (consent per model). items.id=756: keys_012.sql a twelfth and
+        // keys_013.sql a thirteenth.
+        assert_eq!(result.expect("migration must apply cleanly"), 13);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -8110,8 +8116,43 @@ mod tests {
         conn.close().await.unwrap();
     }
 
-    /// items.id=756: keys_012 come straight after keys_011. A file at 11, the
-    /// version of next, reaches 12 and records every listed version once.
+    /// keys_013 adds copied_from_scope to the existing rows as NULL (a copy made
+    /// before it cannot be told from a choice) and checks its values.
+    #[tokio::test]
+    async fn keys_013_adds_the_copy_mark_as_null_and_checks_it() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = keys_v9_with_double_preferred(&tmp.path().join("integration_keys.db")).await;
+        run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+            .await
+            .unwrap();
+        let marked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_provider_preference WHERE copied_from_scope IS NOT NULL",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(marked, 0);
+        for ok in ["account", "persona"] {
+            sqlx::query(
+                "UPDATE user_provider_preference SET copied_from_scope = ? WHERE id = 'f-only'",
+            )
+            .bind(ok)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        assert!(sqlx::query(
+            "UPDATE user_provider_preference SET copied_from_scope = 'focus' WHERE id = 'f-only'"
+        )
+        .execute(&mut conn)
+        .await
+        .is_err());
+        conn.close().await.unwrap();
+    }
+
+    /// items.id=756: keys_012 and keys_013 come straight after keys_011. A file at 11, the
+    /// version of next, reaches 13 and records every listed version once.
     #[tokio::test]
     async fn the_keys_versions_after_11_follow_on() {
         use sqlx::Connection;
@@ -8119,7 +8160,7 @@ mod tests {
             .iter()
             .map(|s| s.version)
             .collect();
-        assert_eq!(listed, (1..=12).collect::<Vec<u32>>());
+        assert_eq!(listed, (1..=13).collect::<Vec<u32>>());
         let tmp = tempfile::tempdir().unwrap();
         let mut conn = keys_v9_with_double_preferred(&tmp.path().join("integration_keys.db")).await;
         run_migrations_with_steps(
@@ -8134,13 +8175,13 @@ mod tests {
         let applied = run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
             .await
             .unwrap();
-        assert_eq!(applied, 1);
+        assert_eq!(applied, 2);
         let recorded: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM schema_version ORDER BY version")
                 .fetch_all(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(recorded, (1..=12).collect::<Vec<i64>>());
+        assert_eq!(recorded, (1..=13).collect::<Vec<i64>>());
         conn.close().await.unwrap();
     }
 

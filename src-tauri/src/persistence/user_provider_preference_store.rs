@@ -498,6 +498,35 @@ async fn demote_other_preferred_at_scope(
     Ok(done.rows_affected())
 }
 
+/// items.id=756 C2 (D1 (b)): a new account-wide Preferred also demotes, at every
+/// narrower scope, another provider's Preferred row that set_model_selection
+/// COPIED (copied_from_scope set; keys_013.sql), so the newest account choice
+/// wins over copies of an older one. A row the user's own choice wrote
+/// (copied_from_scope NULL) is never touched here. Both kinds of copy are
+/// demoted, 'persona' as well as 'account' (built on recommendation: in Release 1
+/// no screen writes a Persona preference, so a Persona row a Focus copied was
+/// itself a copy of the account choice; a Persona preference screen decides
+/// this again, see the RETURN of handoff 25 task 166).
+async fn demote_other_copied_preferred(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    provider_id: &str,
+) -> Result<u64, UserProviderPreferenceStoreError> {
+    let done = sqlx::query(
+        "UPDATE user_provider_preference SET user_preference = 'allowed'
+         WHERE user_id = ?
+           AND provider_id <> ?
+           AND user_preference = 'preferred'
+           AND copied_from_scope IS NOT NULL
+           AND (persona_id IS NOT NULL OR focus_id IS NOT NULL)",
+    )
+    .bind(user_id)
+    .bind(provider_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 async fn upsert_preference_in_savepoint(
     conn: &mut SqliteConnection,
     new: NewUserProviderPreference<'_>,
@@ -511,6 +540,9 @@ async fn upsert_preference_in_savepoint(
             new.provider_id,
         )
         .await?;
+        if new.persona_id.is_none() && new.focus_id.is_none() {
+            demote_other_copied_preferred(&mut *conn, new.user_id, new.provider_id).await?;
+        }
     }
     let existing = get_preference_at_scope(
         &mut *conn,
@@ -527,6 +559,7 @@ async fn upsert_preference_in_savepoint(
             "UPDATE user_provider_preference
              SET login_available = ?, user_preference = ?, local_model_version = ?,
                  subscription_status = ?, plan_key = ?, model_id = ?,
+                 copied_from_scope = NULL,
                  enabled_at = CASE WHEN ? = 'declined' THEN enabled_at ELSE ? END,
                  declined_at = CASE WHEN ? = 'declined' THEN ? ELSE declined_at END
              WHERE id = ?",
@@ -623,12 +656,15 @@ async fn upsert_preference_in_savepoint(
 // narrowest row whole), so set_model_selection() never invents a preference:
 // a new narrower row copies `user_preference` and `login_available` from what
 // the scope resolves to now, or is `allowed` when the provider has no row at
-// all (never Preferred, so it cannot make a provider the choice by itself).
-// KNOWN LIMITATION, pinned by a test in conductor::provider_selection: the
-// copy goes stale if the account-level provider is later changed. Two
-// Preferred providers then resolve at that scope and the provider resolver
-// returns NotConfigured. That fails closed (the step stops and asks); it
-// never routes to a provider the user did not choose.
+// all (never Preferred, so it cannot make a provider the choice by itself), or
+// when another provider already resolves Preferred there (items.id=756).
+// items.id=756 C2 (D1 (b)): the copy is marked (copied_from_scope), it copies
+// Preferred only when no other provider already resolves Preferred at that
+// scope, and a later account-wide Preferred of another provider demotes it, so
+// the copy no longer goes stale (pinned in conductor::provider_selection). A
+// copy made before keys_013 carries no mark and can still go stale: two
+// Preferred then resolve at that scope and the resolver returns NotConfigured,
+// which fails closed (the step stops and asks).
 
 /// Where a model selection is stored.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
@@ -756,11 +792,65 @@ pub async fn set_model_selection(
         return Ok(());
     };
 
-    // Nothing at this scope yet: copy what it resolves to today.
-    let resolve_persona = persona_id.or(persona_context);
+    // Nothing at this scope yet: copy what it resolves to today, in one
+    // savepoint with its copy mark.
+    sqlx::query("SAVEPOINT set_model_selection")
+        .execute(&mut *conn)
+        .await?;
+    let copied = copy_for_selection(
+        &mut *conn,
+        user_id,
+        persona_id,
+        focus_id,
+        persona_id.or(persona_context),
+        provider_id,
+        model_id,
+    )
+    .await;
+    match copied {
+        Ok(()) => match sqlx::query("RELEASE set_model_selection")
+            .execute(&mut *conn)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                crate::persistence::savepoint::rollback_to_and_release(
+                    &mut *conn,
+                    "set_model_selection",
+                )
+                .await;
+                Err(e.into())
+            }
+        },
+        Err(e) => {
+            crate::persistence::savepoint::rollback_to_and_release(
+                &mut *conn,
+                "set_model_selection",
+            )
+            .await;
+            Err(e)
+        }
+    }
+}
+
+/// The new narrower row of set_model_selection. It copies what the scope
+/// resolves to, with two items.id=756 rules (D1 (b)): Preferred is copied only
+/// when no OTHER provider already resolves Preferred at that scope (otherwise
+/// the copy is Allowed, so storing a model never makes two Preferred), and the
+/// row is marked with the scope it was copied from (copied_from_scope), so a
+/// later account-wide choice of another provider demotes it.
+async fn copy_for_selection(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    persona_id: Option<&str>,
+    focus_id: Option<&str>,
+    resolve_persona: Option<&str>,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<(), UserProviderPreferenceStoreError> {
     let inherited =
         resolve_preference(&mut *conn, user_id, resolve_persona, focus_id, provider_id).await?;
-    let (login_available, user_preference, subscription_status, plan_key) = match &inherited {
+    let (login_available, mut user_preference, subscription_status, plan_key) = match &inherited {
         Some(p) => (
             p.login_available,
             p.user_preference,
@@ -769,7 +859,19 @@ pub async fn set_model_selection(
         ),
         None => (false, UserPreference::Allowed, None, None),
     };
-    upsert_preference(
+    if user_preference == UserPreference::Preferred
+        && another_provider_resolves_preferred(
+            &mut *conn,
+            user_id,
+            resolve_persona,
+            focus_id,
+            provider_id,
+        )
+        .await?
+    {
+        user_preference = UserPreference::Allowed;
+    }
+    let row = upsert_preference(
         &mut *conn,
         NewUserProviderPreference {
             user_id,
@@ -785,7 +887,43 @@ pub async fn set_model_selection(
         },
     )
     .await?;
+    let source = inherited.as_ref().map(|p| {
+        if p.persona_id.is_none() && p.focus_id.is_none() {
+            "account"
+        } else {
+            "persona"
+        }
+    });
+    sqlx::query("UPDATE user_provider_preference SET copied_from_scope = ? WHERE id = ?")
+        .bind(source)
+        .bind(&row.id)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
+}
+
+/// Whether a provider other than `provider_id` resolves Preferred at this scope.
+/// The candidates are every provider this user has a row for.
+async fn another_provider_resolves_preferred(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    persona_id: Option<&str>,
+    focus_id: Option<&str>,
+    provider_id: &str,
+) -> Result<bool, UserProviderPreferenceStoreError> {
+    let others: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT provider_id FROM user_provider_preference
+         WHERE user_id = ? AND provider_id <> ?",
+    )
+    .bind(user_id)
+    .bind(provider_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(
+        !preferred_providers(&mut *conn, user_id, persona_id, focus_id, &others)
+            .await?
+            .is_empty(),
+    )
 }
 
 /// Record a live install/verification check (Ollama digest/tag, timestamp)
@@ -1577,5 +1715,186 @@ mod tests {
         // The connection is outside any transaction afterwards.
         sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
         sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    }
+
+    // -- items.id=756 C2: copies made by a model selection ---------------------
+
+    async fn copied_from(
+        conn: &mut SqliteConnection,
+        persona: Option<&str>,
+        focus: Option<&str>,
+        provider: &str,
+    ) -> Option<String> {
+        let id = pref_of(conn, persona, focus, provider).await.unwrap().id;
+        sqlx::query_scalar("SELECT copied_from_scope FROM user_provider_preference WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_marked_and_a_later_account_choice_demotes_it() {
+        let mut conn = setup_conn().await;
+        write(&mut conn, None, None, "prov-a", UserPreference::Preferred).await;
+        let persona = SelectionScope::Persona {
+            persona_id: "p1".into(),
+        };
+        let focus = SelectionScope::Focus {
+            focus_id: "f1".into(),
+        };
+        set_model_selection(&mut conn, "u1", &persona, None, "prov-a", Some("m-p"))
+            .await
+            .unwrap();
+        set_model_selection(&mut conn, "u1", &focus, Some("p1"), "prov-a", Some("m-f"))
+            .await
+            .unwrap();
+        assert_eq!(
+            copied_from(&mut conn, Some("p1"), None, "prov-a")
+                .await
+                .as_deref(),
+            Some("account")
+        );
+        assert_eq!(
+            copied_from(&mut conn, None, Some("f1"), "prov-a")
+                .await
+                .as_deref(),
+            Some("persona")
+        );
+        for (p, f) in [(Some("p1"), None), (None, Some("f1"))] {
+            assert_eq!(
+                pref_of(&mut conn, p, f, "prov-a")
+                    .await
+                    .unwrap()
+                    .user_preference,
+                UserPreference::Preferred
+            );
+        }
+
+        // The account choice moves to prov-b: the copies of prov-a are demoted,
+        // their models kept, and prov-b is the one Preferred everywhere.
+        write(&mut conn, None, None, "prov-b", UserPreference::Preferred).await;
+        let candidates = vec!["prov-a".to_owned(), "prov-b".to_owned()];
+        for (p, f, model) in [(Some("p1"), None, "m-p"), (None, Some("f1"), "m-f")] {
+            let row = pref_of(&mut conn, p, f, "prov-a").await.unwrap();
+            assert_eq!(row.user_preference, UserPreference::Allowed, "{p:?} {f:?}");
+            assert_eq!(row.model_id.as_deref(), Some(model));
+            assert_eq!(
+                find_preferred_provider(&mut conn, "u1", Some("p1"), f, &candidates)
+                    .await
+                    .unwrap(),
+                Some("prov-b".to_owned())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_the_user_chose_is_never_demoted_by_an_account_choice() {
+        let mut conn = setup_conn().await;
+        write(&mut conn, None, None, "prov-a", UserPreference::Preferred).await;
+        let persona = SelectionScope::Persona {
+            persona_id: "p1".into(),
+        };
+        set_model_selection(&mut conn, "u1", &persona, None, "prov-a", Some("m"))
+            .await
+            .unwrap();
+        // An explicit write at that scope makes it the user's choice.
+        write(
+            &mut conn,
+            Some("p1"),
+            None,
+            "prov-a",
+            UserPreference::Preferred,
+        )
+        .await;
+        assert_eq!(
+            copied_from(&mut conn, Some("p1"), None, "prov-a").await,
+            None
+        );
+        write(&mut conn, None, None, "prov-b", UserPreference::Preferred).await;
+        assert_eq!(
+            pref_of(&mut conn, Some("p1"), None, "prov-a")
+                .await
+                .unwrap()
+                .user_preference,
+            UserPreference::Preferred
+        );
+        // A Persona-scope Preferred demotes no copy anywhere.
+        write(
+            &mut conn,
+            Some("p2"),
+            None,
+            "prov-c",
+            UserPreference::Preferred,
+        )
+        .await;
+        assert_eq!(
+            pref_of(&mut conn, None, None, "prov-b")
+                .await
+                .unwrap()
+                .user_preference,
+            UserPreference::Preferred
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_preferred_only_when_no_other_provider_is_preferred_there() {
+        let mut conn = setup_conn().await;
+        write(&mut conn, None, None, "prov-a", UserPreference::Preferred).await;
+        // The user's own choice at p1 is prov-b.
+        write(
+            &mut conn,
+            Some("p1"),
+            None,
+            "prov-b",
+            UserPreference::Preferred,
+        )
+        .await;
+        let persona = SelectionScope::Persona {
+            persona_id: "p1".into(),
+        };
+        set_model_selection(&mut conn, "u1", &persona, None, "prov-a", Some("m"))
+            .await
+            .unwrap();
+        assert_eq!(
+            pref_of(&mut conn, Some("p1"), None, "prov-a")
+                .await
+                .unwrap()
+                .user_preference,
+            UserPreference::Allowed,
+            "storing a model never makes two Preferred at a scope"
+        );
+        let candidates = vec!["prov-a".to_owned(), "prov-b".to_owned()];
+        assert_eq!(
+            find_preferred_provider(&mut conn, "u1", Some("p1"), None, &candidates)
+                .await
+                .unwrap(),
+            Some("prov-b".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_writes_neither_the_row_nor_its_mark() {
+        let mut conn = setup_conn().await;
+        write(&mut conn, None, None, "prov-a", UserPreference::Preferred).await;
+        sqlx::query(
+            "CREATE TEMP TRIGGER fail_mark BEFORE UPDATE OF copied_from_scope ON user_provider_preference
+             WHEN NEW.copied_from_scope IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'simulated'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let persona = SelectionScope::Persona {
+            persona_id: "p1".into(),
+        };
+        assert!(
+            set_model_selection(&mut conn, "u1", &persona, None, "prov-a", Some("m"))
+                .await
+                .is_err()
+        );
+        assert!(pref_of(&mut conn, Some("p1"), None, "prov-a")
+            .await
+            .is_none());
     }
 }
