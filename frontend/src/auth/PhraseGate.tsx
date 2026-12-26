@@ -23,6 +23,7 @@ import {
   afterWrongWords,
   countsAsFailedCheck,
   gateView,
+  newPhraseIntro,
   NO_PENDING_PHRASE,
   offersSkipAfterFailedChecks,
   WRONG_WORDS,
@@ -64,6 +65,7 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
   const [failedChecks, setFailedChecks] = useState(0)
   // The backend has said, at least once, that there is no confirmed phrase.
   const knownUnconfirmed = useRef(false)
+  const [intro, setIntro] = useState<'never' | 'settingsDamaged'>('never')
 
   const fail = useCallback((error: string) => {
     if (countsAsFailedCheck(error)) setFailedChecks((n) => n + 1)
@@ -91,6 +93,7 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
         }
         const next = gateView(result.data)
         if (next !== 'open') knownUnconfirmed.current = true
+        setIntro(newPhraseIntro(result.data))
         setView(next)
       })
     return () => {
@@ -190,7 +193,11 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
       <div className="phrase-gate">
         <h2 className="phrase-gate__heading">{t('auth.phraseGate.newHeading')}</h2>
         <NewRecoveryPhraseFlow
-          intro={t('auth.phraseGate.newIntro')}
+          intro={
+            intro === 'settingsDamaged'
+              ? t('auth.phraseGate.newIntroSettingsDamaged')
+              : t('auth.phraseGate.newIntro')
+          }
           cancelLabel={t('auth.phraseGate.signOut')}
           onClose={() => onSignOut()}
           onBusyChange={setBusy}

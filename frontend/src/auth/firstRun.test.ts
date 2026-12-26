@@ -13,6 +13,7 @@ import {
   countsAsFailedCheck,
   createErrorSuffix,
   gateView,
+  newPhraseIntro,
   isRefusal,
   isStuckPrompt,
   offersSkipAfterFailedChecks,
@@ -31,10 +32,13 @@ const en = JSON.parse(read('..', 'i18n', 'en.json')) as {
 }
 
 // -- the gate --------------------------------------------------------------
-assert.equal(gateView({ confirmed: true, first_phrase_available: false }), 'open')
-assert.equal(gateView({ confirmed: true, first_phrase_available: true }), 'open')
-assert.equal(gateView({ confirmed: false, first_phrase_available: true }), 'firstPhrase')
-assert.equal(gateView({ confirmed: false, first_phrase_available: false }), 'newPhrase')
+assert.equal(gateView({ confirmed: true, first_phrase_available: false, confirmation_lost: false }), 'open')
+assert.equal(gateView({ confirmed: true, first_phrase_available: true, confirmation_lost: false }), 'open')
+assert.equal(gateView({ confirmed: false, first_phrase_available: true, confirmation_lost: false }), 'firstPhrase')
+assert.equal(gateView({ confirmed: false, first_phrase_available: false, confirmation_lost: false }), 'newPhrase')
+// items.id=1083: a record lost with a damaged file is not "you never confirmed".
+assert.equal(newPhraseIntro({ confirmed: false, first_phrase_available: false, confirmation_lost: false }), 'never')
+assert.equal(newPhraseIntro({ confirmed: false, first_phrase_available: false, confirmation_lost: true }), 'settingsDamaged')
 
 // -- wrong words: the words come back, nothing else happens ----------------
 let tries = 0

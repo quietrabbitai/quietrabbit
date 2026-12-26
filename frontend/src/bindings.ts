@@ -3506,6 +3506,11 @@ export type RecoveryPhraseStatus = {
 	 *  can be shown. False and unconfirmed: a new phrase has to be made.
 	 */
 	first_phrase_available: boolean,
+	/**
+	 *  Unconfirmed because a damaged settings file lost the record, not
+	 *  because the person never confirmed (items.id=1083).
+	 */
+	confirmation_lost: boolean,
 };
 
 export type ReenterStepRequest = {

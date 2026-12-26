@@ -18,6 +18,12 @@ export function gateView(status: RecoveryPhraseStatus): GateView {
   return status.first_phrase_available ? 'firstPhrase' : 'newPhrase'
 }
 
+/** What the forced new-phrase screen says first. `settingsDamaged`: the record
+ *  went with a damaged file, so "you haven't confirmed" may be untrue. */
+export function newPhraseIntro(status: RecoveryPhraseStatus): 'never' | 'settingsDamaged' {
+  return status.confirmation_lost ? 'settingsDamaged' : 'never'
+}
+
 /** Wrong word checks before the words are shown again. Nothing is locked. */
 export const TRIES_BEFORE_SHOWING_AGAIN = 3
 

@@ -84,6 +84,9 @@ pub struct RecoveryPhraseStatus {
     /// The first phrase of a just-created account is still in memory, so it
     /// can be shown. False and unconfirmed: a new phrase has to be made.
     pub first_phrase_available: bool,
+    /// Unconfirmed because a damaged settings file lost the record, not
+    /// because the person never confirmed (items.id=1083).
+    pub confirmation_lost: bool,
 }
 
 /// `confirm_first_recovery_phrase`: the words were not the ones asked for. It
@@ -1729,6 +1732,7 @@ pub async fn get_recovery_phrase_status(
     Ok(RecoveryPhraseStatus {
         confirmed,
         first_phrase_available,
+        confirmation_lost: !confirmed && crate::auth::keys_salvage::confirmation_was_lost(&user_id),
     })
 }
 
