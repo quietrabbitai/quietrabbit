@@ -71,6 +71,8 @@ Kind::may_be_denied, and import_sensitivity (J8).
 - TIME (release-level, 2026-12-26): scan 3 ms at 128 KiB, 20 ms at 1 MB (letters). A review of 128 KiB
   without the filter: 2 ms with no hit, 60 ms with 20, 0.6 s with 200 (database lookups per span). Over
   128 KiB the Privacy Filter path still refuses.
+  Round two (2026-12-26, optimized test build): scan 4 ms at 128 KiB, 19 to 27 ms at 1 MB (letters), 0.43 s
+  hostile at 1 MB; reviews as above, also with one value 200 times.
 - outgoing_review_tests.rs pins every gate3 caller and every Privacy Filter call. A new one goes there.
 - NOT CHECKED: API Chat history replayed from earlier turns, and replies; a turn's own review is the only one.
 

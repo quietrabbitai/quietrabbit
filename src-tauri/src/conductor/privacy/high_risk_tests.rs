@@ -1074,3 +1074,14 @@ fn many_repeated_details_are_found_quickly() {
         assert!(took.as_secs() < 30, "{name}: {took:?}");
     }
 }
+
+#[test]
+fn a_place_the_scan_judged_gets_no_second_detail() {
+    for text in [
+        "My PIN is 4821 and the CVV is 4821.",
+        "My PIN is 4111. Card 4111 1111 1111 1111.",
+    ] {
+        let hits = locate_all(text);
+        assert_eq!(hits.len(), 2, "{text:?}: {hits:?}");
+    }
+}
