@@ -190,7 +190,7 @@ where
         rewrites.push(
             reworded
                 .map(|r| r.trim().to_owned())
-                .filter(|r| removal.said.iter().all(|s| accept_rewrite(&sentence, r, s))),
+                .filter(|r| accept_rewrite(&sentence, r, &removal.said)),
         );
     }
     let content = steps.apply(&draft.content, &rewrites);

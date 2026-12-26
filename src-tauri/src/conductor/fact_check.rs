@@ -830,6 +830,142 @@ pub fn missing(draft: &str, given: &[&str]) -> Vec<String> {
     out
 }
 
+const ORDINALS: [&str; 20] = [
+    "",
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+    "tenth",
+    "eleventh",
+    "twelfth",
+    "thirteenth",
+    "fourteenth",
+    "fifteenth",
+    "sixteenth",
+    "seventeenth",
+    "eighteenth",
+    "nineteenth",
+];
+
+/// The pieces of a text for comparing one piece of a value at a time: words lower
+/// case, letters and digits apart, numbers in digits however they were written,
+/// months and weekdays as one token each.
+pub(crate) fn tokens(text: &str) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let digit = c.is_ascii_digit();
+        // "1,200" is one number.
+        if c == ','
+            && word.ends_with(|c: char| c.is_ascii_digit())
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+        {
+            continue;
+        }
+        let same = word
+            .chars()
+            .last()
+            .is_some_and(|l| l.is_ascii_digit() == digit);
+        if !c.is_alphanumeric() || !same {
+            if !word.is_empty() {
+                raw.push(std::mem::take(&mut word));
+            }
+        }
+        if c.is_alphanumeric() {
+            word.push(c);
+        }
+    }
+    raw.push(word);
+
+    let mut out: Vec<String> = Vec::new();
+    for w in raw.iter().filter(|w| !w.is_empty()) {
+        let low = w.to_lowercase();
+        let spelled =
+            ONES.iter()
+                .position(|o| *o == low)
+                .or_else(|| ORDINALS.iter().position(|o| *o == low))
+                .or_else(|| {
+                    TENS.iter().position(|t| *t == low).map(|i| i * 10 + 20).or(
+                        match low.as_str() {
+                            "twentieth" => Some(20),
+                            "thirtieth" => Some(30),
+                            _ => None,
+                        },
+                    )
+                });
+        let token = if let Some(n) = spelled {
+            n.to_string()
+        } else if low.bytes().all(|b| b.is_ascii_digit()) {
+            match low.trim_start_matches('0') {
+                "" => "0".to_owned(),
+                n => n.to_owned(),
+            }
+        } else if let Some(i) = WEEKDAYS
+            .iter()
+            .position(|d| low.trim_end_matches('s') == *d)
+        {
+            format!("day:{i}")
+        // "you may" is not the month.
+        } else if w == "May"
+            || MONTHS
+                .iter()
+                .any(|m| low != "may" && (low == *m || low == m[..3] || low == "sept"))
+        {
+            format!("month:{}", month_number(&low))
+        } else if low == "noon" || low == "midday" || low == "midnight" {
+            "12".to_owned()
+        } else {
+            low
+        };
+        out.push(token);
+    }
+    out
+}
+
+/// The pieces of a value that say something of it on their own: none of them may
+/// be left when the value is taken out.
+pub(crate) fn parts(said: &str) -> Vec<String> {
+    const PLAIN: &[&str] = &[
+        "0", "st", "nd", "rd", "th", "am", "pm", "a", "p", "m", "o", "clock", "an", "the", "of",
+        "and", "at", "on", "in", "to", "mr", "mrs", "ms", "mx", "dr", "prof", "pound", "pounds",
+        "euro", "euros", "dollar", "dollars", "gbp", "eur", "usd", "street", "road", "avenue",
+        "ave", "lane", "drive", "close", "way", "court", "place", "crescent",
+    ];
+    let mut out: Vec<String> = tokens(said)
+        .into_iter()
+        .filter(|t| !PLAIN.contains(&t.as_str()) && unit(t).is_empty() && !filler(t))
+        .collect();
+    // What the words do not spell: the month of 15/04, the 3 of 15:00.
+    for fact in scan(said).out {
+        match fact.value {
+            Value::Date(days) => {
+                for (day, month, _) in days {
+                    out.push(day.to_string());
+                    out.push(format!("month:{month}"));
+                }
+            }
+            Value::Time(readings) => {
+                for minutes in readings {
+                    let hour = minutes / 60;
+                    out.push(hour.to_string());
+                    out.push(((hour + 11) % 12 + 1).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 #[path = "fact_check_tests.rs"]
 mod tests;
