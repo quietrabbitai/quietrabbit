@@ -816,6 +816,7 @@ pub async fn rename_device(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 #[specta::specta]
 pub async fn set_device_fact(
