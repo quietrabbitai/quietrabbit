@@ -4,6 +4,7 @@
 // component for both (items.id=501 slice 3 removed the gate3Track flag, the
 // only behavioral difference, along with the per-reply review it fed).
 
+import { isDamagedFileText, thrownText } from '../lib/commandError'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { SearchCard } from '../webSearch/SearchCard'
 import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
@@ -1395,7 +1396,7 @@ export function ChatPane({
             undo(result.error)
           }
         })
-        .catch((e: unknown) => undo(e instanceof Error ? e.message : String(e)))
+        .catch((e: unknown) => undo(thrownText(e)))
         .finally(() => setRunStopBusy(false))
     },
     [personaId, messages, runMoves, followRun],
@@ -1445,7 +1446,7 @@ export function ChatPane({
       .then((result) => {
         if (result.status !== 'ok') undo(result.error)
       })
-      .catch((e: unknown) => undo(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) => undo(thrownText(e)))
   }
 
   // Cancel of the row: cancel_run really stops the run (items.id=816). The run
@@ -1462,7 +1463,7 @@ export function ChatPane({
       })
       .catch((e: unknown) => {
         setCancellingRunId(null)
-        setRetryCancelError({ runId, message: String(e) })
+        setRetryCancelError({ runId, message: thrownText(e) })
       })
   }
 
@@ -1499,7 +1500,9 @@ export function ChatPane({
           className="chat-pane__transcript"
           ref={transcriptRef}
         >
-          {loadError && (
+          {/* items.id=1083: the banner above names a damaged file. */}
+          {isDamagedFileText(loadError) && <p>{t('screenErrors.hiddenWhileDamaged')}</p>}
+          {loadError && !isDamagedFileText(loadError) && (
             <p role="alert">
               {t('navShell.chat.loadError', { message: sharedErrorText(t, loadError) })}
             </p>

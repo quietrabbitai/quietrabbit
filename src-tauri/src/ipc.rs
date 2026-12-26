@@ -36,6 +36,18 @@ use crate::commands;
 /// existed yet -- see items.id=3.
 pub const BINDINGS_PATH: &str = "../frontend/src/bindings.ts";
 
+/// Every command's error passes through the frontend's commandError, so that no
+/// raw database or file-system text reaches a screen (items.id=1083).
+const TYPED_ERROR: &str = r#"import { commandError } from "./lib/commandError.ts";
+async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {
+    try {
+        return { status: "ok", data: await result };
+    } catch (e) {
+        if (e instanceof Error) throw e;
+        return { status: "error", error: commandError(e) as any };
+    }
+}"#;
+
 /// The full IPC command surface, typed for TypeScript export.
 ///
 /// Every command listed here must carry BOTH #[tauri::command] and
@@ -50,7 +62,12 @@ pub const BINDINGS_PATH: &str = "../frontend/src/bindings.ts";
 /// were removed as dead (zero live callers), so the split no longer has
 /// anything to gate; back to one function.
 pub fn specta_builder() -> Builder<tauri::Wry> {
+    command_builder().typed_error_impl(TYPED_ERROR)
+}
+
+fn command_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
+        commands::screen_errors::note_hidden_error,
         // Group 1 -- Focus execution
         commands::execution::submit_focus_run,
         commands::execution::get_run_output,
@@ -376,5 +393,13 @@ mod tests {
         specta_builder()
             .export(specta_typescript::Typescript::default(), BINDINGS_PATH)
             .expect("failed to export TypeScript bindings");
+        // With our own typedError the exporter adds a type assertion that the
+        // frontend's unused-name check refuses (items.id=1083).
+        let bindings = std::fs::read_to_string(BINDINGS_PATH).unwrap();
+        let kept: String = bindings
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("const _assertTypedErrorFollowsContract"))
+            .collect();
+        std::fs::write(BINDINGS_PATH, kept).unwrap();
     }
 }

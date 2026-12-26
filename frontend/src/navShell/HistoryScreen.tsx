@@ -30,6 +30,7 @@
 // -- Jason, 2026-09-24: consistent with every other view here using the
 // local filter, not the app-wide one.
 
+import { isDamagedFileText } from '../lib/commandError'
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -336,7 +337,10 @@ function ChatHistoryAction({
         onQueryChange={setQuery}
         onOpen={onResumeChat}
       />
-      {error && (
+      {isDamagedFileText(error) && (
+        <p className="history-screen__empty">{t('screenErrors.hiddenWhileDamaged')}</p>
+      )}
+      {error && !isDamagedFileText(error) && (
         <p role="alert">{t('navShell.chatHistoryList.loadError', { message: sharedErrorText(t, error) })}</p>
       )}
       {!searching && chats.length === 0 && !error && (

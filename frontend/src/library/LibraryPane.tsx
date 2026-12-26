@@ -26,6 +26,7 @@
 // conversation -- that reasoning is unchanged, it's just enforced one
 // level up now.)
 
+import { isDamagedFileText, thrownText } from '../lib/commandError'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
@@ -484,7 +485,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
               })
             })
         })
-        .catch((err: unknown) => report('error', err instanceof Error ? err.message : String(err)))
+        .catch((err: unknown) => report('error', thrownText(err)))
     },
     [selectedOutputId, personaId, outputs, t, importRead, listReads],
   )
@@ -503,7 +504,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         if (read.stale) return
         setAction('import')
         setImportStatus('error')
-        setImportError(err instanceof Error ? err.message : String(err))
+        setImportError(thrownText(err))
       })
   }, [selectedOutputId, runImport, importRead])
 
@@ -615,7 +616,8 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           </button>
         )}
       </div>
-      {listError && (
+      {isDamagedFileText(listError) && <p>{t('screenErrors.hiddenWhileDamaged')}</p>}
+      {listError && !isDamagedFileText(listError) && (
         <p role="alert">{t('navShell.libraryPane.listLoadError', { message: sharedErrorText(t, listError) })}</p>
       )}
       {outputs.length === 0 && !listError && (

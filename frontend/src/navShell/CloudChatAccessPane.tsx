@@ -36,6 +36,7 @@
 // Chat bar is always clickable and enters Cloud Chat directly; the only
 // Privacy Guardian review in chat is the copy-time one, owned by ChatPane.
 
+import { thrownText } from '../lib/commandError'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -337,7 +338,7 @@ export function CloudChatAccessPane({
     fetchActiveProviders()
       .then(setProviders)
       .catch((e: unknown) =>
-        setProviderError(e instanceof Error ? e.message : String(e)),
+        setProviderError(thrownText(e)),
       )
   }, [])
 

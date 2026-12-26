@@ -1341,5 +1341,10 @@
   "errors": {
     "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
     "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it."
+  },
+  "screenErrors": {
+    "fileDamaged": "This file is damaged and can't be opened.",
+    "somethingWentWrong": "Something went wrong on this computer. Try again.",
+    "hiddenWhileDamaged": "Nothing can be shown here while this file is damaged."
   }
 }
