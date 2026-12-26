@@ -206,7 +206,7 @@ impl SearchLog for DbSearchLog<'_> {
         Box::pin(async move {
             // Here, at the one writer, so no caller can forget it.
             let kept = match query {
-                Some(q) => Some(record_text(q, high_risk::locate).ok_or_else(|| {
+                Some(q) => Some(record_text(q, high_risk::locate_all).ok_or_else(|| {
                     log::warn!("web search: the text could not be checked, so no row is written")
                 })?),
                 None => None,
@@ -476,7 +476,10 @@ pub(crate) mod tests {
                 "is password: [password] safe",
             ),
         ] {
-            assert_eq!(record_text(sent, high_risk::locate).as_deref(), Some(kept));
+            assert_eq!(
+                record_text(sent, high_risk::locate_all).as_deref(),
+                Some(kept)
+            );
         }
     }
 

@@ -1197,6 +1197,7 @@ mod tests {
                 review_tier: crate::conductor::privacy::types::ReviewTier::High,
                 fact_key: None,
                 allowed: Default::default(),
+                same_as: None,
             }],
             ..Default::default()
         }

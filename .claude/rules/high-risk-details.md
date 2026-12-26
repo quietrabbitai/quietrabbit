@@ -57,6 +57,12 @@ Kind::may_be_denied, and import_sensitivity (J8).
 - ASKED EVERY TIME: no fact_key, so no remember box, nothing filed, no saved or earlier release or
   replacement applies. Only an older keep-private does (found through the filter's and saved details in the
   span, and by the digits under account_number and secret).
+- THE SAME DETAIL TWICE is one question (items.id=1087). locate_all adds every other place a found value of
+  4 characters or more stands, naming words or not (spacing ignored; white space only for passwords, keys,
+  phrases; never part of a longer word or number; a place the scan judged keeps its own kind). Spans with
+  one kind and one value carry ConsentSpanItem.same_as (a number within the review, no fact_key), which
+  reviewGroups.ts makes one row. A span holding more than the detail is asked by itself. Outgoing text
+  takes locate_all; Export to Word and held() do not.
 - FAILS AS BEFORE: the patterns run after Check 1b and a filter failure, timeout or length refusal blocks
   as before. Off the Privacy Filter path (dev build, no handle) a hit blocks (Check 2c).
 - Web search: every hit is removed from the cleaned text; a cleaned text that would still hold one is not

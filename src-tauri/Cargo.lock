@@ -5055,6 +5055,7 @@ name = "quietrabbit"
 version = "0.1.0"
 dependencies = [
  "age",
+ "aho-corasick",
  "anno",
  "argon2",
  "async-trait",

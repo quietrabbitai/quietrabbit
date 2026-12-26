@@ -1528,12 +1528,160 @@ pub fn check_document(text: &str) -> Findings {
 }
 
 /// Where each detail check_document counts stands in `text`, one per count and in
-/// no set order; hits of different kinds may overlap. For a review of outgoing
-/// text only. Never store or log what this returns.
+/// no set order; hits of different kinds may overlap. Outgoing text takes
+/// locate_all. Never store or log what this returns.
 pub fn locate(text: &str) -> Vec<Hit> {
     let mut found = Findings::default();
     let mut hits = Vec::new();
     scan(text, true, &mut found, Some(&mut hits));
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Every place a detail stands (items.id=1087)
+// ---------------------------------------------------------------------------
+
+/// The fewest characters of a value that is looked for a second time. A card
+/// security code of three digits is too often part of something else.
+const REPEAT_MIN_CHARS: usize = 4;
+
+/// Whether `kind`'s value is words, where case counts and only the white space may
+/// differ. Every other value is digits and letters, however they are spaced.
+fn is_secret_text(kind: Kind) -> bool {
+    matches!(kind, Kind::Password | Kind::ApiKey | Kind::RecoveryPhrase)
+}
+
+/// What may stand inside one written number.
+fn is_spacing(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\r' | '\n' | '\u{a0}' | '\u{202f}' | '-' | '\u{2010}'
+            ..='\u{2013}' | '.' | '/'
+    )
+}
+
+/// A text with its spacing taken out (numbers) or evened (words), and where each of
+/// its bytes came from.
+#[derive(Default)]
+struct Even {
+    text: String,
+    at: Vec<usize>,
+}
+
+impl Even {
+    fn push(&mut self, c: char, from: usize) {
+        self.text.push(c);
+        self.at.extend(std::iter::repeat_n(from, c.len_utf8()));
+    }
+
+    fn numbers(text: &str) -> Even {
+        let mut even = Even::default();
+        // Spacing characters since the last one kept: more than two part numbers.
+        let mut gap = 0;
+        for (i, c) in text.char_indices() {
+            if is_spacing(c) {
+                gap += 1;
+                continue;
+            }
+            if gap > 2 {
+                even.push('\0', i);
+            }
+            gap = 0;
+            even.push(c.to_ascii_uppercase(), i);
+        }
+        even
+    }
+
+    fn words(text: &str) -> Even {
+        let mut even = Even::default();
+        for (i, c) in text.char_indices() {
+            if !c.is_whitespace() {
+                even.push(c, i);
+            } else if !even.text.ends_with(' ') {
+                even.push(' ', i);
+            }
+        }
+        even
+    }
+}
+
+/// `value` as two places of one detail compare: `kind`'s spacing rule applied.
+pub fn same_detail_key(kind: Kind, value: &str) -> String {
+    if is_secret_text(kind) {
+        Even::words(value).text
+    } else {
+        Even::numbers(value)
+            .text
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .replace('\0', " ")
+    }
+}
+
+/// locate, and every other place a detail it found stands, with or without its
+/// naming words: an answer about a detail must cover all of it. For outgoing text
+/// only; never store or log what this returns.
+pub fn locate_all(text: &str) -> Vec<Hit> {
+    let mut hits = locate(text);
+    hits.sort_by_key(|h| (h.start, h.end));
+    // How far the hits up to each one reach, to see an overlap at once.
+    let reach: Vec<(usize, usize)> = hits
+        .iter()
+        .scan(0, |far, h| {
+            *far = h.end.max(*far);
+            Some((h.start, *far))
+        })
+        .collect();
+    let taken = |start: usize, end: usize| {
+        let before = reach.partition_point(|&(s, _)| s < end);
+        before > 0 && reach[before - 1].1 > start
+    };
+    let mut repeats = Vec::new();
+    for words in [false, true] {
+        let mut kinds = Vec::new();
+        let mut values = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for h in hits.iter().filter(|h| is_secret_text(h.kind) == words) {
+            let value = same_detail_key(h.kind, &text[h.start..h.end]);
+            if value.chars().count() >= REPEAT_MIN_CHARS && seen.insert(value.clone()) {
+                kinds.push(h.kind);
+                values.push(value);
+            }
+        }
+        if values.is_empty() {
+            continue;
+        }
+        let even = if words {
+            Even::words(text)
+        } else {
+            Even::numbers(text)
+        };
+        // It fails only past billions of bytes of patterns. No repeat is then
+        // looked for, and the hits stand.
+        let Ok(finder) = aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .build(&values)
+        else {
+            continue;
+        };
+        for m in finder.find_iter(&even.text) {
+            let start = even.at[m.start()];
+            let last = even.at[m.end() - 1];
+            let end = last + text[last..].chars().next().map_or(0, char::len_utf8);
+            // Part of a longer word or number is not the detail.
+            let glued = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+            if !glued(text[..start].chars().next_back())
+                && !glued(text[end..].chars().next())
+                && !taken(start, end)
+            {
+                repeats.push(Hit {
+                    kind: kinds[m.pattern().as_usize()],
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+    hits.extend(repeats);
     hits
 }
 

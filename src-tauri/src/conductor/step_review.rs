@@ -1278,6 +1278,8 @@ pub struct PendingStepReviewSpan {
     /// items.id=924: the answers this span allows (display: the server applies the
     /// rule whatever the frontend sends).
     pub allowed: crate::conductor::privacy::allowed_answers::AllowedAnswers,
+    /// items.id=1087: spans with the same value are one question.
+    pub same_as: Option<String>,
 }
 
 impl PendingStepReviewSpan {
@@ -1294,6 +1296,7 @@ impl PendingStepReviewSpan {
             review_tier: s.review_tier.clone(),
             fact_key: s.fact_key.clone(),
             allowed: s.allowed,
+            same_as: s.same_as.clone(),
         }
     }
 }
@@ -1552,6 +1555,7 @@ pub(crate) mod fake {
             review_tier: ReviewTier::High,
             fact_key: None,
             allowed: Default::default(),
+            same_as: None,
         }
     }
 

@@ -37,6 +37,7 @@ const span = (id: string, tier: 'low' | 'medium' | 'high' = 'high'): PendingStep
   score: 0.95,
   review_tier: tier,
   fact_key: null,
+  same_as: null,
   allowed: { release: true, standing_release: true },
 })
 

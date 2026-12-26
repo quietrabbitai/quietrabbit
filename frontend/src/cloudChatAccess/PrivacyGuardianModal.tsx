@@ -119,6 +119,8 @@ export interface ConsentSpanItem {
    *  (or null if none of the three deterministic layers resolved it).
    *  Echoed back unchanged in the matching ElementDecision. */
   fact_key: string | null
+  /** items.id=1087: spans with the same value are one question. */
+  same_as?: string | null
   /** items.id=924: the answers the server allows for this span (display only; the
    *  server applies the rule whatever is sent). Absent = every answer (the copy
    *  review's payload). A cell it does not allow is shown disabled. */

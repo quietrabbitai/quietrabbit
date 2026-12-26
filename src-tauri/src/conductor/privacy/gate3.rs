@@ -245,7 +245,7 @@ async fn with_high_risk(
     source_spans: &[SourceSpan],
 ) -> Result<Vec<SourceSpan>, tokio::task::JoinError> {
     let owned = content.to_owned();
-    let hits = tokio::task::spawn_blocking(move || high_risk::locate(&owned)).await?;
+    let hits = tokio::task::spawn_blocking(move || high_risk::locate_all(&owned)).await?;
     let mut all = source_spans.to_vec();
     all.extend(hits.into_iter().map(|h| SourceSpan {
         entity: PfEntityDecoded {
@@ -1798,7 +1798,7 @@ fn build_consent_spans(
             None => generalization_suggestion(&e.label),
         }
     };
-    entities
+    let mut spans: Vec<ConsentSpanItem> = entities
         .iter()
         .map(|(e, fact_key)| ConsentSpanItem {
             span_id: Uuid::new_v4().to_string(),
@@ -1820,8 +1820,40 @@ fn build_consent_spans(
             // -- echoed to the frontend so a future decision can be found.
             fact_key: fact_key.clone(),
             allowed: allowed_of(e, source_spans),
+            same_as: None,
         })
-        .collect()
+        .collect();
+    mark_same_details(&mut spans);
+    spans
+}
+
+/// items.id=1087: spans holding one high-risk detail are one question. The mark is a
+/// number inside this review, made from no value, and nothing is filed under it. A
+/// span that holds more than the detail differs and is asked by itself.
+fn mark_same_details(spans: &mut [ConsentSpanItem]) {
+    let keys: Vec<Option<(&str, String)>> = spans
+        .iter()
+        .map(|s| {
+            high_risk_kind(&s.category).map(|kind| {
+                (
+                    kind.id(),
+                    high_risk::same_detail_key(kind, &s.original_text),
+                )
+            })
+        })
+        .collect();
+    let mut places: IndexMap<&(&str, String), Vec<usize>> = IndexMap::new();
+    for (i, key) in keys.iter().enumerate() {
+        if let Some(key) = key {
+            places.entry(key).or_default().push(i);
+        }
+    }
+    let repeated = places.values().filter(|at| at.len() > 1);
+    for (n, at) in repeated.enumerate() {
+        for &i in at {
+            spans[i].same_as = Some(format!("same:{n}"));
+        }
+    }
 }
 
 /// items.id=923 (F2): whether gate3 surfaces a consent_request for this

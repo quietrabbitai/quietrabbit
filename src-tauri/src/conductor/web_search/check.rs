@@ -139,7 +139,7 @@ pub async fn check(
     }
     // items.id=1087: after the classifier, so a missing or failed filter still
     // offers nothing. A search is a short line, so this stays on this thread.
-    for hit in high_risk::locate(query) {
+    for hit in high_risk::locate_all(query) {
         cuts.push(Cut {
             start: hit.start,
             end: hit.end,
@@ -197,7 +197,7 @@ fn cleaned(query: &str, mut cuts: Vec<Cut>) -> Option<String> {
     // items.id=1087: a removal can join two halves into a detail again.
     super::address::clean_query(&tidy(&out))
         .ok()
-        .filter(|text| high_risk::locate(text).is_empty())
+        .filter(|text| high_risk::locate_all(text).is_empty())
 }
 
 /// Remove the space the padding put before punctuation ("a person 's").

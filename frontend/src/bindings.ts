@@ -3097,6 +3097,8 @@ export type PendingStepReviewSpan = {
 	 *  rule whatever the frontend sends).
 	 */
 	allowed: AllowedAnswers,
+	/**  items.id=1087: spans with the same value are one question. */
+	same_as: string | null,
 };
 
 /**

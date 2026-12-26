@@ -1052,3 +1052,25 @@ fn ordinary_sentences_about_passwords_raise_nothing() {
         }
     }
 }
+
+#[test]
+fn many_repeated_details_are_found_quickly() {
+    const MB: usize = 1 << 20;
+    let mut rng = Rng(91);
+    let mut many = String::new();
+    while many.len() < MB {
+        many.push_str(&format!("password: Kj{} then ", rng.digits(9)));
+    }
+    let cases = [
+        ("many values", many),
+        ("one value", "PIN: 4821 and 4821 ".repeat(MB / 19)),
+        ("near misses", format!("PIN: 1111 {}", "1".repeat(MB))),
+    ];
+    for (name, text) in cases {
+        let start = std::time::Instant::now();
+        let hits = locate_all(&text);
+        let took = start.elapsed();
+        println!("{name}: {} positions in {took:?}", hits.len());
+        assert!(took.as_secs() < 30, "{name}: {took:?}");
+    }
+}
