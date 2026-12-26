@@ -525,16 +525,21 @@ async fn each_licence_is_read_from_its_blob_verbatim_and_in_order() {
         Canned::bytes(200, first.to_vec()),
         Canned::bytes(200, second.to_vec()),
     ]);
-    let texts = client(&server)
+    let got = client(&server)
         .fetch_licences(&name("fixture-model:tag"), &m)
         .await
         .expect("read");
+    let texts: Vec<String> = got.iter().map(|l| l.text.clone()).collect();
     assert_eq!(
         texts,
         vec![
             String::from_utf8(first.to_vec()).unwrap(),
             String::from_utf8(second.to_vec()).unwrap(),
         ]
+    );
+    assert!(
+        got.iter().all(|l| l.storage_host.is_none()),
+        "served by the registry itself: no storage host to name"
     );
     let seen = server.captured();
     assert_eq!(
@@ -661,6 +666,246 @@ async fn a_licence_redirected_off_the_registry_is_not_followed() {
 }
 
 // ---------------------------------------------------------------------------
+// The one storage hop (ruling of 2026-12-26, task 186)
+// ---------------------------------------------------------------------------
+
+fn client_with_storage(server: &LoopbackServer, storage: &LoopbackServer) -> RegistryClient {
+    RegistryClient::for_loopback_tests_with_storage(&server.base(), &storage.base(), SHORT)
+}
+
+#[tokio::test]
+async fn a_licence_follows_one_redirect_to_storage_and_names_the_host() {
+    let text: &[u8] = b"Fixture licence, served from storage.\n";
+    let m = manifest_with(&[text]);
+    let storage = LoopbackServer::start(vec![Canned::bytes(200, text.to_vec())]);
+    let target = format!("{}/blobs/abc?X-Signature=fixture", storage.base());
+    let server = LoopbackServer::start(vec![
+        Canned::bytes(307, Vec::new()).with_header("Location", &target)
+    ]);
+    let got = client_with_storage(&server, &storage)
+        .fetch_licences(&name("fixture-model:tag"), &m)
+        .await
+        .expect("one storage hop is followed");
+    assert_eq!(
+        got,
+        vec![FetchedLicence {
+            text: String::from_utf8(text.to_vec()).unwrap(),
+            storage_host: Some("127.0.0.1".to_owned()),
+        }]
+    );
+    assert_eq!(server.connections(), 1);
+    assert_eq!(storage.connections(), 1);
+    assert_eq!(storage.captured()[0].path, "/blobs/abc?X-Signature=fixture");
+}
+
+#[tokio::test]
+async fn same_host_hops_on_the_registry_then_the_storage_hop_are_followed() {
+    let text: &[u8] = b"Fixture licence.";
+    let m = manifest_with(&[text]);
+    let storage = LoopbackServer::start(vec![Canned::bytes(200, text.to_vec())]);
+    let target = format!("{}/blob", storage.base());
+    let server = LoopbackServer::start(vec![redirect_to("/v2/moved"), redirect_to(&target)]);
+    let got = client_with_storage(&server, &storage)
+        .fetch_licences(&name("fixture-model:tag"), &m)
+        .await
+        .expect("followed");
+    assert_eq!(got[0].storage_host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(server.captured()[1].path, "/v2/moved");
+}
+
+#[tokio::test]
+async fn a_second_hop_off_the_registry_is_refused() {
+    let text: &[u8] = b"Fixture licence.";
+    let m = manifest_with(&[text]);
+    // Storage sends the request on to a third origin.
+    let third = LoopbackServer::start(vec![Canned::bytes(200, text.to_vec())]);
+    let storage = LoopbackServer::start(vec![redirect_to(&format!("{}/blob", third.base()))]);
+    let server = LoopbackServer::start(vec![redirect_to(&format!("{}/blob", storage.base()))]);
+    let got = client_with_storage(&server, &storage)
+        .fetch_licences(&name("fixture-model:tag"), &m)
+        .await;
+    assert_eq!(got, Err(LicenceError::Redirected));
+    assert_eq!(storage.connections(), 1);
+    assert_eq!(
+        third.connections(),
+        0,
+        "the third origin was never contacted"
+    );
+}
+
+#[tokio::test]
+async fn a_second_hop_on_the_storage_host_itself_is_refused() {
+    let text: &[u8] = b"Fixture licence.";
+    let m = manifest_with(&[text]);
+    let storage = LoopbackServer::start(vec![
+        redirect_to("/again"),
+        Canned::bytes(200, text.to_vec()),
+    ]);
+    let server = LoopbackServer::start(vec![redirect_to(&format!("{}/blob", storage.base()))]);
+    let got = client_with_storage(&server, &storage)
+        .fetch_licences(&name("fixture-model:tag"), &m)
+        .await;
+    assert_eq!(got, Err(LicenceError::Redirected));
+    assert_eq!(storage.connections(), 1, "one request to storage, no more");
+}
+
+#[tokio::test]
+async fn a_licence_redirected_to_a_host_other_than_storage_is_refused() {
+    let text: &[u8] = b"Fixture licence.";
+    let m = manifest_with(&[text]);
+    let storage = LoopbackServer::start(vec![Canned::bytes(200, text.to_vec())]);
+    let other = LoopbackServer::start(vec![Canned::bytes(200, text.to_vec())]);
+    for target in [
+        format!("{}/blob", other.base()),
+        format!("http://localhost:{}/blob", storage.port()),
+    ] {
+        let server = LoopbackServer::start(vec![redirect_to(&target)]);
+        let got = client_with_storage(&server, &storage)
+            .fetch_licences(&name("fixture-model:tag"), &m)
+            .await;
+        assert_eq!(got, Err(LicenceError::Redirected), "{target}");
+    }
+    assert_eq!(other.connections(), 0);
+    assert_eq!(storage.connections(), 0);
+}
+
+/// With the production rule, a hop to plain http or to a look-alike name is
+/// refused by the policy itself: the answer is Redirected, not a network error
+/// from trying to reach the name (no request leaves the machine).
+#[tokio::test]
+async fn plain_http_and_look_alike_storage_hops_are_refused_before_any_request() {
+    let text: &[u8] = b"Fixture licence.";
+    let m = manifest_with(&[text]);
+    for target in [
+        "http://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com/blob",
+        "http://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com:443/blob",
+        "https://r2.cloudflarestorage.com.example.invalid/blob",
+        "https://dd20bb891979d25aebc8bec07b2b3bbcr2.cloudflarestorage.com.invalid/blob",
+        "https://registry.ollama.ai.example.invalid/blob",
+    ] {
+        let server = LoopbackServer::start(vec![redirect_to(target)]);
+        let got = client(&server)
+            .fetch_licences(&name("fixture-model:tag"), &m)
+            .await;
+        assert_eq!(got, Err(LicenceError::Redirected), "{target}");
+    }
+}
+
+#[tokio::test]
+async fn a_licence_from_storage_is_still_checked_for_size_digest_and_text() {
+    let text: &[u8] = b"Fixture licence.";
+    let m = manifest_with(&[text]);
+    let mut wrong_bytes = text.to_vec();
+    wrong_bytes[0] = b'f';
+    let not_utf8: &[u8] = &[0xff, 0xfe, 0xfd];
+    let m_bin = manifest_with(&[not_utf8]);
+    let cases: Vec<(&str, &RegistryManifest, Canned, LicenceError)> = vec![
+        (
+            "longer",
+            &m,
+            Canned::bytes(200, [text, b"!"].concat()),
+            LicenceError::SizeMismatch,
+        ),
+        (
+            "shorter",
+            &m,
+            Canned::bytes(200, text[..4].to_vec()),
+            LicenceError::SizeMismatch,
+        ),
+        (
+            "other bytes",
+            &m,
+            Canned::bytes(200, wrong_bytes),
+            LicenceError::DigestMismatch,
+        ),
+        (
+            "not UTF-8",
+            &m_bin,
+            Canned::bytes(200, not_utf8.to_vec()),
+            LicenceError::NotText,
+        ),
+        (
+            "403 from storage",
+            &m,
+            Canned::bytes(403, Vec::new()),
+            LicenceError::Status(403),
+        ),
+    ];
+    for (what, manifest, canned, want) in cases {
+        let storage = LoopbackServer::start(vec![canned]);
+        let server = LoopbackServer::start(vec![redirect_to(&format!("{}/blob", storage.base()))]);
+        let got = client_with_storage(&server, &storage)
+            .fetch_licences(&name("fixture-model:tag"), manifest)
+            .await;
+        assert_eq!(got, Err(want), "{what}");
+        assert_eq!(storage.connections(), 1, "{what}: the hop was taken");
+    }
+}
+
+#[tokio::test]
+async fn the_manifest_request_never_takes_the_storage_hop() {
+    let body = body_of(&manifest_json(&[]));
+    let storage = LoopbackServer::start(vec![ok(body)]);
+    let server = LoopbackServer::start(vec![redirect_to(&format!(
+        "{}/v2/library/fixture-model/manifests/tag",
+        storage.base()
+    ))]);
+    let got = client_with_storage(&server, &storage)
+        .fetch_manifest(&name("fixture-model:tag"))
+        .await;
+    assert_eq!(got, Err(ManifestError::Redirected));
+    assert_eq!(storage.connections(), 0);
+}
+
+#[test]
+fn the_storage_rule_takes_one_label_under_r2_on_https_only() {
+    let yes = [
+        "https://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com/ollama/docker/registry/v2/blobs/sha256/ab/data?X-Amz-Signature=x",
+        "https://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com:443/blob",
+        // The url crate lower-cases a host.
+        "https://ABC123.R2.CloudflareStorage.com/blob",
+    ];
+    for u in yes {
+        assert!(is_ollama_storage_url(&Url::parse(u).unwrap()), "{u}");
+    }
+    let no = [
+        // plain http, another port
+        "http://abc.r2.cloudflarestorage.com/blob",
+        "http://abc.r2.cloudflarestorage.com:443/blob",
+        "https://abc.r2.cloudflarestorage.com:8443/blob",
+        // a user or a password
+        "https://user@abc.r2.cloudflarestorage.com/blob",
+        "https://user:pw@abc.r2.cloudflarestorage.com/blob",
+        "https://abc.r2.cloudflarestorage.com@evil.example/blob",
+        // no label, two labels, an empty label
+        "https://r2.cloudflarestorage.com/blob",
+        "https://a.b.r2.cloudflarestorage.com/blob",
+        "https://a.eu.r2.cloudflarestorage.com/blob",
+        // look-alikes
+        "https://xr2.cloudflarestorage.com/blob",
+        "https://abc.r2.cloudflarestorage.com.evil.example/blob",
+        "https://abc.r2.cloudflarestorage.com./blob",
+        "https://abc.r2.cloudflarestorage.com%2eevil.example/blob",
+        "https://abc.r2-cloudflarestorage.com/blob",
+        "https://abc.r2.cloudflarestorage.co/blob",
+        "https://abc.r2.cloudf1arestorage.com/blob",
+        "https://abc_def.r2.cloudflarestorage.com/blob",
+        // other hosts and addresses
+        "https://registry.ollama.ai/blob",
+        "https://storage.example/blob",
+        "https://104.18.0.1/blob",
+        "https://[::1]/blob",
+    ];
+    for u in no {
+        let parsed = match Url::parse(u) {
+            Ok(p) => p,
+            Err(_) => continue, // not even a URL: refused before the rule
+        };
+        assert!(!is_ollama_storage_url(&parsed), "{u}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Source checks
 // ---------------------------------------------------------------------------
 
@@ -681,6 +926,15 @@ fn the_production_client_is_https_only_on_the_fixed_host() {
     assert!(ctor.contains("Url::parse(REGISTRY_BASE)"));
     assert!(ctor.contains("https_only(true)"));
     assert!(ctor.contains("same_origin_redirects(base.clone())"));
+    assert!(
+        ctor.contains("licence_redirects(base.clone(), StorageRule::Ollama)"),
+        "production licences use the production storage rule"
+    );
+    assert_eq!(
+        ctor.matches("https_only(true)").count(),
+        2,
+        "both production clients are HTTPS only"
+    );
     assert!(ctor.contains(".timeout(TOTAL_TIMEOUT)"));
     assert!(
         !ctor.contains("no_proxy"),

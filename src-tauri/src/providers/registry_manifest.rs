@@ -50,10 +50,18 @@
 // bytes against the layer's size and digest, then that they are UTF-8. The
 // text is returned exactly as received, for B4 to show verbatim. Ollama's own
 // blob download is redirected to a storage host on another domain
-// (server/download.go); this module follows no redirect off the registry, so a
-// licence that is only served that way comes back as LicenceError::Redirected
-// (task 167 decision D2, built on recommendation; following it would add a host
-// the preview does not name).
+// (server/download.go). By Jason's ruling of 2026-12-26 on items.id=1062 the
+// LICENCE request, and only it, may follow ONE further redirect off the
+// registry, and only to Ollama's storage host: HTTPS, port 443, no user or
+// password, and a host of one label under STORAGE_HOST_SUFFIX (seen live: a
+// host under r2.cloudflarestorage.com; the one-label shape is built on
+// recommendation, task 186 D2). Same-host hops on the registry before it are
+// followed as for the manifest. Once a request has left the registry it
+// follows nothing more, not even a hop on the storage host. The bytes are
+// checked against the layer's size and digest exactly as before, and the
+// storage host is returned beside the text (FetchedLicence::storage_host), so
+// that the preview can name it beside the registry. The manifest request
+// still follows no redirect off the registry.
 //
 // LOGGING. Errors name a kind and numbers, never a body. A model name is not a
 // secret, but it is the user's choice and is not logged either.
@@ -95,6 +103,9 @@ pub const MAX_LICENCE_LAYERS: usize = 8;
 
 /// Most same-host redirects one request follows.
 pub const MAX_REDIRECTS: usize = 3;
+
+/// Ollama's storage host is one label under this (ruling of 2026-12-26).
+pub const STORAGE_HOST_SUFFIX: &str = ".r2.cloudflarestorage.com";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -191,9 +202,69 @@ pub enum LicenceError {
     NotText,
 }
 
-/// The registry client. Holds no state but its connection pool.
+/// One licence, as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedLicence {
+    /// The text exactly as received, after the size, digest and UTF-8 checks.
+    pub text: String,
+    /// The storage host the registry sent the request on to, if it did; None
+    /// when the registry served the blob itself. For the preview to name.
+    pub storage_host: Option<String>,
+}
+
+/// Where a licence request may go after leaving the registry.
+#[derive(Clone)]
+enum StorageRule {
+    /// Production: Ollama's storage host (is_ollama_storage_url).
+    Ollama,
+    /// Tests: exactly this scheme, host and port.
+    #[cfg(test)]
+    Origin(Url),
+}
+
+impl StorageRule {
+    fn allows(&self, url: &Url) -> bool {
+        match self {
+            Self::Ollama => is_ollama_storage_url(url),
+            #[cfg(test)]
+            Self::Origin(origin) => same_origin(url, origin),
+        }
+    }
+}
+
+/// Whether `url` is on Ollama's storage host: HTTPS on 443, no user or
+/// password, a domain (never an address) of exactly one label of [a-z0-9-]
+/// before STORAGE_HOST_SUFFIX. A look-alike such as
+/// "r2.cloudflarestorage.com.example" or "xr2.cloudflarestorage.com" fails.
+pub fn is_ollama_storage_url(url: &Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port_or_known_default() != Some(443)
+    {
+        return false;
+    }
+    // domain() is None for an IP address.
+    let Some(host) = url.domain() else {
+        return false;
+    };
+    match host.strip_suffix(STORAGE_HOST_SUFFIX) {
+        Some(label) => {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        }
+        None => false,
+    }
+}
+
+/// The registry client. Holds no state but its connection pools.
 pub struct RegistryClient {
+    /// Manifests: same-origin redirects only.
     http: Client,
+    /// Licence blobs: same-origin redirects, then at most one to storage.
+    licence_http: Client,
     base: Url,
 }
 
@@ -210,22 +281,58 @@ impl RegistryClient {
             .timeout(TOTAL_TIMEOUT)
             .build()
             .expect("registry_manifest: reqwest client must build");
-        Self { http, base }
+        let licence_http = Client::builder()
+            .https_only(true)
+            .redirect(licence_redirects(base.clone(), StorageRule::Ollama))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
+            .build()
+            .expect("registry_manifest: reqwest licence client must build");
+        Self {
+            http,
+            licence_http,
+            base,
+        }
     }
 
-    /// Test-only: a plain-HTTP loopback base, proxies off, short time limits.
+    /// Test-only: a plain-HTTP loopback base, proxies off, short time limits,
+    /// and the production storage rule (so no loopback storage is allowed).
     #[cfg(test)]
     pub(crate) fn for_loopback_tests(base: &str, total: Duration) -> Self {
+        Self::loopback(base, StorageRule::Ollama, total)
+    }
+
+    /// Test-only: as for_loopback_tests, with `storage` (another loopback
+    /// origin) standing in for Ollama's storage host.
+    #[cfg(test)]
+    pub(crate) fn for_loopback_tests_with_storage(
+        base: &str,
+        storage: &str,
+        total: Duration,
+    ) -> Self {
+        let storage = Url::parse(storage).expect("test storage parses");
+        Self::loopback(base, StorageRule::Origin(storage), total)
+    }
+
+    #[cfg(test)]
+    fn loopback(base: &str, rule: StorageRule, total: Duration) -> Self {
         let base = Url::parse(base).expect("test base parses");
-        let http = Client::builder()
-            .no_proxy()
-            .redirect(same_origin_redirects(base.clone()))
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(total)
-            .timeout(total)
-            .build()
-            .expect("loopback client");
-        Self { http, base }
+        let build = |policy| {
+            Client::builder()
+                .no_proxy()
+                .redirect(policy)
+                .connect_timeout(Duration::from_secs(5))
+                .read_timeout(total)
+                .timeout(total)
+                .build()
+                .expect("loopback client")
+        };
+        Self {
+            http: build(same_origin_redirects(base.clone())),
+            licence_http: build(licence_redirects(base.clone(), rule)),
+            base,
+        }
     }
 
     fn manifest_url(&self, name: &LibraryModelName) -> Url {
@@ -283,12 +390,13 @@ impl RegistryClient {
     }
 
     /// Fetch every licence layer of `manifest`, in order, as text exactly as
-    /// received. No licence layer gives an empty list.
+    /// received, each with the storage host it came from if any. No licence
+    /// layer gives an empty list.
     pub async fn fetch_licences(
         &self,
         name: &LibraryModelName,
         manifest: &RegistryManifest,
-    ) -> Result<Vec<String>, LicenceError> {
+    ) -> Result<Vec<FetchedLicence>, LicenceError> {
         let layers: Vec<&ManifestLayer> = manifest.licence_layers().collect();
         if layers.len() > MAX_LICENCE_LAYERS {
             return Err(LicenceError::TooManyLayers);
@@ -308,9 +416,9 @@ impl RegistryClient {
         &self,
         name: &LibraryModelName,
         layer: &ManifestLayer,
-    ) -> Result<String, LicenceError> {
+    ) -> Result<FetchedLicence, LicenceError> {
         let resp = self
-            .http
+            .licence_http
             .get(self.blob_url(name, &layer.sha256))
             .send()
             .await
@@ -322,6 +430,12 @@ impl RegistryClient {
         if status != StatusCode::OK {
             return Err(LicenceError::Status(status.as_u16()));
         }
+        // The policy let the request leave the registry only for storage.
+        let storage_host = if same_origin(resp.url(), &self.base) {
+            None
+        } else {
+            resp.url().host_str().map(str::to_owned)
+        };
         // One byte past the declared size is enough to tell it is too long.
         let body = read_capped(resp, layer.size).await.map_err(|e| match e {
             Capped::TooLarge => LicenceError::SizeMismatch,
@@ -333,7 +447,8 @@ impl RegistryClient {
         if hex(&Sha256::digest(&body)) != layer.sha256 {
             return Err(LicenceError::DigestMismatch);
         }
-        String::from_utf8(body).map_err(|_| LicenceError::NotText)
+        let text = String::from_utf8(body).map_err(|_| LicenceError::NotText)?;
+        Ok(FetchedLicence { text, storage_host })
     }
 }
 
@@ -350,17 +465,40 @@ fn split(name: &LibraryModelName) -> (&str, &str) {
         .expect("a LibraryModelName is always name:tag")
 }
 
+fn same_origin(url: &Url, base: &Url) -> bool {
+    url.scheme() == base.scheme()
+        && url.host_str() == base.host_str()
+        && url.port_or_known_default() == base.port_or_known_default()
+}
+
 /// Follow a redirect only to the base's scheme, host and port.
 fn same_origin_redirects(base: Url) -> redirect::Policy {
     redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > MAX_REDIRECTS {
             return attempt.error("too many redirects");
         }
+        if same_origin(attempt.url(), &base) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect off the registry")
+        }
+    })
+}
+
+/// For a licence blob: same-origin hops as above, then at most ONE hop to the
+/// storage host. Once any URL in the chain is off the registry, no further
+/// redirect is followed (ruling of 2026-12-26).
+fn licence_redirects(base: Url, rule: StorageRule) -> redirect::Policy {
+    redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        // previous() starts with the first URL requested.
+        if attempt.previous().iter().any(|u| !same_origin(u, &base)) {
+            return attempt.error("a second redirect off the registry");
+        }
         let url = attempt.url();
-        let same = url.scheme() == base.scheme()
-            && url.host_str() == base.host_str()
-            && url.port_or_known_default() == base.port_or_known_default();
-        if same {
+        if same_origin(url, &base) || rule.allows(url) {
             attempt.follow()
         } else {
             attempt.error("redirect off the registry")
