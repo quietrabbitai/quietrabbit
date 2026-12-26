@@ -15,6 +15,7 @@
 // policies. A bridged field is recognised later by BRIDGE_SOURCE_ID, which nothing else
 // writes, so the mapping to the gate track and the re-read can tell it apart.
 
+use crate::conductor::privacy::high_risk;
 use std::collections::HashMap;
 
 use crate::conductor::personal_fact_fields::{
@@ -165,8 +166,11 @@ pub fn bridge_fields<'a>(
             Ok(v) => (clean_braces(&v), true),
             Err(_) => (clean_braces(&fact.field_value), false),
         };
+        // items.id=973: a detail or secret stays on this computer, whatever the
+        // user's sharing choice says. Local steps still get it (Tier 2 and up only).
+        let held = high_risk::held(&fact.field_name, &fact.field_value, fact.restricted);
         let word = |tier: Tier| -> &'static str {
-            if !valid {
+            if !valid || held.is_some() {
                 return "not_permitted";
             }
             resolve_word(
@@ -262,6 +266,21 @@ mod tests {
         assert!(bridge_fields(facts.iter(), "p1", registry().map_err(|_| ()), &none()).is_empty());
         let one = [fact("job_title", "x", None, "p1")];
         assert!(bridge_fields(one.iter(), "p1", Err(()), &none()).is_empty());
+    }
+
+    // items.id=973: a detail or a marked value is never released by a bridged field.
+    #[test]
+    fn a_held_fact_is_not_permitted_at_either_online_tier() {
+        let mut marked = fact("employer", "Acme", None, "p1");
+        marked.restricted = Some(1);
+        let card = fact("job_title", "4111 1111 1111 1111", None, "p1");
+        let facts = [marked, card];
+        let out = bridge_fields(facts.iter(), "p1", registry().map_err(|_| ()), &none());
+        assert_eq!(out.len(), 2);
+        for f in &out {
+            assert_eq!(f.abstraction_tier2, "not_permitted", "{}", f.field_name);
+            assert_eq!(f.abstraction_tier3, "not_permitted", "{}", f.field_name);
+        }
     }
 
     #[test]

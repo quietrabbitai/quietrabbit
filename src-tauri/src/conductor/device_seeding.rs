@@ -77,6 +77,7 @@
 // its general facts from a hosted prompt that carries a local step's output. Locally
 // nothing changes.
 
+use crate::conductor::privacy::high_risk;
 use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
@@ -135,6 +136,8 @@ struct SeededDevice {
     name_disclosure: Disclosure,
     /// decisions.id=513's answer at the Boundary surface.
     visibility: VisibilityDecision,
+    /// items.id=973: the subject class is held, so no external rendering names it.
+    class_held: bool,
 }
 
 /// items.id=924 unit 3, amended by items.id=952 (decisions.id=964) and its follow-up
@@ -226,7 +229,18 @@ impl DeviceSeed {
         if !self.levels.iter().any(|(id, _)| id == entity_id) {
             self.levels.push((entity_id.to_owned(), visibility));
         }
-        let name_disclosure = effective(catalogue.device_name_disclosure, visibility, true);
+        // items.id=973: a detail or secret is never sent, whatever the catalogue says.
+        let name_held = high_risk::held(DEVICE_NAME_FIELD, &entity.display_name, None).is_some();
+        let name_disclosure = if name_held {
+            Disclosure::Never
+        } else {
+            effective(catalogue.device_name_disclosure, visibility, true)
+        };
+        let held =
+            |f: &ActiveFact| high_risk::held(&f.field_name, &f.value, f.restricted).is_some();
+        let class_held = facts
+            .iter()
+            .any(|f| f.field_name == SUBJECT_CLASS_FIELD && held(f));
         let mut push =
             |field: &str, value: &str, d: Disclosure, cred: bool, sugg: &Option<String>| {
                 let value = value.trim();
@@ -259,7 +273,11 @@ impl DeviceSeed {
                 push(
                     &def.name,
                     &f.value,
-                    effective(def.disclosure, visibility, covers(&def.sensitivity)),
+                    if held(f) {
+                        Disclosure::Never
+                    } else {
+                        effective(def.disclosure, visibility, covers(&def.sensitivity))
+                    },
                     def.access_credential_flag,
                     &def.suggestion,
                 );
@@ -273,7 +291,11 @@ impl DeviceSeed {
             .filter(|f| f.field_name != SUBJECT_CLASS_FIELD)
             .filter_map(|f| {
                 let def = catalogue.field(&f.field_name)?;
-                let d = effective(def.disclosure, visibility, covers(&def.sensitivity));
+                let d = if held(f) {
+                    Disclosure::Never
+                } else {
+                    effective(def.disclosure, visibility, covers(&def.sensitivity))
+                };
                 Some((def.label.clone(), f.value.clone(), d.as_str().to_owned()))
             })
             .collect();
@@ -286,6 +308,7 @@ impl DeviceSeed {
             },
             name_disclosure,
             visibility,
+            class_held,
         }
     }
 
@@ -298,6 +321,7 @@ impl DeviceSeed {
             } else {
                 d.device.name.clone()
             },
+            class: d.device.class.clone().filter(|_| !d.class_held),
             facts: d
                 .device
                 .facts
@@ -850,6 +874,28 @@ mod tests {
     // -- the exact rendered text -------------------------------------------------
 
     /// THE WORDING, pinned for review. A device with a typical set of facts.
+    // items.id=973: a held value and a held name never appear in what a hosted step
+    // receives, and the local text keeps them.
+    #[test]
+    fn a_held_device_value_is_never_sent() {
+        let catalogue = device_fields::registry().unwrap();
+        let entity = entity_for_test("d1", "card 4111 1111 1111 1111", false, false);
+        let mut facts = general_facts_for_test();
+        facts[0].restricted = Some(1);
+        let marked = facts[0].value.clone();
+        let mut seed = DeviceSeed::default();
+        let local = seed.add_for_test(catalogue, &entity, &facts, true);
+        let outside = seed.external_subject_context();
+        assert!(local.contains(&marked) && local.contains("4111"));
+        assert!(!outside.contains("4111"), "{outside}");
+        assert!(!outside.contains(&marked), "{outside}");
+        assert!(seed
+            .values()
+            .iter()
+            .filter(|v| v.value == marked || v.field == DEVICE_NAME_FIELD)
+            .all(|v| v.disclosure == Disclosure::Never));
+    }
+
     #[test]
     fn subject_context_text_for_one_device_with_a_typical_set_of_facts() {
         let facts = vec![

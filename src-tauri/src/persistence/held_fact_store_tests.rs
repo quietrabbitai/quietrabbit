@@ -303,3 +303,28 @@ fn the_writers_of_entity_facts_are_these() {
     .collect();
     assert_eq!(found, expected);
 }
+
+/// The one loader of share, sync and view sync.
+#[tokio::test]
+async fn the_share_loader_leaves_out_what_is_held() {
+    let mut conn = db().await;
+    write(&mut conn, "colour", "green").await;
+    write(&mut conn, "card", CARD).await;
+    write(&mut conn, "password", "Rm4!vexed99").await;
+    let marked = write(&mut conn, "nickname", "Robin").await;
+    apply_conn(
+        &mut conn,
+        &marked,
+        Typed::Mark(Kind::CardNumber),
+        MY_FACTS_SLUG,
+    )
+    .await
+    .unwrap();
+    let released = write(&mut conn, "old_card", CARD).await;
+    release_conn(&mut conn, &released).await.unwrap();
+    let sent = crate::auth::persona_sharing::load_shared_entity_facts(&mut conn, &[])
+        .await
+        .unwrap();
+    let names: Vec<&str> = sent.iter().map(|f| f.field_name.as_str()).collect();
+    assert_eq!(names, ["colour", "old_card"]);
+}
