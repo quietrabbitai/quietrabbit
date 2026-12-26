@@ -437,8 +437,13 @@ pub async fn list_preferences_for_user(
 /// row at exactly this scope from Preferred to Allowed, in the same savepoint as
 /// the write, so no reader sees two and a failure changes nothing. A demoted row
 /// keeps every other column (enabled_at, plan_key, model_id). Allowed and
-/// Declined demote nothing. The resolver's rule is unchanged: two Preferred is
-/// NotConfigured (conductor::provider_selection).
+/// Declined demote nothing at that scope. The resolver's rule is unchanged: two
+/// Preferred is NotConfigured (conductor::provider_selection).
+///
+/// At the ACCOUNT scope the provider's copies (copied_from_scope set) follow the
+/// choice: a Preferred brings them back to Preferred where no other provider is
+/// Preferred, and a Preferred account row that becomes Allowed or Declined takes
+/// them to Allowed (items.id=756, rider of 2026-12-26).
 pub async fn upsert_preference(
     conn: &mut SqliteConnection,
     new: NewUserProviderPreference<'_>,
@@ -527,10 +532,78 @@ async fn demote_other_copied_preferred(
     Ok(done.rows_affected())
 }
 
+/// items.id=756 (rider of 2026-12-26): an account-wide Preferred also brings
+/// back this provider's own COPIED rows at narrower scopes to Preferred, so a
+/// copy follows the account choice back as it followed it away. Only where no
+/// other provider is Preferred at that scope: demote_other_copied_preferred has
+/// already taken the other copies down, so what is left there is a row the user
+/// chose, and it stays the only Preferred. A row the user chose for this provider
+/// (copied_from_scope NULL) is never touched.
+async fn bring_back_own_copies(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    provider_id: &str,
+) -> Result<u64, UserProviderPreferenceStoreError> {
+    let done = sqlx::query(
+        "UPDATE user_provider_preference AS own SET user_preference = 'preferred'
+         WHERE own.user_id = ?
+           AND own.provider_id = ?
+           AND own.user_preference = 'allowed'
+           AND own.copied_from_scope IS NOT NULL
+           AND (own.persona_id IS NOT NULL OR own.focus_id IS NOT NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM user_provider_preference AS other
+               WHERE other.user_id = own.user_id
+                 AND other.provider_id <> own.provider_id
+                 AND other.persona_id IS own.persona_id
+                 AND other.focus_id IS own.focus_id
+                 AND other.user_preference = 'preferred')",
+    )
+    .bind(user_id)
+    .bind(provider_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// items.id=756 (built on recommendation, see the RETURN of handoff 26 task 185):
+/// when the account-wide choice of a provider ends (its account row leaves
+/// Preferred and no other provider is chosen in its place), that provider's
+/// COPIED Preferred rows end with it, so no Persona or Focus keeps sending to a
+/// provider the user no longer chose. A row the user chose is never touched.
+async fn end_own_copies(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    provider_id: &str,
+) -> Result<u64, UserProviderPreferenceStoreError> {
+    let done = sqlx::query(
+        "UPDATE user_provider_preference SET user_preference = 'allowed'
+         WHERE user_id = ?
+           AND provider_id = ?
+           AND user_preference = 'preferred'
+           AND copied_from_scope IS NOT NULL
+           AND (persona_id IS NOT NULL OR focus_id IS NOT NULL)",
+    )
+    .bind(user_id)
+    .bind(provider_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 async fn upsert_preference_in_savepoint(
     conn: &mut SqliteConnection,
     new: NewUserProviderPreference<'_>,
 ) -> Result<UserProviderPreference, UserProviderPreferenceStoreError> {
+    let existing = get_preference_at_scope(
+        &mut *conn,
+        new.user_id,
+        new.persona_id,
+        new.focus_id,
+        new.provider_id,
+    )
+    .await?;
+    let account_scope = new.persona_id.is_none() && new.focus_id.is_none();
     if new.user_preference == UserPreference::Preferred {
         demote_other_preferred_at_scope(
             &mut *conn,
@@ -540,18 +613,17 @@ async fn upsert_preference_in_savepoint(
             new.provider_id,
         )
         .await?;
-        if new.persona_id.is_none() && new.focus_id.is_none() {
+        if account_scope {
             demote_other_copied_preferred(&mut *conn, new.user_id, new.provider_id).await?;
+            bring_back_own_copies(&mut *conn, new.user_id, new.provider_id).await?;
         }
+    } else if account_scope
+        && existing
+            .as_ref()
+            .is_some_and(|e| e.user_preference == UserPreference::Preferred)
+    {
+        end_own_copies(&mut *conn, new.user_id, new.provider_id).await?;
     }
-    let existing = get_preference_at_scope(
-        &mut *conn,
-        new.user_id,
-        new.persona_id,
-        new.focus_id,
-        new.provider_id,
-    )
-    .await?;
 
     let now = crate::providers::utils::now();
     if let Some(existing) = existing {

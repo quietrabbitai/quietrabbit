@@ -493,6 +493,179 @@ mod tests {
         .await;
     }
 
+    /// items.id=756 (rider of 2026-12-26): account A, a model stored for A at a
+    /// Persona, account to B, account back to A. The Persona's copy of A follows
+    /// the account choice back to Preferred, so the Persona resolves A again.
+    #[tokio::test]
+    async fn a_copy_comes_back_with_its_provider_when_the_account_returns_to_it() {
+        use crate::persistence::user_provider_preference_store::{
+            set_model_selection, SelectionScope,
+        };
+        with_db(|pool| async move {
+            let [(first, _), (second, _)] = hosted_pair(&pool).await;
+            prefer(&first).await;
+            set_model_selection(
+                &mut open_keys().await,
+                USER,
+                &SelectionScope::Persona {
+                    persona_id: PERSONA.to_owned(),
+                },
+                None,
+                &first,
+                Some("m-1"),
+            )
+            .await
+            .unwrap();
+            set_account_preference(&first, UserPreference::Allowed).await;
+            set_account_preference(&second, UserPreference::Preferred).await;
+            assert_eq!(
+                resolve(&pool, ExternalAccess::Unrestricted).await,
+                ExternalProviderResolution::Selected(second.clone())
+            );
+
+            // Back to the first provider.
+            set_account_preference(&second, UserPreference::Allowed).await;
+            set_account_preference(&first, UserPreference::Preferred).await;
+            assert_eq!(
+                resolve(&pool, ExternalAccess::Unrestricted).await,
+                ExternalProviderResolution::Selected(first.clone()),
+                "the copy follows the account choice back"
+            );
+            // The stored model stays on the copy.
+            let row = crate::persistence::user_provider_preference_store::get_preference_at_scope(
+                &mut open_keys().await,
+                USER,
+                Some(PERSONA),
+                None,
+                &first,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(row.model_id.as_deref(), Some("m-1"));
+        })
+        .await;
+    }
+
+    /// items.id=756 (built on recommendation): clearing the account choice also
+    /// takes Preferred off that provider's copies, so no Persona keeps sending to
+    /// a provider the user no longer chose. A row the user chose stays.
+    #[tokio::test]
+    async fn clearing_the_account_choice_clears_its_copies_and_keeps_a_chosen_row() {
+        use crate::persistence::user_provider_preference_store::{
+            set_model_selection, upsert_preference, NewUserProviderPreference, SelectionScope,
+        };
+        with_db(|pool| async move {
+            let [(first, _), (second, _)] = hosted_pair(&pool).await;
+            prefer(&first).await;
+            set_model_selection(
+                &mut open_keys().await,
+                USER,
+                &SelectionScope::Persona {
+                    persona_id: PERSONA.to_owned(),
+                },
+                None,
+                &first,
+                Some("m-1"),
+            )
+            .await
+            .unwrap();
+            // At p2 the user's own choice of the first provider (no copy).
+            upsert_preference(
+                &mut open_keys().await,
+                NewUserProviderPreference {
+                    user_id: USER,
+                    persona_id: Some("p2"),
+                    focus_id: None,
+                    provider_id: &first,
+                    login_available: false,
+                    user_preference: UserPreference::Preferred,
+                    local_model_version: None,
+                    subscription_status: None,
+                    plan_key: None,
+                    model_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            set_account_preference(&first, UserPreference::Allowed).await;
+            assert_eq!(
+                resolve(&pool, ExternalAccess::Unrestricted).await,
+                ExternalProviderResolution::NotConfigured,
+                "the copy does not keep the cleared choice"
+            );
+            assert_eq!(
+                resolve_external_provider(
+                    &pool,
+                    USER,
+                    KEY_HEX,
+                    "p2",
+                    FOCUS,
+                    ExternalAccess::Unrestricted
+                )
+                .await,
+                ExternalProviderResolution::Selected(first.clone()),
+                "the user's own choice at p2 stays"
+            );
+            let _ = second;
+        })
+        .await;
+    }
+
+    /// items.id=756: the copy comes back only where no row the user chose makes
+    /// another provider Preferred, so the return never makes two Preferred.
+    #[tokio::test]
+    async fn a_copy_does_not_come_back_over_a_row_the_user_chose() {
+        use crate::persistence::user_provider_preference_store::{
+            set_model_selection, upsert_preference, NewUserProviderPreference, SelectionScope,
+        };
+        with_db(|pool| async move {
+            let [(first, _), (second, _)] = hosted_pair(&pool).await;
+            prefer(&first).await;
+            set_model_selection(
+                &mut open_keys().await,
+                USER,
+                &SelectionScope::Persona {
+                    persona_id: PERSONA.to_owned(),
+                },
+                None,
+                &first,
+                Some("m-1"),
+            )
+            .await
+            .unwrap();
+            set_account_preference(&first, UserPreference::Allowed).await;
+            set_account_preference(&second, UserPreference::Preferred).await;
+            // The user now chooses the second provider at this Persona.
+            upsert_preference(
+                &mut open_keys().await,
+                NewUserProviderPreference {
+                    user_id: USER,
+                    persona_id: Some(PERSONA),
+                    focus_id: None,
+                    provider_id: &second,
+                    login_available: false,
+                    user_preference: UserPreference::Preferred,
+                    local_model_version: None,
+                    subscription_status: None,
+                    plan_key: None,
+                    model_id: None,
+                },
+            )
+            .await
+            .unwrap();
+            set_account_preference(&second, UserPreference::Allowed).await;
+            set_account_preference(&first, UserPreference::Preferred).await;
+            assert_eq!(
+                resolve(&pool, ExternalAccess::Unrestricted).await,
+                ExternalProviderResolution::Selected(second.clone()),
+                "the user's own choice at the Persona stays the only Preferred there"
+            );
+        })
+        .await;
+    }
+
     /// items.id=756 C3 (Jason's ruling D3 (a); decisions.id=891 point 4): the
     /// built-in model has no preference row and no 'Not used' state in Release 1.
     /// Three facts hold that, and this test pins each:
