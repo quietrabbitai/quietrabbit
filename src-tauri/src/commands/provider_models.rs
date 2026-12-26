@@ -62,6 +62,8 @@ use crate::providers::hosted_call::{CallContext, HostedRoute};
 use crate::providers::hosted_client::HostedClient;
 use crate::spend::calibration::{applied_from, Applied, MIN_SAMPLES};
 use crate::spend::codes::Code;
+use crate::spend::consent_check;
+use crate::spend::consent_terms::Verdict;
 use crate::spend::money::{format_decimal_micros, parse_decimal_micros};
 use crate::spend::price::{parse_pricing, resolve_price, PriceQuote, PriceSource};
 
@@ -621,6 +623,30 @@ pub async fn refresh_available_models(
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn set_selection_impl(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    cat: &Catalog,
+    req: &SetModelSelectionRequest,
+) -> Result<(), String> {
+    save_selection(conn, user_id, cat, req).await?;
+    // items.id=731: a covered model's terms are recorded when it is chosen, so
+    // a later change is compared with what the user picked. Agrees to nothing.
+    if let Some(model_id) = req.model_id.as_deref() {
+        if let Some(model) = cat.models.iter().find(|m| m.model_id == model_id) {
+            let (verdict, document) = consent_check::judge(conn, cat.rows(), model)
+                .await
+                .map_err(|e| internal("consent check", e))?;
+            if verdict == Verdict::Covered {
+                consent_check::note_covered_model(conn, &document, &cat.provider.id, Utc::now())
+                    .await
+                    .map_err(|e| internal("record model terms", e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn save_selection(
     conn: &mut SqliteConnection,
     user_id: &str,
     cat: &Catalog,

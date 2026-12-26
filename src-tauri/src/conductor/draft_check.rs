@@ -259,7 +259,7 @@ fn closing_chatter(text: &str) -> Option<String> {
 }
 
 /// Capitalised words that are fine anywhere (greetings, closings, headings).
-const COMMON_CAPS: &[&str] = &[
+pub(crate) const COMMON_CAPS: &[&str] = &[
     "dear",
     "hello",
     "hi",

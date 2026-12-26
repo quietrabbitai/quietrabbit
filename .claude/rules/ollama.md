@@ -309,6 +309,14 @@ run waiting for the one inference slot gives up after 60 s ("busy"), and ingest
 and extract calls do not take the slot: Ollama queues them behind a reply in
 progress (seen: 16.7 s), so their own first-output wait includes that queue.
 
+## Thinking off (items.id=1100)
+The /api/generate and /api/chat bodies carry `"think": false`, with no /api/show lookup: on 0.40.19
+only `true` is refused for a model without thinking. A new body that writes text sends it too (a source
+test counts the `"stream": true` bodies); embed and the unload request send none. The `thinking` field of
+an answer is never read, so it reaches no reply, row or log. At the plain chat's 512 tokens, hidden
+thinking emptied or cut replies of qwen3.5:4b and gemma4:e4b without the field (measured 2026-12-25).
+Re-read GenerateHandler and ChatHandler (server/routes.go) at an Ollama bump.
+
 ## Unload when the key leaves (items.id=1029)
 - A key-leave observer (main.rs) runs unload_when_key_left on a task: keep_alive 0 for each model in
   /api/ps, then, if the account still has writer leases (an idle lock lets runs finish), again once

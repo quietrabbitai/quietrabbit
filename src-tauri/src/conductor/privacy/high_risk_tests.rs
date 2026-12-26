@@ -765,3 +765,27 @@ fn a_megabyte_of_hostile_text_is_read_quickly() {
         assert!(took.as_secs() < 30, "{name}: {took:?}");
     }
 }
+
+#[test]
+fn a_saved_fact_is_held_by_its_content_or_its_mark() {
+    let card = "4111 1111 1111 1111";
+    assert_eq!(
+        held("card", card, None).unwrap().kind,
+        Some(Kind::CardNumber)
+    );
+    assert_eq!(held("card", card, Some(0)), None);
+    assert_eq!(held("colour", "green", None), None);
+    assert_eq!(
+        held("colour", "green", Some(1)),
+        Some(Held {
+            kind: None,
+            releasable: true
+        })
+    );
+    let phrase = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    for mark in [None, Some(0), Some(1)] {
+        let h = held("recovery phrase", phrase, mark).unwrap();
+        assert_eq!(h.kind, Some(Kind::RecoveryPhrase));
+        assert!(!h.releasable);
+    }
+}

@@ -35,6 +35,7 @@
 // Persona only. entity_facts.field_value is a BLOB column, so a value is compared
 // as CAST(... AS TEXT) in SQL for aliases and as decoded text for the rest.
 
+use crate::persistence::held_fact_store::{self, HeldView};
 use std::collections::{HashMap, HashSet};
 
 /// The stop marker (items.id=959 unit 2, decisions.id=969). A stop end-dates a fact
@@ -115,6 +116,9 @@ pub struct FactView {
     /// NOT cross_persona_export: a row marked as an export whose source is this
     /// Persona is bridged as this Persona's own (items.id=960).
     pub copied_in: bool,
+    /// items.id=973: set when this fact is left out of online services, shares
+    /// and other Personas.
+    pub held: Option<HeldView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -191,6 +195,7 @@ struct Row_ {
     source: String,
     since: String,
     source_persona_id: Option<String>,
+    restricted: Option<i64>,
 }
 
 /// The visible sections, ordered root A to Z each followed by its descendants A to Z.
@@ -281,7 +286,7 @@ async fn active_rows(
     let rows = sqlx::query(
         "SELECT id, entity_id, field_name, field_value, sensitivity, source,
                 COALESCE(valid_from, created_at) AS since, valid_until, extra_metadata,
-                source_persona_id
+                source_persona_id, restricted
          FROM entity_facts
          ORDER BY lower(field_name), created_at, id",
     )
@@ -317,6 +322,7 @@ async fn active_rows(
             source: r.try_get("source")?,
             since: r.try_get("since")?,
             source_persona_id: r.try_get("source_persona_id")?,
+            restricted: r.try_get("restricted")?,
         });
     }
     Ok((active, earlier))
@@ -335,6 +341,7 @@ fn fact_view(
         sensitivity: r.sensitivity.clone(),
         provenance: provenance_of(&r.source),
         since: r.since.clone(),
+        held: held_fact_store::view(&r.label, &r.value, r.restricted),
         sync_may_restore: r.entity_id.is_none() && r.source == "synced_share",
         earlier_count: earlier
             .get(&(r.entity_id.clone(), r.label.clone()))

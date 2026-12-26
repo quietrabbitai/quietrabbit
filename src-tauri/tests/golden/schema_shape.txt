@@ -144,6 +144,17 @@ TABLE group_sync_settings
   last_synced_at TEXT notnull=0 pk=0 default=None
   last_error TEXT notnull=0 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
+TABLE identity_contacts
+  user_id TEXT notnull=0 pk=1 default=None
+  code TEXT notnull=1 pk=0 default=None
+  public_key_hex TEXT notnull=0 pk=0 default=None
+  sharing_epoch INTEGER notnull=1 pk=0 default=Some("0")
+  checked_at TEXT notnull=1 pk=0 default=None
+TABLE identity_key
+  id INTEGER notnull=0 pk=1 default=None
+  seed BLOB notnull=1 pk=0 default=None
+  replaced_previous INTEGER notnull=1 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
 TABLE integration_keys
   id TEXT notnull=0 pk=1 default=None
   provider TEXT notnull=1 pk=0 default=None
@@ -162,6 +173,15 @@ TABLE migration_lock
   id INTEGER notnull=0 pk=1 default=None
   locked_at TEXT notnull=0 pk=0 default=None
   locked_by TEXT notnull=0 pk=0 default=None
+TABLE model_baseline
+  provider_id TEXT notnull=1 pk=1 default=None
+  model_id TEXT notnull=1 pk=2 default=None
+  document TEXT notnull=1 pk=0 default=None
+  recorded_at TEXT notnull=1 pk=0 default=None
+TABLE model_followed
+  provider_id TEXT notnull=0 pk=1 default=None
+  model_id TEXT notnull=1 pk=0 default=None
+  set_at TEXT notnull=1 pk=0 default=None
 TABLE model_speed
   model TEXT notnull=1 pk=1 default=None
   samples_json TEXT notnull=1 pk=0 default=None
@@ -175,6 +195,17 @@ TABLE persona_registry
   display_name TEXT notnull=1 pk=0 default=None
   persona_type TEXT notnull=1 pk=0 default=None
   color TEXT notnull=0 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
+TABLE persona_share_keys
+  share_id TEXT notnull=0 pk=1 default=None
+  role TEXT notnull=1 pk=0 default=None
+  share_type TEXT notnull=1 pk=0 default=None
+  persona_id TEXT notnull=0 pk=0 default=None
+  peer_user_id TEXT notnull=1 pk=0 default=None
+  share_key BLOB notnull=1 pk=0 default=None
+  last_sequence INTEGER notnull=1 pk=0 default=Some("0")
+  revoked_at TEXT notnull=0 pk=0 default=None
+  accept_completed_at TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
 TABLE persona_share_sync_settings
   persona_id TEXT notnull=1 pk=1 default=None
@@ -204,6 +235,8 @@ TABLE provider_consent
   consented_at TEXT notnull=1 pk=0 default=None
   revoked_at TEXT notnull=0 pk=0 default=None
   no_cap_confirmed INTEGER notnull=1 pk=0 default=Some("0")
+  consented_document TEXT notnull=0 pk=0 default=None
+  model_id TEXT notnull=0 pk=0 default=None
 TABLE provider_limits
   id TEXT notnull=0 pk=1 default=None
   metric TEXT notnull=1 pk=0 default=None
@@ -327,6 +360,8 @@ TABLE messages
   model_id TEXT notnull=0 pk=0 default=None
   reply_status TEXT notnull=1 pk=0 default=Some("'complete'")
   outbound_content TEXT notnull=0 pk=0 default=None
+  kind TEXT notnull=1 pk=0 default=Some("'text'")
+  check_json TEXT notnull=0 pk=0 default=None
 TABLE messages_fts
   content  notnull=0 pk=0 default=None
 TABLE messages_fts_config
@@ -713,6 +748,7 @@ TABLE disclosure_log
   category TEXT notnull=0 pk=0 default=None
   fact_key TEXT notnull=0 pk=0 default=None
   search_query TEXT notnull=0 pk=0 default=None
+  exported_file_name TEXT notnull=0 pk=0 default=None
 TABLE document_forks
   id TEXT notnull=1 pk=1 default=None
   title TEXT notnull=1 pk=0 default=None
@@ -764,6 +800,7 @@ TABLE entity_facts
   origin_persona_id TEXT notnull=0 pk=0 default=None
   forked_from_instance_id TEXT notnull=0 pk=0 default=None
   forked_at TEXT notnull=0 pk=0 default=None
+  restricted INTEGER notnull=0 pk=0 default=None
 TABLE entity_relationships
   id TEXT notnull=0 pk=1 default=None
   from_entity_id TEXT notnull=1 pk=0 default=None
@@ -1076,6 +1113,13 @@ TABLE group_departures
   persona_id TEXT notnull=1 pk=2 default=None
   departed_at TEXT notnull=1 pk=0 default=None
   reason TEXT notnull=1 pk=0 default=None
+TABLE identity_public_keys
+  user_id TEXT notnull=0 pk=1 default=None
+  identity_public_key_hex TEXT notnull=1 pk=0 default=None
+  sharing_public_key_hex TEXT notnull=1 pk=0 default=None
+  sharing_key_epoch INTEGER notnull=1 pk=0 default=None
+  signature_hex TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE instance_config
   key TEXT notnull=0 pk=1 default=None
   value TEXT notnull=1 pk=0 default=None

@@ -55,11 +55,18 @@ const REVIEW_NOTE = "review items.id=666's trigger and items.id=690's verdict be
 // Allowlist. Keyed by file (relative to frontend/src) + rule id, not by line
 // number, so edits above a use do not invalidate it. Every entry needs a
 // one-line reason. An entry that no longer matches any finding fails the
-// test, so the list cannot rot. Empty on purpose: the first run against
-// frontend/src (items.id=826) had zero hits.
+// test, so the list cannot rot. The first run against frontend/src
+// (items.id=826) had zero hits.
 // ---------------------------------------------------------------------------
 type AllowedEntry = { file: string; rule: string; reason: string }
-const ALLOWED: AllowedEntry[] = []
+const ALLOWED: AllowedEntry[] = [
+  {
+    file: 'ErrorBoundary.tsx',
+    rule: 'identifier location',
+    reason:
+      'items.id=1088: window.location.reload() on a button press, no argument, so no content can steer it; errorScreen.test.ts pins that this is the only use',
+  },
+]
 
 // ---------------------------------------------------------------------------
 // Source rules

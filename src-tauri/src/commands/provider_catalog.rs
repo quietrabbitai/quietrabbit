@@ -73,8 +73,11 @@ pub struct CatalogSkipDto {
 #[derive(Debug, Clone, Serialize, Type)]
 pub struct CatalogConsentEffectDto {
     pub provider_id: String,
-    /// `catalog.consent.model_added | model_retired | cost_class_changed`.
+    /// `catalog.consent.model_added | model_retired | cost_class_changed |
+    /// price_increased`.
     pub reasons: Vec<String>,
+    /// Models whose use waits for a new agreement after this change.
+    pub asks_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -141,6 +144,7 @@ fn effect_dto(e: &ConsentEffect) -> CatalogConsentEffectDto {
     CatalogConsentEffectDto {
         provider_id: e.provider_id.clone(),
         reasons: e.reasons.iter().map(|r| (*r).to_owned()).collect(),
+        asks_models: e.asks_models.clone(),
     }
 }
 

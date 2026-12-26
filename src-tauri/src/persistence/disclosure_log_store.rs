@@ -242,6 +242,27 @@ pub async fn write_web_search(
     Ok(())
 }
 
+/// One file export row (items.id=1051): the event and the file's name, no folder
+/// and no content. One transaction, so a row never exists without its name.
+pub async fn write_file_export(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    file_name: &str,
+) -> Result<(), PersonalStoreError> {
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    let mut tx = sqlx::Connection::begin(&mut conn).await?;
+    let entry = crate::conductor::clipboard_copy::export_entry();
+    let id = write_conn(&mut tx, user_id, persona_id, entry).await?;
+    sqlx::query("UPDATE disclosure_log SET exported_file_name = ? WHERE id = ?")
+        .bind(file_name)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

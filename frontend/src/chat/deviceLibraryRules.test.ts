@@ -96,11 +96,11 @@ for (const file of screenFiles) {
   const api = code('deviceLibraryApi.ts')
   const calls = api.match(/devSimulatedDeviceLibrary\(\)/g) ?? []
   const guards = api.match(/if \(import\.meta\.env\.DEV\) \{/g) ?? []
-  assert.equal(calls.length, 9)
+  assert.equal(calls.length, 10)
   assert.equal(guards.length, calls.length, 'each simulated call sits in an import.meta.env.DEV block')
   const bindings = fs.readFileSync(path.join(srcDir, 'bindings.ts'), 'utf8')
   const used = [...api.matchAll(/commands\.(\w+)\(/g)].map((m) => m[1])
-  assert.equal(new Set(used).size, 9)
+  assert.equal(new Set(used).size, 10)
   for (const name of used) assert.ok(bindings.includes(`${name}: (`), `commands.${name} is not in the bindings`)
 }
 // The fake is imported by the API module and its own test only (this test names it
@@ -152,7 +152,7 @@ const at = (p: string): string => {
 }
 const chat = 'navShell.chat'
 
-// Both delete confirmations say what they delete: what QuietRabbit recorded about
+// Both delete confirmations say what they delete: what Quiet Rabbit recorded about
 // the device(s): facts, tickets and configuration changes.
 for (const key of [`${chat}.devices.confirmBody`, `${chat}.collectionConsent.manage.deleteAll.confirmBody`]) {
   const text = at(key)
@@ -193,7 +193,7 @@ for (const key of deleteCopy) {
 // The consent text's delete promise carries the approved wording.
 assert.equal(
   at(`${chat}.collectionConsent.promise.delete_device_and_linked_data`),
-  'You can delete a device and what QuietRabbit recorded about it (its facts, tickets and configuration changes).',
+  'You can delete a device and what Quiet Rabbit recorded about it (its facts, tickets and configuration changes).',
 )
 
 // A refusal because a chat is still going is a retry message, in both places.
@@ -417,3 +417,12 @@ assert.equal(canPurge('B', undefined, 'B'), false, 'no sheet on screen')
 }
 
 console.log('deviceLibraryRules.test.ts: all assertions passed')
+
+// items.id=1088: a level that could not be saved is said beside the choices too.
+{
+  const screen = code('DeviceLibrary.tsx')
+  const choices = screen.slice(screen.indexOf("level.heading')"), screen.indexOf('<fieldset className="device-library__levels"'))
+  assert.match(choices, /lib\.unsavedLevels\.includes\(sheet\.device\.handle\)/)
+  assert.match(choices, /devices\.levelUnsaved'/)
+  assert.equal(screen.match(/devices\.levelUnsaved'/g)?.length, 2, 'the list line stays')
+}

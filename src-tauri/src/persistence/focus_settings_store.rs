@@ -478,6 +478,8 @@ pub async fn update_focus_settings(
     .bind(focus_id)
     .execute(&mut *conn)
     .await?;
+    // items.id=1083: an older spare would bring the looser setting back.
+    crate::persistence::shared_spare::request(pool);
 
     Ok(FocusSettings {
         persona_id: persona_id.to_owned(),
@@ -577,6 +579,8 @@ pub async fn set_collection_consent(
             focus_id: focus_id.to_owned(),
         });
     }
+    // items.id=1083: an older spare would bring a withdrawn consent back.
+    crate::persistence::shared_spare::request(pool);
     Ok(())
 }
 

@@ -30,11 +30,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
 import { commands, type OutputInfo } from '../bindings'
-import { DocumentRow, getDocumentDisplayName } from './DocumentRow'
-import { latestReads } from '../lib/reads'
+import { DocumentRow, getDocumentLinkName } from './DocumentRow'
+import { latestReads, type ReadToken } from '../lib/reads'
 import './LibraryPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
-import { importOutcome } from './importOutcome.ts'
+import { importOutcome, importReport } from './importOutcome.ts'
+import { escapeClosesView } from './viewClose.ts'
+import { ExportPanel } from './ExportPanel'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
 import { CopyReviewModal } from '../copyReview/CopyReviewModal'
@@ -48,7 +50,7 @@ export interface LibraryPaneProps {
   personaId: string
 }
 
-type LibraryAction = 'view' | 'import' | null
+type LibraryAction = 'view' | 'import' | 'export' | null
 
 // items.id=558: the two Library views -- qr_generated is the existing
 // default, external_ingested is the new Imported view. Mirrors
@@ -141,7 +143,7 @@ function LineageLinks({
           onClick={() => onNavigate(lineage.backward as OutputInfo, openView)}
         >
           {t('navShell.libraryPane.lineageBackwardLink', {
-            name: getDocumentDisplayName(lineage.backward, t),
+            name: getDocumentLinkName(lineage.backward, t),
           })}
         </button>
       )}
@@ -153,7 +155,7 @@ function LineageLinks({
           onClick={() => onNavigate(target, openView)}
         >
           {t('navShell.libraryPane.lineageForwardLink', {
-            name: getDocumentDisplayName(target, t),
+            name: getDocumentLinkName(target, t),
           })}
         </button>
       ))}
@@ -206,6 +208,36 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     path: string
   } | null>(null)
 
+  // items.id=1088: an import belongs to the selection it was started on. One that
+  // ends after that selection is left reports above the list instead.
+  const [importReads] = useState(latestReads)
+  const [lateImport, setLateImport] = useState<{
+    personaId: string
+    status: 'error' | 'duplicate'
+    detail: string | null
+  } | null>(null)
+  // One token per selection, not per import: a second import of the same
+  // document does not silence the first.
+  const selectionRead = useRef<ReadToken | null>(null)
+  const importRead = useCallback(
+    () => (selectionRead.current ??= importReads.begin()),
+    [importReads],
+  )
+  const personaRef = useRef(personaId)
+  const sourceViewRef = useRef(sourceView)
+  useEffect(() => {
+    personaRef.current = personaId
+    sourceViewRef.current = sourceView
+  })
+
+  // Drops what was started for the selection being left.
+  const dropSelectionReads = useCallback(() => {
+    dropCopy()
+    importReads.cancel()
+    selectionRead.current = null
+    setLateImport(null)
+  }, [dropCopy, importReads])
+
   // items.id=573: set when a lineage link jumps across the qr_generated/
   // external_ingested toggle -- the sourceView-change effect below resets
   // selection and re-fetches `outputs` from scratch, so the actual
@@ -221,10 +253,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(null)
     setViewedOutput(null)
     setViewError(null)
-    dropCopy()
+    dropSelectionReads()
     setImportStatus(null)
     setImportError(null)
-  }, [dropCopy])
+  }, [dropSelectionReads])
 
   // items.id=558: switching Persona always lands back on the default
   // qr_generated view, per the design's own "resetting to the default
@@ -318,10 +350,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(openView ? 'view' : null)
     setViewedOutput(null)
     setViewError(null)
-    dropCopy()
+    dropSelectionReads()
     setImportStatus(null)
     setImportError(null)
-  }, [dropCopy])
+  }, [dropSelectionReads])
 
   // Completes a cross-sourceView lineage jump once the target is confirmed
   // present in the freshly-loaded `outputs` list (see navigateToLineageTarget
@@ -333,6 +365,17 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     applyLineageSelection(match.id, pendingLineageTarget.openView)
     setPendingLineageTarget(null)
   }, [outputs, pendingLineageTarget, applyLineageSelection])
+
+  // items.id=1088: back to the list, at the row the document was opened from.
+  const paneRef = useRef<HTMLElement>(null)
+  const closeView = useCallback(() => {
+    setAction(null)
+    setViewedOutput(null)
+    setViewError(null)
+    const row = paneRef.current?.querySelector<HTMLElement>(`[data-output-id="${selectedOutputId}"]`)
+    row?.scrollIntoView({ block: 'nearest' })
+    row?.focus()
+  }, [selectedOutputId])
 
   // 'Copy document': the stored text, read fresh, then the review.
   const handleCopy = useCallback(() => {
@@ -355,7 +398,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   // itself is the only gate -- no extra confirmation dialog, and no
   // sensitivity/focus picker either. decisions.id=827 confirmed the button
   // only renders when a document is selected (enforced again below in JSX),
-  // so focus_slug/sensitivity always have a source to inherit from -- there's
+  // so the Focus and sensitivity always have a source to inherit from -- there's
   // no unselected case for a picker to disambiguate. Every picked file is
   // passed to store_ingested_document as file_path (never content, unlike
   // the old hidden-input/File.text() flow this replaces) -- the backend
@@ -368,26 +411,36 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   // items.id=596: an exact duplicate of an earlier import in this Persona is not
   // stored unless importDuplicate is set; the pane shows a notice instead.
   const runImport = useCallback(
-    (path: string, importDuplicate: boolean) => {
+    (path: string, importDuplicate: boolean, read: ReadToken = importRead()) => {
       if (selectedOutputId === null) return
       const selected = outputs.find((o) => o.id === selectedOutputId)
-      const focusSlug = selected?.focus_slug ?? null
 
-      setAction('import')
-      setImportStatus('pending')
-      setImportError(null)
-      setDuplicateOf(null)
+      // items.id=1088: every status of this import goes through here.
+      const report = (status: 'pending' | 'success' | 'error' | 'duplicate', detail: string | null) => {
+        const where = importReport(status, read.stale, personaRef.current === personaId)
+        if (where === 'here') {
+          setAction('import')
+          setImportStatus(status)
+          setImportError(status === 'error' ? detail : null)
+        } else if (where === 'above' && (status === 'error' || status === 'duplicate')) {
+          setLateImport({ personaId, status, detail })
+        }
+      }
 
-      if (!selected || focusSlug === null) {
-        setImportStatus('error')
-        setImportError(t('navShell.libraryPane.importMissingFocusError'))
+      setLateImport(null)
+      if (!read.stale) setDuplicateOf(null)
+      report('pending', null)
+
+      if (!selected) {
+        report('error', t('navShell.libraryPane.importMissingFocusError'))
         return
       }
 
+      // The file is stored and linked whatever is selected by then.
       return commands
         .storeIngestedDocument(
           personaId,
-          focusSlug,
+          selected.home_focus_id,
           selected.project_entity_id,
           selected.sensitivity,
           null,
@@ -396,68 +449,78 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         )
         .then((storeResult) => {
           if (storeResult.status !== 'ok') {
-            setImportStatus('error')
-            setImportError(storeResult.error)
+            report('error', storeResult.error)
             return
           }
           const outcome = importOutcome(storeResult.data)
           if (outcome.kind === 'duplicate') {
-            setImportStatus('duplicate')
-            setDuplicateOf({
-              outputId: outcome.earlierOutputId,
-              name: outcome.earlierName,
-              path,
-            })
+            if (!read.stale) {
+              setDuplicateOf({
+                outputId: outcome.earlierOutputId,
+                name: outcome.earlierName,
+                path,
+              })
+            }
+            report('duplicate', outcome.earlierName)
             return
           }
           if (outcome.kind === 'malformed') {
-            setImportStatus('error')
-            setImportError('')
+            report('error', '')
             return
           }
           return commands
-              .updateActiveDocument(outcome.outputId, selectedOutputId,personaId)
-              .then((linkResult) => {
-                if (linkResult.status !== 'ok') {
-                  setImportStatus('error')
-                  setImportError(linkResult.error)
-                  return
-                }
-                setImportStatus('success')
-                const read = listReads.begin()
-                commands.listOutputs(personaId, null, null, null, sourceView).then((result) => {
-                  if (read.stale) return
-                  if (result.status === 'ok') setOutputs(result.data)
-                })
+            .updateActiveDocument(outcome.outputId, selectedOutputId, personaId)
+            .then((linkResult) => {
+              if (linkResult.status !== 'ok') {
+                report('error', linkResult.error)
+                return
+              }
+              report('success', null)
+              if (personaRef.current !== personaId) return
+              const list = listReads.begin()
+              commands.listOutputs(personaId, null, null, null, sourceViewRef.current).then((result) => {
+                if (list.stale) return
+                if (result.status === 'ok') setOutputs(result.data)
               })
+            })
         })
+        .catch((err: unknown) => report('error', err instanceof Error ? err.message : String(err)))
     },
-    [selectedOutputId, personaId, outputs, sourceView, t],
+    [selectedOutputId, personaId, outputs, t, importRead, listReads],
   )
 
   const handleImportClick = useCallback(() => {
     if (selectedOutputId === null) return
+    // Taken before the picker: the selection can change while it is open.
+    const read = importRead()
 
     open({ multiple: false, directory: false })
       .then((path) => {
         if (path === null) return // dialog cancelled
-        return runImport(path, false)
+        return runImport(path, false, read)
       })
       .catch((err: unknown) => {
+        if (read.stale) return
         setAction('import')
         setImportStatus('error')
         setImportError(err instanceof Error ? err.message : String(err))
       })
-  }, [selectedOutputId, runImport])
+  }, [selectedOutputId, runImport, importRead])
 
   // items.id=596: "Import anyway" sends the same file again, allowing the duplicate.
   const handleImportAnyway = useCallback(() => {
     if (duplicateOf === null) return
-    Promise.resolve(runImport(duplicateOf.path, true)).catch((err: unknown) => {
-      setImportStatus('error')
-      setImportError(err instanceof Error ? err.message : String(err))
-    })
+    void runImport(duplicateOf.path, true)
   }, [duplicateOf, runImport])
+
+  // items.id=1051: a saved export shows its mark on the row.
+  const refreshList = useCallback(() => {
+    const read = listReads.begin()
+    commands.listOutputs(personaId, null, null, null, sourceViewRef.current).then((result) => {
+      if (read.stale) return
+      if (result.status === 'ok') setOutputs(result.data)
+    })
+  }, [personaId, listReads])
 
   // items.id=558: the discoverable entry point toggles between the two
   // views -- no separate "close" affordance needed, since re-clicking it
@@ -475,7 +538,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(null)
     setViewedOutput(null)
     setViewError(null)
-    dropCopy()
+    dropSelectionReads()
     setImportStatus(null)
     setImportError(null)
   }
@@ -520,7 +583,17 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
       : 'navShell.libraryPane.viewLibraryLink'
 
   return (
-    <div className="library-pane">
+    <section
+      className="library-pane"
+      aria-label={t('navShell.libraryPane.listHeading')}
+      ref={paneRef}
+      onKeyDown={(e) => {
+        const saving = paneRef.current?.querySelector('[data-export-saving]') != null
+        if (!escapeClosesView(e.key, action, copyState.phase, saving)) return
+        e.preventDefault()
+        closeView()
+      }}
+    >
       <div className="library-pane__heading-row">
         <h2 className="library-pane__heading">
           {t(
@@ -566,6 +639,17 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           )}
         </p>
       )}
+      {lateImport !== null && lateImport.personaId === personaId && (
+        <p role="alert" className="library-pane__copy-error">
+          {lateImport.status === 'error'
+            ? t('navShell.libraryPane.importElsewhereError', {
+                message: sharedErrorText(t, lateImport.detail ?? ''),
+              })
+            : lateImport.detail === null
+              ? t('navShell.libraryPane.importDuplicateNoticeNoName')
+              : t('navShell.libraryPane.importDuplicateNotice', { name: lateImport.detail })}
+        </p>
+      )}
       {outputs.length > 0 && (
         <ul className="library-pane__list">
           {outputs.map((output) => (
@@ -589,6 +673,12 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
                   >
                     {t('navShell.libraryPane.copyButton')}
                   </button>
+                  {/* decisions.id=1011: the user's own documents, not imports. */}
+                  {output.source === 'qr_generated' && (
+                    <button type="button" onClick={() => setAction('export')}>
+                      {t('navShell.libraryPane.export.button')}
+                    </button>
+                  )}
                   <span className="library-pane__row-actions-divider" aria-hidden="true" />
                   <button type="button" onClick={handleImportClick}>
                     {t('navShell.libraryPane.importButton')}
@@ -611,7 +701,11 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
       )}
 
       {action === 'view' && (
-        <div className="library-pane__action-pane">
+        // Focusable, so a click on the text keeps the keyboard in the pane.
+        <div className="library-pane__action-pane" tabIndex={-1}>
+          <button type="button" className="library-pane__close" onClick={closeView}>
+            {t('navShell.libraryPane.closeView')}
+          </button>
           {(viewedLineage.backward !== null || viewedLineage.forward.length > 0) && (
             <div className="library-pane__document-header">
               <LineageLinks lineage={viewedLineage} onNavigate={navigateToLineageTarget} openView={true} />
@@ -643,6 +737,15 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           <CopyReviewNotice review={copyReview} />
         </div>
       )}
+      {action === 'export' && selectedOutputId !== null && (
+        <ExportPanel
+          key={selectedOutputId}
+          outputId={selectedOutputId}
+          personaId={personaId}
+          onSaved={refreshList}
+          onClose={closeView}
+        />
+      )}
       {action === 'import' && (
         <div className="library-pane__action-pane">
           {importStatus === 'pending' && <p>{t('navShell.libraryPane.importPending')}</p>}
@@ -673,6 +776,6 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         review={copyReview}
         labels={{ focusContext: t('copyReview.focusContext') }}
       />
-    </div>
+    </section>
   )
 }

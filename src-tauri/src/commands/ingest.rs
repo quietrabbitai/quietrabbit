@@ -433,8 +433,8 @@ pub struct DuplicateDocument {
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
-pub async fn store_ingested_document(
-    app_handle: tauri::AppHandle,
+pub async fn store_ingested_document<R: tauri::Runtime>(
+    app_handle: tauri::AppHandle<R>,
     persona_id: String,
     key_registry: State<'_, KeyRegistry>,
     pool: tauri::State<'_, sqlx::SqlitePool>,

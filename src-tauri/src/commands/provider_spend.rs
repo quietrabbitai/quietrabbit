@@ -38,12 +38,16 @@ use crate::persistence::provider_models_store::{get_live_model_conn, get_refresh
 use crate::persistence::provider_spend_store::{
     self as store, LimitMetric, LimitPeriod, LimitRow, LimitSpec, ScopeKind, UsageFilter,
 };
+use crate::persistence::provider_store::ModelStatus;
 use crate::persistence::provider_store::{self, Provider, ProviderModel};
+use crate::persistence::user_provider_preference_store::resolve_model_selection;
 use crate::spend::calibration::applied_from;
 use crate::spend::codes::{Code, WarningTier};
+use crate::spend::consent_check;
+use crate::spend::consent_terms::{CatalogRows, Verdict};
 use crate::spend::disclosure::{
-    attributes_hash, compute_warnings, cost_class_of, effective_attributes,
-    provider_can_cost_money, CostClass, ModelNotes, PriceView, Warning, WarningInput,
+    compute_warnings, cost_class_of, effective_attributes, provider_can_cost_money, CostClass,
+    ModelNotes, PriceView, Warning, WarningInput,
 };
 use crate::spend::estimate::{
     expected_micros, input_tokens_estimate, worst_case, NEUTRAL_PERMILLE,
@@ -173,6 +177,10 @@ pub enum ConsentAction {
 pub struct RecordConsentRequest {
     pub provider_id: String,
     pub action: ConsentAction,
+    /// The model the screen showed (items.id=731). Absent: the account's chosen
+    /// model, else the one this account follows, else the catalog default, as
+    /// `get_provider_disclosure` picks it.
+    pub model_id: Option<String>,
     /// Required for `consent`: the `attributes_hash` the screen displayed.
     pub attributes_hash: Option<String>,
     /// Required for `consent` when the provider can cost money and no cap
@@ -398,6 +406,49 @@ pub(crate) struct Catalog {
     pub(crate) pricing_texts: Vec<(String, Option<String>)>,
 }
 
+impl Catalog {
+    pub(crate) fn rows(&self) -> CatalogRows<'_> {
+        CatalogRows {
+            provider: &self.provider,
+            models: &self.models,
+            pricing_texts: &self.pricing_texts,
+        }
+    }
+}
+
+/// The model a consent or a disclosure is about: the catalog's row, else the
+/// one the user's own live list names. `None` names the catalog default.
+async fn model_for(
+    conn: &mut SqliteConnection,
+    cat: &Catalog,
+    model_id: Option<&str>,
+) -> Result<Option<ProviderModel>, String> {
+    if let Some(row) = pick_model(cat, model_id) {
+        return Ok(Some(row.clone()));
+    }
+    let Some(id) = model_id else {
+        return Ok(None);
+    };
+    let live = get_live_model_conn(conn, &cat.provider.id, id)
+        .await
+        .map_err(|e| internal("live model", e))?;
+    let default = cat.models.iter().find(|m| m.is_default);
+    Ok(live.map(|row| synthesize_live_model(default, &row)))
+}
+
+/// The account's own model when a command names none: its account-wide choice.
+/// The followed model and the default come after, in the callers.
+async fn account_model(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    provider_id: &str,
+) -> Result<Option<String>, String> {
+    let chosen = resolve_model_selection(conn, user_id, None, None, provider_id)
+        .await
+        .map_err(|e| internal("model selection", e))?;
+    Ok(chosen.map(|s| s.model_id))
+}
+
 pub(crate) async fn load_catalog(
     pool: &sqlx::SqlitePool,
     provider_id: &str,
@@ -470,6 +521,14 @@ pub(crate) async fn disclosure_impl(
     model_id: Option<&str>,
     sensitive_persona: bool,
 ) -> Result<ProviderDisclosure, String> {
+    // With no model named, the one this account follows, as a call resolves it.
+    let followed = match model_id {
+        Some(_) => None,
+        None => store::get_followed_model_conn(conn, &cat.provider.id)
+            .await
+            .map_err(|e| internal("followed model", e))?,
+    };
+    let model_id = model_id.or(followed.as_deref());
     let curated = pick_model(cat, model_id);
     // A model only the user's live list names is "available, not reviewed"
     // (items.id=711): it gets the provider's attributes plus its own model_notes.
@@ -501,7 +560,6 @@ pub(crate) async fn disclosure_impl(
         }
     }
     let model = curated.or(live_model.as_ref());
-    let hash = attributes_hash(&cat.provider, &cat.models, &cat.pricing_texts);
 
     let quote = match model {
         Some(m) => {
@@ -540,8 +598,18 @@ pub(crate) async fn disclosure_impl(
     let standing = store::consent_standing_conn(conn, &cat.provider.id)
         .await
         .map_err(|e| internal("consent lookup", e))?;
+    // The hash of what this screen shows, and the gate's own verdict on it.
+    let (hash, verdict) = match model {
+        Some(m) => {
+            let (verdict, document) = consent_check::judge(conn, cat.rows(), m)
+                .await
+                .map_err(|e| internal("consent check", e))?;
+            (document.hash(), Some(verdict))
+        }
+        None => (String::new(), None),
+    };
     let consent_state = match &standing.current {
-        Some(c) if c.attributes_hash == hash => Code::ConsentStateCurrent,
+        Some(_) if verdict == Some(Verdict::Covered) => Code::ConsentStateCurrent,
         Some(_) => Code::ConsentStateStale,
         None if standing.any_row => Code::ConsentStateRevoked,
         None => Code::ConsentStateNone,
@@ -629,6 +697,10 @@ pub async fn get_provider_disclosure(
     let mut conn = store::open(&user_id, &key_hex_str)
         .await
         .map_err(|e| internal("open spend store", e))?;
+    let model_id = match model_id {
+        Some(id) => Some(id),
+        None => account_model(&mut conn, &user_id, &provider_id).await?,
+    };
     disclosure_impl(&mut conn, &cat, model_id.as_deref(), sensitive_persona).await
 }
 
@@ -655,12 +727,26 @@ pub(crate) async fn consent_impl(
         ConsentAction::Consent => {
             // The consent quotes back what the screen showed. A hash that is
             // not the current one means the attributes changed underneath it.
-            let current = attributes_hash(&cat.provider, &cat.models, &cat.pricing_texts);
+            let followed = store::get_followed_model_conn(conn, &cat.provider.id)
+                .await
+                .map_err(|e| internal("followed model", e))?;
+            let wanted = req.model_id.as_deref().or(followed.as_deref());
+            let model = model_for(conn, cat, wanted)
+                .await?
+                .ok_or_else(|| "unknown_model".to_owned())?;
+            let document = cat.rows().document(&model);
+            // A followed model that is gone or retired is replaced by this one.
+            let keep_followed = match followed.as_deref() {
+                Some(id) => model_for(conn, cat, Some(id))
+                    .await?
+                    .is_some_and(|m| m.status != ModelStatus::Retired),
+                None => false,
+            };
             let shown = req
                 .attributes_hash
                 .as_deref()
                 .ok_or_else(|| "attributes_hash_required".to_owned())?;
-            if shown != current {
+            if shown != document.hash() {
                 return Err("attributes_changed".to_owned());
             }
 
@@ -712,9 +798,28 @@ pub(crate) async fn consent_impl(
                         }
                     }
                 }
-                store::insert_consent_conn(conn, &cat.provider.id, &current, no_cap_confirmed, now)
+                let pid = cat.provider.id.as_str();
+                store::insert_consent_conn(
+                    conn,
+                    pid,
+                    &model.model_id,
+                    &document.text(),
+                    no_cap_confirmed,
+                    now,
+                )
+                .await
+                .map_err(|e| internal("record consent", e))?;
+                // An explicit agreement is the one thing that moves a baseline.
+                let terms = serde_json::to_string(&document.model)
+                    .map_err(|e| internal("model terms", e))?;
+                store::set_baseline_conn(conn, pid, &model.model_id, &terms, now)
                     .await
-                    .map_err(|e| internal("record consent", e))?;
+                    .map_err(|e| internal("record model terms", e))?;
+                if !keep_followed {
+                    store::set_followed_model_conn(conn, pid, &model.model_id, now)
+                        .await
+                        .map_err(|e| internal("record followed model", e))?;
+                }
                 Ok(())
             }
             .await;
@@ -751,6 +856,10 @@ pub async fn record_provider_consent(
     let mut conn = store::open(&user_id, &key_hex_str)
         .await
         .map_err(|e| internal("open spend store", e))?;
+    let mut request = request;
+    if request.model_id.is_none() {
+        request.model_id = account_model(&mut conn, &user_id, &request.provider_id).await?;
+    }
     consent_impl(&mut conn, &cat, &request, Utc::now()).await
 }
 

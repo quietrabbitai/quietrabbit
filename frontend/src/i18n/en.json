@@ -1,4 +1,9 @@
 {
+  "errorScreen": {
+    "title": "Something went wrong on this screen.",
+    "body": "What you had saved is still there. Text you had typed and not sent may be lost.",
+    "reload": "Reload"
+  },
   "auth": {
     "createAccount": {
       "heading": "Create your account",
@@ -8,6 +13,7 @@
       "submitting": "Creating your account…",
       "failed": "Couldn't create your account: {{message}}",
       "noAccount": "There is no account on this computer yet. Create one.",
+      "listLost": "Quiet Rabbit found accounts on this computer but can't read its list of them. Don't delete anything, and ask for help.",
       "checkFailed": "Quiet Rabbit couldn't check whether an account exists: {{message}}",
       "tryAgain": "Try again",
       "errors": {
@@ -55,7 +61,11 @@
       "invalidCredentials": "That display name and password didn't match.",
       "legacyAccount": "This account was created before the data-key format and can't be opened.",
       "rolledBack": "Nothing was changed. Your old password still works.",
-      "resumeFailed": "The unfinished change couldn't be completed right now, and nothing is lost. Try again, use your recovery phrase, or restart QuietRabbit if it keeps failing."
+      "resumeFailed": "The unfinished change couldn't be completed right now, and nothing is lost. Try again, use your recovery phrase, or restart Quiet Rabbit if it keeps failing.",
+      "fileDamaged": "Quiet Rabbit can't open one of your account files because it is damaged. Nothing has been deleted. Leave your files where they are.",
+      "fileBusy": "Another program is using your files. Close it, then sign in again.",
+      "diskFull": "Your disk is full. Free some space, then sign in again.",
+      "fileUnreadable": "Quiet Rabbit couldn't open one of your account files. Nothing has been deleted. Restart Quiet Rabbit, then try again."
     },
     "passwordField": {
       "show": "Show password"
@@ -142,7 +152,9 @@
       "showHeading": "Your new recovery phrase",
       "showIntro": "Write these 24 words down in order and keep them somewhere safe and offline. They are shown only once.",
       "wordsLabel": "Recovery phrase words",
-      "showWarning": "Anyone who has these words can unlock your data, and QuietRabbit cannot show them again. There is no copy button on purpose.",
+      "showWarning": "Anyone who has these words can unlock your data, and Quiet Rabbit cannot show them again. There is no copy button on purpose.",
+      "checkFollows": "On the next screen you'll be asked for {{count}} of these words.",
+      "showAgain": "Show the words again",
       "writtenDown": "I've written them down",
       "confirmHeading": "Check your recovery phrase",
       "confirmIntro": "The words are hidden now. To check that you have them, enter the words at these positions.",
@@ -170,8 +182,8 @@
       "progressLabel": "Progress",
       "percent": "{{percent}}%",
       "largeStepHint": "The largest step shows no percentage while it runs. It is still working.",
-      "keepOpen": "This can take a while for a large account. Please keep QuietRabbit open until it finishes.",
-      "crashSafe": "If QuietRabbit closes or stops part-way, nothing is lost. The change finishes the next time you sign in: use the password you just set, or your recovery phrase.",
+      "keepOpen": "This can take a while for a large account. Please keep Quiet Rabbit open until it finishes.",
+      "crashSafe": "If Quiet Rabbit closes or stops part-way, nothing is lost. The change finishes the next time you sign in: use the password you just set, or your recovery phrase.",
       "outcome": {
         "complete": "The change is finished. Your data is protected under the new key from now on. Copies or backups made before the change can still be opened with the credentials you used before it.",
         "rolledBack": "Nothing was changed. Your old password still works.",
@@ -180,7 +192,7 @@
       "close": "Close"
     },
     "sessionLocked": {
-      "idle": "You were signed out because QuietRabbit was idle for too long. Sign in again to continue.",
+      "idle": "You were signed out because Quiet Rabbit was idle for too long. Sign in again to continue.",
       "expired": "Your session reached its time limit. Sign in again to continue.",
       "keyEpochChanged": "Your account was changed from another window or session. Sign in again to continue.",
       "generic": "You were signed out. Sign in again to continue.",
@@ -196,6 +208,7 @@
       "cancel": "Cancel",
       "noticeTitle": "Some data couldn't be carried over",
       "noticeFooter": "Quiet Rabbit kept each damaged file without changing it, but can no longer open it. Everything else was carried over.",
+      "noticeFooterSettings": "Quiet Rabbit kept each damaged file without changing it. Check your limits and providers before you go on.",
       "ok": "OK",
       "unnamedPersona": "one of your Personas",
       "confirm": {
@@ -205,9 +218,21 @@
         "focusNotes": "The notes for a Focus in {{persona}} are damaged and can't be carried over.",
         "topicState": "The working state of a Topic in {{persona}} is damaged and can't be carried over.",
         "sharedCopy": "A copy of a Persona shared with you is damaged and can't be carried over. It only comes back after the person sharing it changes something.",
-        "savedConnections": "Your saved connections, keys and Persona names are damaged and can't be carried over.",
+        "savedConnections": "Your settings file is damaged. Only the parts that can still be read are carried over, and you'll be asked again before an online provider is used.",
         "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and can't be carried over.",
-        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and can't be carried over."
+        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and can't be carried over.",
+        "settingsFile": "Your settings file was damaged, so Quiet Rabbit made a new one.",
+        "consentsAskedAgain": "Quiet Rabbit will ask you again before it uses an online provider.",
+        "choicesAgain": "Choose your providers again. The ones you turned down stay turned down.",
+        "keysLost": "Some saved provider keys couldn't be read. Add them again.",
+        "limitsLost": "Some spending limits couldn't be read. Set them again.",
+        "usageLow": "Some spending records couldn't be read, so your totals may be too low.",
+        "namesLost": "Some Persona names couldn't be read. Those Personas are treated as protected.",
+        "foldersLost": "Some sharing folders couldn't be read, so that sharing is paused. If you had withdrawn a share, the other person may not have been told.",
+        "otherSettingsLost": "Some other settings couldn't be read.",
+        "sharingLost": "Your sharing code or your shares may be lost. If so, your code is new: check codes again with each person and share again.",
+        "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them.",
+        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names, your sharing code and your sharing folders."
       },
       "notice": {
         "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
@@ -218,7 +243,19 @@
         "sharedCopy": "A copy of a Persona shared with you is damaged and couldn't be carried over. It only comes back after the person sharing it changes something.",
         "savedConnections": "Your saved connections, keys and Persona names are damaged and couldn't be carried over.",
         "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and couldn't be carried over.",
-        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and couldn't be carried over."
+        "savedResultFiles": "A file saved with a result in {{persona}} is damaged and couldn't be carried over.",
+        "settingsFile": "Your settings file was damaged, so Quiet Rabbit made a new one.",
+        "consentsAskedAgain": "Quiet Rabbit will ask you again before it uses an online provider.",
+        "choicesAgain": "Choose your providers again. The ones you turned down stay turned down.",
+        "keysLost": "Some saved provider keys couldn't be read. Add them again.",
+        "limitsLost": "Some spending limits couldn't be read. Set them again.",
+        "usageLow": "Some spending records couldn't be read, so your totals may be too low.",
+        "namesLost": "Some Persona names couldn't be read. Those Personas are treated as protected.",
+        "foldersLost": "Some sharing folders couldn't be read, so that sharing is paused. If you had withdrawn a share, the other person may not have been told.",
+        "otherSettingsLost": "Some other settings couldn't be read.",
+        "sharingLost": "Your sharing code or your shares may be lost. If so, your code is new: check codes again with each person and share again.",
+        "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them.",
+        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names, your sharing code and your sharing folders."
       }
     },
     "rotationErrors": {
@@ -235,10 +272,10 @@
       "rotationInProgress": "A password or recovery change is already running or waiting to finish. Let it finish, then try again.",
       "activeRuns_one": "{{count}} task is still running. Wait for it to finish or cancel it, then try again. Nothing was changed.",
       "activeRuns_other": "{{count}} tasks are still running. Wait for them to finish or cancel them, then try again. Nothing was changed.",
-      "busy": "QuietRabbit is busy with something else right now, for example a chat reply that is still being written. Wait for it to finish, then try again. Nothing was changed.",
+      "busy": "Quiet Rabbit is busy with something else right now, for example a chat reply that is still being written. Wait for it to finish, then try again. Nothing was changed.",
       "insufficientSpace": "There isn't enough free disk space. This change needs about {{needed}} MB free and {{available}} MB is available. Free up some space and try again. Nothing was changed.",
-      "freeSpaceUnknown": "QuietRabbit couldn't check how much disk space is free, so the change didn't start. Nothing was changed.",
-      "unrecognisedFiles": "Your account's data folder contains files QuietRabbit doesn't recognise, so the change didn't start. Nothing was changed. If you added files there yourself, move them elsewhere and try again.",
+      "freeSpaceUnknown": "Quiet Rabbit couldn't check how much disk space is free, so the change didn't start. Nothing was changed.",
+      "unrecognisedFiles": "Your account's data folder contains files Quiet Rabbit doesn't recognise, so the change didn't start. Nothing was changed. If you added files there yourself, move them elsewhere and try again.",
       "databaseUnreadable": "Part of your data couldn't be opened, so the change didn't start. Nothing was changed.",
       "epochChanged": "Your account was changed from another window or session. Sign in again to continue.",
       "rotationAlreadyComplete": "That change had already finished, so it can't be cancelled. Sign in with the new password or your recovery phrase to complete it.",
@@ -248,7 +285,7 @@
       "confirmationFailed": "Those words don't match your new recovery phrase. Check the word numbers and try again. After several wrong tries the phrase is discarded and you start again.",
       "attemptNotSaved": "Quiet Rabbit couldn't write to your disk, so it didn't check your password. Make sure the disk isn't full, then try again.",
       "recoveryKeyUnverified": "Your password wasn't changed, and nothing else was either. First use \"Create a new recovery phrase\" on this screen, then change your password.",
-      "internal": "Something went wrong. Try again, and if it keeps happening, restart QuietRabbit.",
+      "internal": "Something went wrong. Try again, and if it keeps happening, restart Quiet Rabbit.",
       "currentPasswordWrong": "That isn't your current password.",
       "rolledBackNewPhrase": "Nothing was changed. Your old password and recovery phrase still work.",
       "needsResumeNewPhrase": "The change didn't finish, and nothing is lost. It will finish the next time you sign in with your password or your new recovery phrase. Keep the new phrase safe: the old one may stop working.",
@@ -258,13 +295,13 @@
       "cancelInvalidCredentials": "That isn't the new password or the recovery phrase for the pending change.",
       "writersActive": "A reply or task is still running. Choose whether to finish it first or stop it, then try again. Nothing was changed.",
       "writersStillRunning": "Something is still running. Nothing was changed. Try again, or wait for it to finish.",
-      "writerNotStopping": "It didn't stop in time. Nothing was changed. Close QuietRabbit, open it again, and then make the change again.",
+      "writerNotStopping": "It didn't stop in time. Nothing was changed. Close Quiet Rabbit, open it again, and then make the change again.",
       "drainCancelled": "Cancelled. Nothing was changed."
     },
     "rotationWriters": {
       "ask": {
         "title": {
-          "replies": "QuietRabbit is still writing a reply.",
+          "replies": "Quiet Rabbit is still writing a reply.",
           "tasks": "A task is still running.",
           "both": "A reply and a task are still running."
         },
@@ -296,7 +333,7 @@
       },
       "notStopping": {
         "title": "It didn't stop.",
-        "body": "Nothing was changed. Close QuietRabbit, open it again, and then make the change again.",
+        "body": "Nothing was changed. Close Quiet Rabbit, open it again, and then make the change again.",
         "ok": "OK"
       }
     },
@@ -313,6 +350,14 @@
     }
   },
   "navShell": {
+    "damagedPersonaFile": {
+      "personalFacts": "What Quiet Rabbit knows about this Persona is damaged and can't be opened. If you start a new one, shared groups and live sharing of it need to be set up again.",
+      "chatHistory": "The chat history for this Persona is damaged and can't be opened.",
+      "savedResults": "The saved results and Topics for this Persona are damaged and can't be opened.",
+      "setAside": "Set it aside and start a new one",
+      "restart": "Set aside. Restart Quiet Rabbit so that every screen uses the new file.",
+      "failed": "Quiet Rabbit couldn't set the file aside. Nothing was changed. Restart Quiet Rabbit, then try again."
+    },
     "personaLoadError": "Could not load personas: {{message}}",
     "privacyCheck": {
       "placeholder": "[PLACEHOLDER - Chat-BRAND] Privacy check unavailable",
@@ -426,6 +471,7 @@
       "firstUseLine": "You're in your {{name}} space.",
       "loadError": "Could not load messages: {{message}}",
       "sendError": "Could not send: {{message}}",
+      "refusedBack": "Your message wasn't sent. It is back in the message box.",
       "inputLabel": "Message",
       "inputPlaceholder": "Type a message…",
       "sendButton": "Send",
@@ -437,6 +483,23 @@
       "replyDidNotFinish": "That reply didn't finish.",
       "replyStopped": "This reply was stopped.",
       "replyStoppedPartway": "This reply was stopped. It shows what was written up to then.",
+      "draftCheck": {
+        "keep": "Keep it",
+        "remove": "Remove it",
+        "give": "Give the right one",
+        "instead": "What should it say instead of {{said}}?",
+        "apply": "Make these changes",
+        "kept": "Kept as it is.",
+        "writeAgain": "Write it again",
+        "keepThisOne": "Keep this one",
+        "newer": "There is a newer version of this draft. Make the change to the newest one?",
+        "yes": "Yes",
+        "no": "No",
+        "failed": "I couldn't make that change. The draft is as it was.",
+        "partly": "Part of that change was saved. Check your Library before you use the draft.",
+        "version": "Version {{version}}. Changed: {{list}}.",
+        "writeAgainMessage": "Write it again using only what I told you."
+      },
       "replyLengthLimit": "This reply reached its length limit.",
       "continueButton": "Continue",
       "stop": "Stop",
@@ -490,10 +553,10 @@
         "intro": "To help with your devices, Tech Support can keep notes about your equipment and the problems you have had. Please read what that means before you choose.",
         "promise": {
           "collects_listed_categories_only": "It saves only the kinds of information Tech Support lists, and nothing else.",
-          "never_shared_outside_qr_without_review": "What it saves stays in QuietRabbit. It is never shared outside QuietRabbit, and never used in a cloud conversation without your review.",
+          "never_shared_outside_qr_without_review": "What it saves stays in Quiet Rabbit. It is never shared outside Quiet Rabbit, and never used in a cloud conversation without your review.",
           "per_session_opt_out": "You can turn saving off for a single chat.",
           "withdraw_any_time": "You can stop it at any time.",
-          "delete_device_and_linked_data": "You can delete a device and what QuietRabbit recorded about it (its facts, tickets and configuration changes)."
+          "delete_device_and_linked_data": "You can delete a device and what Quiet Rabbit recorded about it (its facts, tickets and configuration changes)."
         },
         "declineNote": "Tech Support still works if you choose not to save. It just will not remember anything between chats.",
         "allow": "Allow Tech Support to remember",
@@ -512,7 +575,7 @@
           "statusDeclined": "Tech Support is not saving anything. You chose to use it without saving.",
           "statusWithdrawn": "Tech Support has stopped saving.",
           "statusNotAsked": "Tech Support has not been set up to remember.",
-          "staysUntilDeleted": "Stopping does not delete anything. What QuietRabbit already knows stays until you delete it.",
+          "staysUntilDeleted": "Stopping does not delete anything. What Quiet Rabbit already knows stays until you delete it.",
           "withdrawPending": "Tech Support has already stopped saving, but the record of your choice could not be written ({{message}}). Press Stop remembering again to finish.",
           "stop": "Stop remembering",
           "stopping": "Stopping…",
@@ -520,7 +583,7 @@
           "deleteAll": {
             "button": "Delete everything Tech Support recorded about my devices",
             "confirmTitle": "Delete everything Tech Support recorded about your devices?",
-            "confirmBody": "This permanently deletes every device Tech Support has saved, with what QuietRabbit recorded about them (their facts, tickets and configuration changes), and cancels any Tech Support chat that is still waiting.",
+            "confirmBody": "This permanently deletes every device Tech Support has saved, with what Quiet Rabbit recorded about them (their facts, tickets and configuration changes), and cancels any Tech Support chat that is still waiting.",
             "confirmNotDeleted": "It does not delete your chat history, anything written in earlier replies, or the record of your choices about what Tech Support remembers.",
             "confirmPermanent": "This cannot be undone.",
             "confirm": "Delete everything",
@@ -568,7 +631,7 @@
         "delete": "Delete this device",
         "checking": "Checking what would be deleted…",
         "confirmTitle": "Delete {{name}}?",
-        "confirmBody": "This permanently deletes what QuietRabbit recorded about {{name}}: {{facts}} facts, {{cases}} tickets and {{changes}} configuration changes.",
+        "confirmBody": "This permanently deletes what Quiet Rabbit recorded about {{name}}: {{facts}} facts, {{cases}} tickets and {{changes}} configuration changes.",
         "confirmNotDeleted": "It does not delete your chat history, anything written in earlier replies, or the record of your choices about what Tech Support remembers.",
         "confirmPermanent": "This cannot be undone.",
         "confirmDelete": "Delete",
@@ -610,19 +673,56 @@
       "emptyListImported": "No imported documents yet.",
       "viewImportedLink": "View imported documents →",
       "viewLibraryLink": "View library →",
-      "itemLabel": "{{type}} -- {{date}}",
+      "itemLabel": "{{name}} -- {{date}}",
+      "untitled": "Untitled",
       "detailLoadError": "Could not load this output: {{message}}",
       "viewButton": "View",
+      "closeView": "Close",
       "copyButton": "Copy document",
       "importButton": "Import new version",
       "importPending": "Importing…",
       "importSuccess": "Imported as a new version.",
+      "importElsewhereError": "An import you started on another document didn't finish: {{message}}",
       "importMissingFocusError": "This document has no Focus to import into.",
       "importDuplicateNotice": "You already imported this file ({{name}}). Nothing was imported.",
       "importDuplicateNoticeNoName": "You already imported this file. Nothing was imported.",
       "importDuplicateOpen": "Open it",
       "importDuplicateImportAnyway": "Import anyway",
       "exportedTooltip": "Exported: {{when}}",
+      "export": {
+        "button": "Export to Word",
+        "warning": "This file will be outside Quiet Rabbit. Quiet Rabbit can't protect it there, so keeping it safe is up to you. Anyone who can open the file can read it.",
+        "found": "This document contains: {{kinds}}.",
+        "belongs": "These details belong in this file.",
+        "password": "Your account password",
+        "saveButton": "Save file",
+        "cancelButton": "Cancel",
+        "saving": "Saving the Word document...",
+        "saved": "Saved as a Word document.",
+        "savedNotMarked": "The file was saved, but Quiet Rabbit couldn't mark this document as exported.",
+        "error": {
+          "noText": "This document has no text to export.",
+          "sessionEnded": "Nothing was saved, because Quiet Rabbit was locked or signed out while the save window was open.",
+          "nameTaken": "A file named {{name}} already exists. Nothing was changed. Try again and choose that file, or type another name.",
+          "writeFailed": "The file couldn't be saved. Check that the folder can be written to and the disk has space, then try again.",
+          "failed": "The document couldn't be saved. Try again."
+        },
+        "kind": {
+          "cardNumber": "a card number",
+          "bankAccount": "a bank account number",
+          "iban": "an IBAN",
+          "passport": "a passport number",
+          "driversLicence": "a driver's licence number",
+          "nationalId": "a national ID number",
+          "visaNumber": "a visa number",
+          "password": "a password",
+          "pin": "a PIN",
+          "apiKey": "an API key",
+          "recoveryPhrase": "a recovery phrase",
+          "securityCode": "a card security code",
+          "other": "a sensitive detail"
+        }
+      },
       "lineageBackwardLink": "← {{name}}",
       "lineageForwardLink": "→ {{name}}",
       "relationshipBadgeUpdate": "Update",
@@ -630,7 +730,7 @@
       "relationshipBadgeFork": "Fork",
       "relationshipBadgeForkTooltip": "This document was forked from another record.",
       "relationshipBadgeReference": "Imported",
-      "relationshipBadgeReferenceTooltip": "This document was imported, not generated by QR.",
+      "relationshipBadgeReferenceTooltip": "This document was imported, not generated by Quiet Rabbit.",
       "supersededBadge": "Replaced",
       "supersededBadgeTooltip": "This document has been replaced by a newer version."
     },
@@ -646,8 +746,8 @@
       "noPersonaSelected": "Select a Persona above to see its content."
     },
     "shared": {
-      "button": "What QR shared",
-      "title": "What QR shared from {{persona}}",
+      "button": "What Quiet Rabbit shared",
+      "title": "What Quiet Rabbit shared from {{persona}}",
       "purpose": "What left this computer, what was kept back, and the choices you made. Only summaries are shown, never the content itself, apart from the web searches you approved.",
       "loading": "Loading…",
       "loadError": "Could not load this view: {{message}}",
@@ -702,6 +802,10 @@
       "tagChoice": "Your choice",
       "tagBackground": "Background check",
       "tagCopied": "Copied",
+      "tagSaved": "Saved",
+      "savedFiles": "Saved files",
+      "savedOne": "{{count}} file saved",
+      "savedOther": "{{count}} files saved",
       "copiedText": "Copied text",
       "copiesOne": "{{count}} copy",
       "copiesOther": "{{count}} copies",
@@ -774,7 +878,9 @@
         "sentWebSearch": "You opened a web search in DuckDuckGo.",
         "sentWebSearchPrivate": "You opened a web search in DuckDuckGo that included private details.",
         "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent.",
-        "tookCopied": "You copied text after a privacy check. Quiet Rabbit can't tell where it went."
+        "tookCopied": "You copied text after a privacy check. Quiet Rabbit can't tell where it went.",
+        "choiceSavedHere": "You saved a private detail, and it stays on this computer.",
+        "tookSavedWord": "You saved a Word document named {{name}}."
       }
     },
     "webSearch": {
@@ -908,7 +1014,36 @@
       "notLoadedMessage": "This page was not loaded, because data left from an earlier session could not be cleared first.",
       "notLoadedRetry": "Try again",
       "notLoadedClose": "Close",
-      "contentHeadReclaimTitle": "Click to collapse Cloud Chat and bring QR chat forward"
+      "contentHeadReclaimTitle": "Click to collapse Cloud Chat and bring Quiet Rabbit chat forward"
+    },
+    "held": {
+      "tag": "On this computer only",
+      "reason": "This looks like {{kind}}, so it stays on this computer. Quiet Rabbit won't send this saved fact to an online AI service, share it or give it to another Persona. If you type it into a chat yourself, this doesn't cover that.",
+      "marked": "An earlier value here was kept on this computer, so this one is too.",
+      "notOne": "It isn't one",
+      "allowAgain": "Allow this to be shared again",
+      "confirmText": "This fact can then be shared and sent online where your other settings allow it.",
+      "confirm": "Treat as ordinary",
+      "cancel": "Keep it here",
+      "notSaved": "This looks like {{kind}}, so it wasn't saved.",
+      "noSecrets": "Quiet Rabbit doesn't save passwords, PINs or keys yet.",
+      "noSecurityCodes": "Quiet Rabbit doesn't save card security codes.",
+      "noPhrases": "Quiet Rabbit doesn't save recovery phrases.",
+      "kind": {
+        "card_number": "a card number",
+        "bank_account": "a bank account number",
+        "iban": "an IBAN",
+        "passport": "a passport number",
+        "drivers_licence": "a driver's licence number",
+        "national_id": "a national ID number",
+        "national_identity_number": "a national identity number",
+        "visa_number": "a visa number",
+        "password": "a password",
+        "pin": "a PIN",
+        "api_key": "an API key or token",
+        "recovery_phrase": "a recovery phrase",
+        "security_code": "a card security code"
+      }
     }
   },
   "copyReview": {

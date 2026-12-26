@@ -11,8 +11,8 @@ mod cef_stage;
 
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use cef_stage::{
     shipped_files, stage, Outcome, COPIED, MIN_LOCALES, NOT_SHIPPED, STAGE_DIR, STAMP_FILE,
@@ -41,13 +41,23 @@ fn write(path: &Path, content: &str) {
 /// A `strip` that writes "stripped:<input>" to its -o argument. It is run as
 /// `strip --strip-unneeded -o <out> <in>`.
 fn fake_strip(path: &Path, body: &str) {
-    write(
-        path,
-        &format!(
-            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'fake strip 1'; exit 0; }}\n{body}\n"
-        ),
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'fake strip 1'; exit 0; }}\n{body}\n"
     );
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    // A child process writes it (items.id=1101): a program this process still
+    // holds open for writing, or whose descriptor another test's fork carries,
+    // cannot be started ("Text file busy").
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf %s "$1" > "$2" && chmod 755 "$2""#,
+            "sh",
+            &script,
+        ])
+        .arg(path)
+        .status()
+        .expect("run /bin/sh");
+    assert!(status.success(), "could not write {path:?}: {status}");
 }
 
 const GOOD_STRIP: &str =

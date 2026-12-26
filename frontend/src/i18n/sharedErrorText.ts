@@ -20,6 +20,10 @@ export function sharedErrorText(t: TFunction, message: string): string {
       return t('errors.personaLookupUnavailable')
     case 'friction_gate_nonce_invalid':
       return t('errors.frictionGateNonceInvalid')
+    case 'draft_check_failed':
+      return t('navShell.chat.draftCheck.failed')
+    case 'draft_check_partly':
+      return t('navShell.chat.draftCheck.partly')
     default:
       return message
   }

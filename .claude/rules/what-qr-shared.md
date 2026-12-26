@@ -21,7 +21,8 @@ Library screen after Chat History (HistoryScreen.tsx). Placeholder copy under na
   withheld. Only routing_tier > 1 rows are read, plus the named tier-1 events of COPIES below. (2) outputs.db focus_runs.id -> focus_id for the
   DISTINCT runs only (chunks of 500), (3) shared.db provider name and mode and Focus display name. The view
   loads from the summary and never pages every row; a group's items load on open. Days are the user's local
-  days (the caller passes the UTC offset). fields_abstracted is read ONLY as json_each keys: no field VALUE
+  days (items.id=1088: DayRule::Local is SQLite's 'localtime', so each row takes the offset in force on
+  its own date; the webview sends no offset; DayRule::Fixed is for tests). fields_abstracted is read ONLY as json_each keys: no field VALUE
   leaves the store (sentinel test plus a source scan), with ONE named exception: search_query, the text of a
   web search the user approved (items.id=939, decisions.id=1007; .claude/rules/web-search.md). The cost is per-row JSON work (a created_at index did
   not help, so none exists); see MEASURED below. A real month is a few hundred rows.
@@ -39,6 +40,10 @@ Library screen after Chat History (HistoryScreen.tsx). Placeholder copy under na
   recordedWrite), so a clipboard write that then fails is OVER-reported. The row is tier 1 and is read only
   because it is named in conductor::clipboard_copy::USER_TOOK_OUT_EVENTS. Tag Copied, group "Copied text"
   (COPY_GROUP_ID, both sides), counted as neither a send nor a run, hidden under a provider filter.
+- SAVED FILES (items.id=1051). Every Export to Word writes one word_export row BEFORE the file is, with
+  the file's name (exported_file_name, personal_018.sql; no folder, no content). Same list as copies, tag
+  Saved, group "Saved files" (EXPORT_GROUP_ID): not a send, not a run, hidden under a provider filter. A
+  write that then fails is OVER-reported. See library-export.md.
 - WEB SEARCH (items.id=939). websearch_opened and websearch_opened_private are Sent rows counted by
   themselves (not through actions), count as reviewed and take the provider filter; websearch_cancelled is a
   Choice. Provider id duckduckgo has no providers row: Lookups.provider names it.

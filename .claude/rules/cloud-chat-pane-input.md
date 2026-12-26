@@ -34,6 +34,10 @@ paths:
   CJK are items.id=1076.
 - Every forwarded input goes through inputQueue.ts's `sendInput`, one at a time,
   or two invokes can arrive out of order.
+- A script (`execute_java_script`) is not ordered with keys and IME calls: a
+  busy page runs input sent later first. tests/cef_key_input.rs therefore never
+  reads after a fixed wait (items.id=1101): `js` waits for the script's answer,
+  `value` for the answer to a last F24 key-up. A new step there does the same.
 
 ### Composed text (items.id=1076)
 - `forward_pane_text`/`forward_popup_text` carry `text_input::TextInput` to
@@ -69,6 +73,17 @@ paths:
   frames, so a pane with no timer freezes.
 - `RedrawTimer::pane_opened` is the only place the open-pane count goes up. Do not count a pane open
   any other way (a test scans for it).
+
+### Right-click link (items.id=1093)
+- A right-click on a link adds "Open {host} in your browser", first in the menu. Only what
+  `nav_hosts::openable` accepts gets it (`ExternalLink::of`, the one gate). The page stays.
+- The host is shown in ASCII (punycode). Past 71 characters the START is cut: one label, its dot and
+  a suffix such as `.co.uk` always fit.
+- The URL stays in Rust (never to the frontend) and is never logged: host only.
+- `menu_choice` (pane_host.rs) is what an answered menu does; only the entry's own command opens.
+  It is `MenuId::USER_FIRST`, never passed to CEF.
+- A `NativeMenu` label is literal text: no platform may read `_` or `&` in it as a shortcut.
+- A link that loads in the same page is unchanged; there is no "Copy link" (not in Release 1).
 
 ### Failures
 - A missing libGLESv2 or libEGL, or a wgpu setup error or panic, in the GLArea's

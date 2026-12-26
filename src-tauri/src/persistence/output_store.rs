@@ -130,7 +130,7 @@ pub struct OutputRecord {
     /// update_active_document() supersedes it with a newer one -- points at
     /// the new record's id. NULL until superseded.
     pub superseded_by: Option<String>,
-    /// Set by export_output() on the finalized->potentially-stale
+    /// Set by mark_exported() on the finalized->potentially-stale
     /// transition (decisions.id=421/826), cleared by
     /// return_output_from_export() on the way back to finalized. NULL means
     /// never exported (or already returned).
@@ -1410,6 +1410,46 @@ pub async fn claim_run(
         .await?
         .rows_affected();
     Ok(changed == 1)
+}
+
+/// items.id=1056 (Jason 2026-12-19): how many 'discarded' focus_run_steps attempts
+/// of one step (focus_run_id, action_id) are kept. A compiled constant, not a
+/// setting. Only reenter_step creates discarded rows, one per re-entry, so without
+/// this cap they grow with every revisit (outputs_009.sql RETENTION).
+pub const DISCARDED_STEP_ATTEMPTS_KEPT: i64 = 10;
+
+/// items.id=1056: delete one step's discarded attempts older than its newest
+/// DISCARDED_STEP_ATTEMPTS_KEPT discarded ones. The subquery finds the attempt of
+/// the Nth newest discarded row (NULL when there are N or fewer, so nothing is
+/// deleted); both halves are range scans of idx_focus_run_steps_retention. Only
+/// rows with status 'discarded' match, so the live row is never deleted, and the
+/// highest attempt of the step is never deleted either (it is the live row or one
+/// of the N newest), so MAX(attempt)+1 never hands out a number again. Binds:
+/// run, action, run, action, N - 1.
+pub(crate) const TRIM_DISCARDED_STEP_ATTEMPTS_SQL: &str = "DELETE FROM focus_run_steps
+     WHERE focus_run_id = ? AND action_id = ? AND status = 'discarded'
+       AND attempt < (SELECT attempt FROM focus_run_steps
+                      WHERE focus_run_id = ? AND action_id = ? AND status = 'discarded'
+                      ORDER BY attempt DESC LIMIT 1 OFFSET ?)";
+
+/// items.id=1056: run TRIM_DISCARDED_STEP_ATTEMPTS_SQL for one step on `conn`.
+/// reenter_step calls it inside its BEGIN IMMEDIATE transaction, after the insert.
+/// Returns the number of rows deleted.
+pub async fn trim_discarded_step_attempts(
+    conn: &mut SqliteConnection,
+    focus_run_id: &str,
+    action_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query(TRIM_DISCARDED_STEP_ATTEMPTS_SQL)
+        .bind(focus_run_id)
+        .bind(action_id)
+        .bind(focus_run_id)
+        .bind(action_id)
+        .bind(DISCARDED_STEP_ATTEMPTS_KEPT - 1)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    Ok(deleted)
 }
 
 /// items.id=681 stage 3: cancel one run with `reason` if it is still parked, in its
@@ -2748,6 +2788,29 @@ pub async fn update_active_document(
     update_active_document_conn(&mut conn, new_output_id, previous_output_id).await
 }
 
+/// items.id=908: takes back a version that the chat could not show: the previous
+/// document is current again and the new row is removed. Removing a row that was
+/// never written is not an error.
+pub async fn retract_version(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    new_output_id: &str,
+    previous_output_id: &str,
+) -> Result<(), OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    sqlx::query("UPDATE outputs SET superseded_by = NULL WHERE id = ? AND superseded_by = ?")
+        .bind(previous_output_id)
+        .bind(new_output_id)
+        .execute(&mut conn)
+        .await?;
+    sqlx::query("DELETE FROM outputs WHERE id = ?")
+        .bind(new_output_id)
+        .execute(&mut conn)
+        .await?;
+    Ok(())
+}
+
 /// The savepoint body of `update_active_document`, on a caller-supplied
 /// connection (its only production caller passes the one-shot outputs.db
 /// connection) so a test can see what state the connection is left in.
@@ -2813,11 +2876,10 @@ async fn update_active_document_conn(
     Ok(())
 }
 
-/// Wires the Library Export action (decisions.id=421/826): fires the
-/// finalized -> potentially-stale transition and stamps `exported_at`.
-/// Rejects any other starting status -- this is a defined single-arrow
-/// transition, not an idempotent no-op like delete/cancel_focus_run.
-pub async fn export_output(
+/// Stamps a saved export (decisions.id=421/826, items.id=1051): sets
+/// `exported_at`. A finalized document becomes potentially-stale; a draft and
+/// every other status stay as they are.
+pub async fn mark_exported(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
@@ -2825,42 +2887,26 @@ pub async fn export_output(
 ) -> Result<(), OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
     let timestamp = crate::providers::utils::now();
-
-    let status: Option<String> = sqlx::query("SELECT status FROM outputs WHERE id = ?")
-        .bind(output_id)
-        .fetch_optional(&mut conn)
-        .await?
-        .map(|r| r.try_get("status"))
-        .transpose()?;
-
-    match status.as_deref() {
-        None => {
-            return Err(OutputStoreError::Validation(format!(
-                "no such output: '{output_id}'"
-            )))
-        }
-        Some("finalized") => {}
-        Some(other) => {
-            return Err(OutputStoreError::Validation(format!(
-                "cannot export output in status '{other}': must be finalized"
-            )))
-        }
-    }
-
-    sqlx::query(
-        "UPDATE outputs SET status = 'potentially-stale', exported_at = ?, updated_at = ?
-         WHERE id = ?",
+    let done = sqlx::query(
+        "UPDATE outputs
+         SET status = CASE status WHEN 'finalized' THEN 'potentially-stale' ELSE status END,
+             exported_at = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(&timestamp)
     .bind(&timestamp)
     .bind(output_id)
     .execute(&mut conn)
     .await?;
-
+    if done.rows_affected() == 0 {
+        return Err(OutputStoreError::Validation(format!(
+            "no such output: '{output_id}'"
+        )));
+    }
     Ok(())
 }
 
-/// Reverse of export_output (decisions.id=421/826): fires the
+/// Reverse of mark_exported (decisions.id=421/826): fires the
 /// potentially-stale -> finalized transition on return/re-import and clears
 /// `exported_at`. Standalone primitive -- this codebase has no
 /// `import_external_draft` flow yet to wire it into (out of this item's
@@ -5001,7 +5047,7 @@ mod tests {
 
     /// Test-only: flips an output's status directly (bypassing the
     /// lifecycle state machine, which is out of this item's scope) so
-    /// export_output/return_output_from_export have a row in the right
+    /// mark_exported/return_output_from_export have a row in the right
     /// starting state to act on.
     async fn set_status_for_test(
         user_id: &str,
@@ -5240,7 +5286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_output_transitions_finalized_to_potentially_stale_and_stamps_exported_at() {
+    async fn mark_exported_transitions_finalized_to_potentially_stale_and_stamps_exported_at() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
@@ -5269,7 +5315,7 @@ mod tests {
             .unwrap();
             set_status_for_test(user_id, persona_id, INGEST_KEY_HEX, "exp-doc", "finalized").await;
 
-            export_output(user_id, persona_id, INGEST_KEY_HEX, "exp-doc")
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "exp-doc")
                 .await
                 .expect("export must succeed from finalized");
 
@@ -5290,7 +5336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_output_rejects_a_non_finalized_status() {
+    async fn mark_exported_leaves_a_draft_a_draft() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
@@ -5319,8 +5365,17 @@ mod tests {
             .await
             .unwrap();
 
-            let result = export_output(user_id, persona_id, INGEST_KEY_HEX, "draft-doc").await;
-            assert!(matches!(result, Err(OutputStoreError::Validation(_))));
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "draft-doc")
+                .await
+                .unwrap();
+            let record = get_output(user_id, persona_id, INGEST_KEY_HEX, "draft-doc")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.status, "draft");
+            assert!(record.exported_at.is_some());
+            let missing = mark_exported(user_id, persona_id, INGEST_KEY_HEX, "gone").await;
+            assert!(matches!(missing, Err(OutputStoreError::Validation(_))));
         };
         verify.await;
 
@@ -5367,7 +5422,7 @@ mod tests {
                 "finalized",
             )
             .await;
-            export_output(user_id, persona_id, INGEST_KEY_HEX, "return-doc")
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "return-doc")
                 .await
                 .unwrap();
 

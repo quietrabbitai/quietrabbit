@@ -29,6 +29,7 @@ import {
   type BootEvent,
   type BootState,
 } from './auth/sessionLock'
+import { allowsEditMenu } from './lib/contextMenu'
 import { NavShell } from './navShell/NavShell'
 import { setCurrentUserId } from './navShell/navShellConfig'
 
@@ -215,7 +216,8 @@ function App() {
       return
     }
     const handleContextMenu = (event: MouseEvent) => {
-      event.preventDefault()
+      // items.id=1088: typing boxes keep their edit menu, so Paste works there.
+      if (!allowsEditMenu(event.target)) event.preventDefault()
     }
     window.addEventListener('contextmenu', handleContextMenu)
     return () => window.removeEventListener('contextmenu', handleContextMenu)

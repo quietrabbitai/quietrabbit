@@ -43,6 +43,7 @@ import {
   type T,
 } from './myFactsFormat'
 import { FactSharing } from './FactSharing'
+import { HeldNotice } from './HeldNotice'
 import { isPartlyShared, sharingBlock } from './factSharingBlock'
 import {
   createSharingController,
@@ -263,18 +264,27 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
             {t('navShell.facts.stop.fact')}
           </button>
         </div>
-        <FactSharing
-          block={sharingBlock(fact, inGeneral, sharing.load)}
-          fieldText={fieldLabel(tt, fact.label)}
-          busy={sharing.busy}
-          errorCode={
-            sharing.writeError?.field === fact.label ? sharing.writeError.code : null
-          }
-          onChoose={(tier, word) =>
-            void sharingController.current?.choose(fact.label, tier, word)
-          }
-          onRetry={() => void sharingController.current?.load()}
-        />
+        {fact.held === null ? (
+          <FactSharing
+            block={sharingBlock(fact, inGeneral, sharing.load)}
+            fieldText={fieldLabel(tt, fact.label)}
+            busy={sharing.busy}
+            errorCode={
+              sharing.writeError?.field === fact.label ? sharing.writeError.code : null
+            }
+            onChoose={(tier, word) =>
+              void sharingController.current?.choose(fact.label, tier, word)
+            }
+            onRetry={() => void sharingController.current?.load()}
+          />
+        ) : (
+          <HeldNotice
+            key={fact.id}
+            held={fact.held}
+            busy={busy}
+            onRelease={() => write(() => commands.releaseHeldFact(personaId, fact.id))}
+          />
+        )}
         {history === 'loading' && <p className="my-facts__muted">{t('navShell.facts.loading')}</p>}
         {history === 'error' && <p role="alert">{t('navShell.facts.earlierError')}</p>}
         {Array.isArray(history) && (
@@ -305,7 +315,8 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
           {facts.map((fact) => {
             const tag = sensitivityTag(tt, fact.sensitivity)
             // No mark until the policies have been read: its absence says nothing.
-            const partly = isPartlyShared(sharingBlock(fact, inGeneral, sharing.load))
+            const partly =
+              fact.held === null && isPartlyShared(sharingBlock(fact, inGeneral, sharing.load))
             return (
               <li key={fact.id} className="my-facts__pair">
                 <button
@@ -321,6 +332,9 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
                   <span className="my-facts__label">{fieldLabel(tt, fact.label)}</span>{' '}
                   {fact.value}
                   {tag !== null && <span className="my-facts__tag">{tag}</span>}
+                  {fact.held !== null && (
+                    <span className="my-facts__tag">{t('navShell.held.tag')}</span>
+                  )}
                   {partly && (
                     <span
                       className="my-facts__tag"

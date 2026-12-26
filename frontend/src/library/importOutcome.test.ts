@@ -1,7 +1,7 @@
 // items.id=596: run with `node --experimental-strip-types` (npm test).
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { importOutcome } from './importOutcome.ts'
+import { importOutcome, importReport } from './importOutcome.ts'
 
 // A stored document links as the new version.
 assert.deepEqual(importOutcome({ output_id: 'new-1', duplicate_of: null }), {
@@ -30,7 +30,7 @@ assert.deepEqual(importOutcome({ output_id: null, duplicate_of: null }), { kind:
 const pane = readFileSync(new URL('./LibraryPane.tsx', import.meta.url), 'utf8')
 assert.ok(pane.includes('importOutcome(storeResult.data)'), 'the pane uses importOutcome')
 assert.ok(pane.includes('runImport(duplicateOf.path, true)'), 'Import anyway resends')
-assert.ok(pane.includes('runImport(path, false)'), 'a first import does not allow a duplicate')
+assert.ok(pane.includes('runImport(path, false, read)'), 'a first import does not allow a duplicate')
 assert.ok(!/deleteOutput|delete_output/.test(pane), 'the notice never deletes')
 
 // Every notice string exists.
@@ -46,4 +46,29 @@ for (const key of [
 }
 assert.ok(lib.importDuplicateNotice.includes('{{name}}'))
 
+// items.id=1088: an import that ends after the person moved on says nothing on the
+// document now selected.
+assert.equal(importReport('success', false, true), 'here')
+assert.equal(importReport('error', false, true), 'here')
+assert.equal(importReport('pending', true, true), 'silent')
+assert.equal(importReport('success', true, true), 'silent')
+assert.equal(importReport('error', true, true), 'above')
+assert.equal(importReport('duplicate', true, true), 'above')
+assert.equal(importReport('error', true, false), 'silent', 'never on another Persona')
+// A selection change makes the import stale, and the re-list follows the view shown.
+assert.equal(pane.match(/dropSelectionReads\(\)/g)?.length, 3)
+assert.ok(!pane.includes('commands.listOutputs(personaId, null, null, null, sourceView).then((result) => {\n                  if'))
+assert.ok(pane.includes('commands.listOutputs(personaId, null, null, null, sourceViewRef.current)'))
+
+// Only leaving the selection makes an import stale: starting another one, or
+// cancelling its picker, does not leave the first at "Importing…".
+assert.equal(pane.match(/importReads\.begin\(\)/g)?.length, 1)
+assert.match(pane, /selectionRead\.current \?\?= importReads\.begin\(\)/)
+assert.match(pane, /importReads\.cancel\(\)\s*selectionRead\.current = null/)
+
 console.log('importOutcome.test.ts: ok')
+
+// items.id=1088: the Focus comes from the row, which has one for every document
+// (commands/library.rs tests the import itself).
+assert.match(pane, /selected\.home_focus_id,/)
+assert.ok(!pane.includes('selected?.focus_slug'))

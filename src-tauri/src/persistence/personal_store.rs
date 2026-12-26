@@ -35,6 +35,7 @@
 // proven against commands/auth.rs::verify_integration_keys_db, which
 // isolated the exact failure via a standalone diagnostic test).
 
+use crate::persistence::held_fact_store::{self, Typed};
 use crate::persistence::savepoint::rollback_to_and_release;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -130,6 +131,9 @@ pub enum PersonalStoreError {
     Decryption(#[from] PersonalDBDecryptionError),
     #[error("Validation error: {0}")]
     Validation(String),
+    /// decisions.id=1012 point 5: a secret or a card security code. The kind only.
+    #[error("fact_not_saved:{0}")]
+    NotSaved(&'static str),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Migration error: {0}")]
@@ -544,6 +548,12 @@ pub async fn save_personal_field(
     }
     let metadata_json = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_owned());
 
+    // items.id=973: what was typed decides before anything is written.
+    let judged = held_fact_store::judge(field_name, field_value, false);
+    if let Typed::NotSaved(kind) = judged {
+        return Err(PersonalStoreError::NotSaved(kind.id()));
+    }
+
     let timestamp = crate::providers::utils::now();
     let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
 
@@ -585,6 +595,10 @@ pub async fn save_personal_field(
         .bind(persona_id)
         .execute(&mut conn)
         .await?;
+
+        held_fact_store::apply_conn(&mut conn, &new_id, judged, held_fact_store::MY_FACTS_SLUG)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
 
         Ok(new_id)
     }
@@ -1000,7 +1014,7 @@ pub async fn load_entity_facts_for_context(
 
     let rows = sqlx::query(
         "SELECT id, entity_id, field_name, field_value, sensitivity, sensitivity_severity,
-         source_persona_id, cross_persona_export, origin_persona_id
+         source_persona_id, cross_persona_export, origin_persona_id, restricted
          FROM entity_facts WHERE valid_until IS NULL
          AND (entity_id IS NULL
               OR entity_id NOT IN (SELECT id FROM entities WHERE owner_focus IS NOT NULL))
@@ -1022,6 +1036,7 @@ pub async fn load_entity_facts_for_context(
             source_persona_id: row.try_get("source_persona_id")?,
             cross_persona_export: cross_persona_export != 0,
             origin_persona_id: row.try_get("origin_persona_id")?,
+            restricted: row.try_get("restricted")?,
         });
     }
 
@@ -1319,7 +1334,7 @@ pub async fn list_pending_cross_persona_exports(
 
     let rows = sqlx::query(
         "SELECT id, entity_id, field_name, field_value, sensitivity, sensitivity_severity,
-         source_persona_id, cross_persona_export, origin_persona_id
+         source_persona_id, cross_persona_export, origin_persona_id, restricted
          FROM entity_facts WHERE valid_until IS NULL AND cross_persona_export = 1
          AND (entity_id IS NULL
               OR entity_id NOT IN (SELECT id FROM entities WHERE owner_focus IS NOT NULL))
@@ -1341,6 +1356,7 @@ pub async fn list_pending_cross_persona_exports(
             source_persona_id: row.try_get("source_persona_id")?,
             cross_persona_export: cross_persona_export != 0,
             origin_persona_id: row.try_get("origin_persona_id")?,
+            restricted: row.try_get("restricted")?,
         });
     }
 
@@ -1751,9 +1767,8 @@ pub struct FloorConsentPreference {
 }
 
 /// Write the preference on a connection the caller holds, replacing any
-/// earlier one. Used by the "remember this" decision and by persona-share
-/// accept (which carries the sender's preference to the new Persona).
-pub(crate) async fn set_floor_consent_preference_conn(
+/// earlier one. Used by the "remember this" decision.
+async fn set_floor_consent_preference_conn(
     conn: &mut SqliteConnection,
     pref: &FloorConsentPreference,
 ) -> Result<(), PersonalStoreError> {
