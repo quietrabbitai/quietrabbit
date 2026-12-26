@@ -192,6 +192,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_011.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 12,
+        sql: include_str!("../../schema/keys_012.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -4732,8 +4737,8 @@ mod tests {
         // and model speed). items.id=637: keys_009.sql added a ninth (confirmed
         // recovery phrases). items.id=1038: keys_010.sql added a tenth (sharing
         // identity, checked codes, share keys). items.id=731: keys_011.sql an
-        // eleventh (consent per model).
-        assert_eq!(result.expect("migration must apply cleanly"), 11);
+        // eleventh (consent per model). items.id=756: keys_012.sql a twelfth.
+        assert_eq!(result.expect("migration must apply cleanly"), 12);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -7902,6 +7907,241 @@ mod tests {
             assert!(table_exists(&mut conn, table).await, "{table}");
         }
         assert_old_rows_survive(&mut conn).await;
+    }
+
+    // -- items.id=756: keys_012 (one Preferred per scope, newest wins) --------
+
+    /// id, user, persona, focus, provider, preference, enabled_at, created_at
+    type PreferenceFixtureRow<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+    );
+
+    /// A version 9 file in a real encrypted file holding two and three
+    /// Preferred providers at one scope, as rows written before items.id=756.
+    async fn keys_v9_with_double_preferred(path: &Path) -> SqliteConnection {
+        let mut conn = open_keyed_scratch(path).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(9),
+        )
+        .await
+        .expect("version 9");
+        let rows: &[PreferenceFixtureRow] = &[
+            // id, user, persona, focus, provider, preference, enabled_at, created_at
+            (
+                "a-old",
+                "u1",
+                None,
+                None,
+                "prov-a",
+                "preferred",
+                Some("2026-01-01T00:00:00Z"),
+                "2026-01-01T00:00:00Z",
+            ),
+            (
+                "a-new",
+                "u1",
+                None,
+                None,
+                "prov-b",
+                "preferred",
+                Some("2026-02-01T00:00:00Z"),
+                "2026-01-02T00:00:00Z",
+            ),
+            (
+                "a-none",
+                "u1",
+                None,
+                None,
+                "prov-c",
+                "preferred",
+                None,
+                "2026-03-01T00:00:00Z",
+            ),
+            (
+                "a-allowed",
+                "u1",
+                None,
+                None,
+                "prov-d",
+                "allowed",
+                Some("2026-04-01T00:00:00Z"),
+                "2026-01-01T00:00:00Z",
+            ),
+            // A tie on enabled_at: the later created_at wins.
+            (
+                "p-first",
+                "u1",
+                Some("p1"),
+                None,
+                "prov-a",
+                "preferred",
+                Some("2026-05-01T00:00:00Z"),
+                "2026-05-01T00:00:00Z",
+            ),
+            (
+                "p-second",
+                "u1",
+                Some("p1"),
+                None,
+                "prov-b",
+                "preferred",
+                Some("2026-05-01T00:00:00Z"),
+                "2026-05-02T00:00:00Z",
+            ),
+            // One Preferred at a scope, and the same providers at another scope.
+            (
+                "f-only",
+                "u1",
+                None,
+                Some("f1"),
+                "prov-a",
+                "preferred",
+                Some("2026-01-01T00:00:00Z"),
+                "2026-01-01T00:00:00Z",
+            ),
+            (
+                "u2-a",
+                "u2",
+                None,
+                None,
+                "prov-a",
+                "preferred",
+                Some("2026-01-01T00:00:00Z"),
+                "2026-01-01T00:00:00Z",
+            ),
+        ];
+        for (id, user, persona, focus, provider, pref, enabled, created) in rows {
+            sqlx::query(
+                "INSERT INTO user_provider_preference
+                 (id, user_id, persona_id, focus_id, provider_id, login_available,
+                  user_preference, enabled_at, created_at, plan_key, model_id)
+                 VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 'plan', 'model')",
+            )
+            .bind(id)
+            .bind(user)
+            .bind(persona)
+            .bind(focus)
+            .bind(provider)
+            .bind(pref)
+            .bind(enabled)
+            .bind(created)
+            .execute(&mut conn)
+            .await
+            .expect("fixture row");
+        }
+        conn
+    }
+
+    async fn preference_of(conn: &mut SqliteConnection, id: &str) -> (String, Option<String>) {
+        sqlx::query_as(
+            "SELECT user_preference, enabled_at FROM user_provider_preference WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("row")
+    }
+
+    #[tokio::test]
+    async fn keys_012_keeps_the_newest_preferred_at_each_scope_and_changes_nothing_else() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = keys_v9_with_double_preferred(&tmp.path().join("integration_keys.db")).await;
+        let three_preferred: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_provider_preference
+             WHERE user_id = 'u1' AND persona_id IS NULL AND focus_id IS NULL
+               AND user_preference = 'preferred'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            three_preferred, 3,
+            "the file holds three Preferred at one scope"
+        );
+
+        run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+            .await
+            .expect("migrate");
+
+        for (id, want) in [
+            ("a-old", "allowed"),
+            ("a-new", "preferred"),
+            ("a-none", "allowed"),
+            ("a-allowed", "allowed"),
+            ("p-first", "allowed"),
+            ("p-second", "preferred"),
+            ("f-only", "preferred"),
+            ("u2-a", "preferred"),
+        ] {
+            assert_eq!(preference_of(&mut conn, id).await.0, want, "{id}");
+        }
+        // Only user_preference changed.
+        assert_eq!(
+            preference_of(&mut conn, "a-old").await.1.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_provider_preference
+             WHERE plan_key = 'plan' AND model_id = 'model'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(kept, 8);
+        // A second run changes nothing.
+        assert_eq!(
+            run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+                .await
+                .unwrap(),
+            0
+        );
+        conn.close().await.unwrap();
+    }
+
+    /// items.id=756: keys_012 come straight after keys_011. A file at 11, the
+    /// version of next, reaches 12 and records every listed version once.
+    #[tokio::test]
+    async fn the_keys_versions_after_11_follow_on() {
+        use sqlx::Connection;
+        let listed: Vec<u32> = get_migration_steps("keys")
+            .iter()
+            .map(|s| s.version)
+            .collect();
+        assert_eq!(listed, (1..=12).collect::<Vec<u32>>());
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = keys_v9_with_double_preferred(&tmp.path().join("integration_keys.db")).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(11),
+        )
+        .await
+        .unwrap();
+        let applied = run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+            .await
+            .unwrap();
+        assert_eq!(applied, 1);
+        let recorded: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM schema_version ORDER BY version")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (1..=12).collect::<Vec<i64>>());
+        conn.close().await.unwrap();
     }
 
     // -- items.id=1061: keys_008 (user-added library models, model speed) ---
