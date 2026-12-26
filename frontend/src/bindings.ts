@@ -391,6 +391,12 @@ export const commands = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
+	 *  The Focus the document belongs to, and the one a new version of it is
+	 *  imported into (items.id=1088). `focus_slug` is null on a document made
+	 *  here, whose Focus is its run's.
+	 */
+	home_focus_id: string,
+	/**
 	 *  The start of the chat message this output answered, to name it by
 	 *  (items.id=1088). Read on each call from the Persona's messages; null for an
 	 *  import, a run with no chat, or a chat since deleted.
@@ -2891,6 +2897,12 @@ export type OutputInfo = {
 	document_relationship: string,
 	parent_output_id: string | null,
 	superseded_by: string | null,
+	/**
+	 *  The Focus the document belongs to, and the one a new version of it is
+	 *  imported into (items.id=1088). `focus_slug` is null on a document made
+	 *  here, whose Focus is its run's.
+	 */
+	home_focus_id: string,
 	/**
 	 *  The start of the chat message this output answered, to name it by
 	 *  (items.id=1088). Read on each call from the Persona's messages; null for an

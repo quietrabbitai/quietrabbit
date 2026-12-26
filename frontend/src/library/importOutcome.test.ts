@@ -67,3 +67,8 @@ assert.match(pane, /selectionRead\.current \?\?= importReads\.begin\(\)/)
 assert.match(pane, /importReads\.cancel\(\)\s*selectionRead\.current = null/)
 
 console.log('importOutcome.test.ts: ok')
+
+// items.id=1088: the Focus comes from the row, which has one for every document
+// (commands/library.rs tests the import itself).
+assert.match(pane, /selected\.home_focus_id,/)
+assert.ok(!pane.includes('selected?.focus_slug'))

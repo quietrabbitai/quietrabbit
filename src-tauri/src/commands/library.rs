@@ -102,6 +102,10 @@ pub struct OutputInfo {
     pub document_relationship: String,
     pub parent_output_id: Option<String>,
     pub superseded_by: Option<String>,
+    /// The Focus the document belongs to, and the one a new version of it is
+    /// imported into (items.id=1088). `focus_slug` is null on a document made
+    /// here, whose Focus is its run's.
+    pub home_focus_id: String,
     /// The start of the chat message this output answered, to name it by
     /// (items.id=1088). Read on each call from the Persona's messages; null for an
     /// import, a run with no chat, or a chat since deleted.
@@ -134,6 +138,7 @@ async fn with_requests(
 }
 
 fn to_output_info(record: output_store::OutputRecord) -> OutputInfo {
+    let home_focus_id = visibility_focus_id(&record).to_owned();
     OutputInfo {
         id: record.id,
         focus_run_id: record.focus_run_id,
@@ -150,6 +155,7 @@ fn to_output_info(record: output_store::OutputRecord) -> OutputInfo {
         document_relationship: record.document_relationship,
         parent_output_id: record.parent_output_id,
         superseded_by: record.superseded_by,
+        home_focus_id,
         request_snippet: None,
         exported_at: record.exported_at,
     }
@@ -987,5 +993,66 @@ mod tests {
 
         assert_eq!(imported_view.len(), 1);
         assert_eq!(imported_view[0].source, "external_ingested");
+    }
+
+    /// items.id=1088: "Import new version" on a document made here, then on the
+    /// imported one, through the command, with the values the Library passes.
+    #[tokio::test]
+    async fn a_new_version_of_a_document_made_here_is_imported_into_its_focus() {
+        let env = setup().await;
+        seed_output_for_focus(&env.pool, "focus-open", "open", "my draft").await;
+        let app = mock_app_with_registry(env.pool.clone());
+        app.manage(crate::providers::ollama_client::OllamaClient::default());
+        populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY).await;
+        let list = |source: &str| {
+            list_outputs(
+                PERSONA_ID.to_owned(),
+                app.state(),
+                None,
+                None,
+                None,
+                Some(source.to_owned()),
+                app.state(),
+            )
+        };
+
+        let mut previous = list("qr_generated").await.unwrap().remove(0);
+        for (round, text) in ["second draft", "third draft"].into_iter().enumerate() {
+            let file = env._tempdir.path().join(format!("v{round}.txt"));
+            std::fs::write(&file, text).unwrap();
+            let focus = previous.home_focus_id.clone();
+            let stored = crate::commands::ingest::store_ingested_document(
+                app.handle().clone(),
+                PERSONA_ID.to_owned(),
+                app.state(),
+                app.state(),
+                focus,
+                previous.project_entity_id.clone(),
+                previous.sensitivity.clone(),
+                None,
+                Some(file.to_string_lossy().into_owned()),
+                Some(false),
+            )
+            .await
+            .expect("the import is taken");
+            let id = stored.output_id.expect("stored");
+            update_active_document(
+                id.clone(),
+                previous.id.clone(),
+                PERSONA_ID.to_owned(),
+                app.state(),
+                app.state(),
+            )
+            .await
+            .expect("linked to the earlier version");
+            previous = list("external_ingested")
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|o| o.id == id)
+                .expect("listed in the Imported view");
+            assert_eq!(previous.home_focus_id, "focus-open");
+            assert_eq!(previous.content.as_deref(), Some(text));
+        }
     }
 }

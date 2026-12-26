@@ -24,3 +24,5 @@ paths:
   never stored or logged.
 - LIBRARY IMPORT. An import that ends after its selection was left reports above the list (same Persona)
   and re-lists the view now shown (importOutcome.ts importReport).
+- IMPORT NEW VERSION goes into OutputInfo.home_focus_id (commands/library.rs visibility_focus_id: the run's
+  Focus for a document made here, focus_slug for an import), so a new version is hidden with its Focus.

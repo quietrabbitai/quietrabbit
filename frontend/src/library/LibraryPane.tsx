@@ -398,7 +398,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   // itself is the only gate -- no extra confirmation dialog, and no
   // sensitivity/focus picker either. decisions.id=827 confirmed the button
   // only renders when a document is selected (enforced again below in JSX),
-  // so focus_slug/sensitivity always have a source to inherit from -- there's
+  // so the Focus and sensitivity always have a source to inherit from -- there's
   // no unselected case for a picker to disambiguate. Every picked file is
   // passed to store_ingested_document as file_path (never content, unlike
   // the old hidden-input/File.text() flow this replaces) -- the backend
@@ -414,7 +414,6 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     (path: string, importDuplicate: boolean, read: ReadToken = importRead()) => {
       if (selectedOutputId === null) return
       const selected = outputs.find((o) => o.id === selectedOutputId)
-      const focusSlug = selected?.focus_slug ?? null
 
       // items.id=1088: every status of this import goes through here.
       const report = (status: 'pending' | 'success' | 'error' | 'duplicate', detail: string | null) => {
@@ -432,7 +431,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
       if (!read.stale) setDuplicateOf(null)
       report('pending', null)
 
-      if (!selected || focusSlug === null) {
+      if (!selected) {
         report('error', t('navShell.libraryPane.importMissingFocusError'))
         return
       }
@@ -441,7 +440,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
       return commands
         .storeIngestedDocument(
           personaId,
-          focusSlug,
+          selected.home_focus_id,
           selected.project_entity_id,
           selected.sensitivity,
           null,
