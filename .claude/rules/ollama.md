@@ -282,7 +282,8 @@ line, reviewed like code. The digest is checked after a pull and before every ge
 and any difference or unreadable list refuses the call. The checks ask providers/pin_set, which adds the
 signed-in account's pins for models it added (library-models.md); the compiled ones win. A pulled copy is deleted only on a real
 mismatch (ollama_client verify_pulled_model); if the list cannot be read the install fails, the copy
-stays and the model is not marked installed. The OCR model is not curated, so the app cannot pull it.
+stays and the model is not marked installed. The OCR model is not curated and has no providers row; it is
+pulled only by download_image_reader_model (items.id=1090; see image-text.md).
 
 ## Cut-off answers (items.id=1028, NET-9)
 An answer with done_reason "length" (stopped at num_predict or the context window) is

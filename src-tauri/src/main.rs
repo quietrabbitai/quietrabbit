@@ -1112,6 +1112,13 @@ async fn async_main() {
                 move || quietrabbit_lib::chat_search::indexer::run(chat_index_handle.clone()),
             );
 
+            // items.id=1090: reads the text of imported images, once the image
+            // reader is installed and nothing else runs (image_text.rs).
+            let image_text_handle = app.handle().clone();
+            quietrabbit_lib::task_supervision::spawn_supervised("image_text", true, move || {
+                quietrabbit_lib::image_text::run(image_text_handle.clone())
+            });
+
             Ok(())
         })
         // No Moved/Resized handling here anymore (items.id=202 real

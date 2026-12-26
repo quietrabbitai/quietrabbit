@@ -803,6 +803,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
               {t('navShell.libraryPane.detailLoadError', { message: sharedErrorText(t, viewError) })}
             </p>
           )}
+          {/* items.id=1090: why an import shows no text. */}
+          {viewedOutput && viewedOutput.content === null && viewedOutput.text_state !== null && (
+            <p>{t(`navShell.libraryPane.textState.${viewedOutput.text_state}`)}</p>
+          )}
           {viewedOutput && (
             <pre
               className="library-pane__content"

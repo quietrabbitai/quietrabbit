@@ -2672,14 +2672,117 @@ pub async fn find_ingested_duplicate(
     }))
 }
 
-/// Backfills an ingested document's content with OCR'd text once the
-/// detached background OCR task (commands/ingest.rs, items.id=150 Part 2)
-/// finishes: the nullable column is the pending sentinel and this UPDATE fills
-/// it in later. The outputs_fts trigger fires on this UPDATE same as any other, so the row
-/// becomes FTS5-searchable with no extra work here. The `source` guard
-/// mirrors bump_ingested_document_version's own guard below.
+/// items.id=1090: the key under which an imported document says why it has no
+/// searchable text. Absent when nothing is outstanding.
+pub const TEXT_STATE_KEY: &str = "text_state";
+/// An image the image reader has not read yet (image_text.rs).
+pub const TEXT_STATE_IMAGE_PENDING: &str = "image_pending";
+/// An image the image reader could not read.
+pub const TEXT_STATE_IMAGE_FAILED: &str = "image_failed";
+/// A text file in an encoding that is not read.
+pub const TEXT_STATE_ENCODING: &str = "encoding";
+
+/// items.id=1090: an imported image waiting to be read.
+#[derive(Debug, Clone)]
+pub struct PendingImage {
+    pub id: String,
+    pub storage_path: String,
+    pub storage_version: i32,
+    /// Reads that have failed so far.
+    pub tries: i64,
+}
+
+/// items.id=1090: the Persona's images waiting to be read, oldest first.
+pub async fn pending_images(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<PendingImage>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let rows = sqlx::query(
+        "SELECT id, storage_path, storage_version,
+                COALESCE(json_extract(extra_metadata, '$.text_tries'), 0) AS tries
+         FROM outputs
+         WHERE source = 'external_ingested'
+           AND deleted_at IS NULL
+           AND storage_path IS NOT NULL
+           AND json_extract(extra_metadata, '$.text_state') = ?
+         ORDER BY created_at, rowid",
+    )
+    .bind(TEXT_STATE_IMAGE_PENDING)
+    .fetch_all(&mut conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(PendingImage {
+                id: r.try_get("id")?,
+                storage_path: r.try_get("storage_path")?,
+                storage_version: r.try_get("storage_version")?,
+                tries: r.try_get("tries")?,
+            })
+        })
+        .collect()
+}
+
+/// items.id=1090: why a document has no searchable text, or None.
+pub async fn text_state(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    output_id: &str,
+) -> Result<Option<String>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let row = sqlx::query(
+        "SELECT json_extract(extra_metadata, '$.text_state') AS state
+         FROM outputs WHERE id = ?",
+    )
+    .bind(output_id)
+    .fetch_optional(&mut conn)
+    .await?;
+    Ok(match row {
+        Some(r) => r.try_get("state")?,
+        None => None,
+    })
+}
+
+/// items.id=1090: counts a failed read of an image; `give_up` also stops it
+/// being tried again.
+pub async fn note_failed_image_read(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    output_id: &str,
+    give_up: bool,
+) -> Result<(), OutputStoreError> {
+    let state = if give_up {
+        TEXT_STATE_IMAGE_FAILED
+    } else {
+        TEXT_STATE_IMAGE_PENDING
+    };
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    sqlx::query(
+        "UPDATE outputs
+         SET extra_metadata = json_set(extra_metadata,
+                 '$.text_state', ?,
+                 '$.text_tries', COALESCE(json_extract(extra_metadata, '$.text_tries'), 0) + 1),
+             updated_at = ?
+         WHERE id = ? AND source = 'external_ingested' AND deleted_at IS NULL",
+    )
+    .bind(state)
+    .bind(crate::providers::utils::now())
+    .bind(output_id)
+    .execute(&mut conn)
+    .await?;
+    Ok(())
+}
+
+/// Stores the text the image reader found in an imported image (items.id=150
+/// Part 2) and clears its waiting mark in the same write (items.id=1090);
+/// `None` is an image with no text. The outputs_fts trigger fires on this
+/// UPDATE, so the row becomes searchable. The `source` guard mirrors
+/// bump_ingested_document_version's own guard below.
 ///
-/// A deleted row is left alone (items.id=643, decisions.id=859): OCR can
+/// A deleted row is left alone (items.id=643, decisions.id=859): the read can
 /// finish after the user deleted the document, and its text must not come
 /// back. Matching no row is Ok.
 pub async fn backfill_ingested_content(
@@ -2687,14 +2790,16 @@ pub async fn backfill_ingested_content(
     persona_id: &str,
     key_hex: &str,
     output_id: &str,
-    content: &str,
+    content: Option<&str>,
 ) -> Result<(), OutputStoreError> {
     let timestamp = crate::providers::utils::now();
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
 
     sqlx::query(
         "UPDATE outputs
-         SET content = ?, updated_at = ?
+         SET content = COALESCE(?, content),
+             extra_metadata = json_remove(extra_metadata, '$.text_state', '$.text_tries'),
+             updated_at = ?
          WHERE id = ? AND source = 'external_ingested' AND deleted_at IS NULL",
     )
     .bind(content)

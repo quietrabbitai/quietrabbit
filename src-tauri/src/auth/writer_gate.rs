@@ -1625,6 +1625,8 @@ mod tests {
         ("model_install::disable_local_model", SESSION_CHECK_ONLY),
         ("model_install::delete_local_model", SESSION_CHECK_ONLY),
         ("model_install::download_chat_search_model", SESSION_CHECK_ONLY),
+        ("model_install::image_reader_model_status", SESSION_CHECK_ONLY),
+        ("model_install::download_image_reader_model", SESSION_CHECK_ONLY),
         ("chat_search::open_chat_search_terms", SESSION_CHECK_ONLY),
     ];
 
@@ -1705,6 +1707,10 @@ mod tests {
         (
             "chat_search_index",
             "chat_search::indexer takes a Sweep lease per batch and reads the key fresh (items.id=1098)",
+        ),
+        (
+            "image_text",
+            "image_text takes a Sweep lease per image and reads the key fresh (items.id=1090)",
         ),
     ];
 
@@ -1874,6 +1880,14 @@ mod tests {
     /// Spawn sites that sit in a function with no lease in sight, each with why
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
+        (
+            "commands/ingest.rs::text_file_mirror",
+            "decodes bytes already in memory on spawn_blocking; touches no database",
+        ),
+        (
+            "commands/ingest.rs::say_if_image_reader_is_missing",
+            "asks the local AI which models it has and emits a notice; touches no database",
+        ),
         (
             "commands/chat_search.rs::open_chat_search_terms",
             "hands a fixed address to the browser launcher; touches no database",
