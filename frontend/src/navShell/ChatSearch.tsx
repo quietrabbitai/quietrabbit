@@ -13,6 +13,7 @@ import {
   type ChatWordResults,
 } from '../bindings'
 import { meaningView } from './meaningView'
+import { searchAlert } from './chatSearchAlert.ts'
 import { groupByChat, type ChatGroup } from './chatGroups'
 import { plainExcerpt } from './plainExcerpt'
 import { latestReads } from '../lib/reads'
@@ -31,11 +32,20 @@ interface ChatSearchProps {
   query: string
   onQueryChange: (query: string) => void
   onOpen: (chat: ChatInfo, messageId: string) => void
+  /** This Persona's chats file is damaged, and the screen says so. */
+  fileDamaged: boolean
   /** Where the download's quiet links stand: below the chat list. */
   footer: HTMLElement | null
 }
 
-export function ChatSearch({ personaId, query, onQueryChange, onOpen, footer }: ChatSearchProps) {
+export function ChatSearch({
+  personaId,
+  query,
+  onQueryChange,
+  onOpen,
+  fileDamaged,
+  footer,
+}: ChatSearchProps) {
   const { t } = useTranslation()
   const asked = query.trim()
   return (
@@ -50,7 +60,13 @@ export function ChatSearch({ personaId, query, onQueryChange, onOpen, footer }: 
         onChange={(e) => onQueryChange(e.target.value)}
       />
       {asked !== '' && (
-        <ChatSearchResults key={asked} personaId={personaId} query={asked} onOpen={onOpen} />
+        <ChatSearchResults
+          key={asked}
+          personaId={personaId}
+          query={asked}
+          onOpen={onOpen}
+          fileDamaged={fileDamaged}
+        />
       )}
       <ChatSearchDownload searching={asked !== ''} footer={footer} />
     </div>
@@ -62,10 +78,12 @@ function ChatSearchResults({
   personaId,
   query,
   onOpen,
+  fileDamaged,
 }: {
   personaId: string
   query: string
   onOpen: (chat: ChatInfo, messageId: string) => void
+  fileDamaged: boolean
 }) {
   const { t } = useTranslation()
   const [found, setFound] = useState<ChatWordResults | null>(null)
@@ -95,11 +113,11 @@ function ChatSearchResults({
   }, [personaId, query, reads])
 
   if (error !== null) {
+    const alert = searchAlert(error, fileDamaged)
+    if (alert === 'none') return null
     return (
       <p role="alert">
-        {error === 'chat_search_failed'
-          ? t('navShell.chatSearch.failed')
-          : sharedErrorText(t, error)}
+        {alert === 'failed' ? t('navShell.chatSearch.failed') : sharedErrorText(t, error)}
       </p>
     )
   }

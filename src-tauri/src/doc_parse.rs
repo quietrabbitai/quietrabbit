@@ -96,6 +96,52 @@ pub fn parse_document_text(kind: DocumentKind, bytes: &[u8]) -> Result<String, P
     }
 }
 
+/// What stands around a page number, and what a font that cannot be read
+/// leaves behind.
+const NOT_TEXT: &str = "-–—_.,:|/\\()[]·•*\u{ad}\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\u{fffd}";
+
+/// items.id=1090: no text a person could read: nothing, or only spaces,
+/// control characters, marks and page numbers. A scan reads so. Any letter,
+/// any other sign, and any figure that is not a page number, is text: the
+/// notice is left out when in doubt.
+pub fn has_no_readable_text(text: &str) -> bool {
+    let mut digits = String::new();
+    let mut chars = text.chars().peekable();
+    let mut before = ' ';
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else if !(c.is_whitespace() || c.is_control() || NOT_TEXT.contains(c)) {
+            return false;
+        } else if ".,:/".contains(c)
+            && before.is_ascii_digit()
+            && chars.peek().is_some_and(char::is_ascii_digit)
+        {
+            // 12.50, 10:30: a figure.
+            return false;
+        }
+        before = c;
+    }
+    digits.is_empty() || is_page_numbers(&digits)
+}
+
+/// Numbers counting up by one, written one after another: the parser puts
+/// nothing between numbers that stand at the same place on their pages. One
+/// number of up to four digits is such a run too.
+fn is_page_numbers(digits: &str) -> bool {
+    (1..=digits.len().min(4)).any(|width| {
+        let Ok(mut number) = digits[..width].parse::<u32>() else {
+            return false;
+        };
+        let mut rest = digits;
+        while let Some(after) = rest.strip_prefix(number.to_string().as_str()) {
+            rest = after;
+            number += 1;
+        }
+        rest.is_empty()
+    })
+}
+
 /// Runs the parse-mode child when this process was started as one, and never
 /// returns in that case (it ends the process with `_exit`: the atexit chain
 /// segfaults once CEF's libraries are loaded, items.id=315). Returns at once,
@@ -482,6 +528,47 @@ mod isolated {
             assert_eq!(l.max_output, 16 * 1024 * 1024);
             assert_eq!(l.cpu_secs, 20);
             assert_eq!(l.wall, Duration::from_secs(20));
+        }
+    }
+}
+
+#[cfg(test)]
+mod readable_text_tests {
+    use super::has_no_readable_text;
+
+    #[test]
+    fn what_counts_as_no_text() {
+        for none in [
+            "",
+            " \n\n\t ",
+            "\u{c}\u{0}\u{ad}\u{200b}\u{feff}\u{fffd}",
+            "\n\n3",
+            "- 3 -",
+            "\n\n123",
+            "1234567891011121314",
+            // A first page without a number.
+            "23456",
+            "- 1 -- 2 -",
+            "[1] | [2]",
+            "......",
+        ] {
+            assert!(has_no_readable_text(none), "{none:?}");
+        }
+        for some in [
+            "Hi",
+            "a",
+            "да",
+            "中",
+            "Page 3",
+            "12.50",
+            "1250 3400",
+            "20261226",
+            "100%",
+            "$5",
+            "12 40 7",
+            "10:30",
+        ] {
+            assert!(!has_no_readable_text(some), "{some:?}");
         }
     }
 }

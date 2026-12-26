@@ -63,6 +63,9 @@ words typed (every word, else any word), then messages that may mean the same, w
   screen already joined, so a list mark between two plain words stays.
 - "Remove the search download" and "Set up search by meaning" stand below the chat list; the one
   ChatSearchDownload draws them there through `footer`.
+- A failed search says so (chatSearchAlert.ts), except while the chats file is damaged: then it adds
+  no alert, and HistoryScreen's "nothing can be shown here" line stays under the box. It is told by
+  the kind of the chat list's error (isDamagedFileText), not by the search's own code (items.id=1090).
 
 ### Quality check
 tests/fixtures/chat_search_set.json (made up, 194 messages, 56 searches) through the app's indexer and

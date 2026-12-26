@@ -35,12 +35,21 @@ paths:
   with `text_state = encoding`. Windows-1252 and other 8-bit encodings are never decoded: every
   byte string is valid in them, so a wrong one would show as if right.
 
+### PDFs with no text
+- ingest.rs `is_pdf_without_text`: a `.pdf` that was parsed and whose text is nothing but spaces,
+  control characters, marks and page numbers (doc_parse.rs `has_no_readable_text`; the parser runs
+  numbers of successive pages together, so "123" is pages 1 to 3). Any letter or other figure is
+  text. One that cannot be parsed has no mirror and keeps Lost::ExtractedText.
+- The import writes `text_state = pdf_no_text`; get_output asks the stored text instead, so earlier
+  imports say it too.
+- Nothing reads a scanned PDF, and no copy promises it.
+
 ### What is said
-- Notices go out as data-write-failed kinds (image_waiting, image_unreadable, text_encoding); the
+- Notices go out as data-write-failed kinds (image_waiting, image_unreadable, text_encoding, pdf_no_text); the
   screen shows each kind once however many files raised it.
 - get_output (not the list commands) returns OutputInfo.text_state; the Library's View shows one
   line for it.
-- Not covered: a scanned PDF parses to empty text and says nothing; tiff is not read.
+- Not covered: tiff is not read.
 
 ### Blobs
 - write_encrypted_blob and read_encrypted_blob seal and open on spawn_blocking (up to 100 MiB). The

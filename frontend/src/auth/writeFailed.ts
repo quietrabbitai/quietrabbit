@@ -32,6 +32,8 @@ export function writeFailedSuffix(kind: string): string {
       return 'textEncoding'
     case 'image_waiting':
       return 'imageWaiting'
+    case 'pdf_no_text':
+      return 'pdfNoText'
     default:
       return 'generic'
   }
@@ -46,6 +48,7 @@ export function allWriteFailedSuffixes(): string[] {
     'imageUnreadable',
     'imageWaiting',
     'ocrText',
+    'pdfNoText',
     'personalFlag',
     'reply',
     'replyStatus',

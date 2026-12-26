@@ -2680,6 +2680,8 @@ pub const TEXT_STATE_IMAGE_PENDING: &str = "image_pending";
 /// An image the image reader could not read.
 pub const TEXT_STATE_IMAGE_FAILED: &str = "image_failed";
 /// A text file in an encoding that is not read.
+/// A PDF with no readable text in it, which may be a scan.
+pub const TEXT_STATE_PDF_NO_TEXT: &str = "pdf_no_text";
 pub const TEXT_STATE_ENCODING: &str = "encoding";
 
 /// items.id=1090: an imported image waiting to be read.

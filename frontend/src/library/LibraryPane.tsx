@@ -804,7 +804,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
             </p>
           )}
           {/* items.id=1090: why an import shows no text. */}
-          {viewedOutput && viewedOutput.content === null && viewedOutput.text_state !== null && (
+          {viewedOutput && viewedOutput.text_state !== null && (
             <p>{t(`navShell.libraryPane.textState.${viewedOutput.text_state}`)}</p>
           )}
           {viewedOutput && (
