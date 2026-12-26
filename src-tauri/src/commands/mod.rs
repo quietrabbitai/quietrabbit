@@ -66,6 +66,7 @@ pub mod device_library;
 pub mod document_export;
 pub mod document_raise;
 pub mod document_session;
+pub mod document_types;
 pub mod draft_check;
 pub mod execution;
 pub mod fact_policy;

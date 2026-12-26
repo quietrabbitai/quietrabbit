@@ -87,6 +87,11 @@ const PRE_EXISTING_ORPHAN_KEYS: string[] = [
   'document.error.too_many_sources', // same
   'document.error.source_no_text', // same
   'document.error.document_started', // same
+  'documentType.error.persona_not_found', // items.id=905: the codes of the document-type settings commands; the panel is not part of the item
+  'documentType.error.not_found', // same
+  'documentType.error.invalid_settings', // same
+  'documentType.error.unreadable', // same
+  'documentType.error.document_type_unavailable', // same
   'document.raise_error.persona_not_found', // items.id=903: the codes of the one-document ceiling raise commands; the screen that shows them is items.id=912
   'document.raise_error.invalid_focus_id', // same
   'document.raise_error.invalid_context_key', // same

@@ -1395,5 +1395,14 @@
     "turnedOff": "The writing model is turned off. Turn it on and I can write here.",
     "turnOn": "Turn on",
     "notTurnedOn": "I couldn't turn it on. Try again."
+  },
+  "documentType": {
+    "error": {
+      "persona_not_found": "This persona is not available.",
+      "not_found": "That kind of document is not available.",
+      "invalid_settings": "One of those settings is not available for this kind of document.",
+      "unreadable": "Your saved settings for this kind of document can't be read. Reset them to the defaults to go on.",
+      "document_type_unavailable": "Couldn't save the settings. Try again in a moment."
+    }
   }
 }

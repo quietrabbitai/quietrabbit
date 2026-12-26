@@ -1340,6 +1340,9 @@ export const commands = {
 	editWebSearch: (personaId: string, contextKey: string, searchId: string, text: string) => typedError<WebSearchCard, string>(__TAURI_INVOKE("edit_web_search", { personaId, contextKey, searchId, text })),
 	/**  The chat was closed: its card and any detection end. */
 	dismissWebSearch: (personaId: string, contextKey: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_web_search", { personaId, contextKey })),
+	getDocumentTypeSettings: (personaId: string, documentType: string) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("get_document_type_settings", { personaId, documentType })),
+	saveDocumentTypeAdjustment: (personaId: string, documentType: string, patch: SettingsPatch) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("save_document_type_adjustment", { personaId, documentType, patch })),
+	clearDocumentTypeAdjustment: (personaId: string, documentType: string) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("clear_document_type_adjustment", { personaId, documentType })),
 };
 
 /* Constants */
@@ -2065,6 +2068,20 @@ export type DocumentSourceView = {
 export type DocumentSourcesView = {
 	focus_id: string,
 	sources: DocumentSourceView[],
+};
+
+/**  One document type's settings for one Persona. */
+export type DocumentTypeSettingsView = {
+	document_type: string,
+	/**  The shipped default (layer 1). */
+	default: Settings,
+	/**  The Persona's saved adjustment (layer 2), if any. */
+	saved: SettingsPatch | null,
+	/**
+	 *  The default with the saved adjustment applied: what a run starts from
+	 *  before its own change.
+	 */
+	resolved: Settings,
 };
 
 export type DraftCheckReply = {
@@ -4028,6 +4045,20 @@ export type Settings = {
 	/**  A step id of the length scale: short, standard or long. */
 	length: string,
 	latitude: Latitude,
+};
+
+/**
+ *  One layer over the settings (the user's saved adjustments, or a per-run
+ *  change). Every field optional; nothing else parses, so a patch cannot carry a
+ *  tier, a destination, a declared input or a quality floor.
+ */
+export type SettingsPatch = {
+	directness?: string | null,
+	formality?: string | null,
+	pacing?: string | null,
+	tone?: string | null,
+	length?: string | null,
+	latitude?: Latitude | null,
 };
 
 export type SharedLogFocus = {

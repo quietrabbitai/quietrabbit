@@ -719,6 +719,13 @@ TABLE consent_audit_records
   content_summary TEXT notnull=1 pk=0 default=None
   document_type TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
+TABLE custom_document_types
+  id TEXT notnull=0 pk=1 default=None
+  based_on TEXT notnull=1 pk=0 default=None
+  name TEXT notnull=1 pk=0 default=None
+  definition_json TEXT notnull=1 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE dedup_candidates
   id TEXT notnull=0 pk=1 default=None
   focus_slug TEXT notnull=1 pk=0 default=None
@@ -761,6 +768,10 @@ TABLE document_forks
   created_at TEXT notnull=1 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
   extra_metadata TEXT notnull=1 pk=0 default=Some("'{}'")
+TABLE document_type_adjustments
+  document_type TEXT notnull=0 pk=1 default=None
+  patch_json TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE document_type_preferences
   focus_id TEXT notnull=1 pk=1 default=None
   document_type TEXT notnull=1 pk=2 default=None

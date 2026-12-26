@@ -15,7 +15,7 @@
 //   * the settings, in three layers (decisions.id=942 addendum 3 g):
 //       (1) the shipped default of the selected document type,
 //       (2) the user's saved adjustments for that type (saved_settings_patch(), the
-//           READ SEAM below, which returns nothing until items.id=905),
+//           READ SEAM below; items.id=905 stores them per Persona),
 //       (3) run_change, the per-run patch.
 //     resolve_settings() layers them field by field in either direction: settings
 //     are the user's to move both ways. run_change is a SettingsPatch and parses
@@ -408,14 +408,24 @@ pub struct SavedSettingsContext<'a> {
     pub key_hex: &'a str,
 }
 
-/// THE LAYER-2 READ SEAM (items.id=905 replaces the body): the user's saved
-/// adjustments for a document type, per persona. In items.id=897 nothing stores
-/// them, so every run has no layer 2. See the module header for what 905 provides.
+/// THE LAYER-2 READ SEAM: the user's saved adjustments for a document type, per
+/// persona (items.id=905 series A, persistence::document_type_settings_store). A
+/// stored row that cannot be read or does not check against the scales is an
+/// error, so the run fails closed; it is never read as "no adjustment".
 pub async fn saved_settings_patch(
-    _ctx: &SavedSettingsContext<'_>,
-    _document_type: &str,
+    ctx: &SavedSettingsContext<'_>,
+    document_type: &str,
 ) -> Result<Option<SettingsPatch>, String> {
-    Ok(None)
+    let reg = crate::conductor::model_block::document_type::registry()?;
+    crate::persistence::document_type_settings_store::get_adjustment(
+        ctx.user_id,
+        ctx.persona_id,
+        ctx.key_hex,
+        reg,
+        document_type,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -660,17 +670,6 @@ mod tests {
             r.resolution.settings.is_none(),
             "no type, no settings to resolve"
         );
-    }
-
-    #[tokio::test]
-    async fn the_saved_settings_seam_returns_nothing_until_items_id_905() {
-        let ctx = SavedSettingsContext {
-            user_id: "u",
-            persona_id: "p",
-            key_hex: "k",
-        };
-        let got = saved_settings_patch(&ctx, "rma_letter").await;
-        assert_eq!(got, Ok(None));
     }
 
     // -- a mode profile can only narrow (the property test) ---------------------

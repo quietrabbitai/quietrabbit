@@ -382,6 +382,11 @@ fn command_builder() -> Builder<tauri::Wry> {
         commands::web_search::answer_web_search,
         commands::web_search::edit_web_search,
         commands::web_search::dismiss_web_search,
+        // Group 44 -- Document-type settings: the Persona's saved adjustments per
+        // document type, layer 2 of a run's settings (items.id=905 series A)
+        commands::document_types::get_document_type_settings,
+        commands::document_types::save_document_type_adjustment,
+        commands::document_types::clear_document_type_adjustment,
     ])
 }
 
