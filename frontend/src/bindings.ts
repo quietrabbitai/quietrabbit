@@ -317,13 +317,11 @@ export const commands = {
 	 */
 	deleteOutput: (outputId: string, personaId: string, deepPurge: boolean | null) => typedError<null, string>(__TAURI_INVOKE("delete_output", { outputId, personaId, deepPurge })),
 	/**
-	 *  Fires the Library Export action (decisions.id=421/826, items.id=557):
-	 *  finalized -> potentially-stale, stamps exported_at. Same shape as
-	 *  delete_output above -- no is_protected check, matching that command's
-	 *  existing precedent for a mutating Library command (unlike the read-path
-	 *  get_output/list_outputs above, which do check it).
+	 *  The kinds of high-risk detail in the document, never a value. Empty when
+	 *  there are none.
 	 */
-	exportOutput: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("export_output", { outputId, personaId })),
+	checkDocumentExport: (outputId: string, personaId: string) => typedError<string[], DocumentExportError>(__TAURI_INVOKE("check_document_export", { outputId, personaId })),
+	exportDocument: (outputId: string, personaId: string, password: string | null) => typedError<DocumentExported, DocumentExportError>(__TAURI_INVOKE("export_document", { outputId, personaId, password })),
 	/**
 	 *  items.id=560: archive an output (decisions.id=421: any -> archived, left out
 	 *  of the default Library view, reversible only by restore_output). The status it
@@ -393,7 +391,7 @@ export const commands = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
-	 *  Set on the finalized->potentially-stale Export transition
+	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
@@ -1910,6 +1908,15 @@ export type DisclosedAttributes = {
 	disclosures: string[],
 };
 
+export type DocumentExportError = { code: "not_logged_in" } | { code: "not_found" } | { code: "imported" } | { code: "no_text" } | { code: "password_required"; kinds: string[] } | { code: "invalid_credentials" } | { code: "account_locked"; retry_after_secs: number } | { code: "rotation_in_progress" } | { code: "busy" } | { code: "attempt_not_saved" } | { code: "session_ended" } | { code: "name_taken"; name: string } | { code: "write_failed" } | { code: "internal" };
+
+export type DocumentExported = {
+	/**  False when the user closed the save window. */
+	saved: boolean,
+	/**  Whether the Library shows the document as exported. */
+	marked: boolean,
+};
+
 /**
  *  The user's label for a document. Closed, held here and not as a SQL CHECK (see
  *  outputs_020.sql); a round-trip test keeps ALL and the text together.
@@ -2816,7 +2823,7 @@ export type OutputInfo = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
-	 *  Set on the finalized->potentially-stale Export transition
+	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
@@ -3832,6 +3839,8 @@ export type SharedLogGroup = {
 	background: number,
 	/**  items.id=1089: reviewed copies to the clipboard. */
 	copies: number,
+	/**  items.id=1051: documents saved to a file. */
+	saved: number,
 };
 
 export type SharedLogItem = {
@@ -3852,6 +3861,8 @@ export type SharedLogItem = {
 	 *  this view shows.
 	 */
 	search: string | null,
+	/**  The name of a saved file (items.id=1051), no folder. */
+	file_name: string | null,
 };
 
 export type SharedLogLabel = {
@@ -3873,6 +3884,7 @@ export type SharedLogMonth = {
 	sends: number,
 	kept_back: number,
 	copies: number,
+	saved: number,
 	groups: SharedLogGroup[],
 };
 
@@ -3902,7 +3914,7 @@ export type SharedLogSummary = {
 	cleared_on: string | null,
 };
 
-export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied";
+export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied" | "saved";
 
 export type SharedLogWindow = "last30" | "last7" | "everything";
 

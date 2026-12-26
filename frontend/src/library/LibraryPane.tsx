@@ -35,6 +35,7 @@ import { latestReads } from '../lib/reads'
 import './LibraryPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { importOutcome } from './importOutcome.ts'
+import { ExportPanel } from './ExportPanel'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
 import { CopyReviewModal } from '../copyReview/CopyReviewModal'
@@ -48,7 +49,7 @@ export interface LibraryPaneProps {
   personaId: string
 }
 
-type LibraryAction = 'view' | 'import' | null
+type LibraryAction = 'view' | 'import' | 'export' | null
 
 // items.id=558: the two Library views -- qr_generated is the existing
 // default, external_ingested is the new Imported view. Mirrors
@@ -459,6 +460,16 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     })
   }, [duplicateOf, runImport])
 
+  // items.id=1051: a saved export shows its mark on the row.
+  const refreshList = useCallback(() => {
+    const read = listReads.begin()
+    commands.listOutputs(personaId, null, null, null, sourceView).then((result) => {
+      if (read.stale) return
+      if (result.status === 'ok') setOutputs(result.data)
+    })
+  }, [personaId, sourceView, listReads])
+  const closeExport = useCallback(() => setAction(null), [])
+
   // items.id=558: the discoverable entry point toggles between the two
   // views -- no separate "close" affordance needed, since re-clicking it
   // from the Imported view just flips straight back.
@@ -589,6 +600,12 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
                   >
                     {t('navShell.libraryPane.copyButton')}
                   </button>
+                  {/* decisions.id=1011: the user's own documents, not imports. */}
+                  {output.source === 'qr_generated' && (
+                    <button type="button" onClick={() => setAction('export')}>
+                      {t('navShell.libraryPane.export.button')}
+                    </button>
+                  )}
                   <span className="library-pane__row-actions-divider" aria-hidden="true" />
                   <button type="button" onClick={handleImportClick}>
                     {t('navShell.libraryPane.importButton')}
@@ -642,6 +659,15 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           )}
           <CopyReviewNotice review={copyReview} />
         </div>
+      )}
+      {action === 'export' && selectedOutputId !== null && (
+        <ExportPanel
+          key={selectedOutputId}
+          outputId={selectedOutputId}
+          personaId={personaId}
+          onSaved={refreshList}
+          onClose={closeExport}
+        />
       )}
       {action === 'import' && (
         <div className="library-pane__action-pane">

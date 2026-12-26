@@ -88,6 +88,8 @@ export function sentenceKey(key: string): string {
       return 'navShell.shared.sentence.sentWebSearchPrivate'
     case 'took.copied':
       return 'navShell.shared.sentence.tookCopied'
+    case 'took.savedWord':
+      return 'navShell.shared.sentence.tookSavedWord'
     case 'choice.webSearchCancelled':
       return 'navShell.shared.sentence.choiceWebSearchCancelled'
     default:
@@ -203,6 +205,7 @@ export function itemSentence(item: SharedLogItem, t: T): string {
     provider: providerName(item.provider, t),
     mode: modePhrase(item.provider?.mode, t),
     document: item.document_type ?? t('navShell.shared.aDocument'),
+    name: item.file_name ?? t('navShell.shared.aDocument'),
   }
   return t(sentenceKey(item.sentence), params)
 }
@@ -219,6 +222,8 @@ export function tagLabel(item: SharedLogItem, t: T): string {
       return t('navShell.shared.tagBackground')
     case 'copied':
       return t('navShell.shared.tagCopied')
+    case 'saved':
+      return t('navShell.shared.tagSaved')
   }
 }
 
@@ -232,25 +237,41 @@ function copiesPart(copies: number, t: T): string {
     : t('navShell.shared.copiesOther', { count: copies })
 }
 
-/** A summary line's parts. A line that holds only copies says just that: "nothing
- *  left this computer" would not be true of a copy. */
+/** The group saved files are listed under (commands/shared_log.rs
+ *  EXPORT_GROUP_ID, keep in sync by hand). */
+export const EXPORT_GROUP_ID = 'file-export'
+
+function savedPart(saved: number, t: T): string {
+  return saved === 1
+    ? t('navShell.shared.savedOne', { count: saved })
+    : t('navShell.shared.savedOther', { count: saved })
+}
+
+/** What the user took out themselves: copies, then saved files. */
+function takenParts(n: { copies: number; saved: number }, t: T): string[] {
+  const parts: string[] = []
+  if (n.copies > 0) parts.push(copiesPart(n.copies, t))
+  if (n.saved > 0) parts.push(savedPart(n.saved, t))
+  return parts
+}
+
+/** A summary line's parts. A line that holds only copies or saved files says just
+ *  that: "nothing left this computer" would not be true of them. */
 function summaryParts(
-  n: { runs: number; sends: number; kept_back: number; copies: number },
+  n: { runs: number; sends: number; kept_back: number; copies: number; saved: number },
   sends: string,
   t: T,
 ): string[] {
-  if (n.copies > 0 && n.runs === 0 && n.sends === 0 && n.kept_back === 0) {
-    return [copiesPart(n.copies, t)]
-  }
-  const parts = [runsPart(n.runs, t), sends, keptPart(n.kept_back, t)]
-  if (n.copies > 0) parts.push(copiesPart(n.copies, t))
-  return parts
+  const taken = takenParts(n, t)
+  if (taken.length > 0 && n.runs === 0 && n.sends === 0 && n.kept_back === 0) return taken
+  return [runsPart(n.runs, t), sends, keptPart(n.kept_back, t), ...taken]
 }
 
 /** The Focus display name ("Quiet Rabbit Chat" for plain chat, "A Focus" when unresolved). */
 export function focusName(g: Pick<SharedLogGroup, 'focus'>, t: T): string {
   if (g.focus.plain_chat) return t('navShell.shared.plainChat')
   if (g.focus.id === COPY_GROUP_ID) return t('navShell.shared.copiedText')
+  if (g.focus.id === EXPORT_GROUP_ID) return t('navShell.shared.savedFiles')
   return g.focus.name ?? t('navShell.shared.aFocus')
 }
 
@@ -287,7 +308,14 @@ function sendsPart(sends: number, reviewed: boolean, providers: SharedLogProvide
 
 /** "October 2026: 2 runs · 1 send · nothing kept back". */
 export function monthSummary(
-  m: { month: string; runs: number; sends: number; kept_back: number; copies: number },
+  m: {
+    month: string
+    runs: number
+    sends: number
+    kept_back: number
+    copies: number
+    saved: number
+  },
   t: T,
 ): string {
   const sends =
@@ -320,13 +348,21 @@ export function dayLabel(day: string): string {
 /** The right-aligned count of a day: "2 Focuses · 1 send left this computer". */
 export function dayCount(groups: SharedLogGroup[], t: T): string {
   const sends = groups.reduce((n, g) => n + g.sends, 0)
-  const copies = groups.reduce((n, g) => n + g.copies, 0)
-  const count = groups.filter((g) => g.focus.id !== COPY_GROUP_ID).length
+  const taken = takenParts(
+    {
+      copies: groups.reduce((n, g) => n + g.copies, 0),
+      saved: groups.reduce((n, g) => n + g.saved, 0),
+    },
+    t,
+  )
+  const count = groups.filter(
+    (g) => g.focus.id !== COPY_GROUP_ID && g.focus.id !== EXPORT_GROUP_ID,
+  ).length
   const tail =
     sends > 0
       ? (sends === 1 ? t('navShell.shared.daySendsOne', { count: sends }) : t('navShell.shared.daySendsOther', { count: sends }))
-      : copies > 0
-        ? copiesPart(copies, t)
+      : taken.length > 0
+        ? taken.join(' · ')
         : t('navShell.shared.dayNothingLeft')
   if (count === 0) return tail
   const focuses = (count === 1 ? t('navShell.shared.dayFocusesOne', { count }) : t('navShell.shared.dayFocusesOther', { count }))

@@ -663,6 +663,40 @@
       "importDuplicateOpen": "Open it",
       "importDuplicateImportAnyway": "Import anyway",
       "exportedTooltip": "Exported: {{when}}",
+      "export": {
+        "button": "Export to Word",
+        "warning": "This file will be outside Quiet Rabbit. Quiet Rabbit can't protect it there, so keeping it safe is up to you. Anyone who can open the file can read it.",
+        "found": "This document contains: {{kinds}}.",
+        "belongs": "These details belong in this file.",
+        "password": "Your account password",
+        "saveButton": "Save file",
+        "cancelButton": "Cancel",
+        "saving": "Saving the Word document...",
+        "saved": "Saved as a Word document.",
+        "savedNotMarked": "The file was saved, but Quiet Rabbit couldn't mark this document as exported.",
+        "error": {
+          "noText": "This document has no text to export.",
+          "sessionEnded": "Nothing was saved, because Quiet Rabbit was locked or signed out while the save window was open.",
+          "nameTaken": "A file named {{name}} already exists. Nothing was changed. Try again and choose that file, or type another name.",
+          "writeFailed": "The file couldn't be saved. Check that the folder can be written to and the disk has space, then try again.",
+          "failed": "The document couldn't be saved. Try again."
+        },
+        "kind": {
+          "cardNumber": "a card number",
+          "bankAccount": "a bank account number",
+          "iban": "an IBAN",
+          "passport": "a passport number",
+          "driversLicence": "a driver's licence number",
+          "nationalId": "a national ID number",
+          "visaNumber": "a visa number",
+          "password": "a password",
+          "pin": "a PIN",
+          "apiKey": "an API key",
+          "recoveryPhrase": "a recovery phrase",
+          "securityCode": "a card security code",
+          "other": "a sensitive detail"
+        }
+      },
       "lineageBackwardLink": "← {{name}}",
       "lineageForwardLink": "→ {{name}}",
       "relationshipBadgeUpdate": "Update",
@@ -742,6 +776,10 @@
       "tagChoice": "Your choice",
       "tagBackground": "Background check",
       "tagCopied": "Copied",
+      "tagSaved": "Saved",
+      "savedFiles": "Saved files",
+      "savedOne": "{{count}} file saved",
+      "savedOther": "{{count}} files saved",
       "copiedText": "Copied text",
       "copiesOne": "{{count}} copy",
       "copiesOther": "{{count}} copies",
@@ -814,7 +852,8 @@
         "sentWebSearch": "You opened a web search in DuckDuckGo.",
         "sentWebSearchPrivate": "You opened a web search in DuckDuckGo that included private details.",
         "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent.",
-        "tookCopied": "You copied text after a privacy check. Quiet Rabbit can't tell where it went."
+        "tookCopied": "You copied text after a privacy check. Quiet Rabbit can't tell where it went.",
+        "tookSavedWord": "You saved a Word document named {{name}}."
       }
     },
     "webSearch": {

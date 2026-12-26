@@ -1511,6 +1511,16 @@ mod tests {
     /// take a lease, each with the reason it is safe (or required) to skip.
     const COMMAND_EXEMPT: &[(&str, &str)] = &[
         (
+            "document_export::check_document_export",
+            "items.id=1051: reads one document under a lease taken in document_export::load.",
+        ),
+        (
+            "document_export::export_document",
+            "items.id=1051: takes its leases in document_export::load and, for the record and \
+             the exported mark, after the save window closes. None is held while the window \
+             is open, so a rotation never waits for it.",
+        ),
+        (
             "cloud_chat_pane::list_pane_popups",
             "takes KeyRegistry only for the session guard: reads the pane host's popup rects, writes nothing",
         ),
@@ -1864,6 +1874,16 @@ mod tests {
             "persistence/shared_spare.rs::request",
             "items.id=1083: copies shared.db to its spare; it opens no account store and holds \
              no account key, so a key change has nothing to wait for",
+        ),
+        (
+            "commands/document_export.rs::kinds_in",
+            "items.id=1051: the high-risk detail check of a text already in memory, on a \
+             blocking thread. It opens no store and writes nothing.",
+        ),
+        (
+            "commands/document_export.rs::save_window",
+            "items.id=1051: the system save window on a blocking thread. It opens no store, and \
+             it holds no lease so a rotation never waits for the user.",
         ),
         (
             "persistence/untrusted_folder_io.rs::blocking",
