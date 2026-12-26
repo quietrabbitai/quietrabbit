@@ -493,6 +493,61 @@ mod tests {
         .await;
     }
 
+    /// items.id=756 C3 (Jason's ruling D3 (a); decisions.id=891 point 4): the
+    /// built-in model has no preference row and no 'Not used' state in Release 1.
+    /// Three facts hold that, and this test pins each:
+    ///   1. preferences are read for hosted API providers only (this file);
+    ///   2. no screen calls disable_local_model, the one command that sets
+    ///      providers.qr_disabled_by_user (commands/model_install.rs);
+    ///   3. executor::select_model's LocalOnly path runs a fixed tag and does not
+    ///      read qr_disabled_by_user.
+    ///
+    /// WHOEVER OFFERS 'Not used' for a local model makes select_model read
+    /// qr_disabled_by_user first; this test fails until that change is made with it.
+    #[test]
+    fn the_built_in_model_has_no_not_used_state_in_release_1() {
+        let this_file = include_str!("provider_selection.rs");
+        let production = &this_file[..this_file.find("#[cfg(test)]").unwrap()];
+        assert_eq!(HOSTED_PROVIDER_TYPE, "cloud_inference_api");
+        assert!(
+            production.contains("list_providers_by_type(pool, HOSTED_PROVIDER_TYPE)"),
+            "preferences are asked for hosted providers only"
+        );
+
+        let frontend = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../frontend/src");
+        let mut stack = vec![frontend];
+        let mut callers = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.file_name().is_some_and(|n| n != "bindings.ts")
+                    && path.extension().is_some_and(|e| e == "ts" || e == "tsx")
+                    && std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("disableLocalModel")
+                {
+                    callers.push(path);
+                }
+            }
+        }
+        assert!(
+            callers.is_empty(),
+            "a screen offers 'Not used' for a local model: make select_model read \
+             qr_disabled_by_user first (items.id=756 C3): {callers:?}"
+        );
+
+        let executor = include_str!("executor.rs");
+        let select_model = executor
+            .split("\nasync fn select_model(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("select_model");
+        assert!(select_model.contains("if effective_access == ExternalAccess::LocalOnly"));
+        assert!(!select_model.contains("qr_disabled_by_user"));
+    }
+
     // -- items.id=716: a bound conversation resolves its own provider --------
 
     #[tokio::test]
