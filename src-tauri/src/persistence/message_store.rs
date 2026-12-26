@@ -60,6 +60,10 @@ pub struct MessageRecord {
     /// History is rebuilt from it, so a decided span is never sent or asked
     /// about again. None everywhere else.
     pub outbound_content: Option<String>,
+    /// items.id=908 (messages_011.sql): KIND_TEXT or KIND_FACT_CHECK.
+    pub kind: String,
+    /// items.id=908: a check message's state as JSON, None on a text row.
+    pub check_json: Option<String>,
 }
 
 /// How an assistant reply ended (messages.reply_status). Stored as text with
@@ -98,6 +102,11 @@ impl ReplyStatus {
         }
     }
 }
+
+/// `messages.kind` of an ordinary row.
+pub const KIND_TEXT: &str = "text";
+/// `messages.kind` of a draft check message (items.id=908), written by code.
+pub const KIND_FACT_CHECK: &str = "fact_check";
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -217,7 +226,7 @@ pub(crate) async fn open_messages_db(
 /// The column list every message SELECT reads, so the row mapper and the
 /// queries cannot drift apart.
 const MESSAGE_COLUMNS: &str = "id, context_key, sender, content, focus_run_id, created_at, \
-     is_error, personal_flagged, provider_id, model_id, reply_status, outbound_content";
+     is_error, personal_flagged, provider_id, model_id, reply_status, outbound_content, kind, check_json";
 
 fn row_to_message_record(r: &sqlx::sqlite::SqliteRow) -> Result<MessageRecord, sqlx::Error> {
     let status: String = r.try_get("reply_status")?;
@@ -237,6 +246,8 @@ fn row_to_message_record(r: &sqlx::sqlite::SqliteRow) -> Result<MessageRecord, s
         model_id: r.try_get("model_id")?,
         reply_status,
         outbound_content: r.try_get("outbound_content")?,
+        kind: r.try_get("kind")?,
+        check_json: r.try_get("check_json")?,
     })
 }
 
@@ -335,7 +346,101 @@ pub async fn save_message_with_provenance(
         model_id: provenance.model_id.map(str::to_owned),
         reply_status: ReplyStatus::Complete,
         outbound_content: provenance.outbound_content.map(str::to_owned),
+        kind: KIND_TEXT.to_owned(),
+        check_json: None,
     })
+}
+
+/// A draft check message (items.id=908): an assistant row of kind `fact_check`
+/// with no focus_run_id, so no reply lookup by run ever lands on it.
+pub async fn save_check_message(
+    conn: &mut SqliteConnection,
+    context_key: &str,
+    content: &str,
+    check_json: &str,
+) -> Result<String, MessageStoreError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO messages (id, context_key, sender, content, created_at, kind, check_json)
+         VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(context_key)
+    .bind(content)
+    .bind(crate::providers::utils::now())
+    .bind(KIND_FACT_CHECK)
+    .bind(check_json)
+    .execute(&mut *conn)
+    .await?;
+    Ok(id)
+}
+
+/// A changed version of a draft (items.id=908), shown as a reply of its own. No
+/// focus_run_id: the run that wrote the first version already has its reply row.
+pub async fn save_version_message(
+    conn: &mut SqliteConnection,
+    context_key: &str,
+    content: &str,
+    note_json: &str,
+) -> Result<String, MessageStoreError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO messages (id, context_key, sender, content, created_at, check_json)
+         VALUES (?, ?, 'assistant', ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(context_key)
+    .bind(content)
+    .bind(crate::providers::utils::now())
+    .bind(note_json)
+    .execute(&mut *conn)
+    .await?;
+    Ok(id)
+}
+
+/// items.id=908: takes a typed answer out again when it could not be carried out:
+/// the words go back into the box.
+pub async fn delete_message(
+    conn: &mut SqliteConnection,
+    message_id: &str,
+) -> Result<(), MessageStoreError> {
+    sqlx::query("DELETE FROM messages WHERE id = ?")
+        .bind(message_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Moves a check message to the end of its chat with new words (items.id=908), so
+/// the buttons are where the user is looking.
+pub async fn repeat_check_message(
+    conn: &mut SqliteConnection,
+    message_id: &str,
+    content: &str,
+) -> Result<(), MessageStoreError> {
+    sqlx::query("UPDATE messages SET content = ?, created_at = ? WHERE id = ? AND kind = ?")
+        .bind(content)
+        .bind(crate::providers::utils::now())
+        .bind(message_id)
+        .bind(KIND_FACT_CHECK)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The new state of one check message.
+pub async fn set_check_json(
+    conn: &mut SqliteConnection,
+    message_id: &str,
+    check_json: &str,
+) -> Result<(), MessageStoreError> {
+    sqlx::query("UPDATE messages SET check_json = ? WHERE id = ? AND kind = ?")
+        .bind(check_json)
+        .bind(message_id)
+        .bind(KIND_FACT_CHECK)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +667,8 @@ mod tests {
     // items.id=716: provider_id, model_id, reply_status and outbound_content are read
     // unconditionally by row_to_message_record.
     const MESSAGES_SCHEMA_V7: &str = include_str!("../../schema/messages_007.sql");
+    // items.id=908: kind and check_json are read the same way.
+    const MESSAGES_SCHEMA_V11: &str = include_str!("../../schema/messages_011.sql");
 
     async fn test_db() -> SqliteConnection {
         let mut conn = SqliteConnectOptions::new()
@@ -577,6 +684,7 @@ mod tests {
             .chain(parse_statements(MESSAGES_SCHEMA_V5))
             .chain(parse_statements(MESSAGES_SCHEMA_V6))
             .chain(parse_statements(MESSAGES_SCHEMA_V7))
+            .chain(parse_statements(MESSAGES_SCHEMA_V11))
         {
             sqlx::query(&stmt)
                 .execute(&mut conn)
@@ -1038,7 +1146,7 @@ mod tests {
         }
         assert_eq!(
             messages_applied_versions(&mut conn).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
         );
 
         // Every old row loads through the real read path, other columns intact.
@@ -1109,7 +1217,7 @@ mod tests {
         assert!(!cols.contains(&"reviewed_at_risk_rating".to_owned()));
         assert_eq!(
             messages_applied_versions(&mut conn).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
         );
         conn.close().await.expect("close must succeed");
 
@@ -1120,7 +1228,7 @@ mod tests {
             assert_eq!(messages_columns(&mut conn).await, cols);
             assert_eq!(
                 messages_applied_versions(&mut conn).await,
-                vec![1, 2, 3, 4, 5, 6, 7, 9, 10]
+                vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
             );
             conn.close().await.expect("close must succeed");
         }

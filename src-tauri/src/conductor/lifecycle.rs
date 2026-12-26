@@ -3577,6 +3577,13 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 continue;
             }
 
+            // items.id=908: with no voice profile and no voice setting of the user's
+            // own, the voice step hands the draft on as it is, with no model call.
+            if self.pass_voice_step_on(&step) {
+                self.skipped_steps += 1;
+                continue;
+            }
+
             // items.id=129: a block step is internal bookkeeping, not
             // something the user is waiting on. It emits neither a start nor a
             // completion event: its verdict is advisory text and must not
@@ -4089,6 +4096,19 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         if let Some((var, id)) = done.published {
             self.store_vars.insert(var, id);
         }
+        // items.id=908: in quick mode the notes are written and drafted from in one
+        // pass, so what was just stored is seeded now and not only at the next pass.
+        // Every other mode shows the notes and waits.
+        if let Some(text) = done.stored_brief {
+            if self.launch.mode.as_deref() == Some("quick") {
+                self.store_tokens.seeds.insert(
+                    crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief
+                        .as_str()
+                        .to_owned(),
+                    text,
+                );
+            }
+        }
         // items.id=906: brief_show's text is the pass's reply. No model wrote it.
         if let Some(text) = done.reply {
             if let Some(track) = self.task_track.as_mut() {
@@ -4198,6 +4218,73 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             producer: None,
         });
         Ok(None)
+    }
+
+    /// items.id=908 (Jason's ruling): the voice step runs when the Persona has a
+    /// voice profile for this document type, or the user changed tone, formality,
+    /// directness or pacing from the type's default. Otherwise, for a cb-13 apply
+    /// row, the input is recorded under the row's output name and no model is asked.
+    /// Returns true when the row was handled that way.
+    fn pass_voice_step_on(&mut self, step: &ActionDefinition) -> bool {
+        use crate::conductor::model_block::voice::VoiceMode;
+        use crate::conductor::model_block::BlockSpec;
+
+        let input_var = self.focus_def.as_ref().and_then(|def| {
+            def.model_origins
+                .iter()
+                .find(|o| o.action_id == step.action_id)
+                .and_then(|o| match &o.parsed.spec {
+                    BlockSpec::Voice(v) if v.mode == VoiceMode::Apply => v.input_var.clone(),
+                    _ => None,
+                })
+        });
+        let (Some(input_var), Some(output_var)) = (input_var, step.output_var.clone()) else {
+            return false;
+        };
+        let document_type = self.launch.document_type.clone();
+        let has_profile = self
+            .personal_track
+            .as_ref()
+            .is_some_and(|t| !t.voice_profile_for(document_type.as_deref()).is_empty());
+        if has_profile || self.voice_settings_changed() {
+            return false;
+        }
+        let Some(track) = self.task_track.as_mut() else {
+            return false;
+        };
+        let Some(input) = track
+            .steps()
+            .iter()
+            .rev()
+            .find(|s| s.output_var.as_deref() == Some(input_var.as_str()))
+        else {
+            return false;
+        };
+        let mut passed = input.clone();
+        passed.action_id = step.action_id.clone();
+        passed.output_var = Some(output_var);
+        track.add_step(passed);
+        true
+    }
+
+    /// Whether the run's tone, formality, directness or pacing is not its document
+    /// type's default (a saved adjustment or a change for this run).
+    fn voice_settings_changed(&self) -> bool {
+        let (Some(run), Some(id)) = (&self.launch.settings, &self.launch.document_type) else {
+            return false;
+        };
+        let Ok(registry) = crate::conductor::model_block::document_type::registry() else {
+            return false;
+        };
+        registry
+            .types
+            .iter()
+            .find(|t| &t.id == id)
+            .is_some_and(|t| {
+                let d = &t.settings;
+                (&d.tone, &d.formality, &d.directness, &d.pacing)
+                    != (&run.tone, &run.formality, &run.directness, &run.pacing)
+            })
     }
 
     /// items.id=129: run a composition-authored block step. Pure over the
@@ -5147,6 +5234,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
         }
 
+        self.check_the_draft(&output_id).await;
+
         self._output_id = Some(output_id.clone());
         self.purge_snapshots().await;
         self.write_run_history(&output_id, &output_type).await;
@@ -5161,6 +5250,80 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             failure: None,
             crisis_resource_block,
         })
+    }
+
+    /// The reply of this pass, when it is a Writing Assistant draft that was
+    /// written whole: the last step on the track is one of the voice rows, which
+    /// close every drafting path, handed on unchanged or not.
+    fn written_draft(&self) -> Option<&str> {
+        if self.focus_id != "writing-assistant" || self.crisis_floor_triggered {
+            return None;
+        }
+        let step = self.task_track.as_ref()?.steps().last()?;
+        (step.action_id.ends_with("_voice") && !step.truncated).then_some(step.content.as_str())
+    }
+
+    /// items.id=908: compare the saved draft with what the user wrote and say in
+    /// the chat what does not match (conductor::fact_check_chat). Best effort: the
+    /// draft stands either way, and nothing of it is logged.
+    async fn check_the_draft(&self, output_id: &str) {
+        let (Some(draft), Some(context_key), Some(key_hex)) = (
+            self.written_draft(),
+            self.context_key.as_deref(),
+            self.key_hex.as_deref(),
+        ) else {
+            return;
+        };
+        let checked = async {
+            let mut conn = crate::persistence::output_store::open_outputs_db_retrying(
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            // In quick mode the notes are never shown, so they are not the user's.
+            let notes = if self.launch.mode.as_deref() == Some("quick") {
+                None
+            } else {
+                crate::persistence::pass_artifact_store::get_artifact(
+                    &mut conn,
+                    context_key,
+                    &self.focus_id,
+                    crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            let library = crate::conductor::library_sources::read_for_pass(
+                &mut conn,
+                &self.pool,
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+                context_key,
+                &self.focus_id,
+            )
+            .await?;
+            crate::conductor::fact_check_chat::post(
+                &crate::conductor::fact_check_chat::ChatRef {
+                    user_id: &self.user_id,
+                    persona_id: &self.persona_id,
+                    key_hex,
+                    context_key,
+                },
+                output_id,
+                draft,
+                notes.as_ref().map(|n| n.content.as_str()),
+                &library.texts().collect::<Vec<_>>(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(e) = checked {
+            log::warn!("lifecycle: the draft was not checked against the chat: {e}");
+        }
     }
 
     /// Map sensitivity_ceiling integer to canonical string.
@@ -8303,6 +8466,128 @@ mod tests {
         assert_eq!(highest_tier_used(&odd), 1);
         odd.add_step(tiered("y", 9));
         assert_eq!(highest_tier_used(&odd), 3);
+    }
+
+    /// items.id=908: a saved Writing Assistant draft is checked against the user's
+    /// words, and only such a draft: not a reply of another Focus or step, a cut
+    /// draft, or one that carries the crisis block. In quick mode the notes are
+    /// never shown, so a value that is only in them is still asked about.
+    #[tokio::test]
+    async fn only_a_whole_writing_assistant_draft_is_checked() {
+        use crate::persistence::message_store;
+        with_temp_data_root(async {
+            let cases = [
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    false,
+                    None,
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    false,
+                    Some("quick"),
+                    true,
+                ),
+                (
+                    "writing-assistant",
+                    "brief_reply",
+                    false,
+                    false,
+                    Some("quick"),
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    true,
+                    false,
+                    Some("quick"),
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    true,
+                    Some("quick"),
+                    false,
+                ),
+                ("f", "draft_voice", false, false, Some("quick"), false),
+            ];
+            for (i, (focus, action, truncated, crisis, mode, asked)) in
+                cases.into_iter().enumerate()
+            {
+                let mut run = tier3_ready_run(crisis);
+                let chat = format!("chat-908-{i}");
+                run.focus_id = focus.to_owned();
+                run.context_key = Some(chat.clone());
+                run.launch.mode = mode.map(str::to_owned);
+                let mut step = tiered(action, 1);
+                step.content = "I paid $45.".to_owned();
+                step.truncated = truncated;
+                run.task_track.as_mut().unwrap().add_step(step);
+                crate::persistence::output_store::test_seed_focus_run(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    run.focus_run_id.as_deref().unwrap(),
+                    "f",
+                )
+                .await
+                .unwrap_or_default();
+                let mut conn = crate::persistence::output_store::open_outputs_db(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                )
+                .await
+                .unwrap();
+                crate::persistence::pass_artifact_store::put_artifact(
+                    &mut conn,
+                    &crate::persistence::pass_artifact_store::ArtifactWrite {
+                        context_key: &chat,
+                        focus_id: focus,
+                        kind: crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief,
+                        content: "- Paid $45",
+                        written_by_run: "r0",
+                        expected_version: None,
+                    },
+                )
+                .await
+                .unwrap();
+                message_store::save_message(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    &chat,
+                    "user",
+                    "Ask them for a repair.",
+                    None,
+                )
+                .await
+                .unwrap();
+                run.output().await.unwrap();
+                let rows = message_store::list_messages(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    &chat,
+                )
+                .await
+                .unwrap();
+                let checks = rows
+                    .iter()
+                    .filter_map(crate::conductor::fact_check_chat::record_of)
+                    .count();
+                assert_eq!(checks, usize::from(asked), "case {i}");
+            }
+        })
+        .await;
     }
 
     /// items.id=922: the output-creation scan logs the tier the run's steps used, not the
@@ -13152,7 +13437,7 @@ mod tests {
         include_str!("../../../app/core_artifacts/focuses/writing-assistant.focus");
 
     /// items.id=903: the Writing Assistant's enumerated guard paths (constraint 5).
-    const WRITING_ASSISTANT_PATHS: usize = 216;
+    const WRITING_ASSISTANT_PATHS: usize = 180;
 
     /// The seeded writing-assistant row, loaded through the DB path only (no
     /// bundled-file cross-check).
@@ -13161,6 +13446,96 @@ mod tests {
             .await
             .expect("seeded writing-assistant must load")
             .expect("shared_038 seeds a writing-assistant row")
+    }
+
+    /// items.id=908: the voice step runs for a voice profile or a voice setting the
+    /// user changed; otherwise the draft is handed on unchanged with no model call.
+    #[tokio::test]
+    async fn the_voice_step_runs_only_for_a_profile_or_a_changed_setting() {
+        with_temp_data_root(async {
+            let pool = block_load_pool().await;
+            let def = seeded_wa(&pool).await;
+            let voice = def
+                .steps
+                .iter()
+                .find(|s| s.action_id == "draft_voice")
+                .unwrap()
+                .clone();
+            let draft = def
+                .steps
+                .iter()
+                .find(|s| s.action_id == "draft")
+                .unwrap()
+                .clone();
+            let registry = crate::conductor::model_block::document_type::registry().unwrap();
+            let shipped = registry
+                .document_type("rma_letter")
+                .unwrap()
+                .settings
+                .clone();
+            let run_with = |tone: Option<&str>, profile: &[(&str, Option<&str>)]| {
+                let mut run = run_with_persona("p");
+                run.focus_def = Some(def.clone());
+                let mut settings = shipped.clone();
+                if let Some(t) = tone {
+                    settings.tone = t.to_owned();
+                }
+                run.launch.settings = Some(settings);
+                run.launch.document_type = Some("rma_letter".to_owned());
+                let mut personal = PersonalTrack::new();
+                personal
+                    .set_voice_rows(
+                        profile
+                            .iter()
+                            .map(|(value, document_type)| crate::conductor::types::VoiceRow {
+                                precedence: 0,
+                                document_type: document_type.map(str::to_owned),
+                                attribute: "tone".to_owned(),
+                                value: (*value).to_owned(),
+                            })
+                            .collect(),
+                    )
+                    .unwrap();
+                run.personal_track = Some(personal);
+                let mut track = TaskTrack::new();
+                track.add_step(TaskStep {
+                    action_id: "draft".to_owned(),
+                    output_var: Some("draft_text".to_owned()),
+                    content: "Dear Ana".to_owned(),
+                    sensitivity_severity: 3,
+                    routing_tier_used: 1,
+                    personal_flagged: true,
+                    audit_unavailable: false,
+                    truncated: true,
+                    producer: None,
+                });
+                run.task_track = Some(track);
+                run
+            };
+
+            let mut plain = run_with(None, &[]);
+            assert!(plain.pass_voice_step_on(&voice));
+            let track = plain.task_track.as_ref().unwrap();
+            assert_eq!(track.get_output("final_text"), Some("Dear Ana"));
+            // What the draft carried, the handed-on copy carries.
+            let last = track.steps().last().unwrap();
+            assert_eq!(last.action_id, "draft_voice");
+            assert_eq!(last.sensitivity_severity, 3);
+            assert!(last.personal_flagged && last.truncated);
+
+            // A row for another document type is not this run's profile.
+            assert!(run_with(None, &[("dry", Some("essay_section"))]).pass_voice_step_on(&voice));
+            for mut voiced in [
+                run_with(None, &[("dry", None)]),
+                run_with(None, &[("dry", Some("rma_letter"))]),
+                run_with(Some("warm"), &[]),
+            ] {
+                assert!(!voiced.pass_voice_step_on(&voice));
+                assert_eq!(voiced.task_track.unwrap().get_output("final_text"), None);
+            }
+            assert!(!run_with(None, &[]).pass_voice_step_on(&draft));
+        })
+        .await;
     }
 
     /// items.id=903: the .focus file is display metadata and a local fallback. The DB
@@ -13218,7 +13593,6 @@ mod tests {
                 [
                     "brief",
                     "draft",
-                    "draft_again",
                     "high_revise",
                     "once_draft",
                     "quick_draft",
@@ -13260,7 +13634,7 @@ mod tests {
             // Seeded row agrees with the file.
             let def = load_focus_definition(&pool, "writing-assistant").await.unwrap();
             assert_eq!(def.max_routing_tier, ExternalAccess::AnonymousRequired);
-            assert_eq!(def.steps.len(), 39);
+            assert_eq!(def.steps.len(), 26);
 
             // A widened DB row cannot widen the Focus.
             sqlx::query("UPDATE focuses SET max_routing_tier = 'unrestricted' WHERE focus_id = 'writing-assistant'")

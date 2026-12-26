@@ -1,0 +1,74 @@
+/* The draft check message (items.id=908). Neutral tokens only (rule 17, palette
+ * v3): secondary buttons (ink outline), at least 44 px tall. */
+
+.draft-check {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.draft-check p {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.draft-check__item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.draft-check__choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.draft-check__button {
+  min-height: 44px;
+  padding: 0 18px;
+  border: 1.5px solid var(--ink);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.draft-check__button[aria-pressed='true'] {
+  background: var(--ink);
+  color: var(--surface);
+}
+
+.draft-check__button--submit {
+  align-self: flex-start;
+}
+
+.draft-check__button:focus-visible,
+.draft-check__input:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.draft-check__button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.draft-check__input {
+  flex: 1 1 14rem;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1.5px solid var(--ink);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
+
+.draft-check__done {
+  font-size: 12px;
+  color: var(--text-muted);
+}

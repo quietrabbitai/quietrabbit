@@ -2748,6 +2748,29 @@ pub async fn update_active_document(
     update_active_document_conn(&mut conn, new_output_id, previous_output_id).await
 }
 
+/// items.id=908: takes back a version that the chat could not show: the previous
+/// document is current again and the new row is removed. Removing a row that was
+/// never written is not an error.
+pub async fn retract_version(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    new_output_id: &str,
+    previous_output_id: &str,
+) -> Result<(), OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    sqlx::query("UPDATE outputs SET superseded_by = NULL WHERE id = ? AND superseded_by = ?")
+        .bind(previous_output_id)
+        .bind(new_output_id)
+        .execute(&mut conn)
+        .await?;
+    sqlx::query("DELETE FROM outputs WHERE id = ?")
+        .bind(new_output_id)
+        .execute(&mut conn)
+        .await?;
+    Ok(())
+}
+
 /// The savepoint body of `update_active_document`, on a caller-supplied
 /// connection (its only production caller passes the one-shot outputs.db
 /// connection) so a test can see what state the connection is left in.
