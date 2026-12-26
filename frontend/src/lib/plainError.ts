@@ -46,6 +46,10 @@ export function rawError(text: string): { kind: HiddenKind; code: number | null 
   return { kind, code: code ? Number(code[1]) : null }
 }
 
+// Fields of an error that hold what the user named, or a token the next call
+// sends back: never read as a message, whatever they look like.
+const KEPT = new Set(['persona_name', 'personaName', 'name', 'token'])
+
 /** `error` with every raw text in it replaced by `say(kind)`. `note` is told
  *  the kind and the code, never the text. */
 export function cleanError(
@@ -62,7 +66,10 @@ export function cleanError(
   if (Array.isArray(error)) return error.map((item) => cleanError(item, say, note))
   if (error !== null && typeof error === 'object') {
     return Object.fromEntries(
-      Object.entries(error).map(([key, value]) => [key, cleanError(value, say, note)]),
+      Object.entries(error).map(([key, value]) => [
+        key,
+        KEPT.has(key) ? value : cleanError(value, say, note),
+      ]),
     )
   }
   return error

@@ -70,6 +70,36 @@ assert.deepEqual(noted, [
   ['internal', null],
 ])
 
+// A name the user gave, and a token, are never touched, whatever they look like.
+// The message beside them still is.
+const own = {
+  code: 'data_damaged',
+  token: 'aaaa.db-sqlite',
+  items: [{ kind: 'personal_facts', persona_name: 'SQLite course' }, { personaName: 'Database: my notes' }],
+  taken: { code: 'name_taken', name: 'pragma.db notes.docx' },
+  message: internal[5],
+}
+assert.deepEqual(cleanError(own, say, () => {}), { ...own, message: '<internal>' })
+// Every text field of the generated error types is one of these, or is named
+// here as free text or a fixed code. A new one has to be placed.
+const bindings = read('bindings.ts')
+const typeText = (name: string) => {
+  const from = bindings.indexOf(`export type ${name} =`)
+  assert.ok(from >= 0, name)
+  const rest = bindings.slice(from + 1)
+  return rest.slice(0, rest.indexOf('\nexport type ')).replace(/\/\*[\s\S]*?\*\//g, '')
+}
+const errorTypes = new Set(
+  [...bindings.matchAll(/typedError<[\w\[\]| ]+, (\w+Error)>/g)].map((m) => m[1]),
+)
+assert.deepEqual([...errorTypes].sort(), ['DocumentExportError', 'KeyRotationError'])
+const fields = new Set<string>()
+for (const name of [...errorTypes, 'DamagedData']) {
+  for (const m of typeText(name).matchAll(/(\w+)\??: string\b/g)) fields.add(m[1])
+}
+// `kinds` holds fixed codes, so it is read like any other text.
+assert.deepEqual([...fields].sort(), ['kinds', 'name', 'persona_name', 'token'])
+
 // Every command's error goes through it, in the generated file and its source.
 assert.match(read('bindings.ts'), /error: commandError\(e\) as any/)
 assert.match(read('..', '..', 'src-tauri', 'src', 'ipc.rs'), /error: commandError\(e\) as any/)
