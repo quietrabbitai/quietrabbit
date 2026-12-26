@@ -161,7 +161,7 @@ getrandom = "0.4"
 # 5, Section 8.5 -- Option B, mnemonic IS the master key). Default features
 # (alloc, std, unicode-normalization) are sufficient: English is the built-in
 # wordlist, not a feature-gated language.
-bip39 = "2.2.2"
+bip39 = { version = "2.2.2", features = ["zeroize"] }
 
 # Account-creation asymmetric keypair (items.id=289, decisions.id=677).
 # X25519 key agreement + HKDF-SHA256 + ChaCha20-Poly1305, bare primitives --
@@ -415,6 +415,10 @@ rustix = { version = "1.1.6", features = ["fs"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
+# For a test that reads this crate's own source (items.id=1091); this version
+# of syn is already in the tree through the derive macros.
+syn = { version = "2", features = ["full"] }
+quote = "1"
 # Hostile-fixture generation in tests/doc_parse_child.rs (items.id=837); already
 # in the tree via lopdf and docx-rust.
 flate2 = "1"

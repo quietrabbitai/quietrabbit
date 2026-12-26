@@ -534,6 +534,7 @@ dependencies = [
  "bitcoin_hashes",
  "serde",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -5089,6 +5090,7 @@ dependencies = [
  "pdf-extract",
  "pkg-config",
  "pollster",
+ "quote",
  "regex",
  "reqwest 0.12.28",
  "rustix",
@@ -5100,6 +5102,7 @@ dependencies = [
  "specta-typescript",
  "sqlx",
  "strsim",
+ "syn 2.0.117",
  "sysinfo",
  "tauri",
  "tauri-build",
