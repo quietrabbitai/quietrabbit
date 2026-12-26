@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio::sync::{Mutex, RwLock};
 
 use quietrabbit_lib::commands::model_install::PullCancellationRegistry;
@@ -36,10 +36,23 @@ fn abort_startup(app: &tauri::AppHandle, message: &str, consequence: &str) {
         let _ = window.hide();
     }
     app.dialog()
-        .message(format!("{message}\n\n{consequence}"))
+        .message(quietrabbit_lib::support::startup_message(
+            message,
+            consequence,
+        ))
         .title("Quiet Rabbit could not start")
         .kind(MessageDialogKind::Error)
-        .show(|_| {
+        // "Get help" is the first button: on Linux, closing the box counts as
+        // the second one (items.id=1083).
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Get help".into(),
+            "Close".into(),
+        ))
+        .show(|help| {
+            quietrabbit_lib::support::answer_startup_message(
+                help,
+                &quietrabbit_lib::provider_credentials::opener::SystemOpener,
+            );
             // SAFETY: _exit only terminates the process; nothing here depends
             // on destructors or atexit handlers running.
             unsafe {
@@ -409,9 +422,10 @@ async fn async_main() {
                         }
                     }
                     if let Err(e) = prepared {
+                        log::error!("main: the data directory {dir:?} could not be created: {e}");
                         abort_startup(
                             app.handle(),
-                            &format!("Could not create the data directory {dir:?}: {e}"),
+                            "Could not create the data directory.",
                             NEEDS_DATA_DIRECTORY,
                         );
                         return Ok(());
@@ -477,7 +491,7 @@ async fn async_main() {
                             abort_startup(
                                 app.handle(),
                                 message,
-                                "Don't delete anything, and ask for help.",
+                                "Don't delete anything.",
                             );
                             return Ok(());
                         }
@@ -581,9 +595,10 @@ async fn async_main() {
                             // that touches shared.db panics, and the restarted
                             // sweeps panic again; stop startup visibly instead.
                             Err(e) => {
+                                log::error!("main: the shared database could not be opened: {e}");
                                 abort_startup(
                                     app.handle(),
-                                    &format!("Could not open the shared database: {e}"),
+                                    "Could not open the shared database.",
                                     "Quiet Rabbit cannot start without it.",
                                 );
                                 return Ok(());
@@ -592,9 +607,10 @@ async fn async_main() {
                     }
                 }
                 Err(e) => {
+                    log::error!("main: the data directory could not be resolved: {e}");
                     abort_startup(
                         app.handle(),
-                        &format!("Could not resolve the data directory: {e}"),
+                        "Could not find the data directory.",
                         NEEDS_DATA_DIRECTORY,
                     );
                     return Ok(());
@@ -1095,6 +1111,13 @@ async fn async_main() {
                 true,
                 move || quietrabbit_lib::chat_search::indexer::run(chat_index_handle.clone()),
             );
+
+            // items.id=1090: reads the text of imported images, once the image
+            // reader is installed and nothing else runs (image_text.rs).
+            let image_text_handle = app.handle().clone();
+            quietrabbit_lib::task_supervision::spawn_supervised("image_text", true, move || {
+                quietrabbit_lib::image_text::run(image_text_handle.clone())
+            });
 
             Ok(())
         })

@@ -30,6 +30,7 @@
 // -- Jason, 2026-09-24: consistent with every other view here using the
 // local filter, not the app-wide one.
 
+import { isDamagedFileText } from '../lib/commandError'
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -277,6 +278,7 @@ function ChatHistoryAction({
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const searching = query.trim() !== ''
+  const [footer, setFooter] = useState<HTMLDivElement | null>(null)
 
   // Handoff 4 task 16 (FE-4): a refetch on chat activity can overtake an
   // earlier one; only the newest list is shown.
@@ -335,8 +337,13 @@ function ChatHistoryAction({
         query={query}
         onQueryChange={setQuery}
         onOpen={onResumeChat}
+        fileDamaged={isDamagedFileText(error)}
+        footer={footer}
       />
-      {error && (
+      {isDamagedFileText(error) && (
+        <p className="history-screen__empty">{t('screenErrors.hiddenWhileDamaged')}</p>
+      )}
+      {error && !isDamagedFileText(error) && (
         <p role="alert">{t('navShell.chatHistoryList.loadError', { message: sharedErrorText(t, error) })}</p>
       )}
       {!searching && chats.length === 0 && !error && (
@@ -362,6 +369,7 @@ function ChatHistoryAction({
           ))}
         </ul>
       )}
+      <div ref={setFooter} className="history-screen__chat-foot" />
     </div>
   )
 }

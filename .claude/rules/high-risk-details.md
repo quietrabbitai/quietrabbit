@@ -1,6 +1,9 @@
 ---
 paths:
   - "src-tauri/src/conductor/privacy/high_risk*.rs"
+  - "src-tauri/src/conductor/privacy/gate3*.rs"
+  - "src-tauri/src/conductor/privacy/outgoing_review_tests.rs"
+  - "src-tauri/src/conductor/web_search/check.rs"
   - "src-tauri/block_data/restricted_fact_kinds.json"
   - "src-tauri/src/persistence/held_fact_store*.rs"
   - "src-tauri/schema/personal_019.sql"
@@ -21,8 +24,10 @@ paths:
 ### What exists
 `conductor/privacy/high_risk.rs` with its words in `block_data/restricted_fact_kinds.json`. CALLERS:
 Export to Word calls check_document and reads kinds() (items.id=1051, library-export.md); saved facts call
-held() (below); imports have none yet. PURE (no I/O, no model, no log); Findings holds counts only,
-never a value or a position. Callers: check_fact(label, value), check_document(text),
+held() (below); gate3 and the web search check call locate() (below); imports have none yet. PURE (no I/O,
+no model, no log); Findings holds counts only, never a value or a position. locate() gives positions from
+the same scan (never stored or logged; a test holds its counts equal to check_document's). Entry points:
+check_fact(label, value), check_document(text), locate(text),
 Findings::treatment(route) (one exhaustive match over route and class, so no class can be forgotten),
 Kind::may_be_denied, and import_sensitivity (J8).
 - Number shapes (card: Luhn, brand prefix and that brand's length; IBAN: country length and mod 97; US
@@ -34,9 +39,42 @@ Kind::may_be_denied, and import_sensitivity (J8).
   "account number" count in a document only with a bank word within 120 bytes.
 - Password, PIN, key: the name, then ':', '=', "is" or "was" and a value; a PIN may follow directly,
   and so may a password that holds a letter and a digit, or four digits, on the same line.
+- SEVERAL WORDS (items.id=1087). A password or passphrase after ':', '=', "is" or "was": a quoted one to its
+  closing quote on the line; else plain words, one line, until punctuation, a number, a "Name:" or a joining
+  word (ENDS_A_PHRASE), 8 words at most (PHRASE_WORDS). One that opens with a NOT_A_SECRET word needs 4
+  plain words ("correct horse battery staple"). PIN: equal groups of 1, 2 or 4 digits one space apart, or
+  4 or more digit words, 12 digits at most. Counts change only for what was not found before (those two
+  openings), so Export to Word's warning gains only those; held() judges a saved fact by label as before.
 - Recovery phrase: 12 to 24 list words with a correct checksum, or a run of 12 or more beside
   "recovery", "seed", "mnemonic" or "phrase". Card security code: card wording only.
 - LINEAR TIME: every rule looks a bounded distance. Never walk to the end of the text from a match.
+
+### Reviews of outgoing text (items.id=1087 part one, decisions.id=1012 addendum of 2026-12-26)
+- gate3 raises every hit as a source span when the caller passes KeptPrivate::RemovesSpans: copy (chat,
+  Library), the outbound step review, API Chat. StopsContent (a step's promotion) raises none, so no local
+  step starts to stop. Category `qr_high_risk:<kind id>`; a span joined with a filter span or saved detail
+  takes it, so the whole is one question.
+- ASKED EVERY TIME: no fact_key, so no remember box, nothing filed, no saved or earlier release or
+  replacement applies. Only an older keep-private does (found through the filter's and saved details in the
+  span, and by the digits under account_number and secret).
+- THE SAME DETAIL TWICE is one question (items.id=1087). locate_all adds every other place a found value of
+  4 characters or more stands, naming words or not (spacing ignored; white space only for passwords, keys,
+  phrases; never part of a longer word or number; a place the scan judged keeps its own kind). Spans with
+  one kind and one value carry ConsentSpanItem.same_as (a number within the review, no fact_key), which
+  reviewGroups.ts makes one row. A span holding more than the detail is asked by itself. Outgoing text
+  takes locate_all; Export to Word and held() do not.
+- FAILS AS BEFORE: the patterns run after Check 1b and a filter failure, timeout or length refusal blocks
+  as before. Off the Privacy Filter path (dev build, no handle) a hit blocks (Check 2c).
+- Web search: every hit is removed from the cleaned text; a cleaned text that would still hold one is not
+  offered. "As written" still sends it; the record (disclosure_log.search_query) keeps the kind in
+  brackets in its place (web_search/open.rs record_text, decisions.id=1012 addendum (10)).
+- TIME (release-level, 2026-12-26): scan 3 ms at 128 KiB, 20 ms at 1 MB (letters). A review of 128 KiB
+  without the filter: 2 ms with no hit, 60 ms with 20, 0.6 s with 200 (database lookups per span). Over
+  128 KiB the Privacy Filter path still refuses.
+  Round two (2026-12-26, optimized test build): scan 4 ms at 128 KiB, 19 to 27 ms at 1 MB (letters), 0.43 s
+  hostile at 1 MB; reviews as above, also with one value 200 times.
+- outgoing_review_tests.rs pins every gate3 caller and every Privacy Filter call. A new one goes there.
+- NOT CHECKED: API Chat history replayed from earlier turns, and replies; a turn's own review is the only one.
 
 ### Held back on saved facts (items.id=973, decisions.id=1012)
 - ONE TEST: high_risk::held(label, value, mark). The mark is entity_facts.restricted (personal_019):
@@ -54,15 +92,20 @@ Kind::may_be_denied, and import_sensitivity (J8).
   sync, view sync). A sync neither replaces nor retires a recipient's row marked 1. A NEW READER THAT
   SENDS A SAVED VALUE ANYWHERE MUST CALL held.
 - NEVER filter in the context load: fact matching in review must keep seeing held facts.
-- NOT BUILT: the check on the user's own typed or pasted text in chat and copy review (U4), "keep on
-  this computer" chosen by the user, saving a secret, Moving Day (971, 974), documents (263).
+- NOT BUILT: the copy review does not flag a saved fact held on this computer (items.id=1087 rider),
+  "keep on this computer" chosen by the user, saving a secret, Moving Day (971, 974), documents (263).
 - NOT JUDGED: section names (a fact "Number" in a section "Passport" is judged by its value and label
   alone), device names at save time, voice profile and group facts.
 
 ### Not caught
 Labels in other languages; reworded or dotted numbers; a PIN written in pairs; "Order 4111..." or "Parcel 4111..."; a number typed on a provider's own page. Known false alarms: a number or date shortly after
 "passport", "ID card" or "bank account" in one sentence; "password is <ordinary word>" outside the
-stop list; "The pin is 2031 model". Also missed: "licence number" without "driving", a bare "visa N".
+stop list; "The pin is 2031 model". Removing a hit can leave a naming word's letters behind ("GB" of "GB 123456"), and
+a password of several words is bounded as below.
+Also missed: "licence number" without "driving", a bare "visa N".
+Several words, TOO MUCH: "password is sunflower yellow front door" takes all four. TOO LITTLE: a phrase of
+words after a first word with a digit or hyphen, one with a joining word ("horse on the hill"), commas or a
+line break; three words opening "correct"; one opening "the"; with no ':' or "is"; "PIN 48-21".
 
 ### Very large texts
 Release build, one core (2026-12-24, Garuda): 1 MB 33 ms (letters), 0.4 s (hostile); 100 MB, the largest

@@ -352,6 +352,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/outputs_022.sql"),
     },
     SchemaFile {
+        prefix: "outputs",
+        version: 23,
+        sql: include_str!("../../schema/outputs_023.sql"),
+    },
+    SchemaFile {
         prefix: "personal",
         version: 1,
         sql: include_str!("../../schema/personal_001.sql"),
@@ -445,6 +450,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         prefix: "personal",
         version: 19,
         sql: include_str!("../../schema/personal_019.sql"),
+    },
+    SchemaFile {
+        prefix: "personal",
+        version: 20,
+        sql: include_str!("../../schema/personal_020.sql"),
     },
     SchemaFile {
         prefix: "plan_state",
@@ -4318,8 +4328,8 @@ mod tests {
 
         assert_eq!(
             result.expect("migration must apply cleanly to a real encrypted file"),
-            19,
-            "personal_001 through personal_019 must all apply in one pass"
+            20,
+            "personal_001 through personal_020 must all apply in one pass"
         );
 
         let mut conn = open_verify_conn(
@@ -4392,7 +4402,7 @@ mod tests {
             std::env::remove_var("QR_DATA_ROOT");
         }
 
-        assert_eq!(first.expect("first migration must succeed"), 19);
+        assert_eq!(first.expect("first migration must succeed"), 20);
         assert_eq!(
             second.expect("second migration on an already-migrated real file must not error"),
             0,
@@ -4603,12 +4613,12 @@ mod tests {
 
         assert_eq!(
             result.expect("migration must apply cleanly"),
-            22,
+            23,
             "outputs_001 + outputs_002 + outputs_003 + outputs_004 + outputs_005 + \
              outputs_006 + outputs_007 + outputs_008 + outputs_009 + outputs_010 + \
              outputs_011 + outputs_012 + outputs_013 + outputs_014 + outputs_015 + \
-             outputs_016 + outputs_017 + outputs_018 + outputs_019 + outputs_020 must all apply \
-             in one pass"
+             outputs_016 + outputs_017 + outputs_018 + outputs_019 + outputs_020 + outputs_021 + outputs_022 + outputs_023 \
+             must all apply in one pass"
         );
 
         let mut conn =
@@ -5271,7 +5281,7 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            19
+            20
         );
 
         sqlx::query("DROP TABLE persona_floor_consent")
@@ -5298,7 +5308,7 @@ mod tests {
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
         sqlx::query(
-            "DELETE FROM schema_version WHERE version IN (9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19)",
+            "DELETE FROM schema_version WHERE version IN (9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)",
         )
         .execute(&mut conn)
         .await
@@ -5313,7 +5323,7 @@ mod tests {
 
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            11
+            12
         );
         let name: (String,) =
             sqlx::query_as("SELECT group_display_name FROM group_keys WHERE group_id = 'g-1'")
@@ -5405,7 +5415,7 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            19
+            20
         );
         sqlx::query("DROP TABLE consent_audit_records")
             .execute(&mut conn)
@@ -5421,14 +5431,14 @@ mod tests {
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
         sqlx::query(
-            "DELETE FROM schema_version WHERE version IN (10, 11, 12, 13, 14, 15, 16, 17, 18, 19)",
+            "DELETE FROM schema_version WHERE version IN (10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)",
         )
         .execute(&mut conn)
         .await
         .unwrap();
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            10
+            11
         );
         // The table is there, takes a row, and has the index.
         sqlx::query(
@@ -5462,7 +5472,7 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            19
+            20
         );
         drop_personal_019(&mut conn).await;
         drop_personal_018(&mut conn).await;
@@ -5472,13 +5482,15 @@ mod tests {
         drop_personal_014(&mut conn).await;
         drop_personal_013(&mut conn).await;
         drop_personal_012(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (12, 13, 14, 15, 16, 17, 18, 19)")
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        sqlx::query(
+            "DELETE FROM schema_version WHERE version IN (12, 13, 14, 15, 16, 17, 18, 19, 20)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            8
+            9
         );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fact_disclosure_policy")
             .fetch_one(&mut conn)
@@ -5514,7 +5526,7 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            19
+            20
         );
         drop_personal_019(&mut conn).await;
         drop_personal_018(&mut conn).await;
@@ -5523,7 +5535,7 @@ mod tests {
         drop_personal_015(&mut conn).await;
         drop_personal_014(&mut conn).await;
         drop_personal_013(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (13, 14, 15, 16, 17, 18, 19)")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (13, 14, 15, 16, 17, 18, 19, 20)")
             .execute(&mut conn)
             .await
             .unwrap();
@@ -5536,7 +5548,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            7
+            8
         );
         let pending: Option<String> = sqlx::query_scalar(
             "SELECT pending_group_key_hex FROM group_keys WHERE group_id = 'g-1'",
@@ -5595,7 +5607,7 @@ mod tests {
         drop_personal_019(&mut conn).await;
         drop_personal_018(&mut conn).await;
         drop_personal_017(&mut conn).await;
-        sqlx::query("DELETE FROM schema_version WHERE version IN (17, 18, 19)")
+        sqlx::query("DELETE FROM schema_version WHERE version IN (17, 18, 19, 20)")
             .execute(&mut conn)
             .await
             .unwrap();
@@ -5618,7 +5630,7 @@ mod tests {
 
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            3
+            4
         );
 
         let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
@@ -5701,7 +5713,7 @@ mod tests {
     /// table starts empty.
     #[tokio::test]
     async fn personal_016_applies_to_an_empty_a_013_a_014_and_a_015_database_keeping_rows() {
-        for (from, applied) in [(0u32, 19u32), (13, 6), (14, 5), (15, 4)] {
+        for (from, applied) in [(0u32, 20u32), (13, 7), (14, 6), (15, 5)] {
             let mut conn = make_test_conn().await;
             let mut columns: Vec<(String, String)> = Vec::new();
             let mut before = Vec::new();
@@ -5899,7 +5911,7 @@ mod tests {
         let mut conn = make_test_conn().await;
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            19
+            20
         );
         drop_personal_019(&mut conn).await;
         drop_personal_018(&mut conn).await;
@@ -5911,7 +5923,7 @@ mod tests {
         drop_personal_012(&mut conn).await;
         drop_personal_011(&mut conn).await;
         sqlx::query(
-            "DELETE FROM schema_version WHERE version IN (11, 12, 13, 14, 15, 16, 17, 18, 19)",
+            "DELETE FROM schema_version WHERE version IN (11, 12, 13, 14, 15, 16, 17, 18, 19, 20)",
         )
         .execute(&mut conn)
         .await
@@ -5926,7 +5938,7 @@ mod tests {
 
         assert_eq!(
             run_migrations(&mut conn, "personal", None).await.unwrap(),
-            9
+            10
         );
         let owner: Option<String> =
             sqlx::query_scalar("SELECT owner_focus FROM entities WHERE id = 'e-old'")
@@ -6457,7 +6469,7 @@ mod tests {
 
         assert_eq!(
             first.expect("first migration, which applies every real version, must succeed"),
-            19,
+            20,
             "a brand-new personal.db must apply every real migration version on first open"
         );
         assert!(
@@ -6829,9 +6841,9 @@ mod tests {
             .await
             .expect("v11 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 12,
+            applied, 13,
             "outputs_011, outputs_012, outputs_013, outputs_014, outputs_015, outputs_016, \
-             outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+             outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         for (table, expected) in FOCUS_RUN_TABLES.iter().zip(before) {
@@ -6884,9 +6896,9 @@ mod tests {
             .await
             .expect("v12 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 11,
+            applied, 12,
             "outputs_012, outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, \
-             outputs_020, outputs_021 and outputs_022 were pending"
+             outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         let row: (i64, i64, i64) = sqlx::query_as(
@@ -6944,8 +6956,8 @@ mod tests {
             .await
             .expect("v13 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 10,
-            "outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 11,
+            "outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
         assert_eq!(row_count(&mut conn, "outputs").await, 1);
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -7023,8 +7035,8 @@ mod tests {
             .await
             .expect("v14 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 9,
-            "outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 10,
+            "outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         for table in [
@@ -7163,8 +7175,8 @@ mod tests {
             .await
             .expect("v15 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 8,
-            "outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 9,
+            "outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -7237,8 +7249,8 @@ mod tests {
             .await
             .expect("v16 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 7,
-            "outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 8,
+            "outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -7309,7 +7321,10 @@ mod tests {
         let applied = run_migrations(&mut conn, "outputs", Some(TEST_KEY_HEX))
             .await
             .expect("v21 must apply to a populated outputs.db");
-        assert_eq!(applied, 2, "outputs_021 and outputs_022 were pending");
+        assert_eq!(
+            applied, 3,
+            "outputs_021, outputs_022 and outputs_023 were pending"
+        );
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
         assert_eq!(row_count(&mut conn, "outputs").await, 1);
         assert_eq!(row_count(&mut conn, "nightly_judge_drops").await, 0);
@@ -7336,8 +7351,8 @@ mod tests {
             .await
             .expect("v19 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 4,
-            "outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 5,
+            "outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         let row: (Option<String>, Option<String>) =
@@ -7369,8 +7384,8 @@ mod tests {
             .await
             .expect("v18 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 5,
-            "outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 6,
+            "outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         let row: (Option<String>, Option<String>) =
@@ -7407,8 +7422,8 @@ mod tests {
             .await
             .expect("v17 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 6,
-            "outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 7,
+            "outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);

@@ -23,11 +23,13 @@ import {
   afterWrongWords,
   countsAsFailedCheck,
   gateView,
+  newPhraseIntro,
   NO_PENDING_PHRASE,
   offersSkipAfterFailedChecks,
   WRONG_WORDS,
   type GateView,
   type PhraseState,
+  unconfirmedPhrase,
 } from './firstRun'
 import { NewRecoveryPhraseFlow } from './NewRecoveryPhraseFlow'
 import { RecoveryPhraseDisplay } from './RecoveryPhraseDisplay'
@@ -62,14 +64,15 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
   const [check, setCheck] = useState(0)
   const [round, setRound] = useState(0)
   const [failedChecks, setFailedChecks] = useState(0)
-  // The backend has said, at least once, that there is no confirmed phrase.
-  const knownUnconfirmed = useRef(false)
+  // What the backend has said, at least once, of a phrase that is not confirmed.
+  const knownUnconfirmed = useRef<'none' | 'lost' | null>(null)
+  const [intro, setIntro] = useState<'never' | 'settingsDamaged'>('never')
 
   const fail = useCallback((error: string) => {
     if (countsAsFailedCheck(error)) setFailedChecks((n) => n + 1)
     setFailure(error)
   }, [])
-  const passOver = () => onSettled(knownUnconfirmed.current ? 'none' : 'unknown')
+  const passOver = () => onSettled(knownUnconfirmed.current ?? 'unknown')
 
   const askAgain = useCallback(() => {
     setView(null)
@@ -90,7 +93,8 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
           return
         }
         const next = gateView(result.data)
-        if (next !== 'open') knownUnconfirmed.current = true
+        if (next !== 'open') knownUnconfirmed.current = unconfirmedPhrase(result.data)
+        setIntro(newPhraseIntro(result.data))
         setView(next)
       })
     return () => {
@@ -190,7 +194,11 @@ export function PhraseGate({ onSettled, onSignOut }: PhraseGateProps) {
       <div className="phrase-gate">
         <h2 className="phrase-gate__heading">{t('auth.phraseGate.newHeading')}</h2>
         <NewRecoveryPhraseFlow
-          intro={t('auth.phraseGate.newIntro')}
+          intro={
+            intro === 'settingsDamaged'
+              ? t('auth.phraseGate.newIntroSettingsDamaged')
+              : t('auth.phraseGate.newIntro')
+          }
           cancelLabel={t('auth.phraseGate.signOut')}
           onClose={() => onSignOut()}
           onBusyChange={setBusy}

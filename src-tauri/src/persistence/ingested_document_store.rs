@@ -11,6 +11,8 @@
 // inside a run already holds the run's lease (auth::writer_gate), so it must not
 // take another.
 
+use std::sync::Arc;
+
 use crate::persistence::ingest_blob;
 use crate::persistence::output_store;
 
@@ -48,8 +50,10 @@ pub(crate) async fn persist_ingested_document(
     project_entity_id: Option<&str>,
     sensitivity: &str,
     original_filename: &str,
-    bytes: &[u8],
+    bytes: &Arc<Vec<u8>>,
     mirrored_content: Option<&str>,
+    // items.id=1090: why there is no searchable text (output_store::TEXT_STATE_*).
+    text_state: Option<&str>,
 ) -> Result<(), String> {
     // A new document's first blob; matches the storage_version=1 that
     // save_ingested_output inserts below.
@@ -81,6 +85,9 @@ pub(crate) async fn persist_ingested_document(
             output_store::CONTENT_SHA256_KEY.to_owned(),
             content_sha256_hex(bytes).into(),
         );
+        if let Some(state) = text_state {
+            metadata.insert(output_store::TEXT_STATE_KEY.to_owned(), state.into());
+        }
         let metadata = serde_json::Value::Object(metadata).to_string();
         output_store::save_ingested_output_with_metadata(
             user_id,

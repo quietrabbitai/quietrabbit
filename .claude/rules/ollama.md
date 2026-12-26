@@ -279,9 +279,11 @@ what /api/tags reports) for each curated model, the OCR model and the search mod
 SEARCH_MODEL_TAG, embeddinggemma; not a curated chat model; /api/embed with truncate=false; see
 chat-search.md). Changing a model means changing its
 line, reviewed like code. The digest is checked after a pull and before every generate and chat call,
-and any difference or unreadable list refuses the call. A pulled copy is deleted only on a real
+and any difference or unreadable list refuses the call. The checks ask providers/pin_set, which adds the
+signed-in account's pins for models it added (library-models.md); the compiled ones win. A pulled copy is deleted only on a real
 mismatch (ollama_client verify_pulled_model); if the list cannot be read the install fails, the copy
-stays and the model is not marked installed. The OCR model is not curated, so the app cannot pull it.
+stays and the model is not marked installed. The OCR model is not curated and has no providers row; it is
+pulled only by download_image_reader_model (items.id=1090; see image-text.md).
 
 ## Cut-off answers (items.id=1028, NET-9)
 An answer with done_reason "length" (stopped at num_predict or the context window) is
@@ -308,6 +310,14 @@ local-reply-stream rule); every other local call is shown when it is whole. A
 run waiting for the one inference slot gives up after 60 s ("busy"), and ingest
 and extract calls do not take the slot: Ollama queues them behind a reply in
 progress (seen: 16.7 s), so their own first-output wait includes that queue.
+
+## Thinking off (items.id=1100)
+The /api/generate and /api/chat bodies carry `"think": false`, with no /api/show lookup: on 0.40.19
+only `true` is refused for a model without thinking. A new body that writes text sends it too (a source
+test counts the `"stream": true` bodies); embed and the unload request send none. The `thinking` field of
+an answer is never read, so it reaches no reply, row or log. At the plain chat's 512 tokens, hidden
+thinking emptied or cut replies of qwen3.5:4b and gemma4:e4b without the field (measured 2026-12-25).
+Re-read GenerateHandler and ChatHandler (server/routes.go) at an Ollama bump.
 
 ## Unload when the key leaves (items.id=1029)
 - A key-leave observer (main.rs) runs unload_when_key_left on a task: keep_alive 0 for each model in

@@ -116,18 +116,19 @@
 -- first place -- idx_focus_run_steps_live below already guarantees at most
 -- one of those exists per step at a time, and only 'discarded' rows
 -- accumulate. The cap was left to reenter_step()'s own application-layer
--- logic (follow-up dispatch, matching this migration's schema-only scope)
--- -- suggested default N=10 via an env var following this file's own
--- QR_CHECKPOINT_EVERY_N_STEPS precedent (e.g.
--- QR_FOCUS_RUN_STEPS_RETAIN_PER_STEP) rather than a hardcoded constant.
--- NOT BUILT (items.id=655, checked at 40959cd): reenter_step() now exists
--- (conductor/lifecycle.rs) and marks the old row 'discarded' and inserts
--- the next attempt, but it trims nothing, no QR_FOCUS_RUN_STEPS_RETAIN_PER_STEP
--- exists, and no sweep deletes focus_run_steps rows. Discarded attempts are
--- therefore not capped today.
--- idx_focus_run_steps_retention below is the index that enforcement needs
--- to run as an indexed top-N-by-attempt scan instead of a full table scan
--- (created, but no query uses it until the cap is built).
+-- logic (follow-up dispatch, matching this migration's schema-only scope).
+-- BUILT (items.id=1056): reenter_step() (conductor/lifecycle.rs) runs its
+-- run claim, the discards, the MAX(attempt)+1 read, the insert and the trim
+-- in one BEGIN IMMEDIATE transaction. The trim keeps the newest N discarded
+-- attempts of each step it discarded and deletes the older ones, with N=10
+-- as a compiled constant (output_store::DISCARDED_STEP_ATTEMPTS_KEPT, Jason
+-- 2026-12-19), not an environment variable. The live row and each step's
+-- highest attempt are never deleted, so attempt numbers never repeat.
+-- No sweep deletes focus_run_steps rows: the cap is enforced only at that
+-- point, and rows written before it was built are trimmed the next time
+-- their step is re-entered.
+-- idx_focus_run_steps_retention below is the index that the trim's
+-- top-N-by-attempt scan uses (output_store::TRIM_DISCARDED_STEP_ATTEMPTS_SQL).
 --
 -- FOUR INDEXES:
 --   idx_focus_run_steps_live: UNIQUE, partial (status != 'discarded') --

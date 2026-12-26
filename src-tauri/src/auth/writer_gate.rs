@@ -1510,6 +1510,7 @@ mod tests {
     /// Registered IPC commands that take the session's KeyRegistry but do not
     /// take a lease, each with the reason it is safe (or required) to skip.
     const COMMAND_EXEMPT: &[(&str, &str)] = &[
+        ("screen_errors::note_hidden_error", SESSION_CHECK_ONLY),
         (
             "document_export::check_document_export",
             "items.id=1051: reads one document under a lease taken in document_export::load.",
@@ -1624,6 +1625,8 @@ mod tests {
         ("model_install::disable_local_model", SESSION_CHECK_ONLY),
         ("model_install::delete_local_model", SESSION_CHECK_ONLY),
         ("model_install::download_chat_search_model", SESSION_CHECK_ONLY),
+        ("model_install::image_reader_model_status", SESSION_CHECK_ONLY),
+        ("model_install::download_image_reader_model", SESSION_CHECK_ONLY),
         ("chat_search::open_chat_search_terms", SESSION_CHECK_ONLY),
     ];
 
@@ -1704,6 +1707,10 @@ mod tests {
         (
             "chat_search_index",
             "chat_search::indexer takes a Sweep lease per batch and reads the key fresh (items.id=1098)",
+        ),
+        (
+            "image_text",
+            "image_text takes a Sweep lease per image and reads the key fresh (items.id=1090)",
         ),
     ];
 
@@ -1874,6 +1881,14 @@ mod tests {
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
         (
+            "commands/ingest.rs::text_file_mirror",
+            "decodes bytes already in memory on spawn_blocking; touches no database",
+        ),
+        (
+            "commands/ingest.rs::say_if_image_reader_is_missing",
+            "asks the local AI which models it has and emits a notice; touches no database",
+        ),
+        (
             "commands/chat_search.rs::open_chat_search_terms",
             "hands a fixed address to the browser launcher; touches no database",
         ),
@@ -1886,6 +1901,12 @@ mod tests {
             "commands/document_export.rs::kinds_in",
             "items.id=1051: the high-risk detail check of a text already in memory, on a \
              blocking thread. It opens no store and writes nothing.",
+        ),
+        (
+            "conductor/privacy/gate3.rs::with_high_risk",
+            "items.id=1087: the high-risk detail check of the text under review, already in \
+             memory, on a blocking thread. It opens no store and writes nothing, and gate3 \
+             awaits it.",
         ),
         (
             "commands/document_export.rs::save_window",

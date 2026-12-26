@@ -59,13 +59,14 @@ use tauri::{Manager, State};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::auth::registry::{key_hex, KeyRegistry};
+use crate::conductor::failure::ConductorError;
 use crate::doc_parse::{self, DocumentKind};
 use crate::persistence::ingest_blob;
 use crate::persistence::ingested_document_store::{
     persist_ingested_document, INGESTED_DOCUMENT_OUTPUT_TYPE,
 };
 use crate::persistence::output_store;
-use crate::providers::ollama_client::OllamaClient;
+use crate::providers::ollama_client::{trusted_base_url, OllamaClient, PinCheck};
 use crate::providers::types::{GenerateOptions, GenerateRequest};
 
 /// Largest document, in bytes, that ingest accepts (items.id=664): applies to a
@@ -206,6 +207,47 @@ impl Mirror {
     }
 }
 
+/// items.id=1090: a PDF that was parsed and holds no readable text. One that
+/// could not be parsed has no mirror, and is not this.
+pub(crate) fn is_pdf_without_text(filename: &str, mirror: Option<&str>) -> bool {
+    document_kind(Path::new(filename)) == Some(DocumentKind::Pdf)
+        && mirror.is_some_and(doc_parse::has_no_readable_text)
+}
+
+/// items.id=1090: the mirror of a text file. UTF-8, or UTF-16 that says so
+/// with its byte order mark; None for anything else. Nothing is guessed: every
+/// byte string is "valid" in an 8-bit encoding such as Windows-1252, so one
+/// read that way could show wrong characters as if they were right. A NUL in
+/// the result means it is not this text either (UTF-16 without its mark,
+/// UTF-32, a binary file under a text name).
+fn text_mirror(bytes: &[u8]) -> Option<Mirror> {
+    let big_endian = match bytes {
+        [0xFF, 0xFE, ..] => Some(false),
+        [0xFE, 0xFF, ..] => Some(true),
+        _ => None,
+    };
+    let Some(big_endian) = big_endian else {
+        let text = std::str::from_utf8(bytes).ok()?;
+        return (!text.contains('\0')).then_some(Mirror::Utf8);
+    };
+    let body = &bytes[2..];
+    if !body.len().is_multiple_of(2) {
+        return None;
+    }
+    let units = body.chunks_exact(2).map(|pair| {
+        let pair = [pair[0], pair[1]];
+        if big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        }
+    });
+    let text = char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()?;
+    (!text.contains('\0')).then_some(Mirror::Extracted(text))
+}
+
 /// Extensions this build will mirror into outputs.content as plain text for
 /// FTS5 search. Anything else is still stored via ingest_blob -- just not
 /// text-searchable yet. See module header.
@@ -220,8 +262,8 @@ fn is_text_mirror_extension(path: &Path) -> bool {
 
 /// Image extensions eligible for OCR-at-ingestion (items.id=150 Part 2).
 /// Deliberately separate from TEXT_MIRROR_EXTENSIONS/extract_document_text:
-/// OCR is an async network call to Ollama, run detached in the background
-/// after store_ingested_document has already returned -- it does not fit
+/// OCR is an async network call to Ollama, run by the background reader
+/// (image_text.rs) after store_ingested_document has returned -- it does not fit
 /// extract_document_text's sync/spawn_blocking/awaited-inline contract,
 /// which exists for CPU-bound in-process parsing (see that fn's own doc
 /// comment). See the module header comment above this dispatch's plan for
@@ -283,15 +325,15 @@ pub(crate) fn ocr_generate_options() -> GenerateOptions {
     }
 }
 
-/// Best-effort OCR for a single image, run outside extract_document_text's
-/// sync contract (see OCR_EXTENSIONS's doc comment). None on any failure --
-/// Ollama unavailable, timeout, bad model, or an empty response -- same
-/// "never fail the upload, just lose the mirror" philosophy as
-/// extract_document_text. Mirrors conductor/extract.rs's extract_candidates:
-/// a plain async fn against a named model constant, calling
-/// OllamaClient::generate() directly, outside the Focus-run/StepExecutor
-/// pipeline.
-async fn ocr_image_text(client: &OllamaClient, bytes: &[u8]) -> Option<String> {
+/// One image through the image reader; only image_text.rs calls it
+/// (items.id=1090). `Ok(None)` is an image with no text. Mirrors
+/// conductor/extract.rs's extract_candidates: a plain async fn against a named
+/// model constant, calling OllamaClient::generate() directly, outside the
+/// Focus-run/StepExecutor pipeline.
+pub(crate) async fn ocr_image_text(
+    client: &OllamaClient,
+    bytes: &[u8],
+) -> Result<Option<String>, ConductorError> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let request = GenerateRequest {
         provider_id: None,
@@ -302,18 +344,12 @@ async fn ocr_image_text(client: &OllamaClient, bytes: &[u8]) -> Option<String> {
         stream: Some(false),
         options: Some(ocr_generate_options()),
     };
-    match client.generate(&request).await {
-        Ok(resp) if !resp.content.trim().is_empty() => Some(resp.content),
-        Ok(_) => None,
-        Err(e) => {
-            log::warn!("ocr_image_text: model call failed (non-fatal): {e}");
-            None
-        }
-    }
+    let response = client.generate(&request).await?;
+    Ok((!response.content.trim().is_empty()).then_some(response.content))
 }
 
 /// Push event payload for "ingested-document-content-ready" (items.id=150
-/// Part 2). Fires once the detached OCR task finishes, success or failure --
+/// Part 2). Fires when an imported image has been read (image_text.rs) --
 /// same bare "stop waiting, safe to re-fetch" signal as messages.rs's
 /// MessageContentReadyPayload/"message-content-ready".
 #[derive(Debug, Clone, Serialize, Type)]
@@ -343,11 +379,39 @@ struct Extraction {
     failure: Option<String>,
 }
 
+/// items.id=1090: a text file's mirror, decoded off the async threads (up to
+/// 100 MiB). None when it is in no encoding that is read.
+async fn text_file_mirror(bytes: &Arc<Vec<u8>>) -> Option<Mirror> {
+    let bytes = Arc::clone(bytes);
+    tokio::task::spawn_blocking(move || text_mirror(&bytes))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// items.id=1090: says that an imported image is waiting for the image reader,
+/// when it is not installed. Detached: the import does not wait for the local
+/// AI. A reader that only does not answer is not reported as missing.
+fn say_if_image_reader_is_missing<R: tauri::Runtime>(app_handle: tauri::AppHandle<R>) {
+    tokio::spawn(async move {
+        let (Some(client), Some(base)) =
+            (app_handle.try_state::<OllamaClient>(), trusted_base_url())
+        else {
+            return;
+        };
+        let found = client.check_pinned_digest(&base, OCR_MODEL).await;
+        if matches!(found, PinCheck::NotInstalled | PinCheck::Mismatch(_)) {
+            crate::write_failure::notice(&app_handle, crate::write_failure::Lost::ImageWaiting);
+        }
+    });
+}
+
 /// Best-effort text extraction for PDF/.docx (items.id=386, items.id=837). It
 /// never fails the upload: any failure (a corrupt or encrypted file, a crash,
 /// the memory cap, the timeout, text over the size cap) gives `Mirror::Absent`
 /// plus the reason, and the caller tells the user once the document is stored.
-/// A scanned PDF that parses to empty text is a success, not a failure.
+/// A scanned PDF that parses to empty text is a success, not a failure
+/// ([`is_pdf_without_text`]).
 async fn extract_mirror(path: &Path, bytes: &Arc<Vec<u8>>) -> Extraction {
     let Some(kind) = document_kind(path) else {
         return Extraction {
@@ -367,10 +431,18 @@ async fn extract_mirror(path: &Path, bytes: &Arc<Vec<u8>>) -> Extraction {
     }
 }
 
+#[cfg(test)]
+static PARSE_IN_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Linux: the parser runs in a child process of this binary under a memory cap,
 /// a CPU limit and a wall-clock kill (doc_parse.rs, items.id=837).
 #[cfg(target_os = "linux")]
 async fn extract_text(kind: DocumentKind, bytes: &Arc<Vec<u8>>) -> Result<String, String> {
+    // A test binary has no parse mode to start.
+    #[cfg(test)]
+    if PARSE_IN_PROCESS.load(std::sync::atomic::Ordering::SeqCst) {
+        return doc_parse::parse_document_text(kind, bytes).map_err(|e| e.to_string());
+    }
     doc_parse::extract_in_child(
         &doc_parse::ParseCommand::this_executable(kind),
         bytes,
@@ -470,10 +542,11 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
 
     // items.id=664: one copy of the document's bytes, shared by the text
     // mirror, the extraction and the background OCR task (Arc, not clones).
-    let (bytes, extraction, original_filename, ocr_eligible): (
+    let (bytes, extraction, original_filename, ocr_eligible, encoding_unread): (
         Arc<Vec<u8>>,
         Extraction,
         String,
+        bool,
         bool,
     ) = match (content, file_path) {
         (Some(text), None) => {
@@ -486,6 +559,7 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
                 },
                 "pasted-content.txt".to_owned(),
                 false,
+                false,
             )
         }
         (None, Some(path_str)) => {
@@ -496,13 +570,14 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path_str.clone());
             let ocr_eligible = is_ocr_extension(path);
+            let mut encoding_unread = false;
             let extraction = if is_text_mirror_extension(path) {
-                // Explicit error would be the wrong call here -- an
-                // extension in the mirror allowlist that fails to
-                // decode as UTF-8 is still a legitimate file to store,
-                // it just doesn't get a searchable text mirror.
+                // A file in an encoding that is not read is still stored; it
+                // only has no searchable text, and the user is told.
+                let mirror = text_file_mirror(&bytes).await;
+                encoding_unread = mirror.is_none();
                 Extraction {
-                    mirror: Mirror::Utf8,
+                    mirror: mirror.unwrap_or(Mirror::Absent),
                     failure: None,
                 }
             } else {
@@ -510,7 +585,13 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
                 // still stored, and the user is told after it is.
                 extract_mirror(path, &bytes).await
             };
-            (bytes, extraction, original_filename, ocr_eligible)
+            (
+                bytes,
+                extraction,
+                original_filename,
+                ocr_eligible,
+                encoding_unread,
+            )
         }
         _ => unreachable!("validated exactly one of content/file_path above"),
     };
@@ -530,6 +611,15 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
         }
     }
 
+    let pdf_no_text = is_pdf_without_text(&original_filename, extraction.mirror.view(&bytes));
+    let text_state = if ocr_eligible {
+        Some(output_store::TEXT_STATE_IMAGE_PENDING)
+    } else if encoding_unread {
+        Some(output_store::TEXT_STATE_ENCODING)
+    } else {
+        pdf_no_text.then_some(output_store::TEXT_STATE_PDF_NO_TEXT)
+    };
+
     let output_id = uuid::Uuid::new_v4().to_string();
     persist_ingested_document(
         &user_id,
@@ -544,6 +634,7 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
         &original_filename,
         &bytes,
         extraction.mirror.view(&bytes),
+        text_state,
     )
     .await?;
 
@@ -559,76 +650,20 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
         );
     }
 
-    // items.id=150 Part 2: OCR runs detached in the background -- it must
-    // never delay this command's IPC response (see OCR_EXTENSIONS's doc
-    // comment). Failure just leaves content NULL, logged, no retry.
-    if ocr_eligible {
-        let bg_user_id = user_id.clone();
-        let bg_persona_id = persona_id.clone();
-        let bg_key_hex = key_hex_str.clone();
-        let bg_output_id = output_id.clone();
-        let bg_bytes = Arc::clone(&bytes);
-        // items.id=778: the OCR backfill writes after this command returns, so
-        // it holds a lease of its own. If a rotation is under way the document
-        // is already stored; only the searchable text is skipped, and said so.
-        let bg_lease = match crate::auth::writer_gate::acquire(
-            &user_id,
-            crate::auth::writer_gate::Kind::Ingest,
-        ) {
-            Ok(lease) => Some(lease),
-            Err(e) => {
-                // The document is stored, but its image text will not be read:
-                // tell the user (items.id=778) rather than skip silently.
-                crate::write_failure::report(
-                    Some(&app_handle),
-                    crate::write_failure::Lost::OcrText,
-                    &format!("store_ingested_document: OCR text for {output_id} skipped, {e}"),
-                );
-                None
-            }
-        };
-        tokio::spawn(async move {
-            let Some(_bg_lease) = bg_lease else {
-                return;
-            };
-            let client = app_handle.state::<OllamaClient>();
-            if let Some(text) = ocr_image_text(&client, &bg_bytes).await {
-                // The searchable text read from the image is user content: a
-                // failed save is retried and then reported (items.id=778), not
-                // logged and dropped. The document itself is already stored.
-                let saved = crate::write_failure::retry_transient(|| async {
-                    output_store::backfill_ingested_content(
-                        &bg_user_id,
-                        &bg_persona_id,
-                        &bg_key_hex,
-                        &bg_output_id,
-                        &text,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-                })
-                .await;
-                if let Err(e) = saved {
-                    crate::write_failure::report(
-                        Some(&app_handle),
-                        crate::write_failure::Lost::OcrText,
-                        &format!(
-                            "store_ingested_document: OCR backfill failed for {bg_output_id}: {e}"
-                        ),
-                    );
-                }
-            }
+    if encoding_unread {
+        crate::write_failure::notice(&app_handle, crate::write_failure::Lost::TextEncoding);
+    }
 
-            use tauri::Emitter;
-            let payload = IngestedDocumentContentReadyPayload {
-                output_id: bg_output_id.clone(),
-            };
-            if let Err(e) = app_handle.emit("ingested-document-content-ready", &payload) {
-                log::warn!(
-                    "store_ingested_document: emit ingested-document-content-ready failed: {e}"
-                );
-            }
-        });
+    if pdf_no_text {
+        crate::write_failure::notice(&app_handle, crate::write_failure::Lost::PdfNoText);
+    }
+
+    // items.id=1090: the row is marked as waiting, and image_text.rs alone
+    // reads it, so the import never waits for the image reader and an image
+    // is never read by two callers.
+    if ocr_eligible {
+        crate::image_text::work_arrived();
+        say_if_image_reader_is_missing(app_handle);
     }
 
     Ok(StoreIngestedDocumentResponse {
@@ -1126,8 +1161,9 @@ mod tests {
             None,
             sensitivity,
             "doc.txt",
-            b"the document",
+            &Arc::new(b"the document".to_vec()),
             Some("the document"),
+            None,
         )
         .await
     }
@@ -1177,7 +1213,8 @@ mod tests {
             None,
             "general",
             name,
-            bytes,
+            &Arc::new(bytes.to_vec()),
+            None,
             None,
         )
         .await
@@ -1337,3 +1374,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ingest_text_tests.rs"]
+mod text_tests;

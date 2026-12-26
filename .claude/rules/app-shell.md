@@ -26,3 +26,7 @@ paths:
   and re-lists the view now shown (importOutcome.ts importReport).
 - IMPORT NEW VERSION goes into OutputInfo.home_focus_id (commands/library.rs visibility_focus_id: the run's
   Focus for a document made here, focus_slug for an import), so a new version is hidden with its Focus.
+- LIBRARY PANELS (items.id=1098). Library's screen scrolls, not its list, so nothing for a chosen row is
+  drawn after the list. An open document takes the list's place (the list stays mounted, hidden) with a
+  pinned Close bar that also holds the copy notice; export, import and the copy notice stand in the row's
+  item, inside BroughtIntoView. A panel's place is checked in a browser: a source test cannot see it.

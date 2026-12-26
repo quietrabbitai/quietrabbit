@@ -3,6 +3,7 @@
 // so.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { commands, type SearchModelStatus, type SearchTermsPage } from '../bindings'
@@ -24,7 +25,15 @@ interface Progress {
   total: number | null
 }
 
-export function ChatSearchDownload({ searching }: { searching: boolean }) {
+export function ChatSearchDownload({
+  searching,
+  footer,
+}: {
+  searching: boolean
+  /** Where the two quiet links stand: below the chat list. The offer, its
+   *  progress and its errors stay here, under the results. */
+  footer: HTMLElement | null
+}) {
   const { t } = useTranslation()
   const [status, setStatus] = useState<SearchModelStatus | null>(null)
   const [details, setDetails] = useState(false)
@@ -111,8 +120,26 @@ export function ChatSearchDownload({ searching }: { searching: boolean }) {
     )
   }
 
+  /** The panel opened from the foot of a long list is brought into sight. */
+  const reveal = useCallback((panel: HTMLDivElement | null) => {
+    panel?.scrollIntoView({ block: 'nearest' })
+  }, [])
+
   const view = downloadView({ status, searching, details, failed })
   if (view === 'none') return null
+  if (view === 'link' || view === 'remove') {
+    if (footer === null) return null
+    return createPortal(
+      <button
+        type="button"
+        className="chat-search__more"
+        onClick={view === 'link' ? () => setDetails(true) : remove}
+      >
+        {t(view === 'link' ? 'navShell.chatSearch.setUp' : 'navShell.chatSearch.remove')}
+      </button>,
+      footer,
+    )
+  }
   return (
     <div className="chat-search__download">
       {view === 'offer' && (
@@ -131,13 +158,8 @@ export function ChatSearchDownload({ searching }: { searching: boolean }) {
           </div>
         </>
       )}
-      {view === 'link' && (
-        <button type="button" className="chat-search__more" onClick={() => setDetails(true)}>
-          {t('navShell.chatSearch.setUp')}
-        </button>
-      )}
       {view === 'details' && (
-        <>
+        <div ref={reveal} className="chat-search__download">
           <p>{t('navShell.chatSearch.what')}</p>
           <p>{t('navShell.chatSearch.termsApply')}</p>
           {TERMS_PAGES.map(([page, address]) => (
@@ -156,7 +178,7 @@ export function ChatSearchDownload({ searching }: { searching: boolean }) {
               {t('navShell.chatSearch.cancel')}
             </button>
           </div>
-        </>
+        </div>
       )}
       {view === 'downloading' && (
         <>
@@ -177,11 +199,6 @@ export function ChatSearchDownload({ searching }: { searching: boolean }) {
             </button>
           </div>
         </>
-      )}
-      {view === 'remove' && (
-        <button type="button" className="chat-search__more" onClick={remove}>
-          {t('navShell.chatSearch.remove')}
-        </button>
       )}
     </div>
   )

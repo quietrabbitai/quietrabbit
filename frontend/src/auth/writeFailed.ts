@@ -26,6 +26,14 @@ export function writeFailedSuffix(kind: string): string {
       return 'ocrText'
     case 'extracted_text':
       return 'extractedText'
+    case 'image_unreadable':
+      return 'imageUnreadable'
+    case 'text_encoding':
+      return 'textEncoding'
+    case 'image_waiting':
+      return 'imageWaiting'
+    case 'pdf_no_text':
+      return 'pdfNoText'
     default:
       return 'generic'
   }
@@ -37,11 +45,15 @@ export function allWriteFailedSuffixes(): string[] {
     'extractedText',
     'generic',
     'history',
+    'imageUnreadable',
+    'imageWaiting',
     'ocrText',
+    'pdfNoText',
     'personalFlag',
     'reply',
     'replyStatus',
     'run',
+    'textEncoding',
   ]
 }
 

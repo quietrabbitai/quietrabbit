@@ -4,6 +4,7 @@ import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 
 /** Commands */
 export const commands = {
+	noteHiddenError: (kind: HiddenErrorKind, sqliteCode: number | null) => typedError<null, string>(__TAURI_INVOKE("note_hidden_error", { kind, sqliteCode })),
 	submitFocusRun: (request: SubmitFocusRunRequest) => typedError<SubmitFocusRunResponse, string>(__TAURI_INVOKE("submit_focus_run", { request })),
 	getRunOutput: (runId: string, personaId: string) => typedError<GetRunOutputResponse, string>(__TAURI_INVOKE("get_run_output", { runId, personaId })),
 	/**
@@ -408,6 +409,12 @@ export const commands = {
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
 	exported_at: string | null,
+	/**
+	 *  items.id=1090: why an imported document has no searchable text
+	 *  (output_store::TEXT_STATE_*). Read for get_output only; null on the
+	 *  list commands.
+	 */
+	text_state: string | null,
 } | null, string>(__TAURI_INVOKE("get_predecessor", { outputId, personaId })),
 	getFocusBuilderSession: (focusId: string | null) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_focus_builder_session", { focusId })),
 	submitFocusBuilderStep: (sessionId: string, input: NotImplementedPlaceholder) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("submit_focus_builder_step", { sessionId, input })),
@@ -1054,6 +1061,14 @@ export const commands = {
 	hideChatSearchOffer: () => typedError<null, string>(__TAURI_INVOKE("hide_chat_search_offer")),
 	/**  Opens a licence page in the default browser. */
 	openChatSearchTerms: (page: SearchTermsPage) => typedError<null, string>(__TAURI_INVOKE("open_chat_search_terms", { page })),
+	imageReaderModelStatus: () => typedError<ImageReaderStatus, string>(__TAURI_INVOKE("image_reader_model_status")),
+	/**
+	 *  items.id=1090: starts the download of the image reader, or returns the one
+	 *  already running. Progress comes on "task-progress" and
+	 *  `cancel_local_model_install` stops it. It has no providers row, so it is
+	 *  never offered or routed to as a chat model.
+	 */
+	downloadImageReaderModel: () => typedError<string, string>(__TAURI_INVOKE("download_image_reader_model")),
 	/**
 	 *  items.id=1098: starts the download of the search model, or returns the one
 	 *  already running. Progress comes on "task-progress" as for a local model,
@@ -1311,6 +1326,9 @@ export const commands = {
 	/**  The chat was closed: its card and any detection end. */
 	dismissWebSearch: (personaId: string, contextKey: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_web_search", { personaId, contextKey })),
 };
+
+/* Constants */
+export const SUPPORT_ADDRESS = "hello@quietrabbit.ai" as const;
 
 /* Types */
 export type ActiveBoardResponse = {
@@ -2443,6 +2461,19 @@ export type HeldView = {
 	releasable: boolean,
 };
 
+export type HiddenErrorKind = "damaged" | "internal";
+
+/**  items.id=1090: where the image reader stands. */
+export type ImageReaderStatus = {
+	/**
+	 *  "installed" | "downloading" | "not_installed" | "unavailable" (the
+	 *  local AI did not answer, or its copy is not the pinned one).
+	 */
+	state: string,
+	/**  The running download, for progress and cancel. */
+	task_id: string | null,
+};
+
 /**
  *  Why a credential change did not happen (or did not finish). Frontend-safe:
  *  no path, id or secret in any variant.
@@ -2541,6 +2572,11 @@ export type KeyRotationError =
  *  mends it. Nothing was changed.
  */
 { code: "recovery_key_unverified" } | 
+/**
+ *  The cost stored for this account is outside auth::kdf's bounds, so the
+ *  password was not checked and no attempt is counted (items.id=1091).
+ */
+{ code: "password_settings_refused" } | 
 /**  Anything else. The detail is in the log, not here. */
 { code: "internal" };
 
@@ -2920,6 +2956,12 @@ export type OutputInfo = {
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
 	exported_at: string | null,
+	/**
+	 *  items.id=1090: why an imported document has no searchable text
+	 *  (output_store::TEXT_STATE_*). Read for get_output only; null on the
+	 *  list commands.
+	 */
+	text_state: string | null,
 };
 
 /**
@@ -3060,6 +3102,8 @@ export type PendingStepReviewSpan = {
 	 *  rule whatever the frontend sends).
 	 */
 	allowed: AllowedAnswers,
+	/**  items.id=1087: spans with the same value are one question. */
+	same_as: string | null,
 };
 
 /**
@@ -3506,6 +3550,11 @@ export type RecoveryPhraseStatus = {
 	 *  can be shown. False and unconfirmed: a new phrase has to be made.
 	 */
 	first_phrase_available: boolean,
+	/**
+	 *  Unconfirmed because a damaged settings file lost the record, not
+	 *  because the person never confirmed (items.id=1083).
+	 */
+	confirmation_lost: boolean,
 };
 
 export type ReenterStepRequest = {
@@ -4315,12 +4364,14 @@ export type WritersChoice = "ask" | "finish_first" | "stop_and_save";
 export type ZoomDirection = "In" | "Out" | "Reset";
 
 /* Tauri Specta runtime */
+import { commandError } from "./lib/commandError.ts";
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {
     try {
         return { status: "ok", data: await result };
     } catch (e) {
         if (e instanceof Error) throw e;
-        return { status: "error", error: e as any };
+        return { status: "error", error: commandError(e) as any };
     }
 }
+
 

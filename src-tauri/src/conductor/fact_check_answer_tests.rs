@@ -173,7 +173,7 @@ fn a_reworded_sentence_takes_only_its_own_place_with_the_swaps_done() {
 #[test]
 fn a_rewording_is_refused_unless_it_only_takes_the_value_out() {
     let sentence = "I paid $45 to Ana on 3 March.";
-    assert!(accept_rewrite(sentence, "I paid Ana on 3 March.", "$45"));
+    assert!(accept_rewrite(sentence, "I paid Ana on 3 March.", &["$45"]));
     for bad in [
         "",
         "I paid $45 to Ana on 3 March.",
@@ -184,7 +184,7 @@ fn a_rewording_is_refused_unless_it_only_takes_the_value_out() {
         "I paid Ana on 3 March at 5pm.",
         "I paid Ana on 3 March and I really must say that this was not at all good.",
     ] {
-        assert!(!accept_rewrite(sentence, bad, "$45"), "{bad:?}");
+        assert!(!accept_rewrite(sentence, bad, &["$45"]), "{bad:?}");
     }
 }
 
@@ -258,4 +258,109 @@ fn typed_answers_to_several_details_name_which() {
     assert_eq!(read_typed("remove it", &two), None);
     assert_eq!(read_typed("5 March", &two), None);
     assert_eq!(read_typed("3 March; 3 March", &two), None);
+}
+
+/// items.id=908: a value is taken out whole. Seen in the app: "Remove it" on
+/// "15 April" left "by the 15th".
+#[test]
+fn a_rewording_that_keeps_part_of_the_removed_value_is_refused() {
+    for (sentence, said, bad, good) in [
+        (
+            "Please reply by 15 April.",
+            "15 April",
+            vec![
+                "Please reply by the 15th.",
+                "Please reply by the fifteenth.",
+                "Please reply in April.",
+                "Please reply by mid-Apr.",
+            ],
+            "Please reply soon.",
+        ),
+        (
+            "Please reply by 2 May.",
+            "2 May",
+            vec!["Please reply in May.", "Please reply by the second."],
+            "Please reply soon.",
+        ),
+        (
+            "Please call at 3 pm.",
+            "3 pm",
+            vec![
+                "Please call at 3.",
+                "Please call at three o'clock.",
+                "Please call at 15.",
+            ],
+            "Please call.",
+        ),
+        (
+            "Please refund the £45.",
+            "£45",
+            vec!["Please refund the 45.", "Please refund the forty-five."],
+            "Please refund me.",
+        ),
+        (
+            "I spoke to Mr Quennell about it.",
+            "Mr Quennell",
+            vec!["I spoke to Quennell about it."],
+            "I spoke to someone about it.",
+        ),
+        (
+            "I live at 14 Alder Road today.",
+            "14 Alder Road",
+            vec!["I live on Alder Road today.", "I live at number 14 today."],
+            "I live on that road today.",
+        ),
+        (
+            "It is order LX-2093 from you.",
+            "LX-2093",
+            vec!["It is order 2093 from you."],
+            "It is an order from you.",
+        ),
+        (
+            "Wait for a week.",
+            "a week",
+            vec!["Wait for a week or so."],
+            "Wait.",
+        ),
+        (
+            "Please reply by 15/05.",
+            "15/05",
+            vec!["Please reply in May."],
+            "Please reply soon.",
+        ),
+        (
+            "Call at 15:00 about the 3 shifts.",
+            "15:00",
+            vec!["Call at 3 about the 3 shifts."],
+            "Call about the 3 shifts.",
+        ),
+    ] {
+        for bad in bad {
+            assert!(!accept_rewrite(sentence, bad, &[said]), "{bad:?}");
+        }
+        assert!(accept_rewrite(sentence, good, &[said]), "{good:?}");
+    }
+}
+
+/// items.id=908: what the user gave elsewhere in the sentence stays, and stays
+/// sayable.
+#[test]
+fn a_value_stated_elsewhere_in_the_sentence_is_no_reason_to_refuse() {
+    let sentence = "I wrote on 8 April and expect a reply by 15 April.";
+    let said = ["15 April"];
+    assert!(accept_rewrite(
+        sentence,
+        "I wrote on 8 April and expect a reply.",
+        &said
+    ));
+    for bad in [
+        "I wrote and expect a reply.",
+        "I wrote on 8 April and expect a reply by the 15th.",
+        "I wrote on 8 April and expect a reply in April.",
+    ] {
+        assert!(!accept_rewrite(sentence, bad, &said), "{bad:?}");
+    }
+    // Two values taken out of one sentence are judged together.
+    let both = "I paid Ana $45 on 3 March.";
+    assert!(accept_rewrite(both, "I paid Ana.", &["$45", "3 March"]));
 }

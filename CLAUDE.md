@@ -129,6 +129,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [library-export](.claude/rules/library-export.md) — Export to Word: check and password, save window, record, .docx mapping
 - [app-shell](.claude/rules/app-shell.md) — Refused messages, right-click menu, render error screen, Library names and late imports
 - [chat-search](.claude/rules/chat-search.md) — Search of past chats: word index, search model, vectors, indexer stop rules, fixed quality set
+- [image-text](.claude/rules/image-text.md) — Imported files: image reader install and background read, text encodings, notices, blob threads
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

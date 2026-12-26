@@ -13,7 +13,7 @@
       "submitting": "Creating your account…",
       "failed": "Couldn't create your account: {{message}}",
       "noAccount": "There is no account on this computer yet. Create one.",
-      "listLost": "Quiet Rabbit found accounts on this computer but can't read its list of them. Don't delete anything, and ask for help.",
+      "listLost": "Quiet Rabbit found accounts on this computer but can't read its list of them. Don't delete anything. For help, write to {{contact}}.",
       "checkFailed": "Quiet Rabbit couldn't check whether an account exists: {{message}}",
       "tryAgain": "Try again",
       "errors": {
@@ -27,6 +27,7 @@
     },
     "phraseReminder": {
       "text": "You don't have a recovery phrase. If you forget your password, your data is lost.",
+      "lost": "Quiet Rabbit can't tell whether you have a recovery phrase, because your settings file was damaged. Make a new one, so that a forgotten password doesn't cost you your data.",
       "makeOne": "Make one now",
       "unchecked": "Quiet Rabbit couldn't check your recovery phrase. It will check again next time you sign in."
     },
@@ -43,6 +44,7 @@
       "shownAgain": "That didn't match three times. Here are the words again. Check what you wrote down.",
       "newHeading": "Make a recovery phrase",
       "newIntro": "You haven't confirmed a recovery phrase for this account. Without one, a forgotten password means your data is lost. You'll see 24 new words and re-enter a few of them. Then your data is locked under a new key and you sign in again with the same password. Any words you wrote down before will stop working.",
+      "newIntroSettingsDamaged": "Your settings file was damaged, so Quiet Rabbit can't tell whether you confirmed your recovery phrase. Make a new one now. You'll see 24 new words and re-enter a few of them. Then your data is locked under a new key and you sign in again with the same password. Any words you wrote down before will stop working once you've confirmed the new ones.",
       "skipNote": "You can open Quiet Rabbit now and make the phrase next time you sign in.",
       "skip": "Open without a phrase for now"
     },
@@ -232,7 +234,7 @@
         "otherSettingsLost": "Some other settings couldn't be read.",
         "sharingLost": "Your sharing code or your shares may be lost. If so, your code is new: check codes again with each person and share again.",
         "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them.",
-        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names, your sharing code and your sharing folders."
+        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your sharing code and your sharing folders."
       },
       "notice": {
         "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
@@ -241,7 +243,7 @@
         "focusNotes": "The notes for a Focus in {{persona}} are damaged and couldn't be carried over.",
         "topicState": "The working state of a Topic in {{persona}} is damaged and couldn't be carried over.",
         "sharedCopy": "A copy of a Persona shared with you is damaged and couldn't be carried over. It only comes back after the person sharing it changes something.",
-        "savedConnections": "Your saved connections, keys and Persona names are damaged and couldn't be carried over.",
+        "savedConnections": "Your saved connections and keys are damaged and couldn't be carried over.",
         "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and couldn't be carried over.",
         "savedResultFiles": "A file saved with a result in {{persona}} is damaged and couldn't be carried over.",
         "settingsFile": "Your settings file was damaged, so Quiet Rabbit made a new one.",
@@ -255,7 +257,7 @@
         "otherSettingsLost": "Some other settings couldn't be read.",
         "sharingLost": "Your sharing code or your shares may be lost. If so, your code is new: check codes again with each person and share again.",
         "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them.",
-        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names, your sharing code and your sharing folders."
+        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your sharing code and your sharing folders."
       }
     },
     "rotationErrors": {
@@ -284,6 +286,7 @@
       "noPendingPhrase": "That recovery phrase is no longer waiting to be confirmed. Start again to get a new one.",
       "confirmationFailed": "Those words don't match your new recovery phrase. Check the word numbers and try again. After several wrong tries the phrase is discarded and you start again.",
       "attemptNotSaved": "Quiet Rabbit couldn't write to your disk, so it didn't check your password. Make sure the disk isn't full, then try again.",
+      "passwordSettingsRefused": "This account's saved password settings are outside the accepted range, so the password was not checked.",
       "recoveryKeyUnverified": "Your password wasn't changed, and nothing else was either. First use \"Create a new recovery phrase\" on this screen, then change your password.",
       "internal": "Something went wrong. Try again, and if it keeps happening, restart Quiet Rabbit.",
       "currentPasswordWrong": "That isn't your current password.",
@@ -345,8 +348,12 @@
       "dismiss": "Dismiss",
       "replyStatus": "A reply was saved, but its status wasn't. A reply that was cut short may look finished.",
       "personalFlag": "This reply may include your private information but wasn't marked private.",
-      "ocrText": "A document was saved, but the text read from its image wasn't. You can add the document again.",
-      "extractedText": "A document was saved, but its text couldn't be read, so it won't appear in searches. You can still open the original."
+      "ocrText": "A document was saved, but the text read from its image wasn't. Quiet Rabbit will try again the next time you sign in.",
+      "extractedText": "A document was saved, but its text couldn't be read, so it won't appear in searches. You can still open the original.",
+      "imageUnreadable": "A document was saved, but the text in its image couldn't be read, so it won't appear in searches.",
+      "imageWaiting": "A document was saved. The text in its image can't be read yet, because the part of Quiet Rabbit that reads images isn't installed. It will be read once that is there.",
+      "pdfNoText": "A PDF was saved, but Quiet Rabbit found no text it can read in it. It may be a scan, so it won't appear in searches. You can still open the original.",
+      "textEncoding": "A document was saved, but its text couldn't be read, so it won't appear in searches. Save the file as UTF-8 and add it again."
     }
   },
   "navShell": {
@@ -678,6 +685,12 @@
       "detailLoadError": "Could not load this output: {{message}}",
       "viewButton": "View",
       "closeView": "Close",
+      "textState": {
+        "image_pending": "The text in this image hasn't been read yet. It's read once the part of Quiet Rabbit that reads images is installed.",
+        "image_failed": "The text in this image couldn't be read.",
+        "pdf_no_text": "Quiet Rabbit found no text it can read in this PDF. It may be a scan.",
+        "encoding": "This file's text couldn't be read. Save it as UTF-8 and add it again."
+      },
       "copyButton": "Copy document",
       "importButton": "Import new version",
       "importPending": "Importing…",
@@ -1340,5 +1353,10 @@
   "errors": {
     "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
     "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it."
+  },
+  "screenErrors": {
+    "fileDamaged": "This file is damaged and can't be opened.",
+    "somethingWentWrong": "Something went wrong on this computer. Try again.",
+    "hiddenWhileDamaged": "Nothing can be shown here while this file is damaged."
   }
 }

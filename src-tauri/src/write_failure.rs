@@ -42,6 +42,16 @@ pub enum Lost {
     OcrText,
     /// The searchable text of an imported PDF or Word document (items.id=837).
     ExtractedText,
+    /// items.id=1090: an imported image that the image reader could not read.
+    ImageText,
+    /// items.id=1090: an imported text file in an encoding that is not read.
+    TextEncoding,
+    /// items.id=1090: not lost, only waiting: an imported image whose text is
+    /// read once the image reader is installed ([`notice`]).
+    ImageWaiting,
+    /// items.id=1090: not lost, not there: an imported PDF with no readable
+    /// text, which may be a scan ([`notice`]).
+    PdfNoText,
 }
 
 impl Lost {
@@ -54,6 +64,10 @@ impl Lost {
             Lost::PersonalFlag => "personal_flag",
             Lost::OcrText => "ocr_text",
             Lost::ExtractedText => "extracted_text",
+            Lost::ImageText => "image_unreadable",
+            Lost::TextEncoding => "text_encoding",
+            Lost::ImageWaiting => "image_waiting",
+            Lost::PdfNoText => "pdf_no_text",
         }
     }
 }
@@ -125,14 +139,20 @@ pub fn report<R: tauri::Runtime>(
         lost.as_str()
     );
     if let Some(handle) = handle {
-        if let Err(e) = handle.emit(
-            WRITE_FAILED_EVENT,
-            WriteFailedPayload {
-                kind: lost.as_str(),
-            },
-        ) {
-            log::warn!("write_failure: couldn't emit {WRITE_FAILED_EVENT}: {e}");
-        }
+        notice(handle, lost);
+    }
+}
+
+/// The webview's notice alone, for what is not a failed write (items.id=1090).
+/// The screen shows each kind once, however many times it arrives.
+pub fn notice<R: tauri::Runtime>(handle: &impl Emitter<R>, lost: Lost) {
+    if let Err(e) = handle.emit(
+        WRITE_FAILED_EVENT,
+        WriteFailedPayload {
+            kind: lost.as_str(),
+        },
+    ) {
+        log::warn!("write_failure: couldn't emit {WRITE_FAILED_EVENT}: {e}");
     }
 }
 
@@ -224,6 +244,10 @@ mod tests {
             Lost::PersonalFlag,
             Lost::OcrText,
             Lost::ExtractedText,
+            Lost::ImageText,
+            Lost::TextEncoding,
+            Lost::ImageWaiting,
+            Lost::PdfNoText,
         ];
         let names: std::collections::BTreeSet<&str> = kinds.iter().map(|k| k.as_str()).collect();
         assert_eq!(names.len(), kinds.len(), "no two kinds share a name");
@@ -243,13 +267,14 @@ mod tests {
         let read = |f: &str| std::fs::read_to_string(src.join(f)).unwrap();
         let exec = read("conductor/executor.rs");
         let ingest = read("commands/ingest.rs");
+        let image_text = read("image_text.rs");
         let messages = read("commands/messages.rs");
         let lifecycle = read("conductor/lifecycle.rs");
         for (name, text, kind) in [
             ("record_completed_reply", &exec, "Lost::ReplyStatus"),
             ("reply_gate2", &exec, "Lost::PersonalFlag"),
             ("keep_partial_reply", &exec, "Lost::Reply"),
-            ("store_ingested_document", &ingest, "Lost::OcrText"),
+            ("read", &image_text, "Lost::OcrText"),
             ("store_ingested_document", &ingest, "Lost::ExtractedText"),
             ("finalize_chat_reply", &messages, "Lost::History"),
             ("write_focus_run_record_logged", &lifecycle, "Lost::Run"),

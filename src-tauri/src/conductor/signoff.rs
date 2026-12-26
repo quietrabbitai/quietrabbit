@@ -5,6 +5,24 @@
 // A label is a whole line, spaces around it allowed, any letter case, that is either the
 // word User or Assistant, or one bracketed form that begins with one of them. A word in a
 // longer line or in a heading is left alone, and so is a line the user typed themselves.
+//
+// items.id=908: the same for a whole bracketed line that only says a name or a signature
+// is missing ("[No signature provided]"). Other placeholders stay.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+/// The inside of the brackets, lower case.
+static MISSING: LazyLock<Regex> = LazyLock::new(|| {
+    let what =
+        r"(?:(?:sender|your)(?:['’]s)? )?(?:name|signature)(?: (?:or|and) (?:name|signature))?";
+    let said = r"(?:provided|given|available|specified|supplied|included)";
+    Regex::new(&format!(
+        r"^\s*(?:no {what}(?: (?:was )?{said})?|{what} (?:(?:was |is )?not {said}|missing))\.?\s*$"
+    ))
+    .expect("signoff pattern")
+});
 
 pub const REPLACEMENT: &str = "[Your name]";
 
@@ -21,7 +39,9 @@ fn is_label(line: &str) -> bool {
         Some(inner) => {
             let inner = inner.trim_start();
             !inner.contains(['[', ']'])
-                && (inner.starts_with("user") || inner.starts_with("assistant"))
+                && (inner.starts_with("user")
+                    || inner.starts_with("assistant")
+                    || MISSING.is_match(inner))
         }
         None => line == "user" || line == "assistant",
     }
@@ -96,6 +116,42 @@ mod tests {
             "[User] and [Date]",
             "**[User]**",
             "",
+        ] {
+            assert_eq!(replace_label_lines(line, &[]), line);
+        }
+    }
+
+    #[test]
+    fn a_line_that_only_says_a_name_or_signature_is_missing_is_replaced() {
+        for line in [
+            "[No signature provided]",
+            "[No Signature]",
+            "[No name provided.]",
+            "[No sender name given]",
+            "[No name or signature provided]",
+            "[Signature not provided]",
+            "[Your name not provided]",
+            "[Name missing]",
+        ] {
+            assert_eq!(
+                replace_label_lines(&format!("Sincerely,\n{line}"), &[]),
+                "Sincerely,\n[Your name]",
+                "{line}"
+            );
+            let typed = vec![format!("Sign it\n{line}")];
+            assert_eq!(replace_label_lines(line, &typed), line);
+        }
+        // Other placeholders, and a line that says more.
+        for line in [
+            "[Signature]",
+            "[Name]",
+            "[No specific limits or constraints provided]",
+            "[No background information provided]",
+            "[No name of the shop provided]",
+            "[No signature required for this return]",
+            "[Return slip: no signature]",
+            "No signature provided",
+            "Sincerely, [No signature provided]",
         ] {
             assert_eq!(replace_label_lines(line, &[]), line);
         }

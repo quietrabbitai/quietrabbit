@@ -114,6 +114,10 @@ pub struct OutputInfo {
     /// (decisions.id=421/826), cleared on return. Library's "Exported:
     /// [date][time]" label (items.id=557) is sourced from this field.
     pub exported_at: Option<String>,
+    /// items.id=1090: why an imported document has no searchable text
+    /// (output_store::TEXT_STATE_*). Read for get_output only; null on the
+    /// list commands.
+    pub text_state: Option<String>,
 }
 
 /// Fills `request_snippet`. A messages file that cannot be read leaves the names
@@ -155,6 +159,7 @@ fn to_output_info(record: output_store::OutputRecord) -> OutputInfo {
         document_relationship: record.document_relationship,
         parent_output_id: record.parent_output_id,
         superseded_by: record.superseded_by,
+        text_state: None,
         home_focus_id,
         request_snippet: None,
         exported_at: record.exported_at,
@@ -295,8 +300,21 @@ pub async fn get_output(
         return Err("not_found".to_string());
     }
 
-    let info = vec![to_output_info(record)];
-    with_requests(&user_id, &persona_id, &key_hex_str, info)
+    // Asked of the stored text, so a PDF imported before there was a mark
+    // says it too.
+    let pdf_no_text = record.original_filename.as_deref().is_some_and(|name| {
+        crate::commands::ingest::is_pdf_without_text(name, record.content.as_deref())
+    });
+    let mut info = to_output_info(record);
+    // Only an explanation beside an empty document: a failed lookup leaves it out.
+    if pdf_no_text {
+        info.text_state = Some(output_store::TEXT_STATE_PDF_NO_TEXT.to_owned());
+    } else if info.content.is_none() {
+        info.text_state = output_store::text_state(&user_id, &persona_id, &key_hex_str, &output_id)
+            .await
+            .unwrap_or(None);
+    }
+    with_requests(&user_id, &persona_id, &key_hex_str, vec![info])
         .await
         .pop()
         .ok_or_else(|| "not_found".to_string())
@@ -867,6 +885,98 @@ mod tests {
         )
         .await
         .expect("save_ingested_output must succeed in test setup")
+    }
+
+    /// items.id=1090: View gets why an import has no text, and outputs_023
+    /// marks an image imported before there was any mark.
+    #[tokio::test]
+    async fn view_says_why_an_import_has_no_text_and_old_images_are_marked() {
+        use crate::persistence::migrations::parse_statements;
+        let _env = setup().await;
+        let mut conn = output_store::open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (slug, name, content) in [
+            ("one", "scan.PNG", None),
+            ("two", "read.jpg", Some("already read")),
+            ("three", "note.txt", None),
+        ] {
+            let id = seed_ingested_output_for_focus_slug(&_env.pool, slug, "open").await;
+            sqlx::query("UPDATE outputs SET original_filename = ?, content = ? WHERE id = ?")
+                .bind(name)
+                .bind(content)
+                .bind(&id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        for stmt in parse_statements(include_str!("../../schema/outputs_023.sql")) {
+            sqlx::query(&stmt).execute(&mut conn).await.unwrap();
+        }
+
+        let app = mock_app_with_registry(_env.pool.clone());
+        populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY).await;
+        let mut states = Vec::new();
+        for id in &ids {
+            let info = get_output(
+                id.clone(),
+                PERSONA_ID.to_owned(),
+                app.state::<KeyRegistry>(),
+                app.state::<sqlx::SqlitePool>(),
+            )
+            .await
+            .unwrap();
+            states.push(info.text_state);
+        }
+        let waiting = Some(output_store::TEXT_STATE_IMAGE_PENDING.to_owned());
+        assert_eq!(states, [waiting, None, None]);
+        let pending = output_store::pending_images(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, ids[0]);
+    }
+
+    /// items.id=1090: a PDF imported before the mark existed says it too, from
+    /// the text already stored.
+    #[tokio::test]
+    async fn an_earlier_pdf_with_no_text_says_so_in_view() {
+        let _env = setup().await;
+        let mut conn = output_store::open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        let app = mock_app_with_registry(_env.pool.clone());
+        populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY).await;
+        let mut states = Vec::new();
+        for (slug, name, content) in [
+            ("one", "scan.PDF", Some("")),
+            ("two", "numbered.pdf", Some("\n\n123")),
+            ("three", "letter.pdf", Some("Dear you")),
+            ("four", "broken.pdf", None),
+            ("five", "blank.txt", Some("")),
+        ] {
+            let id = seed_ingested_output_for_focus_slug(&_env.pool, slug, "open").await;
+            sqlx::query("UPDATE outputs SET original_filename = ?, content = ? WHERE id = ?")
+                .bind(name)
+                .bind(content)
+                .bind(&id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let info = get_output(
+                id,
+                PERSONA_ID.to_owned(),
+                app.state::<KeyRegistry>(),
+                app.state::<sqlx::SqlitePool>(),
+            )
+            .await
+            .unwrap();
+            states.push(info.text_state);
+        }
+        let none = Some(output_store::TEXT_STATE_PDF_NO_TEXT.to_owned());
+        assert_eq!(states, [none.clone(), none, None, None, None]);
     }
 
     /// items.id=1079: a document filed under the old Quick Ask id takes its

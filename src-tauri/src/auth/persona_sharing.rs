@@ -807,6 +807,19 @@ pub async fn accept_persona_share(
         }
         return Err(e);
     }
+    // items.id=1083: the second copy of the name used here.
+    if let Ok(Some(entry)) = persona_registry_store::get_conn(&mut keys_conn, &persona_id).await {
+        if crate::persistence::persona_label_store::copy(
+            recipient_user_id,
+            recipient_personal_key_hex,
+            &entry,
+        )
+        .await
+        .is_err()
+        {
+            log::warn!("accept_persona_share: the copy of the name was not written");
+        }
+    }
     // The share is accepted: a failure here is not the accept's. The pull
     // marks it again.
     if let Err(e) =

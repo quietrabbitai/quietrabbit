@@ -116,6 +116,11 @@ and store sweeps" below.
     plan_reentry and before any change; after a re-entry it carries its new checkpoint as its basis. The
     scheduled sweep skips a lost claim before finalize_chat_reply. A scan pins the two callers outside
     lifecycle.rs.
+  - reenter_step (items.id=1056) runs its claim, discards, MAX(attempt)+1, insert and trim in ONE BEGIN
+    IMMEDIATE transaction; the track and marks change only after the commit, and the record write and
+    checkpoint follow it (their own connections). The trim keeps the newest 10 discarded
+    focus_run_steps attempts of each discarded step (output_store::DISCARDED_STEP_ATTEMPTS_KEPT, Jason
+    2026-12-19). It never deletes a live row or a step's highest attempt, so numbers never repeat.
   - write_checkpoint_for returns the new snapshot id.
   - Checked with the claim: the step review's needs_resume auto-resume (at most 2, stepReview.ts; a repeat
     loses and takes resume_failed), Try again (ChatPane), lateReplyRecovery (reads status only).

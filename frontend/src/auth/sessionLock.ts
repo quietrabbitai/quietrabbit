@@ -92,7 +92,9 @@ export function noticeAfterLock(
  *  `recovery_phrase_set` is this file's own; the backend does not send it. */
 export function shownLockReason(reason: string, state: BootState, phrase: PhraseState): string {
   if (reason !== 'recovery_phrase_changed') return reason
-  const hadNone = state === 'phraseGate' || (state === 'loggedIn' && phrase === 'none')
+  // Lost with a damaged file counts too: "is set" is true either way.
+  const hadNone =
+    state === 'phraseGate' || (state === 'loggedIn' && (phrase === 'none' || phrase === 'lost'))
   return hadNone ? 'recovery_phrase_set' : reason
 }
 

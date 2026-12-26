@@ -10511,6 +10511,7 @@ mod tests {
             review_tier: ReviewTier::High,
             fact_key: None,
             allowed: Default::default(),
+            same_as: None,
         };
         let cases = [
             (

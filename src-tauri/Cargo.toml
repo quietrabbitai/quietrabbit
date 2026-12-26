@@ -63,6 +63,8 @@ sha2 = "0.10"
 # of other crates in the tree; declared directly here rather than relying
 # on that transitive path, same reasoning as getrandom above.
 regex = "1"
+# items.id=1087: every other place a high-risk detail stands, in one pass.
+aho-corasick = "1"
 
 # Hardware-capability detection (items.id=435) -- RAM/CPU probing for
 # hardware_probe.rs, matched against providers.hardware_requirement.
@@ -161,7 +163,7 @@ getrandom = "0.4"
 # 5, Section 8.5 -- Option B, mnemonic IS the master key). Default features
 # (alloc, std, unicode-normalization) are sufficient: English is the built-in
 # wordlist, not a feature-gated language.
-bip39 = "2.2.2"
+bip39 = { version = "2.2.2", features = ["zeroize"] }
 
 # Account-creation asymmetric keypair (items.id=289, decisions.id=677).
 # X25519 key agreement + HKDF-SHA256 + ChaCha20-Poly1305, bare primitives --
@@ -415,6 +417,10 @@ rustix = { version = "1.1.6", features = ["fs"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
+# Reads this crate's own source in tests/secret_names.rs (items.id=1091); this
+# version is already in the tree through the derive macros.
+syn = { version = "2", features = ["full"] }
+quote = "1"
 # Hostile-fixture generation in tests/doc_parse_child.rs (items.id=837); already
 # in the tree via lopdf and docx-rust.
 flate2 = "1"

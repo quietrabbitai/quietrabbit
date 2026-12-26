@@ -28,8 +28,9 @@
 pub const CURATED_LOCAL_MODEL_TAGS: &[&str] = &["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b"];
 
 /// The vision-OCR model ingestion runs (commands/ingest.rs). Not a curated
-/// chat model: it is never routed to and never offered for install, but it is
-/// pinned below like the curated ones (items.id=1035 rider, Efficiency 15).
+/// chat model: no providers row, never routed to, never offered as one. It can
+/// be installed on its own (items.id=1090) and is pinned below like the curated
+/// ones (items.id=1035 rider, Efficiency 15).
 pub const OCR_MODEL_TAG: &str = "seriouswebby/paddleocr-vl-1.6:latest";
 
 /// The model search by meaning runs (items.id=1098), an optional download. It
@@ -81,12 +82,24 @@ pub fn pinned_digest(tag: &str) -> Option<&'static str> {
         .map(|(_, d)| *d)
 }
 
+/// Whether the app has a pin under `tag` in any spelling. Such a name is the
+/// app's own: an account's pin is never read for it (providers::pin_set).
+pub fn is_compiled_name(tag: &str) -> bool {
+    PINNED_MODEL_DIGESTS
+        .iter()
+        .any(|(t, _)| t.eq_ignore_ascii_case(tag))
+}
+
 /// Whether the digest Ollama reports for an installed model is the pinned
 /// one. Ollama writes it as bare hex; a `sha256:` prefix is accepted too.
 /// Exact comparison otherwise (no case folding).
 pub fn digest_matches_pin(tag: &str, reported: &str) -> bool {
-    let reported = reported.strip_prefix("sha256:").unwrap_or(reported);
-    pinned_digest(tag) == Some(reported)
+    pinned_digest(tag).is_some_and(|pin| digest_is(pin, reported))
+}
+
+/// The same comparison against a pin already in hand.
+pub fn digest_is(pin: &str, reported: &str) -> bool {
+    reported.strip_prefix("sha256:").unwrap_or(reported) == pin
 }
 
 /// Whether `tag` is exactly one of [`CURATED_LOCAL_MODEL_TAGS`].

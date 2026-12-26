@@ -57,12 +57,15 @@ one-document raise are built, audited and read, but can send nothing out until 9
   compares its typed facts (dates, times, amounts, numbers, phone numbers, addresses, codes, names)
   with what the user gave: all their messages in the chat, the notes when they were shown (never in
   quick), chosen Library sources, and values they kept or typed. A reply of the assistant never
-  counts. Not sure means silent: unclear dates (3/4), one capitalised word opening a sentence or
+  counts. The user's "once", "twice", "thrice" support only a count of times ("two separate
+  occasions"), and "Neighbours" or "Person Reading" after a greeting is no name. Not sure means
+  silent: unclear dates (3/4), one capitalised word opening a sentence or
   line. fact_check_chat.rs writes ONE message (messages_011: kind fact_check, check_json), never a
   model; no model reads it (messages::window drops it). fact_check_answer.rs and fact_check_apply.rs
   carry out answers: code swaps a value; the draft's local model rewords only the sentence a value
   is taken out of and the rewording is used only if accept_rewrite passes, else the sentence is
-  deleted; a changed draft is a new output that supersedes the old one and a new chat message, and is
+  deleted (it is judged against the sentence with the removed values CUT OUT, and no piece of a
+  removed value may be left: a day without its month, an hour, one word of a name); a changed draft is a new output that supersedes the old one and a new chat message, and is
   checked again. A failed answer takes back what it wrote (draft_check_partly when it cannot);
   once the new version is on screen later failures are only logged. More than five details: one offer to write it again (the working draft is cleared).
   Commands: commands/draft_check.rs. No draft or message text is logged. MEASURE:
@@ -159,6 +162,15 @@ one-document raise are built, audited and read, but can send nothing out until 9
   point; neither: `invalid`, the retry row). brief_state's fallback row is brief_ask_both, which is
   why MAX_GUARD_CLAUSES is 5. Its need is task_type structured_output with its own cells
   (llama3.2:3b below_basic, llama3.1:8b standard, qwen2.5:7b none).
+- WHO A COVER LETTER IS FOR (items.id=908, conductor/cover_employer.rs): for cover_letter only,
+  brief_put replaces the model's recipient before judging it (the 8B left it blank in 13 of 18
+  requests that named the employer). Code takes the one place a wording makes the place applied to
+  ("a job with X", "apply to X", "X are hiring"; a clause about the past, study or the present job is
+  skipped, two names are none), else the model's recipient when the user's words bear it out, else
+  none. The question is asked once per chat (the BriefQuestions record reads "2 r" when one asked
+  it). MEASURED 2026-12-26 (44 invented requests): asked when named 2 of 29 (23 before), asked when
+  not named 15 of 15, wrong recipient 0. CANNOT: a name in lower case, "night porter, Grand Marine
+  Hotel", a job-title-like employer ("The Driver Company"); all ask.
 - THE RESTATED BRIEF (items.id=906): brief_reply is a store row, brief_show: no model call. It
   records the stored content_brief between phrases.brief.shown_lead and shown_close as the pass's
   reply, so the user is shown what was stored. It reads only (not consent-gated) and fails the pass
@@ -185,7 +197,8 @@ one-document raise are built, audited and read, but can send nothing out until 9
   brief_show reply, the draft and voice rows and the fixed reply rows are sent.
 - THE SIGN-OFF, IN CODE (items.id=906, conductor/signoff.rs): a whole line of a model reply that
   is only User or Assistant, or one bracketed form beginning with one of them, becomes
-  "[Your name]" (any case, spaces around it kept). Applied in execute_once before the reply is
+  "[Your name]" (any case, spaces around it kept), and so (items.id=908) is a bracketed line that
+  only says a name or signature is missing ("[No signature provided]"). Applied in execute_once before the reply is
   recorded, for cb-12, cb-13 and cb-14 rows only, so the draft check, a fallback to the unvoiced
   draft, the stored working draft, the saved message and the shown text are all the same. A line
   that is one of the lines of the user's messages in the window (trimmed, any case) stays. Not a

@@ -195,6 +195,15 @@ const NOT_NAMES: &[&str] = &[
     "all",
 ];
 
+/// What a greeting calls someone who has no name ("Dear Person Reading This").
+const GREETED: &[&str] = &[
+    "neighbours",
+    "neighbors",
+    "person reading",
+    "person reading this",
+];
+const GREETINGS: &[&str] = &["dear ", "hi ", "hello ", "to "];
+
 /// Words that do not name a street ("2 days on the way").
 const NOT_STREET: &[&str] = &[
     "a", "an", "the", "of", "on", "in", "to", "by", "my", "for", "and", "or", "at", "is", "it",
@@ -327,6 +336,8 @@ struct Patterns {
     placeholder: Regex,
     list_marker: Regex,
     capitals: Regex,
+    frequency: Regex,
+    occasions: Regex,
 }
 
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
@@ -368,6 +379,11 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         placeholder: re(r"\[[^\]\n]*\]|\{[^}\n]*\}|<[^>\n]*>"),
         list_marker: re(r"(?m)^[ \t]*\d{1,2}[.)][ \t]"),
         capitals: re(r"\b\p{Lu}[\p{L}'’\-]*(?:[ \t]+(?:(?:of|and|the)[ \t]+)?\p{Lu}[\p{L}'’\-]*)*"),
+        frequency: re(r"(?i)\b(once|twice|thrice)\b"),
+        // What follows a number that says how often something happened.
+        occasions: re(
+            r"(?i)^[\s-]+(?:(?:separate|different)\s+(?:occasions?|instances?|times|days?|nights?|weeks?)|occasions?|instances?)\b",
+        ),
     }
 });
 
@@ -653,6 +669,15 @@ fn names(draft: &str, s: &Scan<'_>, known: &HashSet<String>) -> Vec<Fact> {
             if opens && words.len() == 1 && line.trim() != first.1 {
                 continue;
             }
+            let greeting = head.trim_end();
+            let called = words
+                .iter()
+                .map(|(_, w)| w.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if GREETINGS.iter().any(|g| greeting.starts_with(g)) && GREETED.contains(&&*called) {
+                continue;
+            }
             let span = at + first.0..at + last.0 + last.1.len();
             let mut end = span.end;
             for possessive in ["'s", "’s"] {
@@ -704,6 +729,18 @@ fn supports(said: &Value, have: &Value) -> bool {
         (Value::Text(a), Value::Text(b)) => a == b || a.contains(b) || b.contains(a),
         _ => false,
     }
+}
+
+/// How often, for each "once", "twice" or "thrice" of a text, in hundredths.
+fn frequencies(text: &str) -> impl Iterator<Item = i64> + '_ {
+    PATTERNS
+        .frequency
+        .find_iter(text)
+        .map(|m| match m.as_str().to_ascii_lowercase().as_str() {
+            "once" => 100,
+            "twice" => 200,
+            _ => 300,
+        })
 }
 
 fn distance(a: &str, b: &str) -> usize {
@@ -770,6 +807,7 @@ fn replaced<'a>(said: &Fact, have: &[(Fact, &'a str)], stated: &[Fact]) -> Optio
 pub fn check(draft: &str, allowed: &[&str]) -> Vec<Finding> {
     let have = user_facts(allowed);
     let known: HashSet<String> = allowed.iter().flat_map(|t| words_of(t)).collect();
+    let often: HashSet<i64> = allowed.iter().flat_map(|t| frequencies(t)).collect();
     let s = scan(draft);
     let found_names = names(draft, &s, &known);
     let mut said: Vec<Fact> = s.out.clone();
@@ -777,8 +815,18 @@ pub fn check(draft: &str, allowed: &[&str]) -> Vec<Finding> {
     said.sort_by_key(|f| f.span.start);
     let mut out: Vec<Finding> = Vec::new();
     for f in &said {
-        let supported = !matches!(f.value, Value::Name(_))
-            && have.iter().any(|(h, _)| supports(&f.value, &h.value));
+        // The user's "twice" is the draft's "two times" or "two separate days",
+        // and no other two.
+        let how_often = match f.value {
+            Value::Count(n, "time") => often.contains(&n),
+            Value::Number(n) => {
+                often.contains(&n) && PATTERNS.occasions.is_match(&draft[f.span.end..])
+            }
+            _ => false,
+        };
+        let supported = how_often
+            || !matches!(f.value, Value::Name(_))
+                && have.iter().any(|(h, _)| supports(&f.value, &h.value));
         if supported {
             continue;
         }
@@ -802,6 +850,7 @@ pub fn check(draft: &str, allowed: &[&str]) -> Vec<Finding> {
 /// out: too often said another way.
 pub fn missing(draft: &str, given: &[&str]) -> Vec<String> {
     let stated = scan(draft).out;
+    let often: HashSet<i64> = frequencies(draft).collect();
     let mut out: Vec<String> = Vec::new();
     for text in given {
         let mut facts = scan(text).out;
@@ -818,15 +867,151 @@ pub fn missing(draft: &str, given: &[&str]) -> Vec<String> {
                     | FactKind::Code
             );
             // Either way round: the draft's "14" supports the user's "14 days".
-            let there = stated
-                .iter()
-                .any(|d| supports(&d.value, &f.value) || supports(&f.value, &d.value));
+            let said_in_a_word = matches!(f.value, Value::Count(n, "time") if often.contains(&n));
+            let there = said_in_a_word
+                || stated
+                    .iter()
+                    .any(|d| supports(&d.value, &f.value) || supports(&f.value, &d.value));
             let words = text[f.span.clone()].to_owned();
             if wanted && !there && !out.contains(&words) {
                 out.push(words);
             }
         }
     }
+    out
+}
+
+const ORDINALS: [&str; 20] = [
+    "",
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+    "tenth",
+    "eleventh",
+    "twelfth",
+    "thirteenth",
+    "fourteenth",
+    "fifteenth",
+    "sixteenth",
+    "seventeenth",
+    "eighteenth",
+    "nineteenth",
+];
+
+/// The pieces of a text for comparing one piece of a value at a time: words lower
+/// case, letters and digits apart, numbers in digits however they were written,
+/// months and weekdays as one token each.
+pub(crate) fn tokens(text: &str) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let digit = c.is_ascii_digit();
+        // "1,200" is one number.
+        if c == ','
+            && word.ends_with(|c: char| c.is_ascii_digit())
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+        {
+            continue;
+        }
+        let same = word
+            .chars()
+            .last()
+            .is_some_and(|l| l.is_ascii_digit() == digit);
+        if (!c.is_alphanumeric() || !same) && !word.is_empty() {
+            raw.push(std::mem::take(&mut word));
+        }
+        if c.is_alphanumeric() {
+            word.push(c);
+        }
+    }
+    raw.push(word);
+
+    let mut out: Vec<String> = Vec::new();
+    for w in raw.iter().filter(|w| !w.is_empty()) {
+        let low = w.to_lowercase();
+        let spelled =
+            ONES.iter()
+                .position(|o| *o == low)
+                .or_else(|| ORDINALS.iter().position(|o| *o == low))
+                .or_else(|| {
+                    TENS.iter().position(|t| *t == low).map(|i| i * 10 + 20).or(
+                        match low.as_str() {
+                            "twentieth" => Some(20),
+                            "thirtieth" => Some(30),
+                            _ => None,
+                        },
+                    )
+                });
+        let token = if let Some(n) = spelled {
+            n.to_string()
+        } else if low.bytes().all(|b| b.is_ascii_digit()) {
+            match low.trim_start_matches('0') {
+                "" => "0".to_owned(),
+                n => n.to_owned(),
+            }
+        } else if let Some(i) = WEEKDAYS
+            .iter()
+            .position(|d| low.trim_end_matches('s') == *d)
+        {
+            format!("day:{i}")
+        // "you may" is not the month.
+        } else if w == "May"
+            || MONTHS
+                .iter()
+                .any(|m| low != "may" && (low == *m || low == m[..3] || low == "sept"))
+        {
+            format!("month:{}", month_number(&low))
+        } else if low == "noon" || low == "midday" || low == "midnight" {
+            "12".to_owned()
+        } else {
+            low
+        };
+        out.push(token);
+    }
+    out
+}
+
+/// The pieces of a value that say something of it on their own: none of them may
+/// be left when the value is taken out.
+pub(crate) fn parts(said: &str) -> Vec<String> {
+    const PLAIN: &[&str] = &[
+        "0", "st", "nd", "rd", "th", "am", "pm", "a", "p", "m", "o", "clock", "an", "the", "of",
+        "and", "at", "on", "in", "to", "mr", "mrs", "ms", "mx", "dr", "prof", "pound", "pounds",
+        "euro", "euros", "dollar", "dollars", "gbp", "eur", "usd", "street", "road", "avenue",
+        "ave", "lane", "drive", "close", "way", "court", "place", "crescent",
+    ];
+    let mut out: Vec<String> = tokens(said)
+        .into_iter()
+        .filter(|t| !PLAIN.contains(&t.as_str()) && unit(t).is_empty() && !filler(t))
+        .collect();
+    // What the words do not spell: the month of 15/04, the 3 of 15:00.
+    for fact in scan(said).out {
+        match fact.value {
+            Value::Date(days) => {
+                for (day, month, _) in days {
+                    out.push(day.to_string());
+                    out.push(format!("month:{month}"));
+                }
+            }
+            Value::Time(readings) => {
+                for minutes in readings {
+                    let hour = minutes / 60;
+                    out.push(hour.to_string());
+                    out.push(((hour + 11) % 12 + 1).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 

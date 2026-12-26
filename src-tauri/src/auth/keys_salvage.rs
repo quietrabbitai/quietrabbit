@@ -38,6 +38,8 @@ enum Carry {
     Set(&'static [(&'static str, &'static str)]),
 }
 
+const CONFIRMATION_TABLE: &str = "recovery_confirmations";
+
 /// In an order that keeps foreign keys satisfied.
 const TABLES: &[(&str, Carry)] = &[
     ("integration_keys", Carry::All),
@@ -77,7 +79,7 @@ const TABLES: &[(&str, Carry)] = &[
     ("export_events", Carry::All),
     ("export_event_personas", Carry::All),
     ("persona_import_aliases", Carry::All),
-    ("recovery_confirmations", Carry::All),
+    (CONFIRMATION_TABLE, Carry::All),
     ("user_local_models", Carry::All),
     ("model_speed", Carry::Nothing),
     // The sharing identity and the share keys cross together or not at all
@@ -140,8 +142,47 @@ pub fn add_notice(user_dir: &Path, codes: &[&str]) -> std::io::Result<()> {
     std::fs::write(user_dir.join(NOTICE_FILE), all.join("\n"))
 }
 
+/// After the names were restored from their copies (items.id=1083): a waiting
+/// notice says some Persona names are lost only if `lost`. One that is already
+/// dismissed is not brought back.
+pub fn settle_names_notice(user_dir: &Path, lost: bool) -> std::io::Result<()> {
+    let mut codes = read_notice(user_dir);
+    let concerned = codes
+        .iter()
+        .any(|c| c == "names" || c == "settings_unreadable");
+    if !concerned {
+        return Ok(());
+    }
+    codes.retain(|c| c != "names");
+    if lost {
+        codes.push("names".to_owned());
+    }
+    if codes.is_empty() {
+        return dismiss_notice(user_dir);
+    }
+    std::fs::write(user_dir.join(NOTICE_FILE), codes.join("\n"))
+}
+
 pub fn dismiss_notice(user_dir: &Path) -> std::io::Result<()> {
     io::remove_if_exists(&user_dir.join(NOTICE_FILE)).map(drop)
+}
+
+/// In the account folder while the record of a confirmed recovery phrase is one
+/// a damaged file took with it. Unlike the notice, dismissing does not end it.
+const CONFIRMATION_LOST: &str = "recovery_confirmation.lost";
+
+pub fn confirmation_was_lost(user_id: &str) -> bool {
+    crate::persistence::path_segment::user_dir(user_id)
+        .is_ok_and(|dir| dir.join(CONFIRMATION_LOST).is_file())
+}
+
+/// A phrase has been confirmed again.
+pub fn forget_confirmation_lost(user_id: &str) {
+    if let Ok(dir) = crate::persistence::path_segment::user_dir(user_id) {
+        if let Err(e) = io::remove_if_exists(&dir.join(CONFIRMATION_LOST)) {
+            log::warn!("keys_salvage: couldn't remove the lost-confirmation mark: {e}");
+        }
+    }
 }
 
 impl Salvage {
@@ -275,6 +316,9 @@ pub async fn replace(
     }
     if let Some(dir) = path.parent() {
         add_notice(dir, &salvage.notice_codes())?;
+        if salvage.unreadable || salvage.incomplete.contains(CONFIRMATION_TABLE) {
+            std::fs::write(dir.join(CONFIRMATION_LOST), b"")?;
+        }
     }
     // One file, with nothing beside it, so that renaming it moves all of it.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")

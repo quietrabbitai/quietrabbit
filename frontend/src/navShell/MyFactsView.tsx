@@ -19,6 +19,7 @@
 //
 // CHAT-BRAND REVIEW: all copy under navShell.facts.* is placeholder wording.
 
+import { isDamagedFileText } from '../lib/commandError'
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -73,6 +74,8 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
   const tt = t as unknown as T
   const [data, setData] = useState<Loaded | null>(null)
   const [failed, setFailed] = useState(false)
+  // items.id=1083: the banner names the damaged file, so this adds no alert.
+  const [damaged, setDamaged] = useState(false)
   const [query, setQuery] = useState('')
   const [found, setFound] = useState<{ key: string; tree: FactsTree } | null>(null)
   const [openFact, setOpenFact] = useState<string | null>(null)
@@ -121,6 +124,9 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
           if (removed.data.count === 0) setShowRemoved(false)
         } else {
           setFailed(true)
+          const why = tree.status === 'error' ? tree.error : null
+          const whyRemoved = removed.status === 'error' ? removed.error : null
+          setDamaged(isDamagedFileText(why) || isDamagedFileText(whyRemoved))
         }
       })
       .catch(() => {
@@ -217,6 +223,16 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
     buttons[at + (e.key === 'ArrowDown' ? 1 : -1)]?.focus()
   }
 
+  if (failed && damaged) {
+    return (
+      <div className="my-facts">
+        <p className="my-facts__muted">{t('screenErrors.hiddenWhileDamaged')}</p>
+        <button type="button" className="my-facts__button" onClick={retry}>
+          {t('navShell.facts.retry')}
+        </button>
+      </div>
+    )
+  }
   if (failed) {
     return (
       <div className="my-facts">

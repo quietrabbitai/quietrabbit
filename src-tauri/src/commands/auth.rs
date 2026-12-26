@@ -84,6 +84,9 @@ pub struct RecoveryPhraseStatus {
     /// The first phrase of a just-created account is still in memory, so it
     /// can be shown. False and unconfirmed: a new phrase has to be made.
     pub first_phrase_available: bool,
+    /// Unconfirmed because a damaged settings file lost the record, not
+    /// because the person never confirmed (items.id=1083).
+    pub confirmation_lost: bool,
 }
 
 /// `confirm_first_recovery_phrase`: the words were not the ones asked for. It
@@ -1113,6 +1116,9 @@ async fn install_session(
     // items.id=629: from here every store open for this account compares
     // the epoch it unlocked under against the stored one (auth::epoch_guard).
     epoch_guard::set_resident(user_id, key_epoch);
+    // items.id=1061: the pins of the models this account added, held until the
+    // key leaves. A failed read leaves only the built-in models.
+    crate::providers::pin_set::load_user_pins(key_registry, user_id, &key_hex(&data_key)).await;
 
     // items.id=303 (decisions.id=722): persona-share sync's "app-start" pull
     // trigger -- the moment this account's sharing private key becomes
@@ -1125,6 +1131,14 @@ async fn install_session(
     let install_started = std::time::Instant::now();
     let phase_started = std::time::Instant::now();
     let personal_key_hex_for_sync = key_hex(&data_key);
+    // items.id=1083: before anything lists a Persona.
+    crate::persistence::persona_label_store::reconcile(pool, user_id, &personal_key_hex_for_sync)
+        .await;
+    log::info!(
+        "finish_login: Persona names took {} ms for user={user_id}",
+        phase_started.elapsed().as_millis()
+    );
+    let phase_started = std::time::Instant::now();
     // items.id=1038: the other accounts on this computer read this account's
     // identity and current sharing key from shared.db.
     if let Err(e) = crate::auth::persona_identity::publish(
@@ -1675,6 +1689,7 @@ pub async fn get_recovery_key_display(
         .await
         .ok_or_else(|| RECOVERY_NO_PENDING_PHRASE.to_owned())?;
 
+    // A plain String for the window; NewRecoveryPhrase wipes it on drop.
     Ok(NewRecoveryPhrase {
         mnemonic: mnemonic.map_err(|e| e.to_string())?.to_string(),
         confirm_positions,
@@ -1729,6 +1744,7 @@ pub async fn get_recovery_phrase_status(
     Ok(RecoveryPhraseStatus {
         confirmed,
         first_phrase_available,
+        confirmation_lost: !confirmed && crate::auth::keys_salvage::confirmation_was_lost(&user_id),
     })
 }
 
@@ -1802,6 +1818,10 @@ pub async fn get_session(
 #[cfg(test)]
 #[path = "auth_damaged_file_tests.rs"]
 mod damaged_file_tests;
+
+#[cfg(test)]
+#[path = "persona_label_tests.rs"]
+mod persona_label_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2710,6 +2730,124 @@ mod tests {
             app.state::<sqlx::SqlitePool>(),
         )
         .await
+    }
+
+    // ---- items.id=1061: the pins of the models an account added ----
+
+    const ADDED_PIN: &str = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+
+    /// Records an added model for the signed-in account, as Add model will.
+    async fn record_added_model(app: &tauri::App<tauri::test::MockRuntime>, name: &str) {
+        use crate::persistence::user_local_model_store::{self, NewUserModel};
+        let (user_id, hex) = app
+            .state::<KeyRegistry>()
+            .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
+            .await
+            .unwrap();
+        let mut conn =
+            crate::persistence::integration_keys_store::open_integration_keys_db(&user_id, &hex)
+                .await
+                .unwrap();
+        let model = NewUserModel {
+            name: crate::providers::library_model_name::LibraryModelName::parse(name).unwrap(),
+            pin: ADDED_PIN.to_owned(),
+            size_bytes: 1,
+            licence_sha256: None,
+            context_length: None,
+            think_enabled: false,
+        };
+        user_local_model_store::put_after_verified_pull_conn(&mut conn, &model, chrono::Utc::now())
+            .await
+            .unwrap();
+    }
+
+    /// The pins are read at sign-in and gone at a lock, a sign-out, and when
+    /// another account signs in. Nothing about them reaches shared.db.
+    #[tokio::test]
+    async fn an_accounts_added_pins_are_held_only_while_its_key_is_in() {
+        use crate::providers::pin_set::{pin_for, Pin};
+        let env = setup().await;
+        let app = mock_app_with_registry(env.pool.clone());
+        let held = Some(Pin::User(ADDED_PIN.to_owned()));
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        record_added_model(&app, "mistral:7b").await;
+        assert_eq!(pin_for("mistral:7b"), None, "read at sign-in, not later");
+
+        app.state::<KeyRegistry>().clear().await;
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        assert_eq!(pin_for("mistral:7b"), held, "after a sign-in");
+
+        app.state::<KeyRegistry>().clear().await;
+        assert_eq!(pin_for("mistral:7b"), None, "after a lock");
+
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        logout_core(
+            app.state::<KeyRegistry>(),
+            app.state::<GroupKeyRegistry>(),
+            app.state::<sqlx::SqlitePool>(),
+            app.state::<crate::provider_credentials::session::ConnectSessions>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pin_for("mistral:7b"), None, "after a sign-out");
+
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        assert_eq!(pin_for("mistral:7b"), held);
+        // A second account's sign-in, from the point its password is accepted.
+        let bob = uuid::Uuid::new_v4().to_string();
+        user_store::create_user(
+            &env.pool,
+            &bob,
+            "Bob",
+            "user",
+            false,
+            &[0u8; 16],
+            kdf::DEFAULT_ARGON2_MEMORY_KIB,
+            kdf::DEFAULT_ARGON2_ITERATIONS,
+            kdf::DEFAULT_ARGON2_PARALLELISM,
+            &[0u8; 32],
+        )
+        .await
+        .unwrap();
+        std::fs::create_dir_all(crate::persistence::path_segment::user_dir(&bob).unwrap()).unwrap();
+        install_session(
+            &bob,
+            [5; kdf::MASTER_KEY_LEN],
+            1,
+            "2026-12-26T00:00:00Z",
+            &app.state::<KeyRegistry>(),
+            &app.state::<GroupKeyRegistry>(),
+            &env.pool,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pin_for("mistral:7b"), None, "for a second account");
+        app.state::<KeyRegistry>().clear().await;
+
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM providers WHERE local_model_tag = ?")
+                .bind("mistral:7b")
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// A read that fails leaves the compiled pins and nothing else.
+    #[tokio::test]
+    async fn a_failed_read_of_the_added_pins_leaves_the_compiled_ones() {
+        use crate::providers::pin_set::{load_user_pins, pin_for, Pin};
+        let env = setup().await;
+        let app = mock_app_with_registry(env.pool.clone());
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        record_added_model(&app, "mistral:7b").await;
+        let registry = app.state::<KeyRegistry>();
+        let user_id = registry.with_key(|k| k.user_id.clone()).await.unwrap();
+
+        load_user_pins(&registry, &user_id, &"0".repeat(64)).await;
+        assert_eq!(pin_for("mistral:7b"), None);
+        assert!(matches!(pin_for("llama3.2:3b"), Some(Pin::Compiled(_))));
+        registry.clear().await;
     }
 
     // ---- items.id=637: create_account, and login never creates one ----
