@@ -756,12 +756,23 @@ fn a_megabyte_of_hostile_text_is_read_quickly() {
         ("pins with no space", fill("pin=")),
         ("keys with no space", fill("sk-")),
         ("one long value", format!("password: {}", fill("a"))),
+        (
+            "key blocks with no end",
+            fill("-----BEGIN PRIVATE KEY----- "),
+        ),
+        ("key names in one word", fill("api_key=abcdefgh1234:")),
+        ("values around", fill("12345.")),
     ];
     for (name, text) in cases {
         let start = std::time::Instant::now();
         let found = check_document(&text);
         let took = start.elapsed();
         println!("{name}: {} bytes in {took:?}, {found:?}", text.len());
+        assert!(took.as_secs() < 30, "{name}: {took:?}");
+        let start = std::time::Instant::now();
+        let hits = locate(&text);
+        let took = start.elapsed();
+        println!("{name}: {} positions in {took:?}", hits.len());
         assert!(took.as_secs() < 30, "{name}: {took:?}");
     }
 }
@@ -788,4 +799,120 @@ fn a_saved_fact_is_held_by_its_content_or_its_mark() {
         assert_eq!(h.kind, Some(Kind::RecoveryPhrase));
         assert!(!h.releasable);
     }
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1087 part one: the positions, for the reviews of outgoing text
+// ---------------------------------------------------------------------------
+
+/// `text` with every hit taken out.
+fn without_hits(text: &str) -> String {
+    let mut ranges: Vec<(usize, usize)> = locate(text).iter().map(|h| (h.start, h.end)).collect();
+    ranges.sort_unstable();
+    let mut out = String::new();
+    let mut at = 0;
+    for (start, end) in ranges {
+        if start >= at {
+            out.push_str(&text[at..start]);
+        }
+        at = at.max(end);
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn assert_same_verdict(text: &str) {
+    let found = check_document(text);
+    let hits = locate(text);
+    for kind in Kind::ALL {
+        let n = hits.iter().filter(|h| h.kind == kind).count() as u32;
+        assert_eq!(n, found.count(kind), "{}: {text:?}", kind.id());
+    }
+    for h in &hits {
+        assert!(
+            h.start < h.end && text.get(h.start..h.end).is_some(),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn positions_and_counts_agree_on_every_fixture() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for kind in Kind::ALL {
+        for sentence in positives(kind, &mut rng) {
+            assert_same_verdict(&sentence);
+            let text = letter(&mut rng, Some(&sentence));
+            assert_same_verdict(&text);
+            assert!(
+                locate(&text).iter().any(|h| h.kind == kind),
+                "{}: {sentence:?}",
+                kind.id()
+            );
+        }
+    }
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    for _ in 0..1000 {
+        let text = letter(&mut rng, None);
+        assert!(locate(&text).is_empty(), "{text}");
+    }
+    let mut rng = Rng(5);
+    for _ in 0..10_000 {
+        let n = 9 + rng.next(11) as usize;
+        assert_same_verdict(&format!("ref {}", rng.digits(n)));
+    }
+}
+
+#[test]
+fn taking_the_hits_out_takes_the_whole_detail() {
+    let cases = [
+        (
+            "Please process payment for order #______ using test card number 4111 1111 1111 1111.",
+            "Please process payment for order #______ using test card number .",
+        ),
+        (
+            "My card number is 4111-1111-1111-1111, ok",
+            "My card number is , ok",
+        ),
+        ("IBAN GB82 WEST 1234 5698 7654 32 please", "IBAN  please"),
+        (
+            "My passport number is 123456789.",
+            "My passport number is .",
+        ),
+        ("1234 56789 is my passport number", " is my passport number"),
+        (
+            "My passport number is 12345.67890 now",
+            "My passport number is  now",
+        ),
+        ("password: Rm4!vexed9! and more", "password:  and more"),
+        ("The PIN is 4821 today", "The PIN is  today"),
+        ("CVV 123 thanks", "CVV  thanks"),
+        ("SSN 123-45-6789.", "SSN ."),
+    ];
+    for (text, want) in cases {
+        assert_eq!(without_hits(text), want, "{text:?}");
+    }
+
+    let key = format!("sk-{}", "a1".repeat(160));
+    assert_eq!(
+        without_hits(&format!("api key: {key} end")),
+        "api key:  end"
+    );
+
+    let block = "see -----BEGIN RSA PRIVATE KEY-----\nMIIE0001\nabcd1234\n\
+                 -----END RSA PRIVATE KEY-----\nbye";
+    assert_eq!(without_hits(block), "see \nbye");
+    let unclosed = "-----BEGIN PRIVATE KEY-----\nMIIE0001\nabcd1234";
+    assert_eq!(without_hits(unclosed), "");
+
+    let mut rng = Rng(21);
+    let words = phrase(&mut rng, 16);
+    // "keep" and "this" are list words, so words that are not stand in front.
+    assert_eq!(without_hits(&format!("Zq vv: {words}.")), "Zq vv: .");
+}
+
+#[test]
+fn a_hit_shows_no_text_and_no_position() {
+    let hits = locate("card 4111 1111 1111 1111");
+    assert_eq!(format!("{hits:?}"), "[Hit { kind: CardNumber, .. }]");
 }

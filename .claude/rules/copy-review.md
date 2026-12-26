@@ -30,6 +30,7 @@ paths:
   removed without one. Text match only; a value under 4 characters is missed. A dev build with no
   filter blocks a copy that holds one (Check 2c). Unreadable facts refuse the copy. A remembered
   answer for copies is kept apart from online answers; keep private counts everywhere.
+- HIGH-RISK DETAILS (items.id=1087, high-risk-details.md) are asked about every time, never remembered.
 - Over 128 KiB the review refuses (gate3 MAX_REVIEW_BYTES); a smaller selection works.
 - NOT REVIEWED: My Facts and the device library (items.id=1087); web search text and the review
   window's originals stay copyable (Jason); collapsed chat snippet and titles.

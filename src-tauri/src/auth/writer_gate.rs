@@ -1889,6 +1889,12 @@ mod tests {
              blocking thread. It opens no store and writes nothing.",
         ),
         (
+            "conductor/privacy/gate3.rs::with_high_risk",
+            "items.id=1087: the high-risk detail check of the text under review, already in \
+             memory, on a blocking thread. It opens no store and writes nothing, and gate3 \
+             awaits it.",
+        ),
+        (
             "commands/document_export.rs::save_window",
             "items.id=1051: the system save window on a blocking thread. It opens no store, and \
              it holds no lease so a rotation never waits for the user.",

@@ -85,6 +85,7 @@ use super::{
     coref,
     errors::DisclosureLogWriteError,
     fact_identity,
+    high_risk::{self, Kind},
     logger::{DisclosureLogEntry, DisclosureLogger},
     privacy_filter::{self, join_error_reason, ChunkedOutcome, PfEntityDecoded},
     types::{AutoResolvedSpan, ConsentRequestPayload, ConsentSpanItem, Gate3Result, ReviewTier},
@@ -199,6 +200,69 @@ impl std::fmt::Debug for SourceSpan {
     }
 }
 
+// items.id=1087 part one (decisions.id=1012 addendum of 2026-12-26): a review of
+// text that leaves raises every high-risk detail the fixed patterns find, as a
+// source span, so no caller can forget it. Its category starts with this prefix, and
+// that is what marks the span, joined or not: it has no identity, so nothing about
+// it is remembered, and no remembered answer but keep private settles it.
+const HIGH_RISK_PREFIX: &str = "qr_high_risk:";
+
+/// The filter's categories a keep-private for such a detail may have been saved
+/// under before.
+const HIGH_RISK_EARLIER_LABELS: [&str; 2] = ["account_number", "secret"];
+
+fn high_risk_kind(category: &str) -> Option<Kind> {
+    let id = category.strip_prefix(HIGH_RISK_PREFIX)?;
+    Kind::ALL.into_iter().find(|k| k.id() == id)
+}
+
+/// The name in the review window and the general wording. The names are Export to
+/// Word's (en.json library.export.kind). CHAT-BRAND REVIEW: the general wording.
+fn high_risk_words(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::CardNumber => ("Card number", "[card number]"),
+        Kind::BankAccount => ("Bank account number", "[bank account number]"),
+        Kind::Iban => ("IBAN", "[IBAN]"),
+        Kind::Passport => ("Passport number", "[passport number]"),
+        Kind::DriversLicence => ("Driver's licence number", "[driver's licence number]"),
+        Kind::NationalId | Kind::NationalIdentityNumber => {
+            ("National ID number", "[national ID number]")
+        }
+        Kind::VisaNumber => ("Visa number", "[visa number]"),
+        Kind::Password => ("Password", "[password]"),
+        Kind::Pin => ("PIN", "[PIN]"),
+        Kind::ApiKey => ("API key", "[API key]"),
+        Kind::RecoveryPhrase => ("Recovery phrase", "[recovery phrase]"),
+        Kind::SecurityCode => ("Card security code", "[card security code]"),
+    }
+}
+
+/// `source_spans` with one span added for every high-risk detail in `content`.
+/// Off the async threads: a long text takes a while. Err when the check did not
+/// finish, and the caller must then block.
+async fn with_high_risk(
+    content: &str,
+    source_spans: &[SourceSpan],
+) -> Result<Vec<SourceSpan>, tokio::task::JoinError> {
+    let owned = content.to_owned();
+    let hits = tokio::task::spawn_blocking(move || high_risk::locate(&owned)).await?;
+    let mut all = source_spans.to_vec();
+    all.extend(hits.into_iter().map(|h| SourceSpan {
+        entity: PfEntityDecoded {
+            start_byte: h.start,
+            end_byte: h.end,
+            score: 1.0,
+            label: format!("{HIGH_RISK_PREFIX}{}", h.kind.id()),
+            span_text: content.get(h.start..h.end).unwrap_or_default().to_owned(),
+        },
+        suggestion: Some(high_risk_words(h.kind).1.to_owned()),
+        allowed: AllowedAnswers::ALL,
+        fact_key: None,
+        members: Vec::new(),
+    }));
+    Ok(all)
+}
+
 /// The filter's spans with the source spans added, ordered by start, and the source
 /// spans as they now stand.
 ///
@@ -255,12 +319,19 @@ fn merge_source_spans(
             continue;
         }
         let covering = from_filter.iter().find(|e| whole(e));
+        // items.id=1087: a span holding a high-risk detail is one of its kind.
+        let pattern = from_source
+            .iter()
+            .find(|s| high_risk_kind(&s.entity.label).is_some());
         let text = content_text
             .get(cluster.start..cluster.end)
             .unwrap_or_default()
             .to_owned();
-        let label =
-            covering.map_or_else(|| from_source[0].entity.label.clone(), |e| e.label.clone());
+        let label = match (pattern, covering) {
+            (Some(p), _) => p.entity.label.clone(),
+            (None, Some(e)) => e.label.clone(),
+            (None, None) => from_source[0].entity.label.clone(),
+        };
         let entity = PfEntityDecoded {
             start_byte: cluster.start,
             end_byte: cluster.end,
@@ -283,13 +354,16 @@ fn merge_source_spans(
         members.extend(found);
         sources.push(SourceSpan {
             entity: entity.clone(),
-            suggestion: covering.and_then(|e| generalization_suggestion(&e.label)),
+            suggestion: match pattern {
+                Some(p) => p.suggestion.clone(),
+                None => covering.and_then(|e| generalization_suggestion(&e.label)),
+            },
             allowed: from_source
                 .iter()
                 .fold(AllowedAnswers::ALL, |a, s| a.meet(s.allowed)),
-            fact_key: match covering {
-                Some(_) => None,
-                None => Some(joined_key(&text)),
+            fact_key: match (pattern, covering) {
+                (Some(_), _) | (None, Some(_)) => None,
+                (None, None) => Some(joined_key(&text)),
             },
             members,
         });
@@ -365,9 +439,10 @@ pub async fn gate3<L: DisclosureLogger>(
     // items.id=923 (F14): see KeptPrivate. Read only when every flagged span was
     // settled by an earlier keep_private decision.
     kept_private: KeptPrivate,
-    // items.id=933 (M2): spans raised by source (SourceSpan). Empty for every caller
-    // but the outbound review. Read only on the Privacy Filter path; any other path
-    // that would approve with one present blocks instead (Check 2c).
+    // items.id=933 (M2): spans raised by source (SourceSpan). Empty from every caller
+    // but the outbound and copy reviews; the high-risk details are added here
+    // (items.id=1087). Read only on the Privacy Filter path; any other path that
+    // would approve with one present blocks instead (Check 2c).
     source_spans: &[SourceSpan],
     provider: Option<&str>,
 ) -> Result<Gate3Result, DisclosureLogWriteError> {
@@ -438,6 +513,34 @@ pub async fn gate3<L: DisclosureLogger>(
         )
         .await;
     }
+
+    // items.id=1087: the two reviews that build the outgoing text from the answers
+    // (copy, the outbound step review, API Chat: KeptPrivate::RemovesSpans) raise
+    // every high-risk detail. A step's promotion (StopsContent) changes nothing the
+    // next step receives and is left alone; a hosted step is reviewed again by the
+    // outbound review. After Check 1b, so a missing filter blocks as before; off the
+    // Privacy Filter path Check 2c blocks a detail that cannot be asked about.
+    let raised;
+    let source_spans = if kept_private == KeptPrivate::RemovesSpans {
+        raised = match with_high_risk(content_text, source_spans).await {
+            Ok(spans) => spans,
+            Err(e) => {
+                return pf_error_block(
+                    logger,
+                    action_id,
+                    focus_run_id,
+                    execution_tier,
+                    content_key,
+                    &format!("high-risk details check did not finish: {e}"),
+                    provider,
+                )
+                .await;
+            }
+        };
+        raised.as_slice()
+    } else {
+        source_spans
+    };
 
     // Check 2a: Privacy Filter path.
     // Requires PF compiled in, model loaded, and AppHandle for emit.
@@ -1419,12 +1522,17 @@ async fn partition_with_rule<L: DisclosureLogger>(
     let mut auto_resolved: Vec<AutoResolvedSpan> = Vec::new();
 
     for entity in entities {
+        // items.id=1087: a span holding a high-risk detail has no identity, so no
+        // saved or earlier answer is looked up for it and none can be filed. Only
+        // an older keep-private still counts, through its members below.
+        let every_time = high_risk_kind(&entity.label).is_some();
         // items.id=924: a source span that carries its own identity (a device value)
         // uses it; every other span takes the cascade.
         let (mut fact_key, key_origin) = match source_of(&entity, source_spans)
             .and_then(|s| s.fact_key.clone())
         {
             Some(fk) => (Some(fk), KeyOrigin::SameValue),
+            None if every_time => (None, KeyOrigin::SameValue),
             None => {
                 match resolve_fact_key(user_id, persona_id, key_hex, &entity, &prior_mentions).await
                 {
@@ -1509,13 +1617,22 @@ async fn partition_with_rule<L: DisclosureLogger>(
         // items.id=1089: a joined span holding a detail the user keeps private is
         // kept private whole. Never under forced-High, where only the user's answer
         // to this review settles a span (and no source span reaches it).
+        let mut members =
+            source_of(&entity, source_spans).map_or_else(Vec::new, |s| s.members.clone());
+        if every_time {
+            members.extend(HIGH_RISK_EARLIER_LABELS.map(|label| SourceMember {
+                label: label.to_owned(),
+                text: entity.span_text.clone(),
+                fact_key: None,
+            }));
+        }
         let member_keeps_private = !forced_high
             && any_member_kept_private(
                 user_id,
                 persona_id,
                 key_hex,
                 focus_run_id,
-                source_of(&entity, source_spans).map_or(&[], |s| s.members.as_slice()),
+                &members,
                 &prior_mentions,
             )
             .await;
@@ -1793,6 +1910,9 @@ fn rank_to_tier(rank: u8) -> ReviewTier {
 /// PRIVACY_GUARDIAN_GATE_SPEC.md's taxonomy table verbatim — that spec is
 /// locked/authoritative; this function conforms to it, not the reverse.
 fn taxonomy_label(category: &str) -> String {
+    if let Some(kind) = high_risk_kind(category) {
+        return high_risk_words(kind).0.to_owned();
+    }
     match category {
         "private_person" => "Name or identity",
         "private_address" => "Address or location",
@@ -5198,3 +5318,7 @@ mod tests {
         assert_eq!(scan.matches("provider: None,").count(), 4);
     }
 }
+
+#[cfg(test)]
+#[path = "gate3_high_risk_tests.rs"]
+mod high_risk_tests;
