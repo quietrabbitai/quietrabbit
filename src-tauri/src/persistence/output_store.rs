@@ -1412,6 +1412,46 @@ pub async fn claim_run(
     Ok(changed == 1)
 }
 
+/// items.id=1056 (Jason 2026-12-19): how many 'discarded' focus_run_steps attempts
+/// of one step (focus_run_id, action_id) are kept. A compiled constant, not a
+/// setting. Only reenter_step creates discarded rows, one per re-entry, so without
+/// this cap they grow with every revisit (outputs_009.sql RETENTION).
+pub const DISCARDED_STEP_ATTEMPTS_KEPT: i64 = 10;
+
+/// items.id=1056: delete one step's discarded attempts older than its newest
+/// DISCARDED_STEP_ATTEMPTS_KEPT discarded ones. The subquery finds the attempt of
+/// the Nth newest discarded row (NULL when there are N or fewer, so nothing is
+/// deleted); both halves are range scans of idx_focus_run_steps_retention. Only
+/// rows with status 'discarded' match, so the live row is never deleted, and the
+/// highest attempt of the step is never deleted either (it is the live row or one
+/// of the N newest), so MAX(attempt)+1 never hands out a number again. Binds:
+/// run, action, run, action, N - 1.
+pub(crate) const TRIM_DISCARDED_STEP_ATTEMPTS_SQL: &str = "DELETE FROM focus_run_steps
+     WHERE focus_run_id = ? AND action_id = ? AND status = 'discarded'
+       AND attempt < (SELECT attempt FROM focus_run_steps
+                      WHERE focus_run_id = ? AND action_id = ? AND status = 'discarded'
+                      ORDER BY attempt DESC LIMIT 1 OFFSET ?)";
+
+/// items.id=1056: run TRIM_DISCARDED_STEP_ATTEMPTS_SQL for one step on `conn`.
+/// reenter_step calls it inside its BEGIN IMMEDIATE transaction, after the insert.
+/// Returns the number of rows deleted.
+pub async fn trim_discarded_step_attempts(
+    conn: &mut SqliteConnection,
+    focus_run_id: &str,
+    action_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query(TRIM_DISCARDED_STEP_ATTEMPTS_SQL)
+        .bind(focus_run_id)
+        .bind(action_id)
+        .bind(focus_run_id)
+        .bind(action_id)
+        .bind(DISCARDED_STEP_ATTEMPTS_KEPT - 1)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    Ok(deleted)
+}
+
 /// items.id=681 stage 3: cancel one run with `reason` if it is still parked, in its
 /// own BEGIN IMMEDIATE transaction. Used when a resume found the run stale
 /// (conductor::resume_staleness). Returns whether it cancelled.
