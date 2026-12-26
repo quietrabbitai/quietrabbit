@@ -1327,6 +1327,11 @@ async fn a_consent_records_the_shown_model_its_terms_and_what_is_followed() {
         // The screen with no model named shows the followed one, as current.
         let shown = disclosure_impl(&mut conn, &cat, None, false).await.unwrap();
         assert_eq!(shown.consent_state, "consent_state.current");
+        let followed_model = pick_model(&cat, Some("fixture-model-b")).unwrap();
+        assert_eq!(
+            shown.attributes_hash,
+            cat.rows().document(followed_model).hash()
+        );
 
         // A second consent does not move what is followed.
         consent_impl(&mut conn, &cat, &consent_to(&cat, "fixture-model-a"), now())

@@ -985,6 +985,16 @@ async fn an_unexplained_consent_change_is_refused() {
         assert_ne!(before, after, "the terms moved");
         let err = consent_effect(HOST_A, &before, &after).unwrap_err();
         assert_eq!(err.code, codes::REJECT_UNEXPLAINED_CONSENT_CHANGE);
+
+        // A term no model carries is refused too.
+        sqlx::query("UPDATE providers SET jurisdiction = 'Elsewhere' WHERE id = ?")
+            .bind(HOST_A)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let moved = consent_snapshot(&mut conn, HOST_A).await.unwrap();
+        let err = consent_effect(HOST_A, &after, &moved).unwrap_err();
+        assert_eq!(err.code, codes::REJECT_UNEXPLAINED_CONSENT_CHANGE);
     })
     .await;
 }
