@@ -68,6 +68,7 @@ const BASE: Record<RotationErrorCode, string> = {
   no_pending_phrase: 'noPendingPhrase',
   confirmation_failed: 'confirmationFailed',
   recovery_key_unverified: 'recoveryKeyUnverified',
+  password_settings_refused: 'passwordSettingsRefused',
   internal: 'internal',
 }
 

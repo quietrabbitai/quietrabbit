@@ -361,9 +361,14 @@ pub fn unseal_dek_with_recovery_key(
 pub fn mnemonic_from_entropy(
     entropy: &[u8; kdf::MASTER_KEY_LEN],
 ) -> Result<Zeroizing<String>, DataKeyError> {
-    bip39::Mnemonic::from_entropy(entropy)
-        .map(|m| Zeroizing::new(m.to_string()))
-        .map_err(|e| DataKeyError::Crypto(e.to_string()))
+    use std::fmt::Write;
+    let mnemonic =
+        bip39::Mnemonic::from_entropy(entropy).map_err(|e| DataKeyError::Crypto(e.to_string()))?;
+    // Sized up front (24 words of at most 8 letters, 23 spaces), so no
+    // outgrown buffer is left holding the words unwiped (items.id=1091).
+    let mut words = Zeroizing::new(String::with_capacity(256));
+    write!(words, "{mnemonic}").map_err(|e| DataKeyError::Crypto(e.to_string()))?;
+    Ok(words)
 }
 
 /// A typed 24-word phrase back to its 32 bytes of entropy.

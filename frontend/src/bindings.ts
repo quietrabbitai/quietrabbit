@@ -2572,6 +2572,11 @@ export type KeyRotationError =
  *  mends it. Nothing was changed.
  */
 { code: "recovery_key_unverified" } | 
+/**
+ *  The cost stored for this account is outside auth::kdf's bounds, so the
+ *  password was not checked and no attempt is counted (items.id=1091).
+ */
+{ code: "password_settings_refused" } | 
 /**  Anything else. The detail is in the log, not here. */
 { code: "internal" };
 

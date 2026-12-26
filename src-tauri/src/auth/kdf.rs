@@ -69,6 +69,10 @@ impl NormalisedPassword<'_> {
     }
 }
 
+/// The most bytes NFKC makes of one byte (U+FDFA: 3 bytes to 33). A buffer
+/// sized with it never grows, so none is left behind unwiped (items.id=1091).
+pub(crate) const NFKC_MAX_GROWTH: usize = 11;
+
 /// NFKC-normalise `password` if it is valid UTF-8 and not already NFKC.
 pub fn normalise_password(password: &[u8]) -> NormalisedPassword<'_> {
     let Ok(text) = std::str::from_utf8(password) else {
@@ -77,7 +81,7 @@ pub fn normalise_password(password: &[u8]) -> NormalisedPassword<'_> {
     if is_nfkc(text) {
         return NormalisedPassword::Borrowed(password);
     }
-    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    let mut out = Zeroizing::new(String::with_capacity(text.len() * NFKC_MAX_GROWTH));
     out.extend(text.nfkc());
     NormalisedPassword::Owned(Zeroizing::new(out.as_bytes().to_vec()))
 }

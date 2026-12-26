@@ -53,6 +53,14 @@ before it allocates, and never substitutes its own. Every account was written wi
 accounts out. The floor is off under cfg(test) (unit tests derive cheaply); the shipped floor is
 checked by tests/kdf_cost_bounds.rs. The cap always holds.
 
+## Typed secrets: printing and wiping (items.id=1091, audit L-3)
+- A command wraps a typed password or phrase in Zeroizing before anything that can return.
+  tests/secret_names.rs reads the source: a password, passphrase, mnemonic or recovery-word name with
+  a plain owned type, or on a type that derives Debug, fails it. Its EXCEPTIONS list takes a reason.
+- NewRecoveryPhrase and WordAnswer go through the IPC layer as String: redacting Debug, wiped on drop.
+- A stored cost outside the bounds answers password_settings_refused from
+  commands/key_rotation.rs::verify_password; the document export password check still says internal.
+
 ## Account lockout (items.id=632, decisions.id=856 and 975)
 - The policy is auth/lockout.rs: 5 counted failures in 15 minutes lock a key for 5 minutes; each further
   lock needs 5 NEW failures and doubles, to 1 hour. No admin override and no switch in the app. Only an

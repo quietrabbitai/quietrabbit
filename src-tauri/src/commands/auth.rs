@@ -1689,6 +1689,7 @@ pub async fn get_recovery_key_display(
         .await
         .ok_or_else(|| RECOVERY_NO_PENDING_PHRASE.to_owned())?;
 
+    // A plain String for the window; NewRecoveryPhrase wipes it on drop.
     Ok(NewRecoveryPhrase {
         mnemonic: mnemonic.map_err(|e| e.to_string())?.to_string(),
         confirm_positions,

@@ -415,8 +415,8 @@ rustix = { version = "1.1.6", features = ["fs"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
-# For a test that reads this crate's own source (items.id=1091); this version
-# of syn is already in the tree through the derive macros.
+# Reads this crate's own source in tests/secret_names.rs (items.id=1091); this
+# version is already in the tree through the derive macros.
 syn = { version = "2", features = ["full"] }
 quote = "1"
 # Hostile-fixture generation in tests/doc_parse_child.rs (items.id=837); already
