@@ -204,7 +204,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 21 -- Document ingestion storage model (items.id=383,
         // decisions.id=486). NOT the future ingest_document (decisions.id=
         // 491) -- see commands::ingest's own module header for why.
-        commands::ingest::store_ingested_document,
+        commands::ingest::store_ingested_document::<tauri::Wry>,
         commands::ingest::get_ingested_document_bytes,
         // Group 22 -- Persona-scoped chat history (items.id=384 slice 6,
         // decisions.id=739/740; create_chat removed items.id=546, chat

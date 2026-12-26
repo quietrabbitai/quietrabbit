@@ -130,7 +130,8 @@ Focus and items.id=916 flips it; the hard purge ships before that.
   confirmed; a run already past the lifecycle's stop check can still write a local hand-off draft from its
   old seed (nothing is sent).
 - A save that fails is also said on the device list (levelSaveStore, module level, so closing the screen
-  keeps it) until it is dismissed or a level is saved for that device.
+  keeps it) until it is dismissed or a level is saved for that device. The open sheet says the same
+  line beside the level choices (items.id=1088).
 - Late answers (items.id=952, deviceLibraryRules.ts): an answer for a device the user has left shows no
   sheet, error, confirmation or busy state (settleWrite, settlePreview, settlePurge); the write stays
   done (a failed level save is the exception: the list line above says it). A write that worked is read again if its device is the selected one, also on a later visit (A, B,

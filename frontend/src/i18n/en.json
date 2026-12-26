@@ -1,4 +1,9 @@
 {
+  "errorScreen": {
+    "title": "Something went wrong on this screen.",
+    "body": "What you had saved is still there. Text you had typed and not sent may be lost.",
+    "reload": "Reload"
+  },
   "auth": {
     "createAccount": {
       "heading": "Create your account",
@@ -466,6 +471,7 @@
       "firstUseLine": "You're in your {{name}} space.",
       "loadError": "Could not load messages: {{message}}",
       "sendError": "Could not send: {{message}}",
+      "refusedBack": "Your message wasn't sent. It is back in the message box.",
       "inputLabel": "Message",
       "inputPlaceholder": "Type a message…",
       "sendButton": "Send",
@@ -667,13 +673,16 @@
       "emptyListImported": "No imported documents yet.",
       "viewImportedLink": "View imported documents →",
       "viewLibraryLink": "View library →",
-      "itemLabel": "{{type}} -- {{date}}",
+      "itemLabel": "{{name}} -- {{date}}",
+      "untitled": "Untitled",
       "detailLoadError": "Could not load this output: {{message}}",
       "viewButton": "View",
+      "closeView": "Close",
       "copyButton": "Copy document",
       "importButton": "Import new version",
       "importPending": "Importing…",
       "importSuccess": "Imported as a new version.",
+      "importElsewhereError": "An import you started on another document didn't finish: {{message}}",
       "importMissingFocusError": "This document has no Focus to import into.",
       "importDuplicateNotice": "You already imported this file ({{name}}). Nothing was imported.",
       "importDuplicateNoticeNoName": "You already imported this file. Nothing was imported.",

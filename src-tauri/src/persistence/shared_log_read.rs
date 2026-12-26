@@ -29,8 +29,8 @@
 //   3. shared.db: provider display name and mode, and the Focus display name,
 //      each looked up once per distinct id.
 //
-// DAYS are computed in the user's local time: the caller passes the UTC offset in
-// minutes, so a send at 11pm local lands on that local day.
+// DAYS are computed in the user's local time (DayRule::Local), so a send at 11pm
+// local lands on that local day, also across a clock change.
 
 use std::collections::HashMap;
 
@@ -150,6 +150,31 @@ pub struct SharedLogRaw {
     pub run_focus: HashMap<String, String>,
 }
 
+/// Which calendar day a stored UTC time falls on. The app uses `Local`, which takes
+/// the offset in force at each row's own time, so a clock change does not move rows
+/// to the wrong day. `Fixed` (minutes east of UTC) is for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DayRule {
+    Local,
+    Fixed(i32),
+}
+
+impl From<i32> for DayRule {
+    fn from(offset_minutes: i32) -> Self {
+        DayRule::Fixed(offset_minutes)
+    }
+}
+
+impl DayRule {
+    /// The modifier of SQLite's date().
+    fn modifier(self) -> String {
+        match self {
+            DayRule::Local => "localtime".to_owned(),
+            DayRule::Fixed(minutes) => offset_modifier(minutes),
+        }
+    }
+}
+
 fn offset_modifier(offset_minutes: i32) -> String {
     let m = offset_minutes.clamp(-MAX_OFFSET_MINUTES, MAX_OFFSET_MINUTES);
     format!("{m:+} minutes")
@@ -182,7 +207,7 @@ const ROW_COLUMNS: &str = "date(created_at, ?1) AS day, focus_run_id, action_id,
 pub async fn disclosure_aggregates(
     conn: &mut SqliteConnection,
     since: Option<&str>,
-    offset_minutes: i32,
+    days: impl Into<DayRule>,
 ) -> Result<DisclosureAggregates, SharedLogError> {
     use crate::commands::shared_log_deck::{
         sql_list, HOLD_EVENTS, REVIEW_MARK_EVENTS, SEND_EVENTS,
@@ -216,7 +241,7 @@ pub async fn disclosure_aggregates(
           GROUP BY focus_run_id, action_id"
     );
     let rows = sqlx::query(&sql)
-        .bind(offset_modifier(offset_minutes))
+        .bind(days.into().modifier())
         .bind(since)
         .fetch_all(&mut *conn)
         .await?;
@@ -269,7 +294,7 @@ pub async fn disclosure_aggregates(
 pub async fn consent_rows(
     conn: &mut SqliteConnection,
     since: Option<&str>,
-    offset_minutes: i32,
+    days: impl Into<DayRule>,
 ) -> Result<Vec<ConsentRowView>, SharedLogError> {
     let rows = sqlx::query(
         "SELECT id, date(created_at, ?1) AS day, created_at, event_type, focus_slug,
@@ -278,7 +303,7 @@ pub async fn consent_rows(
          WHERE (?2 IS NULL OR created_at >= ?2)
          ORDER BY created_at ASC, rowid ASC",
     )
-    .bind(offset_modifier(offset_minutes))
+    .bind(days.into().modifier())
     .bind(since)
     .fetch_all(&mut *conn)
     .await?;
@@ -328,8 +353,9 @@ pub async fn run_focus_map(
 pub async fn disclosure_details(
     conn: &mut SqliteConnection,
     run_ids: &[String],
-    offset_minutes: i32,
+    days: impl Into<DayRule>,
 ) -> Result<Vec<DisclosureDetailRow>, SharedLogError> {
+    let days = days.into();
     let mut out = Vec::new();
     for chunk in run_ids.chunks(RUN_CHUNK) {
         if chunk.is_empty() {
@@ -358,7 +384,7 @@ pub async fn disclosure_details(
                AND focus_run_id IN ({marks})
              ORDER BY created_at ASC, rowid ASC"
         );
-        let mut q = sqlx::query(&sql).bind(offset_modifier(offset_minutes));
+        let mut q = sqlx::query(&sql).bind(days.modifier());
         for id in chunk {
             q = q.bind(id);
         }
@@ -411,8 +437,9 @@ pub async fn load_raw(
     persona_id: &str,
     key_hex: &str,
     since: Option<&str>,
-    offset_minutes: i32,
+    days: impl Into<DayRule>,
 ) -> Result<SharedLogRaw, SharedLogError> {
+    let days = days.into();
     let mut personal =
         crate::persistence::personal_store::open_personal_db(user_id, persona_id, key_hex)
             .await
@@ -420,8 +447,8 @@ pub async fn load_raw(
     let DisclosureAggregates {
         events: aggregates,
         actions,
-    } = disclosure_aggregates(&mut personal, since, offset_minutes).await?;
-    let consent = consent_rows(&mut personal, since, offset_minutes).await?;
+    } = disclosure_aggregates(&mut personal, since, days).await?;
+    let consent = consent_rows(&mut personal, since, days).await?;
     drop(personal);
 
     let mut run_ids: Vec<String> = aggregates
@@ -1016,6 +1043,43 @@ mod tests {
                 summary.months.len(),
                 serde_json::to_vec(&summary).unwrap().len()
             );
+        }
+    }
+
+    /// New York in a child process: the zone is read once per process, so setting
+    /// TZ in this one would reach other tests.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_row_lands_on_the_local_day_of_its_own_date() {
+        const CHILD: &str = "QR_SHARED_LOG_TZ_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "persistence::shared_log_read::tests::a_row_lands_on_the_local_day_of_its_own_date",
+                ])
+                .env("TZ", "America/New_York")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let mut c = mem(&[]).await;
+        // 00:30 local in summer time, and 23:30 local in standard time.
+        for (at, day) in [
+            ("2026-10-21T04:30:00+00:00", "2026-10-21"),
+            ("2026-12-21T04:30:00+00:00", "2026-12-20"),
+        ] {
+            let sql = "SELECT date(?1, ?2)";
+            let got: String = sqlx::query_scalar(sql)
+                .bind(at)
+                .bind(DayRule::Local.modifier())
+                .fetch_one(&mut c)
+                .await
+                .unwrap();
+            assert_eq!(got, day, "{at}");
         }
     }
 

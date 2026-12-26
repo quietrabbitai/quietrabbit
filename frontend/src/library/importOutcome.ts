@@ -24,3 +24,15 @@ export function importOutcome(answer: ImportAnswer): ImportOutcome {
   if (answer.output_id !== null) return { kind: 'stored', outputId: answer.output_id }
   return { kind: 'malformed' }
 }
+
+// items.id=1088: where an import's status goes. `stale`: the person selected
+// something else since starting it. A late failure or duplicate is said above the
+// list, on the Persona it was started on; a late success says nothing.
+export function importReport(
+  status: 'pending' | 'success' | 'error' | 'duplicate',
+  stale: boolean,
+  samePersona: boolean,
+): 'here' | 'above' | 'silent' {
+  if (!stale) return 'here'
+  return samePersona && (status === 'error' || status === 'duplicate') ? 'above' : 'silent'
+}

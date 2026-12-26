@@ -15,7 +15,8 @@ paths:
 Before a run that has model-block steps starts, the user can see what it could do and approve
 what goes beyond the resolver's local picks. Built: the plan, the approval stores and the two
 homes, enforcement at selection and at the spend gate, the park reason, five IPC commands, and
-(items.id=904) the chooser in the chat pane: see "The chooser screen" below. NOT built: the
+(items.id=904) the chooser in the chat pane: see "The chooser screen" below. It never exceeds the
+pane: .run-plan__body scrolls, the title, a refused approval and the buttons stay (items.id=1088). NOT built: the
 generic Focus screen (items.id=902), a revoke control, a view of an existing approval on open.
 - SCOPE. Only steps that carry a `requirement` (expanded from a model block, kind model_block).
   A Focus with none has NO plan: run_plan::has_planned_step is false and nothing is read or

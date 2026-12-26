@@ -12,6 +12,7 @@
 // placeholder the design session's own mockup uses.
 
 import type { PersonaInfo } from '../../bindings'
+import { initialOf } from './initial.ts'
 
 export interface PersonaIdentityProps {
   persona: PersonaInfo | null
@@ -19,7 +20,7 @@ export interface PersonaIdentityProps {
 }
 
 export function PersonaIdentity({ persona, size = 'md' }: PersonaIdentityProps) {
-  const initial = persona?.display_name.trim().charAt(0).toUpperCase() ?? ''
+  const initial = initialOf(persona?.display_name ?? '')
   return (
     <span className="persona-identity" data-size={size}>
       <span

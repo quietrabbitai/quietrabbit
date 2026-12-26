@@ -11,6 +11,7 @@
 // PRAGMA key applied via SqliteConnectOptions (D6-346).
 // Caller supplies bare hex; store wraps it in SQLCipher x'...' syntax.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use sqlx::ConnectOptions;
@@ -441,6 +442,62 @@ pub async fn set_check_json(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The request behind a reply (items.id=1088): the Library names an output by it
+// ---------------------------------------------------------------------------
+
+/// Characters of a request handed to the Library; it shows fewer.
+const REQUEST_SNIPPET_CHARS: usize = 200;
+/// What the Continue button sends (frontend/src/chat/continueReply.ts). It names
+/// nothing, so the request before it is used.
+const CONTINUE_TEXT: &str = "Continue";
+
+async fn request_snippets_conn(
+    conn: &mut SqliteConnection,
+    run_ids: &[String],
+) -> Result<HashMap<String, String>, MessageStoreError> {
+    let mut out = HashMap::new();
+    for chunk in run_ids.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        // The user turn before each run's reply, in the same chat.
+        let sql = format!(
+            "SELECT a.focus_run_id AS run,
+                    (SELECT u.content FROM messages u
+                      WHERE u.context_key = a.context_key AND u.sender = 'user'
+                        AND u.content <> ?
+                        AND (u.created_at, u.rowid) < (a.created_at, a.rowid)
+                      ORDER BY u.created_at DESC, u.rowid DESC LIMIT 1) AS request
+               FROM messages a
+              WHERE a.sender = 'assistant' AND a.focus_run_id IN ({marks})"
+        );
+        let mut query = sqlx::query(&sql).bind(CONTINUE_TEXT);
+        for id in chunk {
+            query = query.bind(id);
+        }
+        for row in query.fetch_all(&mut *conn).await? {
+            if let Some(request) = row.try_get::<Option<String>, _>("request")? {
+                out.insert(
+                    row.try_get("run")?,
+                    request.chars().take(REQUEST_SNIPPET_CHARS).collect(),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// For each run that answered a message in a chat, the start of that message, by
+/// run id. Personal text: it is read for the screen, never stored or logged.
+pub async fn request_snippets(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    run_ids: &[String],
+) -> Result<HashMap<String, String>, MessageStoreError> {
+    let mut conn = open_messages_db(user_id, persona_id, key_hex).await?;
+    request_snippets_conn(&mut conn, run_ids).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1573,5 +1630,41 @@ mod tests {
         let second: String = rows[1].try_get("content").unwrap();
         assert_eq!(first, "first");
         assert_eq!(second, "second");
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_traced_to_the_request_it_answered() {
+        let mut conn = test_db().await;
+        let long = "é".repeat(500);
+        for (id, key, sender, content, run, at) in [
+            ("1", "a", "user", "Write to my landlord", None, "01"),
+            ("2", "a", "assistant", "Dear", Some("r1"), "01"),
+            ("3", "a", "user", "Continue", None, "02"),
+            ("4", "a", "assistant", "more", Some("r2"), "02"),
+            ("5", "b", "user", "another chat", None, "03"),
+            ("6", "a", "user", long.as_str(), None, "04"),
+            ("7", "a", "assistant", "ok", Some("r3"), "05"),
+            ("8", "c", "assistant", "no request", Some("r4"), "06"),
+        ] {
+            sqlx::query(
+                "INSERT INTO messages (id, context_key, sender, content, focus_run_id, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(key)
+            .bind(sender)
+            .bind(content)
+            .bind(run)
+            .bind(format!("2026-12-01T00:00:{at}+00:00"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let runs: Vec<String> = ["r1", "r2", "r3", "r4", "gone"].map(String::from).to_vec();
+        let got = request_snippets_conn(&mut conn, &runs).await.unwrap();
+        assert_eq!(got["r1"], "Write to my landlord");
+        assert_eq!(got["r2"], "Write to my landlord", "Continue names nothing");
+        assert_eq!(got["r3"], "é".repeat(200), "cut between characters");
+        assert_eq!(got.len(), 3, "{got:?}");
     }
 }

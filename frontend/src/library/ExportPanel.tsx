@@ -56,7 +56,7 @@ export function ExportPanel({
 
   return (
     <div className="library-pane__action-pane">
-      {state.phase === 'saving' && <p>{t('navShell.libraryPane.export.saving')}</p>}
+      {state.phase === 'saving' && <p data-export-saving>{t('navShell.libraryPane.export.saving')}</p>}
       {state.phase === 'confirm' && (
         <form onSubmit={(event) => save(event, state.kinds)}>
           <p>{t('navShell.libraryPane.export.warning')}</p>
@@ -111,6 +111,11 @@ export function ExportPanel({
         </output>
       )}
       {state.phase === 'failed' && <p role="alert">{words(state.error)}</p>}
+      {(state.phase === 'saved' || state.phase === 'failed') && (
+        <button type="button" onClick={onClose}>
+          {t('navShell.libraryPane.closeView')}
+        </button>
+      )}
     </div>
   )
 }

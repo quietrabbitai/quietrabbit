@@ -391,6 +391,18 @@ export const commands = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
+	 *  The Focus the document belongs to, and the one a new version of it is
+	 *  imported into (items.id=1088). `focus_slug` is null on a document made
+	 *  here, whose Focus is its run's.
+	 */
+	home_focus_id: string,
+	/**
+	 *  The start of the chat message this output answered, to name it by
+	 *  (items.id=1088). Read on each call from the Persona's messages; null for an
+	 *  import, a run with no chat, or a chat since deleted.
+	 */
+	request_snippet: string | null,
+	/**
 	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
@@ -1268,8 +1280,8 @@ export const commands = {
 	getDocumentSources: (personaId: string, contextKey: string, focusId: string) => typedError<DocumentSourcesView, string>(__TAURI_INVOKE("get_document_sources", { personaId, contextKey, focusId })),
 	requestDocumentCeilingRaise: (personaId: string, contextKey: string, focusId: string, target: ExternalAccess) => typedError<RaiseChallengeView, string>(__TAURI_INVOKE("request_document_ceiling_raise", { personaId, contextKey, focusId, target })),
 	confirmDocumentCeilingRaise: (token: string, acknowledged: boolean) => typedError<DocumentRaiseView, string>(__TAURI_INVOKE("confirm_document_ceiling_raise", { token, acknowledged })),
-	getSharedLogSummary: (personaId: string, window: SharedLogWindow, utcOffsetMinutes: number, focusId: string | null, providerId: string | null) => typedError<SharedLogSummary, string>(__TAURI_INVOKE("get_shared_log_summary", { personaId, window, utcOffsetMinutes, focusId, providerId })),
-	getSharedLogGroupItems: (personaId: string, day: string, focusId: string, utcOffsetMinutes: number, providerId: string | null) => typedError<SharedLogItem[], string>(__TAURI_INVOKE("get_shared_log_group_items", { personaId, day, focusId, utcOffsetMinutes, providerId })),
+	getSharedLogSummary: (personaId: string, window: SharedLogWindow, focusId: string | null, providerId: string | null) => typedError<SharedLogSummary, string>(__TAURI_INVOKE("get_shared_log_summary", { personaId, window, focusId, providerId })),
+	getSharedLogGroupItems: (personaId: string, day: string, focusId: string, providerId: string | null) => typedError<SharedLogItem[], string>(__TAURI_INVOKE("get_shared_log_group_items", { personaId, day, focusId, providerId })),
 	clearConsentHistory: (personaId: string, confirm: boolean) => typedError<number, string>(__TAURI_INVOKE("clear_consent_history", { personaId, confirm })),
 	getFactsTree: (personaId: string) => typedError<FactsTree, string>(__TAURI_INVOKE("get_facts_tree", { personaId })),
 	getFactHistory: (personaId: string, factId: string) => typedError<EarlierValue[], string>(__TAURI_INVOKE("get_fact_history", { personaId, factId })),
@@ -2890,6 +2902,18 @@ export type OutputInfo = {
 	document_relationship: string,
 	parent_output_id: string | null,
 	superseded_by: string | null,
+	/**
+	 *  The Focus the document belongs to, and the one a new version of it is
+	 *  imported into (items.id=1088). `focus_slug` is null on a document made
+	 *  here, whose Focus is its run's.
+	 */
+	home_focus_id: string,
+	/**
+	 *  The start of the chat message this output answered, to name it by
+	 *  (items.id=1088). Read on each call from the Persona's messages; null for an
+	 *  import, a run with no chat, or a chat since deleted.
+	 */
+	request_snippet: string | null,
 	/**
 	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:

@@ -21,6 +21,24 @@ struct Found {
     target: io::DbTarget,
 }
 
+/// The ordinary open of the file of `kind`, under the account's data key.
+async fn opened(
+    user_id: &str,
+    data_key: &str,
+    persona_id: &str,
+    kind: DamagedKind,
+) -> Result<u32, MigrationError> {
+    match kind {
+        DamagedKind::PersonalFacts => {
+            migrations::migrate_personal_db(user_id, persona_id, data_key).await
+        }
+        DamagedKind::ChatHistory => {
+            migrations::migrate_messages_db(user_id, persona_id, data_key).await
+        }
+        _ => migrations::migrate_outputs_db(user_id, persona_id, data_key).await,
+    }
+}
+
 /// The file of `kind`, only if it is there, does not open and is damaged. A
 /// busy file, a full disk or a newer schema is not damage.
 async fn damaged(
@@ -42,16 +60,9 @@ async fn damaged(
         return None;
     }
     let key = io::db_key_for(&target, dek, user_id, epoch).ok()?;
-    let opened: Result<u32, MigrationError> = match kind {
-        DamagedKind::PersonalFacts => {
-            migrations::migrate_personal_db(user_id, persona_id, &key).await
-        }
-        DamagedKind::ChatHistory => {
-            migrations::migrate_messages_db(user_id, persona_id, &key).await
-        }
-        _ => migrations::migrate_outputs_db(user_id, persona_id, &key).await,
-    };
-    let e = opened.err()?;
+    // The open takes the data key and derives `key` itself; diagnose takes `key`.
+    let data_key = crate::auth::registry::key_hex(dek);
+    let e = opened(user_id, &data_key, persona_id, kind).await.err()?;
     match account_files::diagnose(&path, &key, &e).await {
         Trouble::PagesDamaged | Trouble::StructureDamaged => Some(Found { path, target }),
         _ => None,
@@ -140,4 +151,48 @@ pub async fn set_aside_damaged_persona_file(
     migrations::forget_migrated_files_of_user(&user_id);
     log::warn!("persona_files: a damaged Persona file was set aside");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::ENV_MUTEX;
+
+    /// items.id=1083 rider: the open takes the account's data key and derives the
+    /// file's key itself, so a healthy file opens at once and is never read page
+    /// by page to find out that it is healthy.
+    #[tokio::test]
+    async fn a_healthy_file_opens_at_the_first_try() {
+        const USER: &str = "user-persona-files";
+        const PERSONA: &str = "6f1c2b9e-4d3a-4c1e-9b7f-0a5e8d2c1b41";
+        let _lock = ENV_MUTEX.lock().await;
+        let saved = std::env::var_os("QR_DATA_ROOT");
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("QR_DATA_ROOT", dir.path());
+        let dek = [0x5Au8; 32];
+        let data_key = crate::auth::registry::key_hex(&dek);
+        for (kind, _) in FILES {
+            opened(USER, &data_key, PERSONA, kind).await.expect("made");
+        }
+        migrations::forget_migrated_files_of_user(USER);
+
+        let mut found = Vec::new();
+        for (kind, _) in FILES {
+            found.push(damaged(USER, &dek, 1, PERSONA, kind).await.is_some());
+            // Recorded as opened: an open under a wrong key records nothing.
+            let (_, name) = FILES.iter().find(|(k, _)| *k == kind).unwrap();
+            let path = crate::persistence::path_segment::persona_dir(USER, PERSONA)
+                .unwrap()
+                .join(name);
+            assert!(
+                migrations::migrated_this_run_for_test(&path),
+                "{name} did not open"
+            );
+        }
+        match saved {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+        assert_eq!(found, [false; 3]);
+    }
 }

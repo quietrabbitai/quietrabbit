@@ -12,22 +12,27 @@ import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import type { OutputInfo } from '../bindings'
 import './DocumentRow.css'
+import { documentName } from './documentName.ts'
 
 // decisions.id=422: the five document_relationship values on the wire --
 // plain string on OutputInfo, this local union just catches typos in the
 // literal comparisons below and in LibraryPane.tsx's lineage-fetch hook.
 export type DocumentRelationship = 'prime' | 'update' | 'fork' | 'reference' | 'continue_draft'
 
-// Shared with LibraryPane.tsx's lineage link labels so a jump target's
-// display name matches exactly what a row shows for itself.
+// Shared with LibraryPane.tsx's lineage link labels so a jump target is called
+// what its row is called.
 export function getDocumentDisplayName(output: OutputInfo, t: TFunction): string {
-  return (
-    output.original_filename ??
-    t('navShell.libraryPane.itemLabel', {
-      type: output.output_type,
-      date: output.created_at,
-    })
-  )
+  return documentName(output, t('navShell.libraryPane.untitled'))
+}
+
+// A link stands alone, so it carries the date the row shows beside the name.
+export function getDocumentLinkName(output: OutputInfo, t: TFunction): string {
+  const name = getDocumentDisplayName(output, t)
+  if (output.original_filename !== null) return name
+  return t('navShell.libraryPane.itemLabel', {
+    name,
+    date: new Date(output.created_at).toLocaleDateString(),
+  })
 }
 
 // Option C (decisions.id=827): small glyph beside the date, full
@@ -139,6 +144,7 @@ export function DocumentRow({
       type="button"
       className="document-row document-row--interactive"
       data-selected={selected ? '' : undefined}
+      data-output-id={output.id}
       onClick={onSelect}
     >
       <span className="document-row__name">{name}</span>
