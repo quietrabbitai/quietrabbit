@@ -1,4 +1,9 @@
 {
+  "errorScreen": {
+    "title": "Something went wrong on this screen.",
+    "body": "What you had saved is still there. Text you had typed and not sent may be lost.",
+    "reload": "Reload"
+  },
   "auth": {
     "createAccount": {
       "heading": "Create your account",
