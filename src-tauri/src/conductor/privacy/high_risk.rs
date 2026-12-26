@@ -7,7 +7,10 @@
 //
 // TWO INPUTS. check_fact judges a saved fact (label and value). check_document
 // reads free text with no label field. Both return Findings: which kinds, and how
-// often. NO VALUE AND NO POSITION leaves this module, so nothing here can print one.
+// often; a Findings holds no value and no position, so nothing made of it can print
+// one. locate (items.id=1087) returns where each one stands, for the reviews of
+// outgoing text only: never stored, never logged, and its Debug shows the kind alone.
+// Both read the same scan, so there is ONE set of rules.
 //
 // A CALLER ASKS BY ROUTE (Findings::treatment). The answer is taken over every kind
 // found, through one exhaustive match, so no caller can forget a class.
@@ -190,6 +193,58 @@ impl Findings {
     fn add(&mut self, kind: Kind) {
         let c = &mut self.counts[kind as usize];
         *c = c.saturating_add(1);
+    }
+}
+
+/// Where one detail stands in a text (byte offsets on character boundaries).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Hit {
+    pub kind: Kind,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl std::fmt::Debug for Hit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hit")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a scan writes: the counts, and the positions when a caller asked for them.
+struct Scan<'a> {
+    found: &'a mut Findings,
+    hits: Option<&'a mut Vec<Hit>>,
+    /// Where each kind was last counted, so a value named and shaped counts once,
+    /// with the index of its hit.
+    counted: [(usize, usize); Kind::ALL.len()],
+}
+
+impl Scan<'_> {
+    /// `at` is what the rules count by; `range` is read only when positions are
+    /// wanted, and widens the hit when the same detail is counted again.
+    fn count(&mut self, kind: Kind, at: usize, range: impl FnOnce() -> (usize, usize)) {
+        let (last, hit) = self.counted[kind as usize];
+        let again = last == at;
+        if !again {
+            self.found.add(kind);
+        }
+        let mut index = hit;
+        if let Some(hits) = self.hits.as_deref_mut() {
+            let (start, end) = range();
+            match hits.get_mut(hit).filter(|_| again) {
+                Some(h) => {
+                    h.start = h.start.min(start);
+                    h.end = h.end.max(end);
+                }
+                None => {
+                    index = hits.len();
+                    hits.push(Hit { kind, start, end });
+                }
+            }
+        }
+        self.counted[kind as usize] = (at, index);
     }
 }
 
@@ -961,6 +1016,14 @@ struct PhraseRun {
 }
 
 impl PhraseRun {
+    fn close_if(&mut self, ends: bool, lower: &str) -> Option<(usize, usize)> {
+        if ends {
+            self.close(lower)
+        } else {
+            None
+        }
+    }
+
     fn push(&mut self, index: u16, start: usize, end: usize) {
         if self.len == 0 {
             self.start = start;
@@ -986,8 +1049,8 @@ impl PhraseRun {
         }
     }
 
-    /// Ends the run and says whether it was a phrase.
-    fn close(&mut self, lower: &str) -> bool {
+    /// Ends the run; where it stood when it was a phrase.
+    fn close(&mut self, lower: &str) -> Option<(usize, usize)> {
         let found = self.len >= 12
             && (self.valid || {
                 // "seed" and "phrase" are list words themselves, so the naming
@@ -1003,8 +1066,9 @@ impl PhraseRun {
                     .get(Kind::RecoveryPhrase.id())
                     .is_some_and(|k| k.text_labels.iter().any(|l| has_word(before, l)))
             });
+        let range = (self.start, self.end);
         *self = PhraseRun::default();
-        found
+        found.then_some(range)
     }
 }
 
@@ -1024,25 +1088,123 @@ fn list_index(word: &str) -> Option<u16> {
 }
 
 // ---------------------------------------------------------------------------
+// Where a detail ends (items.id=1087)
+//
+// The rules above say where a value STARTS; taking it out of a text needs all of
+// it. These only widen a range and decide nothing. LINEAR TIME holds here too: an
+// end already walked to is remembered, never walked to again from inside it.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Ends {
+    token: usize,
+    key_block: usize,
+}
+
+impl Ends {
+    /// The end of the run of characters with no space in it that holds `at`.
+    fn token(&mut self, text: &str, at: usize) -> usize {
+        if at >= self.token {
+            self.token = text[at..]
+                .find(char::is_whitespace)
+                .map_or(text.len(), |i| at + i);
+        }
+        self.token
+    }
+
+    /// A password or key: its token, without the sentence's own punctuation.
+    fn secret(&mut self, text: &str, at: usize) -> usize {
+        let end = self.token(text, at);
+        // A token longer than any sentence mark run is cut only at its last bytes.
+        let tail = &text.as_bytes()[at..end];
+        let marks = tail
+            .iter()
+            .rev()
+            .take(4)
+            .take_while(|b| b".,;)\"'`*".contains(b))
+            .count();
+        end - marks.min(tail.len().saturating_sub(1))
+    }
+
+    /// The end of the private key block whose "BEGIN " is at `at`: its END line,
+    /// else the end of the text.
+    fn key_block(&mut self, text: &str, at: usize) -> usize {
+        if at >= self.key_block {
+            self.key_block = text[at..].find("-----END").map_or(text.len(), |i| {
+                let from = at + i;
+                text[from..].find('\n').map_or(text.len(), |l| from + l)
+            });
+        }
+        self.key_block
+    }
+}
+
+/// The range of an identity or account value that starts at `start`: the words
+/// joined as one number, and what a full stop or slash still joins to it
+/// ("12345.67890").
+fn id_range(text: &str, start: usize) -> (usize, usize) {
+    let t = text.as_bytes();
+    let Some((s, e)) = next_word(t, start) else {
+        return (start, text.len());
+    };
+    let mut end = id_value(text, s, e).2.max(e);
+    for _ in 0..8 {
+        if !matches!(t.get(end), Some(b'.' | b'/')) {
+            break;
+        }
+        match next_word(t, end + 1) {
+            Some((ns, ne)) if ns == end + 1 && t[ns..ne].iter().any(u8::is_ascii_digit) => {
+                end = ne;
+            }
+            _ => break,
+        }
+    }
+    (start, end)
+}
+
+/// For a value found before its naming words: the digit words joined to it from
+/// the left ("1234 56789 is my passport number").
+fn joined_before(text: &str, mut start: usize) -> usize {
+    let t = text.as_bytes();
+    for _ in 0..8 {
+        let mut e = start;
+        while e > 0 && start - e < 18 && !is_word_byte(t[e - 1]) {
+            e -= 1;
+        }
+        let mut s = e;
+        while s > 0 && e - s < 30 && is_word_byte(t[s - 1]) {
+            s -= 1;
+        }
+        if s == e
+            || !text.is_char_boundary(e)
+            || !joins(&text[e..start])
+            || !t[s..e].iter().any(u8::is_ascii_digit)
+        {
+            break;
+        }
+        start = s;
+    }
+    start
+}
+
+// ---------------------------------------------------------------------------
 // The scan
 // ---------------------------------------------------------------------------
 
 /// Read `text`. `number_shapes` is false for a fact whose label says its value is a
 /// serial number or the like.
-fn scan(text: &str, number_shapes: bool, found: &mut Findings) {
+fn scan(text: &str, number_shapes: bool, found: &mut Findings, hits: Option<&mut Vec<Hit>>) {
     let words = words();
     // ASCII lowering keeps every byte where it was. label_end also takes a curly
     // apostrophe where a label has a straight one.
     let lower = text.to_ascii_lowercase();
     let t = text.as_bytes();
-    // Where each kind was last counted, so a value named and shaped counts once.
-    let mut counted = [usize::MAX; Kind::ALL.len()];
-    let mut count = |found: &mut Findings, kind: Kind, at: usize| {
-        if counted[kind as usize] != at {
-            counted[kind as usize] = at;
-            found.add(kind);
-        }
+    let mut out = Scan {
+        found,
+        hits,
+        counted: [(usize::MAX, usize::MAX); Kind::ALL.len()],
     };
+    let mut ends = Ends::default();
     // Words before this are part of a detail already counted.
     let mut shaped_to = 0;
     let mut run = PhraseRun::default();
@@ -1057,9 +1219,9 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings) {
         let index = list_index(lowered);
         let continues = run.len == 0 || phrase_gap(&text[previous_end..s]);
         let numbering = e - s <= 2 && t[s..e].iter().all(u8::is_ascii_digit);
-        let ends = !continues || (index.is_none() && !numbering);
-        if ends && run.close(&lower) {
-            count(found, Kind::RecoveryPhrase, previous_end);
+        let ends_run = !continues || (index.is_none() && !numbering);
+        if let Some(range) = run.close_if(ends_run, &lower) {
+            out.count(Kind::RecoveryPhrase, previous_end, || range);
         }
         if let Some(ix) = index {
             run.push(ix, s, e);
@@ -1093,7 +1255,14 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings) {
                     .map(|end| (Kind::NationalIdentityNumber, end))
             };
             if let Some((kind, end)) = shape {
-                count(found, kind, s);
+                out.count(kind, s, || {
+                    if kind == Kind::ApiKey && t[s..].starts_with(b"BEGIN ") {
+                        let dashes = t[..s].iter().rev().take_while(|&&b| b == b'-').take(5);
+                        (s - dashes.count(), ends.key_block(text, s))
+                    } else {
+                        (s, end)
+                    }
+                });
                 shaped_to = end;
             }
         }
@@ -1135,14 +1304,23 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings) {
                     }),
             };
             if let Some(v) = value {
-                count(found, label.kind, v);
+                out.count(label.kind, v, || match label.kind.class() {
+                    Class::HighRisk if v < s => id_range(text, joined_before(text, v)),
+                    Class::HighRisk => id_range(text, v),
+                    Class::SecurityCode => (v, next_word(t, v).map_or(text.len(), |w| w.1)),
+                    Class::Secret if label.kind == Kind::Pin => {
+                        let digits = t[v..].iter().take_while(|b| b.is_ascii_digit()).count();
+                        (v, v + digits)
+                    }
+                    Class::Secret => (v, ends.secret(text, v)),
+                });
             }
             // The longest label that matches here is the one meant.
             break;
         }
     }
-    if run.close(&lower) {
-        count(found, Kind::RecoveryPhrase, previous_end);
+    if let Some(range) = run.close(&lower) {
+        out.count(Kind::RecoveryPhrase, previous_end, || range);
     }
 }
 
@@ -1178,8 +1356,18 @@ fn label_end(lower: &str, at: usize, label: &str) -> Option<usize> {
 /// What a whole document holds: the kinds and how often.
 pub fn check_document(text: &str) -> Findings {
     let mut found = Findings::default();
-    scan(text, true, &mut found);
+    scan(text, true, &mut found, None);
     found
+}
+
+/// Where each detail check_document counts stands in `text`, one per count and in
+/// no set order; hits of different kinds may overlap. For a review of outgoing
+/// text only. Never store or log what this returns.
+pub fn locate(text: &str) -> Vec<Hit> {
+    let mut found = Findings::default();
+    let mut hits = Vec::new();
+    scan(text, true, &mut found, Some(&mut hits));
+    hits
 }
 
 /// What a saved fact holds: its value read as text, and what its label says it is.
@@ -1196,7 +1384,7 @@ pub fn check_fact(label: &str, value: &str) -> Findings {
             .iter()
             .any(|v| has_word(&label, v));
     let mut found = Findings::default();
-    scan(value, number_shapes, &mut found);
+    scan(value, number_shapes, &mut found, None);
 
     let value = value.trim();
     let listed = |list: &[String]| list.iter().any(|v| has_word(&label, v));
