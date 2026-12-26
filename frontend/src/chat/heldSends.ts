@@ -68,7 +68,15 @@ export function takeForSend(c: Composer, text: string): Composer {
   let draft = c.draft
   if (draft.trim() === text) draft = ''
   else if (draft.startsWith(`${text}\n`)) draft = draft.slice(text.length + 1)
-  return { ...c, draft, placed: null }
+  // Whatever of a refused message stays in the box stays marked as its Persona's.
+  let placed = c.placed
+  if (placed && draft !== c.draft) {
+    placed =
+      draft !== '' && placed.text.startsWith(`${text}\n`)
+        ? { ...placed, text: placed.text.slice(text.length + 1) }
+        : null
+  }
+  return { ...c, draft, placed }
 }
 
 /** Whether to say that a message sent from a chat since left is back in the box. */

@@ -64,6 +64,26 @@ assert.equal(takeForSend(refused(sent('plan me'), 'A', 'plan me', false), 'plan 
 // A send of other text leaves the box alone.
 assert.equal(takeForSend(typed(composer('A'), 'draft'), 'Continue').draft, 'draft')
 
+// A send of other text leaves a refused message marked: it does not follow into
+// another Persona's box, and it keeps its notice (Jason's ruling 2).
+c = takeForSend(refused(sent('private to A'), 'A', 'private to A', true), 'Continue')
+assert.equal(c.draft, 'private to A')
+assert.equal(awayNotice(c), true)
+assert.equal(shownAs(c, 'B').draft, '')
+assert.equal(shownAs(shownAs(c, 'B'), 'A').draft, 'private to A')
+
+// Two waiting, one re-sent (after an approval): the other stays marked.
+c = refused(refused(shownAs(composer('A'), 'B'), 'A', 'one', true), 'A', 'two', true)
+c = takeForSend(shownAs(c, 'A'), 'two')
+assert.equal(c.draft, 'one')
+assert.equal(awayNotice(c), true)
+assert.equal(shownAs(c, 'B').draft, '')
+assert.equal(shownAs(shownAs(c, 'B'), 'A').draft, 'one')
+
+// Typed text below a refused one that is re-sent is the person's own, and follows.
+c = takeForSend(refused(typed(sent('x'), 'mine'), 'A', 'x', false), 'x')
+assert.equal(shownAs(c, 'B').draft, 'mine')
+
 // The pane routes every draft change through this, and never drops a refused text.
 const pane = readFileSync(new URL('./ChatPane.tsx', import.meta.url), 'utf8')
 assert.ok(!pane.includes("current === '' ? text : current"))
