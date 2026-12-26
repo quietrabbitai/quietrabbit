@@ -4,7 +4,7 @@ import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 
 /** Commands */
 export const commands = {
-	noteHiddenError: (kind: HiddenErrorKind, sqliteCode: number | null) => __TAURI_INVOKE<void>("note_hidden_error", { kind, sqliteCode }),
+	noteHiddenError: (kind: HiddenErrorKind, sqliteCode: number | null) => typedError<null, string>(__TAURI_INVOKE("note_hidden_error", { kind, sqliteCode })),
 	submitFocusRun: (request: SubmitFocusRunRequest) => typedError<SubmitFocusRunResponse, string>(__TAURI_INVOKE("submit_focus_run", { request })),
 	getRunOutput: (runId: string, personaId: string) => typedError<GetRunOutputResponse, string>(__TAURI_INVOKE("get_run_output", { runId, personaId })),
 	/**

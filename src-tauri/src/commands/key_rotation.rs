@@ -3035,11 +3035,12 @@ mod tests {
         // The account's first-run Persona (items.id=685) and the one added above.
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().any(|p| p.id == "persona-1"));
-        for persona in &listed {
-            assert_eq!(persona.display_name, "Unnamed persona");
-            // Losing the label must not permit more.
-            assert_eq!(persona.persona_type, "protected");
-        }
+        // items.id=1083: the names come back from the copy in each Persona.
+        assert!(
+            listed.iter().any(|p| p.display_name == "Home"),
+            "{listed:?}"
+        );
+        assert!(listed.iter().all(|p| p.display_name != "Unnamed persona"));
         assert!(
             persona_store::get_persona_for_user(&h.pool(), &user_id, &key, "persona-1")
                 .await

@@ -142,6 +142,27 @@ pub fn add_notice(user_dir: &Path, codes: &[&str]) -> std::io::Result<()> {
     std::fs::write(user_dir.join(NOTICE_FILE), all.join("\n"))
 }
 
+/// After the names were restored from their copies (items.id=1083): a waiting
+/// notice says some Persona names are lost only if `lost`. One that is already
+/// dismissed is not brought back.
+pub fn settle_names_notice(user_dir: &Path, lost: bool) -> std::io::Result<()> {
+    let mut codes = read_notice(user_dir);
+    let concerned = codes
+        .iter()
+        .any(|c| c == "names" || c == "settings_unreadable");
+    if !concerned {
+        return Ok(());
+    }
+    codes.retain(|c| c != "names");
+    if lost {
+        codes.push("names".to_owned());
+    }
+    if codes.is_empty() {
+        return dismiss_notice(user_dir);
+    }
+    std::fs::write(user_dir.join(NOTICE_FILE), codes.join("\n"))
+}
+
 pub fn dismiss_notice(user_dir: &Path) -> std::io::Result<()> {
     io::remove_if_exists(&user_dir.join(NOTICE_FILE)).map(drop)
 }

@@ -149,6 +149,15 @@ pub async fn set_aside_damaged_persona_file(
         "account_file_unreadable".to_owned()
     })?;
     migrations::forget_migrated_files_of_user(&user_id);
+    if kind == DamagedKind::PersonalFacts {
+        // The new file gets its copy of the Persona's name back.
+        crate::persistence::persona_label_store::reconcile(
+            &pool,
+            &user_id,
+            &crate::auth::registry::key_hex(&dek),
+        )
+        .await;
+    }
     log::warn!("persona_files: a damaged Persona file was set aside");
     Ok(())
 }

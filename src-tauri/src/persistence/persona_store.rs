@@ -393,6 +393,15 @@ pub async fn create_persona(
         return Err(e);
     }
 
+    // items.id=1083: the second copy. A failure is made good at the next
+    // sign-in.
+    if crate::persistence::persona_label_store::copy(creator_user_id, key_hex, &entry)
+        .await
+        .is_err()
+    {
+        log::warn!("create_persona: the copy of the name was not written");
+    }
+
     Ok(Persona {
         id: persona_id.to_owned(),
         display_name: display_name.to_owned(),

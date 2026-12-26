@@ -233,7 +233,7 @@
         "otherSettingsLost": "Some other settings couldn't be read.",
         "sharingLost": "Your sharing code or your shares may be lost. If so, your code is new: check codes again with each person and share again.",
         "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them.",
-        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names, your sharing code and your sharing folders."
+        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your sharing code and your sharing folders."
       },
       "notice": {
         "chatHistory": "The chat history for {{persona}} is damaged and couldn't be carried over.",
@@ -242,7 +242,7 @@
         "focusNotes": "The notes for a Focus in {{persona}} are damaged and couldn't be carried over.",
         "topicState": "The working state of a Topic in {{persona}} is damaged and couldn't be carried over.",
         "sharedCopy": "A copy of a Persona shared with you is damaged and couldn't be carried over. It only comes back after the person sharing it changes something.",
-        "savedConnections": "Your saved connections, keys and Persona names are damaged and couldn't be carried over.",
+        "savedConnections": "Your saved connections and keys are damaged and couldn't be carried over.",
         "cloudChatSignIns": "Your Cloud Chat sign-ins are damaged and couldn't be carried over.",
         "savedResultFiles": "A file saved with a result in {{persona}} is damaged and couldn't be carried over.",
         "settingsFile": "Your settings file was damaged, so Quiet Rabbit made a new one.",
@@ -256,7 +256,7 @@
         "otherSettingsLost": "Some other settings couldn't be read.",
         "sharingLost": "Your sharing code or your shares may be lost. If so, your code is new: check codes again with each person and share again.",
         "mainFileRestored": "Quiet Rabbit's main file was damaged or missing, so it used its spare copy. A recent change to limits or sharing may be missing: check them.",
-        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your Persona names, your sharing code and your sharing folders."
+        "settingsUnreadable": "Nothing in your settings file could be read, so Quiet Rabbit made a new one: check your provider keys and choices, your spending limits, your sharing code and your sharing folders."
       }
     },
     "rotationErrors": {
