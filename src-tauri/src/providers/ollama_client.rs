@@ -16,6 +16,15 @@
 //! reading the prompt) and [`STALL_WAIT`] between lines after it. A slow
 //! machine that keeps producing tokens is never cut off.
 //!
+//! Every inference call sends `"think": false` (items.id=1100): a model that
+//! thinks before it answers can otherwise spend its whole `num_predict` on
+//! hidden thinking and return an empty reply. On the bundled Ollama (0.40.19,
+//! server/routes.go) the field is refused only when true for a model without
+//! thinking; false is accepted for every model and turns thinking off where the
+//! model allows it, so it is sent always, with no `/api/show` lookup. Ollama
+//! puts any thinking text in its own `thinking` field, which nothing here
+//! reads: only `response` and `message.content` become reply text.
+//!
 //! `generate_streamed` (items.id=1080) is the same call with each piece also
 //! handed to a `StreamSink` as it arrives, and a token that stops it. The
 //! sink gets reply text: nothing here logs or Debug-prints it.
@@ -569,6 +578,8 @@ impl OllamaClient {
             "model": request.model_id,
             "prompt": request.prompt,
             "stream": true,
+            // items.id=1100: see the module doc on thinking.
+            "think": false,
             "options": {
                 "temperature": options.temperature,
                 "top_p": options.top_p,
@@ -792,6 +803,8 @@ impl OllamaClient {
                 "content": m.content,
             })).collect::<Vec<_>>(),
             "stream": true,
+            // items.id=1100: see the module doc on thinking.
+            "think": false,
             "options": {
                 "temperature": opts.temperature,
                 "top_p": opts.top_p,
@@ -3361,5 +3374,159 @@ mod tests {
         let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
         assert_eq!(OllamaClient::new().unload_loaded_models().await, 0);
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    // -- items.id=1100: thinking is turned off on every inference call -------
+
+    fn user_says(text: &str) -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            role: crate::providers::types::ChatRole::User,
+            content: text.to_owned(),
+        }]
+    }
+
+    /// generate, generate_streamed and chat each send `"think": false` (a JSON
+    /// boolean, not a string) beside the prompt or messages.
+    #[tokio::test]
+    async fn every_local_inference_call_sends_think_false() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let chat_reply = ndjson(vec![line(serde_json::json!({
+            "model": "local-model", "message": {"role": "assistant", "content": "ok"},
+            "done": true
+        }))]);
+        let server = LoopbackServer::start(vec![a_reply(), a_reply(), chat_reply]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let client = OllamaClient::new();
+        let plain = client.generate(&generate_request()).await;
+        let streamed = client
+            .generate_streamed(
+                &generate_request(),
+                &Heard::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        let chatted = client
+            .chat(&user_says("hi"), "local-model", "chat", None)
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(plain.expect("generate").content, "ok");
+        assert_eq!(streamed.result.expect("generate_streamed").content, "ok");
+        assert_eq!(chatted.expect("chat").content, "ok");
+        let sent = server.captured();
+        let paths: Vec<&str> = sent.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["/api/generate", "/api/generate", "/api/chat"]);
+        for call in &sent {
+            let body = call.json();
+            assert_eq!(
+                body["think"],
+                serde_json::json!(false),
+                "{}: {body}",
+                call.path
+            );
+        }
+        assert_eq!(sent[0].json()["prompt"], serde_json::json!("hi"));
+        assert_eq!(
+            sent[2].json()["messages"][0]["content"],
+            serde_json::json!("hi")
+        );
+    }
+
+    /// The field is sent only on inference: the unload request (an empty
+    /// /api/generate with keep_alive 0, which Ollama answers before it looks
+    /// at thinking) carries none.
+    #[tokio::test]
+    async fn the_unload_request_carries_no_think_field() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let (port, seen) = ps_listener();
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(port);
+        assert_eq!(OllamaClient::new().unload_loaded_models().await, 2);
+        crate::ollama_sidecar::force_trust_for_test(false);
+        for request in seen.lock().unwrap().iter() {
+            let body: serde_json::Value =
+                serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert!(body.get("think").is_none(), "{body}");
+        }
+    }
+
+    /// Thinking text that still arrives (a model that cannot turn it off, or an
+    /// Ollama that ignores the field) is in Ollama's own `thinking` field. It
+    /// reaches neither the reply, nor the streamed sink, nor received_text,
+    /// whether it comes before the answer or is all there is: an empty reply
+    /// stays empty, so the chat shows its plain message (emptyReplyNotice).
+    #[tokio::test]
+    async fn thinking_text_never_reaches_the_reply_or_the_sink() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let thought = |v: serde_json::Value| line(v);
+        let server = LoopbackServer::start(vec![
+            ndjson(vec![
+                thought(
+                    serde_json::json!({"model": "local-model", "response": "", "thinking": "SECRET-PLAN-1", "done": false}),
+                ),
+                piece("the answer"),
+                line(serde_json::json!({"model": "local-model", "response": "", "done": true})),
+            ]),
+            ndjson(vec![
+                thought(
+                    serde_json::json!({"model": "local-model", "response": "", "thinking": "SECRET-PLAN-2", "done": false}),
+                ),
+                line(
+                    serde_json::json!({"model": "local-model", "response": "", "done": true,
+                                        "done_reason": "length"}),
+                ),
+            ]),
+            ndjson(vec![
+                line(serde_json::json!({"model": "local-model",
+                    "message": {"role": "assistant", "content": "", "thinking": "SECRET-PLAN-3"}, "done": false})),
+                line(serde_json::json!({"model": "local-model",
+                    "message": {"role": "assistant", "content": "chat answer"}, "done": true})),
+            ]),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let client = OllamaClient::new();
+
+        let heard = Heard::default();
+        let out = client
+            .generate_streamed(&generate_request(), &heard, &CancellationToken::new())
+            .await;
+        let empty = client.generate(&generate_request()).await;
+        let chatted = client
+            .chat(&user_says("hi"), "local-model", "chat", None)
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        let reply = out.result.expect("a reply");
+        assert_eq!(reply.content, "the answer");
+        assert_eq!(out.received_text, "the answer");
+        assert_eq!(heard.text(), "the answer");
+        let empty = empty.expect("an empty reply is still a reply");
+        assert_eq!(
+            empty.content, "",
+            "only thinking arrived: the reply is empty"
+        );
+        assert_eq!(chatted.expect("chat").content, "chat answer");
+        for text in [
+            &reply.content,
+            &empty.content,
+            &out.received_text,
+            &heard.text(),
+        ] {
+            assert!(!text.contains("SECRET-PLAN"), "{text}");
+        }
+    }
+
+    /// Every inference payload in this file's code turns thinking off: each
+    /// `"stream": true` request body (generate and chat) has its `"think": false`.
+    #[test]
+    fn each_inference_payload_in_the_source_turns_thinking_off() {
+        let code = include_str!("ollama_client.rs");
+        let code = code.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let bodies = code.matches("\"stream\": true,").count();
+        assert_eq!(bodies, 2, "generate_into and chat");
+        assert_eq!(code.matches("\"think\": false,").count(), bodies);
     }
 }
