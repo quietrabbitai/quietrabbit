@@ -135,6 +135,16 @@
       "licence": "Llama 3.1 Community License Agreement",
       "where": "Not in this package. Quiet Rabbit downloads it from Ollama's library only if you choose it.",
       "note": "Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved. Licence: https://www.llama.com/llama3_1/license/ Acceptable Use Policy: https://www.llama.com/llama3_1/use-policy/"
+    },
+    {
+      "name": "Qwen2.5 7B",
+      "version": "",
+      "licence": "Apache-2.0",
+      "where": "Not in this package. Quiet Rabbit downloads it from Ollama's library only if you choose it.",
+      "note": "Qwen2.5 7B is a model by the Qwen team at Alibaba Cloud, licensed under the Apache License 2.0 according to its model card.",
+      "texts": [
+        "licenses/spdx/Apache-2.0.txt"
+      ]
     }
   ],
   "source_offer": [
