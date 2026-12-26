@@ -568,8 +568,8 @@ mod tests {
             ("commands/consent.rs", 1),
             ("commands/execution.rs", 3),
             ("commands/messages.rs", 2),
-            // items.id=908: the disclosure logger of a new draft version.
-            ("conductor/fact_check_apply.rs", 1),
+            // conductor/fact_check_apply.rs held one for the disclosure logger of a
+            // new draft version's output scan, which items.id=1086 removed.
             ("conductor/scheduled_sweep.rs", 1),
         ];
         let found: Vec<(String, usize)> = production_files()

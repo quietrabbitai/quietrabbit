@@ -87,8 +87,6 @@ use crate::conductor::failure::{
 };
 use crate::conductor::guard;
 use crate::conductor::memory_broker::MemoryBroker;
-use crate::conductor::privacy::output_scan::{scan_output, ScanIntensity};
-use crate::conductor::privacy::types::sensitivity_severity;
 use crate::conductor::privacy::{logger::DisclosureLoggerForRun, PrivacyGateway};
 use crate::conductor::reentry::{self, ReentryError, ReentryPlan};
 use crate::conductor::routing_tier_yaml::RoutingTierYaml;
@@ -5166,28 +5164,11 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         let sensitivity = self.output_sensitivity().to_owned();
         let output_id = Uuid::new_v4().to_string();
 
-        // items.id=416 (decisions.id=767): Privacy Guardian classification
-        // established once, at creation, rather than deferred to whenever a
-        // later action (e.g. a Library copy) first triggers it -- outputs
-        // are immutable after this point (output_store.rs's own header:
-        // the only later mutation is delete-time content-zeroing), so a
-        // scan computed here can never go stale. execution_tier is the HIGHEST tier
-        // any completed step of the run used (items.id=922: highest_tier_used over the
-        // TaskTrack's routing_tier_used, 1 when no step ran), not the run's ceiling:
-        // the tier is only the disclosure row's execution_tier (scan_output blocks on
-        // the Privacy Filter result and, without it, on severity), and a local pick
-        // under an external ceiling is tier 1.
-        let scan_result = scan_output(
-            &self.privacy_gateway.as_ref().unwrap().logger,
-            "output-creation",
-            &focus_run_id,
-            &final_content,
-            self.task_track.as_ref().map(highest_tier_used).unwrap_or(1),
-            sensitivity_severity(&sensitivity),
-            ScanIntensity::Full,
-        )
-        .await
-        .map_err(|e| LifecycleError::PrivacyScan(e.to_string()))?;
+        // items.id=1086: no privacy scan here any more. The full output scan that
+        // items.id=416 ran on every finished output (decisions.id=767) had no reader
+        // once items.id=498 retired the old Library copy: copying and exporting go
+        // through the copy review, which scans what leaves. The row reads back as
+        // "never scanned" (pg_scan_completed_at NULL); the columns stay, unused.
 
         // items.id=592: the output names the model and task type of the step whose
         // content it is (the last step on the track, as final_content above). A last
@@ -5213,7 +5194,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             &final_content,
             &sensitivity,
             Some(&output_id),
-            Some(&scan_result),
+            None,
             &metadata,
         )
         .await
@@ -6596,18 +6577,6 @@ pub(crate) fn steps_name_persona_context(steps: &[ActionDefinition]) -> bool {
                 .iter()
                 .any(|t| t == "persona_context")
     })
-}
-
-/// items.id=922: the highest execution tier any completed step of the run actually used
-/// (`routing_tier_used`: 1 local, 2 external, 3 frontier), clamped to 1..=3, and 1 when no
-/// step has completed. What the output-creation scan logs as its execution_tier.
-pub(crate) fn highest_tier_used(track: &TaskTrack) -> u8 {
-    track
-        .steps()
-        .iter()
-        .map(|s| s.routing_tier_used.clamp(1, 3) as u8)
-        .max()
-        .unwrap_or(1)
 }
 
 /// Gate3 look-ahead: the execution tier of the step after `step_index`, under
@@ -8528,30 +8497,6 @@ mod tests {
         s
     }
 
-    /// items.id=922: highest_tier_used is the highest tier a completed step used, 1 for an
-    /// empty track, and clamped to 1..=3 (a value out of range cannot leave the scale).
-    #[test]
-    fn the_highest_tier_used_is_the_max_over_completed_steps() {
-        let mut t = TaskTrack::new();
-        assert_eq!(highest_tier_used(&t), 1);
-        t.add_step(tiered("a", 1));
-        assert_eq!(highest_tier_used(&t), 1);
-        t.add_step(tiered("b", 2));
-        t.add_step(tiered("c", 1));
-        assert_eq!(
-            highest_tier_used(&t),
-            2,
-            "a later local step does not lower it"
-        );
-        t.add_step(tiered("d", 3));
-        assert_eq!(highest_tier_used(&t), 3);
-        let mut odd = TaskTrack::new();
-        odd.add_step(tiered("x", 0));
-        assert_eq!(highest_tier_used(&odd), 1);
-        odd.add_step(tiered("y", 9));
-        assert_eq!(highest_tier_used(&odd), 3);
-    }
-
     /// items.id=908: a saved Writing Assistant draft is checked against the user's
     /// words, and only such a draft: not a reply of another Focus or step, a cut
     /// draft, or one that carries the crisis block. In quick mode the notes are
@@ -8674,16 +8619,15 @@ mod tests {
         .await;
     }
 
-    /// items.id=922: the output-creation scan logs the tier the run's steps used, not the
-    /// Focus ceiling. A run whose ceiling is external but whose steps all went local logs
-    /// tier 1; one with an external step logs 2. What the scan blocks is unchanged (a
-    /// separate characterization below pins that it does not read the tier).
+    /// items.id=1086: a finished run is saved without the full output scan. It writes
+    /// no "output-creation" disclosure row, whatever tier its steps used, and its
+    /// output reads back as never scanned.
     #[tokio::test]
-    async fn the_output_scan_logs_the_highest_tier_used_not_the_ceiling() {
+    async fn a_finished_run_is_saved_without_the_output_scan() {
         with_temp_data_root(async {
-            for (steps, expected) in [
-                (vec![tiered("a", 1), tiered("b", 1)], 1u8),
-                (vec![tiered("a", 1), tiered("b", 2), tiered("c", 1)], 2u8),
+            for steps in [
+                vec![tiered("a", 1), tiered("b", 1)],
+                vec![tiered("a", 1), tiered("b", 2), tiered("c", 1)],
             ] {
                 let mut run = tier3_ready_run(false);
                 run._focus_max_permitted_tier = ExternalAccess::AnonymousRequired;
@@ -8709,12 +8653,25 @@ mod tests {
                     .lock()
                     .unwrap()
                     .clone();
-                let scan: Vec<_> = writes
-                    .iter()
-                    .filter(|w| w.action_id == "output-creation")
-                    .collect();
-                assert_eq!(scan.len(), 1, "{writes:?}");
-                assert_eq!(scan[0].execution_tier, expected);
+                assert!(
+                    writes.iter().all(|w| w.action_id != "output-creation"),
+                    "{writes:?}"
+                );
+                let listed = crate::persistence::output_store::list_outputs(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(!listed.is_empty());
+                for o in &listed {
+                    assert_eq!(o.pg_scan_completed_at, None, "saved as never scanned");
+                }
             }
         })
         .await;

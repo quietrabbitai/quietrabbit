@@ -63,6 +63,9 @@ pub struct DisclosureAggregate {
     pub event_type: String,
     pub provider: Option<String>,
     pub override_declined: bool,
+    /// The rows were written by the old Library copy's scan (action_id
+    /// "clipboard-copy-<output id>"), which refused a blocked copy (items.id=1086).
+    pub old_copy: bool,
     pub rows: i64,
     /// Fields shared as they were plus fields shared in a general form.
     pub shared: i64,
@@ -210,13 +213,20 @@ pub async fn disclosure_aggregates(
     days: impl Into<DayRule>,
 ) -> Result<DisclosureAggregates, SharedLogError> {
     use crate::commands::shared_log_deck::{
-        sql_list, HOLD_EVENTS, REVIEW_MARK_EVENTS, SEND_EVENTS,
+        sql_list, HOLD_EVENTS, OLD_COPY_ACTION_ID_PREFIX, REVIEW_MARK_EVENTS, SEND_EVENTS,
     };
     let sends = sql_list(&SEND_EVENTS);
     let holds = sql_list(&HOLD_EVENTS);
     let marks = sql_list(&REVIEW_MARK_EVENTS);
     let approvals = sql_list(&["gate3_promotion_approved", "gate3_pf_no_spans"]);
     let took_out = took_out_predicate();
+    // items.id=1086: the totals row carries no action_id, so the rows of the old
+    // Library copy are grouped apart and flagged. substr, not LIKE: LIKE ignores
+    // case and treats _ and % as wildcards.
+    let old_copy = format!(
+        "(substr(action_id, 1, {}) = '{OLD_COPY_ACTION_ID_PREFIX}')",
+        OLD_COPY_ACTION_ID_PREFIX.len()
+    );
     let sql = format!(
         "WITH t AS MATERIALIZED (
              SELECT {ROW_COLUMNS}
@@ -224,15 +234,15 @@ pub async fn disclosure_aggregates(
              WHERE (routing_tier > 1 OR {took_out})
                AND (?2 IS NULL OR created_at >= ?2))
          SELECT 'E' AS kind, day, focus_run_id, '' AS action_id, ev AS event_type, provider,
-                override_declined, COUNT(*) AS n, SUM(shared_n) AS shared_n,
-                SUM(withheld_n) AS withheld_n, 0 AS gate1, 0 AS approved, 0 AS marked,
-                0 AS held
+                override_declined, {old_copy} AS old_copy, COUNT(*) AS n,
+                SUM(shared_n) AS shared_n, SUM(withheld_n) AS withheld_n, 0 AS gate1,
+                0 AS approved, 0 AS marked, 0 AS held
            FROM t
           WHERE ev NOT IN {sends}
-          GROUP BY day, focus_run_id, ev, provider, override_declined
+          GROUP BY day, focus_run_id, ev, provider, override_declined, {old_copy}
          UNION ALL
          SELECT 'A', MAX(CASE WHEN ev IN {sends} OR ev IN {holds} THEN day END),
-                focus_run_id, action_id, '', MAX(provider), 0, 1, 0,
+                focus_run_id, action_id, '', MAX(provider), 0, 0, 1, 0,
                 COALESCE(MAX(CASE WHEN ev = 'gate1_pass' THEN withheld_n END), 0),
                 MAX(ev = 'gate1_pass'), MAX(ev IN {approvals}), MAX(ev IN {marks}),
                 MAX(ev IN {holds})
@@ -256,6 +266,7 @@ pub async fn disclosure_aggregates(
                 event_type: r.try_get("event_type")?,
                 provider: r.try_get("provider")?,
                 override_declined: r.try_get::<i64, _>("override_declined")? != 0,
+                old_copy: r.try_get::<i64, _>("old_copy")? != 0,
                 rows: r.try_get("n")?,
                 shared: r.try_get("shared_n")?,
                 withheld: r.try_get("withheld_n")?,
