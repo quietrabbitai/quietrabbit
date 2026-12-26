@@ -122,10 +122,12 @@ ignore = [
     # Rechecked 2026-12-26 (items.id=1092, crates.io): the lock has tauri-utils
     # 2.9.3, which requires urlpattern ^0.3 (0.3.0 uses unic-ucd-ident).
     # urlpattern 0.6.0 uses icu_properties instead of unic-*, and tauri-utils
-    # 2.10.0 and later require urlpattern ^0.6, so a tauri bump that brings
-    # tauri-utils 2.10 or later should remove all five. No `cargo update` does,
-    # because tauri 2.11.2 is what the lock holds.
-    { id = "RUSTSEC-2025-0075", reason = "unmaintained: unic-char-range, pulled by urlpattern 0.3.0 -> tauri-utils 2.9.3. No CVE; open-i18n/rust-unic project-wide unmaintained notice. urlpattern 0.6 has left unic-* and tauri-utils 2.10+ requires it (crates.io, 2026-12-26), so the path is a tauri bump, not a cargo update." },
+    # 2.10.0 and later require urlpattern ^0.6, so a tauri upgrade that brings
+    # tauri-utils 2.10 or later removes all five. `cargo update -p tauri` alone
+    # stops at 2.11.6; a plain `cargo update` (dry run) moves tauri to 2.12.7 and
+    # tauri-utils to 2.10.4 and removes them. That is a tauri upgrade, not a
+    # change to this file.
+    { id = "RUSTSEC-2025-0075", reason = "unmaintained: unic-char-range, pulled by urlpattern 0.3.0 -> tauri-utils 2.9.3. No CVE; open-i18n/rust-unic project-wide unmaintained notice. urlpattern 0.6 has left unic-* and tauri-utils 2.10+ requires it (crates.io, 2026-12-26), so the path is a tauri upgrade (tauri 2.12 in the lock), not a change to this list." },
     { id = "RUSTSEC-2025-0080", reason = "unmaintained: unic-common, same urlpattern -> tauri-utils chain as RUSTSEC-2025-0075 above." },
     { id = "RUSTSEC-2025-0081", reason = "unmaintained: unic-char-property, same urlpattern -> tauri-utils chain as RUSTSEC-2025-0075 above." },
     { id = "RUSTSEC-2025-0098", reason = "unmaintained: unic-ucd-version, same urlpattern -> tauri-utils chain as RUSTSEC-2025-0075 above." },
