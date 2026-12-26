@@ -345,8 +345,11 @@
       "dismiss": "Dismiss",
       "replyStatus": "A reply was saved, but its status wasn't. A reply that was cut short may look finished.",
       "personalFlag": "This reply may include your private information but wasn't marked private.",
-      "ocrText": "A document was saved, but the text read from its image wasn't. You can add the document again.",
-      "extractedText": "A document was saved, but its text couldn't be read, so it won't appear in searches. You can still open the original."
+      "ocrText": "A document was saved, but the text read from its image wasn't. Quiet Rabbit will try again the next time you sign in.",
+      "extractedText": "A document was saved, but its text couldn't be read, so it won't appear in searches. You can still open the original.",
+      "imageUnreadable": "A document was saved, but the text in its image couldn't be read, so it won't appear in searches.",
+      "imageWaiting": "A document was saved. The text in its image can't be read yet, because the part of Quiet Rabbit that reads images isn't installed. It will be read once that is there.",
+      "textEncoding": "A document was saved, but its text couldn't be read, so it won't appear in searches. Save the file as UTF-8 and add it again."
     }
   },
   "navShell": {
@@ -678,6 +681,11 @@
       "detailLoadError": "Could not load this output: {{message}}",
       "viewButton": "View",
       "closeView": "Close",
+      "textState": {
+        "image_pending": "The text in this image hasn't been read yet. It's read once the part of Quiet Rabbit that reads images is installed.",
+        "image_failed": "The text in this image couldn't be read.",
+        "encoding": "This file's text couldn't be read. Save it as UTF-8 and add it again."
+      },
       "copyButton": "Copy document",
       "importButton": "Import new version",
       "importPending": "Importing…",

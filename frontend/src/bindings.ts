@@ -408,6 +408,12 @@ export const commands = {
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
 	exported_at: string | null,
+	/**
+	 *  items.id=1090: why an imported document has no searchable text
+	 *  (output_store::TEXT_STATE_*). Read for get_output only; null on the
+	 *  list commands.
+	 */
+	text_state: string | null,
 } | null, string>(__TAURI_INVOKE("get_predecessor", { outputId, personaId })),
 	getFocusBuilderSession: (focusId: string | null) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_focus_builder_session", { focusId })),
 	submitFocusBuilderStep: (sessionId: string, input: NotImplementedPlaceholder) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("submit_focus_builder_step", { sessionId, input })),
@@ -1054,6 +1060,14 @@ export const commands = {
 	hideChatSearchOffer: () => typedError<null, string>(__TAURI_INVOKE("hide_chat_search_offer")),
 	/**  Opens a licence page in the default browser. */
 	openChatSearchTerms: (page: SearchTermsPage) => typedError<null, string>(__TAURI_INVOKE("open_chat_search_terms", { page })),
+	imageReaderModelStatus: () => typedError<ImageReaderStatus, string>(__TAURI_INVOKE("image_reader_model_status")),
+	/**
+	 *  items.id=1090: starts the download of the image reader, or returns the one
+	 *  already running. Progress comes on "task-progress" and
+	 *  `cancel_local_model_install` stops it. It has no providers row, so it is
+	 *  never offered or routed to as a chat model.
+	 */
+	downloadImageReaderModel: () => typedError<string, string>(__TAURI_INVOKE("download_image_reader_model")),
 	/**
 	 *  items.id=1098: starts the download of the search model, or returns the one
 	 *  already running. Progress comes on "task-progress" as for a local model,
@@ -2443,6 +2457,17 @@ export type HeldView = {
 	releasable: boolean,
 };
 
+/**  items.id=1090: where the image reader stands. */
+export type ImageReaderStatus = {
+	/**
+	 *  "installed" | "downloading" | "not_installed" | "unavailable" (the
+	 *  local AI did not answer, or its copy is not the pinned one).
+	 */
+	state: string,
+	/**  The running download, for progress and cancel. */
+	task_id: string | null,
+};
+
 /**
  *  Why a credential change did not happen (or did not finish). Frontend-safe:
  *  no path, id or secret in any variant.
@@ -2920,6 +2945,12 @@ export type OutputInfo = {
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
 	exported_at: string | null,
+	/**
+	 *  items.id=1090: why an imported document has no searchable text
+	 *  (output_store::TEXT_STATE_*). Read for get_output only; null on the
+	 *  list commands.
+	 */
+	text_state: string | null,
 };
 
 /**

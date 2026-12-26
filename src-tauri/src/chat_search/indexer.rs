@@ -67,6 +67,7 @@ pub fn other_background_work() -> bool {
     crate::conductor::web_search::approval::store().detection_running()
         // items.id=1099's call comes before this task too: add it here.
         || crate::conductor::nightly_quality::is_running()
+        || crate::image_text::is_reading()
 }
 
 /// Whether anything that goes first is running for `user_id`.

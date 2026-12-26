@@ -210,7 +210,7 @@ impl Fixture {
                 PERSONA,
                 output,
                 version,
-                text.as_bytes(),
+                &std::sync::Arc::new(text.as_bytes().to_vec()),
             )
             .await
             .unwrap();

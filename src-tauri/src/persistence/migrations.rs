@@ -352,6 +352,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/outputs_022.sql"),
     },
     SchemaFile {
+        prefix: "outputs",
+        version: 23,
+        sql: include_str!("../../schema/outputs_023.sql"),
+    },
+    SchemaFile {
         prefix: "personal",
         version: 1,
         sql: include_str!("../../schema/personal_001.sql"),
@@ -4603,12 +4608,12 @@ mod tests {
 
         assert_eq!(
             result.expect("migration must apply cleanly"),
-            22,
+            23,
             "outputs_001 + outputs_002 + outputs_003 + outputs_004 + outputs_005 + \
              outputs_006 + outputs_007 + outputs_008 + outputs_009 + outputs_010 + \
              outputs_011 + outputs_012 + outputs_013 + outputs_014 + outputs_015 + \
-             outputs_016 + outputs_017 + outputs_018 + outputs_019 + outputs_020 must all apply \
-             in one pass"
+             outputs_016 + outputs_017 + outputs_018 + outputs_019 + outputs_020 + outputs_021 + outputs_022 + outputs_023 \
+             must all apply in one pass"
         );
 
         let mut conn =
@@ -6829,9 +6834,9 @@ mod tests {
             .await
             .expect("v11 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 12,
+            applied, 13,
             "outputs_011, outputs_012, outputs_013, outputs_014, outputs_015, outputs_016, \
-             outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+             outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         for (table, expected) in FOCUS_RUN_TABLES.iter().zip(before) {
@@ -6884,9 +6889,9 @@ mod tests {
             .await
             .expect("v12 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 11,
+            applied, 12,
             "outputs_012, outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, \
-             outputs_020, outputs_021 and outputs_022 were pending"
+             outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         let row: (i64, i64, i64) = sqlx::query_as(
@@ -6944,8 +6949,8 @@ mod tests {
             .await
             .expect("v13 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 10,
-            "outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 11,
+            "outputs_013, outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
         assert_eq!(row_count(&mut conn, "outputs").await, 1);
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -7023,8 +7028,8 @@ mod tests {
             .await
             .expect("v14 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 9,
-            "outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 10,
+            "outputs_014, outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         for table in [
@@ -7163,8 +7168,8 @@ mod tests {
             .await
             .expect("v15 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 8,
-            "outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 9,
+            "outputs_015, outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -7237,8 +7242,8 @@ mod tests {
             .await
             .expect("v16 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 7,
-            "outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 8,
+            "outputs_016, outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
@@ -7309,7 +7314,10 @@ mod tests {
         let applied = run_migrations(&mut conn, "outputs", Some(TEST_KEY_HEX))
             .await
             .expect("v21 must apply to a populated outputs.db");
-        assert_eq!(applied, 2, "outputs_021 and outputs_022 were pending");
+        assert_eq!(
+            applied, 3,
+            "outputs_021, outputs_022 and outputs_023 were pending"
+        );
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);
         assert_eq!(row_count(&mut conn, "outputs").await, 1);
         assert_eq!(row_count(&mut conn, "nightly_judge_drops").await, 0);
@@ -7336,8 +7344,8 @@ mod tests {
             .await
             .expect("v19 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 4,
-            "outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 5,
+            "outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         let row: (Option<String>, Option<String>) =
@@ -7369,8 +7377,8 @@ mod tests {
             .await
             .expect("v18 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 5,
-            "outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 6,
+            "outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         let row: (Option<String>, Option<String>) =
@@ -7407,8 +7415,8 @@ mod tests {
             .await
             .expect("v17 must apply to a populated outputs.db");
         assert_eq!(
-            applied, 6,
-            "outputs_017, outputs_018, outputs_019, outputs_020, outputs_021 and outputs_022 were pending"
+            applied, 7,
+            "outputs_017, outputs_018, outputs_019, outputs_020, outputs_021, outputs_022 and outputs_023 were pending"
         );
 
         assert_eq!(row_count(&mut conn, "focus_runs").await, 1);

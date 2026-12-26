@@ -149,6 +149,30 @@ pub async fn run_search_model_install<R: tauri::Runtime>(
     cancel_token: CancellationToken,
 ) -> Result<(), InstallError> {
     let tag = crate::providers::curated_models::SEARCH_MODEL_TAG;
+    install_without_row(handle, client, task_id, tag, cancel_token).await
+}
+
+/// items.id=1090: the download of the image reader, which has no providers row
+/// either. Images already waiting are read once it is there.
+pub async fn run_image_reader_install<R: tauri::Runtime>(
+    handle: &tauri::AppHandle<R>,
+    client: &OllamaClient,
+    task_id: &str,
+    cancel_token: CancellationToken,
+) -> Result<(), InstallError> {
+    let tag = crate::providers::curated_models::OCR_MODEL_TAG;
+    install_without_row(handle, client, task_id, tag, cancel_token).await?;
+    crate::image_text::work_arrived();
+    Ok(())
+}
+
+async fn install_without_row<R: tauri::Runtime>(
+    handle: &tauri::AppHandle<R>,
+    client: &OllamaClient,
+    task_id: &str,
+    tag: &str,
+    cancel_token: CancellationToken,
+) -> Result<(), InstallError> {
     if !pull_with_progress(handle, client, task_id, tag, cancel_token).await? {
         return Ok(());
     }
@@ -158,7 +182,7 @@ pub async fn run_search_model_install<R: tauri::Runtime>(
         return Err(e.into());
     }
     emit_progress(handle, &progress(task_id, "complete", None, None, None));
-    log::info!("ollama_install: the search model is installed");
+    log::info!("ollama_install: '{tag}' is installed");
     Ok(())
 }
 
@@ -608,6 +632,59 @@ mod tests {
         let events = collect_events(&app);
 
         let err = run_search_model_install(
+            app.handle(),
+            &OllamaClient::new(),
+            TASK,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::Ollama(OllamaModelError::DigestMismatch)),
+            "{err:?}"
+        );
+        let asked = server.captured();
+        let paths: Vec<&str> = asked.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["/api/pull", "/api/tags", "/api/delete"]);
+        assert_eq!(asked[0].json()["model"], tag);
+        assert_eq!(events.lock().unwrap().last().unwrap()["phase"], "failed");
+    }
+
+    /// items.id=1090: the image reader can be asked for.
+    #[tokio::test]
+    async fn the_image_reader_can_be_pulled() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::set(true);
+        let server = LoopbackServer::start(vec![Canned::json(200, "{\"status\":\"success\"}\n")]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+        let pulled = OllamaClient::new()
+            .pull_model(crate::providers::curated_models::OCR_MODEL_TAG)
+            .await;
+        assert!(pulled.is_ok(), "{:?}", pulled.err());
+    }
+
+    /// items.id=1090: an image reader that arrives under another digest is
+    /// removed and the download fails.
+    #[tokio::test]
+    async fn an_image_reader_with_the_wrong_digest_is_removed() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::set(true);
+        let _check = crate::providers::ollama_client::DigestCheckGuard::on();
+        let tag = crate::providers::curated_models::OCR_MODEL_TAG;
+        let listed = format!(
+            r#"{{"models":[{{"name":"{tag}","digest":"{}"}}]}}"#,
+            "0".repeat(64)
+        );
+        let server = LoopbackServer::start(vec![
+            Canned::json(200, "{\"status\":\"success\"}\n"),
+            Canned::json(200, &listed),
+            Canned::json(200, "{}"),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+        let app = tauri::test::mock_app();
+        let events = collect_events(&app);
+
+        let err = run_image_reader_install(
             app.handle(),
             &OllamaClient::new(),
             TASK,

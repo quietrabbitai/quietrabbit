@@ -20,6 +20,9 @@ assert.equal(writeFailedSuffix('reply_status'), 'replyStatus')
 assert.equal(writeFailedSuffix('personal_flag'), 'personalFlag')
 assert.equal(writeFailedSuffix('ocr_text'), 'ocrText')
 assert.equal(writeFailedSuffix('extracted_text'), 'extractedText')
+assert.equal(writeFailedSuffix('image_unreadable'), 'imageUnreadable')
+assert.equal(writeFailedSuffix('text_encoding'), 'textEncoding')
+assert.equal(writeFailedSuffix('image_waiting'), 'imageWaiting')
 for (const kind of ['something_new', '', 'toString', '__proto__']) {
   assert.equal(writeFailedSuffix(kind), 'generic', kind)
 }

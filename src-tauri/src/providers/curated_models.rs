@@ -28,8 +28,9 @@
 pub const CURATED_LOCAL_MODEL_TAGS: &[&str] = &["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b"];
 
 /// The vision-OCR model ingestion runs (commands/ingest.rs). Not a curated
-/// chat model: it is never routed to and never offered for install, but it is
-/// pinned below like the curated ones (items.id=1035 rider, Efficiency 15).
+/// chat model: no providers row, never routed to, never offered as one. It can
+/// be installed on its own (items.id=1090) and is pinned below like the curated
+/// ones (items.id=1035 rider, Efficiency 15).
 pub const OCR_MODEL_TAG: &str = "seriouswebby/paddleocr-vl-1.6:latest";
 
 /// The model search by meaning runs (items.id=1098), an optional download. It

@@ -931,7 +931,8 @@ impl OllamaClient {
     /// (`registry.ollama.ai`), never a user-suppliable host
     /// (decisions.id=840). This method enforces that itself (items.id=856):
     /// `tag` must be exactly one of
-    /// `providers::curated_models::CURATED_LOCAL_MODEL_TAGS`, otherwise
+    /// `providers::curated_models::CURATED_LOCAL_MODEL_TAGS`, the search model
+    /// or the image reader (items.id=1090), otherwise
     /// `OllamaModelError::ModelNotCurated` is returned before any
     /// connection is made. A host or path prefix, a digest, a different
     /// case or any tag nobody curated is refused. An accepted `tag` is
@@ -954,6 +955,7 @@ impl OllamaClient {
         }
         if !crate::providers::curated_models::is_curated_local_model_tag(tag)
             && tag != crate::providers::curated_models::SEARCH_MODEL_TAG
+            && tag != crate::providers::curated_models::OCR_MODEL_TAG
         {
             log::warn!(
                 "ollama_client: refusing to pull '{tag}': not in the curated local model set \

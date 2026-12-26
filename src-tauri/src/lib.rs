@@ -19,6 +19,7 @@ pub mod exit_deadline;
 pub mod final_failure;
 pub mod group_sync;
 pub mod hardware_probe;
+pub mod image_text;
 pub mod ipc;
 pub mod moving_day;
 // Ownership of the Ollama sidecar's processes: a process group on unix, a Job

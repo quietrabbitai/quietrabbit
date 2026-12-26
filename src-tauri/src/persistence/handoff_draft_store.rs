@@ -135,8 +135,9 @@ pub async fn store_draft(
         None,
         SENSITIVITY,
         ORIGINAL_FILENAME,
-        text.as_bytes(),
+        &std::sync::Arc::new(text.as_bytes().to_vec()),
         Some(text),
+        None,
     )
     .await
     .map_err(DraftError::Store)?;
@@ -477,8 +478,9 @@ mod tests {
             None,
             "general",
             "doc.txt",
-            b"an imported document",
+            &std::sync::Arc::new(b"an imported document".to_vec()),
             Some("an imported document"),
+            None,
         )
         .await
         .unwrap();
@@ -602,7 +604,7 @@ mod tests {
         let id = store(FOCUS, "a reply").await;
         delete(&id).await.unwrap();
 
-        output_store::backfill_ingested_content(USER, PERSONA, &kh(), &id, "text read late")
+        output_store::backfill_ingested_content(USER, PERSONA, &kh(), &id, Some("text read late"))
             .await
             .expect("matching no row is Ok");
 
