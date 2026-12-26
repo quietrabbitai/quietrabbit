@@ -284,6 +284,7 @@
       "noPendingPhrase": "That recovery phrase is no longer waiting to be confirmed. Start again to get a new one.",
       "confirmationFailed": "Those words don't match your new recovery phrase. Check the word numbers and try again. After several wrong tries the phrase is discarded and you start again.",
       "attemptNotSaved": "Quiet Rabbit couldn't write to your disk, so it didn't check your password. Make sure the disk isn't full, then try again.",
+      "passwordSettingsRefused": "This account's saved password settings are outside the accepted range, so the password was not checked.",
       "recoveryKeyUnverified": "Your password wasn't changed, and nothing else was either. First use \"Create a new recovery phrase\" on this screen, then change your password.",
       "internal": "Something went wrong. Try again, and if it keeps happening, restart Quiet Rabbit.",
       "currentPasswordWrong": "That isn't your current password.",
