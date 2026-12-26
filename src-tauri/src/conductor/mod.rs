@@ -45,6 +45,7 @@ mod instruction_pieces_measure;
 pub mod launch_config;
 pub mod library_sources;
 pub mod lifecycle;
+pub mod loop_guard;
 pub mod memory_broker;
 pub mod model_block;
 pub mod model_capability;

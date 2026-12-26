@@ -332,4 +332,28 @@ mod run {
             println!("MISS {miss}");
         }
     }
+
+    /// What the loop guard says of the measured drafts.
+    #[test]
+    #[ignore = "reads QR_DRAFTS_OUT"]
+    fn loops_in_the_measured_drafts() {
+        let path = std::env::var("QR_DRAFTS_OUT").expect("QR_DRAFTS_OUT");
+        let (mut read, mut flagged) = (0, 0);
+        for (n, line) in std::fs::read_to_string(path)
+            .expect("drafts")
+            .lines()
+            .enumerate()
+        {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let Some(draft) = row["draft"].as_str().filter(|_| row["drafted"] == true) else {
+                continue;
+            };
+            read += 1;
+            if crate::conductor::loop_guard::first_repeat(draft).is_some() {
+                flagged += 1;
+                println!("LOOP line {} {}", n + 1, row["id"]);
+            }
+        }
+        println!("loops: {flagged} of {read}");
+    }
 }
