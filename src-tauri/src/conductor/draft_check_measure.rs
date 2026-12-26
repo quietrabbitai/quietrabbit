@@ -10,6 +10,9 @@
 //!   QR_DRAFTS_OUT=<file.jsonl> QR_DRAFTS_RUNS=3 \
 //!     cargo test --lib draft_check_measure -- --ignored --nocapture
 //!
+//! QR_DRAFTS_FIRST_TURN=1 stops after the request, to see whether the opening step
+//! asks a question (`brief_json` is what its model wrote).
+//!
 //! Synthetic requests only. It never reads a real data directory and never uses
 //! the app's own ports.
 
@@ -152,7 +155,10 @@ mod run {
                         _ => "a personal note",
                     }
                 );
-                let turns: Vec<&str> = if request.mode == "quick" {
+                let mut brief_json = None;
+                let turns: Vec<&str> = if std::env::var("QR_DRAFTS_FIRST_TURN").is_ok() {
+                    vec![&request.request]
+                } else if request.mode == "quick" {
                     vec![&request.request, &purpose]
                 } else {
                     vec![&request.request, "Go ahead", &purpose]
@@ -199,6 +205,14 @@ mod run {
                         .as_ref()
                         .and_then(|t| t.steps().last())
                         .is_some_and(|s| s.action_id.ends_with("_voice"));
+                    if let Some(s) = run
+                        .task_track
+                        .iter()
+                        .flat_map(|t| t.steps())
+                        .find(|s| s.action_id == "brief")
+                    {
+                        brief_json = Some(format!("{:?}", s.content));
+                    }
                     if std::env::var("QR_DRAFTS_TRACE").is_ok() {
                         for s in run.task_track.iter().flat_map(|t| t.steps()) {
                             println!("STEP {} {:?}", s.action_id, s.content);
@@ -238,6 +252,7 @@ mod run {
                     "request": request.request,
                     "notes": notes.flatten(),
                     "draft": draft,
+                    "brief_json": brief_json,
                     "status": status,
                     "drafted": drafted,
                     "turns": used,
