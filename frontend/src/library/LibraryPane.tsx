@@ -368,19 +368,26 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   }, [outputs, pendingLineageTarget, applyLineageSelection])
 
   // items.id=1088: back to the list, at the row the document was opened from.
-  // items.id=1098: an open document takes the place of the list, so the row can
-  // be focused only once the list is shown again.
+  // items.id=1098: an open document takes the place of the list, so its row can
+  // be focused only once the list is shown again. The export panel closes with
+  // the list on screen: its row is focused at once, and nothing is stored.
   const paneRef = useRef<HTMLElement>(null)
   const viewRef = useRef<HTMLDivElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
   const returnTo = useRef<string | null>(null)
   const viewing = action === 'view'
+  const toRow = useCallback((outputId: string | null) => {
+    const row = paneRef.current?.querySelector<HTMLElement>(`[data-output-id="${outputId}"]`)
+    row?.scrollIntoView({ block: 'nearest' })
+    row?.focus()
+  }, [])
   const closeView = useCallback(() => {
-    returnTo.current = selectedOutputId
+    if (viewing) returnTo.current = selectedOutputId
+    else toRow(selectedOutputId)
     setAction(null)
     setViewedOutput(null)
     setViewError(null)
-  }, [selectedOutputId])
+  }, [viewing, selectedOutputId, toRow])
 
   useLayoutEffect(() => {
     if (viewing) {
@@ -390,11 +397,9 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
       return
     }
     if (returnTo.current === null) return
-    const row = paneRef.current?.querySelector<HTMLElement>(`[data-output-id="${returnTo.current}"]`)
+    toRow(returnTo.current)
     returnTo.current = null
-    row?.scrollIntoView({ block: 'nearest' })
-    row?.focus()
-  }, [viewing, selectedOutputId])
+  }, [viewing, selectedOutputId, toRow])
 
   // 'Copy document': the stored text, read fresh, then the review.
   const handleCopy = useCallback(() => {

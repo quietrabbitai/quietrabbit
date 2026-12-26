@@ -28,4 +28,10 @@ assert.ok(!after.includes('<ExportPanel') && !after.includes('<CopyReviewNotice'
 assert.match(after, /!rowListed && !viewing && rowPanels/)
 assert.match(read('./BroughtIntoView.tsx'), /new ResizeObserver\([\s\S]*scrollIntoView\(\{ block: 'nearest' \}\)/)
 
+// Closing the export panel changes nothing the effect below watches, so the row
+// is focused at once; only an open document leaves a row stored.
+const closing = pane.slice(pane.indexOf('const closeView ='), pane.indexOf('// \'Copy document\''))
+assert.match(closing, /if \(viewing\) returnTo\.current = selectedOutputId\s*else toRow\(selectedOutputId\)/)
+assert.ok(!/^\s*returnTo\.current = selectedOutputId/m.test(closing), 'no row is stored otherwise')
+
 console.log('panelPlacement.test.ts: ok')
