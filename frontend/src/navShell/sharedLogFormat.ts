@@ -72,6 +72,8 @@ export function sentenceKey(key: string): string {
       return 'navShell.shared.sentence.choiceWithdrawn'
     case 'choice.ceilingRaised':
       return 'navShell.shared.sentence.choiceCeilingRaised'
+    case 'choice.savedHere':
+      return 'navShell.shared.sentence.choiceSavedHere'
     case 'choice.standingUsed':
       return 'navShell.shared.sentence.choiceStandingUsed'
     case 'choice.sensitiveOverride':

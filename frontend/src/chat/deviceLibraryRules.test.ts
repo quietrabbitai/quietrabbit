@@ -96,11 +96,11 @@ for (const file of screenFiles) {
   const api = code('deviceLibraryApi.ts')
   const calls = api.match(/devSimulatedDeviceLibrary\(\)/g) ?? []
   const guards = api.match(/if \(import\.meta\.env\.DEV\) \{/g) ?? []
-  assert.equal(calls.length, 9)
+  assert.equal(calls.length, 10)
   assert.equal(guards.length, calls.length, 'each simulated call sits in an import.meta.env.DEV block')
   const bindings = fs.readFileSync(path.join(srcDir, 'bindings.ts'), 'utf8')
   const used = [...api.matchAll(/commands\.(\w+)\(/g)].map((m) => m[1])
-  assert.equal(new Set(used).size, 9)
+  assert.equal(new Set(used).size, 10)
   for (const name of used) assert.ok(bindings.includes(`${name}: (`), `commands.${name} is not in the bindings`)
 }
 // The fake is imported by the API module and its own test only (this test names it

@@ -774,7 +774,8 @@
         "sentWebSearch": "You opened a web search in DuckDuckGo.",
         "sentWebSearchPrivate": "You opened a web search in DuckDuckGo that included private details.",
         "choiceWebSearchCancelled": "You cancelled a web search. Nothing was sent.",
-        "tookCopied": "You copied text after a privacy check. Quiet Rabbit can't tell where it went."
+        "tookCopied": "You copied text after a privacy check. Quiet Rabbit can't tell where it went.",
+        "choiceSavedHere": "You saved a private detail, and it stays on this computer."
       }
     },
     "webSearch": {
@@ -909,6 +910,35 @@
       "notLoadedRetry": "Try again",
       "notLoadedClose": "Close",
       "contentHeadReclaimTitle": "Click to collapse Cloud Chat and bring QR chat forward"
+    },
+    "held": {
+      "tag": "On this computer only",
+      "reason": "This looks like {{kind}}, so it stays on this computer. Quiet Rabbit won't send this saved fact to an online AI service, share it or give it to another Persona. If you type it into a chat yourself, this doesn't cover that.",
+      "marked": "An earlier value here was kept on this computer, so this one is too.",
+      "notOne": "It isn't one",
+      "allowAgain": "Allow this to be shared again",
+      "confirmText": "This fact can then be shared and sent online where your other settings allow it.",
+      "confirm": "Treat as ordinary",
+      "cancel": "Keep it here",
+      "notSaved": "This looks like {{kind}}, so it wasn't saved.",
+      "noSecrets": "Quiet Rabbit doesn't save passwords, PINs or keys yet.",
+      "noSecurityCodes": "Quiet Rabbit doesn't save card security codes.",
+      "noPhrases": "Quiet Rabbit doesn't save recovery phrases.",
+      "kind": {
+        "card_number": "a card number",
+        "bank_account": "a bank account number",
+        "iban": "an IBAN",
+        "passport": "a passport number",
+        "drivers_licence": "a driver's licence number",
+        "national_id": "a national ID number",
+        "national_identity_number": "a national identity number",
+        "visa_number": "a visa number",
+        "password": "a password",
+        "pin": "a PIN",
+        "api_key": "an API key or token",
+        "recovery_phrase": "a recovery phrase",
+        "security_code": "a card security code"
+      }
     }
   },
   "copyReview": {

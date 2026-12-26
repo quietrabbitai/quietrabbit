@@ -85,12 +85,25 @@ export function saveDeviceFact(
   device: string,
   field: string,
   value: string,
+  notOne: boolean,
 ): Promise<DeviceResult<DeviceFact>> {
   if (import.meta.env.DEV) {
     const sim = devSimulatedDeviceLibrary()
     if (sim) return Promise.resolve(sim.setFact(device, field, value))
   }
-  return commands.setDeviceFact(personaId, focusId, device, field, value)
+  return commands.setDeviceFact(personaId, focusId, device, field, value, notOne)
+}
+
+/** items.id=973: "It isn't one". */
+export function releaseDeviceFact(
+  personaId: string,
+  factId: string,
+): Promise<DeviceResult<null>> {
+  // The dev stand-in holds nothing back, so there is nothing to release.
+  if (import.meta.env.DEV) {
+    if (devSimulatedDeviceLibrary()) return Promise.resolve({ status: 'ok', data: null })
+  }
+  return commands.releaseHeldFact(personaId, factId)
 }
 
 export function removeDeviceFact(
