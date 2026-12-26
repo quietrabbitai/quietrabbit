@@ -4,6 +4,7 @@ paths:
   - "frontend/src/main.tsx"
   - "frontend/src/ErrorBoundary.tsx"
   - "frontend/src/lib/contextMenu.ts"
+  - "src-tauri/src/cloud_chat_gpu_pane/linux/webview_fixes.rs"
   - "frontend/src/chat/heldSends.ts"
   - "frontend/src/library/**"
   - "src-tauri/src/commands/library.rs"
@@ -14,7 +15,11 @@ paths:
   Persona it was sent from is shown; unedited, it leaves the box again on a Persona change (typed text
   follows, decisions.id=1016). Every change of the box goes through this module.
 - RIGHT-CLICK (release builds). The webview's edit menu only on an enabled, writable text input or
-  textarea; blocked everywhere else (items.id=542).
+  textarea; blocked everywhere else (items.id=542). The page blocks (lib/contextMenu.ts) and Linux fills
+  (webview_fixes.rs menu_entries), and BOTH are needed: after preventDefault WebKitGTK still sends
+  `context-menu`, with an EMPTY menu and the hit test and place of the last menu it did allow. An empty
+  proposed menu gets no entry. No Copy outside those boxes (copy review). Only real clicks on a release
+  build show this (a debug build has the page block off).
 - RENDER ERROR. ErrorBoundary wraps App. createRoot's error callbacks log one fixed line: never an error
   object or message, which can hold personal text. Its window.location.reload() is the one allowed use of
   `location` (noUntrustedMarkup.test.ts).
