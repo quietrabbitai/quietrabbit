@@ -3,7 +3,7 @@
 // a chat. Excerpts cannot be selected (ChatSearch.css), so no text leaves this
 // screen without the copy review of the chat it opens.
 
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   commands,
@@ -13,12 +13,17 @@ import {
   type ChatWordResults,
 } from '../bindings'
 import { meaningView } from './meaningView'
+import { groupByChat, type ChatGroup } from './chatGroups'
+import { plainExcerpt } from './plainExcerpt'
 import { latestReads } from '../lib/reads'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { ChatSearchDownload } from './ChatSearchDownload'
 import './ChatSearch.css'
 
+/** Chats shown at a time in each group. */
 const PAGE = 5
+/** Messages of one chat shown before "Show more". */
+const PER_CHAT = 3
 const DEBOUNCE_MS = 250
 
 interface ChatSearchProps {
@@ -26,9 +31,11 @@ interface ChatSearchProps {
   query: string
   onQueryChange: (query: string) => void
   onOpen: (chat: ChatInfo, messageId: string) => void
+  /** Where the download's quiet links stand: below the chat list. */
+  footer: HTMLElement | null
 }
 
-export function ChatSearch({ personaId, query, onQueryChange, onOpen }: ChatSearchProps) {
+export function ChatSearch({ personaId, query, onQueryChange, onOpen, footer }: ChatSearchProps) {
   const { t } = useTranslation()
   const asked = query.trim()
   return (
@@ -45,7 +52,7 @@ export function ChatSearch({ personaId, query, onQueryChange, onOpen }: ChatSear
       {asked !== '' && (
         <ChatSearchResults key={asked} personaId={personaId} query={asked} onOpen={onOpen} />
       )}
-      <ChatSearchDownload searching={asked !== ''} />
+      <ChatSearchDownload searching={asked !== ''} footer={footer} />
     </div>
   )
 }
@@ -129,11 +136,42 @@ function HitGroup({
 }) {
   const { t } = useTranslation()
   const [shown, setShown] = useState(PAGE)
+  const chats = groupByChat(hits)
   return (
     <section className="chat-search__group">
       <h3 className="chat-search__title">{title}</h3>
-      <ul className="chat-search__hits">
-        {hits.slice(0, shown).map((hit) => (
+      <ul className="chat-search__chats">
+        {chats.slice(0, shown).map((group) => (
+          <ChatHits key={group.chat.id} group={group} onOpen={onOpen} />
+        ))}
+      </ul>
+      {chats.length > shown && (
+        <button type="button" className="chat-search__more" onClick={() => setShown(shown + PAGE)}>
+          {t('navShell.chatSearch.showMore')}
+        </button>
+      )}
+    </section>
+  )
+}
+
+/** One chat's matching messages under its title, each opening at itself. */
+function ChatHits({
+  group,
+  onOpen,
+}: {
+  group: ChatGroup<ChatSearchHit>
+  onOpen: (chat: ChatInfo, messageId: string) => void
+}) {
+  const { t } = useTranslation()
+  const titleId = useId()
+  const [all, setAll] = useState(false)
+  return (
+    <li>
+      <h4 id={titleId} className="chat-search__chat">
+        {group.chat.title ?? t('navShell.chatHistoryList.untitled')}
+      </h4>
+      <ul className="chat-search__hits" aria-labelledby={titleId}>
+        {(all ? group.hits : group.hits.slice(0, PER_CHAT)).map((hit) => (
           <li key={hit.message_id}>
             <button
               type="button"
@@ -141,9 +179,6 @@ function HitGroup({
               onClick={() => onOpen(hit.chat, hit.message_id)}
             >
               <span className="chat-search__meta">
-                <span className="chat-search__chat">
-                  {hit.chat.title ?? t('navShell.chatHistoryList.untitled')}
-                </span>
                 <span>{new Date(hit.created_at).toLocaleString()}</span>
                 <span>
                   {hit.sender === 'user'
@@ -151,16 +186,16 @@ function HitGroup({
                     : t('navShell.chatSearch.reply')}
                 </span>
               </span>
-              <span className="chat-search__excerpt">{hit.excerpt}</span>
+              <span className="chat-search__excerpt">{plainExcerpt(hit.excerpt)}</span>
             </button>
           </li>
         ))}
       </ul>
-      {hits.length > shown && (
-        <button type="button" className="chat-search__more" onClick={() => setShown(shown + PAGE)}>
+      {!all && group.hits.length > PER_CHAT && (
+        <button type="button" className="chat-search__more" onClick={() => setAll(true)}>
           {t('navShell.chatSearch.showMore')}
         </button>
       )}
-    </section>
+    </li>
   )
 }

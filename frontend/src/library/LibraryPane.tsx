@@ -26,7 +26,7 @@
 // conversation -- that reasoning is unchanged, it's just enforced one
 // level up now.)
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useLayoutEffect } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
 import { commands, type OutputInfo } from '../bindings'
@@ -37,6 +37,7 @@ import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { importOutcome, importReport } from './importOutcome.ts'
 import { escapeClosesView } from './viewClose.ts'
 import { ExportPanel } from './ExportPanel'
+import { BroughtIntoView } from './BroughtIntoView'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
 import { CopyReviewModal } from '../copyReview/CopyReviewModal'
@@ -367,15 +368,38 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   }, [outputs, pendingLineageTarget, applyLineageSelection])
 
   // items.id=1088: back to the list, at the row the document was opened from.
+  // items.id=1098: an open document takes the place of the list, so its row can
+  // be focused only once the list is shown again. The export panel closes with
+  // the list on screen: its row is focused at once, and nothing is stored.
   const paneRef = useRef<HTMLElement>(null)
+  const viewRef = useRef<HTMLDivElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const returnTo = useRef<string | null>(null)
+  const viewing = action === 'view'
+  const toRow = useCallback((outputId: string | null) => {
+    const row = paneRef.current?.querySelector<HTMLElement>(`[data-output-id="${outputId}"]`)
+    row?.scrollIntoView({ block: 'nearest' })
+    row?.focus()
+  }, [])
   const closeView = useCallback(() => {
+    if (viewing) returnTo.current = selectedOutputId
+    else toRow(selectedOutputId)
     setAction(null)
     setViewedOutput(null)
     setViewError(null)
-    const row = paneRef.current?.querySelector<HTMLElement>(`[data-output-id="${selectedOutputId}"]`)
-    row?.scrollIntoView({ block: 'nearest' })
-    row?.focus()
-  }, [selectedOutputId])
+  }, [viewing, selectedOutputId, toRow])
+
+  useLayoutEffect(() => {
+    if (viewing) {
+      // The button that opened it is hidden now: the keyboard follows.
+      viewRef.current?.scrollIntoView({ block: 'nearest' })
+      closeRef.current?.focus({ preventScroll: true })
+      return
+    }
+    if (returnTo.current === null) return
+    toRow(returnTo.current)
+    returnTo.current = null
+  }, [viewing, selectedOutputId, toRow])
 
   // 'Copy document': the stored text, read fresh, then the review.
   const handleCopy = useCallback(() => {
@@ -582,6 +606,63 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
       ? 'navShell.libraryPane.viewImportedLink'
       : 'navShell.libraryPane.viewLibraryLink'
 
+  // items.id=1098: what belongs to the chosen row is drawn under it. While its
+  // document is open, the copy notice stands beside Close instead.
+  const copyNotice = (copyError !== null || copyState.phase !== 'idle') && (
+    <div className="library-pane__action-pane">
+      {copyError !== null && (
+        <p role="alert" className="library-pane__copy-error">
+          {sharedErrorText(t, copyError)}
+        </p>
+      )}
+      <CopyReviewNotice review={copyReview} />
+    </div>
+  )
+  const rowPanels = (
+    <>
+      {copyNotice && <BroughtIntoView>{copyNotice}</BroughtIntoView>}
+      {action === 'export' && selectedOutputId !== null && (
+        <BroughtIntoView key={selectedOutputId}>
+          <ExportPanel
+            outputId={selectedOutputId}
+            personaId={personaId}
+            onSaved={refreshList}
+            onClose={closeView}
+          />
+        </BroughtIntoView>
+      )}
+      {action === 'import' && (
+        <BroughtIntoView>
+          <div className="library-pane__action-pane">
+            {importStatus === 'pending' && <p>{t('navShell.libraryPane.importPending')}</p>}
+            {importStatus === 'success' && <p>{t('navShell.libraryPane.importSuccess')}</p>}
+            {importStatus === 'duplicate' && duplicateOf !== null && (
+              <output>
+                <p>
+                  {duplicateOf.name === null
+                    ? t('navShell.libraryPane.importDuplicateNoticeNoName')
+                    : t('navShell.libraryPane.importDuplicateNotice', { name: duplicateOf.name })}
+                </p>
+                <button type="button" onClick={handleOpenDuplicate}>
+                  {t('navShell.libraryPane.importDuplicateOpen')}
+                </button>
+                <button type="button" onClick={handleImportAnyway}>
+                  {t('navShell.libraryPane.importDuplicateImportAnyway')}
+                </button>
+              </output>
+            )}
+            {importStatus === 'error' && (
+              <p role="alert" className="library-pane__copy-error">
+                {sharedErrorText(t, importError ?? '')}
+              </p>
+            )}
+          </div>
+        </BroughtIntoView>
+      )}
+    </>
+  )
+  const rowListed = outputs.some((o) => o.id === selectedOutputId)
+
   return (
     <section
       className="library-pane"
@@ -651,7 +732,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         </p>
       )}
       {outputs.length > 0 && (
-        <ul className="library-pane__list">
+        <ul className="library-pane__list" hidden={viewing}>
           {outputs.map((output) => (
             <li key={output.id} className="library-pane__list-item">
               <DocumentRow
@@ -695,17 +776,21 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
                     />
                   </div>
                 )}
+              {output.id === selectedOutputId && !viewing && rowPanels}
             </li>
           ))}
         </ul>
       )}
 
-      {action === 'view' && (
+      {viewing && (
         // Focusable, so a click on the text keeps the keyboard in the pane.
-        <div className="library-pane__action-pane" tabIndex={-1}>
-          <button type="button" className="library-pane__close" onClick={closeView}>
-            {t('navShell.libraryPane.closeView')}
-          </button>
+        <div className="library-pane__action-pane library-pane__view" tabIndex={-1} ref={viewRef}>
+          <div className="library-pane__view-bar">
+            <button type="button" className="library-pane__close" onClick={closeView} ref={closeRef}>
+              {t('navShell.libraryPane.closeView')}
+            </button>
+            {copyNotice}
+          </div>
           {(viewedLineage.backward !== null || viewedLineage.forward.length > 0) && (
             <div className="library-pane__document-header">
               <LineageLinks lineage={viewedLineage} onNavigate={navigateToLineageTarget} openView={true} />
@@ -727,51 +812,8 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
           )}
         </div>
       )}
-      {(copyError !== null || copyState.phase !== 'idle') && (
-        <div className="library-pane__action-pane">
-          {copyError !== null && (
-            <p role="alert" className="library-pane__copy-error">
-              {sharedErrorText(t, copyError)}
-            </p>
-          )}
-          <CopyReviewNotice review={copyReview} />
-        </div>
-      )}
-      {action === 'export' && selectedOutputId !== null && (
-        <ExportPanel
-          key={selectedOutputId}
-          outputId={selectedOutputId}
-          personaId={personaId}
-          onSaved={refreshList}
-          onClose={closeView}
-        />
-      )}
-      {action === 'import' && (
-        <div className="library-pane__action-pane">
-          {importStatus === 'pending' && <p>{t('navShell.libraryPane.importPending')}</p>}
-          {importStatus === 'success' && <p>{t('navShell.libraryPane.importSuccess')}</p>}
-          {importStatus === 'duplicate' && duplicateOf !== null && (
-            <output>
-              <p>
-                {duplicateOf.name === null
-                  ? t('navShell.libraryPane.importDuplicateNoticeNoName')
-                  : t('navShell.libraryPane.importDuplicateNotice', { name: duplicateOf.name })}
-              </p>
-              <button type="button" onClick={handleOpenDuplicate}>
-                {t('navShell.libraryPane.importDuplicateOpen')}
-              </button>
-              <button type="button" onClick={handleImportAnyway}>
-                {t('navShell.libraryPane.importDuplicateImportAnyway')}
-              </button>
-            </output>
-          )}
-          {importStatus === 'error' && (
-            <p role="alert" className="library-pane__copy-error">
-              {sharedErrorText(t, importError ?? '')}
-            </p>
-          )}
-        </div>
-      )}
+      {/* A chosen document that the list does not hold keeps its panels. */}
+      {!rowListed && !viewing && rowPanels}
       <CopyReviewModal
         review={copyReview}
         labels={{ focusContext: t('copyReview.focusContext') }}
