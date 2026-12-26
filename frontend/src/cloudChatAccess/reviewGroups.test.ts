@@ -208,3 +208,42 @@ const span = (
 }
 
 console.log('reviewGroups: all assertions passed')
+
+// items.id=1087: spans marked same_as are one row with no fact_key, so one answer
+// goes to every place and nothing is remembered, even if "remember" were set.
+{
+  const same = (id: string, original: string, same_as: string | null): GroupableSpan => ({
+    ...span(id, null, original, 'high'),
+    same_as,
+  })
+  const spans = [
+    same('a', '4111 1111 1111 1111', 'same:0'),
+    same('b', '5555555555554444', null),
+    same('c', '4111-1111-1111-1111', 'same:0'),
+    // A mark never meets a fact key of the same spelling.
+    span('d', 'same:0', 'Dana'),
+  ]
+  const groups = groupByFactKey(spans)
+  assert.deepEqual(
+    groups.map((g) => g.occurrences.map((o) => o.span_id)),
+    [['a', 'c'], ['b'], ['d']],
+  )
+  for (const decision of ['release_original', 'keep_private'] as const) {
+    const sent = expandGroupDecision(groups[0], {
+      decision,
+      editedText: null,
+      saveForPersona: true,
+      rememberFor: 'all',
+    })
+    assert.deepEqual(
+      sent.map((d) => [d.span_id, d.decision, d.fact_key, d.remember]),
+      [
+        ['a', decision, null, 'no'],
+        ['c', decision, null, 'no'],
+      ],
+    )
+  }
+  // Another grouping is another review.
+  const review = (s: GroupableSpan[]) => reviewIdentity({ focus_run_id: 'r', spans: s })
+  assert.notEqual(review(spans), review(spans.map((s) => ({ ...s, same_as: null }))))
+}

@@ -3,7 +3,9 @@
 // OCCURRENCE of one group, answered once, and the answer is sent back as one
 // ElementDecision per occurrence with that occurrence's own span_id (so the server's
 // per-span rules and the one-row-per-occurrence audit log stay as they are). A span
-// with no fact_key is a group of its own. Grouping is the frontend's alone (D4 A,
+// with no fact_key is a group of its own, unless the server marked it same_as
+// (items.id=1087: one high-risk detail standing twice; one answer, never
+// remembered). Grouping is the frontend's alone (D4 A,
 // built on recommendation): the server still applies its rule to each span, so a
 // stale or forged client cannot widen an answer (since the items.id=952 follow-up L2
 // the server's edit check also reads the stored and the brace-cleaned form of a value
@@ -24,6 +26,8 @@ export interface GroupableSpan {
   suggestion: string | null
   review_tier: ReviewTier
   fact_key: string | null
+  /** items.id=1087: spans of one review with the same value. */
+  same_as?: string | null
   allowed?: SpanAllowedAnswers
 }
 
@@ -45,11 +49,18 @@ export interface ReviewGroup<T extends GroupableSpan> {
 const CAUTION: Record<ReviewTier, number> = { low: 0, medium: 1, high: 2 }
 
 /** Groups in the order of each group's first occurrence. */
+/** What puts two spans in one row. */
+function groupKey(span: GroupableSpan): string | null {
+  if (span.fact_key !== null) return `fact:${span.fact_key}`
+  return span.same_as ? `same:${span.same_as}` : null
+}
+
 export function groupByFactKey<T extends GroupableSpan>(spans: T[]): ReviewGroup<T>[] {
   const groups: ReviewGroup<T>[] = []
   const byKey = new Map<string, ReviewGroup<T>>()
   for (const span of spans) {
-    const existing = span.fact_key === null ? undefined : byKey.get(span.fact_key)
+    const key = groupKey(span)
+    const existing = key === null ? undefined : byKey.get(key)
     if (existing) {
       existing.occurrences.push(span)
       const a = allowedOf(span)
@@ -71,7 +82,7 @@ export function groupByFactKey<T extends GroupableSpan>(spans: T[]): ReviewGroup
       span: { ...span, allowed, review_tier: span.review_tier },
     }
     groups.push(group)
-    if (span.fact_key !== null) byKey.set(span.fact_key, group)
+    if (key !== null) byKey.set(key, group)
   }
   return groups
 }
@@ -147,6 +158,7 @@ export function reviewIdentity(payload: { focus_run_id: string; spans: Groupable
         s.suggestion,
         s.review_tier,
         s.fact_key,
+        s.same_as ?? null,
         allowed.release,
         allowed.standing_release,
       ]

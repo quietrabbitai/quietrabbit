@@ -327,6 +327,9 @@ pub struct ConsentSpanItem {
     /// span the Privacy Filter found; less only for a span raised by source. Display
     /// information for the frontend: the server applies the rule whatever it sends.
     pub allowed: crate::conductor::privacy::allowed_answers::AllowedAnswers,
+    /// items.id=1087: spans of this review with the same value are one question,
+    /// answered once. Good for this review only, and never remembered.
+    pub same_as: Option<String>,
 }
 
 /// Full payload for the consent_request push event emitted by gate3.

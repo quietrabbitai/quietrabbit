@@ -39,7 +39,10 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
   Opening goes through provider_credentials::opener (a scan pins that only it asks the OS).
 - RECORD. The disclosure row is written before the browser opens; no row, no open. disclosure_log.
   search_query (personal_015) keeps the approved text: a RECORDED EXCEPTION to the "no raw value in the
-  disclosure log" rule, for this column only. A launcher that starts and then fails is not detected, so
+  disclosure log" rule, for this column only. Its high-risk details are NOT kept: each is stored as its
+  kind in brackets ([card number]), in DbSearchLog, the one writer (items.id=1087, decisions.id=1012
+  addendum (10)); what opens is unchanged. A check that cannot run writes no row, so nothing opens. Rows
+  written earlier are not rewritten. A launcher that starts and then fails is not detected, so
   Copy is always shown.
 - THE CARD AND THE TRANSCRIPT. The card shortens the transcript. ChatPane's ResizeObserver keeps a
   transcript that showed its end at its end (webSearchRules.keepsEnd) and leaves a scrolled-up one.

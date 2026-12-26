@@ -63,6 +63,8 @@ sha2 = "0.10"
 # of other crates in the tree; declared directly here rather than relying
 # on that transitive path, same reasoning as getrandom above.
 regex = "1"
+# items.id=1087: every other place a high-risk detail stands, in one pass.
+aho-corasick = "1"
 
 # Hardware-capability detection (items.id=435) -- RAM/CPU probing for
 # hardware_probe.rs, matched against providers.hardware_requirement.

@@ -115,10 +115,10 @@ fn every_privacy_filter_call_is_known_and_every_outgoing_one_meets_the_patterns(
         match name.as_str() {
             "conductor/privacy/gate3.rs" => {
                 assert!(text.contains("with_high_risk(content_text, source_spans)"));
-                assert!(text.contains("high_risk::locate("));
+                assert!(text.contains("high_risk::locate_all("));
             }
             "conductor/web_search/check.rs" => {
-                assert!(text.contains("high_risk::locate(query)"));
+                assert!(text.contains("high_risk::locate_all(query)"));
             }
             _ => {}
         }

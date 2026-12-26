@@ -657,6 +657,167 @@ const NOT_A_SECRET: [&str; 47] = [
     "important",
 ];
 
+// Values of several words (items.id=1087). A passphrase has no fixed end, so it is
+// cut by a bounded rule: the closing quote of a quoted value; else plain words on
+// one line until punctuation, a number, a field name or an ordinary joining word,
+// PHRASE_WORDS at most. Everything is read inside VALUE_READ bytes of the start.
+
+/// The most words taken for one password or passphrase.
+const PHRASE_WORDS: usize = 8;
+/// The most digits in a PIN written in groups or in words.
+const PIN_DIGITS: usize = 12;
+
+/// Words that are taken to end a passphrase: they join or follow a sentence.
+const ENDS_A_PHRASE: &str = " a about after again also am an and any anyway are as at \
+    be because been before behind below above beside between btw but by can cannot \
+    cheers could day did do does don each email every for from had has have he her \
+    here his how however i if in inside into is it its just last let login may me \
+    might month must my near new next no not now of ok okay old on onto or our over \
+    please regards see she should since sincerely so still than thank thanks that \
+    the their them then there these they this those though time to today tomorrow \
+    tonight too under unless until user username was we week were what when where \
+    which while who whom why will with work works would year yes yesterday yet you \
+    your ";
+
+fn ends_a_phrase(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    ENDS_A_PHRASE.split_ascii_whitespace().any(|w| w == word)
+}
+
+/// The closing mark for the quote that stands before a value.
+fn closing_quote(open: char) -> Option<char> {
+    match open {
+        '"' | '\'' | '`' | '*' => Some(open),
+        '\u{201c}' => Some('\u{201d}'),
+        '\u{2018}' => Some('\u{2019}'),
+        _ => None,
+    }
+}
+
+/// Where the quoted value that starts at `at` ends: the closing quote on its line.
+fn quoted_end(text: &str, at: usize) -> Option<usize> {
+    let close = closing_quote(text.get(..at)?.chars().next_back()?)?;
+    let tail = window(text, at, at + VALUE_READ);
+    let line = &tail[..tail.find('\n').unwrap_or(tail.len())];
+    line.match_indices(close)
+        // An apostrophe inside a word closes nothing.
+        .find(|&(i, m)| {
+            !matches!(close, '\'' | '\u{2019}')
+                || !line[i + m.len()..].starts_with(char::is_alphanumeric)
+        })
+        .map(|(i, _)| at + i)
+        .filter(|&end| end > at)
+}
+
+/// Where a run of plain words that starts at `at` ends, with how many words it has
+/// and whether a later one reads as prose ("-ing", "-ed", "-ly"). None when the
+/// first word is not plain or has punctuation on it.
+fn phrase_end(text: &str, at: usize) -> Option<(usize, usize, bool)> {
+    let limit = floor_boundary(text, at + VALUE_READ);
+    let word_at = |from: usize| {
+        let tail = &text[from..limit];
+        let raw = &tail[..tail.find(char::is_whitespace).unwrap_or(tail.len())];
+        let word = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'', '*', '`']);
+        (raw, word)
+    };
+    let (raw, first) = word_at(at);
+    if first.is_empty() || raw != first || !first.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    // After a lower-case first word, a capital starts a new sentence.
+    let lower_only = first.chars().all(char::is_lowercase);
+    let (mut end, mut words, mut prose) = (at + first.len(), 1, false);
+    while words < PHRASE_WORDS {
+        let gap = text[end..limit].len() - text[end..limit].trim_start_matches([' ', '\t']).len();
+        if gap == 0 || gap > 3 {
+            break;
+        }
+        let (raw, word) = word_at(end + gap);
+        let number =
+            !word.is_empty() && word.len() <= 4 && word.bytes().all(|b| b.is_ascii_digit());
+        let plain = !word.is_empty()
+            && word.chars().all(char::is_alphabetic)
+            && !(lower_only && word.chars().any(char::is_uppercase))
+            && !ends_a_phrase(word);
+        // "Username:" names the next field.
+        if !(plain || number) || raw[word.len()..].starts_with(':') {
+            break;
+        }
+        prose |= ["ing", "ed", "ly"].iter().any(|s| word.ends_with(s));
+        end += gap + word.len();
+        words += 1;
+        if number || raw != word {
+            break;
+        }
+    }
+    Some((end, words, prose))
+}
+
+/// Whether a value that begins with a word of NOT_A_SECRET is a passphrase all the
+/// same ("correct horse battery staple"): four plain words or more, none of them
+/// reading as prose.
+fn opens_a_phrase(text: &str, at: usize, first: &str) -> bool {
+    !ends_a_phrase(first)
+        && !["ing", "ed", "ly"].iter().any(|s| first.ends_with(s))
+        && phrase_end(text, at).is_some_and(|(_, words, prose)| words >= 4 && !prose)
+}
+
+/// The end of a password that starts at `at`.
+fn password_end(text: &str, at: usize, ends: &mut Ends) -> usize {
+    let one = ends.secret(text, at);
+    if let Some(end) = quoted_end(text, at) {
+        return end;
+    }
+    phrase_end(text, at).map_or(one, |(end, _, _)| end.max(one))
+}
+
+const DIGIT_WORDS: [&str; 11] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "oh",
+];
+
+/// `word` without the sentence's punctuation after it.
+fn unmarked(word: &str) -> &str {
+    word.trim_end_matches(['.', ',', ';', ')', '"', '\'', '*', '`', '!', '?'])
+}
+
+/// Where a PIN that starts at `at` ends: one group of digits, more groups of the
+/// same size one space apart, or four or more digits written as words. `direct`
+/// (no ':' or "is" before it) takes one group only.
+fn pin_end(text: &str, at: usize, direct: bool) -> Option<usize> {
+    let tail = window(text, at, at + VALUE_READ);
+    let line = &tail[..tail.find(['\n', '\r', '\t']).unwrap_or(tail.len())];
+    let mut parts = line.split(' ');
+    let token = parts.next()?;
+    let is_word = |w: &str| DIGIT_WORDS.iter().any(|d| d.eq_ignore_ascii_case(w));
+    let spelled = is_word(unmarked(token));
+    let first = unmarked(token);
+    if !spelled && !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let size = first.len();
+    let mut digits = if spelled { 1 } else { size };
+    let mut end = at + first.len();
+    let mut more = unmarked(token) == token && !direct && (spelled || matches!(size, 1 | 2 | 4));
+    while more {
+        let Some(next) = parts.next() else { break };
+        let word = unmarked(next);
+        let same = if spelled {
+            is_word(word)
+        } else {
+            word.len() == size && word.bytes().all(|b| b.is_ascii_digit())
+        };
+        let add = if spelled { 1 } else { size };
+        if !same || digits + add > PIN_DIGITS {
+            break;
+        }
+        digits += add;
+        end += 1 + word.len();
+        more = word == next;
+    }
+    let single = !spelled && (4..=8).contains(&size) && digits == size;
+    (single || (4..=PIN_DIGITS).contains(&digits) && (spelled || digits > size)).then_some(end)
+}
+
 /// What a secret's naming word is followed by.
 #[derive(Clone, Copy, PartialEq)]
 enum Secret {
@@ -711,21 +872,21 @@ fn secret_value_after(text: &str, lower: &str, label_end: usize, what: Secret) -
     // one naming word, or a long run of them takes quadratic time.
     let tail = window(text, at, at + VALUE_READ);
     let token = tail.split_whitespace().next().unwrap_or("");
-    let token = token.trim_start_matches(['"', '\'', '(', '*', '`']);
+    let token = token.trim_start_matches(['"', '\'', '(', '*', '`', '\u{201c}', '\u{2018}']);
     at += tail.find(token).unwrap_or(0);
     let token = token.trim_end_matches(['.', ',', ';', ')', '"', '\'', '*', '`', '!', '?']);
     let ok = match what {
-        Secret::Pin => {
-            (4..=8).contains(&token.len())
-                && token.bytes().all(|b| b.is_ascii_digit())
-                && (!direct || at - label_end <= 8)
-        }
+        Secret::Pin => pin_end(text, at, direct).is_some() && (!direct || at - label_end <= 8),
         Secret::Password => {
-            (3..=128).contains(&token.len())
-                && token.chars().any(char::is_alphanumeric)
-                && !token.starts_with("http")
-                && !token.starts_with(['[', '<', '{'])
-                && !NOT_A_SECRET.contains(&token.to_ascii_lowercase().as_str())
+            // A quoted passphrase counts whatever its first word is.
+            let quoted = quoted_end(text, at).is_some_and(|end| text[at..end].contains(' '));
+            quoted
+                || (3..=128).contains(&token.len())
+                    && token.chars().any(char::is_alphanumeric)
+                    && !token.starts_with("http")
+                    && !token.starts_with(['[', '<', '{'])
+                    && (!NOT_A_SECRET.contains(&token.to_ascii_lowercase().as_str())
+                        || opens_a_phrase(text, at, token))
         }
         Secret::Key => token.len() >= 12 && token.bytes().any(|b| b.is_ascii_digit()),
     };
@@ -1287,7 +1448,9 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings, hits: Option<&mut
                     // Six digits after "pin code" is a postcode.
                     secret_value_after(text, &lower, end, what).filter(|&v| {
                         label.text != "pin code"
-                            || t[v..].iter().take_while(|b| b.is_ascii_digit()).count() != 6
+                            || pin_end(text, v, false).map_or(0, |end| {
+                                t[v..end].iter().filter(|b| b.is_ascii_digit()).count()
+                            }) != 6
                     })
                 }
                 Class::HighRisk => id_value_after(text, &lower, end)
@@ -1308,9 +1471,13 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings, hits: Option<&mut
                     Class::HighRisk if v < s => id_range(text, joined_before(text, v)),
                     Class::HighRisk => id_range(text, v),
                     Class::SecurityCode => (v, next_word(t, v).map_or(text.len(), |w| w.1)),
+                    // A direct PIN is one group: pin_end reads no further there.
                     Class::Secret if label.kind == Kind::Pin => {
-                        let digits = t[v..].iter().take_while(|b| b.is_ascii_digit()).count();
-                        (v, v + digits)
+                        let direct = text[end..v].trim().is_empty();
+                        (v, pin_end(text, v, direct).unwrap_or(v))
+                    }
+                    Class::Secret if label.kind == Kind::Password => {
+                        (v, password_end(text, v, &mut ends))
                     }
                     Class::Secret => (v, ends.secret(text, v)),
                 });
@@ -1361,12 +1528,160 @@ pub fn check_document(text: &str) -> Findings {
 }
 
 /// Where each detail check_document counts stands in `text`, one per count and in
-/// no set order; hits of different kinds may overlap. For a review of outgoing
-/// text only. Never store or log what this returns.
+/// no set order; hits of different kinds may overlap. Outgoing text takes
+/// locate_all. Never store or log what this returns.
 pub fn locate(text: &str) -> Vec<Hit> {
     let mut found = Findings::default();
     let mut hits = Vec::new();
     scan(text, true, &mut found, Some(&mut hits));
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Every place a detail stands (items.id=1087)
+// ---------------------------------------------------------------------------
+
+/// The fewest characters of a value that is looked for a second time. A card
+/// security code of three digits is too often part of something else.
+const REPEAT_MIN_CHARS: usize = 4;
+
+/// Whether `kind`'s value is words, where case counts and only the white space may
+/// differ. Every other value is digits and letters, however they are spaced.
+fn is_secret_text(kind: Kind) -> bool {
+    matches!(kind, Kind::Password | Kind::ApiKey | Kind::RecoveryPhrase)
+}
+
+/// What may stand inside one written number.
+fn is_spacing(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\r' | '\n' | '\u{a0}' | '\u{202f}' | '-' | '\u{2010}'
+            ..='\u{2013}' | '.' | '/'
+    )
+}
+
+/// A text with its spacing taken out (numbers) or evened (words), and where each of
+/// its bytes came from.
+#[derive(Default)]
+struct Even {
+    text: String,
+    at: Vec<usize>,
+}
+
+impl Even {
+    fn push(&mut self, c: char, from: usize) {
+        self.text.push(c);
+        self.at.extend(std::iter::repeat_n(from, c.len_utf8()));
+    }
+
+    fn numbers(text: &str) -> Even {
+        let mut even = Even::default();
+        // Spacing characters since the last one kept: more than two part numbers.
+        let mut gap = 0;
+        for (i, c) in text.char_indices() {
+            if is_spacing(c) {
+                gap += 1;
+                continue;
+            }
+            if gap > 2 {
+                even.push('\0', i);
+            }
+            gap = 0;
+            even.push(c.to_ascii_uppercase(), i);
+        }
+        even
+    }
+
+    fn words(text: &str) -> Even {
+        let mut even = Even::default();
+        for (i, c) in text.char_indices() {
+            if !c.is_whitespace() {
+                even.push(c, i);
+            } else if !even.text.ends_with(' ') {
+                even.push(' ', i);
+            }
+        }
+        even
+    }
+}
+
+/// `value` as two places of one detail compare: `kind`'s spacing rule applied.
+pub fn same_detail_key(kind: Kind, value: &str) -> String {
+    if is_secret_text(kind) {
+        Even::words(value).text
+    } else {
+        Even::numbers(value)
+            .text
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .replace('\0', " ")
+    }
+}
+
+/// locate, and every other place a detail it found stands, with or without its
+/// naming words: an answer about a detail must cover all of it. For outgoing text
+/// only; never store or log what this returns.
+pub fn locate_all(text: &str) -> Vec<Hit> {
+    let mut hits = locate(text);
+    hits.sort_by_key(|h| (h.start, h.end));
+    // How far the hits up to each one reach, to see an overlap at once.
+    let reach: Vec<(usize, usize)> = hits
+        .iter()
+        .scan(0, |far, h| {
+            *far = h.end.max(*far);
+            Some((h.start, *far))
+        })
+        .collect();
+    let taken = |start: usize, end: usize| {
+        let before = reach.partition_point(|&(s, _)| s < end);
+        before > 0 && reach[before - 1].1 > start
+    };
+    let mut repeats = Vec::new();
+    for words in [false, true] {
+        let mut kinds = Vec::new();
+        let mut values = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for h in hits.iter().filter(|h| is_secret_text(h.kind) == words) {
+            let value = same_detail_key(h.kind, &text[h.start..h.end]);
+            if value.chars().count() >= REPEAT_MIN_CHARS && seen.insert(value.clone()) {
+                kinds.push(h.kind);
+                values.push(value);
+            }
+        }
+        if values.is_empty() {
+            continue;
+        }
+        let even = if words {
+            Even::words(text)
+        } else {
+            Even::numbers(text)
+        };
+        // It fails only past billions of bytes of patterns. No repeat is then
+        // looked for, and the hits stand.
+        let Ok(finder) = aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .build(&values)
+        else {
+            continue;
+        };
+        for m in finder.find_iter(&even.text) {
+            let start = even.at[m.start()];
+            let last = even.at[m.end() - 1];
+            let end = last + text[last..].chars().next().map_or(0, char::len_utf8);
+            // Part of a longer word or number is not the detail.
+            let glued = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+            if !glued(text[..start].chars().next_back())
+                && !glued(text[end..].chars().next())
+                && !taken(start, end)
+            {
+                repeats.push(Hit {
+                    kind: kinds[m.pattern().as_usize()],
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+    hits.extend(repeats);
     hits
 }
 

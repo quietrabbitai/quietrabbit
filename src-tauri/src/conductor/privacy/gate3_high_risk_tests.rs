@@ -302,3 +302,90 @@ async fn gate3_itself_raises_them_for_an_outgoing_review_only() {
     let (result, _) = gate("an ordinary sentence", KeptPrivate::RemovesSpans).await;
     assert!(result.approved);
 }
+
+// items.id=1087 round two (c): the same detail twice is one question.
+
+/// The groups of `asked`: spans sharing same_as, in order of first appearance.
+fn questions(asked: &[ConsentSpanItem]) -> Vec<Vec<&str>> {
+    let mut groups: Vec<(Option<&str>, Vec<&str>)> = Vec::new();
+    for s in asked {
+        let id = s.same_as.as_deref();
+        match groups.iter_mut().find(|(g, _)| id.is_some() && *g == id) {
+            Some((_, list)) => list.push(&s.original_text),
+            None => groups.push((id, vec![&s.original_text])),
+        }
+    }
+    groups.into_iter().map(|(_, list)| list).collect()
+}
+
+#[tokio::test]
+async fn the_same_detail_in_other_spacing_is_one_question() {
+    let _root = root().await;
+    let text = "Card 4111 1111 1111 1111, again 4111-1111-1111-1111 and 4111111111111111.";
+    let (asked, _) = review(text, vec![], &[]).await;
+    assert_eq!(
+        questions(&asked),
+        [[CARD, "4111-1111-1111-1111", "4111111111111111"]]
+    );
+    assert!(asked.iter().all(|s| s.fact_key.is_none()));
+    assert!(!removed(text, &asked).contains(|c: char| c.is_ascii_digit()));
+}
+
+/// The second place has no naming word, so the patterns alone would miss it.
+#[tokio::test]
+async fn a_repeat_without_its_naming_word_is_covered_by_the_one_answer() {
+    let _root = root().await;
+    for text in [
+        "My passport number is 123456789. Please quote 123 456 789 on the form.",
+        "Please quote 123456789. My passport number is 123456789.",
+        "My PIN is 4821. Type 4821 twice.",
+        "password: blue monkey river\nAgain, blue monkey  river.",
+        "password: Rm4!vexed9 and once more Rm4!vexed9.",
+    ] {
+        let (asked, _) = review(text, vec![], &[]).await;
+        assert_eq!((questions(&asked).len(), asked.len()), (1, 2), "{text:?}");
+        let left = removed(text, &asked);
+        for part in ["123", "4821", "monkey", "vexed"] {
+            assert!(!left.contains(part), "{text:?}: {left}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn different_details_never_share_an_answer() {
+    let _root = root().await;
+    for text in [
+        "Card 4111 1111 1111 1111 and card 5555555555554444.",
+        "My PIN is 4821 and the CVV is 4821.",
+        "password: Sunflower9 and later the password is sunflower9",
+    ] {
+        let (asked, _) = review(text, vec![], &[]).await;
+        assert_eq!((questions(&asked).len(), asked.len()), (2, 2), "{text:?}");
+    }
+    // A span that holds more than the detail is its own question.
+    let text = "Card 4111 1111 1111 1111 expires, card 4111 1111 1111 1111 again.";
+    let wider = found(text, "4111 1111 1111 1111 expires", "secret");
+    let (asked, _) = review(text, vec![wider], &[]).await;
+    assert_eq!((questions(&asked).len(), asked.len()), (2, 2));
+}
+
+#[tokio::test]
+async fn part_of_a_longer_number_is_not_a_repeat() {
+    let _root = root().await;
+    for text in [
+        "My PIN is 4821. The meter reads 148210.",
+        "The CVV is 123. We live at 123 Elm Road.",
+    ] {
+        let (asked, _) = review(text, vec![], &[]).await;
+        assert_eq!(asked.len(), 1, "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_older_keep_private_covers_every_spacing() {
+    let _root = root().await;
+    standing(&key_of("account_number", CARD), "keep_private").await;
+    let text = "Card 4111 1111 1111 1111, again 4111-1111-1111-1111.";
+    let (asked, settled) = review(text, vec![], &[]).await;
+    assert_eq!((asked.len(), settled.len()), (0, 2));
+}
