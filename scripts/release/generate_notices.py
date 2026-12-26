@@ -75,6 +75,7 @@ NPM_MODULES = REPO / "frontend" / "node_modules"
 TAURI_CONFIG = REPO / "src-tauri" / "tauri.conf.json"
 NOTICES_CONFIG = REPO / "src-tauri" / "tauri.notices.conf.json"
 RELEASE_WORKFLOW = REPO / ".github" / "workflows" / "linux-release.yml"
+CURATED_MODELS = REPO / "src-tauri" / "src" / "providers" / "curated_models.rs"
 # As the release job's Tauri commands, which run in src-tauri/, must pass it.
 NOTICES_CONFIG_FLAG = "--config tauri.notices.conf.json"
 RELEASE_COMMANDS = ("cargo tauri build", "cargo tauri bundle")
@@ -104,6 +105,8 @@ LICENCE_DIRS = ("LICENSES", "licenses", "LICENCES")
 COPYLEFT = re.compile(r"^(A?GPL|LGPL)-")
 RULE = "=" * 78
 THIN = "-" * 78
+# items.id=600: no shipped notice may carry this marker (task 187).
+DRAFT_MARKER = "DRAFT"
 
 
 class NoticeError(Exception):
@@ -353,17 +356,74 @@ def generate(target: str, meta: dict | None = None, npm: list[dict] | None = Non
         lines.append(f"{label}: {package['license'] or 'see its licence file'}")
     lines.append("")
 
-    if manifest.get("source_offer"):
-        lines += [RULE] + manifest["source_offer"] + [""]
+    offer = list(manifest.get("source_offer", []))
+    platform_offer = manifest.get("source_offer_platforms", {}).get(platform, [])
+    if offer or platform_offer:
+        lines += [RULE] + offer
+        if offer and platform_offer:
+            lines.append("")
+        lines += platform_offer + [""]
     lines += [RULE, "4. Licence texts", RULE, ""]
     lines += texts.render()
-    return "\n".join(lines).rstrip("\n") + "\n"
+    out = "\n".join(lines).rstrip("\n") + "\n"
+    # Case-sensitive on purpose: the marker is the upper-case word, and a
+    # licence's own lower-case "draft" is not it.
+    for number, line in enumerate(out.splitlines(), 1):
+        if DRAFT_MARKER in line:
+            raise NoticeError(
+                f"line {number} of the notices contains {DRAFT_MARKER}: {line.strip()[:80]}"
+            )
+    return out
+
+
+MODEL_TAG_CONST = re.compile(r"pub const \w*MODEL_TAGS?\s*:[^=]*=\s*(.*?);", re.S)
+
+
+def model_tags(curated: Path = CURATED_MODELS) -> list[str]:
+    """Every model tag the app can pull: the string values of each
+    `pub const ..._MODEL_TAG` and `..._MODEL_TAGS` in curated_models.rs."""
+    tags = []
+    for value in MODEL_TAG_CONST.findall(curated.read_text()):
+        tags += re.findall(r'"([^"]+)"', value)
+    return tags
+
+
+def draft_fields(manifest: dict) -> list[str]:
+    """Shipped fields of notices.json that hold the DRAFT marker. Keys that
+    start with '_' are notes for the repository and are never printed."""
+    found = []
+
+    def walk(value, where):
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if not key.startswith("_"):
+                    walk(inner, f"{where}.{key}" if where else key)
+        elif isinstance(value, list):
+            for i, inner in enumerate(value):
+                walk(inner, f"{where}[{i}]")
+        elif isinstance(value, str) and DRAFT_MARKER in value:
+            found.append(where)
+
+    walk(manifest, "")
+    return found
 
 
 def check_config(
-    overlay: Path = NOTICES_CONFIG, base: Path = TAURI_CONFIG, workflow: Path = RELEASE_WORKFLOW
+    overlay: Path = NOTICES_CONFIG, base: Path = TAURI_CONFIG, workflow: Path = RELEASE_WORKFLOW,
+    hand: Path = MANIFEST, curated: Path = CURATED_MODELS,
 ) -> list[str]:
     problems = []
+    notices = json.loads(hand.read_text())
+    for field in draft_fields(notices):
+        problems.append(f"{hand.name}: {field} contains {DRAFT_MARKER}; it would ship")
+    listed = [t for c in notices.get("components", []) for t in c.get("model_tags", [])]
+    pulled = model_tags(curated)
+    for tag in pulled:
+        if tag not in listed:
+            problems.append(f"{hand.name}: no entry lists the model {tag} ({curated.name})")
+    for tag in listed:
+        if tag not in pulled:
+            problems.append(f"{hand.name}: {tag} has an entry but {curated.name} does not pull it")
     shipped = json.loads(overlay.read_text()).get("bundle", {}).get("resources", {})
     if shipped.get(RESOURCE_SOURCE) != RESOURCE_TARGET:
         problems.append(f"{overlay.name} does not ship {RESOURCE_SOURCE} as {RESOURCE_TARGET}")
@@ -479,6 +539,18 @@ def self_test() -> int:
                    all(f"\n{n} 1.0.0:" not in out for n in ("dev", "build", "macro", "hidden")))
             expect("npm text", "react 19.0.0 (LICENSE)" in out)
 
+            # items.id=600, task 187: the source pointer, per platform, and no
+            # DRAFT anywhere in a shipped notice.
+            offered = dict(manifest, source_offer=["Source code", "Everywhere."],
+                           source_offer_platforms={"linux": ["Linux only."],
+                                                   "windows": ["Windows only."]})
+            out = generate("x86_64-unknown-linux-gnu", meta, npm, offered, "9.9.9")
+            expect("source offer printed", "\nSource code\nEverywhere.\n" in out, out)
+            expect("platform source lines printed for their platform",
+                   "Linux only." in out and "Windows only." not in out, out)
+            expect("platform source lines follow the common ones",
+                   -1 < out.find("Everywhere.") < out.find("Linux only."), out)
+
             def refuses(name, fn, needle):
                 try:
                     fn()
@@ -495,6 +567,26 @@ def self_test() -> int:
                     lambda: generate("x86_64-unknown-linux-gnu", meta, npm, manifest, "1"),
                     "no standard text for Apache-2.0")
             (spdx / "Apache-2.0.txt").write_text("standard Apache\n")
+            for where, change in [
+                ("a statement", lambda m: m.update(statements=["[DRAFT: wording]"])),
+                ("a note", lambda m: m["components"][0].update(note="DRAFT note")),
+                ("a source line", lambda m: m.update(source_offer=["Source", "[DRAFT: x]"])),
+                ("a platform source line",
+                 lambda m: m.update(source_offer_platforms={"linux": ["DRAFT"]})),
+            ]:
+                bad = json.loads(json.dumps(manifest))
+                change(bad)
+                refuses(f"DRAFT in {where} stops the build",
+                        lambda: generate("x86_64-unknown-linux-gnu", meta, npm, bad, "1"),
+                        "contains DRAFT")
+            (tmp / "hand.txt").write_text("A DRAFT licence text\n")
+            refuses("DRAFT in a printed licence text stops the build",
+                    lambda: generate("x86_64-unknown-linux-gnu", meta, npm, manifest, "1"),
+                    "contains DRAFT")
+            (tmp / "hand.txt").write_text("hand text\n")
+            expect("a lower-case 'draft' is not the marker",
+                   "draft" in generate("x86_64-unknown-linux-gnu", meta, npm,
+                                       dict(manifest, statements=["A draft horse."]), "1"))
             bad = json.loads(json.dumps(manifest))
             bad["components"][0]["version"]["pattern"] = r"^NOPE=(\S+)$"
             refuses("version pin not found",
@@ -518,6 +610,10 @@ def self_test() -> int:
             expect("npm dev packages left out", [p["name"] for p in found] == ["react"])
 
             overlay, base, flow = tmp / "o.json", tmp / "b.json", tmp / "w.yml"
+            hand = tmp / "notices.json"
+            hand.write_text(json.dumps(manifest))
+            no_models = tmp / "no_models.rs"
+            no_models.write_text("")
             ships = {"bundle": {"resources": {RESOURCE_SOURCE: RESOURCE_TARGET}}}
             overlay.write_text(json.dumps(ships))
             base.write_text(json.dumps({"bundle": {"resources": {"x": "y"}}}))
@@ -527,17 +623,49 @@ def self_test() -> int:
                 f"  unshare --net cargo tauri bundle {NOTICES_CONFIG_FLAG} --verbose\n"
             )
             flow.write_text(good_flow)
-            expect("the release overlay and job pass", check_config(overlay, base, flow) == [])
+            expect("the release overlay and job pass", check_config(overlay, base, flow, hand, no_models) == [])
             overlay.write_text(json.dumps({"bundle": {"resources": {}}}))
-            expect("an overlay without the file fails", check_config(overlay, base, flow) != [])
+            expect("an overlay without the file fails", check_config(overlay, base, flow, hand, no_models) != [])
             overlay.write_text(json.dumps(ships))
             base.write_text(json.dumps(ships))
-            expect("the everyday config naming it fails", check_config(overlay, base, flow) != [])
+            expect("the everyday config naming it fails", check_config(overlay, base, flow, hand, no_models) != [])
             base.write_text(json.dumps({"bundle": {"resources": {}}}))
             flow.write_text(good_flow.replace(f"bundle {NOTICES_CONFIG_FLAG}", "bundle"))
-            expect("a bundle step without the overlay fails", check_config(overlay, base, flow) != [])
+            expect("a bundle step without the overlay fails", check_config(overlay, base, flow, hand, no_models) != [])
             flow.write_text(good_flow + "  cargo tauri build --no-bundle\n")
-            expect("a second build line without it fails", check_config(overlay, base, flow) != [])
+            expect("a second build line without it fails", check_config(overlay, base, flow, hand, no_models) != [])
+            flow.write_text(good_flow)
+            hand.write_text(json.dumps(dict(manifest, _comment="DRAFT: a note to Jason")))
+            expect("DRAFT in a _comment is not shipped and passes",
+                   check_config(overlay, base, flow, hand, no_models) == [])
+            hand.write_text(json.dumps(dict(manifest, source_offer=["[DRAFT: x]"])))
+            expect("DRAFT in a shipped field of notices.json fails the config check",
+                   any("DRAFT" in p for p in check_config(overlay, base, flow, hand, no_models)))
+
+            # Every model the app can download has its entry (task 187).
+            curated = tmp / "curated_models.rs"
+            curated.write_text(
+                'pub const CURATED_LOCAL_MODEL_TAGS: &[&str] = &["m1:3b", "m2:8b"];\n'
+                '/// doc\npub const OCR_MODEL_TAG: &str = "pub/ocr:latest";\n'
+                'pub const PINNED_MODEL_DIGESTS: &[(&str, &str)] = &[("m1:3b", "ab")];\n')
+            expect("model tags read from the source",
+                   model_tags(curated) == ["m1:3b", "m2:8b", "pub/ocr:latest"], str(model_tags(curated)))
+            listed = dict(manifest, components=manifest["components"] + [
+                {"name": "M", "version": "", "licence": "MIT", "where": "w",
+                 "model_tags": ["m1:3b", "m2:8b", "pub/ocr:latest"]}])
+            hand.write_text(json.dumps(listed))
+            expect("every model listed passes",
+                   check_config(overlay, base, flow, hand, curated) == [])
+            missing = json.loads(json.dumps(listed))
+            missing["components"][-1]["model_tags"] = ["m1:3b", "m2:8b"]
+            hand.write_text(json.dumps(missing))
+            expect("a model with no entry fails",
+                   any("pub/ocr:latest" in p for p in check_config(overlay, base, flow, hand, curated)))
+            stale = json.loads(json.dumps(listed))
+            stale["components"][-1]["model_tags"].append("gone:1b")
+            hand.write_text(json.dumps(stale))
+            expect("an entry for a model the app no longer downloads fails",
+                   any("gone:1b" in p for p in check_config(overlay, base, flow, hand, curated)))
         finally:
             SPDX_DIR, REPO = saved
 

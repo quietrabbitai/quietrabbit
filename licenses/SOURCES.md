@@ -33,3 +33,19 @@ The texts already in the repository before items.id=600 keep their own
 records: `licenses/ollama/` (items.id=984), `licenses/privacy-filter/`
 (items.id=678), `scripts/privacy_filter/LICENSE.privacy-filter.cpp` and
 `frontend/src/assets/fonts/` (items.id=582).
+
+## Models Quiet Rabbit can download (not in any package)
+
+These entries in `notices.json` carry no licence file of their own except the
+standard Apache-2.0 text. Each licence was read at its source on the date
+given; re-read it when the pinned digest in
+`src-tauri/src/providers/curated_models.rs` changes.
+
+| Model (tag) | Licence | Read at | Date read |
+|---|---|---|---|
+| EmbeddingGemma (`embeddinggemma:latest`) | Gemma Terms of Use, "Last modified: March 24, 2025" | the licence layer of `library/embeddinggemma:latest` on ollama.com (blob `1adbfec9dcf0`) | copy of 2026-10-23, read 2026-12-26 |
+| PaddleOCR-VL 1.6 (`seriouswebby/paddleocr-vl-1.6:latest`) | Apache-2.0 | the model card of `PaddlePaddle/PaddleOCR-VL-1.6` on Hugging Face (copy of 2026-12-20) and the `seriouswebby/paddleocr-vl-1.6` page on ollama.com (copy of 2026-11-28), both read 2026-12-26 | 2026-12-26 |
+
+The PaddleOCR-VL copy is packaged by an independent Ollama publisher; its own
+licence layer was not read, and the page says the package is not affiliated
+with PaddlePaddle. The Llama and Qwen rows are recorded on items.id=600.
