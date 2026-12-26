@@ -1,0 +1,75 @@
+// items.id=1088: the message box, and a refused message on its way back to it.
+// A refused message goes ABOVE what the box holds, and only while the Persona it
+// was sent from is shown. Pure, so it runs under node type stripping. Memory only.
+
+export interface Composer {
+  draft: string
+  /** The Persona the box is shown for. */
+  persona: string
+  /** Refused texts waiting for their Persona, by Persona id. */
+  held: Readonly<Record<string, string>>
+  /** The refused text now at the top of the box. `away`: its chat had been left. */
+  placed: { persona: string; text: string; away: boolean } | null
+}
+
+export function composer(persona: string): Composer {
+  return { draft: '', persona, held: {}, placed: null }
+}
+
+export function typed(c: Composer, draft: string): Composer {
+  return { ...c, draft }
+}
+
+const startsWithBlock = (draft: string, text: string): boolean =>
+  draft === text || draft.startsWith(`${text}\n`)
+
+const above = (text: string, below: string): string => (below === '' ? text : `${text}\n${below}`)
+
+function place(c: Composer, text: string, away: boolean): Composer {
+  // Still in the box (it was never cleared): nothing to add.
+  if (c.draft.trim() === text || c.draft.startsWith(`${text}\n`)) return c
+  const earlier = c.placed && startsWithBlock(c.draft, c.placed.text) ? c.placed.text : null
+  return {
+    ...c,
+    draft: above(text, c.draft),
+    placed: { persona: c.persona, text: earlier === null ? text : above(text, earlier), away },
+  }
+}
+
+/** `text`, sent from `from`, was refused. `away`: the person had left that chat. */
+export function refused(c: Composer, from: string, text: string, away: boolean): Composer {
+  if (from === c.persona) return place(c, text, away)
+  const waiting = c.held[from]
+  return { ...c, held: { ...c.held, [from]: waiting ? above(text, waiting) : text } }
+}
+
+/** The box is shown for `persona`. A refused text of the Persona left, still
+ *  unedited, goes back to waiting; this Persona's waiting text comes in. */
+export function shownAs(c: Composer, persona: string): Composer {
+  if (persona === c.persona) return c
+  let { draft, held, placed } = c
+  if (placed && startsWithBlock(draft, placed.text)) {
+    draft = draft.slice(placed.text.length + 1)
+    held = { ...held, [placed.persona]: placed.text }
+  }
+  placed = null
+  const next: Composer = { draft, persona, held, placed }
+  const waiting = held[persona]
+  if (waiting === undefined) return next
+  const rest = { ...held }
+  delete rest[persona]
+  return place({ ...next, held: rest }, waiting, true)
+}
+
+/** `text` is being sent: it leaves the box, and what else is there stays. */
+export function takeForSend(c: Composer, text: string): Composer {
+  let draft = c.draft
+  if (draft.trim() === text) draft = ''
+  else if (draft.startsWith(`${text}\n`)) draft = draft.slice(text.length + 1)
+  return { ...c, draft, placed: null }
+}
+
+/** Whether to say that a message sent from a chat since left is back in the box. */
+export function awayNotice(c: Composer): boolean {
+  return c.placed !== null && c.placed.away && startsWithBlock(c.draft, c.placed.text)
+}

@@ -1,0 +1,66 @@
+// Plain-assertion test for heldSends.ts (items.id=1088):
+//   node --experimental-strip-types src/chat/heldSends.test.ts
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { awayNotice, composer, refused, takeForSend, shownAs, typed, type Composer } from './heldSends.ts'
+
+/** Typed and sent from A's box, which the send then clears. */
+const sent = (text: string): Composer => takeForSend(typed(composer('A'), text), text)
+
+// A refusal in the same chat: back into the box, with no notice (the error line says it).
+let c = refused(sent('hello'), 'A', 'hello', false)
+assert.equal(c.draft, 'hello')
+assert.equal(awayNotice(c), false)
+
+// Typed while the message was on its way: the refused one goes above it.
+c = refused(typed(sent('hello'), 'next one'), 'A', 'hello', false)
+assert.equal(c.draft, 'hello\nnext one')
+
+// The box still holds the message (never cleared): not added a second time.
+assert.equal(refused(typed(composer('A'), 'hello'), 'A', 'hello', false).draft, 'hello')
+assert.equal(refused(typed(composer('A'), 'hello\nmore'), 'A', 'hello', false).draft, 'hello\nmore')
+// A longer message that merely starts with the same letters is something else.
+assert.equal(refused(typed(composer('A'), 'hello there'), 'A', 'hello', false).draft, 'hello\nhello there')
+
+// Left for another chat of the same Persona: back at once, and said.
+c = refused(sent('hello'), 'A', 'hello', true)
+assert.equal(c.draft, 'hello')
+assert.equal(awayNotice(c), true)
+assert.equal(awayNotice(typed(c, 'hello!')), false, 'the notice goes once the text is edited')
+
+// Left for another Persona: never into its box, only once back.
+c = refused(typed(shownAs(sent('for A'), 'B'), 'for B'), 'A', 'for A', true)
+assert.equal(c.draft, 'for B')
+assert.equal(awayNotice(c), false)
+c = shownAs(c, 'A')
+assert.equal(c.draft, 'for A\nfor B', 'above what the box holds')
+assert.equal(awayNotice(c), true)
+assert.equal(shownAs(c, 'A'), c, 'showing the same Persona again changes nothing')
+
+// Put back, then a Persona change before it is touched: it goes with its Persona,
+// while what the person typed follows as a draft does (decisions.id=1016).
+c = shownAs(c, 'B')
+assert.equal(c.draft, 'for B')
+assert.equal(shownAs(c, 'A').draft, 'for A\nfor B')
+assert.equal(shownAs(refused(sent('x'), 'A', 'x', false), 'B').draft, '')
+// Edited, it is the person's own draft and follows.
+assert.equal(shownAs(typed(refused(sent('x'), 'A', 'x', false), 'x y'), 'B').draft, 'x y')
+
+// Two refused while away are both kept.
+c = refused(refused(shownAs(composer('A'), 'B'), 'A', 'one', true), 'A', 'two', true)
+assert.equal(shownAs(c, 'A').draft, 'two\none')
+
+// The turn re-sent after an approval leaves the box, so it cannot be sent twice.
+c = refused(typed(sent('plan me'), 'typed since'), 'A', 'plan me', false)
+assert.equal(takeForSend(c, 'plan me').draft, 'typed since')
+assert.equal(takeForSend(refused(sent('plan me'), 'A', 'plan me', false), 'plan me').draft, '')
+// A send of other text leaves the box alone.
+assert.equal(takeForSend(typed(composer('A'), 'draft'), 'Continue').draft, 'draft')
+
+// The pane routes every draft change through this, and never drops a refused text.
+const pane = readFileSync(new URL('./ChatPane.tsx', import.meta.url), 'utf8')
+assert.ok(!pane.includes("current === '' ? text : current"))
+assert.ok(pane.includes('if (box.persona !== personaId) setBox(shownAs(box, personaId))'))
+assert.match(pane, /if \(chat\.stale\) \{\s*if \(result\.status !== 'ok'\) keep\(true\)/)
+
+console.log('heldSends.test.ts: all assertions passed')

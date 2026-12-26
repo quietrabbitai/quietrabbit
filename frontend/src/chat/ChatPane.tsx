@@ -25,6 +25,7 @@ import {
 import { CONTINUE_MESSAGE, continuableReplyId } from './continueReply'
 import { PLAIN_CHAT_FOCUS_ID } from './plainChat'
 import { openAtMessage, requestToServe } from './openAtMessage'
+import { awayNotice, composer, refused, takeForSend, shownAs, typed } from './heldSends'
 import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
 import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
@@ -194,7 +195,11 @@ export function ChatPane({
   const { t } = useTranslation()
   const [messages, setMessages] = useState<MessageInfo[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [draft, setDraft] = useState('')
+  // items.id=1088: the box, and any refused message waiting to go back into it.
+  // Set during render, so another Persona's box never shows a refused text.
+  const [box, setBox] = useState(() => composer(personaId))
+  if (box.persona !== personaId) setBox(shownAs(box, personaId))
+  const draft = box.draft
   const [searchRound, setSearchRound] = useState(0)
   const [sendError, setSendError] = useState<string | null>(null)
   /** items.id=904 (PLAN_904 D3 A): the run plan chooser, open for a send that answered
@@ -853,26 +858,32 @@ export function ChatPane({
           // "don't lose what the user typed" convention.
           return
         }
-        // items.id=904: a re-send after an approval clears the draft only if it still
-        // holds this turn, so text typed meanwhile is kept.
-        setDraft((current) => (current.trim() === text ? '' : current))
+        // items.id=904: only the turn being sent leaves the box, so text typed
+        // meanwhile is kept, and a turn re-sent after an approval is not left in it.
+        setBox((b) => takeForSend(b, text))
+        const keep = (away: boolean) => setBox((b) => refused(b, personaId, text, away))
         setProvenanceOmitted(false)
         setSearchRound((round) => round + 1)
         // items.id=904 step 8: the dev simulation answers the first send of a chat with
         // plan_required, so the chooser can be seen with no model-block Focus.
         if (import.meta.env.DEV && simulatedSendNeedsPlan(contextKey)) {
           setPlanRequest({ kind: 'send', text })
-          setDraft((current) => (current === '' ? text : current))
+          keep(false)
           return
         }
-        const result = await commands.sendMessage({
-          persona_id: personaId,
-          context_key: contextKey,
-          content: text,
-          focus_id: focusId,
-          confirmed_cross_persona_fact_ids: confirmedFactIds,
-        })
-        if (chat.stale) return
+        const result = await commands
+          .sendMessage({
+            persona_id: personaId,
+            context_key: contextKey,
+            content: text,
+            focus_id: focusId,
+            confirmed_cross_persona_fact_ids: confirmedFactIds,
+          })
+          .catch(() => ({ status: 'error' as const, error: 'internal error' }))
+        if (chat.stale) {
+          if (result.status !== 'ok') keep(true)
+          return
+        }
         if (result.status === 'ok') {
           setMessages(result.data)
           const lastAssistant = [...result.data]
@@ -888,9 +899,9 @@ export function ChatPane({
           } else {
             setSendError(result.error)
           }
-          // IPC-3: the draft was cleared for the send; a refused send puts
-          // it back unless the person has started typing something new.
-          setDraft((current) => (current === '' ? text : current))
+          // IPC-3: the box was cleared for the send; a refused send puts it
+          // back, above anything typed since.
+          keep(false)
         }
       })
       .finally(() => {
@@ -1595,6 +1606,11 @@ export function ChatPane({
               onAction={handleStopAction}
             />
           )}
+          {awayNotice(box) && (
+            <p role="alert" className="chat-pane__send-error">
+              {t('navShell.chat.refusedBack')}
+            </p>
+          )}
           {sendError && (
             <p role="alert" className="chat-pane__send-error">
               {t('navShell.chat.sendError', { message: sharedErrorText(t, sendError) })}
@@ -1674,7 +1690,7 @@ export function ChatPane({
           rows={inputRows(draft)}
           value={draft}
           placeholder={t('navShell.chat.inputPlaceholder')}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => setBox((b) => typed(b, e.target.value))}
           onKeyDown={(e) => {
             // items.id=939: Enter sends, Shift+Enter is a new line.
             const sends = enterSends({

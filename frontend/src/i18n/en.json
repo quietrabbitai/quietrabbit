@@ -466,6 +466,7 @@
       "firstUseLine": "You're in your {{name}} space.",
       "loadError": "Could not load messages: {{message}}",
       "sendError": "Could not send: {{message}}",
+      "refusedBack": "Your message wasn't sent. It is back in the message box.",
       "inputLabel": "Message",
       "inputPlaceholder": "Type a message…",
       "sendButton": "Send",
