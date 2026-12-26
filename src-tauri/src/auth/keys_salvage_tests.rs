@@ -35,6 +35,9 @@ async fn filled() -> (tempfile::TempDir, PathBuf) {
          created_at) VALUES ('k', 'p', 't', 'l', 'secret', 'now')",
         "INSERT INTO provider_consent (id, provider_id, attributes_hash, consented_at, \
          no_cap_confirmed) VALUES ('c', 'p', 'h', 'now', 1)",
+        "INSERT INTO model_baseline (provider_id, model_id, document, recorded_at) \
+         VALUES ('p', 'm', '{}', 'now')",
+        "INSERT INTO model_followed (provider_id, model_id, set_at) VALUES ('p', 'm', 'now')",
         "INSERT INTO provider_limits (id, metric, period, scope_kind, limit_value, created_at, \
          updated_at, approves_unattended) VALUES ('l', 'cost_usd', 'run', 'all', 5, 'n', 'n', 1)",
         "INSERT INTO provider_usage_ledger (id, recorded_at, provider_id, model_id, cost_micros) \
@@ -85,6 +88,11 @@ async fn only_safe_rows_cross_and_the_old_file_is_kept() {
             1,
         ),
         ("SELECT approves_unattended FROM provider_limits", 0),
+        ("SELECT count(*) FROM model_baseline", 0),
+        (
+            "SELECT count(*) FROM model_followed WHERE provider_id = 'p' AND model_id = 'm'",
+            1,
+        ),
         ("SELECT cost_micros FROM provider_usage_ledger", 42),
         (
             "SELECT count(*) FROM persona_registry WHERE display_name = 'Médical'",
@@ -103,6 +111,40 @@ async fn only_safe_rows_cross_and_the_old_file_is_kept() {
         ("SELECT count(*) FROM recovery_confirmations", 1),
     ] {
         assert_eq!(count(&mut new, sql).await, want, "{sql}");
+    }
+}
+
+/// A damaged page in either of the consent-per-model tables: no baseline and no
+/// consent ever cross, and a lost followed model is named.
+#[tokio::test]
+async fn a_damaged_model_table_carries_no_baseline_and_no_consent() {
+    for (table, named, followed) in [
+        ("model_baseline", BTreeSet::new(), 1),
+        ("model_followed", BTreeSet::from(["model_followed"]), 0),
+    ] {
+        let (_dir, path) = filled().await;
+        let mut conn = open(&path, OLD).await;
+        let page: i64 = sqlx::query_scalar("SELECT rootpage FROM sqlite_master WHERE name = ?")
+            .bind(table)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = (page as usize - 1) * 4096 + 100;
+        bytes[at..at + 16].iter_mut().for_each(|b| *b ^= 0xA5);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let salvage = replace(&path, OLD, OLD, 3).await.unwrap().unwrap();
+        assert_eq!(salvage.incomplete, named, "{table}");
+        let mut new = open(&path, OLD).await;
+        for (sql, want) in [
+            ("SELECT count(*) FROM model_baseline", 0),
+            ("SELECT count(*) FROM provider_consent", 0),
+            ("SELECT count(*) FROM model_followed", followed),
+        ] {
+            assert_eq!(count(&mut new, sql).await, want, "{table}: {sql}");
+        }
     }
 }
 

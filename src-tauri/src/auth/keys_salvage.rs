@@ -42,6 +42,12 @@ enum Carry {
 const TABLES: &[(&str, Carry)] = &[
     ("integration_keys", Carry::All),
     ("provider_consent", Carry::Nothing),
+    // Looser than none: after a new consent a kept row covers its model
+    // without the checks a new model gets (spend/consent_terms.rs).
+    ("model_baseline", Carry::Nothing),
+    // Agrees to nothing (consent is still judged), and without it a moved
+    // catalog default would move the person.
+    ("model_followed", Carry::All),
     (
         "provider_limits",
         Carry::Set(&[("approves_unattended", "0")]),
