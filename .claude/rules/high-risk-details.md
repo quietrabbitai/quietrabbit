@@ -39,6 +39,12 @@ Kind::may_be_denied, and import_sensitivity (J8).
   "account number" count in a document only with a bank word within 120 bytes.
 - Password, PIN, key: the name, then ':', '=', "is" or "was" and a value; a PIN may follow directly,
   and so may a password that holds a letter and a digit, or four digits, on the same line.
+- SEVERAL WORDS (items.id=1087). A password or passphrase after ':', '=', "is" or "was": a quoted one to its
+  closing quote on the line; else plain words, one line, until punctuation, a number, a "Name:" or a joining
+  word (ENDS_A_PHRASE), 8 words at most (PHRASE_WORDS). One that opens with a NOT_A_SECRET word needs 4
+  plain words ("correct horse battery staple"). PIN: equal groups of 1, 2 or 4 digits one space apart, or
+  4 or more digit words, 12 digits at most. Counts change only for what was not found before (those two
+  openings), so Export to Word's warning gains only those; held() judges a saved fact by label as before.
 - Recovery phrase: 12 to 24 list words with a correct checksum, or a run of 12 or more beside
   "recovery", "seed", "mnemonic" or "phrase". Card security code: card wording only.
 - LINEAR TIME: every rule looks a bounded distance. Never walk to the end of the text from a match.
@@ -87,8 +93,11 @@ Kind::may_be_denied, and import_sensitivity (J8).
 Labels in other languages; reworded or dotted numbers; a PIN written in pairs; "Order 4111..." or "Parcel 4111..."; a number typed on a provider's own page. Known false alarms: a number or date shortly after
 "passport", "ID card" or "bank account" in one sentence; "password is <ordinary word>" outside the
 stop list; "The pin is 2031 model". Removing a hit can leave a naming word's letters behind ("GB" of "GB 123456"), and
-a password or PIN written in several words or groups is removed only as far as the first.
+a password of several words is bounded as below.
 Also missed: "licence number" without "driving", a bare "visa N".
+Several words, TOO MUCH: "password is sunflower yellow front door" takes all four. TOO LITTLE: a phrase of
+words after a first word with a digit or hyphen, one with a joining word ("horse on the hill"), commas or a
+line break; three words opening "correct"; one opening "the"; with no ':' or "is"; "PIN 48-21".
 
 ### Very large texts
 Release build, one core (2026-12-24, Garuda): 1 MB 33 ms (letters), 0.4 s (hostile); 100 MB, the largest

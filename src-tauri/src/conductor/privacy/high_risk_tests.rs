@@ -762,6 +762,13 @@ fn a_megabyte_of_hostile_text_is_read_quickly() {
         ),
         ("key names in one word", fill("api_key=abcdefgh1234:")),
         ("values around", fill("12345.")),
+        (
+            "phrases",
+            fill("password: ant bee cat dog eel fox gnu hen "),
+        ),
+        ("open quotes", fill("password: \"ab ")),
+        ("pin groups", fill("pin: 48 21 ")),
+        ("pin words", fill("pin is one two ")),
     ];
     for (name, text) in cases {
         let start = std::time::Instant::now();
@@ -915,4 +922,133 @@ fn taking_the_hits_out_takes_the_whole_detail() {
 fn a_hit_shows_no_text_and_no_position() {
     let hits = locate("card 4111 1111 1111 1111");
     assert_eq!(format!("{hits:?}"), "[Hit { kind: CardNumber, .. }]");
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1087 round two (b): a password or PIN of several words is one value
+// ---------------------------------------------------------------------------
+
+/// (sentence, the sentence with the whole value taken out)
+const SEVERAL_WORDS: [(&str, &str); 24] = [
+    (
+        "my password is correct horse battery staple",
+        "my password is ",
+    ),
+    (
+        "My passphrase is correct horse battery staple.",
+        "My passphrase is .",
+    ),
+    ("Password: blue monkey river table", "Password: "),
+    ("Password: Blue Monkey River", "Password: "),
+    (
+        "the passcode is purple elephant dancing",
+        "the passcode is ",
+    ),
+    ("password is sunflower meadow 42", "password is "),
+    ("pwd = maple syrup waffle", "pwd = "),
+    (
+        "The password is \"the quick brown fox\" ok",
+        "The password is \"\" ok",
+    ),
+    ("password: 'open the pod bay doors'", "password: ''"),
+    (
+        "Password is \u{201c}to be or not to be\u{201d}.",
+        "Password is \u{201c}\u{201d}.",
+    ),
+    ("password: `horse on the hill`", "password: ``"),
+    (
+        "My password is correct horse battery staple, thanks",
+        "My password is , thanks",
+    ),
+    (
+        "password is blue monkey river and the door is open",
+        "password is  and the door is open",
+    ),
+    (
+        "password is blue monkey river! Keep it safe.",
+        "password is ! Keep it safe.",
+    ),
+    (
+        "Password: blue monkey river\nUsername: sam",
+        "Password: \nUsername: sam",
+    ),
+    (
+        "Password: blue monkey river Username: sam",
+        "Password:  Username: sam",
+    ),
+    (
+        "password is sunflower Please change it",
+        "password is  Please change it",
+    ),
+    // The stated maximum is eight words.
+    (
+        "password: ant bee cat dog eel fox gnu hen ibis jay",
+        "password:  ibis jay",
+    ),
+    ("my PIN is 1234 5678 ok", "my PIN is  ok"),
+    ("PIN: 48 21", "PIN: "),
+    ("PIN: 4 8 2 1.", "PIN: ."),
+    ("my pin is four eight two one", "my pin is "),
+    (
+        "The PIN is Four Eight Two One, thanks",
+        "The PIN is , thanks",
+    ),
+    ("PIN code: 4821", "PIN code: "),
+];
+
+/// Ordinary sentences about passwords and PINs: nothing is found.
+const ORDINARY_ABOUT_SECRETS: [&str; 26] = [
+    "The password is on the back of the router.",
+    "the password is in the top drawer of my desk",
+    "Your password is not the same as your PIN.",
+    "The password is case sensitive and must be long.",
+    "The password is incorrect, please try again.",
+    "The password was changed last tuesday morning.",
+    "My password is still the same as before.",
+    "The password is wrong every single time.",
+    "The password is too short to be accepted.",
+    "The passphrase is required for new staff members.",
+    "A password is needed here before you can continue.",
+    "The password was reset by the help desk yesterday.",
+    "The password is safe with me.",
+    "The password is strong enough for this site.",
+    "Please never share your password with anyone at all.",
+    "I forgot my password again and had to ring them.",
+    "The PIN is on the back of the card.",
+    "The PIN is four to six digits long.",
+    "Your PIN is one of the things we never ask for.",
+    "The PIN was sent in two parts.",
+    "PIN code: 560 001",
+    "Pin the notice to board 4 8 by the lift.",
+    "The pin is 10-12 mm wide.",
+    "Pin 2 3 and 4 to the wall.",
+    "Passwords are stored in the cabinet upstairs.",
+    "We will review password handling this quarter.",
+];
+
+#[test]
+fn a_value_of_several_words_is_taken_whole() {
+    let mut rng = Rng(77);
+    for (text, want) in SEVERAL_WORDS {
+        assert_eq!(without_hits(text), want, "{text:?}");
+        assert_same_verdict(text);
+        let found = check_document(text);
+        assert_eq!(
+            found.count(Kind::Password) + found.count(Kind::Pin),
+            1,
+            "{text:?}"
+        );
+        let planted = letter(&mut rng, Some(text));
+        assert!(!check_document(&planted).is_empty(), "{planted}");
+    }
+}
+
+#[test]
+fn ordinary_sentences_about_passwords_raise_nothing() {
+    let mut rng = Rng(78);
+    for sentence in ORDINARY_ABOUT_SECRETS {
+        for text in [sentence.to_owned(), letter(&mut rng, Some(sentence))] {
+            assert!(check_document(&text).is_empty(), "{text:?}");
+        }
+    }
 }
