@@ -163,7 +163,9 @@ pub struct Reader {
     /// The value of [`WORK`] this state belongs to.
     seen: u64,
     up_to_date: bool,
-    /// Images that did not succeed: not read again until the next unlock.
+    /// Images that did not succeed, and Personas whose database could not be
+    /// read (a damaged file gets a full check on every open): left alone until
+    /// the next unlock.
     skip: HashSet<String>,
     /// Outputs databases this reader has asked.
     #[cfg(test)]
@@ -259,13 +261,12 @@ impl Reader {
             return Tick::Failed;
         };
 
-        let mut failed = false;
         for persona_id in personas {
             if !may_go_on(world, user_id, &lease).await {
                 return Tick::Interrupted;
             }
             // Never creates a database: a Persona without one has no imports.
-            if !has_outputs_db(user_id, &persona_id) {
+            if self.skip.contains(&persona_id) || !has_outputs_db(user_id, &persona_id) {
                 continue;
             }
             #[cfg(test)]
@@ -276,7 +277,7 @@ impl Reader {
                 output_store::pending_images(user_id, &persona_id, &account.key_hex).await;
             let Ok(pending) = pending else {
                 log::warn!("image_text: an outputs database could not be read");
-                failed = true;
+                self.skip.insert(persona_id);
                 continue;
             };
             if let Some(image) = pending.into_iter().find(|p| !self.skip.contains(&p.id)) {
@@ -288,11 +289,7 @@ impl Reader {
                 return self.read(world, app, &lease, job).await;
             }
         }
-        if failed {
-            Tick::Failed
-        } else {
-            Tick::UpToDate
-        }
+        Tick::UpToDate
     }
 
     async fn installed(&self) -> bool {

@@ -372,3 +372,17 @@ async fn a_deleted_image_is_not_read() {
     assert_eq!(env.step(&mut no_wait()).await, Tick::UpToDate);
     assert_eq!(reads(&server), 0);
 }
+
+#[tokio::test]
+async fn a_database_that_cannot_be_read_is_asked_once_per_unlock() {
+    let env = Env::new().await;
+    let dir = crate::persistence::path_segment::persona_dir(USER, PERSONA).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("outputs.db"), vec![7u8; 4096]).unwrap();
+    let (_server, _port) = sidecar(vec![pinned(), pinned()]);
+    let mut reader = no_wait();
+    assert_eq!(env.step(&mut reader).await, Tick::UpToDate);
+    work_arrived();
+    let _again = env.step(&mut reader).await;
+    assert_eq!(reader.asked, 1);
+}
