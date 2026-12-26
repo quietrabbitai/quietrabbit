@@ -924,10 +924,8 @@ pub(crate) fn tokens(text: &str) -> Vec<String> {
             .chars()
             .last()
             .is_some_and(|l| l.is_ascii_digit() == digit);
-        if !c.is_alphanumeric() || !same {
-            if !word.is_empty() {
-                raw.push(std::mem::take(&mut word));
-            }
+        if (!c.is_alphanumeric() || !same) && !word.is_empty() {
+            raw.push(std::mem::take(&mut word));
         }
         if c.is_alphanumeric() {
             word.push(c);
