@@ -417,3 +417,12 @@ assert.equal(canPurge('B', undefined, 'B'), false, 'no sheet on screen')
 }
 
 console.log('deviceLibraryRules.test.ts: all assertions passed')
+
+// items.id=1088: a level that could not be saved is said beside the choices too.
+{
+  const screen = code('DeviceLibrary.tsx')
+  const choices = screen.slice(screen.indexOf("level.heading')"), screen.indexOf('<fieldset className="device-library__levels"'))
+  assert.match(choices, /lib\.unsavedLevels\.includes\(sheet\.device\.handle\)/)
+  assert.match(choices, /devices\.levelUnsaved'/)
+  assert.equal(screen.match(/devices\.levelUnsaved'/g)?.length, 2, 'the list line stays')
+}

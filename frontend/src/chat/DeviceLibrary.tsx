@@ -354,6 +354,15 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
               )}
 
               <h5 className="device-library__section">{t('navShell.chat.devices.level.heading')}</h5>
+              {/* items.id=1088: the line at the top is out of sight from here. */}
+              {lib.unsavedLevels.includes(sheet.device.handle) && (
+                <p role="alert" className="device-library__error">
+                  {t('navShell.chat.devices.levelUnsaved', {
+                    name: sheet.device.display_name,
+                    level: levelCopy(t, sheet.device.privacy_level).label,
+                  })}
+                </p>
+              )}
               <fieldset className="device-library__levels" disabled={lib.busy}>
                 <legend className="device-library__label">{t('navShell.chat.devices.level.legend')}</legend>
                 {LEVELS.map((level) => (
