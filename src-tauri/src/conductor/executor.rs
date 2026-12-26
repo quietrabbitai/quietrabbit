@@ -1152,6 +1152,19 @@ impl StepExecutor {
                 };
                 local_timing = Some(streamed.timing);
                 streamed.result
+            } else if ctx
+                .step
+                .requirement
+                .as_ref()
+                .is_some_and(|r| crate::conductor::signoff::writes_a_draft(&r.block_stable_id))
+            {
+                // items.id=908: a draft that loops is never shown.
+                crate::conductor::loop_guard::without_loops(
+                    &request,
+                    crate::conductor::loop_guard::ending_for(run_document_type(ctx)),
+                    |r| async move { ollama_client().generate(&r).await },
+                )
+                .await
             } else {
                 ollama_client().generate(&request).await
             }
@@ -11511,6 +11524,7 @@ mod tests {
             source_persona_id: "persona-1".to_owned(),
             cross_persona_export: false,
             origin_persona_id: None,
+            restricted: None,
         }
     }
 

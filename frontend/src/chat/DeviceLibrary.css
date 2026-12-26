@@ -168,3 +168,8 @@
 .device-library__level-effect {
   font-size: 13px;
 }
+
+/* items.id=973: the reason line takes a row of its own under the value. */
+.device-library__fact .held-notice {
+  flex-basis: 100%;
+}

@@ -349,6 +349,8 @@ TABLE messages
   model_id TEXT notnull=0 pk=0 default=None
   reply_status TEXT notnull=1 pk=0 default=Some("'complete'")
   outbound_content TEXT notnull=0 pk=0 default=None
+  kind TEXT notnull=1 pk=0 default=Some("'text'")
+  check_json TEXT notnull=0 pk=0 default=None
 TABLE messages_fts
   content  notnull=0 pk=0 default=None
 TABLE messages_fts_config
@@ -735,6 +737,7 @@ TABLE disclosure_log
   category TEXT notnull=0 pk=0 default=None
   fact_key TEXT notnull=0 pk=0 default=None
   search_query TEXT notnull=0 pk=0 default=None
+  exported_file_name TEXT notnull=0 pk=0 default=None
 TABLE document_forks
   id TEXT notnull=1 pk=1 default=None
   title TEXT notnull=1 pk=0 default=None
@@ -786,6 +789,7 @@ TABLE entity_facts
   origin_persona_id TEXT notnull=0 pk=0 default=None
   forked_from_instance_id TEXT notnull=0 pk=0 default=None
   forked_at TEXT notnull=0 pk=0 default=None
+  restricted INTEGER notnull=0 pk=0 default=None
 TABLE entity_relationships
   id TEXT notnull=0 pk=1 default=None
   from_entity_id TEXT notnull=1 pk=0 default=None

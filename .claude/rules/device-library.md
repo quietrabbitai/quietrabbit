@@ -97,7 +97,7 @@ Focus and items.id=916 flips it; the hard purge ships before that.
   list_devices, get_device_sheet (read-only view; also addable_facts), preview_device_purge,
   purge_device, purge_all_devices (the separate withdraw-with-purge control), rename_device (device
   first, then refresh_subject_label of PRIMARY-subject cases; a retry completes it),
-  set_device_fact, clear_device_fact, set_device_visibility (items.id=952: the privacy level
+  set_device_fact (refuses a secret, high-risk-details.md), clear_device_fact, set_device_visibility (items.id=952: the privacy level
   "normal", "sensitive" or "private" as the two decisions.id=513 flags through
   owned_entity_store::set_owned_visibility; a STRICTER level is written at
   once, under a stop of the Focus's live runs that is never awaited and never a reason to refuse, see "A stricter

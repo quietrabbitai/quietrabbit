@@ -296,6 +296,8 @@ mod tests {
             model_id: None,
             reply_status: message_store::ReplyStatus::Complete,
             outbound_content: None,
+            kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
+            check_json: None,
         };
         assert!(marker_allows_skip(
             &marker,

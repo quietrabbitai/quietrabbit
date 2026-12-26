@@ -34,6 +34,10 @@ paths:
   CJK are items.id=1076.
 - Every forwarded input goes through inputQueue.ts's `sendInput`, one at a time,
   or two invokes can arrive out of order.
+- A script (`execute_java_script`) is not ordered with keys and IME calls: a
+  busy page runs input sent later first. tests/cef_key_input.rs therefore never
+  reads after a fixed wait (items.id=1101): `js` waits for the script's answer,
+  `value` for the answer to a last F24 key-up. A new step there does the same.
 
 ### Composed text (items.id=1076)
 - `forward_pane_text`/`forward_popup_text` carry `text_input::TextInput` to

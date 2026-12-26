@@ -26,6 +26,7 @@ import {
 } from '../bindings'
 import {
   COPY_GROUP_ID,
+  EXPORT_GROUP_ID,
   clearedDate,
   dayCount,
   dayLabel,
@@ -380,7 +381,9 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
                       ? t('navShell.shared.plainChat')
                       : f.id === COPY_GROUP_ID
                         ? t('navShell.shared.copiedText')
-                        : (f.name ?? t('navShell.shared.aFocus'))}
+                        : f.id === EXPORT_GROUP_ID
+                          ? t('navShell.shared.savedFiles')
+                          : (f.name ?? t('navShell.shared.aFocus'))}
                   </option>
                 ))}
               </select>

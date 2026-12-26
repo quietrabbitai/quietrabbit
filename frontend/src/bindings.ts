@@ -317,13 +317,11 @@ export const commands = {
 	 */
 	deleteOutput: (outputId: string, personaId: string, deepPurge: boolean | null) => typedError<null, string>(__TAURI_INVOKE("delete_output", { outputId, personaId, deepPurge })),
 	/**
-	 *  Fires the Library Export action (decisions.id=421/826, items.id=557):
-	 *  finalized -> potentially-stale, stamps exported_at. Same shape as
-	 *  delete_output above -- no is_protected check, matching that command's
-	 *  existing precedent for a mutating Library command (unlike the read-path
-	 *  get_output/list_outputs above, which do check it).
+	 *  The kinds of high-risk detail in the document, never a value. Empty when
+	 *  there are none.
 	 */
-	exportOutput: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("export_output", { outputId, personaId })),
+	checkDocumentExport: (outputId: string, personaId: string) => typedError<string[], DocumentExportError>(__TAURI_INVOKE("check_document_export", { outputId, personaId })),
+	exportDocument: (outputId: string, personaId: string, password: string | null) => typedError<DocumentExported, DocumentExportError>(__TAURI_INVOKE("export_document", { outputId, personaId, password })),
 	/**
 	 *  items.id=560: archive an output (decisions.id=421: any -> archived, left out
 	 *  of the default Library view, reversible only by restore_output). The status it
@@ -399,7 +397,7 @@ export const commands = {
 	 */
 	request_snippet: string | null,
 	/**
-	 *  Set on the finalized->potentially-stale Export transition
+	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
@@ -850,6 +848,19 @@ export const commands = {
 	listUnloadedPanes: () => typedError<string[], string>(__TAURI_INVOKE("list_unloaded_panes")),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
+	/**  The buttons of one check message, all answered in one go. */
+	answerDraftCheck: (personaId: string, contextKey: string, messageId: string, answers: CheckAnswer[], ontoNewest: boolean) => typedError<DraftCheckReply, string>(__TAURI_INVOKE("answer_draft_check", { personaId, contextKey, messageId, answers, ontoNewest })),
+	/**
+	 *  A typed message while a check is open. None when it is not an answer to it: it
+	 *  then goes on as any message does.
+	 */
+	answerTypedDraftCheck: (personaId: string, contextKey: string, text: string) => typedError<{
+	/**  The draft of that check is no longer the newest one: nothing was done. */
+	stale: boolean,
+	messages: MessageInfo[],
+} | null, string>(__TAURI_INVOKE("answer_typed_draft_check", { personaId, contextKey, text })),
+	/**  "Write it again": the next message writes the draft anew from the user's facts. */
+	rewriteDraftFromFacts: (personaId: string, contextKey: string, messageId: string) => typedError<null, string>(__TAURI_INVOKE("rewrite_draft_from_facts", { personaId, contextKey, messageId })),
 	/**
 	 *  Configure (or reconfigure) this install's folder-sync destination for a
 	 *  (persona_id, group_id) pair. Upsert -- see
@@ -1205,7 +1216,7 @@ export const commands = {
 	 */
 	purgeAllDevices: (personaId: string, focusId: string) => typedError<DevicePurgeSummary, string>(__TAURI_INVOKE("purge_all_devices", { personaId, focusId })),
 	renameDevice: (personaId: string, focusId: string, device: string, newName: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("rename_device", { personaId, focusId, device, newName })),
-	setDeviceFact: (personaId: string, focusId: string, device: string, field: string, value: string) => typedError<DeviceFact, string>(__TAURI_INVOKE("set_device_fact", { personaId, focusId, device, field, value })),
+	setDeviceFact: (personaId: string, focusId: string, device: string, field: string, value: string, notOne: boolean) => typedError<DeviceFact, string>(__TAURI_INVOKE("set_device_fact", { personaId, focusId, device, field, value, notOne })),
 	clearDeviceFact: (personaId: string, focusId: string, device: string, field: string) => typedError<null, string>(__TAURI_INVOKE("clear_device_fact", { personaId, focusId, device, field })),
 	/**
 	 *  items.id=952: sets the device's privacy level ("normal", "sensitive" or
@@ -1278,6 +1289,11 @@ export const commands = {
 	useAgainFact: (personaId: string, factId: string) => typedError<null, string>(__TAURI_INVOKE("use_again_fact", { personaId, factId })),
 	/**  Use a stopped section again. Returns how many facts came back. */
 	useAgainSection: (personaId: string, sectionId: string) => typedError<number, string>(__TAURI_INVOKE("use_again_section", { personaId, sectionId })),
+	/**
+	 *  "It isn't one" and "Allow again" (items.id=973): write the fact again as an
+	 *  ordinary one. `fact_id` is the active row. Refused for a recovery phrase.
+	 */
+	releaseHeldFact: (personaId: string, factId: string) => typedError<null, string>(__TAURI_INVOKE("release_held_fact", { personaId, factId })),
 	/**  The card waiting in this chat, if any. */
 	getWebSearchCard: (personaId: string, contextKey: string) => typedError<
 /**  Nothing private was found. */
@@ -1530,6 +1546,14 @@ export type ChatWordResults = {
 	every_word: boolean,
 };
 
+/**  One answer, about the item at `index` of the check's list. */
+export type CheckAnswer = {
+	index: number,
+	choice: Choice,
+	/**  With `Value` only. */
+	value: string | null,
+};
+
 /**  What happened to the key check. */
 export type CheckState = 
 /**  The provider accepted the key; `last_verified_at` is set. */
@@ -1541,6 +1565,16 @@ export type CheckState =
 "Unavailable" | 
 /**  The check could not be completed and the user chose to save anyway. */
 "Inconclusive";
+
+export type Choice = 
+/**  What the draft says is right. */
+"keep" | 
+/**  What the user wrote is right. */
+"yours" | 
+/**  Take it out. */
+"remove" | 
+/**  The user gives the right value. */
+"value";
 
 export type ClipboardOffer = {
 	state: ClipboardState,
@@ -1829,6 +1863,10 @@ export type DeviceChange = {
 };
 
 export type DeviceFact = {
+	/**  The fact row id, for release_held_fact. */
+	id: string,
+	/**  items.id=973: set when this fact is never sent to an online service. */
+	held: HeldView | null,
 	field_name: string,
 	label: string,
 	category: string,
@@ -1916,6 +1954,15 @@ export type DisclosedAttributes = {
 	disclosures: string[],
 };
 
+export type DocumentExportError = { code: "not_logged_in" } | { code: "not_found" } | { code: "imported" } | { code: "no_text" } | { code: "password_required"; kinds: string[] } | { code: "invalid_credentials" } | { code: "account_locked"; retry_after_secs: number } | { code: "rotation_in_progress" } | { code: "busy" } | { code: "attempt_not_saved" } | { code: "session_ended" } | { code: "name_taken"; name: string } | { code: "write_failed" } | { code: "internal" };
+
+export type DocumentExported = {
+	/**  False when the user closed the save window. */
+	saved: boolean,
+	/**  Whether the Library shows the document as exported. */
+	marked: boolean,
+};
+
 /**
  *  The user's label for a document. Closed, held here and not as a SQL CHECK (see
  *  outputs_020.sql); a round-trip test keeps ALL and the text together.
@@ -1974,6 +2021,12 @@ export type DocumentSourceView = {
 export type DocumentSourcesView = {
 	focus_id: string,
 	sources: DocumentSourceView[],
+};
+
+export type DraftCheckReply = {
+	/**  The draft of that check is no longer the newest one: nothing was done. */
+	stale: boolean,
+	messages: MessageInfo[],
 };
 
 /**
@@ -2106,6 +2159,11 @@ export type FactView = {
 	 *  Persona is bridged as this Persona's own (items.id=960).
 	 */
 	copied_in: boolean,
+	/**
+	 *  items.id=973: set when this fact is left out of online services, shares
+	 *  and other Personas.
+	 */
+	held: HeldView | null,
 };
 
 export type FactsTree = {
@@ -2364,6 +2422,14 @@ export type HealthResponse = {
 	 *  pool). Ready / Downloading / Verifying / Unavailable{reason}.
 	 */
 	privacy_filter: PrivacyFilterStatus,
+};
+
+/**  Why a shown fact stays on this computer, for a screen. Never the value. */
+export type HeldView = {
+	/**  A kind id of restricted_fact_kinds.json, or None when only the mark says so. */
+	kind: string | null,
+	/**  False for a recovery phrase: no "It isn't one". */
+	releasable: boolean,
 };
 
 /**
@@ -2652,6 +2718,10 @@ export type MessageInfo = {
 	/**  items.id=716: the provider and model that produced an API Chat reply. */
 	provider_id: string | null,
 	model_id: string | null,
+	/**  items.id=908: "text", or "fact_check" for a draft check message. */
+	kind: string,
+	/**  items.id=908: a check message's state (CheckRecord as JSON). */
+	check_json: string | null,
 };
 
 export type ModeAlternativeView = {
@@ -2828,7 +2898,7 @@ export type OutputInfo = {
 	 */
 	request_snippet: string | null,
 	/**
-	 *  Set on the finalized->potentially-stale Export transition
+	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
@@ -3844,6 +3914,8 @@ export type SharedLogGroup = {
 	background: number,
 	/**  items.id=1089: reviewed copies to the clipboard. */
 	copies: number,
+	/**  items.id=1051: documents saved to a file. */
+	saved: number,
 };
 
 export type SharedLogItem = {
@@ -3864,6 +3936,8 @@ export type SharedLogItem = {
 	 *  this view shows.
 	 */
 	search: string | null,
+	/**  The name of a saved file (items.id=1051), no folder. */
+	file_name: string | null,
 };
 
 export type SharedLogLabel = {
@@ -3885,6 +3959,7 @@ export type SharedLogMonth = {
 	sends: number,
 	kept_back: number,
 	copies: number,
+	saved: number,
 	groups: SharedLogGroup[],
 };
 
@@ -3914,7 +3989,7 @@ export type SharedLogSummary = {
 	cleared_on: string | null,
 };
 
-export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied";
+export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied" | "saved";
 
 export type SharedLogWindow = "last30" | "last7" | "everything";
 

@@ -13,7 +13,8 @@ import type { MessageInfo } from '../bindings.ts'
 export function findLastCopyableReply(messages: MessageInfo[]): MessageInfo | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
-    if (m.sender !== 'assistant') continue
+    // items.id=908: a draft check is the app speaking, not a response.
+    if (m.sender !== 'assistant' || m.kind === 'fact_check') continue
     if (m.is_error || m.content.trim() === '') return null
     return m
   }

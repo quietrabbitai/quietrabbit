@@ -65,6 +65,7 @@
 // three), runs_still_running, catalogue_unavailable.
 // Anything else is a store error's own text.
 
+use crate::persistence::held_fact_store::{self, HeldView};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -138,6 +139,10 @@ pub struct DeviceSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct DeviceFact {
+    /// The fact row id, for release_held_fact.
+    pub id: String,
+    /// items.id=973: set when this fact is never sent to an online service.
+    pub held: Option<HeldView>,
     pub field_name: String,
     pub label: String,
     pub category: String,
@@ -266,6 +271,7 @@ fn owned_err(e: OwnedEntityError) -> String {
         OwnedEntityError::Value(ValueError::UnknownField) => "unknown_field".to_owned(),
         OwnedEntityError::Value(_) => "invalid_value".to_owned(),
         OwnedEntityError::Catalogue(_) => "catalogue_unavailable".to_owned(),
+        OwnedEntityError::NotSaved(kind) => format!("fact_not_saved:{kind}"),
         other => other.to_string(),
     }
 }
@@ -411,6 +417,8 @@ pub(crate) async fn get_device_sheet_for_session(
                 label: def.label.clone(),
                 category: def.category.clone(),
                 kept_out: kept_out(level, def),
+                held: held_fact_store::view(&f.field_name, &f.value, f.restricted),
+                id: f.id,
                 field_name: f.field_name,
                 value: f.value,
                 recorded_at: f.created_at,
@@ -557,18 +565,20 @@ pub(crate) async fn set_device_fact_for_session(
     device: &str,
     field: &str,
     value: &str,
+    not_one: bool,
 ) -> Result<DeviceFact, String> {
     require_persona(pool, user_id, persona_id).await?;
     require_focus_id(focus_id)?;
     let mut db = open_dbs(user_id, persona_id, key_hex).await?;
     let entity_id = resolve(&mut db, focus_id, device).await?;
-    owned::put_owned_fact(
+    owned::put_owned_fact_judged(
         &mut db.personal,
         focus_id,
         persona_id,
         &entity_id,
         field,
         value,
+        Some(not_one),
     )
     .await
     .map_err(owned_err)?;
@@ -589,6 +599,8 @@ pub(crate) async fn set_device_fact_for_session(
         label: def.label.clone(),
         category: def.category.clone(),
         kept_out: kept_out(owned::PrivacyLevel::of(&entity), def),
+        held: held_fact_store::view(&fact.field_name, &fact.value, fact.restricted),
+        id: fact.id,
         field_name: fact.field_name,
         value: fact.value,
         recorded_at: fact.created_at,
@@ -804,6 +816,7 @@ pub async fn rename_device(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 #[specta::specta]
 pub async fn set_device_fact(
@@ -812,6 +825,7 @@ pub async fn set_device_fact(
     device: String,
     field: String,
     value: String,
+    not_one: bool,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<DeviceFact, String> {
@@ -829,6 +843,7 @@ pub async fn set_device_fact(
         &device,
         &field,
         &value,
+        not_one,
     )
     .await
 }
@@ -1344,6 +1359,7 @@ mod tests {
             &h,
             "firmware_version",
             " 1.0 ",
+            false,
         )
         .await
         .unwrap();
@@ -1360,6 +1376,7 @@ mod tests {
             &h,
             "firmware_version",
             "2.0",
+            false,
         )
         .await
         .unwrap();
@@ -1418,7 +1435,7 @@ mod tests {
             ),
         ] {
             let err = set_device_fact_for_session(
-                &e.pool, &e.user, &e.key, &e.persona, FOCUS, handle, field, value,
+                &e.pool, &e.user, &e.key, &e.persona, FOCUS, handle, field, value, false,
             )
             .await
             .unwrap_err();
@@ -1593,7 +1610,7 @@ mod tests {
                     .await
                     .map(|_| ()),
                 set_device_fact_for_session(
-                    &e.pool, &e.user, &e.key, persona, FOCUS, &h, "make", "x",
+                    &e.pool, &e.user, &e.key, persona, FOCUS, &h, "make", "x", false,
                 )
                 .await
                 .map(|_| ()),
@@ -1688,6 +1705,7 @@ mod tests {
             h.clone(),
             "make".to_owned(),
             "Netgear".to_owned(),
+            false,
             registry.clone(),
             pool.clone(),
         )
@@ -1823,6 +1841,7 @@ mod tests {
                 &h,
                 "serial_number",
                 "SN-2",
+                false,
             )
             .await
             .unwrap();
@@ -2057,7 +2076,7 @@ mod tests {
         .unwrap();
         assert_eq!(renamed.privacy_level, DevicePrivacyLevel::Private);
         set_device_fact_for_session(
-            &e.pool, &e.user, &e.key, &e.persona, FOCUS, &h, "make", "Acme",
+            &e.pool, &e.user, &e.key, &e.persona, FOCUS, &h, "make", "Acme", false,
         )
         .await
         .unwrap();

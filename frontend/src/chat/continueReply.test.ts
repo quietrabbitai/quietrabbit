@@ -18,6 +18,8 @@ function msg(overrides: Partial<MessageInfo>): MessageInfo {
     reply_status: 'truncated',
     provider_id: null,
     model_id: null,
+    kind: 'text',
+    check_json: null,
     ...overrides,
   }
 }

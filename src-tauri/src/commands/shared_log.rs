@@ -108,6 +108,8 @@ pub struct SharedLogGroup {
     pub background: u32,
     /// items.id=1089: reviewed copies to the clipboard.
     pub copies: u32,
+    /// items.id=1051: documents saved to a file.
+    pub saved: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -118,6 +120,7 @@ pub struct SharedLogMonth {
     pub sends: u32,
     pub kept_back: u32,
     pub copies: u32,
+    pub saved: u32,
     pub groups: Vec<SharedLogGroup>,
 }
 
@@ -147,6 +150,7 @@ pub enum SharedLogTag {
     Choice,
     Hidden,
     Copied,
+    Saved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -182,6 +186,8 @@ pub struct SharedLogItem {
     /// The text of an approved web search (items.id=939), the one stored value
     /// this view shows.
     pub search: Option<String>,
+    /// The name of a saved file (items.id=1051), no folder.
+    pub file_name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -241,15 +247,23 @@ struct Acc {
     choices: u32,
     background: u32,
     copies: u32,
+    saved: u32,
 }
 
 /// items.id=1089: the group copies are listed under. A copy belongs to no run.
 /// sharedLogFormat.ts COPY_GROUP_ID (keep in sync by hand).
 pub const COPY_GROUP_ID: &str = "clipboard-copy";
+/// items.id=1051: the group saved files are listed under. sharedLogFormat.ts
+/// EXPORT_GROUP_ID (keep in sync by hand).
+pub const EXPORT_GROUP_ID: &str = "file-export";
 
 impl Acc {
     fn visible(&self) -> bool {
-        self.sends > 0 || self.kept_back > 0 || self.choices > 0 || self.copies > 0
+        self.sends > 0
+            || self.kept_back > 0
+            || self.choices > 0
+            || self.copies > 0
+            || self.saved > 0
     }
 }
 
@@ -285,6 +299,9 @@ fn focus_of<'a>(raw: &'a SharedLogRaw, run_id: &str) -> &'a str {
     if run_id.starts_with(crate::conductor::clipboard_copy::COPY_RUN_ID_PREFIX) {
         return COPY_GROUP_ID;
     }
+    if run_id.starts_with(crate::conductor::clipboard_copy::EXPORT_RUN_ID_PREFIX) {
+        return EXPORT_GROUP_ID;
+    }
     raw.run_focus.get(run_id).map(String::as_str).unwrap_or("")
 }
 
@@ -314,8 +331,8 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
             }
         }
         let acc = map.entry((a.day.clone(), focus.to_owned())).or_default();
-        // A copy is not a run.
-        if !a.focus_run_id.is_empty() && tag != Tag::Copied {
+        // A copy or a saved file is not a run.
+        if !a.focus_run_id.is_empty() && !matches!(tag, Tag::Copied | Tag::Saved) {
             acc.runs.insert(a.focus_run_id.clone());
         }
         let n = clamp_u32(a.rows);
@@ -334,6 +351,7 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
             Tag::Sent => {}
             Tag::Choice => acc.choices += n,
             Tag::Copied => acc.copies += n,
+            Tag::Saved => acc.saved += n,
         }
     }
     // One send per (run, action): the counting rule is deck::action_outcome.
@@ -402,6 +420,7 @@ fn group_of(day: &str, focus: &str, acc: &Acc, lk: &Lookups) -> SharedLogGroup {
         choices: acc.choices,
         background: acc.background,
         copies: acc.copies,
+        saved: acc.saved,
     }
 }
 
@@ -450,6 +469,7 @@ pub(crate) fn build_summary(
                 sends: gs.iter().map(|(g, _)| g.sends).sum(),
                 kept_back: gs.iter().map(|(g, _)| g.kept_back).sum(),
                 copies: gs.iter().map(|(g, _)| g.copies).sum(),
+                saved: gs.iter().map(|(g, _)| g.saved).sum(),
                 groups: gs.into_iter().map(|(g, _)| g).collect(),
             }
         })
@@ -527,6 +547,7 @@ fn wire_tag(t: Tag) -> SharedLogTag {
         Tag::Choice => SharedLogTag::Choice,
         Tag::Hidden => SharedLogTag::Hidden,
         Tag::Copied => SharedLogTag::Copied,
+        Tag::Saved => SharedLogTag::Saved,
     }
 }
 
@@ -576,6 +597,7 @@ pub(crate) fn build_items(
             document_type: None,
             summary: None,
             search: d.search_query.clone(),
+            file_name: d.file_name.clone(),
         });
     }
     // The sends: group the rows of each (run, action), oldest first.
@@ -646,6 +668,7 @@ pub(crate) fn build_items(
             document_type: None,
             summary: None,
             search: None,
+            file_name: None,
         });
     }
     if provider_id.is_none() {
@@ -667,6 +690,7 @@ pub(crate) fn build_items(
                 // A fixed description by decision (434, 944), never content.
                 summary: (tag == Tag::Choice).then(|| c.content_summary.clone()),
                 search: None,
+                file_name: None,
             });
         }
     }
@@ -1552,6 +1576,7 @@ mod tests {
     ) -> read::DisclosureDetailRow {
         read::DisclosureDetailRow {
             search_query: None,
+            file_name: None,
             focus_run_id: run.into(),
             action_id: action.into(),
             day: day.into(),
@@ -1879,6 +1904,7 @@ mod tests {
             include_str!("../../schema/personal_008.sql"),
             include_str!("../../schema/personal_010.sql"),
             include_str!("../../schema/personal_015.sql"),
+            include_str!("../../schema/personal_018.sql"),
         ] {
             for stmt in parse_statements(sql) {
                 sqlx::query(&stmt).execute(&mut conn).await.unwrap();
@@ -1959,6 +1985,7 @@ mod tests {
         let det = vec![
             read::DisclosureDetailRow {
                 search_query: None,
+                file_name: None,
                 focus_run_id: "r1".into(),
                 action_id: "a".into(),
                 day: "2026-11-20".into(),
@@ -1971,6 +1998,7 @@ mod tests {
             },
             read::DisclosureDetailRow {
                 search_query: None,
+                file_name: None,
                 focus_run_id: "r1".into(),
                 action_id: "a".into(),
                 day: "2026-11-20".into(),
@@ -2351,6 +2379,68 @@ mod tests {
         for item in &items {
             assert_eq!(item.sentence, "took.copied");
             assert_eq!(item.tag, SharedLogTag::Copied);
+            assert!(item.shared.is_empty() && item.kept_back.is_empty());
+        }
+    }
+
+    /// items.id=1051: a saved file is listed by name, under its own group, with no
+    /// send and no run, and not under a provider filter.
+    #[tokio::test]
+    async fn every_saved_file_is_listed_by_name_and_counted_as_neither_a_send_nor_a_run() {
+        let e = env().await;
+        for name in ["Letter.docx", "Letter.docx"] {
+            crate::persistence::disclosure_log_store::write_file_export(
+                &e.user, &e.persona, &e.key, name,
+            )
+            .await
+            .unwrap();
+        }
+        let summary = async |provider: Option<&str>| {
+            summary_for_session(
+                &e.pool,
+                &e.user,
+                &e.key,
+                &e.persona,
+                SharedLogWindow::Everything,
+                0,
+                None,
+                provider,
+            )
+            .await
+            .unwrap()
+        };
+        let all = summary(None).await;
+        assert!(all.has_any);
+        let g = &all.groups[0];
+        assert_eq!(
+            (all.groups.len(), g.focus.id.as_str()),
+            (1, EXPORT_GROUP_ID)
+        );
+        assert_eq!(
+            (g.saved, g.copies, g.sends, g.runs, g.kept_back),
+            (2, 0, 0, 0, 0)
+        );
+        assert!(summary(Some("duckduckgo")).await.groups.is_empty());
+
+        let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let items = items_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            &day,
+            EXPORT_GROUP_ID,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_eq!(item.sentence, "took.savedWord");
+            assert_eq!(item.tag, SharedLogTag::Saved);
+            assert_eq!(item.file_name.as_deref(), Some("Letter.docx"));
+            assert!(!item.time.is_empty());
             assert!(item.shared.is_empty() && item.kept_back.is_empty());
         }
     }

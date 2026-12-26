@@ -1051,6 +1051,7 @@ mod tests {
     const PERSONAL_SCHEMA_V2: &str = include_str!("../../schema/personal_002.sql");
     const PERSONAL_SCHEMA_V3: &str = include_str!("../../schema/personal_003.sql");
     const PERSONAL_SCHEMA_V11: &str = include_str!("../../schema/personal_011.sql");
+    const PERSONAL_SCHEMA_V19: &str = include_str!("../../schema/personal_019.sql");
 
     /// In-memory personal.db with the real schema applied, v1 through v3 plus
     /// v11 (the owner column; v4 to v10 touch no entity table) — the same order
@@ -1069,6 +1070,7 @@ mod tests {
             PERSONAL_SCHEMA_V2,
             PERSONAL_SCHEMA_V3,
             PERSONAL_SCHEMA_V11,
+            PERSONAL_SCHEMA_V19,
         ] {
             for stmt in parse_statements(schema) {
                 sqlx::query(&stmt)
@@ -2010,6 +2012,7 @@ mod tests {
             PERSONAL_SCHEMA_V2,
             PERSONAL_SCHEMA_V3,
             PERSONAL_SCHEMA_V11,
+            PERSONAL_SCHEMA_V19,
         ] {
             for stmt in parse_statements(schema) {
                 sqlx::query(&stmt).execute(&mut conn).await.unwrap();

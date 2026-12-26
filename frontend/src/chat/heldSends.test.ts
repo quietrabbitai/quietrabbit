@@ -90,4 +90,8 @@ assert.ok(!pane.includes("current === '' ? text : current"))
 assert.ok(pane.includes('if (box.persona !== personaId) setBox(shownAs(box, personaId))'))
 assert.match(pane, /if \(chat\.stale\) \{\s*if \(result\.status !== 'ok'\) keep\(true\)/)
 
+// items.id=908's typed answer to a draft check is a send like any other.
+assert.ok(!/setDraft\(/.test(pane))
+assert.match(pane, /if \(answered\.status === 'error' \|\| !answered\.data\) keep\(true\)/)
+
 console.log('heldSends.test.ts: all assertions passed')
