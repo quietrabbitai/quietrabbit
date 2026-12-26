@@ -5996,17 +5996,27 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         // in anyway) only if it is still the status rehydrate read, one of
         // REENTERABLE_STATUSES (never a live run), with the same latest snapshot. A
         // refusal writes nothing: no step row, no checkpoint, no status.
+        //
+        // items.id=1056: the claim, the discards, the MAX(attempt)+1 read, the insert
+        // and the trim of old discarded attempts are ONE BEGIN IMMEDIATE transaction on
+        // one connection. The write lock is taken before anything is read, so no other
+        // writer (a resume of the same run included) can come between the claim and the
+        // rows; a refused claim or a failure in any step rolls all of it back, and the
+        // in-memory track is changed only after the commit. The record write and the
+        // checkpoint below open their own connections, so they run after the commit.
         let basis = self
             .resume_basis
             .clone()
             .ok_or(LifecycleError::ResumeRaced)?;
-        {
-            let focus_run_id = self.focus_run_id.as_deref().unwrap();
-            let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
-            let mut conn = open_outputs_db(&self.user_id, &self.persona_id, key_hex).await?;
+        let focus_run_id = self.focus_run_id.clone().unwrap();
+        let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
+        let mut conn = open_outputs_db(&self.user_id, &self.persona_id, key_hex).await?;
+        let timestamp = now();
+        crate::persistence::session_store::begin_write(&mut conn).await?;
+        let written: Result<(), LifecycleError> = async {
             let claimed = crate::persistence::output_store::claim_run(
                 &mut conn,
-                focus_run_id,
+                &focus_run_id,
                 "awaiting_user",
                 &basis.status,
                 crate::conductor::run_retention::REENTERABLE_STATUSES,
@@ -6017,7 +6027,75 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             if !claimed {
                 return Err(LifecycleError::ResumeRaced);
             }
+
+            for action_id in &plan.discarded_action_ids {
+                // No-op (0 rows) is expected and fine when this step never got a
+                // focus_run_steps row: forward execution writes one per step
+                // through ensure_focus_run_step_row (items.id=496), but that
+                // write is non-fatal, so a step can lack a row.
+                sqlx::query(
+                    "UPDATE focus_run_steps SET status = 'discarded', updated_at = ?
+                     WHERE focus_run_id = ? AND action_id = ? AND status != 'discarded'",
+                )
+                .bind(&timestamp)
+                .bind(&focus_run_id)
+                .bind(action_id)
+                .execute(&mut conn)
+                .await?;
+            }
+
+            // HARD INVARIANT (Jason, items.id=574): focus_run_steps has no
+            // superseded_by pointer column -- the schema relies entirely on
+            // `attempt` being a monotonic integer per (focus_run_id, action_id),
+            // so the successor to any row is always MAX(attempt)+1 for that same
+            // key. Nothing in the schema enforces this -- it MUST be computed
+            // here, never a caller-supplied or independently-derived value, or
+            // the "no pointer column needed" simplification silently breaks.
+            // The trim below never removes a step's highest attempt (it keeps the
+            // newest discarded ones and never touches a live row), so MAX stays.
+            let next_attempt: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(attempt), 0) + 1 FROM focus_run_steps
+                 WHERE focus_run_id = ? AND action_id = ?",
+            )
+            .bind(&focus_run_id)
+            .bind(target_action_id)
+            .fetch_one(&mut conn)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO focus_run_steps
+                 (id, focus_run_id, action_id, attempt, sequence_index, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&focus_run_id)
+            .bind(target_action_id)
+            .bind(next_attempt)
+            .bind(plan.resume_from_index as i64)
+            .bind(&timestamp)
+            .bind(&timestamp)
+            .execute(&mut conn)
+            .await?;
+
+            // items.id=1056: keep the newest DISCARDED_STEP_ATTEMPTS_KEPT discarded
+            // attempts of each step discarded here and delete the older ones
+            // (outputs_009.sql RETENTION).
+            let mut trimmed = std::collections::HashSet::new();
+            for action_id in &plan.discarded_action_ids {
+                if trimmed.insert(action_id.as_str()) {
+                    crate::persistence::output_store::trim_discarded_step_attempts(
+                        &mut conn,
+                        &focus_run_id,
+                        action_id,
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
         }
+        .await;
+        crate::persistence::session_store::finish_write(&mut conn, written).await?;
+        drop(conn);
 
         self.task_track = Some(reentry::rebuild_preserved_track(
             self.task_track.as_ref().unwrap(),
@@ -6027,62 +6105,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         // position goes to the step that runs there next, so its mark goes too.
         let preserved = self.recorded_steps();
         self.rejected_steps.retain(|&i| i < preserved);
-
-        let focus_run_id = self.focus_run_id.as_deref().unwrap();
-        let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
-        let mut conn = open_outputs_db(&self.user_id, &self.persona_id, key_hex).await?;
-        let timestamp = now();
-
-        for action_id in &plan.discarded_action_ids {
-            // No-op (0 rows) is expected and fine when this step never got a
-            // focus_run_steps row: forward execution writes one per step
-            // through ensure_focus_run_step_row (items.id=496), but that
-            // write is non-fatal, so a step can lack a row. Nothing trims
-            // the 'discarded' rows this UPDATE leaves (outputs_009.sql
-            // RETENTION: the per-step cap is not built, items.id=655).
-            sqlx::query(
-                "UPDATE focus_run_steps SET status = 'discarded', updated_at = ?
-                 WHERE focus_run_id = ? AND action_id = ? AND status != 'discarded'",
-            )
-            .bind(&timestamp)
-            .bind(focus_run_id)
-            .bind(action_id)
-            .execute(&mut conn)
-            .await?;
-        }
-
-        // HARD INVARIANT (Jason, items.id=574): focus_run_steps has no
-        // superseded_by pointer column -- the schema relies entirely on
-        // `attempt` being a monotonic integer per (focus_run_id, action_id),
-        // so the successor to any row is always MAX(attempt)+1 for that same
-        // key. Nothing in the schema enforces this -- it MUST be computed
-        // here, never a caller-supplied or independently-derived value, or
-        // the "no pointer column needed" simplification silently breaks.
-        let next_attempt: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(attempt), 0) + 1 FROM focus_run_steps
-             WHERE focus_run_id = ? AND action_id = ?",
-        )
-        .bind(focus_run_id)
-        .bind(target_action_id)
-        .fetch_one(&mut conn)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO focus_run_steps
-             (id, focus_run_id, action_id, attempt, sequence_index, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(focus_run_id)
-        .bind(target_action_id)
-        .bind(next_attempt)
-        .bind(plan.resume_from_index as i64)
-        .bind(&timestamp)
-        .bind(&timestamp)
-        .execute(&mut conn)
-        .await?;
-
-        drop(conn);
 
         self.current_step = plan.resume_from_index;
 
@@ -19525,6 +19547,307 @@ steps:
                 "no step row changed or added"
             );
             assert_eq!(ran_ids(&run), ran, "the track is untouched");
+        })
+        .await;
+    }
+
+    /// items.id=1056: a run that ran check_a, check_b and check_c (each with its
+    /// forward ledger row, attempt 1), parked at awaiting_feedback with its resume
+    /// basis taken, as rehydrate leaves it. Returns the run and the step order.
+    async fn reentry_ready_run_1056() -> (
+        FocusRun<crate::conductor::privacy::logger::TestLogger>,
+        Vec<String>,
+    ) {
+        let full = guarded_hand_built_def();
+        let order: Vec<String> = full.steps.iter().map(|s| s.action_id.clone()).collect();
+        let mut run = tier3_ready_run(false);
+        run.focus_def = Some(full.clone());
+        run.task_track
+            .as_mut()
+            .unwrap()
+            .add_step(draft_step("the assessed draft"));
+        let focus_run_id = run.focus_run_id.clone().unwrap();
+        crate::persistence::output_store::test_seed_focus_run(
+            &run.user_id,
+            &run.persona_id,
+            CRISIS_TEST_KEY_HEX,
+            &focus_run_id,
+            "f",
+        )
+        .await
+        .unwrap();
+        run.execute().await.unwrap();
+        let mut conn = outputs(&run).await;
+        sqlx::query("UPDATE focus_runs SET status = 'awaiting_feedback' WHERE id = ?")
+            .bind(&focus_run_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        run.adopt_resume_basis_for_test().await;
+        (run, order)
+    }
+
+    /// items.id=1056: every focus_run_steps row of the run as (action_id, attempt,
+    /// status), ordered.
+    async fn step_rows_1056(
+        run: &FocusRun<crate::conductor::privacy::logger::TestLogger>,
+    ) -> Vec<(String, i64, String)> {
+        let mut conn = outputs(run).await;
+        sqlx::query_as(
+            "SELECT action_id, attempt, status FROM focus_run_steps
+             WHERE focus_run_id = ? ORDER BY action_id, attempt",
+        )
+        .bind(run.focus_run_id.as_deref().unwrap())
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+    }
+
+    /// items.id=1056: give `action_id` discarded attempts 1..=discarded and move its
+    /// live row (if any) to attempt discarded + 1, as earlier re-entries would have.
+    async fn seed_discarded_1056(
+        run: &FocusRun<crate::conductor::privacy::logger::TestLogger>,
+        action_id: &str,
+        discarded: i64,
+    ) {
+        let run_id = run.focus_run_id.clone().unwrap();
+        let mut conn = outputs(run).await;
+        sqlx::query(
+            "UPDATE focus_run_steps SET attempt = ? WHERE focus_run_id = ? AND action_id = ?
+             AND status != 'discarded'",
+        )
+        .bind(discarded + 1)
+        .bind(&run_id)
+        .bind(action_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for attempt in 1..=discarded {
+            sqlx::query(
+                "INSERT INTO focus_run_steps
+                 (id, focus_run_id, action_id, attempt, sequence_index, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 0, 'discarded', ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&run_id)
+            .bind(action_id)
+            .bind(attempt)
+            .bind(now())
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+    }
+
+    fn expected_rows_1056(
+        action_id: &str,
+        discarded: std::ops::RangeInclusive<i64>,
+        live: Option<i64>,
+    ) -> Vec<(String, i64, String)> {
+        let mut rows: Vec<(String, i64, String)> = discarded
+            .map(|a| (action_id.to_owned(), a, "discarded".to_owned()))
+            .collect();
+        if let Some(a) = live {
+            rows.push((action_id.to_owned(), a, "pending".to_owned()));
+        }
+        rows
+    }
+
+    fn rows_of_1056(rows: &[(String, i64, String)], action_id: &str) -> Vec<(String, i64, String)> {
+        rows.iter().filter(|r| r.0 == action_id).cloned().collect()
+    }
+
+    /// items.id=1056: reenter_step keeps the newest ten discarded attempts of EACH
+    /// step it discards (the target and the steps after it) and deletes the older
+    /// ones; a step it does not discard keeps all of its rows; the live row is never
+    /// deleted; and attempt numbers keep counting up after a trim, also for a step
+    /// that has no live row left.
+    #[tokio::test]
+    async fn reenter_step_keeps_the_newest_ten_discarded_attempts_of_each_discarded_step() {
+        with_temp_data_root(async {
+            let (mut run, order) = reentry_ready_run_1056().await;
+            let before = step_rows_1056(&run).await;
+            for id in ["check_a", "check_b", "check_c"] {
+                assert_eq!(
+                    rows_of_1056(&before, id),
+                    vec![(id.to_owned(), 1, "pending".to_owned())],
+                    "fixture: one forward row per ran step"
+                );
+            }
+            seed_discarded_1056(&run, "check_a", 12).await;
+            seed_discarded_1056(&run, "check_b", 14).await;
+            seed_discarded_1056(&run, "check_c", 12).await;
+
+            run.reenter_step(&order, "check_b").await.unwrap();
+            let rows = step_rows_1056(&run).await;
+            assert_eq!(
+                rows_of_1056(&rows, "check_a"),
+                expected_rows_1056("check_a", 1..=12, Some(13)),
+                "a preserved step is not trimmed"
+            );
+            assert_eq!(
+                rows_of_1056(&rows, "check_b"),
+                expected_rows_1056("check_b", 6..=15, Some(16)),
+                "the target keeps its newest ten discarded attempts and its new live row"
+            );
+            assert_eq!(
+                rows_of_1056(&rows, "check_c"),
+                expected_rows_1056("check_c", 4..=13, None),
+                "a later discarded step keeps its newest ten too"
+            );
+
+            // A second re-entry: the numbers go on from the highest, never reused.
+            for id in ["check_b", "check_c"] {
+                let mut step = draft_step("again");
+                step.action_id = id.to_owned();
+                run.task_track.as_mut().unwrap().add_step(step);
+            }
+            // check_b loses its live row (a forward ledger write can fail): the next
+            // attempt still comes after the highest discarded one.
+            let mut conn = outputs(&run).await;
+            sqlx::query(
+                "DELETE FROM focus_run_steps WHERE focus_run_id = ? AND action_id = 'check_b'
+                 AND status != 'discarded'",
+            )
+            .bind(run.focus_run_id.as_deref().unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            drop(conn);
+            run.reenter_step(&order, "check_b").await.unwrap();
+            let rows = step_rows_1056(&run).await;
+            assert_eq!(
+                rows_of_1056(&rows, "check_b"),
+                expected_rows_1056("check_b", 6..=15, Some(16)),
+                "no live row to discard: nothing trimmed, attempt 16 is the next number"
+            );
+            for id in ["check_b", "check_c"] {
+                let mut step = draft_step("third");
+                step.action_id = id.to_owned();
+                run.task_track.as_mut().unwrap().add_step(step);
+            }
+            run.reenter_step(&order, "check_b").await.unwrap();
+            let rows = step_rows_1056(&run).await;
+            assert_eq!(
+                rows_of_1056(&rows, "check_b"),
+                expected_rows_1056("check_b", 7..=16, Some(17)),
+                "attempt 17 after the trim, never an attempt number again"
+            );
+            assert_eq!(
+                rows_of_1056(&rows, "check_c"),
+                expected_rows_1056("check_c", 4..=13, None)
+            );
+        })
+        .await;
+    }
+
+    /// items.id=1056: a failure in any write of reenter_step (the discards, the
+    /// insert, the trim) rolls back the claim and every row: the run keeps its
+    /// status and snapshots, no step row changes, and the in-memory track, marks and
+    /// position are untouched, so the same re-entry succeeds once the fault is gone.
+    #[tokio::test]
+    async fn a_failure_in_any_write_of_reenter_step_leaves_no_half_state() {
+        let faults = [
+            ("UPDATE", "BEFORE UPDATE ON focus_run_steps"),
+            (
+                "INSERT",
+                "BEFORE INSERT ON focus_run_steps WHEN NEW.status = 'pending'",
+            ),
+            ("DELETE", "BEFORE DELETE ON focus_run_steps"),
+        ];
+        for (name, when) in faults {
+            with_temp_data_root(async {
+                let (mut run, order) = reentry_ready_run_1056().await;
+                // More than ten discarded attempts, so the trim has rows to delete.
+                seed_discarded_1056(&run, "check_b", 12).await;
+                let mut conn = outputs(&run).await;
+                sqlx::query(&format!(
+                    "CREATE TRIGGER fault_1056 {when} BEGIN SELECT RAISE(ABORT, 'fault'); END"
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                drop(conn);
+                let state_before = run_state(&run).await;
+                let rows_before = step_rows_1056(&run).await;
+                let ran = ran_ids(&run);
+                let marks = run.rejected_steps.clone();
+                let step = run.current_step;
+
+                let err = run.reenter_step(&order, "check_b").await;
+                assert!(err.is_err(), "{name}: the fault must fail the re-entry");
+                assert_eq!(run_state(&run).await, state_before, "{name}: run unchanged");
+                assert_eq!(run_state(&run).await.status, "awaiting_feedback");
+                assert_eq!(
+                    step_rows_1056(&run).await,
+                    rows_before,
+                    "{name}: no row changed"
+                );
+                assert_eq!(ran_ids(&run), ran, "{name}: the track is untouched");
+                assert_eq!(run.rejected_steps, marks, "{name}: marks untouched");
+                assert_eq!(run.current_step, step, "{name}: position untouched");
+
+                let mut conn = outputs(&run).await;
+                sqlx::query("DROP TRIGGER fault_1056")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                drop(conn);
+                run.reenter_step(&order, "check_b")
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: the retry must succeed: {e:?}"));
+                assert_eq!(
+                    rows_of_1056(&step_rows_1056(&run).await, "check_b"),
+                    expected_rows_1056("check_b", 4..=13, Some(14)),
+                    "{name}: the retry discards, inserts and trims once"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// items.id=1056: the trim is an indexed scan of idx_focus_run_steps_retention,
+    /// both the DELETE and its top-N subquery, with no table scan and no sort.
+    #[tokio::test]
+    async fn the_discarded_attempt_trim_reads_idx_focus_run_steps_retention() {
+        with_temp_data_root(async {
+            let (run, _order) = reentry_ready_run_1056().await;
+            let mut conn = outputs(&run).await;
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::persistence::output_store::TRIM_DISCARDED_STEP_ATTEMPTS_SQL
+            ))
+            .bind("r")
+            .bind("a")
+            .bind("r")
+            .bind("a")
+            .bind(9_i64)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
+            eprintln!("items.id=1056 trim query plan: {details:?}");
+            let searches: Vec<&&str> = details
+                .iter()
+                .filter(|d| d.contains("focus_run_steps"))
+                .collect();
+            assert_eq!(
+                searches.len(),
+                2,
+                "the DELETE and its subquery: {details:?}"
+            );
+            for d in &searches {
+                assert!(
+                    d.starts_with("SEARCH") && d.contains("idx_focus_run_steps_retention"),
+                    "{details:?}"
+                );
+            }
+            assert!(
+                !details.iter().any(|d| d.contains("TEMP B-TREE")),
+                "no sort: {details:?}"
+            );
         })
         .await;
     }
