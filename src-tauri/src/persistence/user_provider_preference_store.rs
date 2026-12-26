@@ -313,11 +313,11 @@ pub async fn resolve_preference(
 /// single one whose resolved preference is Preferred. Zero matches -> None,
 /// matching this codebase's existing "no prescribed default" behavior
 /// (surfaces MissingQrHostedConfig downstream, same as today). More than one
-/// match is a data anomaly the schema doesn't prevent (nothing stops two
-/// different providers both being marked Preferred at the same scope) --
-/// also returns None rather than an arbitrary pick, consistent with this
+/// match returns None rather than an arbitrary pick, consistent with this
 /// codebase's existing unreachable!()-guarded "never silently guess"
-/// pattern in executor.rs.
+/// pattern in executor.rs. Since items.id=756 upsert_preference keeps one
+/// Preferred per scope, so two can only meet across scopes (a narrower row of
+/// one provider and a wider row of another) or in rows written before it.
 pub async fn find_preferred_provider(
     conn: &mut SqliteConnection,
     user_id: &str,
@@ -431,10 +431,87 @@ pub async fn list_preferences_for_user(
 /// ON CONFLICT clause that covers all three. Mirrors
 /// get_preference_at_scope()'s own scope-matching WHERE shape so "does a
 /// row exist here" and "write to that exact row" never drift apart.
+///
+/// items.id=756 C1 (decisions on that record, option A): at most ONE provider is
+/// Preferred at a scope. Writing Preferred first demotes every OTHER provider's
+/// row at exactly this scope from Preferred to Allowed, in the same savepoint as
+/// the write, so no reader sees two and a failure changes nothing. A demoted row
+/// keeps every other column (enabled_at, plan_key, model_id). Allowed and
+/// Declined demote nothing. The resolver's rule is unchanged: two Preferred is
+/// NotConfigured (conductor::provider_selection).
 pub async fn upsert_preference(
     conn: &mut SqliteConnection,
     new: NewUserProviderPreference<'_>,
 ) -> Result<UserProviderPreference, UserProviderPreferenceStoreError> {
+    sqlx::query("SAVEPOINT upsert_preference")
+        .execute(&mut *conn)
+        .await?;
+    let result = upsert_preference_in_savepoint(&mut *conn, new).await;
+    match result {
+        Ok(row) => match sqlx::query("RELEASE upsert_preference")
+            .execute(&mut *conn)
+            .await
+        {
+            Ok(_) => Ok(row),
+            Err(e) => {
+                crate::persistence::savepoint::rollback_to_and_release(
+                    &mut *conn,
+                    "upsert_preference",
+                )
+                .await;
+                Err(e.into())
+            }
+        },
+        Err(e) => {
+            crate::persistence::savepoint::rollback_to_and_release(&mut *conn, "upsert_preference")
+                .await;
+            Err(e)
+        }
+    }
+}
+
+/// Demote every other provider's Preferred row at exactly this scope (the
+/// scope shape of get_preference_at_scope) to Allowed. Returns how many.
+async fn demote_other_preferred_at_scope(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    persona_id: Option<&str>,
+    focus_id: Option<&str>,
+    provider_id: &str,
+) -> Result<u64, UserProviderPreferenceStoreError> {
+    let done = sqlx::query(
+        "UPDATE user_provider_preference SET user_preference = 'allowed'
+         WHERE user_id = ?
+           AND ((? IS NULL AND persona_id IS NULL) OR persona_id = ?)
+           AND ((? IS NULL AND focus_id IS NULL) OR focus_id = ?)
+           AND provider_id <> ?
+           AND user_preference = 'preferred'",
+    )
+    .bind(user_id)
+    .bind(persona_id)
+    .bind(persona_id)
+    .bind(focus_id)
+    .bind(focus_id)
+    .bind(provider_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+async fn upsert_preference_in_savepoint(
+    conn: &mut SqliteConnection,
+    new: NewUserProviderPreference<'_>,
+) -> Result<UserProviderPreference, UserProviderPreferenceStoreError> {
+    if new.user_preference == UserPreference::Preferred {
+        demote_other_preferred_at_scope(
+            &mut *conn,
+            new.user_id,
+            new.persona_id,
+            new.focus_id,
+            new.provider_id,
+        )
+        .await?;
+    }
     let existing = get_preference_at_scope(
         &mut *conn,
         new.user_id,
@@ -922,25 +999,11 @@ mod tests {
                 find_preferred_provider(&mut conn, "u1", Some("p1"), None, &candidates).await?;
             assert_eq!(one, Some(first.clone()));
 
-            // Many: the second candidate ALSO marked Preferred (a data anomaly the schema
-            // doesn't prevent) -> ambiguous, must return None rather than
-            // guess, same as this codebase's unreachable!()-guarded pattern.
-            upsert_preference(
-                &mut conn,
-                NewUserProviderPreference {
-                    user_id: "u1",
-                    persona_id: None,
-                    focus_id: None,
-                    provider_id: &second,
-                    login_available: true,
-                    user_preference: UserPreference::Preferred,
-                    local_model_version: None,
-                    subscription_status: None,
-                    plan_key: None,
-                    model_id: None,
-                },
-            )
-            .await?;
+            // Many: the second candidate ALSO marked Preferred -> ambiguous, must
+            // return None rather than guess. Since items.id=756 the store keeps one
+            // Preferred per scope, so the fixture is written as rows written before
+            // it could be.
+            raw_preferred(&mut conn, None, None, &second).await;
             let many =
                 find_preferred_provider(&mut conn, "u1", Some("p1"), None, &candidates).await?;
             assert_eq!(
@@ -1322,5 +1385,197 @@ mod tests {
                 source: SelectionSource::Account
             })
         );
+    }
+
+    // -- items.id=756 C1: one Preferred per scope at write time ---------------
+
+    /// A Preferred row written straight into the table, as rows written before
+    /// items.id=756 could be (the store no longer writes two at one scope).
+    async fn raw_preferred(
+        conn: &mut SqliteConnection,
+        persona: Option<&str>,
+        focus: Option<&str>,
+        provider: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO user_provider_preference
+             (id, user_id, persona_id, focus_id, provider_id, login_available,
+              user_preference, enabled_at, created_at)
+             VALUES (?, 'u1', ?, ?, ?, 1, 'preferred', ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(persona)
+        .bind(focus)
+        .bind(provider)
+        .bind(crate::providers::utils::now())
+        .bind(crate::providers::utils::now())
+        .execute(&mut *conn)
+        .await
+        .expect("raw preferred row");
+    }
+
+    async fn write(
+        conn: &mut SqliteConnection,
+        persona: Option<&str>,
+        focus: Option<&str>,
+        provider: &str,
+        user_preference: UserPreference,
+    ) {
+        upsert_preference(
+            conn,
+            NewUserProviderPreference {
+                user_id: "u1",
+                persona_id: persona,
+                focus_id: focus,
+                provider_id: provider,
+                login_available: true,
+                user_preference,
+                local_model_version: None,
+                subscription_status: None,
+                plan_key: Some("plan-of-the-row"),
+                model_id: Some("model-of-the-row"),
+            },
+        )
+        .await
+        .expect("upsert_preference");
+    }
+
+    #[tokio::test]
+    async fn a_second_preferred_at_one_scope_demotes_the_first_at_every_scope() {
+        let mut conn = setup_conn().await;
+        for (persona, focus) in [(None, None), (Some("p1"), None), (None, Some("f1"))] {
+            write(
+                &mut conn,
+                persona,
+                focus,
+                "prov-a",
+                UserPreference::Preferred,
+            )
+            .await;
+            let before = pref_of(&mut conn, persona, focus, "prov-a").await.unwrap();
+            write(
+                &mut conn,
+                persona,
+                focus,
+                "prov-b",
+                UserPreference::Preferred,
+            )
+            .await;
+            let a = pref_of(&mut conn, persona, focus, "prov-a").await.unwrap();
+            let b = pref_of(&mut conn, persona, focus, "prov-b").await.unwrap();
+            assert_eq!(
+                a.user_preference,
+                UserPreference::Allowed,
+                "{persona:?} {focus:?}"
+            );
+            assert_eq!(
+                b.user_preference,
+                UserPreference::Preferred,
+                "{persona:?} {focus:?}"
+            );
+            // Only user_preference changes on the demoted row.
+            assert_eq!(a.enabled_at, before.enabled_at);
+            assert_eq!(a.plan_key.as_deref(), Some("plan-of-the-row"));
+            assert_eq!(a.model_id.as_deref(), Some("model-of-the-row"));
+            assert_eq!(a.login_available, before.login_available);
+            let candidates = vec!["prov-a".to_owned(), "prov-b".to_owned()];
+            assert_eq!(
+                find_preferred_provider(&mut conn, "u1", persona, focus, &candidates)
+                    .await
+                    .unwrap(),
+                Some("prov-b".to_owned())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preferred_write_touches_no_other_scope_and_allowed_or_declined_demote_nothing() {
+        let mut conn = setup_conn().await;
+        write(&mut conn, None, None, "prov-a", UserPreference::Preferred).await;
+        // Persona and Focus writes for another provider leave the account row.
+        write(
+            &mut conn,
+            Some("p1"),
+            None,
+            "prov-b",
+            UserPreference::Preferred,
+        )
+        .await;
+        write(
+            &mut conn,
+            None,
+            Some("f1"),
+            "prov-b",
+            UserPreference::Preferred,
+        )
+        .await;
+        assert_eq!(
+            pref_of(&mut conn, None, None, "prov-a")
+                .await
+                .unwrap()
+                .user_preference,
+            UserPreference::Preferred
+        );
+        // Allowed and Declined at the account scope demote nothing.
+        write(&mut conn, None, None, "prov-c", UserPreference::Allowed).await;
+        write(&mut conn, None, None, "prov-d", UserPreference::Declined).await;
+        assert_eq!(
+            pref_of(&mut conn, None, None, "prov-a")
+                .await
+                .unwrap()
+                .user_preference,
+            UserPreference::Preferred
+        );
+        // Writing Preferred again for the same provider demotes nothing.
+        write(&mut conn, None, None, "prov-a", UserPreference::Preferred).await;
+        assert_eq!(
+            pref_of(&mut conn, None, None, "prov-a")
+                .await
+                .unwrap()
+                .user_preference,
+            UserPreference::Preferred
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_preferred_write_leaves_the_demotion_undone() {
+        let mut conn = setup_conn().await;
+        write(&mut conn, None, None, "prov-a", UserPreference::Preferred).await;
+        sqlx::query(
+            "CREATE TEMP TRIGGER fail_b BEFORE INSERT ON user_provider_preference
+             WHEN NEW.provider_id = 'prov-b'
+             BEGIN SELECT RAISE(ABORT, 'simulated'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let failed = upsert_preference(
+            &mut conn,
+            NewUserProviderPreference {
+                user_id: "u1",
+                persona_id: None,
+                focus_id: None,
+                provider_id: "prov-b",
+                login_available: true,
+                user_preference: UserPreference::Preferred,
+                local_model_version: None,
+                subscription_status: None,
+                plan_key: None,
+                model_id: None,
+            },
+        )
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(
+            pref_of(&mut conn, None, None, "prov-a")
+                .await
+                .unwrap()
+                .user_preference,
+            UserPreference::Preferred,
+            "the demotion is rolled back with the failed write"
+        );
+        // The connection is outside any transaction afterwards.
+        sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+        sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
     }
 }

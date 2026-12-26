@@ -310,12 +310,28 @@ mod tests {
         .await;
     }
 
+    /// Two Preferred at one scope are still NotConfigured for the resolver
+    /// (decisions.id=870). Since items.id=756 the store never writes that, so the
+    /// fixture is two rows written straight into the table, as before it.
     #[tokio::test]
     async fn two_preferred_providers_stay_ambiguous() {
         with_db(|pool| async move {
             let [(first, _), (second, _)] = hosted_pair(&pool).await;
-            prefer(&first).await;
-            prefer(&second).await;
+            for provider in [&first, &second] {
+                sqlx::query(
+                    "INSERT INTO user_provider_preference
+                     (id, user_id, persona_id, focus_id, provider_id, login_available,
+                      user_preference, enabled_at, created_at)
+                     VALUES (?, ?, NULL, NULL, ?, 1, 'preferred', '2026-12-01T00:00:00Z',
+                             '2026-12-01T00:00:00Z')",
+                )
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(USER)
+                .bind(provider)
+                .execute(&mut open_keys().await)
+                .await
+                .expect("raw preferred row");
+            }
             assert_eq!(
                 resolve(&pool, ExternalAccess::Unrestricted).await,
                 ExternalProviderResolution::NotConfigured

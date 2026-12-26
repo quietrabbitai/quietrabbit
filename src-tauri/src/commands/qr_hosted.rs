@@ -186,10 +186,35 @@ pub async fn set_qr_hosted_provider_preference(
         }
     }
 
-    for candidate in &candidates {
+    // items.id=756 C1: the whole change is one transaction, so a failure part way
+    // (a demotion written, the new choice not) leaves the old choice in place.
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    let changed = set_account_choice(&mut conn, &user_id, &candidates, provider.as_deref()).await;
+    let ended = match &changed {
+        Ok(()) => sqlx::query("COMMIT").execute(&mut conn).await,
+        Err(_) => sqlx::query("ROLLBACK").execute(&mut conn).await,
+    };
+    changed?;
+    ended.map(drop).map_err(|e| e.to_string())
+}
+
+/// The account-wide choice among `candidates`: `provider` Preferred (the store
+/// demotes any other Preferred row at the account scope with it), and with
+/// `None` every Preferred candidate Allowed. Runs inside the caller's
+/// transaction.
+async fn set_account_choice(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    candidates: &[crate::persistence::provider_store::Provider],
+    provider: Option<&str>,
+) -> Result<(), String> {
+    for candidate in candidates {
         let existing = user_provider_preference_store::get_preference_at_scope(
-            &mut conn,
-            &user_id,
+            &mut *conn,
+            user_id,
             None,
             None,
             &candidate.id,
@@ -197,7 +222,7 @@ pub async fn set_qr_hosted_provider_preference(
         .await
         .map_err(|e| e.to_string())?;
 
-        let is_selected = provider.as_deref() == Some(candidate.id.as_str());
+        let is_selected = provider == Some(candidate.id.as_str());
         let was_preferred = existing
             .as_ref()
             .map(|e| e.user_preference == UserPreference::Preferred)
@@ -228,9 +253,9 @@ pub async fn set_qr_hosted_provider_preference(
         let model_id = existing.as_ref().and_then(|e| e.model_id.clone());
 
         user_provider_preference_store::upsert_preference(
-            &mut conn,
+            &mut *conn,
             NewUserProviderPreference {
-                user_id: &user_id,
+                user_id,
                 persona_id: None,
                 focus_id: None,
                 provider_id: &candidate.id,
@@ -528,6 +553,66 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(preferred, Some(second));
+    }
+
+    /// items.id=756 C1: a switch that fails part way changes nothing. The loop
+    /// demotes the old choice first and then writes the new one; a failure in the
+    /// second write used to leave no provider Preferred at all.
+    #[tokio::test]
+    async fn a_switch_that_fails_part_way_keeps_the_old_choice() {
+        let master_key = [0x67u8; crate::auth::kdf::MASTER_KEY_LEN];
+        let _env = setup_shared_db("user-g").await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        populate_registry(&registry, "user-g", master_key).await;
+        let pool = app.state::<sqlx::SqlitePool>();
+
+        // In the command's own loop order, so the old choice is met first.
+        let candidates = provider_store::list_providers_by_type(&pool, "cloud_inference_api")
+            .await
+            .unwrap();
+        let (old, new) = (candidates[0].id.clone(), candidates[1].id.clone());
+        set_qr_hosted_provider_preference(Some(old.clone()), registry.clone(), pool.clone())
+            .await
+            .unwrap();
+
+        let mut conn =
+            crate::persistence::provider_spend_store::open("user-g", &key_hex(&master_key))
+                .await
+                .unwrap();
+        sqlx::query(&format!(
+            "CREATE TRIGGER fail_new BEFORE INSERT ON user_provider_preference
+             WHEN NEW.provider_id = '{new}'
+             BEGIN SELECT RAISE(ABORT, 'simulated'); END"
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert!(set_qr_hosted_provider_preference(
+            Some(new.clone()),
+            registry.clone(),
+            pool.clone()
+        )
+        .await
+        .is_err());
+        let old_after = user_provider_preference_store::get_preference_at_scope(
+            &mut conn, "user-g", None, None, &old,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            old_after.user_preference,
+            UserPreference::Preferred,
+            "the old choice stays when the new one could not be written"
+        );
+        sqlx::query("DROP TRIGGER fail_new")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        set_qr_hosted_provider_preference(Some(new.clone()), registry.clone(), pool.clone())
+            .await
+            .expect("the same switch works once nothing stops it");
     }
 
     #[tokio::test]
