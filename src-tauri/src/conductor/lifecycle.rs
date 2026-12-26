@@ -4067,6 +4067,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             Some(conn) => Entities::Verified(conn),
             None => Entities::NotNeeded,
         };
+        let user_messages = self.user_messages();
         let ctx = WriterContext {
             context_key: self.context_key.as_deref(),
             persona_id: &self.persona_id,
@@ -4085,6 +4086,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             turn_text: self.current_turn.as_ref().map(|t| t.lend()),
             document_type: self.launch.document_type.as_deref(),
             go_ahead: self.current_turn.as_ref().is_some_and(|t| t.is_go_ahead()),
+            user_messages: &user_messages,
         };
         let done = run_store_op(&mut conn, entities, &ctx, op, &vars).await?;
         log::debug!(

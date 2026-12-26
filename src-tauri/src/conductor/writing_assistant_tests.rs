@@ -199,6 +199,7 @@ async fn run_pass_with(
             if !crate::conductor::lifecycle::cut_reply_keeps_the_draft(op, &track) {
                 continue;
             }
+            let user_messages = [users_of(user_input)];
             let ctx = WriterContext {
                 context_key: Some(chat),
                 persona_id: PERSONA,
@@ -211,6 +212,7 @@ async fn run_pass_with(
                 turn_text: None,
                 document_type: launch.document_type.as_deref(),
                 go_ahead: crate::conductor::go_ahead::is_go_ahead(user_input),
+                user_messages: &user_messages,
             };
             let done = run_store_op(&mut conn, Entities::NotNeeded, &ctx, op, &vars)
                 .await
@@ -469,7 +471,8 @@ async fn the_opening_step_asks_purpose_first_and_at_most_three_times() {
         let chat = "chat-ask";
         let one = run_pass(&def, &launch, chat, "r1", "hello", &briefs(NOTHING)).await;
         assert_eq!(one.ran, ["brief", "brief_store", "brief_ask_purpose"]);
-        for (run, id) in [("r2", "brief_ask_both"), ("r3", "brief_ask_both")] {
+        // items.id=908: a cover letter asks who it is for once.
+        for (run, id) in [("r2", "brief_ask_both"), ("r3", "brief_ask_points")] {
             let pass = run_pass(&def, &launch, chat, run, "hm", &briefs(PURPOSE_ONLY)).await;
             assert_eq!(pass.ran, ["brief", "brief_store", id], "{run}");
             assert!(artifact(chat, ArtifactKind::ContentBrief).await.is_none());
@@ -485,7 +488,7 @@ async fn the_opening_step_asks_purpose_first_and_at_most_three_times() {
         let r = run_pass(&def, &launch, "chat-r", "r1", "x", &no_one).await;
         assert!(r.ran("brief_ask_recipient"), "{:?}", r.ran);
         let no_points = briefs(r#"{"task":"t","recipient":"Ana","points":[]}"#);
-        let r = run_pass(&def, &launch, "chat-p", "r1", "x", &no_points).await;
+        let r = run_pass(&def, &launch, "chat-p", "r1", "A letter to Ana", &no_points).await;
         assert!(r.ran("brief_ask_points"), "{:?}", r.ran);
     })
     .await;
@@ -1144,7 +1147,7 @@ fn a_brief_is_read_out_of_a_fence_and_nothing_else_is_accepted() {
 #[test]
 fn the_question_is_decided_by_code_and_asks_the_purpose_first() {
     use crate::conductor::store_writer::parse_brief;
-    let ask = |json: &str, doc: &str| parse_brief(json).unwrap().question(Some(doc));
+    let ask = |json: &str, doc: &str| parse_brief(json).unwrap().question(Some(doc), false);
     let nothing = r#"{"task":"","recipient":null,"points":[],"missing":[]}"#;
     assert_eq!(ask(nothing, "cover_letter"), Some("need_purpose"));
     let task_only = r#"{"task":"t","recipient":"null","points":[" "]}"#;
@@ -1195,6 +1198,7 @@ async fn an_append_with_no_section_due_writes_nothing() {
             turn_text: None,
             document_type: None,
             go_ahead: false,
+            user_messages: &[],
         };
         // No brief at all.
         let done = run_store_op(
@@ -1254,6 +1258,67 @@ async fn an_append_with_no_section_due_writes_nothing() {
                 .unwrap(),
             "## Only point\n\nDone."
         );
+    })
+    .await;
+}
+
+/// items.id=908: a cover letter is for the place the user's own words name; the
+/// model may leave it blank. With none named the user is asked, and only once.
+#[tokio::test]
+async fn a_cover_letter_is_asked_who_it_is_for_only_when_no_place_is_named_and_once() {
+    use crate::conductor::store_op::StoreOp;
+    sandbox(async {
+        let _p = pool().await;
+        let mut conn = open_outputs_db(USER, PERSONA, KEY).await.unwrap();
+        let op = StoreOp::from_columns(
+            Some("brief_put"),
+            Some("brief_state"),
+            Some(r#"{"value": "brief_json"}"#),
+        )
+        .unwrap()
+        .unwrap();
+        let blank = r#"{"task":"Cover letter","recipient":null,"points":["a"]}"#;
+        let wrong = r#"{"task":"Cover letter","recipient":"Tesco","points":["a"]}"#;
+        let mut put = async |chat: &str, doc: &str, json: &str, said: &[&str]| {
+            let said: Vec<String> = said.iter().map(|s| (*s).to_owned()).collect();
+            let vars: HashMap<String, String> = [("brief_json".to_owned(), json.to_owned())].into();
+            let ctx = WriterContext {
+                context_key: Some(chat),
+                persona_id: PERSONA,
+                focus_id: FOCUS,
+                run_id: "r",
+                action_id: "brief_put",
+                collection: Collection::Granted,
+                user_id: USER,
+                data_key: None,
+                turn_text: None,
+                document_type: Some(doc),
+                go_ahead: false,
+                user_messages: &said,
+            };
+            let done = run_store_op(&mut conn, Entities::NotNeeded, &ctx, &op, &vars)
+                .await
+                .unwrap();
+            (done.published.unwrap().1, done.stored_brief)
+        };
+        let named = "Cover letter for a driving job with Swiftway.";
+        let (word, brief) = put("chat-named", "cover_letter", blank, &[named]).await;
+        assert_eq!(word, "stored");
+        assert!(brief.unwrap().contains("Swiftway"));
+
+        let none = "Cover letter for a driving job. I used to work at Tesco.";
+        let (word, _) = put("chat-none", "cover_letter", wrong, &[none]).await;
+        assert_eq!(word, "need_recipient");
+        // The answer names nobody: the question is not asked again.
+        let (word, brief) = put("chat-none", "cover_letter", blank, &[none, "I do not know"]).await;
+        assert_eq!(word, "stored");
+        assert!(!brief.unwrap().contains("Tesco"));
+
+        // Another document type keeps its question, however often.
+        for _ in 0..2 {
+            let (word, _) = put("chat-other", "rma_letter", blank, &[named]).await;
+            assert_eq!(word, "need_recipient");
+        }
     })
     .await;
 }

@@ -13,6 +13,7 @@ pub mod concurrency;
 #[cfg(test)]
 mod continue_reply_measure;
 pub mod conversation_fit;
+pub mod cover_employer;
 pub mod crisis;
 pub mod declared_inputs;
 pub mod device_fields;

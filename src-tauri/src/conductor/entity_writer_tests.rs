@@ -96,6 +96,7 @@ fn ctx<'a>(focus: &'a str, run: &'a str, action: &'a str) -> WriterContext<'a> {
         turn_text: None,
         document_type: None,
         go_ahead: false,
+        user_messages: &[],
     }
 }
 
