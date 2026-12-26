@@ -1415,6 +1415,9 @@ async fn async_main() {
             let main_window = app_handle
                 .get_webview_window("main")
                 .expect("quietrabbit: main window not found on RunEvent::Ready");
+            // items.id=1076: wry's preedit setting hides composed text on X11.
+            #[cfg(target_os = "linux")]
+            quietrabbit_lib::webview_preedit::restore_on_x11(&main_window);
             // items.id=646: with CEF unavailable there is nothing to composite,
             // so the pane host (GLArea, wgpu) is skipped. items.id=1010: a
             // skipped host (None) gets no rig hooks either. The pane host

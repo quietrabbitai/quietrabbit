@@ -4,6 +4,7 @@ paths:
   - "src-tauri/src/cloud_chat_gpu_pane/pane_host.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/render.rs"
   - "src-tauri/tests/cef_popup_frames.rs"
+  - "src-tauri/src/webview_preedit.rs"
   - "frontend/src/cloudChatAccess/PaneTextTarget.tsx"
   - "frontend/src/cloudChatAccess/paneText.ts"
   - "src-tauri/src/cloud_chat_gpu_pane/gl_loader.rs"
@@ -46,6 +47,11 @@ paths:
   (`PaneTextTarget`), so an input method has a real field. A pointer-down on
   the hit layer focuses it; `onMouseDown` there is prevented, or the webview
   takes the focus back. What its events send is `paneText.ts`.
+- wry switches preedit off on every webview. On X11 the composed text then
+  stands only in the input method's window: no box or pane gets it and a click
+  elsewhere loses it. `webview_preedit::restore_on_x11` switches it back on for
+  QR's webview, X11 only; Fcitx's window still follows the cursor. A test page
+  in bare WebKitGTK has preedit ON: it does not show this.
 - Recorded order, WebKitGTK with Fcitx 5 (paneText.test.ts): the text is on
   `compositionend`; GTK's own dead keys end empty and then `insertText`; some
   punctuation is `insertText` with no composition. A click commits before
