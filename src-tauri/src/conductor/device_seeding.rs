@@ -759,6 +759,8 @@ pub(crate) fn rma_facts_for_test() -> Vec<ActiveFact> {
     ]
     .iter()
     .map(|(f, v)| ActiveFact {
+        id: String::new(),
+        restricted: None,
         field_name: (*f).to_owned(),
         value: (*v).to_owned(),
         created_at: "t".to_owned(),
@@ -801,6 +803,8 @@ pub(crate) fn general_facts_for_test() -> Vec<ActiveFact> {
     ]
     .into_iter()
     .map(|(f, v)| ActiveFact {
+        id: String::new(),
+        restricted: None,
         field_name: f.to_owned(),
         value: v,
         created_at: "t".to_owned(),

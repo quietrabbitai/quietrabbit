@@ -241,7 +241,7 @@ pub fn sql_list(events: &[&str]) -> String {
 /// Every consent event type of consent_audit_store::ConsentEventType, plus the
 /// history cleared marker (written by the purge, unit 3). A string this version
 /// does not know gets the unknown background sentence.
-pub const CONSENT_EVENTS: [&str; 9] = [
+pub const CONSENT_EVENTS: [&str; 10] = [
     "collection_consent_granted",
     "collection_consent_withdrawn",
     "document_ceiling_raised",
@@ -251,6 +251,7 @@ pub const CONSENT_EVENTS: [&str; 9] = [
     "standing_consent_use",
     "output_privacy_disclosure",
     HISTORY_CLEARED,
+    "high_sensitivity_storage",
 ];
 
 pub const HISTORY_CLEARED: &str = "history_cleared";
@@ -268,6 +269,7 @@ pub fn classify_consent(event_type: &str, has_reference: bool) -> Option<(Tag, &
         "tier3_generation" => choice("choice.generated"),
         "tier3_validation" => choice("choice.checked"),
         "output_privacy_disclosure" => choice("choice.outputChecked"),
+        "high_sensitivity_storage" => choice("choice.savedHere"),
         HISTORY_CLEARED => None,
         _ => Some((Tag::Hidden, UNKNOWN_KEY)),
     }
