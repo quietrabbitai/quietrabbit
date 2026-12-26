@@ -294,9 +294,10 @@ async fn restore_row(conn: &mut SqliteConnection, s: &Stopped) -> Result<(), Fac
     )
     .await
     .map_err(db)?;
-    // items.id=973: the restored value keeps the mark it was stopped with.
+    // items.id=973: the restored value keeps the mark it was stopped with. A mark the
+    // new row inherited from a later row of the same label stays: it never goes down.
     if s.restricted.is_some() {
-        sqlx::query("UPDATE entity_facts SET restricted = ? WHERE id = ?")
+        sqlx::query("UPDATE entity_facts SET restricted = ? WHERE id = ? AND restricted IS NOT 1")
             .bind(s.restricted)
             .bind(&restored)
             .execute(&mut *conn)

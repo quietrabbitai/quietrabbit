@@ -1,4 +1,5 @@
 use super::*;
+use crate::persistence::facts_stop_store as stops;
 use crate::persistence::migrations::parse_statements;
 use crate::persistence::owned_entity_store::{self as owned, OwnedEntityError};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -327,4 +328,62 @@ async fn the_share_loader_leaves_out_what_is_held() {
         .unwrap();
     let names: Vec<&str> = sent.iter().map(|f| f.field_name.as_str()).collect();
     assert_eq!(names, ["colour", "old_card"]);
+}
+
+// A stopped row the user had allowed again, when a later row of the same label
+// carries the mark: the restored row inherits it, and use again must not try to
+// lower it.
+#[tokio::test]
+async fn use_again_brings_a_released_fact_back_marked_when_a_later_row_is_marked() {
+    let mut conn = db().await;
+    let first = write(&mut conn, "card", CARD).await;
+    let released = release_conn(&mut conn, &first).await.unwrap();
+    stops::stop_fact_conn(&mut conn, &released).await.unwrap();
+    // A later row, marked, that ended before the stop did.
+    sqlx::query(
+        "INSERT INTO entity_facts
+         (id, field_name, field_value, sensitivity, source_persona_id, valid_until, restricted)
+         VALUES ('later', 'card', ?, 'personal', 'p', '2000-01-01', 1)",
+    )
+    .bind(CARD)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    stops::use_again_fact_conn(&mut conn, &released)
+        .await
+        .unwrap();
+    let back: Option<i64> =
+        sqlx::query_scalar("SELECT restricted FROM entity_facts WHERE valid_until IS NULL")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(back, Some(1));
+}
+
+// "It isn't one" on the device form, on a field whose earlier value was marked.
+#[tokio::test]
+async fn not_one_on_a_field_with_an_earlier_marked_value_saves_an_ordinary_row() {
+    let mut conn = db().await;
+    let device = owned::create_subject(&mut conn, "tech-support", "p", "Router", None, "r:1")
+        .await
+        .unwrap();
+    for (value, not_one) in [(CARD, false), ("password: Rm4!vexed99", true)] {
+        owned::put_owned_fact_judged(
+            &mut conn,
+            "tech-support",
+            "p",
+            &device,
+            "known_issues",
+            value,
+            Some(not_one),
+        )
+        .await
+        .unwrap();
+    }
+    let facts = owned::list_active_facts(&mut conn, "tech-support", &device)
+        .await
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].value, "password: Rm4!vexed99");
+    assert_eq!(facts[0].restricted, Some(0));
 }
