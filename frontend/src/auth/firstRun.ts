@@ -24,6 +24,12 @@ export function newPhraseIntro(status: RecoveryPhraseStatus): 'never' | 'setting
   return status.confirmation_lost ? 'settingsDamaged' : 'never'
 }
 
+/** What the app is told of a phrase that is not confirmed. `lost`: the record
+ *  went with a damaged file, so the person may have one. */
+export function unconfirmedPhrase(status: RecoveryPhraseStatus): 'none' | 'lost' {
+  return status.confirmation_lost ? 'lost' : 'none'
+}
+
 /** Wrong word checks before the words are shown again. Nothing is locked. */
 export const TRIES_BEFORE_SHOWING_AGAIN = 3
 
@@ -82,15 +88,16 @@ export const WRONG_WORDS = 'confirmation_failed'
 
 /** What the app knows of the recovery phrase once it is open. `unknown`: the
  *  check never answered. Only `confirmed` counts as confirmed. */
-export type PhraseState = 'confirmed' | 'none' | 'unknown'
+export type PhraseState = 'confirmed' | 'none' | 'lost' | 'unknown'
 
 /** The line that stays at the top of the app: none once a phrase is confirmed.
  *  `unchecked` follows a check that never answered and offers no new phrase: the
  *  person may well have one, and a new one would replace it. */
-export type PhraseReminderKind = 'missing' | 'unchecked'
+export type PhraseReminderKind = 'missing' | 'lost' | 'unchecked'
 
 export function phraseReminder(phrase: PhraseState): PhraseReminderKind | null {
   if (phrase === 'confirmed') return null
+  if (phrase === 'lost') return 'lost'
   return phrase === 'unknown' ? 'unchecked' : 'missing'
 }
 

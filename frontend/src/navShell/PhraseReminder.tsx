@@ -25,11 +25,13 @@ export function PhraseReminder({ kind, onMakeOne }: PhraseReminderProps) {
       {/* <output> has role="status". */}
       <output>
         {filled &&
-          (kind === 'missing'
-            ? t('auth.phraseReminder.text')
-            : t('auth.phraseReminder.unchecked'))}
+          {
+            missing: t('auth.phraseReminder.text'),
+            lost: t('auth.phraseReminder.lost'),
+            unchecked: t('auth.phraseReminder.unchecked'),
+          }[kind]}
       </output>
-      {kind === 'missing' && (
+      {kind !== 'unchecked' && (
         <button type="button" onClick={onMakeOne}>
           {t('auth.phraseReminder.makeOne')}
         </button>

@@ -27,6 +27,7 @@
     },
     "phraseReminder": {
       "text": "You don't have a recovery phrase. If you forget your password, your data is lost.",
+      "lost": "Quiet Rabbit can't tell whether you have a recovery phrase, because your settings file was damaged. Make a new one, so that a forgotten password doesn't cost you your data.",
       "makeOne": "Make one now",
       "unchecked": "Quiet Rabbit couldn't check your recovery phrase. It will check again next time you sign in."
     },
