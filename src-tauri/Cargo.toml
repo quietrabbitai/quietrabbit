@@ -404,6 +404,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
+# items.id=1038: the persona-share folder is written by other programs, so it is
+# read and written through open directory handles (openat, renameat, statat)
+# with no unsafe code of ours. std has no such calls and libc, named above, only
+# has them as unsafe functions. Already in Cargo.lock through other crates.
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"

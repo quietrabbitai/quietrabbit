@@ -9,6 +9,7 @@ pub mod fact_identity;
 pub mod gate1;
 pub mod gate2;
 pub mod gate3;
+pub mod high_risk;
 pub mod logger;
 pub mod output_scan;
 pub mod privacy_filter;

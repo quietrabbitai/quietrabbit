@@ -301,6 +301,8 @@ const field = read('PaneTextTarget.tsx')
 for (const attribute of ['spellCheck={false}', 'autoCorrect="off"', 'autoComplete="off"', 'aria-label={label}']) {
   assert.ok(field.includes(attribute), attribute)
 }
+// No edit menu of the webview's own on the unseen field.
+assert.match(field, /onContextMenu=\{\(e\) => e\.preventDefault\(\)\}/)
 // Zoom: an intercepted key returns before it is forwarded.
 assert.match(field, /if \(intercept\?\.\(e\.nativeEvent\)\) \{\s*e\.preventDefault\(\)\s*return\s*\}\s*if \(typing\.keyDown/)
 assert.match(read('PaneHitLayer.tsx'), /intercept=\{\(e\) => \{\s*const zoomDirection = zoomDirectionForKey\(e\)/)

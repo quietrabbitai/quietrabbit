@@ -88,6 +88,7 @@ pub fn is_park_family(code: Code) -> bool {
             | Code::PromotionSensitiveBlocked
             | Code::BlockConsentRequired
             | Code::BlockReconsentRequired
+            | Code::BlockPriceIncreased
             | Code::BlockPriceUnknown
             | Code::BlockCapRequired
             | Code::BlockLimitReached

@@ -125,6 +125,10 @@ pub struct EntityFact {
     pub source_persona_id: String,
     pub cross_persona_export: bool,
     pub origin_persona_id: Option<String>,
+    /// personal_019 (items.id=973): 1 this computer only, 0 the user said it is
+    /// ordinary, None never asked. Read through high_risk::held.
+    #[serde(default)]
+    pub restricted: Option<i64>,
 }
 
 impl EntityFact {
@@ -608,6 +612,20 @@ pub struct TaskStep {
     pub producer: Option<StepProducer>,
 }
 
+/// Numbers about one streamed local reply (items.id=1080), in milliseconds but
+/// for the token count. No text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTiming {
+    /// From the user's message arriving to the first words leaving for the
+    /// screen.
+    pub first_words_ms: Option<u64>,
+    /// From the model request to its first piece.
+    pub model_first_words_ms: Option<u64>,
+    pub load_ms: Option<u64>,
+    pub output_tokens: Option<u32>,
+    pub generation_ms: Option<u64>,
+}
+
 /// items.id=592: who produced a step's reply. Internal: never crosses IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepProducer {
@@ -621,6 +639,14 @@ pub struct StepProducer {
     /// recorded before this field loads with None.
     #[serde(default)]
     pub provider_id: Option<String>,
+    /// items.id=1078 (decisions.id=1008 point 2): the instruction pieces the local
+    /// render sent, by name and version, never text. Empty for a step whose template
+    /// names none and for a hosted step.
+    #[serde(default)]
+    pub instruction_pieces: Vec<crate::conductor::instruction_pieces::PieceRef>,
+    /// How long a streamed local reply took (items.id=1080).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<ReplyTiming>,
 }
 
 // ---------------------------------------------------------------------------
@@ -832,6 +858,14 @@ mod tests {
                 model_id: "model-one".to_owned(),
                 task_type: "generate".to_owned(),
                 provider_id: Some("provider-a".to_owned()),
+                instruction_pieces: vec![crate::conductor::instruction_pieces::PieceRef {
+                    name: "core".to_owned(),
+                    version: 1,
+                }],
+                timing: Some(ReplyTiming {
+                    first_words_ms: Some(1),
+                    ..ReplyTiming::default()
+                }),
             }),
         };
         let json = serde_json::to_string(&step).unwrap();
@@ -998,6 +1032,7 @@ mod tests {
             source_persona_id: source_persona_id.to_owned(),
             cross_persona_export: false,
             origin_persona_id: None,
+            restricted: None,
         }
     }
 

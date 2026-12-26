@@ -61,6 +61,7 @@ use std::sync::{Arc, OnceLock};
 use indexmap::IndexMap;
 use serde_json;
 
+use crate::chat_stream::ReplySink;
 use crate::conductor::concurrency::{ConductorScheduler, PathPriority};
 use crate::conductor::failure::{
     ConductorError, FailureAction, FailureHandler, FailureResult, FailureSeverity, MAX_RETRIES,
@@ -78,7 +79,9 @@ use crate::conductor::step_treatment::{
     self, floor_invariant_violation, Basis, CeilingValues, Chosen, StepTreatment,
 };
 use crate::conductor::tokens::{ActionDefinition, ExternalAccess};
-use crate::conductor::types::{PersonalTrack, SharedStateTrack, StepProducer, TaskStep, TaskTrack};
+use crate::conductor::types::{
+    PersonalTrack, ReplyTiming, SharedStateTrack, StepProducer, TaskStep, TaskTrack,
+};
 use crate::final_failure;
 use crate::persistence::fact_policy_store::UserPolicies;
 use crate::persistence::integration_keys_store::{self, QR_HOSTED_KEY_TYPE};
@@ -86,8 +89,8 @@ use crate::persistence::provider_store::{self, Provider, ProviderModel};
 use crate::providers::errors::ProviderError;
 use crate::providers::hosted_call::{CallContext, HostedRoute};
 use crate::providers::hosted_client::{HostedClient, HostedRequest};
-use crate::providers::hosted_stream::{NullSink, StreamEnd, StreamOutcome, StreamSink};
-use crate::providers::ollama_client::{check_context_window, OllamaClient};
+use crate::providers::hosted_stream::{StreamEnd, StreamOutcome, StreamSink};
+use crate::providers::ollama_client::{check_context_window, LocalTiming, OllamaClient};
 use crate::providers::types::{
     CompletionStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest, GenerateResponse,
 };
@@ -228,7 +231,7 @@ pub struct StepContext {
     pub persona_context: String, // rendered MemoryBroker output (Phase 3)
     /// items.id=406: identity fields PG_GATE_3 needs to open outputs.db/
     /// personal.db for the fact-identity persistence cascade (prior-decision
-    /// query, pf_fact_mentions, pf_standing_preferences). Already present on
+    /// query, pf_fact_mentions, pf_remembered_answers). Already present on
     /// FocusRun (lifecycle.rs) — StepContext previously carried "step
     /// metadata only" and left identity to be borrowed separately alongside
     /// it, but gate3 itself now needs these directly, not just the logger
@@ -829,9 +832,7 @@ impl StepExecutor {
                 &prompt,
                 &ctx.store_tokens.device_seed,
             ));
-            let prompt = if hits.remove.is_empty() {
-                prompt
-            } else {
+            if !hits.remove.is_empty() {
                 privacy_gateway
                     .logger
                     .write(DisclosureLogEntry {
@@ -852,9 +853,8 @@ impl StepExecutor {
                     .map_err(|e| ConductorError::DisclosureLogWrite {
                         plain_language: e.plain_language.clone(),
                     })?;
-                crate::conductor::carry_scan::remove_values(&prompt, &hits.remove)
-            };
-            let spans = crate::conductor::carry_scan::source_spans(&prompt, &hits.ask);
+            }
+            let (prompt, spans) = crate::conductor::carry_scan::apply(&prompt, &hits);
             (prompt, spans)
         } else {
             (prompt, Vec::new())
@@ -1039,9 +1039,16 @@ impl StepExecutor {
         // -- Step 10 — take the slot; generate; give it back --
         // items.id=624: the slot is a guard, released on Drop, so a panic or a
         // dropped future between here and the drops below cannot keep it.
-        let inference_slot = scheduler
-            .inference_slot(&ctx.focus_run_id, PathPriority::Interactive)
-            .await;
+        // items.id=1080: a streamed local reply's Stop also ends this wait.
+        let local_reply = local_reply_stream(ctx);
+        let waited = until_stopped(
+            local_reply.map(|s| s.token()),
+            scheduler.inference_slot(&ctx.focus_run_id, PathPriority::Interactive),
+        )
+        .await;
+        let Some(inference_slot) = waited else {
+            return Ok(Some(stopped_failure(ctx)));
+        };
 
         let Some(inference_slot) = inference_slot else {
             return Ok(Some(
@@ -1058,8 +1065,8 @@ impl StepExecutor {
             ));
         };
 
-        // items.id=715: a hosted step streams only when the run's owner asked
-        // for it (API Chat). A local step never does.
+        // items.id=715, 1080: a step streams only when the run's owner asked for
+        // it: a hosted step of an API Chat, or a plain local chat reply.
         // Does this call go to a hosted provider? For an ordinary step the answer
         // has always been the step's own ceiling. For a RESOLVED step the ceiling
         // only says what is allowed, and the resolver may well have chosen a local
@@ -1068,18 +1075,13 @@ impl StepExecutor {
         // a LocalOnly ceiling before any gate, and the same flag keys the render,
         // the stream sink and (items.id=884) the outbound review.
         let hosted_step = treatment.hosted;
-        let stream_sink: Option<Box<dyn StreamSink>> = match (&ctx.stream, step_streams(ctx)) {
-            (Some(_), true) => Some(match app_handle {
-                Some(h) => Box::new(crate::chat_stream::TauriDeltaSink::new(
-                    h.clone(),
-                    ctx.focus_run_id.clone(),
-                    ctx.step.action_id.clone(),
-                )),
-                None => Box::new(NullSink),
-            }),
-            _ => None,
-        };
+        let stream_sink: Option<ReplySink> = ctx
+            .stream
+            .as_ref()
+            .filter(|_| step_streams(ctx))
+            .map(|h| ReplySink::new(h.clone(), ctx.step.action_id.clone()));
         let mut stream_tail = StreamTail::default();
+        let mut local_timing: Option<LocalTiming> = None;
 
         // items.id=778: a whole-body call has no partial text to keep, so a
         // stop simply ends the step. A streamed call is stopped through its
@@ -1109,7 +1111,7 @@ impl StepExecutor {
                     reviewed.as_ref(),
                 ) {
                     (Some(provider_id), Some(model), Some(reviewed_prompt)) => {
-                        let parts = match (&ctx.stream, stream_sink.as_deref()) {
+                        let parts = match (&ctx.stream, stream_sink.as_ref()) {
                             (Some(handle), Some(sink)) => Some(StreamParts {
                                 sink,
                                 cancel: handle.token(),
@@ -1137,6 +1139,32 @@ impl StepExecutor {
                      (items.id=884) must already have short-circuited"
                     ),
                 }
+            } else if let (Some(handle), Some(sink)) = (local_reply, stream_sink.as_ref()) {
+                // items.id=1080: the words are passed on as they arrive. The
+                // screen is told first, so Stop applies from here.
+                sink.start();
+                let streamed = ollama_client()
+                    .generate_streamed(&request, sink, handle.token())
+                    .await;
+                stream_tail = StreamTail {
+                    received_text: streamed.received_text,
+                    cancelled: streamed.cancelled,
+                };
+                local_timing = Some(streamed.timing);
+                streamed.result
+            } else if ctx
+                .step
+                .requirement
+                .as_ref()
+                .is_some_and(|r| crate::conductor::signoff::writes_a_draft(&r.block_stable_id))
+            {
+                // items.id=908: a draft that loops is never shown.
+                crate::conductor::loop_guard::without_loops(
+                    &request,
+                    crate::conductor::loop_guard::ending_for(run_document_type(ctx)),
+                    |r| async move { ollama_client().generate(&r).await },
+                )
+                .await
             } else {
                 ollama_client().generate(&request).await
             }
@@ -1190,8 +1218,13 @@ impl StepExecutor {
                 // ended. A failure before any text was shown is reported
                 // through the ordinary failure path only, because it may be
                 // retried.
-                if let Some(sink) = stream_sink.as_deref() {
-                    if stream_tail.cancelled || !stream_tail.received_text.is_empty() {
+                if let Some(sink) = stream_sink.as_ref() {
+                    // items.id=1080: a local reply's "start" is always
+                    // answered by an "end", words or none.
+                    if stream_tail.cancelled
+                        || !stream_tail.received_text.is_empty()
+                        || local_reply.is_some()
+                    {
                         // items.id=716 (decisions.id=883): what the user saw
                         // is kept, marked cancelled or cut, never retracted.
                         keep_partial_reply(ctx, &stream_tail, app_handle).await;
@@ -1215,6 +1248,21 @@ impl StepExecutor {
                             personal_flagged: g2.flagged,
                             audit_unavailable: g2.audit_unavailable,
                         });
+                    }
+                }
+                // items.id=1080: a stopped local reply is not a failure to
+                // retry or report: the run ends as stopped. Numbers and the
+                // model tag only.
+                if let Some(timing) = local_timing {
+                    log::info!(
+                        "executor: a local reply ended early (stopped: {}, model {}, \
+                         first words after {:?} ms)",
+                        stream_tail.cancelled,
+                        selected_model.model_id,
+                        timing.model_first_words_ms
+                    );
+                    if stream_tail.cancelled {
+                        return Ok(Some(stopped_failure(ctx)));
                     }
                 }
                 // items.id=817: a hosted retry carries the context its wait
@@ -1266,14 +1314,23 @@ impl StepExecutor {
             app_handle,
         )
         .await;
-        if let Some(sink) = stream_sink.as_deref() {
+        // items.id=1080: the chat row holds the whole reply before the screen
+        // is told it is complete, so words that were read are never replaced
+        // by a later failure's text.
+        record_completed_reply(
+            ctx,
+            &response,
+            local_reply.map(|_| stream_tail.received_text.as_str()),
+            app_handle,
+        )
+        .await;
+        if let Some(sink) = stream_sink.as_ref() {
             sink.end(&StreamEnd {
                 outcome: StreamOutcome::Complete,
                 personal_flagged: g2.flagged,
                 audit_unavailable: g2.audit_unavailable,
             });
         }
-        record_completed_reply(ctx, &response, app_handle).await;
 
         // -- Step 12 — update TaskTrack --
         // D4-040: content = model output ONLY — never prompt-expanded input.
@@ -1305,7 +1362,27 @@ impl StepExecutor {
             model_id: selected_model.model_id.clone(),
             task_type: ctx.step.task_type.clone(),
             provider_id: selected_model.provider_id.clone(),
+            // items.id=1078: the same pure pick the local render made.
+            instruction_pieces: if treatment.hosted {
+                Vec::new()
+            } else {
+                crate::conductor::instruction_pieces::refs_for(
+                    &ctx.step.prompt_template,
+                    &ctx.user_messages,
+                )
+            },
+            timing: None,
         });
+        // items.id=1080: how long the reply took, saved with the output.
+        if let (Some(producer), Some(t)) = (step.producer.as_mut(), local_timing) {
+            producer.timing = Some(ReplyTiming {
+                first_words_ms: local_reply.and_then(|s| s.first_words_ms()),
+                model_first_words_ms: t.model_first_words_ms,
+                load_ms: t.load_ms,
+                output_tokens: Some(response.output_token_count),
+                generation_ms: t.generation_ms,
+            });
+        }
         let step_sensitivity = step.sensitivity_severity;
         task_track.add_step(step);
 
@@ -1615,6 +1692,14 @@ pub(crate) fn render_prompt(
     tokens.insert("focus_context".to_owned(), ctx.focus_id.clone());
     tokens.insert("persona_context".to_owned(), ctx.persona_context.clone());
     tokens.insert("voice_profile".to_owned(), voice_profile_str.to_owned());
+    // items.id=1078 (decisions.id=1008): the instruction pieces of a local chat,
+    // picked by code from the user's messages. Local renders only.
+    if let Some(text) = crate::conductor::instruction_pieces::text_for(
+        &ctx.step.prompt_template,
+        &ctx.user_messages,
+    ) {
+        tokens.insert(crate::conductor::instruction_pieces::TOKEN.to_owned(), text);
+    }
     // items.id=886: bound-name seeds, beside the system tokens. A seed reaches
     // only a step whose own template names it.
     ctx.store_tokens
@@ -2902,8 +2987,9 @@ async fn hosted_step_call<Tz: chrono::TimeZone>(
     }
 }
 
-/// Whether this step streams its reply (items.id=715): its run's owner asked
-/// for it AND the step goes to a hosted provider. A local step never streams.
+/// Whether this step streams its reply (items.id=715, 1080): its run's owner
+/// asked for it, and the step goes where that owner's stream is for: a hosted
+/// provider for API Chat, this device for a plain local chat reply.
 ///
 /// items.id=921: the retry loop asks this without a selection (it has neither the
 /// error nor the selected model), so it cannot key on the destination a resolver
@@ -2912,7 +2998,21 @@ async fn hosted_step_call<Tz: chrono::TimeZone>(
 /// execute_once keeps the two in step. An ordinary step and a bound run answer as
 /// before.
 fn step_streams(ctx: &StepContext) -> bool {
-    ctx.stream.is_some() && ctx.effective_access != ExternalAccess::LocalOnly && !is_resolved(ctx)
+    // items.id=1080: a local reply's stream is for a local step, API Chat's for
+    // a hosted one; neither applies to the other.
+    let local_only = ctx.effective_access == ExternalAccess::LocalOnly;
+    ctx.stream
+        .as_ref()
+        .is_some_and(|s| s.is_local_reply() == local_only)
+        && !is_resolved(ctx)
+}
+
+/// The stream of a plain local chat reply, when this step is the one it is for
+/// (items.id=1080).
+fn local_reply_stream(ctx: &StepContext) -> Option<&crate::chat_stream::ChatStream> {
+    ctx.stream
+        .as_ref()
+        .filter(|s| s.is_local_reply() && step_streams(ctx))
 }
 
 /// Whether the model of this step is chosen by the resolver (items.id=896): it
@@ -3225,6 +3325,7 @@ async fn keep_partial_reply(
 async fn record_completed_reply(
     ctx: &StepContext,
     response: &GenerateResponse,
+    shown_text: Option<&str>,
     app_handle: Option<&tauri::AppHandle<tauri::Wry>>,
 ) {
     if ctx.key_hex.is_empty() {
@@ -3246,7 +3347,7 @@ async fn record_completed_reply(
             &ctx.key_hex,
             &ctx.focus_run_id,
             status,
-            None,
+            shown_text,
         )
         .await
         .map_err(|e| e.to_string())
@@ -5274,6 +5375,14 @@ mod tests {
         let added = once.find("task_track.add_step(step);").expect("add_step");
         assert!(recorded < set && set < added);
         assert_eq!(production.matches("producer = Some(").count(), 1);
+        // items.id=1078: the record of the pieces is set with it, from the same
+        // inputs the local render reads, and is empty for a hosted step.
+        let flat: String = once.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "instruction_pieces: if treatment.hosted { Vec::new() } else { \
+             crate::conductor::instruction_pieces::refs_for( &ctx.step.prompt_template, \
+             &ctx.user_messages, ) }, timing: None, });"
+        ));
     }
 
     /// The floor is applied in one place, and execute_once records through it.
@@ -5664,7 +5773,6 @@ mod tests {
 
     use crate::persistence::provider_spend_store as spend_store;
     use crate::providers::loopback_test_server::{Canned, LoopbackServer};
-    use crate::spend::disclosure::attributes_hash;
 
     const SPEND_USER: &str = "user-spend";
     const PRICE_TEXT: &str =
@@ -5778,17 +5886,17 @@ mod tests {
         let texts = provider_store::list_model_pricing_text(pool, "fixture-host-a")
             .await
             .unwrap();
-        let hash = attributes_hash(&provider, &models, &texts);
         let mut conn = spend_store::open(SPEND_USER, key_hex).await.unwrap();
-        spend_store::insert_consent_conn(
+        crate::spend::consent_check::consent_to_default(
             &mut conn,
-            "fixture-host-a",
-            &hash,
+            crate::spend::consent_terms::CatalogRows {
+                provider: &provider,
+                models: &models,
+                pricing_texts: &texts,
+            },
             no_cap,
-            chrono::Utc::now(),
         )
-        .await
-        .unwrap();
+        .await;
     }
 
     async fn set_cost_limit(
@@ -5968,6 +6076,260 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(ledger_model, "fixture-model-b");
+        })
+        .await;
+    }
+
+    // -- items.id=731: consent per model, the same answer everywhere ----------
+
+    /// Reset the fixture rows to what the test consented to, then apply one change.
+    async fn changed_rows(pool: &sqlx::SqlitePool, change: &[&str]) {
+        let reset = [
+            "UPDATE providers SET extra_headers = NULL, retains_data = 0, \
+             trains_on_data_by_default = 0, display_name = 'fixture-host-a' \
+             WHERE id = 'fixture-host-a'",
+            "UPDATE provider_models SET is_default = (model_id = 'fixture-model-a'), \
+             retains_data_override = NULL",
+            "UPDATE provider_models SET pricing = \
+             '{\"input_per_mtok\":0.50,\"output_per_mtok\":1.50,\"source\":\"curated\"}'",
+        ];
+        for statement in reset.iter().chain(change) {
+            sqlx::query(statement).execute(pool).await.unwrap();
+        }
+    }
+
+    /// What the resolver and the disclosure say of the model a call would use.
+    async fn resolver_and_screen(pool: &sqlx::SqlitePool, key_hex: &str) -> (bool, String) {
+        use crate::conductor::model_resolver::Readiness;
+        use crate::conductor::model_resolver_input::{gather, GatherInput};
+        let gathered = gather(&GatherInput {
+            pool,
+            user_id: SPEND_USER,
+            key_hex,
+            ceiling: ExternalAccess::Unrestricted,
+            local_allowed: false,
+            hosted_allowed: true,
+            est_input_tokens: 10,
+            est_output_tokens: Some(10),
+        })
+        .await;
+        let candidate = gathered
+            .candidates
+            .iter()
+            .find(|c| c.model_id == "fixture-model-a")
+            .expect("the model is a candidate");
+        let ready = match candidate.readiness {
+            Readiness::Ready => true,
+            Readiness::NotConsented => false,
+            other => panic!("unexpected readiness {other:?}"),
+        };
+        let cat = crate::commands::provider_spend::load_catalog(pool, "fixture-host-a")
+            .await
+            .unwrap();
+        let mut conn = spend_store::open(SPEND_USER, key_hex).await.unwrap();
+        let shown = crate::commands::provider_spend::disclosure_impl(&mut conn, &cat, None, false)
+            .await
+            .unwrap();
+        (ready, shown.consent_state)
+    }
+
+    #[tokio::test]
+    async fn the_gate_the_resolver_and_the_screen_agree_on_every_change() {
+        const HEADER: &str = "UPDATE providers SET extra_headers = '{\"X-F\":\"1\"}' \
+                              WHERE id = 'fixture-host-a'";
+        const RETAINS: &str = "UPDATE provider_models SET retains_data_override = 1";
+        const DEARER: &str = "UPDATE provider_models SET pricing = \
+            '{\"input_per_mtok\":0.50,\"output_per_mtok\":1.51,\"source\":\"curated\"}'";
+        const CHEAPER: &str = "UPDATE provider_models SET pricing = \
+            '{\"input_per_mtok\":0.10,\"output_per_mtok\":1.50,\"source\":\"curated\"}'";
+        const RENAMED: &str = "UPDATE providers SET display_name = 'x' WHERE id = 'fixture-host-a'";
+        let cases: [(&str, &[&str], Option<&str>); 6] = [
+            ("unchanged", &[], None),
+            ("renamed", &[RENAMED], None),
+            ("cheaper", &[CHEAPER], None),
+            (
+                "a header",
+                &[HEADER],
+                Some("spend_block.reconsent_required"),
+            ),
+            (
+                "keeps data",
+                &[RETAINS],
+                Some("spend_block.reconsent_required"),
+            ),
+            ("dearer", &[DEARER], Some("spend_block.price_increased")),
+        ];
+        for (name, change, block) in cases {
+            for attendance in [RunAttendance::Attended, RunAttendance::Unattended] {
+                with_temp_shared_db(|pool| async move {
+                    let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+                    let (key_hex, _) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+                    seed_user(&pool).await;
+                    changed_rows(&pool, &[]).await;
+                    grant_consent(&pool, &key_hex, true).await;
+                    // Unattended runs need an approved per-run budget.
+                    set_cost_limit(&key_hex, spend_store::LimitPeriod::Run, 10_000_000, true).await;
+                    set_cost_limit(&key_hex, spend_store::LimitPeriod::Month, 10_000_000, false)
+                        .await;
+                    changed_rows(&pool, change).await;
+                    let model = default_model(&pool, "fixture-host-a").await;
+
+                    let (ready, shown) = resolver_and_screen(&pool, &key_hex).await;
+                    assert_eq!(ready, block.is_none(), "{name}: resolver");
+                    let expected = if block.is_none() {
+                        "consent_state.current"
+                    } else {
+                        "consent_state.stale"
+                    };
+                    assert_eq!(shown, expected, "{name}: screen");
+
+                    let got = call_hosted(&pool, &key_hex, &model, attendance).await;
+                    match block {
+                        None => {
+                            got.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                        }
+                        Some(code) => {
+                            assert_eq!(block_code(&got.unwrap_err()), code, "{name}");
+                            assert_eq!(server.connections(), 0, "{name}: nothing was sent");
+                            assert_eq!(ledger_count(&key_hex).await, 0, "{name}");
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
+    /// A consented model whose row is gone (a catalog rollback deletes the
+    /// rows its apply added) asks again before anything is sent.
+    #[tokio::test]
+    async fn a_consented_model_that_lost_its_row_asks_again() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+            let (key_hex, model) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            add_curated_model(
+                &pool,
+                "fixture-model-b",
+                r#"{"max_completion_tokens":64}"#,
+                "active",
+            )
+            .await;
+            grant_consent(&pool, &key_hex, true).await;
+            sqlx::query("DELETE FROM provider_models WHERE model_id = 'fixture-model-a'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let err = call_hosted(&pool, &key_hex, &model, RunAttendance::Attended)
+                .await
+                .unwrap_err();
+            assert_eq!(block_code(&err), "spend_block.reconsent_required");
+            assert_eq!(server.connections(), 0);
+        })
+        .await;
+    }
+
+    /// A row written before this item holds no document: it asks, once.
+    #[tokio::test]
+    async fn an_old_consent_row_asks_again_and_sends_nothing() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+            let (key_hex, model) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
+            sqlx::query(
+                "INSERT INTO provider_consent \
+                    (id, provider_id, attributes_hash, consented_at, no_cap_confirmed) \
+                 VALUES ('old', 'fixture-host-a', 'h', '2026-01-01T00:00:00Z', 1)",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            let err = call_hosted(&pool, &key_hex, &model, RunAttendance::Attended)
+                .await
+                .unwrap_err();
+            assert_eq!(block_code(&err), "spend_block.reconsent_required");
+            assert_eq!(server.connections(), 0);
+        })
+        .await;
+    }
+
+    /// A model covered by another model's agreement is held, from its first
+    /// use, to what it cost then.
+    #[tokio::test]
+    async fn a_model_first_used_is_held_to_what_it_cost_then() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok(), loopback_chat_ok()]);
+            let (key_hex, _) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            add_curated_model(
+                &pool,
+                "fixture-model-b",
+                r#"{"max_completion_tokens":64}"#,
+                "active",
+            )
+            .await;
+            let price = |rate: &str| {
+                format!(
+                    "UPDATE provider_models SET pricing = \
+                     '{{\"input_per_mtok\":{rate},\"output_per_mtok\":{rate}}}' \
+                     WHERE model_id = 'fixture-model-b'"
+                )
+            };
+            sqlx::query(&price("1.0")).execute(&pool).await.unwrap();
+            grant_consent(&pool, &key_hex, true).await;
+            let b = provider_store::get_model_by_provider_and_model_id(
+                &pool,
+                "fixture-host-a",
+                "fixture-model-b",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            call_hosted(&pool, &key_hex, &b, RunAttendance::Attended)
+                .await
+                .unwrap();
+            sqlx::query(&price("1.1")).execute(&pool).await.unwrap();
+            let err = call_hosted(&pool, &key_hex, &b, RunAttendance::Attended)
+                .await
+                .unwrap_err();
+            assert_eq!(block_code(&err), "spend_block.price_increased");
+            assert_eq!(server.connections(), 1);
+        })
+        .await;
+    }
+
+    /// A catalog that moves its default moves nobody who already agreed.
+    #[tokio::test]
+    async fn a_moved_default_does_not_move_a_consented_user() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+            let (key_hex, _) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            add_curated_model(
+                &pool,
+                "fixture-model-b",
+                r#"{"max_completion_tokens":64}"#,
+                "active",
+            )
+            .await;
+            grant_consent(&pool, &key_hex, true).await;
+            let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
+            spend_store::set_followed_model_conn(
+                &mut conn,
+                "fixture-host-a",
+                "fixture-model-a",
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE provider_models SET is_default = (model_id = 'fixture-model-b')")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let picked = select_for_step(&pool, &key_hex).await.unwrap();
+            assert_eq!(picked.model_id, "fixture-model-a");
         })
         .await;
     }
@@ -6209,7 +6571,7 @@ mod tests {
             // Truncated by the output limit: marked, whatever kind of run.
             let mut ctx = hosted_ctx(RunAttendance::Attended, PARTIAL_KEY);
             ctx.focus_run_id = "run-trunc".to_owned();
-            record_completed_reply(&ctx, &response(CompletionStatus::Truncated), None).await;
+            record_completed_reply(&ctx, &response(CompletionStatus::Truncated), None, None).await;
             assert_eq!(
                 reply_of("run-trunc").await.reply_status,
                 ReplyStatus::Truncated
@@ -6228,7 +6590,7 @@ mod tests {
             )
             .await
             .unwrap();
-            record_completed_reply(&ctx, &response(CompletionStatus::Complete), None).await;
+            record_completed_reply(&ctx, &response(CompletionStatus::Complete), None, None).await;
             assert_eq!(
                 reply_of("run-retry").await.reply_status,
                 ReplyStatus::Complete
@@ -6247,7 +6609,7 @@ mod tests {
             )
             .await
             .unwrap();
-            record_completed_reply(&ctx, &response(CompletionStatus::Complete), None).await;
+            record_completed_reply(&ctx, &response(CompletionStatus::Complete), None, None).await;
             assert_eq!(reply_of("run-plain").await.reply_status, ReplyStatus::Cut);
         })
         .await;
@@ -10927,6 +11289,75 @@ mod tests {
         assert_eq!(live.matches("ctx.external_input").count(), 1);
     }
 
+    /// items.id=1078: the shipped plain-chat template as it loads.
+    fn plain_chat_template() -> String {
+        let doc: serde_json::Value = serde_saphyr::from_str(include_str!(
+            "../../../app/core_artifacts/focuses/quiet-rabbit-chat.focus"
+        ))
+        .unwrap();
+        doc["steps"]["draft"]["prompt_template"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn piece_texts() -> Vec<String> {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../block_data/instruction_pieces.json")).unwrap();
+        doc["pieces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// items.id=1078: the shipped local prompt is the layout that was measured (the
+    /// "block" arm of round 3): the picked texts one per line, the items.id=939 line,
+    /// a blank line and the conversation. The renderer trims the final line break.
+    #[test]
+    fn the_local_prompt_of_plain_chat_is_the_measured_layout() {
+        let latest = "Find out the fee and write to the council about it.";
+        let fold = format!("User: Hello\nAssistant: Hi.\nUser: {latest}\n");
+        let mut ctx = hosted_ctx(RunAttendance::Attended, "unused");
+        ctx.step.prompt_template = plain_chat_template();
+        ctx.user_input = fold.clone();
+        ctx.user_messages = vec!["Hello".to_owned(), latest.to_owned()];
+        let local = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
+        let measured = format!(
+            "{}\nContinue this conversation as the assistant. Reply to the last User message.\
+             \n\n{fold}",
+            // core, write, lookup_write, by their places in the data file.
+            [0, 2, 3].map(|i| piece_texts()[i].clone()).join("\n")
+        );
+        assert_eq!(local, measured.trim_end());
+    }
+
+    /// items.id=1078 (decisions.id=1008 point 8): the pieces are for local calls. The
+    /// external render of the same template holds none of them, and never names the
+    /// module that picks them.
+    #[test]
+    fn the_external_render_never_holds_an_instruction_piece() {
+        let mut ctx = hosted_ctx(RunAttendance::Attended, "unused");
+        ctx.step.prompt_template = plain_chat_template();
+        ctx.external_input = "User: Write the price today\n".to_owned();
+        ctx.user_messages = vec!["Write the price today".to_owned()];
+        let external =
+            render_prompt_with_disclosure(&ctx, &HashMap::new(), "", &HashMap::new(), "");
+        assert!(!external.contains("instruction_pieces"), "{external}");
+        for text in piece_texts() {
+            assert!(!external.contains(&text), "{external}");
+        }
+        let src = include_str!("executor.rs");
+        let body = src
+            .split("\nfn render_prompt_with_disclosure(")
+            .nth(1)
+            .and_then(|r| r.split("\n}\n").next())
+            .expect("render_prompt_with_disclosure");
+        assert!(body.contains("render_template("), "whole function: {body}");
+        assert!(!body.contains("instruction_pieces"), "{body}");
+    }
+
     /// Scan: render_prompt_with_disclosure never reads ctx.persona_context.
     #[test]
     fn the_external_render_never_reads_the_persona_context_slice() {
@@ -11028,9 +11459,7 @@ mod tests {
             let mut rendered_by_tier = Vec::new();
             for tier in [1, 2] {
                 let mut slice = MemoryBroker::new()
-                    .assemble_context(
-                        user, persona, focus, None, &key_hex, tier, 8192, false, None, None,
-                    )
+                    .assemble_context(user, persona, focus, None, &key_hex, tier, 8192, None, None)
                     .await;
                 let scopes: Vec<String> = slice
                     .retrieved_blocks
@@ -11348,6 +11777,7 @@ mod tests {
             source_persona_id: "persona-1".to_owned(),
             cross_persona_export: false,
             origin_persona_id: None,
+            restricted: None,
         }
     }
 
@@ -12073,7 +12503,7 @@ mod tests {
     async fn the_shipped_focuses_load_and_no_template_names_persona_context() {
         with_temp_shared_db(|pool| async move {
             for focus in [
-                "quick-ask",
+                "quiet-rabbit-chat",
                 "writing-assistant",
                 "research-and-buy",
                 "role-assessment",
@@ -14618,5 +15048,338 @@ mod tests {
             );
         })
         .await;
+    }
+
+    // -- items.id=1080: a local reply shown as it is written -----------------
+
+    mod local_reply_stream {
+        use super::*;
+        use crate::chat_stream::{ChatStreamRegistry, MessageDeltaPayload};
+        use crate::persistence::message_store::{self, MessageRecord, ReplyStatus};
+        use crate::providers::loopback_test_server::StreamStep;
+        use std::time::{Duration, Instant};
+
+        type Events = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+        struct Rig {
+            ctx: StepContext,
+            registry: ChatStreamRegistry,
+            events: Events,
+            key_hex: String,
+        }
+
+        async fn rig(pool: &sqlx::SqlitePool) -> Rig {
+            install_local_models(pool).await;
+            let key_hex = fixture_key_hex();
+            let mut ctx = resolved_ctx(None, ExternalAccess::LocalOnly, None, "Say hi.");
+            message_store::save_message(
+                SPEND_USER,
+                "persona-1",
+                &key_hex,
+                "c1",
+                "assistant",
+                "",
+                Some(&ctx.focus_run_id),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("migrate first"));
+            let registry = ChatStreamRegistry::default();
+            let events: Events = Events::default();
+            let into = events.clone();
+            registry.set_emitter(move |p: &MessageDeltaPayload| {
+                into.lock().unwrap().push(serde_json::to_value(p).unwrap());
+            });
+            ctx.stream = Some(registry.register_local_reply(
+                SPEND_USER,
+                &ctx.focus_run_id,
+                &CancellationToken::new(),
+                Instant::now(),
+            ));
+            Rig {
+                ctx,
+                registry,
+                events,
+                key_hex,
+            }
+        }
+
+        async fn with_rig<F, Fut>(steps: Vec<StreamStep>, f: F)
+        where
+            F: FnOnce(sqlx::SqlitePool, Rig, LoopbackServer) -> Fut,
+            Fut: std::future::Future<Output = ()>,
+        {
+            with_temp_shared_db(|pool| async move {
+                message_store_ready().await;
+                let rig = rig(&pool).await;
+                crate::ollama_sidecar::force_trust_for_test(true);
+                let server = LoopbackServer::start(vec![Canned::chunked(
+                    200,
+                    "application/x-ndjson",
+                    steps,
+                )]);
+                let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+                f(pool, rig, server).await;
+                crate::ollama_sidecar::force_trust_for_test(false);
+            })
+            .await;
+        }
+
+        async fn message_store_ready() {
+            crate::persistence::migrations::migrate_messages_db(
+                SPEND_USER,
+                "persona-1",
+                &fixture_key_hex(),
+            )
+            .await
+            .unwrap();
+        }
+
+        fn line(v: serde_json::Value) -> StreamStep {
+            StreamStep::Chunk(format!("{v}\n").into_bytes())
+        }
+
+        fn piece(text: &str) -> StreamStep {
+            line(serde_json::json!({"model": "stub", "response": text, "done": false}))
+        }
+
+        async fn row(key_hex: &str) -> MessageRecord {
+            message_store::list_messages(SPEND_USER, "persona-1", key_hex, "c1")
+                .await
+                .unwrap()
+                .remove(0)
+        }
+
+        /// The events as (type, delta text or end outcome).
+        fn kinds(events: &Events) -> Vec<(String, String)> {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let ev = &e["event"];
+                    let detail = ev["text"].as_str().or(ev["outcome"].as_str());
+                    (
+                        ev["type"].as_str().unwrap().to_owned(),
+                        detail.unwrap_or("").to_owned(),
+                    )
+                })
+                .collect()
+        }
+
+        fn words(events: &Events) -> String {
+            kinds(events)
+                .into_iter()
+                .filter(|k| k.0 == "delta")
+                .map(|k| k.1)
+                .collect()
+        }
+
+        fn last_end(events: &Events) -> (String, String) {
+            kinds(events).pop().expect("events")
+        }
+
+        fn end(outcome: &str) -> (String, String) {
+            ("end".to_owned(), outcome.to_owned())
+        }
+
+        /// Stop, as cancel_chat_stream does it, once `ready` holds.
+        async fn stop_when(
+            rig_registry: ChatStreamRegistry,
+            run_id: String,
+            ready: impl Fn() -> bool,
+        ) {
+            for _ in 0..500 {
+                if ready() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            crate::commands::chat_stream::cancel_for_user(&rig_registry, SPEND_USER, &run_id)
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_local_reply_is_shown_as_it_arrives_and_saved_whole() {
+            let _ = log::set_logger(&crate::test_support::CaptureLogger);
+            log::set_max_level(log::LevelFilter::Trace);
+            let steps = vec![
+                piece("zebrafin "),
+                StreamStep::Pause(Duration::from_millis(100)),
+                piece("canary"),
+                line(
+                    serde_json::json!({"model": "stub", "response": "", "done": true,
+                    "eval_count": 2, "load_duration": 3_000_000u64,
+                    "eval_duration": 4_000_000u64}),
+                ),
+            ];
+            with_rig(steps, |pool, rig, server| async move {
+                let _server = server;
+                let (out, track, _) = run_once(&rig.ctx, &pool).await;
+                let out = out.unwrap();
+                assert!(out.is_none(), "{out:?}");
+                let got = kinds(&rig.events);
+                assert_eq!(got[0].0, "start");
+                assert_eq!(words(&rig.events), "zebrafin canary");
+                assert_eq!(last_end(&rig.events), end("complete"));
+                // The row holds it before anything else runs.
+                let saved = row(&rig.key_hex).await;
+                assert_eq!(saved.content, "zebrafin canary");
+                assert_eq!(saved.reply_status, ReplyStatus::Complete);
+                let producer = track.steps()[0].producer.clone().unwrap();
+                let timing = producer.timing.expect("a streamed reply is timed");
+                assert!(timing.first_words_ms.is_some());
+                assert!(timing.model_first_words_ms.is_some());
+                assert_eq!(timing.load_ms, Some(3));
+                assert_eq!(timing.generation_ms, Some(4));
+                assert_eq!(timing.output_tokens, Some(2));
+            })
+            .await;
+            // items.id=1080: no word of a reply in any log line.
+            let logs = crate::test_support::CAPTURED_LOGS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert!(!logs.iter().any(|l| l.contains("zebrafin")));
+        }
+
+        #[tokio::test]
+        async fn stop_part_way_keeps_what_was_read_and_ends_the_run_as_stopped() {
+            let steps = vec![
+                piece("partial"),
+                StreamStep::HoldLines(Duration::from_secs(20)),
+            ];
+            with_rig(steps, |pool, rig, server| async move {
+                let seen = rig.events.clone();
+                let (ran, ()) = tokio::join!(
+                    run_once(&rig.ctx, &pool),
+                    stop_when(
+                        rig.registry.clone(),
+                        rig.ctx.focus_run_id.clone(),
+                        move || { words(&seen) == "partial" }
+                    )
+                );
+                let failure = ran.0.unwrap().expect("a stopped step");
+                assert!(is_user_stop(&failure), "{failure:?}");
+                assert!(ran.1.steps().is_empty(), "nothing is recorded for it");
+                let saved = row(&rig.key_hex).await;
+                assert_eq!(saved.content, "partial");
+                assert_eq!(saved.reply_status, ReplyStatus::Cancelled);
+                assert!(!saved.is_error);
+                assert_eq!(last_end(&rig.events), end("cancelled"));
+                for _ in 0..200 {
+                    if server.client_closed() == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(server.client_closed(), 1, "the model was stopped");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn stop_before_the_first_word_ends_the_run_with_no_text() {
+            let steps = vec![StreamStep::HoldLines(Duration::from_secs(20))];
+            with_rig(steps, |pool, rig, server| async move {
+                let (ran, ()) = tokio::join!(run_once(&rig.ctx, &pool), async {
+                    assert!(server.wait_for_request(Duration::from_secs(5)).await);
+                    crate::commands::chat_stream::cancel_for_user(
+                        &rig.registry,
+                        SPEND_USER,
+                        &rig.ctx.focus_run_id,
+                    )
+                    .unwrap();
+                });
+                assert!(is_user_stop(&ran.0.unwrap().expect("a stopped step")));
+                assert_eq!(row(&rig.key_hex).await.content, "");
+                assert_eq!(
+                    kinds(&rig.events),
+                    [("start".to_owned(), String::new()), end("cancelled")]
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_reply_cut_part_way_is_kept_and_not_retried() {
+            let steps = vec![piece("half a"), StreamStep::Cut];
+            with_rig(steps, |pool, rig, server| async move {
+                let _server = server;
+                let (out, _, _) = run_once(&rig.ctx, &pool).await;
+                let failure = out.unwrap().expect("a failed step");
+                assert_ne!(failure.action, FailureAction::Retry);
+                assert!(!is_user_stop(&failure));
+                let saved = row(&rig.key_hex).await;
+                assert_eq!(saved.content, "half a");
+                assert_eq!(saved.reply_status, ReplyStatus::Cut);
+                assert_eq!(last_end(&rig.events), end("failed"));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_failure_before_any_word_still_answers_its_start() {
+            let steps = vec![line(serde_json::json!({"error": "out of memory"}))];
+            with_rig(steps, |pool, rig, server| async move {
+                let _server = server;
+                let (out, _, _) = run_once(&rig.ctx, &pool).await;
+                // Nothing was shown, and the call may be made again: the
+                // failure is the one an unstreamed call gives.
+                let failure = out.unwrap().expect("failed");
+                assert!(!is_user_stop(&failure), "{failure:?}");
+                assert_eq!(
+                    kinds(&rig.events),
+                    [("start".to_owned(), String::new()), end("failed")]
+                );
+                assert_eq!(row(&rig.key_hex).await.content, "");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn stop_ends_the_wait_for_the_model_slot() {
+            with_rig(vec![piece("never")], |pool, rig, server| async move {
+                let scheduler = Arc::new(ConductorScheduler::new());
+                let held = scheduler
+                    .inference_slot("another-run", PathPriority::Interactive)
+                    .await
+                    .expect("the slot");
+                let mut track = TaskTrack::new();
+                let mut shared = SharedStateTrack::new();
+                let gateway = PrivacyGateway::new(TestLogger::new());
+                let executor = StepExecutor::new();
+                let personal = PersonalTrack::new();
+                let handler = FailureHandler::new(ExternalAccess::LocalOnly);
+                let reviews = step_review::ReviewReuse::default();
+                let call = executor.execute_once(
+                    &rig.ctx,
+                    0,
+                    &personal,
+                    &mut track,
+                    &mut shared,
+                    &handler,
+                    &gateway,
+                    &scheduler,
+                    None,
+                    &pool,
+                    &reviews,
+                );
+                let started = Instant::now();
+                let (out, ()) = tokio::join!(call, async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    crate::commands::chat_stream::cancel_for_user(
+                        &rig.registry,
+                        SPEND_USER,
+                        &rig.ctx.focus_run_id,
+                    )
+                    .unwrap();
+                });
+                assert!(is_user_stop(&out.unwrap().expect("a stopped step")));
+                assert!(started.elapsed() < Duration::from_secs(5));
+                assert_eq!(server.connections(), 0);
+                assert!(rig.events.lock().unwrap().is_empty(), "no start was sent");
+                drop(held);
+            })
+            .await;
+        }
     }
 }

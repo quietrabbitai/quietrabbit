@@ -54,7 +54,10 @@ async fn a_flag_is_created_then_replaced_with_the_version_moving_up() {
     assert_eq!(get(&mut c, CHAT, FOCUS).await.unwrap(), Some(s));
     // Another chat and another Focus are separate rows.
     assert!(get(&mut c, "chat-2", FOCUS).await.unwrap().is_none());
-    assert!(get(&mut c, CHAT, "quick-ask").await.unwrap().is_none());
+    assert!(get(&mut c, CHAT, "quiet-rabbit-chat")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -219,7 +222,7 @@ async fn only_an_output_of_the_same_chat_and_focus_is_stamped() {
     let mut c = mem_outputs_conn().await;
     run_and_output(&mut c, "r1", CHAT, FOCUS, "o1").await;
     run_and_output(&mut c, "r2", "chat-2", FOCUS, "o2").await;
-    run_and_output(&mut c, "r3", CHAT, "quick-ask", "o3").await;
+    run_and_output(&mut c, "r3", CHAT, "quiet-rabbit-chat", "o3").await;
     assert!(
         stamp_output_flag(&mut c, "o1", CHAT, FOCUS, DocumentPrivacyFlag::Medical)
             .await

@@ -133,6 +133,19 @@
   background: var(--surface);
 }
 
+.library-pane__export-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+}
+
+.library-pane__export-buttons {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 .library-pane__content {
   white-space: pre-wrap;
   word-break: break-word;
@@ -141,4 +154,10 @@
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
+}
+
+/* items.id=1088 */
+.library-pane__close {
+  float: right;
+  margin: 0 0 4px 8px;
 }

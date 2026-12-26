@@ -42,7 +42,7 @@ use specta::Type;
 /// longer uses this placeholder -- four of the original five remain unbuilt.
 ///
 /// UPDATE (items.id=229, 2026-08-09): auth::get_recovery_key_display also
-/// stopped using this placeholder (commands::auth::RecoveryKeyDisplay) --
+/// stopped using this placeholder (it returns a real type) --
 /// it was never one of the original five (it started using this type later,
 /// in commit dddc086/items.id=205, after this doc comment was written), so
 /// its removal doesn't change the "four of five" count above.
@@ -53,14 +53,17 @@ pub mod active_board;
 pub mod api_chat;
 pub mod auth;
 pub mod chat_destinations;
+pub mod chat_search;
 pub mod chat_stream;
 pub mod chats;
 pub mod cloud_chat_pane;
 pub mod collection_consent;
 pub mod consent;
 pub mod device_library;
+pub mod document_export;
 pub mod document_raise;
 pub mod document_session;
+pub mod draft_check;
 pub mod execution;
 pub mod fact_policy;
 pub mod focus_builder;
@@ -77,6 +80,8 @@ pub mod my_facts;
 pub mod notifications;
 pub mod onboarding;
 pub mod persona;
+pub mod persona_files;
+pub mod persona_identity;
 pub mod persona_sync;
 pub mod persona_view_sync;
 pub mod personal;

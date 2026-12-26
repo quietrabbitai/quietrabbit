@@ -10,6 +10,7 @@ paths:
   - "src-tauri/tauri.linux.conf.json"
   - "src-tauri/deny.toml"
   - "src-tauri/src/main.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/live_browsers.rs"
   - "src-tauri/src/lib.rs"
   - "src-tauri/src/test_support.rs"
   - "src-tauri/src/test_harness.rs"
@@ -22,7 +23,7 @@ paths:
 directory you invoke it from (items.id=316). find_focus_file() in
 src-tauri/src/conductor/lifecycle.rs resolves the dev-workflow Focus-file
 path relative to CARGO_MANIFEST_DIR (compile-time, fixed to src-tauri),
-not CWD, so this no longer breaks quick-ask/chat under `cargo tauri dev` —
+not CWD, so this no longer breaks chat under `cargo tauri dev` —
 but keep it in mind if you add other CWD-relative paths in this codebase.
 
 On Linux, SIGINT, SIGTERM and SIGHUP exit the app through the window-close path
@@ -43,6 +44,15 @@ items.id=1034), and FORCED_CLEANUP_WAIT is 8 s.
 Not under the limit's care: abort_startup's dialog. A close during a sidecar start that is
 failing can hold the lock past 15 s; the forced exit then ends it.
 scripts/rig/close-check.sh checks the behaviour; CI runs only the textual order tests.
+
+Waiting for CEF's browsers (items.id=992): between close_all_panes and cef::shutdown the
+exit calls pane_host::wait_for_browsers_closed (2 s bound) and logs how long it took, or
+how many were left. cloud_chat_gpu_pane/live_browsers.rs lists each pane and popup browser
+from on_after_created to on_before_close, and counts pane browsers asked for but not yet
+created. A new place that creates a browser must list it there. The wait first asks every
+listed browser to close: the main thread is blocked, so a close queued on a GTK timer (the
+last pane's site-data clear) cannot run. Exit only: sign-out calls close_all_panes and must
+not wait. tests/cef_exit_wait.rs checks it on real CEF.
 
 Every launch, `cargo tauri dev` included, prints two AT-SPI 'Connection refused' lines
 about the accessibility bus. They are not a QR, Ollama or database failure; a real one

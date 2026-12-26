@@ -38,6 +38,8 @@ function reply(runId: string, over: Partial<MessageInfo> = {}): MessageInfo {
     reply_status: 'complete',
     provider_id: null,
     model_id: null,
+    kind: 'text',
+    check_json: null,
     ...over,
   }
 }

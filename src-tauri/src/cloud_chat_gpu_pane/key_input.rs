@@ -25,6 +25,9 @@ use cef::{CefString, CompositionUnderline, ImplBrowserHost, KeyEvent, KeyEventTy
 
 use crate::commands::cloud_chat_pane::{PaneEventModifiers, PaneKeyEventType};
 
+// pane_host.rs and tests/cef_key_input.rs name these through this module.
+pub use super::text_input::{Composed, TextInput};
+
 /// One key event as the frontend forwards it.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyInput {
@@ -35,36 +38,6 @@ pub struct KeyInput {
     /// UTF-16 code unit, 0 for a key with no character.
     pub character: u16,
     pub modifiers: PaneEventModifiers,
-}
-
-/// Text an input method is composing or has composed.
-#[derive(Clone, serde::Serialize, serde::Deserialize, specta::Type)]
-pub struct Composed(String);
-
-impl Composed {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self(text.into())
-    }
-}
-
-impl std::fmt::Debug for Composed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Composed(..)")
-    }
-}
-
-/// One step of a composition, as the frontend forwards it.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
-#[serde(tag = "step", content = "text")]
-pub enum TextInput {
-    /// The composition as it reads now.
-    Compose(Composed),
-    /// Enter this text, in place of the composition if there is one.
-    Commit(Composed),
-    /// Drop the composition.
-    Cancel,
-    /// Keep the composition as entered text.
-    Finish,
 }
 
 /// What waits behind a pending paste.
@@ -453,6 +426,7 @@ mod tests {
             ("pane_host.rs", include_str!("pane_host.rs")),
             ("linux/surface.rs", include_str!("linux/surface.rs")),
             ("key_input.rs", include_str!("key_input.rs")),
+            ("text_input.rs", include_str!("text_input.rs")),
             ("pane_command.rs", include_str!("pane_command.rs")),
             ("linux/keycodes.rs", include_str!("linux/keycodes.rs")),
             ("render.rs", include_str!("render.rs")),

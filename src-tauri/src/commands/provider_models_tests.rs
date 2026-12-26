@@ -901,6 +901,35 @@ mod selection {
         }
     }
 
+    /// items.id=731: choosing a covered model records what it looked like, and
+    /// choosing one with no consent records nothing.
+    #[tokio::test]
+    async fn choosing_a_covered_model_records_its_terms() {
+        with_real(|_pool, cat, mut conn| async move {
+            use crate::persistence::provider_spend_store as spend;
+            let id = cat.models[0].model_id.clone();
+            let pid = cat.provider.id.clone();
+            let select = req(&cat, SelectionScope::Account, Some(&id), None);
+            set_selection_impl(&mut conn, USER, &cat, &select)
+                .await
+                .unwrap();
+            assert!(spend::get_baseline_conn(&mut conn, &pid, &id)
+                .await
+                .unwrap()
+                .is_none());
+
+            crate::spend::consent_check::consent_to_default(&mut conn, cat.rows(), true).await;
+            set_selection_impl(&mut conn, USER, &cat, &select)
+                .await
+                .unwrap();
+            assert!(spend::get_baseline_conn(&mut conn, &pid, &id)
+                .await
+                .unwrap()
+                .is_some());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_curated_model_is_selected_and_cleared_at_each_scope() {
         with_real(|_pool, cat, mut conn| async move {

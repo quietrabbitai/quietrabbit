@@ -63,31 +63,14 @@ fn emit_failed<R: tauri::Runtime>(
     );
 }
 
-/// Pulls `local_model_tag` and, on success, marks `provider_id` installed.
-///
-/// Emits `task-progress` events throughout via `task_id` (the frontend
-/// correlates events to this call using the `task_id`
-/// `commands::model_install::install_local_model` returned). Racing
-/// `cancel_token.cancelled()` against the NDJSON stream is what makes an
-/// in-flight pull cancellable — confirmed live (this item's own scoping
-/// session) that closing the underlying HTTP request cancels an in-flight
-/// Ollama pull server-side, so cancellation here needs no explicit
-/// "abort" call to Ollama beyond dropping the stream/response.
-///
-/// Cancellation is not treated as an error: the row is simply left
-/// `installed: false` and a final `"cancelled"` progress event is emitted.
-/// Ollama's pulls are resumable (decisions.id=840), so a later retry
-/// re-pulls from wherever the partial blob left off — no extra bookkeeping
-/// needed here.
-pub async fn run_install<R: tauri::Runtime>(
-    pool: &sqlx::SqlitePool,
+/// The pull and its progress events. `false` when it was cancelled.
+async fn pull_with_progress<R: tauri::Runtime>(
     handle: &tauri::AppHandle<R>,
     client: &OllamaClient,
     task_id: &str,
-    provider_id: &str,
     local_model_tag: &str,
     cancel_token: CancellationToken,
-) -> Result<(), InstallError> {
+) -> Result<bool, InstallError> {
     emit_progress(
         handle,
         &progress(
@@ -119,7 +102,7 @@ pub async fn run_install<R: tauri::Runtime>(
             () = cancel_token.cancelled() => {
                 log::info!("ollama_install: install of '{local_model_tag}' cancelled (task {task_id})");
                 emit_progress(handle, &progress(task_id, "cancelled", None, None, None));
-                return Ok(());
+                return Ok(false);
             }
             next = stream.next() => {
                 match next {
@@ -153,6 +136,61 @@ pub async fn run_install<R: tauri::Runtime>(
         }
     }
 
+    throttle.clear(task_id);
+    Ok(true)
+}
+
+/// items.id=1098: the download of the search model. It has no providers row,
+/// so the pinned digest after the pull is all that says it is installed.
+pub async fn run_search_model_install<R: tauri::Runtime>(
+    handle: &tauri::AppHandle<R>,
+    client: &OllamaClient,
+    task_id: &str,
+    cancel_token: CancellationToken,
+) -> Result<(), InstallError> {
+    let tag = crate::providers::curated_models::SEARCH_MODEL_TAG;
+    if !pull_with_progress(handle, client, task_id, tag, cancel_token).await? {
+        return Ok(());
+    }
+    let _state_guard = MODEL_STATE_LOCK.lock().await;
+    if let Err(e) = client.verify_pulled_model(tag).await {
+        emit_failed(handle, task_id, &e);
+        return Err(e.into());
+    }
+    emit_progress(handle, &progress(task_id, "complete", None, None, None));
+    log::info!("ollama_install: the search model is installed");
+    Ok(())
+}
+
+/// Pulls `local_model_tag` and, on success, marks `provider_id` installed.
+///
+/// Emits `task-progress` events throughout via `task_id` (the frontend
+/// correlates events to this call using the `task_id`
+/// `commands::model_install::install_local_model` returned). Racing
+/// `cancel_token.cancelled()` against the NDJSON stream is what makes an
+/// in-flight pull cancellable — confirmed live (this item's own scoping
+/// session) that closing the underlying HTTP request cancels an in-flight
+/// Ollama pull server-side, so cancellation here needs no explicit
+/// "abort" call to Ollama beyond dropping the stream/response.
+///
+/// Cancellation is not treated as an error: the row is simply left
+/// `installed: false` and a final `"cancelled"` progress event is emitted.
+/// Ollama's pulls are resumable (decisions.id=840), so a later retry
+/// re-pulls from wherever the partial blob left off — no extra bookkeeping
+/// needed here.
+pub async fn run_install<R: tauri::Runtime>(
+    pool: &sqlx::SqlitePool,
+    handle: &tauri::AppHandle<R>,
+    client: &OllamaClient,
+    task_id: &str,
+    provider_id: &str,
+    local_model_tag: &str,
+    cancel_token: CancellationToken,
+) -> Result<(), InstallError> {
+    if !pull_with_progress(handle, client, task_id, local_model_tag, cancel_token).await? {
+        return Ok(());
+    }
+
     // items.id=1035 (M-6): re-query /api/tags for the model's own digest
     // (not one seen mid-stream, see get_model_digest's doc comment) and
     // require the pinned one. Anything else removes the pulled copy and
@@ -177,7 +215,6 @@ pub async fn run_install<R: tauri::Runtime>(
     }
     drop(state_guard);
 
-    throttle.clear(task_id);
     emit_progress(handle, &progress(task_id, "complete", None, None, None));
     log::info!("ollama_install: '{local_model_tag}' installed (provider '{provider_id}')");
     Ok(())
@@ -547,5 +584,45 @@ mod tests {
         assert_eq!(last["task_id"], TASK);
         assert_eq!(last["kind"], PROGRESS_KIND);
         assert_eq!(last["message"], err.to_string());
+    }
+
+    /// items.id=1098: the search model is asked for by its own tag, and one
+    /// that arrives under another digest is removed and the download fails.
+    #[tokio::test]
+    async fn a_search_model_with_the_wrong_digest_is_removed() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::set(true);
+        let _check = crate::providers::ollama_client::DigestCheckGuard::on();
+        let tag = crate::providers::curated_models::SEARCH_MODEL_TAG;
+        let listed = format!(
+            r#"{{"models":[{{"name":"{tag}","digest":"{}"}}]}}"#,
+            "0".repeat(64)
+        );
+        let server = LoopbackServer::start(vec![
+            Canned::json(200, "{\"status\":\"success\"}\n"),
+            Canned::json(200, &listed),
+            Canned::json(200, "{}"),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+        let app = tauri::test::mock_app();
+        let events = collect_events(&app);
+
+        let err = run_search_model_install(
+            app.handle(),
+            &OllamaClient::new(),
+            TASK,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::Ollama(OllamaModelError::DigestMismatch)),
+            "{err:?}"
+        );
+        let asked = server.captured();
+        let paths: Vec<&str> = asked.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["/api/pull", "/api/tags", "/api/delete"]);
+        assert_eq!(asked[0].json()["model"], tag);
+        assert_eq!(events.lock().unwrap().last().unwrap()["phase"], "failed");
     }
 }

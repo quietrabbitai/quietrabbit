@@ -36,6 +36,10 @@ paths:
   CJK are items.id=1076.
 - Every forwarded input goes through inputQueue.ts's `sendInput`, one at a time,
   or two invokes can arrive out of order.
+- A script (`execute_java_script`) is not ordered with keys and IME calls: a
+  busy page runs input sent later first. tests/cef_key_input.rs therefore never
+  reads after a fixed wait (items.id=1101): `js` waits for the script's answer,
+  `value` for the answer to a last F24 key-up. A new step there does the same.
 
 ### Composed text (items.id=1076)
 - Each pane and popup is typed into through a hidden textarea
@@ -51,8 +55,13 @@ paths:
   that ends a composition never reaches the page.
 - A pointer-down, a blur or a popup opening over a pane sends Finish for a
   composition still open, then ignores what the input method reports for it.
-- `forward_pane_text`/`forward_popup_text` carry `key_input::TextInput` to
-  CEF's IME calls (`send_text`), held behind a pending paste like keys.
+- `forward_pane_text`/`forward_popup_text` carry `text_input::TextInput` to
+  CEF's IME calls (`key_input::send_text`), held behind a pending paste like
+  keys.
+- text_input.rs compiles on every platform (the commands and `PaneCommand`
+  name it); key_input.rs is Linux-only and re-exports the two types.
+- The textarea refuses the webview's edit menu (the Menu key would open it,
+  items.id=1088 allowing it on any textarea).
 - Every send goes through `Compositions::admit`: Chromium takes an empty
   composition, or a cancel, with none live to mean "delete the selection".
   tests/cef_key_input.rs shows it.
@@ -76,6 +85,24 @@ paths:
   closes when the pane navigates.
 - A popup opens no popup: CEF's default was a native window sharing the first
   popup's client. A new tab from a click still goes to the system browser.
+
+### Redraw timer (items.id=1093)
+- The pane host redraws every 16 ms only while a pane is open (`RedrawTimer`, pane_host.rs); with
+  none, the main thread does not wake for Cloud Chat. Each redraw runs `tick` and the panes' begin
+  frames, so a pane with no timer freezes.
+- `RedrawTimer::pane_opened` is the only place the open-pane count goes up. Do not count a pane open
+  any other way (a test scans for it).
+
+### Right-click link (items.id=1093)
+- A right-click on a link adds "Open {host} in your browser", first in the menu. Only what
+  `nav_hosts::openable` accepts gets it (`ExternalLink::of`, the one gate). The page stays.
+- The host is shown in ASCII (punycode). Past 71 characters the START is cut: one label, its dot and
+  a suffix such as `.co.uk` always fit.
+- The URL stays in Rust (never to the frontend) and is never logged: host only.
+- `menu_choice` (pane_host.rs) is what an answered menu does; only the entry's own command opens.
+  It is `MenuId::USER_FIRST`, never passed to CEF.
+- A `NativeMenu` label is literal text: no platform may read `_` or `&` in it as a shortcut.
+- A link that loads in the same page is unchanged; there is no "Copy link" (not in Release 1).
 
 ### Failures
 - A missing libGLESv2 or libEGL, or a wgpu setup error or panic, in the GLArea's

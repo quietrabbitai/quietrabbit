@@ -7,6 +7,7 @@
       "latitude_free": "Use the points as a starting point and invent whatever the piece needs. Do not write a placeholder such as [Name] or [Date]; make up a suitable detail instead.",
       "output_only": "Output only the %form% itself, with no opening or closing remarks about it, no notes and no questions.",
       "format_label": "Format:",
+      "whole": "Write it as a whole letter or message: a greeting, why the writer is writing, each point in full sentences, what the writer is asking for where the points ask for something, and a closing. Stop when that is said.",
       "length": "Aim for between %min_words% and %max_words% words.",
       "brief_label": "The brief:",
       "conversation_label": "The user's own messages, in order. Where they differ from the brief, or ask for something to be changed or left out, follow the messages.",
@@ -105,7 +106,8 @@
       "needs_recipient": true,
       "name": "Return or warranty letter",
       "form": "letter",
-      "format_note": "A short business letter with the sender's address and the date at the top.",
+      "format_note": "A short business letter.",
+      "open_length": true,
       "settings": { "directness": "direct", "formality": "formal", "pacing": "brisk", "tone": "neutral", "length": "standard", "latitude": "strict" },
       "length_words": {
         "short": { "min_words": 80, "max_words": 150, "num_predict": 400 },
@@ -124,6 +126,7 @@
       "name": "Complaint email",
       "form": "email",
       "format_note": "An email with a subject line, a greeting and a sign-off.",
+      "open_length": true,
       "settings": { "directness": "direct", "formality": "neutral", "pacing": "brisk", "tone": "firm", "length": "standard", "latitude": "strict" },
       "length_words": {
         "short": { "min_words": 60, "max_words": 120, "num_predict": 320 },
@@ -142,6 +145,7 @@
       "name": "Personal note",
       "form": "note",
       "format_note": "A short personal note in the first person with a greeting and a sign-off.",
+      "open_length": true,
       "settings": { "directness": "balanced", "formality": "casual", "pacing": "measured", "tone": "warm", "length": "short", "latitude": "framed" },
       "length_words": {
         "short": { "min_words": 40, "max_words": 100, "num_predict": 260 },
@@ -160,6 +164,7 @@
       "name": "Cover letter",
       "form": "cover letter",
       "format_note": "A one-page cover letter addressed to the person who will read the application.",
+      "open_length": true,
       "settings": { "directness": "balanced", "formality": "formal", "pacing": "measured", "tone": "warm", "length": "standard", "latitude": "framed" },
       "length_words": {
         "short": { "min_words": 150, "max_words": 220, "num_predict": 580 },

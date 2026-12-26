@@ -7,8 +7,11 @@ pub mod bound_spec;
 pub mod carry_scan;
 pub mod check_block;
 pub mod checkin;
+pub mod clipboard_copy;
 pub mod collection_consent_text;
 pub mod concurrency;
+#[cfg(test)]
+mod continue_reply_measure;
 pub mod conversation_fit;
 pub mod crisis;
 pub mod declared_inputs;
@@ -16,11 +19,17 @@ pub mod device_fields;
 pub mod device_seeding;
 pub mod document_raise;
 pub mod draft_check;
+#[cfg(test)]
+mod draft_check_measure;
 pub mod entity_writer;
 #[cfg(test)]
 mod entity_writer_tests;
 pub mod executor;
 pub mod extract;
+pub mod fact_check;
+pub mod fact_check_answer;
+pub mod fact_check_apply;
+pub mod fact_check_chat;
 pub mod failure;
 pub mod focus_dev;
 pub mod focus_display;
@@ -30,9 +39,13 @@ pub mod handoff_render;
 pub mod handoff_writer;
 #[cfg(test)]
 mod handoff_writer_tests;
+pub mod instruction_pieces;
+#[cfg(test)]
+mod instruction_pieces_measure;
 pub mod launch_config;
 pub mod library_sources;
 pub mod lifecycle;
+pub mod loop_guard;
 pub mod memory_broker;
 pub mod model_block;
 pub mod model_capability;

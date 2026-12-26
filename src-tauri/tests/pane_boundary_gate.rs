@@ -22,6 +22,7 @@ const SHARED: &[&str] = &[
     "render.rs",
     "session_hygiene.rs",
     "site_data.rs",
+    "text_input.rs",
 ];
 
 const FORBIDDEN: &[&str] = &[

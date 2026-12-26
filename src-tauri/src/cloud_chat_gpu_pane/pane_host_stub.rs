@@ -28,6 +28,10 @@ pub fn popups() -> Vec<(PaneKey, PaneRectFraction)> {
     Vec::new()
 }
 
+pub fn unloaded() -> Vec<PaneKey> {
+    Vec::new()
+}
+
 pub fn report_webview_scale(_device_pixel_ratio: f64) {}
 
 pub fn queue_draw() {}
@@ -37,3 +41,7 @@ pub fn clear_site_data_all(_tracker: &Arc<Tracker>) -> Option<Vec<String>> {
 }
 
 pub fn close_all_panes() {}
+
+pub fn wait_for_browsers_closed(_bound: std::time::Duration) -> usize {
+    0
+}

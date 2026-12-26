@@ -256,7 +256,7 @@ pub enum ClearOutcome {
 // Validation
 // ---------------------------------------------------------------------------
 
-fn validate_content(s: &str) -> Result<(), String> {
+pub(crate) fn validate_content(s: &str) -> Result<(), String> {
     if s.trim().is_empty() {
         return Err("artifact content must not be empty".into());
     }
@@ -831,7 +831,7 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert!(get_artifact(&mut conn, CHAT, "quick-ask", BRIEF)
+        assert!(get_artifact(&mut conn, CHAT, "quiet-rabbit-chat", BRIEF)
             .await
             .unwrap()
             .is_none());

@@ -159,6 +159,9 @@ export function PaneTextTarget({ providerId, popup, label, left, top, intercept,
         if (inputType === 'insertText' && !isComposing) clear()
       }}
       onBlur={typing.leave}
+      // The webview offers its edit menu on any textarea (items.id=1088), and
+      // the Menu key would open it on this unseen one.
+      onContextMenu={(e) => e.preventDefault()}
     />
   )
 }

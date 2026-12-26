@@ -49,10 +49,11 @@ use crate::cloud_chat_gpu_pane::cache_gate::GatedCache;
 use crate::cloud_chat_gpu_pane::linux::gl_target::{
     capture_accelerated_paint, DupedAcceleratedPaintInfo,
 };
+use crate::cloud_chat_gpu_pane::live_browsers::BROWSERS;
 use crate::cloud_chat_gpu_pane::mailbox::{mailbox, Dispose, MailReceiver, MailSender};
 use crate::cloud_chat_gpu_pane::nav_hosts::{
-    classify, classify_new_window, log_host, BounceGuard, HostSet, NavDecision, NewWindowDecision,
-    WindowKind,
+    classify, classify_new_window, log_host, BounceGuard, ExternalLink, HostSet, NavDecision,
+    NewWindowDecision, WindowKind,
 };
 use crate::cloud_chat_gpu_pane::pane_scale::ViewSizeCheck;
 use crate::cloud_chat_gpu_pane::{lock_recover, PaneKey};
@@ -1645,6 +1646,7 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut cef::Browser>) {
             let Some(browser) = browser else { return; };
             log::info!("cloud_chat_gpu_pane::render: on_after_created fired, browser constructed");
+            BROWSERS.pane_created(browser.identifier(), browser.clone());
             // items.id=1026 (PANE-3): false means the pane was closed while
             // this browser was being created; the send closed it.
             if !self.handler.browser_ready_tx.send(browser.clone()) {
@@ -1762,6 +1764,12 @@ wrap_life_span_handler! {
 
             0
         }
+
+        fn on_before_close(&self, browser: Option<&mut cef::Browser>) {
+            if let Some(browser) = browser {
+                BROWSERS.closed(browser.identifier());
+            }
+        }
     }
 }
 
@@ -1837,6 +1845,7 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut cef::Browser>) {
             let Some(browser) = browser else { return; };
             log::info!("cloud_chat_gpu_pane::render: popup on_after_created fired");
+            BROWSERS.popup_created(browser.identifier(), browser.clone());
             // items.id=853: false means the pane host already dropped this
             // popup (the user closed it, its pane closed, or a second popup
             // replaced it) while it was still being created; the send closed
@@ -1891,8 +1900,11 @@ wrap_life_span_handler! {
             1
         }
 
-        fn on_before_close(&self, _browser: Option<&mut cef::Browser>) {
+        fn on_before_close(&self, browser: Option<&mut cef::Browser>) {
             log::info!("cloud_chat_gpu_pane::render: popup on_before_close fired");
+            if let Some(browser) = browser {
+                BROWSERS.closed(browser.identifier());
+            }
             let _ = self.handler.events_tx.send(PopupLifecycleEvent::Closed);
         }
     }
@@ -2172,7 +2184,32 @@ pub struct ContextMenuRequested {
     pub y: i32,
     pub is_editable: bool,
     pub has_selection: bool,
+    /// items.id=1093: the right-clicked link, if it may go to the system
+    /// browser. Held here: it is never sent to the frontend.
+    pub link: Option<ExternalLink>,
     pub callback: RunContextMenuCallback,
+}
+
+/// What a right-click asks for, the same for a pane and a popup.
+fn menu_request(
+    surface: ContextMenuSurface,
+    params: &ContextMenuParams,
+    callback: &RunContextMenuCallback,
+) -> ContextMenuRequested {
+    // `selection_text()` and `link_url()` return an owned `CefStringUserfree`,
+    // which has no `Display` impl of its own -- `CefString::from(&_)` (i.e.
+    // `CefStringUtf16`) does.
+    let selection_text = params.selection_text();
+    let link_url = params.link_url();
+    ContextMenuRequested {
+        surface,
+        x: params.xcoord(),
+        y: params.ycoord(),
+        is_editable: params.is_editable() != 0,
+        has_selection: !CefString::from(&selection_text).to_string().is_empty(),
+        link: ExternalLink::of(&CefString::from(&link_url).to_string()),
+        callback: callback.clone(),
+    }
 }
 
 /// A pane's own `ContextMenuHandler` -- wired into `ClientBuilder`.
@@ -2211,20 +2248,8 @@ wrap_context_menu_handler! {
             let (Some(params), Some(callback)) = (params, callback) else {
                 return 0;
             };
-            // `selection_text()` returns an owned `CefStringUserfree`, which
-            // has no `Display` impl of its own -- `CefString::from(&_)`
-            // (i.e. `CefStringUtf16`) does.
-            let selection_text = params.selection_text();
-            let has_selection = !CefString::from(&selection_text).to_string().is_empty();
-            let is_editable = params.is_editable() != 0;
-            let request = ContextMenuRequested {
-                surface: ContextMenuSurface::Pane(self.handler.pane_key.clone()),
-                x: params.xcoord(),
-                y: params.ycoord(),
-                is_editable,
-                has_selection,
-                callback: callback.clone(),
-            };
+            let surface = ContextMenuSurface::Pane(self.handler.pane_key.clone());
+            let request = menu_request(surface, params, callback);
             let _ = self.handler.context_menu_tx.send(request);
             1
         }
@@ -2275,19 +2300,8 @@ wrap_context_menu_handler! {
             let (Some(params), Some(callback)) = (params, callback) else {
                 return 0;
             };
-            // `selection_text()` returns an owned `CefStringUserfree`, which
-            // has no `Display` impl of its own -- `CefString::from(&_)`
-            // (i.e. `CefStringUtf16`) does.
-            let selection_text = params.selection_text();
-            let has_selection = !CefString::from(&selection_text).to_string().is_empty();
-            let request = ContextMenuRequested {
-                surface: ContextMenuSurface::Popup(self.handler.pane_key.clone()),
-                x: params.xcoord(),
-                y: params.ycoord(),
-                is_editable: params.is_editable() != 0,
-                has_selection,
-                callback: callback.clone(),
-            };
+            let surface = ContextMenuSurface::Popup(self.handler.pane_key.clone());
+            let request = menu_request(surface, params, callback);
             let _ = self.handler.context_menu_tx.send(request);
             1
         }
@@ -2360,6 +2374,22 @@ impl Geometry {
 
 #[cfg(test)]
 mod popup_tests {
+    /// items.id=1093: no test can right-click a pane, so this holds that both
+    /// menu handlers read the link, through the one function.
+    #[test]
+    fn a_pane_and_its_popup_build_the_menu_request_the_same_way() {
+        let src = include_str!("render.rs");
+        let production = src.split("#[cfg(test)]\nmod popup_tests").next().unwrap();
+        for variant in ["Pane", "Popup"] {
+            let call = format!(
+                "let surface = ContextMenuSurface::{variant}(self.handler.pane_key.clone());\n            \
+                 let request = menu_request(surface, params, callback);"
+            );
+            assert_eq!(production.matches(&call).count(), 1, "{variant}");
+        }
+        assert!(production.contains("ExternalLink::of(&CefString::from(&link_url).to_string())"));
+    }
+
     /// items.id=1076: neither can be reached without a running app.
     #[test]
     fn a_popup_opens_no_popup_and_is_not_paced_by_the_host() {

@@ -35,9 +35,11 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 import type { DevicePrivacyLevel } from '../bindings'
-import { isRetryable } from './deviceLibraryRules'
+import { EMPTY_FORMS, formsFor, isRetryable, type DeviceForms, type HeldForms } from './deviceLibraryRules'
 import { useDeviceLibrary, type DeviceActionError } from './useDeviceLibrary'
 import './DeviceLibrary.css'
+import { HeldNotice } from '../navShell/HeldNotice'
+import { mayBeSavedAnyway, notSavedKind, notSavedText, type HeldText } from '../lib/heldDetail.ts'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface DeviceLibraryProps {
@@ -60,11 +62,11 @@ function errorText(t: TFunction, error: DeviceActionError): string {
     case 'invalid_value':
       return t('navShell.chat.devices.error.invalidValue')
     case 'runs_running':
-      return error.action === 'level'
-        ? t('navShell.chat.devices.error.runsRunningLevel')
-        : t('navShell.chat.devices.error.runsRunning')
+      return t('navShell.chat.devices.error.runsRunning')
     case 'unavailable':
       return t('navShell.chat.devices.error.unavailable')
+    case 'not_saved':
+      return notSavedText(t as unknown as HeldText, notSavedKind(error.message) ?? 'password')
     case 'other':
       return t('navShell.chat.devices.error.other', { message: sharedErrorText(t, error.message) })
   }
@@ -104,12 +106,12 @@ function levelMark(t: TFunction, level: DevicePrivacyLevel): string | null {
 export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProps) {
   const { t } = useTranslation()
   const lib = useDeviceLibrary(personaId, focusId)
-  const [renaming, setRenaming] = useState(false)
-  const [renameDraft, setRenameDraft] = useState('')
-  const [editingField, setEditingField] = useState<string | null>(null)
-  const [editDraft, setEditDraft] = useState('')
-  const [addField, setAddField] = useState('')
-  const [addValue, setAddValue] = useState('')
+  const [held, setHeld] = useState<HeldForms>({ device: null, forms: EMPTY_FORMS })
+  // Set during render, so another device's sheet is never drawn with this text.
+  const current = formsFor(held, lib.selected)
+  if (current !== held) setHeld(current)
+  const { renaming, renameDraft, editingField, editDraft, addField, addValue } = current.forms
+  const fill = (part: Partial<DeviceForms>) => setHeld((h) => ({ ...h, forms: { ...h.forms, ...part } }))
 
   const sheet = lib.sheet
   const error = lib.actionError
@@ -136,11 +138,38 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
       {error && (
         <p role="alert" className="device-library__error">
           {errorText(t, error)}
+          {lib.refused !== null && mayBeSavedAnyway(lib.refused.kind) && (
+            <button
+              type="button"
+              disabled={lib.busy}
+              onClick={() =>
+                lib.refused && void lib.saveFact(lib.refused.field, lib.refused.value, true)
+              }
+            >
+              {t('navShell.held.notOne')}
+            </button>
+          )}
         </p>
       )}
 
       {lib.selected === null && (
         <>
+          {lib.unsavedLevels.map((handle) => {
+            const d = lib.devices.find((x) => x.handle === handle)
+            return (
+              d && (
+                <p key={handle} role="alert" className="device-library__error">
+                  {t('navShell.chat.devices.levelUnsaved', {
+                    name: d.display_name,
+                    level: levelCopy(t, d.privacy_level).label,
+                  })}
+                  <button type="button" onClick={() => lib.dismissUnsavedLevel(handle)}>
+                    {t('navShell.chat.devices.dismiss')}
+                  </button>
+                </p>
+              )
+            )
+          })}
           {lib.listStatus === 'loading' && (
             <p className="device-library__note">{t('navShell.chat.devices.loading')}</p>
           )}
@@ -201,8 +230,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                     type="button"
                     disabled={lib.busy}
                     onClick={() => {
-                      setRenameDraft(sheet.device.display_name)
-                      setRenaming(true)
+                      fill({ renameDraft: sheet.device.display_name, renaming: true })
                     }}
                   >
                     {t('navShell.chat.devices.rename')}
@@ -215,7 +243,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                   onSubmit={(e) => {
                     e.preventDefault()
                     void lib.rename(renameDraft).then((done) => {
-                      if (done) setRenaming(false)
+                      if (done) fill({ renaming: false })
                     })
                   }}
                 >
@@ -227,12 +255,12 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                     className="device-library__input"
                     value={renameDraft}
                     maxLength={120}
-                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onChange={(e) => fill({ renameDraft: e.target.value })}
                   />
                   <button type="submit" disabled={lib.busy || renameDraft.trim() === ''}>
                     {t('navShell.chat.devices.save')}
                   </button>
-                  <button type="button" onClick={() => setRenaming(false)}>
+                  <button type="button" onClick={() => fill({ renaming: false })}>
                     {t('navShell.chat.devices.cancel')}
                   </button>
                 </form>
@@ -252,7 +280,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                         onSubmit={(e) => {
                           e.preventDefault()
                           void lib.saveFact(f.field_name, editDraft).then((done) => {
-                            if (done) setEditingField(null)
+                            if (done) fill({ editingField: null })
                           })
                         }}
                       >
@@ -260,12 +288,12 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                           className="device-library__input"
                           aria-label={f.label}
                           value={editDraft}
-                          onChange={(e) => setEditDraft(e.target.value)}
+                          onChange={(e) => fill({ editDraft: e.target.value })}
                         />
                         <button type="submit" disabled={lib.busy || editDraft.trim() === ''}>
                           {t('navShell.chat.devices.save')}
                         </button>
-                        <button type="button" onClick={() => setEditingField(null)}>
+                        <button type="button" onClick={() => fill({ editingField: null })}>
                           {t('navShell.chat.devices.cancel')}
                         </button>
                       </form>
@@ -277,12 +305,19 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                             {t('navShell.chat.devices.keptOut')}
                           </span>
                         )}
+                        {f.held !== null && (
+                          <HeldNotice
+                            key={f.id}
+                            held={f.held}
+                            busy={lib.busy}
+                            onRelease={() => void lib.releaseFact(f.id)}
+                          />
+                        )}
                         <button
                           type="button"
                           disabled={lib.busy}
                           onClick={() => {
-                            setEditDraft(f.value)
-                            setEditingField(f.field_name)
+                            fill({ editDraft: f.value, editingField: f.field_name })
                           }}
                         >
                           {t('navShell.chat.devices.edit')}
@@ -306,10 +341,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                   onSubmit={(e) => {
                     e.preventDefault()
                     void lib.saveFact(addField, addValue).then((done) => {
-                      if (done) {
-                        setAddField('')
-                        setAddValue('')
-                      }
+                      if (done) fill({ addField: '', addValue: '' })
                     })
                   }}
                 >
@@ -320,7 +352,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                     id="device-library-add-field"
                     className="device-library__input"
                     value={addField}
-                    onChange={(e) => setAddField(e.target.value)}
+                    onChange={(e) => fill({ addField: e.target.value })}
                   >
                     <option value="">{t('navShell.chat.devices.addChoose')}</option>
                     {sheet.addable_facts.map((a) => (
@@ -333,7 +365,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                     className="device-library__input"
                     aria-label={t('navShell.chat.devices.addValueLabel')}
                     value={addValue}
-                    onChange={(e) => setAddValue(e.target.value)}
+                    onChange={(e) => fill({ addValue: e.target.value })}
                   />
                   <button
                     type="submit"
@@ -345,6 +377,15 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
               )}
 
               <h5 className="device-library__section">{t('navShell.chat.devices.level.heading')}</h5>
+              {/* items.id=1088: the line at the top is out of sight from here. */}
+              {lib.unsavedLevels.includes(sheet.device.handle) && (
+                <p role="alert" className="device-library__error">
+                  {t('navShell.chat.devices.levelUnsaved', {
+                    name: sheet.device.display_name,
+                    level: levelCopy(t, sheet.device.privacy_level).label,
+                  })}
+                </p>
+              )}
               <fieldset className="device-library__levels" disabled={lib.busy}>
                 <legend className="device-library__label">{t('navShell.chat.devices.level.legend')}</legend>
                 {LEVELS.map((level) => (
@@ -456,14 +497,7 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
             </div>
           )}
           <div className="device-library__footer">
-            <button
-              type="button"
-              onClick={() => {
-                setRenaming(false)
-                setEditingField(null)
-                lib.back()
-              }}
-            >
+            <button type="button" onClick={lib.back}>
               {t('navShell.chat.devices.back')}
             </button>
           </div>

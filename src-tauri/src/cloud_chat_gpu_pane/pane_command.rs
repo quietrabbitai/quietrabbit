@@ -2,7 +2,7 @@
 //! Platform-neutral (items.id=706): the Linux host and the stub for other
 //! platforms both re-export it as `pane_host::PaneCommand`.
 
-use crate::cloud_chat_gpu_pane::key_input::TextInput;
+use crate::cloud_chat_gpu_pane::text_input::TextInput;
 use crate::cloud_chat_gpu_pane::PaneKey;
 use crate::commands::cloud_chat_pane::{
     PaneEventModifiers, PaneKeyEventType, PaneMouseButton, ZoomDirection,

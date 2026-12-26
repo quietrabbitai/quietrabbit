@@ -40,7 +40,8 @@ use sqlx::SqliteConnection;
 use thiserror::Error;
 
 use crate::conductor::privacy::output_scan::OutputScanResult;
-use crate::conductor::privacy::types::{ElementDecision, ElementDecisionKind};
+use crate::conductor::privacy::types::{ElementDecision, ElementDecisionKind, RememberChoice};
+use crate::persistence::personal_store::RememberScope;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -129,7 +130,7 @@ pub struct OutputRecord {
     /// update_active_document() supersedes it with a newer one -- points at
     /// the new record's id. NULL until superseded.
     pub superseded_by: Option<String>,
-    /// Set by export_output() on the finalized->potentially-stale
+    /// Set by mark_exported() on the finalized->potentially-stale
     /// transition (decisions.id=421/826), cleared by
     /// return_output_from_export() on the way back to finalized. NULL means
     /// never exported (or already returned).
@@ -386,15 +387,12 @@ fn row_to_output_record(r: &sqlx::sqlite::SqliteRow) -> Result<OutputRecord, sql
 ///
 /// scan_result (items.id=416, decisions.id=767): the real Privacy Guardian
 /// scan (output_scan::scan_output, ScanIntensity::Full) computed by the
-/// caller at creation time, persisted alongside so later reads (e.g.
-/// commands::library::prepare_clipboard_copy) never need to re-scan
-/// immutable content. lifecycle.rs::output() always passes Some(&result) --
-/// None is reserved for callers with no creation-time scan to report (test
-/// seeding not exercising the cache, or a future non-Focus-run creation
-/// path); a None row simply reads back as "never scanned"
-/// (pg_scan_completed_at NULL), which callers must treat as cache-miss, not
-/// as scan_result.blocked == false. A scan that FAILED (timed_out or pf_error,
-/// items.id=809) is stored as such and is also a cache-miss for callers.
+/// caller at creation time and persisted alongside. Nothing reads it back to
+/// decide anything since copying a document goes through the copy review
+/// (items.id=498); items.id=1086 removes this creation-time scan.
+/// lifecycle.rs::output() always passes Some(&result); None is for callers with
+/// no creation-time scan to report, and reads back as "never scanned"
+/// (pg_scan_completed_at NULL), not as scan_result.blocked == false.
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
 pub async fn save_output(
     user_id: &str,
@@ -429,6 +427,8 @@ pub async fn save_output(
 /// without them has no keys and is skipped there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputCreationMetadata {
+    /// items.id=1080: present for a streamed local reply only.
+    pub timing: Option<crate::conductor::types::ReplyTiming>,
     /// The model that produced the content (key `producing_model_id`).
     pub producing_model_id: Option<String>,
     /// The hosted provider it was called at (key `producing_provider_id`,
@@ -436,12 +436,16 @@ pub struct OutputCreationMetadata {
     pub producing_provider_id: Option<String>,
     /// That step's task type (key `producing_task_type`).
     pub producing_task_type: Option<String>,
+    /// items.id=1078: the instruction pieces sent with it, names and versions only
+    /// (key `instruction_pieces`); empty, and no key, when the step sent none.
+    pub instruction_pieces: Vec<crate::conductor::instruction_pieces::PieceRef>,
 }
 
 /// The JSON key names, one place (items.id=592).
 pub const PRODUCING_MODEL_ID_KEY: &str = "producing_model_id";
 pub const PRODUCING_TASK_TYPE_KEY: &str = "producing_task_type";
 pub const PRODUCING_PROVIDER_ID_KEY: &str = "producing_provider_id";
+pub const INSTRUCTION_PIECES_KEY: &str = "instruction_pieces";
 
 impl OutputCreationMetadata {
     /// The extra_metadata text: a JSON object with only the keys that are set.
@@ -455,6 +459,25 @@ impl OutputCreationMetadata {
         }
         if let Some(p) = &self.producing_provider_id {
             map.insert(PRODUCING_PROVIDER_ID_KEY.to_owned(), p.clone().into());
+        }
+        if !self.instruction_pieces.is_empty() {
+            map.insert(
+                INSTRUCTION_PIECES_KEY.to_owned(),
+                serde_json::json!(self.instruction_pieces),
+            );
+        }
+        if let Some(t) = &self.timing {
+            for (key, value) in [
+                ("first_words_ms", t.first_words_ms),
+                ("model_first_words_ms", t.model_first_words_ms),
+                ("load_ms", t.load_ms),
+                ("output_tokens", t.output_tokens.map(u64::from)),
+                ("generation_ms", t.generation_ms),
+            ] {
+                if let Some(v) = value {
+                    map.insert(key.to_owned(), v.into());
+                }
+            }
         }
         serde_json::Value::Object(map).to_string()
     }
@@ -550,62 +573,6 @@ pub async fn save_output_with_metadata(
     .await?;
 
     Ok(oid)
-}
-
-/// items.id=416: backfills the pg_scan_* columns for a row that was created
-/// before this cache existed (or via a creation path that doesn't call
-/// scan_output, e.g. ingestion) and just got its first live copy-time scan
-/// in commands::library::prepare_clipboard_copy's fallback branch -- so the
-/// *next* copy of the same immutable output becomes a cache hit too, per
-/// decisions.id=767's "classify once" principle, converging every output
-/// onto the creation-time model over time rather than re-scanning it forever.
-/// items.id=809: also used to store the result of re-scanning a row whose
-/// earlier scan FAILED (timed_out or pf_error). A failed re-scan is stored as
-/// failed again, so the next copy re-scans once more; a completed one becomes
-/// a normal cache.
-pub async fn backfill_scan_result(
-    user_id: &str,
-    persona_id: &str,
-    key_hex: &str,
-    output_id: &str,
-    scan_result: &OutputScanResult,
-) -> Result<(), OutputStoreError> {
-    let findings_json = serde_json::to_string(
-        &scan_result
-            .findings
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "start_byte": f.start_byte,
-                    "end_byte": f.end_byte,
-                    "label": f.label,
-                    "score": f.score,
-                })
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_else(|_| "[]".to_string());
-    let timestamp = crate::providers::utils::now();
-    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
-
-    sqlx::query(
-        "UPDATE outputs
-         SET pg_scan_blocked = ?, pg_scan_timed_out = ?, pg_scan_pf_error = ?,
-             pg_scan_plain_language = ?, pg_scan_findings_json = ?,
-             pg_scan_completed_at = ?
-         WHERE id = ?",
-    )
-    .bind(scan_result.blocked)
-    .bind(scan_result.timed_out)
-    .bind(scan_result.pf_error)
-    .bind(&scan_result.plain_language)
-    .bind(&findings_json)
-    .bind(&timestamp)
-    .bind(output_id)
-    .execute(&mut conn)
-    .await?;
-
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -740,32 +707,6 @@ pub async fn get_focus_run_status(
         Some(r) => Ok(Some(
             r.try_get("status").map_err(OutputStoreError::Database)?,
         )),
-    }
-}
-
-/// Fetch the routing_tier_used (the tier the run actually executed under) for
-/// a focus run. Returns None if the run isn't found or the column is NULL
-/// (routing_tier_used is nullable -- e.g. a run that never completed).
-/// Same connection-per-call shape as get_focus_run_status above.
-pub async fn get_focus_run_routing_tier(
-    user_id: &str,
-    persona_id: &str,
-    key_hex: &str,
-    focus_run_id: &str,
-) -> Result<Option<i32>, OutputStoreError> {
-    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
-
-    let row = sqlx::query("SELECT routing_tier_used FROM focus_runs WHERE id = ?")
-        .bind(focus_run_id)
-        .fetch_optional(&mut conn)
-        .await?;
-
-    match row {
-        None => Ok(None),
-        Some(r) => Ok(r
-            .try_get::<Option<i64>, _>("routing_tier_used")
-            .map_err(OutputStoreError::Database)?
-            .map(|v| v as i32)),
     }
 }
 
@@ -1877,8 +1818,33 @@ pub async fn write_element_consent_decisions(
     run_id: &str,
     decisions_json: &str,
 ) -> Result<u32, OutputStoreError> {
+    write_consent_decisions_asked_of(user_id, persona_id, key_hex, run_id, decisions_json, None)
+        .await
+}
+
+/// `asked_of` names the provider of a review that keeps no step_reviews row (API
+/// Chat). A step review's provider comes from its own row.
+async fn write_consent_decisions_asked_of(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    run_id: &str,
+    decisions_json: &str,
+    asked_of: Option<&str>,
+) -> Result<u32, OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
     let decisions = write_element_consent_decisions_conn(&mut conn, run_id, decisions_json).await?;
+    // items.id=1089: who a remembered release is for comes from the review's own
+    // record on this side, never from the webview.
+    let asked_for = crate::persistence::step_review_store::asked_span_providers(&mut conn, run_id)
+        .await
+        .map_err(|e| OutputStoreError::Validation(format!("step reviews unreadable: {e}")))?;
+    let mentions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT fact_key, original_text FROM pf_fact_mentions WHERE focus_run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_all(&mut conn)
+    .await?;
 
     // items.id=406 (decisions.id=756): "remember this for [Persona]" --
     // explicit, off-by-default opt-in (D5-152 pattern reuse). Written here,
@@ -1889,18 +1855,46 @@ pub async fn write_element_consent_decisions(
     // fact none of the three deterministic layers resolved.
     let mut remember_failed: u32 = 0;
     for d in &decisions {
-        if !d.save_for_persona {
+        if d.remember == RememberChoice::No {
             continue;
         }
         let Some(fact_key) = &d.fact_key else {
             continue;
         };
+        // items.id=1089: a span joined from overlapping details is never remembered.
+        if fact_key.starts_with(crate::conductor::privacy::gate3::JOINED_KEY_PREFIX) {
+            continue;
+        }
         let decision_str = match d.decision {
             ElementDecisionKind::Generalize => "generalize",
             ElementDecisionKind::KeepPrivate => "keep_private",
             ElementDecisionKind::ReleaseOriginal => "release_original",
         };
-        if let Err(e) = crate::persistence::personal_store::write_standing_preference(
+        let scope = if run_id.starts_with(COPY_REVIEW_RUN_ID_PREFIX) {
+            Some(RememberScope::Copy)
+        } else {
+            asked_for
+                .get(&d.span_id)
+                .map(String::as_str)
+                .or(asked_of)
+                .map(|p| match d.remember {
+                    RememberChoice::All => RememberScope::Online,
+                    _ => RememberScope::Provider(p),
+                })
+        };
+        // With no provider on record a release has nobody to be for: it is not
+        // saved, and the user is told. Keep private counts everywhere.
+        let Some(scope) = scope.or_else(|| {
+            matches!(d.decision, ElementDecisionKind::KeepPrivate).then_some(RememberScope::Online)
+        }) else {
+            remember_failed = remember_failed.saturating_add(1);
+            continue;
+        };
+        let detail = mentions
+            .iter()
+            .find(|(k, _)| k == fact_key)
+            .map(|(_, text)| text.as_str());
+        if let Err(e) = crate::persistence::personal_store::remember_answer(
             user_id,
             persona_id,
             key_hex,
@@ -1909,10 +1903,12 @@ pub async fn write_element_consent_decisions(
             decision_str,
             d.suggestion_text.as_deref(),
             d.user_modified_text.as_deref(),
+            detail,
+            scope,
         )
         .await
         {
-            log::warn!("failed to write standing preference for fact_key={fact_key}: {e}");
+            log::warn!("failed to remember an answer for fact_key={fact_key}: {e}");
             remember_failed = remember_failed.saturating_add(1);
         }
     }
@@ -2033,12 +2029,21 @@ pub async fn write_chat_copy_consent_decisions(
     key_hex: &str,
     run_id: &str,
     decisions_json: &str,
+    asked_of: Option<&str>,
 ) -> Result<u32, OutputStoreError> {
     {
         let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
         ensure_copy_review_run_conn(&mut conn, run_id).await?;
     }
-    write_element_consent_decisions(user_id, persona_id, key_hex, run_id, decisions_json).await
+    write_consent_decisions_asked_of(
+        user_id,
+        persona_id,
+        key_hex,
+        run_id,
+        decisions_json,
+        asked_of,
+    )
+    .await
 }
 
 async fn write_element_consent_decisions_conn(
@@ -2080,13 +2085,13 @@ async fn write_element_consent_decisions_conn(
         .bind(run_id)
         .bind(decision_str)
         // items.id=406: save_preference now carries ElementDecision's own
-        // save_for_persona flag for element_consent rows (previously always
+        // remember flag for element_consent rows (previously always
         // NULL here -- 'floor' rows are the only other user of this column
         // and are unaffected). The actual standing-preference write happens
         // in write_element_consent_decisions (the caller of this function),
         // after this SAVEPOINT commits -- this bound value is audit-trail
         // parity, not the write path itself.
-        .bind(d.save_for_persona as i64)
+        .bind((d.remember != RememberChoice::No) as i64)
         .bind(&d.span_id)
         .bind(&d.suggestion_text)
         .bind(&d.user_modified_text)
@@ -2629,9 +2634,8 @@ pub async fn find_ingested_duplicate(
 
 /// Backfills an ingested document's content with OCR'd text once the
 /// detached background OCR task (commands/ingest.rs, items.id=150 Part 2)
-/// finishes -- mirrors backfill_scan_result's "nullable column doubles as
-/// the pending sentinel, UPDATE fills it in later" shape above. The
-/// outputs_fts trigger fires on this UPDATE same as any other, so the row
+/// finishes: the nullable column is the pending sentinel and this UPDATE fills
+/// it in later. The outputs_fts trigger fires on this UPDATE same as any other, so the row
 /// becomes FTS5-searchable with no extra work here. The `source` guard
 /// mirrors bump_ingested_document_version's own guard below.
 ///
@@ -2744,6 +2748,29 @@ pub async fn update_active_document(
     update_active_document_conn(&mut conn, new_output_id, previous_output_id).await
 }
 
+/// items.id=908: takes back a version that the chat could not show: the previous
+/// document is current again and the new row is removed. Removing a row that was
+/// never written is not an error.
+pub async fn retract_version(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    new_output_id: &str,
+    previous_output_id: &str,
+) -> Result<(), OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    sqlx::query("UPDATE outputs SET superseded_by = NULL WHERE id = ? AND superseded_by = ?")
+        .bind(previous_output_id)
+        .bind(new_output_id)
+        .execute(&mut conn)
+        .await?;
+    sqlx::query("DELETE FROM outputs WHERE id = ?")
+        .bind(new_output_id)
+        .execute(&mut conn)
+        .await?;
+    Ok(())
+}
+
 /// The savepoint body of `update_active_document`, on a caller-supplied
 /// connection (its only production caller passes the one-shot outputs.db
 /// connection) so a test can see what state the connection is left in.
@@ -2809,11 +2836,10 @@ async fn update_active_document_conn(
     Ok(())
 }
 
-/// Wires the Library Export action (decisions.id=421/826): fires the
-/// finalized -> potentially-stale transition and stamps `exported_at`.
-/// Rejects any other starting status -- this is a defined single-arrow
-/// transition, not an idempotent no-op like delete/cancel_focus_run.
-pub async fn export_output(
+/// Stamps a saved export (decisions.id=421/826, items.id=1051): sets
+/// `exported_at`. A finalized document becomes potentially-stale; a draft and
+/// every other status stay as they are.
+pub async fn mark_exported(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
@@ -2821,42 +2847,26 @@ pub async fn export_output(
 ) -> Result<(), OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
     let timestamp = crate::providers::utils::now();
-
-    let status: Option<String> = sqlx::query("SELECT status FROM outputs WHERE id = ?")
-        .bind(output_id)
-        .fetch_optional(&mut conn)
-        .await?
-        .map(|r| r.try_get("status"))
-        .transpose()?;
-
-    match status.as_deref() {
-        None => {
-            return Err(OutputStoreError::Validation(format!(
-                "no such output: '{output_id}'"
-            )))
-        }
-        Some("finalized") => {}
-        Some(other) => {
-            return Err(OutputStoreError::Validation(format!(
-                "cannot export output in status '{other}': must be finalized"
-            )))
-        }
-    }
-
-    sqlx::query(
-        "UPDATE outputs SET status = 'potentially-stale', exported_at = ?, updated_at = ?
-         WHERE id = ?",
+    let done = sqlx::query(
+        "UPDATE outputs
+         SET status = CASE status WHEN 'finalized' THEN 'potentially-stale' ELSE status END,
+             exported_at = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(&timestamp)
     .bind(&timestamp)
     .bind(output_id)
     .execute(&mut conn)
     .await?;
-
+    if done.rows_affected() == 0 {
+        return Err(OutputStoreError::Validation(format!(
+            "no such output: '{output_id}'"
+        )));
+    }
     Ok(())
 }
 
-/// Reverse of export_output (decisions.id=421/826): fires the
+/// Reverse of mark_exported (decisions.id=421/826): fires the
 /// potentially-stale -> finalized transition on return/re-import and clears
 /// `exported_at`. Standalone primitive -- this codebase has no
 /// `import_external_draft` flow yet to wire it into (out of this item's
@@ -3671,14 +3681,14 @@ mod tests {
 
         // Third element deliberately omits suggestion_text/user_modified_text/
         // fact_key -- the fully-NULL-optionals shape must be accepted, not
-        // just the all-fields-populated case. save_for_persona relies on its
+        // just the all-fields-populated case. remember relies on its
         // #[serde(default)] (false) when omitted, same reasoning.
         let decisions_json = r#"[
             {"span_id": "span-1", "decision": "generalize", "category": "private_person",
              "suggestion_text": "[person]", "user_modified_text": null, "fact_key": null},
             {"span_id": "span-2", "decision": "release_original", "category": "private_email",
              "suggestion_text": null, "user_modified_text": "edited value",
-             "fact_key": "abc123", "save_for_persona": true},
+             "fact_key": "abc123", "remember": "this"},
             {"span_id": "span-3", "decision": "keep_private", "category": "secret",
              "suggestion_text": null, "user_modified_text": null}
         ]"#;
@@ -3714,15 +3724,11 @@ mod tests {
         );
 
         // items.id=406: save_preference now carries ElementDecision's own
-        // save_for_persona flag for element_consent rows (previously always
+        // remember flag for element_consent rows (previously always
         // NULL) -- span-2 opted in, span-3 didn't specify (defaults false).
         let save_preference_2: Option<i64> = rows[1].try_get("save_preference").unwrap();
         let fact_key_2: Option<String> = rows[1].try_get("fact_key").unwrap();
-        assert_eq!(
-            save_preference_2,
-            Some(1),
-            "span-2 set save_for_persona: true"
-        );
+        assert_eq!(save_preference_2, Some(1), "span-2 set remember: this");
         assert_eq!(fact_key_2.as_deref(), Some("abc123"));
 
         let abstraction_tier: Option<i64> = rows[2].try_get("abstraction_tier").unwrap();
@@ -3733,7 +3739,7 @@ mod tests {
         assert_eq!(
             save_preference,
             Some(0),
-            "span-3 omitted save_for_persona -- defaults false, not NULL"
+            "span-3 omitted remember -- defaults false, not NULL"
         );
         assert!(
             suggestion_text_3.is_none() && user_modified_text_3.is_none(),
@@ -4249,6 +4255,28 @@ mod tests {
         } else {
             std::env::remove_var("QR_DATA_ROOT");
         }
+    }
+
+    /// items.id=1080: the reply's times are numbers under their own keys; an
+    /// unknown one writes no key.
+    #[test]
+    fn a_streamed_replys_times_are_written_as_numbers() {
+        let meta = OutputCreationMetadata {
+            timing: Some(crate::conductor::types::ReplyTiming {
+                first_words_ms: Some(900),
+                model_first_words_ms: Some(700),
+                load_ms: Some(30),
+                output_tokens: Some(12),
+                generation_ms: None,
+            }),
+            ..OutputCreationMetadata::default()
+        };
+        let json: serde_json::Value = serde_json::from_str(&meta.to_json()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"first_words_ms": 900, "model_first_words_ms": 700,
+                               "load_ms": 30, "output_tokens": 12})
+        );
     }
 
     /// items.id=592: the creation facts are written once, into extra_metadata, with
@@ -4777,9 +4805,15 @@ mod tests {
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
         let focus_run_id = "run-fact-cascade-1";
 
-        test_seed_focus_run(user_id, persona_id, key_hex, focus_run_id, "quick-ask")
-            .await
-            .expect("seed focus_run must succeed");
+        test_seed_focus_run(
+            user_id,
+            persona_id,
+            key_hex,
+            focus_run_id,
+            "quiet-rabbit-chat",
+        )
+        .await
+        .expect("seed focus_run must succeed");
 
         // load_fact_mentions_for_run on an empty conversation: no mentions yet.
         let empty = load_fact_mentions_for_run(user_id, persona_id, key_hex, focus_run_id)
@@ -4871,10 +4905,10 @@ mod tests {
         let persona_id = "fact-scope-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quiet-rabbit-chat")
             .await
             .unwrap();
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-b", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-b", "quiet-rabbit-chat")
             .await
             .unwrap();
 
@@ -4929,7 +4963,7 @@ mod tests {
         std::env::set_var("QR_DATA_ROOT", tempdir.path());
         let (user_id, persona_id) = ("tie-user", "tie-persona");
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quiet-rabbit-chat")
             .await
             .unwrap();
         for decision in ["keep_private", "release_original"] {
@@ -4973,7 +5007,7 @@ mod tests {
 
     /// Test-only: flips an output's status directly (bypassing the
     /// lifecycle state machine, which is out of this item's scope) so
-    /// export_output/return_output_from_export have a row in the right
+    /// mark_exported/return_output_from_export have a row in the right
     /// starting state to act on.
     async fn set_status_for_test(
         user_id: &str,
@@ -5212,7 +5246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_output_transitions_finalized_to_potentially_stale_and_stamps_exported_at() {
+    async fn mark_exported_transitions_finalized_to_potentially_stale_and_stamps_exported_at() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
@@ -5241,7 +5275,7 @@ mod tests {
             .unwrap();
             set_status_for_test(user_id, persona_id, INGEST_KEY_HEX, "exp-doc", "finalized").await;
 
-            export_output(user_id, persona_id, INGEST_KEY_HEX, "exp-doc")
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "exp-doc")
                 .await
                 .expect("export must succeed from finalized");
 
@@ -5262,7 +5296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_output_rejects_a_non_finalized_status() {
+    async fn mark_exported_leaves_a_draft_a_draft() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
@@ -5291,8 +5325,17 @@ mod tests {
             .await
             .unwrap();
 
-            let result = export_output(user_id, persona_id, INGEST_KEY_HEX, "draft-doc").await;
-            assert!(matches!(result, Err(OutputStoreError::Validation(_))));
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "draft-doc")
+                .await
+                .unwrap();
+            let record = get_output(user_id, persona_id, INGEST_KEY_HEX, "draft-doc")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.status, "draft");
+            assert!(record.exported_at.is_some());
+            let missing = mark_exported(user_id, persona_id, INGEST_KEY_HEX, "gone").await;
+            assert!(matches!(missing, Err(OutputStoreError::Validation(_))));
         };
         verify.await;
 
@@ -5339,7 +5382,7 @@ mod tests {
                 "finalized",
             )
             .await;
-            export_output(user_id, persona_id, INGEST_KEY_HEX, "return-doc")
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "return-doc")
                 .await
                 .unwrap();
 

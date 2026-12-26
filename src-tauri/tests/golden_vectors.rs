@@ -10,8 +10,8 @@
 // apply_abstraction: all inputs stored in fixture -- driven directly.
 //
 // Gate4 (items.id=243): gate4.rs was a permanent stub, retired in favor of
-// output_scan.rs's scan_output() wired in as the real clipboard gate
-// (commands/library.rs's prepare_clipboard_copy). test_gate4 and its
+// output_scan.rs's scan_output() (copying is now the frontend's copy review,
+// items.id=498). test_gate4 and its
 // gate4.json fixture-driven parity check were removed along with it --
 // output_scan.rs has its own inline unit tests instead (not a Python-oracle
 // port, so no golden fixture applies). gate4.json itself is left in place,

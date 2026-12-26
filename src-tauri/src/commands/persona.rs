@@ -823,7 +823,7 @@ mod tests {
         )
         .await
         .expect("create_persona must succeed");
-        // create_persona seeds a "quick-ask" focus_settings row automatically
+        // create_persona seeds a "quiet-rabbit-chat" focus_settings row automatically
         // (persona_store::SEEDED_FOCUS_IDS) -- no separate create_focus_settings
         // call needed here.
 
@@ -835,7 +835,7 @@ mod tests {
         let info = get_focus_settings(
             PERSONA_ID.to_owned(),
             registry,
-            "quick-ask".to_owned(),
+            "quiet-rabbit-chat".to_owned(),
             pool,
         )
         .await
@@ -861,7 +861,7 @@ mod tests {
         )
         .await
         .expect("create_persona must succeed");
-        // create_persona seeds a "quick-ask" focus_settings row automatically
+        // create_persona seeds a "quiet-rabbit-chat" focus_settings row automatically
         // (persona_store::SEEDED_FOCUS_IDS) -- no separate create_focus_settings
         // call needed here.
         output_store::test_seed_focus_run(
@@ -869,7 +869,7 @@ mod tests {
             PERSONA_ID,
             &key_hex(&MASTER_KEY),
             "run-1",
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("test_seed_focus_run must succeed");
@@ -882,7 +882,7 @@ mod tests {
         let info = get_focus_settings(
             PERSONA_ID.to_owned(),
             registry,
-            "quick-ask".to_owned(),
+            "quiet-rabbit-chat".to_owned(),
             pool,
         )
         .await
@@ -908,7 +908,7 @@ mod tests {
         )
         .await
         .expect("create_persona must succeed");
-        // create_persona seeds a "quick-ask" focus_settings row automatically
+        // create_persona seeds a "quiet-rabbit-chat" focus_settings row automatically
         // (persona_store::SEEDED_FOCUS_IDS) -- no separate create_focus_settings
         // call needed here.
         output_store::test_seed_focus_run(
@@ -916,7 +916,7 @@ mod tests {
             PERSONA_ID,
             &key_hex(&MASTER_KEY),
             "run-1",
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("test_seed_focus_run must succeed");
@@ -935,12 +935,12 @@ mod tests {
             persona_store::SEEDED_FOCUS_IDS.len(),
             "create_persona seeds one focus_settings row per SEEDED_FOCUS_IDS entry"
         );
-        let quick_ask = focuses
+        let plain_chat = focuses
             .iter()
-            .find(|f| f.focus_id == "quick-ask")
-            .expect("quick-ask must be among the seeded Focuses");
+            .find(|f| f.focus_id == "quiet-rabbit-chat")
+            .expect("plain-chat must be among the seeded Focuses");
         assert!(
-            quick_ask.last_used.is_some(),
+            plain_chat.last_used.is_some(),
             "list_focuses' batched last_used map must surface the same real value \
              get_focus_settings' single-focus lookup does"
         );
@@ -960,7 +960,7 @@ mod tests {
         )
         .await
         .expect("create_persona must succeed");
-        // create_persona seeds a "quick-ask" focus_settings row automatically
+        // create_persona seeds a "quiet-rabbit-chat" focus_settings row automatically
         // (persona_store::SEEDED_FOCUS_IDS) -- no separate create_focus_settings
         // call needed here.
 
@@ -973,7 +973,7 @@ mod tests {
             registry,
             UpdateFocusSettingsRequest {
                 persona_id: PERSONA_ID.to_owned(),
-                focus_id: "quick-ask".to_owned(),
+                focus_id: "quiet-rabbit-chat".to_owned(),
                 context_flow: None,
                 library_visibility: None,
                 privacy_tier: None,

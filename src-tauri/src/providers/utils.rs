@@ -44,6 +44,19 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+static PROCESS_STARTED_AT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Note when this process started, in the clock and format of `now()`. main()
+/// calls it early, before anything can write a run (items.id=1080).
+pub fn record_process_start() {
+    let _ = PROCESS_STARTED_AT.set(now());
+}
+
+/// None until `record_process_start` ran (a test binary).
+pub fn process_started_at() -> Option<&'static str> {
+    PROCESS_STARTED_AT.get().map(String::as_str)
+}
+
 // ---------------------------------------------------------------------------
 // Data root
 // ---------------------------------------------------------------------------
@@ -188,9 +201,16 @@ pub fn db_path_tier3_cookies(
 /// carries the data key in plaintext (found by items.id=629's no-key-material
 /// test). Statement logging is the only thing lost on these connections.
 pub fn quiet_connect_options() -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
+    let options = SqliteConnectOptions::new()
         .log_statements(log::LevelFilter::Off)
-        .log_slow_statements(log::LevelFilter::Off, std::time::Duration::from_secs(1))
+        .log_slow_statements(log::LevelFilter::Off, std::time::Duration::from_secs(1));
+    // items.id=1083: on macOS a plain fsync does not put the data on the disk
+    // itself, so a power cut could damage a database. F_FULLFSYNC does.
+    #[cfg(target_os = "macos")]
+    let options = options
+        .pragma("fullfsync", "ON")
+        .pragma("checkpoint_fullfsync", "ON");
+    options
 }
 
 /// SqliteConnectOptions for UNENCRYPTED databases (shared.db only).

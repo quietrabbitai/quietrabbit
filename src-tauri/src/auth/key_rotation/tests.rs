@@ -370,6 +370,24 @@ impl Fixture {
 
     /// Resume the pending rotation the way an unlock with the NEW password
     /// would.
+    /// The pending rotation's new data key, as an unlock with the NEW password
+    /// finds it.
+    async fn pending_new_dek(&self) -> Zeroizing<[u8; 32]> {
+        let pending = user_store::get_pending_rotation(&self.pool, USER)
+            .await
+            .unwrap()
+            .expect("a rotation must be pending");
+        let pk = kdf::derive_password_key(
+            NEW_PASSWORD,
+            pending.salt.as_ref().unwrap(),
+            pending.kdf_memory_kib.unwrap(),
+            pending.kdf_iterations.unwrap(),
+            pending.kdf_parallelism.unwrap(),
+        )
+        .unwrap();
+        new_dek_from_staged_password(&pending, USER, &pk).unwrap()
+    }
+
     async fn resume_with_new_password(&self) -> Result<ResumeOutcome, RotationError> {
         let pending = user_store::get_pending_rotation(&self.pool, USER)
             .await
@@ -570,6 +588,72 @@ async fn restore_rotates_exactly_like_a_password_change() {
     .unwrap();
     assert_eq!(outcome.kind, RotationKind::Restore);
     assert_completed(&fx, &outcome.new_dek).await;
+}
+
+// -- the sharing identity (items.id=1038, decisions.id=1015) ----------------
+
+async fn identity_of(fx: &Fixture, dek: &[u8; 32]) -> [u8; 32] {
+    crate::auth::persona_identity::ensure_identity(&fx.pool, USER, &key_hex(dek))
+        .await
+        .unwrap()
+        .public_key()
+}
+
+async fn identity_survives(fx: &Fixture, before: [u8; 32], new_dek: &[u8; 32]) {
+    assert_eq!(identity_of(fx, new_dek).await, before);
+}
+
+#[tokio::test]
+async fn the_sharing_identity_survives_a_password_change() {
+    let fx = Fixture::new().await;
+    let before = identity_of(&fx, &fx.dek).await;
+    let outcome = fx.rotate(Fixture::change_password()).await.unwrap();
+    epoch_guard::set_resident(USER, 2);
+    identity_survives(&fx, before, &outcome.new_dek).await;
+}
+
+#[tokio::test]
+async fn the_sharing_identity_survives_a_new_recovery_phrase() {
+    let fx = Fixture::new().await;
+    let before = identity_of(&fx, &fx.dek).await;
+    let outcome = fx
+        .rotate(RotationRequest::NewPhrase {
+            password: Zeroizing::new(PASSWORD.to_vec()),
+            recovery_entropy: data_key::generate_recovery_entropy().unwrap(),
+        })
+        .await
+        .unwrap();
+    epoch_guard::set_resident(USER, 2);
+    identity_survives(&fx, before, &outcome.new_dek).await;
+}
+
+#[tokio::test]
+async fn the_sharing_identity_survives_a_restore_by_phrase() {
+    let fx = Fixture::new().await;
+    let before = identity_of(&fx, &fx.dek).await;
+    let state = fx.wrapper().await;
+    let (secret, _) = data_key::derive_recovery_keypair(&fx.recovery_entropy, USER);
+    let recovered = data_key::unseal_dek_with_recovery_key(
+        &secret,
+        &state.wrapper.recovery_seal,
+        USER,
+        1,
+        state.wrapper.format_version,
+    )
+    .unwrap();
+    let outcome = run_rotation(
+        &fx.env(),
+        &recovered,
+        1,
+        RotationRequest::Restore {
+            new_password: Zeroizing::new(NEW_PASSWORD.to_vec()),
+            recovery_public_key: fx.recovery_public_key(),
+        },
+    )
+    .await
+    .unwrap();
+    epoch_guard::set_resident(USER, 2);
+    identity_survives(&fx, before, &outcome.new_dek).await;
 }
 
 #[tokio::test]
@@ -3551,12 +3635,74 @@ async fn a_restore_no_longer_needs_the_keys_database_to_open() {
     damage_page(&path, 1);
     let damaged = std::fs::read(&path).unwrap();
     fx.forget("integration_keys.db");
+    // items.id=1083: nothing of the folder settings can be read, so a received
+    // view copy is set aside.
+    let view = "persona_view_shares/share-1/view_cache.db";
+    fx.forget(view);
 
     let request = fx.restore_request();
     let outcome = fx.rotate(request).await.expect("the restore completes");
 
-    fx.assert_set_aside("integration_keys.db", &damaged);
+    assert!(!fx.user_dir.join(view).exists());
+    // items.id=1083: a new file takes its place at once, under the new key.
+    let aside = fx.user_dir.join("integration_keys.db.damaged-e1");
+    assert_eq!(std::fs::read(aside).unwrap(), damaged, "kept unchanged");
+    let key = fx.db_key("integration_keys.db", &outcome.new_dek, 2);
+    open_keyed(&path, &key).await.close().await.unwrap();
     fx.assert_all_under(&outcome.new_dek, 2).await;
+}
+
+/// items.id=1083: the rows of the damaged keys database that can still be read
+/// are carried under the new key, and a resume after that keeps them.
+#[tokio::test]
+async fn a_restore_salvages_the_keys_database_once() {
+    let mut fx = Fixture::new().await;
+    let path = fx.user_dir.join("integration_keys.db");
+    let old = fx.db_key("integration_keys.db", &fx.dek, 1);
+    let mut conn = open_keyed(&path, &old).await;
+    for sql in [
+        "INSERT INTO persona_registry (persona_id, display_name, persona_type, created_at) \
+         VALUES ('pe', 'Kept', 'standard', 'now')",
+        "CREATE TABLE qr_checked (v INTEGER)",
+        "INSERT INTO qr_checked (v) VALUES (1)",
+    ] {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    let page: i64 =
+        sqlx::query_scalar("SELECT rootpage FROM sqlite_master WHERE name = 'qr_checked'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    conn.close().await.unwrap();
+    damage_page(&path, page as usize);
+    fx.forget("integration_keys.db");
+
+    let request = fx.restore_request();
+    let crashed = fx
+        .rotate_with_fault(FaultPoint::AfterPromote, request)
+        .await;
+    assert!(matches!(crashed, Err(RotationError::SimulatedCrash)));
+    // As if the run had stopped just after the replacement.
+    let new_dek = fx.pending_new_dek().await;
+    let new = fx.db_key("integration_keys.db", &new_dek, 2);
+    crate::auth::keys_salvage::replace(&path, &old, &new, 1)
+        .await
+        .unwrap();
+
+    fx.resume_with_new_password()
+        .await
+        .expect("resume finishes");
+    let mut conn = open_keyed(&path, &new).await;
+    let kept: String = sqlx::query_scalar("SELECT display_name FROM persona_registry")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(kept, "Kept");
+    assert!(!fx
+        .user_dir
+        .join("integration_keys.db.damaged-e1-2")
+        .exists());
 }
 
 #[tokio::test]
@@ -3660,7 +3806,7 @@ fn the_cleanup_and_set_aside_steps_go_through_the_retry() {
     let engine = include_str!("../key_rotation.rs");
     for needle in [
         "retry_io(run.env, || io::remove_if_exists(tmp)).await?;",
-        "retry_io(run.env, || io::set_aside(&abs, run.from_epoch)).await?;",
+        "retry_io(run.env, || io::set_aside(&abs, run.from_epoch)).await?",
     ] {
         assert!(
             engine.contains(needle),

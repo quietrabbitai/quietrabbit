@@ -9,7 +9,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands } from './bindings'
 import { DamagedDataNotice } from './auth/DamagedData'
+import { phraseReminder, type PhraseState } from './auth/firstRun'
 import { LoginForm } from './auth/LoginForm'
+import { PhraseGate } from './auth/PhraseGate'
 import { RotationErrorText } from './auth/RotationErrorText'
 import { RotationProgress } from './auth/RotationProgress'
 import { SessionLockText } from './auth/SessionLockText'
@@ -23,9 +25,11 @@ import {
   parseSessionLocked,
   recheckAfterListen,
   SESSION_LOCKED_EVENT,
+  shownLockReason,
   type BootEvent,
   type BootState,
 } from './auth/sessionLock'
+import { allowsEditMenu } from './lib/contextMenu'
 import { NavShell } from './navShell/NavShell'
 import { setCurrentUserId } from './navShell/navShellConfig'
 
@@ -40,6 +44,13 @@ function App() {
   const dispatchBoot = useCallback((event: BootEvent) => {
     setBootState((state) => nextBootState(state, event))
   }, [])
+  // items.id=637: what the gate found. Every way into the app sets it afresh.
+  const [phrase, setPhrase] = useState<PhraseState>('unknown')
+  const phraseRef = useRef<PhraseState>(phrase)
+  useEffect(() => {
+    phraseRef.current = phrase
+  }, [phrase])
+
   const [sessionCheckError, setSessionCheckError] = useState<string | null>(
     null,
   )
@@ -89,7 +100,8 @@ function App() {
   const applyLock = useCallback(
     (reason: string) => {
       setCurrentUserId(null)
-      setSignOutNotice((current) => noticeAfterLock(current, reason))
+      const shown = shownLockReason(reason, bootStateRef.current, phraseRef.current)
+      setSignOutNotice((current) => noticeAfterLock(current, shown))
       if (reason !== 'logged_out') {
         setSessionCheckError(null)
       }
@@ -165,7 +177,8 @@ function App() {
   // (main.rs) -- pinging more often than the backend checks would just be
   // wasted round-trips.
   useEffect(() => {
-    if (bootState !== 'loggedIn') {
+    // The phrase screens count as use too: an idle lock there drops the words.
+    if (bootState !== 'loggedIn' && bootState !== 'phraseGate') {
       return
     }
 
@@ -203,7 +216,8 @@ function App() {
       return
     }
     const handleContextMenu = (event: MouseEvent) => {
-      event.preventDefault()
+      // items.id=1088: typing boxes keep their edit menu, so Paste works there.
+      if (!allowsEditMenu(event.target)) event.preventDefault()
     }
     window.addEventListener('contextmenu', handleContextMenu)
     return () => window.removeEventListener('contextmenu', handleContextMenu)
@@ -238,8 +252,23 @@ function App() {
         />
       </>
     )
+  } else if (bootState === 'phraseGate') {
+    screen = (
+      <PhraseGate
+        onSettled={(found) => {
+          setPhrase(found)
+          dispatchBoot({ type: 'phrase-settled' })
+        }}
+        onSignOut={(notice) => void signOut(notice)}
+      />
+    )
   } else {
-    screen = <NavShell onSignOut={(notice) => void signOut(notice)} />
+    screen = (
+      <NavShell
+        onSignOut={(notice) => void signOut(notice)}
+        phraseReminder={phraseReminder(phrase)}
+      />
+    )
   }
 
   return (

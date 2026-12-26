@@ -24,6 +24,9 @@
 //   a span raised by source (gate3::SourceSpan), with the field's abstraction at that tier
 //   as its suggestion when it differs from the raw value (a summarize label). The review
 //   merges the spans before its partition, so a remembered answer applies.
+// - OVERLAPS (items.id=1089): every value is found in the original prompt before
+//   anything is removed. A group with a removed value goes whole, and a partial
+//   overlap is one joined span.
 // - EVERY OCCURRENCE in the final prompt is covered, the user's own typed text included:
 //   leaving one in place would send the value anyway.
 // - LIMITS (stated plainly): a text match misses a paraphrase ("the Leeds area" is caught,
@@ -73,7 +76,9 @@ use crate::conductor::privacy::abstraction::{apply_abstraction, AbstractionLevel
 use crate::conductor::privacy::allowed_answers::AllowedAnswers;
 use crate::conductor::privacy::canonical_text;
 use crate::conductor::privacy::gate2::scan_matches;
-use crate::conductor::privacy::gate3::{SourceSpan, CARRIED_FIELD_CATEGORY, DEVICE_FIELD_CATEGORY};
+use crate::conductor::privacy::gate3::{
+    joined_key, SourceMember, SourceSpan, CARRIED_FIELD_CATEGORY, DEVICE_FIELD_CATEGORY,
+};
 use crate::conductor::privacy::privacy_filter::PfEntityDecoded;
 use crate::conductor::privacy::types::{AbstractionPolicy, PersonalTrack as GateTrack};
 
@@ -180,6 +185,38 @@ pub fn classify(
         }
     }
     hits
+}
+
+/// items.id=1089: the Persona's saved city, job title, employer and industry, for
+/// the copy review. Every occurrence is asked, with every answer: nothing is removed
+/// without one. An unreadable catalogue is an Err, so the copy is refused.
+pub fn saved_detail_hits(
+    facts: &[crate::conductor::types::EntityFact],
+) -> Result<CarryHits, String> {
+    let catalogue = crate::conductor::personal_fact_fields::registry()?;
+    let mut hits = CarryHits::default();
+    for fact in facts.iter().filter(|f| f.entity_id.is_none()) {
+        let Some(def) = catalogue.field(&fact.field_name) else {
+            continue;
+        };
+        let stored = fact.field_value.trim().to_owned();
+        let cleaned = crate::conductor::personal_fact_bridge::clean_braces(&stored);
+        let mut values = vec![stored];
+        if values[0] != cleaned {
+            values.push(cleaned);
+        }
+        for value in values {
+            hits.ask.push(CarryHit {
+                field_name: fact.field_name.clone(),
+                value,
+                suggestion: Some(format!("[{}]", def.label.to_lowercase())),
+                category: CARRIED_FIELD_CATEGORY,
+                allowed: AllowedAnswers::ALL,
+                fact_key: Some(format!("entity_facts:{}", fact.id)),
+            });
+        }
+    }
+    Ok(hits)
 }
 
 /// items.id=924 (D7): the bridged fields whose policy is ask, released raw to this step
@@ -319,50 +356,134 @@ pub fn occurrences(hay: &str, needle: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// Every occurrence of every hit's value in `prompt`, longest value first, an
-/// occurrence that overlaps one already taken dropped (overlapping spans could not be
-/// applied). Ordered by start.
-fn ranges_for(prompt: &str, hits: &[CarryHit]) -> Vec<(usize, usize, usize)> {
-    let mut order: Vec<usize> = (0..hits.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(hits[i].value.chars().count()));
-    let mut taken: Vec<(usize, usize, usize)> = Vec::new();
-    for i in order {
-        for (s, e) in occurrences(prompt, &hits[i].value) {
-            if taken.iter().all(|&(ts, te, _)| e <= ts || te <= s) {
-                taken.push((s, e, i));
-            }
-        }
-    }
-    taken.sort_by_key(|&(s, e, _)| (s, e));
-    taken
+/// Ranges that overlap, taken together. `members` are indexes into the input.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cluster {
+    pub start: usize,
+    pub end: usize,
+    pub members: Vec<usize>,
 }
 
-/// `prompt` with every occurrence of each value in `remove` replaced by "[removed]".
-pub fn remove_values(prompt: &str, remove: &[CarryHit]) -> String {
-    let mut out = prompt.to_owned();
-    for (s, e, _) in ranges_for(prompt, remove).into_iter().rev() {
-        out.replace_range(s..e, REMOVED_PLACEHOLDER);
+/// items.id=1089: `ranges` grouped by overlap (chains included), ordered by start.
+/// Ranges that only touch are separate.
+pub fn clusters(ranges: &[(usize, usize)]) -> Vec<Cluster> {
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_by_key(|&i| ranges[i]);
+    let mut out: Vec<Cluster> = Vec::new();
+    for i in order {
+        let (start, end) = ranges[i];
+        match out.last_mut() {
+            Some(c) if start < c.end => {
+                c.end = c.end.max(end);
+                c.members.push(i);
+            }
+            _ => out.push(Cluster {
+                start,
+                end,
+                members: vec![i],
+            }),
+        }
     }
     out
 }
 
-/// The spans raised by source for `ask`, with offsets into `prompt`.
-pub fn source_spans(prompt: &str, ask: &[CarryHit]) -> Vec<SourceSpan> {
-    ranges_for(prompt, ask)
-        .into_iter()
-        .map(|(s, e, i)| SourceSpan {
+/// The prompt with every kept-back value replaced by "[removed]", and the spans
+/// raised for the ask values, with offsets into it.
+///
+/// items.id=1089: every value is found in the ORIGINAL prompt before anything is
+/// removed, and overlapping occurrences are taken together, so no part of any value
+/// stays behind. A group holding a kept-back value is removed whole. A value that
+/// covers its group keeps its identity; a partial overlap is one joined span with
+/// no suggestion and nothing to remember.
+pub fn apply(prompt: &str, hits: &CarryHits) -> (String, Vec<SourceSpan>) {
+    // (hit, removed)
+    let mut found: Vec<(&CarryHit, bool)> = Vec::new();
+    let mut ranges = Vec::new();
+    for (list, removed) in [(&hits.remove, true), (&hits.ask, false)] {
+        for hit in list {
+            for range in occurrences(prompt, &hit.value) {
+                found.push((hit, removed));
+                ranges.push(range);
+            }
+        }
+    }
+    let mut out = String::with_capacity(prompt.len());
+    let mut spans = Vec::new();
+    let mut copied = 0;
+    for c in clusters(&ranges) {
+        out.push_str(&prompt[copied..c.start]);
+        copied = c.end;
+        if c.members.iter().any(|&i| found[i].1) {
+            out.push_str(REMOVED_PLACEHOLDER);
+            continue;
+        }
+        let text = &prompt[c.start..c.end];
+        // Longest value first, then the order the hits were given.
+        let mut members = c.members.clone();
+        members.sort_by_key(|&i| (std::cmp::Reverse(found[i].0.value.chars().count()), i));
+        let first = found[members[0]].0;
+        let covering = members
+            .iter()
+            .find(|&&i| ranges[i] == (c.start, c.end))
+            .map(|&i| found[i].0);
+        let device = members
+            .iter()
+            .map(|&i| found[i].0)
+            .find(|h| h.category == DEVICE_FIELD_CATEGORY);
+        let identity = covering.unwrap_or_else(|| device.unwrap_or(first));
+        let allowed = members
+            .iter()
+            .fold(AllowedAnswers::ALL, |a, &i| a.meet(found[i].0.allowed));
+        let start = out.len();
+        out.push_str(text);
+        spans.push(SourceSpan {
             entity: PfEntityDecoded {
-                start_byte: s,
-                end_byte: e,
+                start_byte: start,
+                end_byte: out.len(),
                 score: 1.0,
-                label: ask[i].category.to_owned(),
-                span_text: prompt[s..e].to_owned(),
+                label: identity.category.to_owned(),
+                span_text: text.to_owned(),
             },
-            suggestion: ask[i].suggestion.clone(),
-            allowed: ask[i].allowed,
-            fact_key: ask[i].fact_key.clone(),
-        })
-        .collect()
+            suggestion: covering.and_then(|h| h.suggestion.clone()),
+            allowed,
+            fact_key: match covering {
+                Some(h) => h.fact_key.clone(),
+                None => Some(joined_key(text)),
+            },
+            members: if members.len() == 1 {
+                Vec::new()
+            } else {
+                members
+                    .iter()
+                    .map(|&i| SourceMember {
+                        label: found[i].0.category.to_owned(),
+                        text: prompt[ranges[i].0..ranges[i].1].to_owned(),
+                        fact_key: found[i].0.fact_key.clone(),
+                    })
+                    .collect()
+            },
+        });
+    }
+    out.push_str(&prompt[copied..]);
+    (out, spans)
+}
+
+#[cfg(test)]
+pub fn remove_values(prompt: &str, remove: &[CarryHit]) -> String {
+    let hits = CarryHits {
+        ask: vec![],
+        remove: remove.to_vec(),
+    };
+    apply(prompt, &hits).0
+}
+
+#[cfg(test)]
+pub fn source_spans(prompt: &str, ask: &[CarryHit]) -> Vec<SourceSpan> {
+    let hits = CarryHits {
+        ask: ask.to_vec(),
+        remove: vec![],
+    };
+    apply(prompt, &hits).1
 }
 
 #[cfg(test)]
@@ -550,7 +671,7 @@ mod tests {
         assert!(occurrences("Leed", "Leeds").is_empty());
     }
 
-    /// Overlaps are resolved longest value first, so the spans always apply.
+    /// A value inside another is covered by one span, so the spans always apply.
     #[test]
     fn overlapping_values_keep_the_longest_and_removal_replaces_every_occurrence() {
         let hit = |n: &str, v: &str| CarryHit {
@@ -571,6 +692,73 @@ mod tests {
             .all(|s| s.entity.label == CARRIED_FIELD_CATEGORY));
         assert_eq!(remove_values(p, &ask), "At [removed] in [removed].");
         assert_eq!(remove_values(p, &[]), p);
+    }
+
+    fn ask_hit(n: &str, v: &str) -> CarryHit {
+        CarryHit {
+            field_name: n.to_owned(),
+            value: v.to_owned(),
+            suggestion: Some("[label]".to_owned()),
+            category: CARRIED_FIELD_CATEGORY,
+            allowed: AllowedAnswers::ALL,
+            fact_key: None,
+        }
+    }
+
+    // items.id=1089 (L-20): no part of an overlapping value stays behind.
+    #[test]
+    fn a_partial_overlap_is_one_span_covering_both_values() {
+        let p = "I work at Kingston upon Hull Marine Ltd.";
+        let hits = CarryHits {
+            ask: vec![
+                ask_hit("location_city", "Kingston upon Hull"),
+                ask_hit("employer", "Hull Marine Ltd"),
+            ],
+            remove: vec![],
+        };
+        let (out, spans) = apply(p, &hits);
+        assert_eq!(out, p);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].entity.span_text, "Kingston upon Hull Marine Ltd");
+        assert_eq!(spans[0].suggestion, None);
+        assert_eq!(spans[0].members.len(), 2);
+        assert!(spans[0]
+            .fact_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("joined:")));
+    }
+
+    #[test]
+    fn a_value_overlapping_a_removed_one_is_removed_with_it() {
+        let p = "I work at Kingston upon Hull Marine Ltd, near Kingston upon Hull.";
+        let hits = CarryHits {
+            ask: vec![ask_hit("location_city", "Kingston upon Hull")],
+            remove: vec![ask_hit("employer", "Hull Marine Ltd")],
+        };
+        let (out, spans) = apply(p, &hits);
+        assert_eq!(out, "I work at [removed], near Kingston upon Hull.");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            &out[spans[0].entity.start_byte..spans[0].entity.end_byte],
+            "Kingston upon Hull"
+        );
+    }
+
+    #[test]
+    fn a_value_that_covers_the_others_keeps_its_own_identity() {
+        let hits = CarryHits {
+            ask: vec![
+                ask_hit("location_city", "Leeds"),
+                ask_hit("employer", "Leeds Bank"),
+            ],
+            remove: vec![],
+        };
+        let (_, spans) = apply("At Leeds Bank.", &hits);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].entity.span_text, "Leeds Bank");
+        assert_eq!(spans[0].suggestion.as_deref(), Some("[label]"));
+        assert_eq!(spans[0].fact_key, None);
+        assert_eq!(spans[0].members.len(), 2);
     }
 
     /// Debug never prints a value.
@@ -915,5 +1103,59 @@ mod tests {
             None,
         );
         assert_eq!(classify_devices("S/N PF2ABC3D", &short).ask.len(), 1);
+    }
+
+    #[test]
+    fn a_copy_asks_about_saved_city_job_employer_and_industry_and_nothing_else() {
+        let fact = |id: &str, entity: Option<&str>, name: &str, value: &str| {
+            crate::conductor::types::EntityFact {
+                id: id.to_owned(),
+                entity_id: entity.map(str::to_owned),
+                field_name: name.to_owned(),
+                field_value: value.to_owned(),
+                sensitivity: "personal".to_owned(),
+                sensitivity_severity: 2,
+                source_persona_id: "p".to_owned(),
+                cross_persona_export: false,
+                origin_persona_id: None,
+                restricted: None,
+            }
+        };
+        let facts = [
+            fact("1", None, "location_city", "Leeds"),
+            fact("2", None, "job_title", "Ferry pilot"),
+            fact("3", None, "employer", "Acme {North}"),
+            fact("4", None, "industry", "Shipping"),
+            fact("5", None, "favourite_tea", "Assam"),
+            fact("6", Some("router"), "location_city", "Hallway"),
+            fact("7", None, "location_city", "Ely"),
+        ];
+        let hits = saved_detail_hits(&facts).expect("catalogue");
+        assert!(
+            hits.remove.is_empty(),
+            "nothing is removed without an answer"
+        );
+        let text = "A ferry pilot in shipping at Acme (North), Leeds. Assam, Hallway, Ely.";
+        let (kept, spans) = apply(text, &hits);
+        assert_eq!(kept, text);
+        let got: Vec<(&str, Option<&str>, Option<&str>)> = spans
+            .iter()
+            .map(|s| {
+                (
+                    s.entity.span_text.as_str(),
+                    s.suggestion.as_deref(),
+                    s.fact_key.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("ferry pilot", Some("[job title]"), Some("entity_facts:2")),
+                ("shipping", Some("[industry]"), Some("entity_facts:4")),
+                ("Acme (North)", Some("[employer]"), Some("entity_facts:3")),
+                ("Leeds", Some("[city]"), Some("entity_facts:1")),
+            ]
+        );
     }
 }

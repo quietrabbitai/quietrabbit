@@ -202,6 +202,9 @@ pub struct Done {
     pub outcome: Outcome,
     /// (pass variable, id) when the row published one. Never set for a refusal.
     pub published: Option<(String, String)>,
+    /// items.id=908: the brief just stored, for a quick run to draft from in the
+    /// same pass.
+    pub stored_brief: Option<String>,
     /// items.id=906: brief_show's text, which the lifecycle records as the pass's reply.
     pub reply: Option<String>,
 }
@@ -323,6 +326,7 @@ pub(crate) fn refused() -> Done {
     Done {
         outcome: Outcome::RefusedOneTime,
         published: None,
+        stored_brief: None,
         reply: None,
     }
 }
@@ -331,6 +335,7 @@ fn refused_no_consent() -> Done {
     Done {
         outcome: Outcome::RefusedNoConsent,
         published: None,
+        stored_brief: None,
         reply: None,
     }
 }
@@ -339,6 +344,7 @@ pub(crate) fn done(outcome: Outcome) -> Done {
     Done {
         outcome,
         published: None,
+        stored_brief: None,
         reply: None,
     }
 }
@@ -428,7 +434,10 @@ async fn run_inner(
                 PutOutcome::Unchanged { .. } => Outcome::AlreadyApplied,
             };
             log_artifact_write(kind, outcome, &pass_artifact_store::fingerprint(&text));
-            Ok(published(outcome, state, BRIEF_STORED))
+            Ok(Done {
+                stored_brief: Some(text),
+                ..published(outcome, state, BRIEF_STORED)
+            })
         }
 
         // items.id=906: what the user is shown as stored is the stored text itself,
@@ -831,6 +840,7 @@ fn published(outcome: Outcome, var: &str, word: &str) -> Done {
     Done {
         outcome,
         published: Some((var.to_owned(), word.to_owned())),
+        stored_brief: None,
         reply: None,
     }
 }

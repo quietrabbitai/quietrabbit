@@ -1,0 +1,47 @@
+# app/core_artifacts/focuses/quiet-rabbit-chat.focus
+# Quiet Rabbit Chat — plain chat, one local step (items.id=1079).
+# No personal fields and no {persona_context}: plain chat reads no facts until
+# items.id=1081.
+
+id: quiet-rabbit-chat
+display_name: Quiet Rabbit Chat
+description: >
+  Chat with the AI on this computer.
+version: "1.0"
+max_routing_tier: 1
+output_types:
+  - chat
+suggest_in_focuses:
+  - writing-assistant
+  - job-match
+  - research-and-buy
+
+brief:
+  intent: >
+    Produce a useful first draft from a short user request.
+  # items.id=674: each constraint is in the words of the step prompt that carries
+  # it (tests/focus_files.rs checks this). The brief stays inert at runtime.
+  # items.id=1078: the words are in the core instruction piece
+  # (src-tauri/block_data/instruction_pieces.json), picked in by code.
+  constraints:
+    - keep to what was asked
+    - Write anything the user wants written here in full
+
+steps:
+  draft:
+    display_name: Replying...
+    task_type: creative_writing
+    routing_tier: 1
+    step_type: generate
+    output_var: draft_output
+    prompt_template: >
+      {instruction_pieces}
+
+      Continue this conversation as the assistant. Reply to the last User message.
+
+
+      {user_input}
+    field_requirements: []
+    options_override:
+      temperature: 0.4
+      num_predict: 512

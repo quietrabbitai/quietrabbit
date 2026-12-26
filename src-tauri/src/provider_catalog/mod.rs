@@ -97,13 +97,13 @@ pub mod codes {
     pub const SKIP_CONTEXT_OLDER: &str = "catalog.skip.context_older_than_current";
     pub const SKIP_CAPABILITY_OLDER: &str = "catalog.skip.capability_older_than_current";
 
-    /// Why a provider will ask for consent again after this catalog. The
-    /// consent attributes hash covers the set of non-retired models and each
-    /// one's cost class, so retiring a model re-asks consent as well
-    /// (disclosure.rs, as built).
+    /// What a catalog changes that consent is about (items.id=731). Which
+    /// models then wait for a new agreement is in
+    /// `ConsentEffect::asks_models`.
     pub const CONSENT_MODEL_ADDED: &str = "catalog.consent.model_added";
     pub const CONSENT_MODEL_RETIRED: &str = "catalog.consent.model_retired";
     pub const CONSENT_COST_CLASS_CHANGED: &str = "catalog.consent.cost_class_changed";
+    pub const CONSENT_PRICE_INCREASED: &str = "catalog.consent.price_increased";
 
     pub const STATE_UP_TO_DATE: &str = "catalog.state.up_to_date";
     pub const STATE_UPDATE_AVAILABLE: &str = "catalog.state.update_available";
@@ -145,6 +145,7 @@ pub mod codes {
         CONSENT_MODEL_ADDED,
         CONSENT_MODEL_RETIRED,
         CONSENT_COST_CLASS_CHANGED,
+        CONSENT_PRICE_INCREASED,
         STATE_UP_TO_DATE,
         STATE_UPDATE_AVAILABLE,
         ERROR_NO_TRUSTED_KEY,

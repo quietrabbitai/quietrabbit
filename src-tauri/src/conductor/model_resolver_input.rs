@@ -68,7 +68,8 @@ use crate::persistence::provider_store::{self, ModelStatus, ProviderModel};
 use crate::persistence::user_provider_preference_store::list_preferences_for_user;
 use crate::providers::curated_models::is_curated_local_model_tag;
 use crate::providers::plan_inclusion::{account_plan_keys, plan_includes};
-use crate::spend::disclosure::attributes_hash;
+use crate::spend::consent_check;
+use crate::spend::consent_terms::{CatalogRows, Verdict};
 use crate::spend::estimate::worst_case;
 use crate::spend::price::{resolve_price, PriceQuote};
 
@@ -278,21 +279,12 @@ async fn gather_hosted(input: &GatherInput<'_>, out: &mut Gathered) {
                 Ok(Some(_))
             )
         };
-        let consented = match spend.as_mut() {
-            None => false,
-            Some(conn) => {
-                let current = attributes_hash(&provider, &models, &pricing_texts);
-                match spend_store::consent_standing_conn(conn, &provider.id).await {
-                    Ok(s) => s.current.is_some_and(|c| c.attributes_hash == current),
-                    Err(e) => {
-                        log::warn!("model resolver: consent unreadable: {e}");
-                        false
-                    }
-                }
-            }
+        let rows = CatalogRows {
+            provider: &provider,
+            models: &models,
+            pricing_texts: &pricing_texts,
         };
-
-        for model in models {
+        for model in &models {
             // The price: the user's override first, else the curated row.
             let row_text = pricing_texts
                 .iter()
@@ -307,6 +299,17 @@ async fn gather_hosted(input: &GatherInput<'_>, out: &mut Gathered) {
                 None => None,
             };
             let quote = resolve_price(override_text.as_deref(), row_text.as_deref());
+            // items.id=731: consent is judged per model, as the gate judges it.
+            let consented = match spend.as_mut() {
+                None => false,
+                Some(conn) => match consent_check::judge(conn, rows, model).await {
+                    Ok((verdict, _)) => verdict == Verdict::Covered,
+                    Err(e) => {
+                        log::warn!("model resolver: consent unreadable: {e}");
+                        false
+                    }
+                },
+            };
 
             let readiness = if model.status == ModelStatus::Retired {
                 Readiness::Retired
@@ -321,7 +324,7 @@ async fn gather_hosted(input: &GatherInput<'_>, out: &mut Gathered) {
             };
             let out_tokens = input
                 .est_output_tokens
-                .or_else(|| row_output_limit(&model).and_then(|v| u32::try_from(v).ok()));
+                .or_else(|| row_output_limit(model).and_then(|v| u32::try_from(v).ok()));
             // A plan never lowers the estimate (see COST TIER above): only the tier word
             // differs between a plan-included and a metered model.
             let paid_tier = if plan_included {
@@ -355,7 +358,7 @@ async fn gather_hosted(input: &GatherInput<'_>, out: &mut Gathered) {
                 provider_is_anonymous: provider.is_anonymous,
             });
             out.hosted_models
-                .insert((provider.id.clone(), model.model_id.clone()), model);
+                .insert((provider.id.clone(), model.model_id.clone()), model.clone());
         }
     }
 }

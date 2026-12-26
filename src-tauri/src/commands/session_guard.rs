@@ -34,6 +34,17 @@ pub struct SessionExempt {
 
 pub const SESSION_EXEMPT: &[SessionExempt] = &[
     SessionExempt {
+        command: "auth::get_bootstrap_state",
+        reason: "the start screen chooses between Create account and Log in; answers only \
+                 whether an account exists",
+        signed_off: true,
+    },
+    SessionExempt {
+        command: "auth::create_account",
+        reason: "creates the first account and its session; refuses once an account exists",
+        signed_off: true,
+    },
+    SessionExempt {
         command: "auth::login",
         reason: "creates the session",
         signed_off: true,
@@ -150,7 +161,8 @@ mod tests {
         let ipc = std::fs::read_to_string(src_dir().join("ipc.rs")).unwrap();
         let start = ipc.find("collect_commands![").unwrap();
         let end = start + ipc[start..].find("])").unwrap();
-        let re = regex::Regex::new(r"commands::(\w+)::(\w+),").unwrap();
+        // A generic command is registered with its runtime (`name::<tauri::Wry>`).
+        let re = regex::Regex::new(r"commands::(\w+)::(\w+)(?:::<[\w:]+>)?,").unwrap();
         re.captures_iter(&ipc[start..end])
             .map(|c| (c[1].to_owned(), c[2].to_owned()))
             .collect()
@@ -176,6 +188,10 @@ mod tests {
             commands.len() > 150,
             "ipc.rs parse found only {}",
             commands.len()
+        );
+        assert!(
+            commands.contains(&("ingest".to_owned(), "store_ingested_document".to_owned())),
+            "a command registered with its runtime is scanned too"
         );
         let mut unchecked = Vec::new();
         let mut listed_and_checked = Vec::new();
@@ -214,9 +230,10 @@ mod tests {
 
     /// Every exempt entry is one Chat-PM signed off (items.id=638: the five
     /// on 2026-10-09, the eight from handoff 7 and release_primary_selection on
-    /// 2026-12-14). A new entry fails here until it is signed off and added.
+    /// 2026-12-14, get_bootstrap_state and create_account on 2026-12-24 for
+    /// items.id=637). A new entry fails here until it is signed off and added.
     #[test]
-    fn the_exempt_list_is_the_chat_pm_signed_off_fourteen() {
+    fn the_exempt_list_is_the_chat_pm_signed_off_sixteen() {
         let listed: Vec<(&str, bool)> = SESSION_EXEMPT
             .iter()
             .map(|e| (e.command, e.signed_off))
@@ -224,6 +241,8 @@ mod tests {
         assert_eq!(
             listed,
             [
+                ("auth::get_bootstrap_state", true),
+                ("auth::create_account", true),
                 ("auth::login", true),
                 ("auth::get_session", true),
                 ("system::get_health", true),
@@ -549,6 +568,8 @@ mod tests {
             ("commands/consent.rs", 1),
             ("commands/execution.rs", 3),
             ("commands/messages.rs", 2),
+            // items.id=908: the disclosure logger of a new draft version.
+            ("conductor/fact_check_apply.rs", 1),
             ("conductor/scheduled_sweep.rs", 1),
         ];
         let found: Vec<(String, usize)> = production_files()

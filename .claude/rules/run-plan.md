@@ -15,7 +15,8 @@ paths:
 Before a run that has model-block steps starts, the user can see what it could do and approve
 what goes beyond the resolver's local picks. Built: the plan, the approval stores and the two
 homes, enforcement at selection and at the spend gate, the park reason, five IPC commands, and
-(items.id=904) the chooser in the chat pane: see "The chooser screen" below. NOT built: the
+(items.id=904) the chooser in the chat pane: see "The chooser screen" below. It never exceeds the
+pane: .run-plan__body scrolls, the title, a refused approval and the buttons stay (items.id=1088). NOT built: the
 generic Focus screen (items.id=902), a revoke control, a view of an existing approval on open.
 - SCOPE. Only steps that carry a `requirement` (expanded from a model block, kind model_block).
   A Focus with none has NO plan: run_plan::has_planned_step is false and nothing is read or
@@ -175,7 +176,10 @@ generic Focus screen (items.id=902), a revoke control, a view of an existing app
   provider name and privacy chip come from get_plan_provider_facts(provider_ids) (commands/
   plan_provider_facts.rs: display name, privacy level, is_local; read only; at most 64 ids). Cost
   wording keeps the 2026-12-18 ruling (known behaviour 8). A dev build can fake all of it with
-  localStorage qr.devSimulateRunPlan = local | cloud | too_weak | one_time (devSimulatedRunPlan.ts).
+  localStorage qr.devSimulateRunPlan = local | cloud | too_weak | one_time | refused (every approval
+  fails; devSimulatedRunPlan.ts). The chosen card and typed limit belong to one plan (planCards.choiceFor,
+  items.id=952): sending, a refused approval and an identical re-read keep them; a plan that differs starts
+  from its own preselection and default limit.
   The plan read and the approval are React-free steps in runPlanFlow.ts (useRunPlan puts what
   they return into state): a call that rejects ends the step as `plan_unavailable`, so the
   chooser never stays loading or busy.

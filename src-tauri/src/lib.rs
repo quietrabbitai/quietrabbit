@@ -6,6 +6,7 @@ pub mod appimage_mount;
 pub mod auth;
 #[cfg(test)]
 mod bracket_text_tests;
+pub mod chat_search;
 pub mod chat_stream;
 pub mod cloud_chat_gpu_pane;
 pub mod commands;
@@ -13,6 +14,7 @@ pub mod conductor;
 pub mod core_limit;
 pub mod data_dir_mode;
 pub mod doc_parse;
+pub mod docx_export;
 pub mod exit_deadline;
 pub mod final_failure;
 pub mod group_sync;
@@ -23,6 +25,7 @@ pub mod moving_day;
 // Object on Windows (items.id=1045). Callers name it `ollama_ownership`.
 #[cfg(windows)]
 pub mod ollama_job;
+mod ollama_log;
 // macOS: whose socket holds the sidecar's port. Built for tests everywhere.
 #[cfg(any(target_os = "macos", test))]
 mod ollama_mac_ports;

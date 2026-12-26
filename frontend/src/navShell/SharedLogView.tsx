@@ -15,7 +15,7 @@
 // CHAT-BRAND REVIEW: all copy under navShell.shared.* is placeholder wording; the
 // layout follows the mockup of items.id=956.
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   commands,
@@ -25,6 +25,8 @@ import {
   type SharedLogWindow,
 } from '../bindings'
 import {
+  COPY_GROUP_ID,
+  EXPORT_GROUP_ID,
   clearedDate,
   dayCount,
   dayLabel,
@@ -76,15 +78,13 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
   const [groupReads] = useState(scopedReads)
   // Bumped after Clear history forgets what was read, so open groups load again.
   const [loadRound, setLoadRound] = useState(0)
-  // Minutes east of UTC, so a day is the user's own calendar day.
-  const offset = useMemo(() => -new Date().getTimezoneOffset(), [])
   const filterSig = `${windowSel}|${focusFilter ?? ''}|${providerFilter ?? ''}`
 
   useEffect(() => {
     let cancelled = false
     setError(null)
     commands
-      .getSharedLogSummary(personaId, windowSel, offset, focusFilter, providerFilter)
+      .getSharedLogSummary(personaId, windowSel, focusFilter, providerFilter)
       .then((result) => {
         if (cancelled) return
         if (result.status === 'ok') setSummary(result.data)
@@ -93,7 +93,7 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
     return () => {
       cancelled = true
     }
-  }, [personaId, windowSel, focusFilter, providerFilter, offset, reloadKey])
+  }, [personaId, windowSel, focusFilter, providerFilter, reloadKey])
 
   // A new filter or window changes what a group holds: drop what was loaded.
   useEffect(() => {
@@ -106,14 +106,14 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
   // once per scope; a new scope (the filter effect above clears `items`)
   // drops answers still in flight and reads the open groups again.
   useEffect(() => {
-    const scope = `${personaId}|${filterSig}|${offset}`
+    const scope = `${personaId}|${filterSig}`
     for (const key of openGroups) {
       const read = groupReads.claim(scope, key)
       if (read === null) continue
       const [day, focusId] = key.split('|')
       setItems((prev) => ({ ...prev, [key]: 'loading' }))
       commands
-        .getSharedLogGroupItems(personaId, day, focusId, offset, providerFilter)
+        .getSharedLogGroupItems(personaId, day, focusId, providerFilter)
         .then((result) => {
           if (read.stale) return
           setItems((prev) => ({
@@ -122,7 +122,7 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
           }))
         })
     }
-  }, [openGroups, groupReads, loadRound, personaId, filterSig, offset, providerFilter])
+  }, [openGroups, groupReads, loadRound, personaId, filterSig, providerFilter])
 
   // Gone: drop answers still in flight and forget what was read, so a remount
   // (React's development double run included) reads again.
@@ -377,9 +377,13 @@ export function SharedLogView({ personaId, personaName, personaColor }: SharedLo
                 <option value="">{t('navShell.shared.allFocuses')}</option>
                 {summary.focuses.map((f) => (
                   <option key={f.id} value={f.id}>
-                    {f.quick_chat
-                      ? t('navShell.shared.quickChat')
-                      : (f.name ?? t('navShell.shared.aFocus'))}
+                    {f.plain_chat
+                      ? t('navShell.shared.plainChat')
+                      : f.id === COPY_GROUP_ID
+                        ? t('navShell.shared.copiedText')
+                        : f.id === EXPORT_GROUP_ID
+                          ? t('navShell.shared.savedFiles')
+                          : (f.name ?? t('navShell.shared.aFocus'))}
                   </option>
                 ))}
               </select>

@@ -28,15 +28,13 @@
 //      request_options and the three privacy overrides are not governed, so
 //      the fingerprint covers them.
 //
-// CONSENT. The consent attributes hash (spend::disclosure::attributes_hash) is
-// computed for every touched provider before and after. A changed hash means
-// every user of that provider is asked to consent again; the outcome lists
-// those providers with a reason. A hash that changed for a reason the apply
-// cannot name (anything but a model added, a model leaving the live set, or a
-// cost-class change) fails the apply: the catalog format must never change a
-// disclosed privacy attribute. Retiring a model re-asks consent because the
-// hash covers the non-retired set; that is how disclosure.rs is built
-// (Chat-PM ruled to implement it as built) and the preview says so by code.
+// CONSENT (items.id=731). Consent is judged per model (spend::consent_terms),
+// and the preview says the same: for every touched provider the outcome lists
+// what changed (a model added or leaving the live set, a cost-class change, a
+// higher price) and the models whose use will wait for a new agreement. A
+// changed disclosed attribute of a provider or an existing model fails the
+// apply: the catalog format must never change one. A rollback removes the
+// models its apply added. The consent rule asks again for one that had a row.
 //
 // NO PROVIDER OR MODEL IS NAMED HERE.
 
@@ -56,7 +54,8 @@ use crate::provider_catalog::codes;
 use crate::provider_catalog::format::{
     CapabilityDoc, CatalogDoc, ModelUpdate, NewModel, PriceDoc, ProviderUpdate, StatusDoc,
 };
-use crate::spend::disclosure::{attributes_hash, cost_class_of, CostClass};
+use crate::spend::consent_terms::{provider_terms, CatalogRows, ModelTerms};
+use crate::spend::disclosure::{cost_class_of, CostClass};
 use crate::spend::money::parse_decimal_micros;
 use crate::spend::price::parse_pricing;
 
@@ -177,6 +176,10 @@ pub struct ConsentEffect {
     pub provider_id: String,
     /// `codes::CONSENT_*`, sorted, no duplicates.
     pub reasons: Vec<&'static str>,
+    /// The models whose use waits for a new agreement after this change
+    /// (items.id=731), sorted. A change can be listed in `reasons` and ask
+    /// nobody, such as a new model with terms already agreed.
+    pub asks_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -549,9 +552,11 @@ pub(crate) fn fingerprint_drift(
 // Consent snapshots
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, PartialEq)]
 pub(crate) struct ConsentSnapshot {
-    pub(crate) hash: String,
-    pub(crate) live: BTreeMap<String, CostClass>,
+    /// The provider's asking terms (spend::consent_terms).
+    provider: Value,
+    live: BTreeMap<String, (CostClass, ModelTerms)>,
 }
 
 pub(crate) async fn consent_snapshot(
@@ -567,51 +572,83 @@ pub(crate) async fn consent_snapshot(
     let models: Vec<ProviderModel> =
         provider_store::list_models_for_provider_conn(conn, provider_id).await?;
     let texts = provider_store::list_model_pricing_text_conn(conn, provider_id).await?;
-    let hash = attributes_hash(&provider, &models, &texts);
+    let rows = CatalogRows {
+        provider: &provider,
+        models: &models,
+        pricing_texts: &texts,
+    };
     let mut live = BTreeMap::new();
     for m in models.iter().filter(|m| m.status != ModelStatus::Retired) {
         let text = texts
             .iter()
             .find(|(id, _)| id == &m.model_id)
             .and_then(|(_, t)| t.as_deref());
-        live.insert(m.model_id.clone(), cost_class_of(text));
+        live.insert(
+            m.model_id.clone(),
+            (cost_class_of(text), rows.model_terms(m)),
+        );
     }
-    Ok(ConsentSnapshot { hash, live })
+    Ok(ConsentSnapshot {
+        provider: provider_terms(&provider),
+        live,
+    })
 }
 
+/// What a change means for users who agreed to the state `before`, judged model
+/// by model as consent_covers judges it.
 pub(crate) fn consent_effect(
     provider_id: &str,
     before: &ConsentSnapshot,
     after: &ConsentSnapshot,
 ) -> Result<Option<ConsentEffect>, Reject> {
-    if before.hash == after.hash {
-        return Ok(None);
-    }
+    // The format cannot express a change to a disclosed attribute of a provider
+    // or of a model it already holds, so one that happened refuses the apply.
+    let mut unexplained = before.provider != after.provider;
     let mut reasons: BTreeSet<&'static str> = BTreeSet::new();
-    for (id, class) in &after.live {
-        match before.live.get(id) {
-            None => {
-                reasons.insert(codes::CONSENT_MODEL_ADDED);
+    let mut asks: BTreeSet<String> = BTreeSet::new();
+    for (id, (class, terms)) in &after.live {
+        let Some((old_class, old)) = before.live.get(id) else {
+            reasons.insert(codes::CONSENT_MODEL_ADDED);
+            // New: asked for only if no model here had its terms, or it costs
+            // money where none did.
+            let new_terms = before
+                .live
+                .values()
+                .all(|(_, t)| terms.privacy_worse_than(t));
+            let new_cost = terms.can_cost() && !before.live.values().any(|(_, t)| t.can_cost());
+            if new_terms || new_cost {
+                asks.insert(id.clone());
             }
-            Some(b) if b != class => {
-                reasons.insert(codes::CONSENT_COST_CLASS_CHANGED);
-            }
-            Some(_) => {}
+            continue;
+        };
+        unexplained |= terms.retains != old.retains
+            || terms.trains != old.trains
+            || terms.retention_days != old.retention_days
+            || terms.options != old.options;
+        if old_class != class {
+            reasons.insert(codes::CONSENT_COST_CLASS_CHANGED);
+        }
+        if terms.price_higher_than(old) {
+            reasons.insert(codes::CONSENT_PRICE_INCREASED);
+            asks.insert(id.clone());
         }
     }
     for id in before.live.keys() {
         if !after.live.contains_key(id) {
             reasons.insert(codes::CONSENT_MODEL_RETIRED);
+            asks.insert(id.clone());
         }
     }
-    if reasons.is_empty() {
-        // The hash moved and nothing above explains it: a disclosed attribute
-        // changed. The format cannot express that, so refuse the apply.
+    if unexplained {
         return reject(codes::REJECT_UNEXPLAINED_CONSENT_CHANGE, provider_id);
+    }
+    if reasons.is_empty() {
+        return Ok(None);
     }
     Ok(Some(ConsentEffect {
         provider_id: provider_id.to_owned(),
         reasons: reasons.into_iter().collect(),
+        asks_models: asks.into_iter().collect(),
     }))
 }
 

@@ -1051,6 +1051,7 @@ mod tests {
     const PERSONAL_SCHEMA_V2: &str = include_str!("../../schema/personal_002.sql");
     const PERSONAL_SCHEMA_V3: &str = include_str!("../../schema/personal_003.sql");
     const PERSONAL_SCHEMA_V11: &str = include_str!("../../schema/personal_011.sql");
+    const PERSONAL_SCHEMA_V19: &str = include_str!("../../schema/personal_019.sql");
 
     /// In-memory personal.db with the real schema applied, v1 through v3 plus
     /// v11 (the owner column; v4 to v10 touch no entity table) — the same order
@@ -1069,6 +1070,7 @@ mod tests {
             PERSONAL_SCHEMA_V2,
             PERSONAL_SCHEMA_V3,
             PERSONAL_SCHEMA_V11,
+            PERSONAL_SCHEMA_V19,
         ] {
             for stmt in parse_statements(schema) {
                 sqlx::query(&stmt)
@@ -2010,6 +2012,7 @@ mod tests {
             PERSONAL_SCHEMA_V2,
             PERSONAL_SCHEMA_V3,
             PERSONAL_SCHEMA_V11,
+            PERSONAL_SCHEMA_V19,
         ] {
             for stmt in parse_statements(schema) {
                 sqlx::query(&stmt).execute(&mut conn).await.unwrap();
@@ -2217,12 +2220,28 @@ mod tests {
         walk(&root, &mut files);
         assert!(files.len() > 50, "the scan did not find the source tree");
 
+        // A file whose `mod` line in a sibling sits under #[cfg(test)] is test code
+        // from its first line. Anything not proven so is still scanned.
+        let test_only = |path: &std::path::Path| {
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let gated = format!("#[cfg(test)]\nmod {stem};");
+            stem.ends_with("_tests")
+                && files.iter().any(|f| {
+                    f.parent() == path.parent()
+                        && std::fs::read_to_string(f).unwrap().contains(&gated)
+                })
+        };
+        assert!(test_only(
+            &root.join("persistence/real_file_store_tests.rs")
+        ));
+        assert!(!test_only(&root.join("persistence/personal_store.rs")));
+
         let mut saw_loaders = 0;
-        for path in files {
-            if path.ends_with("persistence/entity_store.rs") {
+        for path in &files {
+            if path.ends_with("persistence/entity_store.rs") || test_only(path) {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).unwrap();
+            let text = std::fs::read_to_string(path).unwrap();
             // Non-test part only: tests may build any filter.
             let prod = text.split("#[cfg(test)]").next().unwrap();
             let lines: Vec<&str> = prod.lines().collect();

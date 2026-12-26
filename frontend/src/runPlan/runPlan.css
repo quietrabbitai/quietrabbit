@@ -18,6 +18,34 @@
   border-radius: 12px;
   background: var(--surface);
   color: var(--text);
+  /* items.id=1088: never taller than the room the pane has. */
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* The scrolling part; the rest keeps its height. In a window too short even for
+ * that, the whole panel scrolls. */
+.run-plan__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 0 1 auto;
+  min-height: 6rem;
+  overflow-y: auto;
+}
+
+.run-plan__body > * {
+  flex-shrink: 0;
+}
+
+.run-plan > :not(.run-plan__body) {
+  flex-shrink: 0;
+}
+
+.run-plan__body:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .run-plan__title {

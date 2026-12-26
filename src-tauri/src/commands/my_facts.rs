@@ -16,6 +16,7 @@
 // session and membership check, and removal is end-dating only (no DELETE anywhere).
 // Add and change are NOT here (items.id=961).
 
+use crate::persistence::held_fact_store::HeldFactError;
 use tauri::State;
 
 use crate::auth::registry::KeyRegistry;
@@ -254,6 +255,42 @@ pub async fn use_again_fact(
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
     use_again_fact_for_session(&pool, &user_id, &key_hex, &persona_id, &fact_id).await
+}
+
+/// "It isn't one" and "Allow again" (items.id=973): write the fact again as an
+/// ordinary one. `fact_id` is the active row. Refused for a recovery phrase.
+#[tauri::command]
+#[specta::specta]
+pub async fn release_held_fact(
+    persona_id: String,
+    fact_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    release_held_fact_for_session(&pool, &user_id, &key_hex, &persona_id, &fact_id).await
+}
+
+pub(crate) async fn release_held_fact_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    fact_id: &str,
+) -> Result<(), String> {
+    let mut conn = open_checked(pool, user_id, key_hex, persona_id).await?;
+    match crate::persistence::held_fact_store::release_conn(&mut conn, fact_id).await {
+        Ok(_) => Ok(()),
+        Err(e @ (HeldFactError::NotFound | HeldFactError::NotReleasable)) => Err(e.to_string()),
+        Err(e) => {
+            log::warn!("my_facts: a fact could not be released: {e}");
+            Err("facts_unreadable".to_owned())
+        }
+    }
 }
 
 /// Use a stopped section again. Returns how many facts came back.
@@ -947,8 +984,8 @@ mod tests {
         let commands: Vec<&str> = src.split("#[tauri::command]").skip(1).collect();
         assert_eq!(
             commands.len(),
-            8,
-            "the read set and the unit 2 writes, no more"
+            9,
+            "the read set, the unit 2 writes and release_held_fact"
         );
         for body in commands {
             let sig_end = body.find("{\n").unwrap();
@@ -2083,12 +2120,12 @@ mod tests {
             let write = body.find("atomic!").expect("a write");
             assert!(guard < write, "{f}: the visible set comes before the write");
         }
-        // Every one of the eight _for_session bodies opens through open_checked.
+        // Every one of the nine _for_session bodies opens through open_checked.
         let src = production(include_str!("my_facts.rs"));
         assert_eq!(
             src.matches("open_checked(pool, user_id, key_hex, persona_id)")
                 .count(),
-            8
+            9
         );
     }
 }

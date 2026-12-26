@@ -52,11 +52,6 @@
       },
       "guard_clauses": [
         {
-          "var": "launch_mode",
-          "op": "ne",
-          "value": "quick"
-        },
-        {
           "var": "write_mode",
           "op": "eq",
           "value": "open"
@@ -71,14 +66,13 @@
       },
       "guard_clauses": [
         {
-          "var": "launch_mode",
-          "op": "ne",
-          "value": "quick"
-        },
-        {
           "var": "write_mode",
           "op": "eq",
           "value": "open"
+        },
+        {
+          "var": "launch_mode",
+          "op": "present"
         }
       ],
       "store": {
@@ -242,11 +236,6 @@
         {
           "var": "content_brief",
           "op": "absent"
-        },
-        {
-          "var": "launch_mode",
-          "op": "ne",
-          "value": "quick"
         }
       ]
     },
@@ -293,108 +282,15 @@
       },
       "guard_clauses": [
         {
-          "var": "working_draft",
-          "op": "absent"
-        }
-      ]
-    },
-    {
-      "action_id": "quick_check",
-      "block": "cb-06",
-      "config": {
-        "input_var": "quick_text",
-        "output_var": "quick_verdict",
-        "criteria": [
-          {
-            "name": "draft_not_empty",
-            "kind": "non_empty"
-          },
-          {
-            "name": "draft_min_length",
-            "kind": "min_length",
-            "min_length": 40
-          }
-        ],
-        "on_fail": "advisory"
-      },
-      "guard": {
-        "var": "launch_mode",
-        "op": "eq",
-        "value": "quick"
-      },
-      "guard_clauses": [
-        {
-          "var": "working_draft",
-          "op": "absent"
-        }
-      ]
-    },
-    {
-      "action_id": "quick_voice",
-      "block": "cb-13",
-      "config": {
-        "common": {
-          "display_name": "Putting it in your voice...",
-          "output_var": "final_text",
-          "need": {
-            "task_type": "quick_response",
-            "difficulty": "low",
-            "output_size": "medium"
-          },
-          "declared_inputs": [
-            "voice_profile",
-            "quick_text"
-          ],
-          "range": {
-            "quality_floor": {
-              "min": "basic",
-              "max": "high"
-            },
-            "highest_tier": "local_only",
-            "destinations": [
-              "local"
-            ]
-          },
-          "class_preference": null
+          "var": "write_mode",
+          "op": "eq",
+          "value": "suppressed"
         },
-        "spec": {
-          "document_type": "essay_section",
-          "mode": "apply",
-          "input_var": "quick_text"
-        }
-      },
-      "guard": {
-        "var": "launch_mode",
-        "op": "eq",
-        "value": "quick"
-      },
-      "guard_clauses": [
         {
           "var": "working_draft",
           "op": "absent"
         }
       ]
-    },
-    {
-      "action_id": "quick_store",
-      "guard": {
-        "var": "launch_mode",
-        "op": "eq",
-        "value": "quick"
-      },
-      "guard_clauses": [
-        {
-          "var": "working_draft",
-          "op": "absent"
-        }
-      ],
-      "store": {
-        "op": "artifact_put",
-        "target": "working_draft",
-        "args": {
-          "value": "final_text"
-        }
-      }
     },
     {
       "action_id": "once_draft",
@@ -442,6 +338,57 @@
           "var": "launch_mode",
           "op": "ne",
           "value": "quick"
+        },
+        {
+          "var": "working_draft",
+          "op": "absent"
+        }
+      ]
+    },
+    {
+      "action_id": "quick_voice",
+      "block": "cb-13",
+      "config": {
+        "common": {
+          "display_name": "Putting it in your voice...",
+          "output_var": "final_text",
+          "need": {
+            "task_type": "quick_response",
+            "difficulty": "low",
+            "output_size": "medium"
+          },
+          "declared_inputs": [
+            "voice_profile",
+            "quick_text"
+          ],
+          "range": {
+            "quality_floor": {
+              "min": "basic",
+              "max": "high"
+            },
+            "highest_tier": "local_only",
+            "destinations": [
+              "local"
+            ]
+          },
+          "class_preference": null
+        },
+        "spec": {
+          "document_type": "essay_section",
+          "mode": "apply",
+          "input_var": "quick_text"
+        }
+      },
+      "guard": {
+        "var": "launch_mode",
+        "op": "eq",
+        "value": "quick"
+      },
+      "guard_clauses": [
+        {
+          "var": "write_mode",
+          "op": "eq",
+          "value": "suppressed"
         },
         {
           "var": "working_draft",
@@ -543,182 +490,6 @@
       },
       "guard_clauses": [
         {
-          "var": "launch_mode",
-          "op": "ne",
-          "value": "quick"
-        },
-        {
-          "var": "working_draft",
-          "op": "absent"
-        }
-      ]
-    },
-    {
-      "action_id": "draft_check",
-      "block": "cb-06",
-      "config": {
-        "input_var": "draft_text",
-        "output_var": "check_verdict",
-        "criteria": [],
-        "on_fail": "advisory",
-        "draft_check": {
-          "document_type": "essay_section",
-          "emit": "verdict",
-          "attempt": 0,
-          "sources": [
-            {
-              "var": "content_brief"
-            },
-            {
-              "var": "user_input",
-              "weight": 0.0
-            }
-          ]
-        }
-      },
-      "guard": {
-        "var": "launch_mode",
-        "op": "ne",
-        "value": "high"
-      },
-      "guard_clauses": [
-        {
-          "var": "launch_mode",
-          "op": "ne",
-          "value": "quick"
-        },
-        {
-          "var": "content_brief",
-          "op": "present"
-        },
-        {
-          "var": "working_draft",
-          "op": "absent"
-        }
-      ]
-    },
-    {
-      "action_id": "draft_again",
-      "block": "cb-12",
-      "config": {
-        "common": {
-          "display_name": "Writing it again...",
-          "output_var": "draft_text",
-          "need": {
-            "task_type": "creative_writing",
-            "difficulty": "medium",
-            "output_size": "medium"
-          },
-          "declared_inputs": [
-            "content_brief",
-            "user_input"
-          ],
-          "range": {
-            "quality_floor": {
-              "min": "basic",
-              "max": "high"
-            },
-            "highest_tier": "local_only",
-            "destinations": [
-              "local"
-            ]
-          },
-          "class_preference": null
-        },
-        "spec": {
-          "document_type": "essay_section",
-          "brief_var": "content_brief",
-          "sender_var": null,
-          "context_var": null,
-          "conversation_var": "user_input"
-        }
-      },
-      "guard": {
-        "var": "check_verdict",
-        "op": "eq",
-        "value": "regenerate"
-      },
-      "guard_clauses": [
-        {
-          "var": "launch_mode",
-          "op": "eq",
-          "value": "medium"
-        },
-        {
-          "var": "working_draft",
-          "op": "absent"
-        }
-      ]
-    },
-    {
-      "action_id": "draft_check_again",
-      "block": "cb-06",
-      "config": {
-        "input_var": "draft_text",
-        "output_var": "check_verdict_again",
-        "criteria": [],
-        "on_fail": "advisory",
-        "draft_check": {
-          "document_type": "essay_section",
-          "emit": "verdict",
-          "attempt": 1,
-          "sources": [
-            {
-              "var": "content_brief"
-            },
-            {
-              "var": "user_input",
-              "weight": 0.0
-            }
-          ]
-        }
-      },
-      "guard": {
-        "var": "check_verdict",
-        "op": "eq",
-        "value": "regenerate"
-      },
-      "guard_clauses": [
-        {
-          "var": "launch_mode",
-          "op": "eq",
-          "value": "medium"
-        },
-        {
-          "var": "content_brief",
-          "op": "present"
-        }
-      ]
-    },
-    {
-      "action_id": "draft_report",
-      "block": "cb-06",
-      "config": {
-        "input_var": "draft_text",
-        "output_var": "check_report",
-        "criteria": [],
-        "on_fail": "advisory",
-        "draft_check": {
-          "document_type": "essay_section",
-          "emit": "report",
-          "attempt": 1,
-          "sources": [
-            {
-              "var": "content_brief"
-            },
-            {
-              "var": "user_input",
-              "weight": 0.0
-            }
-          ]
-        }
-      },
-      "guard": {
-        "var": "check_verdict",
-        "op": "present"
-      },
-      "guard_clauses": [
-        {
           "var": "working_draft",
           "op": "absent"
         }
@@ -765,11 +536,6 @@
       },
       "guard_clauses": [
         {
-          "var": "launch_mode",
-          "op": "ne",
-          "value": "quick"
-        },
-        {
           "var": "content_brief",
           "op": "present"
         },
@@ -788,11 +554,6 @@
       },
       "guard_clauses": [
         {
-          "var": "launch_mode",
-          "op": "ne",
-          "value": "quick"
-        },
-        {
           "var": "content_brief",
           "op": "present"
         },
@@ -806,26 +567,6 @@
         "target": "working_draft",
         "args": {
           "value": "final_text"
-        }
-      }
-    },
-    {
-      "action_id": "draft_report_store",
-      "guard": {
-        "var": "check_verdict",
-        "op": "present"
-      },
-      "guard_clauses": [
-        {
-          "var": "working_draft",
-          "op": "absent"
-        }
-      ],
-      "store": {
-        "op": "artifact_put",
-        "target": "validation_report",
-        "args": {
-          "value": "check_report"
         }
       }
     },
@@ -868,38 +609,6 @@
         "op": "ne",
         "value": "high"
       }
-    },
-    {
-      "action_id": "revise_report",
-      "block": "cb-06",
-      "config": {
-        "input_var": "revised_text",
-        "output_var": "revise_report",
-        "criteria": [],
-        "on_fail": "advisory",
-        "draft_check": {
-          "document_type": "essay_section",
-          "emit": "report",
-          "attempt": 1,
-          "sources": [
-            {
-              "var": "working_draft",
-              "weight": 0.0
-            }
-          ]
-        }
-      },
-      "guard": {
-        "var": "launch_mode",
-        "op": "ne",
-        "value": "high"
-      },
-      "guard_clauses": [
-        {
-          "var": "working_draft",
-          "op": "present"
-        }
-      ]
     },
     {
       "action_id": "revise_voice",
@@ -969,27 +678,6 @@
       }
     },
     {
-      "action_id": "revise_report_store",
-      "guard": {
-        "var": "launch_mode",
-        "op": "ne",
-        "value": "high"
-      },
-      "guard_clauses": [
-        {
-          "var": "working_draft",
-          "op": "present"
-        }
-      ],
-      "store": {
-        "op": "artifact_put",
-        "target": "validation_report",
-        "args": {
-          "value": "revise_report"
-        }
-      }
-    },
-    {
       "action_id": "section_draft",
       "block": "cb-12",
       "config": {
@@ -1023,44 +711,6 @@
           "sender_var": null,
           "context_var": null,
           "conversation_var": "user_input"
-        }
-      },
-      "guard": {
-        "var": "sections_state",
-        "op": "eq",
-        "value": "more"
-      },
-      "guard_clauses": [
-        {
-          "var": "launch_mode",
-          "op": "eq",
-          "value": "high"
-        }
-      ]
-    },
-    {
-      "action_id": "section_check",
-      "block": "cb-06",
-      "config": {
-        "input_var": "section_text",
-        "output_var": "section_report",
-        "criteria": [],
-        "on_fail": "advisory",
-        "draft_check": {
-          "document_type": "essay_section",
-          "emit": "report",
-          "attempt": 1,
-          "sources": [
-            {
-              "var": "content_brief",
-              "weight": 0.0
-            },
-            {
-              "var": "user_input",
-              "weight": 0.0
-            }
-          ],
-          "section_var": "section_heading"
         }
       },
       "guard": {
@@ -1162,8 +812,8 @@
       },
       "guard": {
         "var": "append_state",
-        "op": "eq",
-        "value": "too_long"
+        "op": "ne",
+        "value": "appended"
       },
       "guard_clauses": [
         {
@@ -1172,28 +822,6 @@
           "value": "high"
         }
       ]
-    },
-    {
-      "action_id": "section_report_store",
-      "guard": {
-        "var": "append_state",
-        "op": "ne",
-        "value": "too_long"
-      },
-      "guard_clauses": [
-        {
-          "var": "launch_mode",
-          "op": "eq",
-          "value": "high"
-        }
-      ],
-      "store": {
-        "op": "artifact_put",
-        "target": "validation_report",
-        "args": {
-          "value": "section_report"
-        }
-      }
     },
     {
       "action_id": "high_revise",
@@ -1242,46 +870,6 @@
           "var": "launch_mode",
           "op": "eq",
           "value": "high"
-        }
-      ]
-    },
-    {
-      "action_id": "high_revise_report",
-      "block": "cb-06",
-      "config": {
-        "input_var": "high_revised_text",
-        "output_var": "high_revise_report",
-        "criteria": [],
-        "on_fail": "advisory",
-        "draft_check": {
-          "document_type": "essay_section",
-          "emit": "report",
-          "attempt": 1,
-          "sources": [
-            {
-              "var": "working_draft",
-              "weight": 0.0
-            }
-          ]
-        }
-      },
-      "guard": {
-        "var": "sections_state",
-        "op": "in",
-        "value": [
-          "none",
-          "done"
-        ]
-      },
-      "guard_clauses": [
-        {
-          "var": "launch_mode",
-          "op": "eq",
-          "value": "high"
-        },
-        {
-          "var": "working_draft",
-          "op": "present"
         }
       ]
     },
@@ -1369,35 +957,6 @@
       }
     },
     {
-      "action_id": "high_revise_report_store",
-      "guard": {
-        "var": "sections_state",
-        "op": "in",
-        "value": [
-          "none",
-          "done"
-        ]
-      },
-      "guard_clauses": [
-        {
-          "var": "launch_mode",
-          "op": "eq",
-          "value": "high"
-        },
-        {
-          "var": "working_draft",
-          "op": "present"
-        }
-      ],
-      "store": {
-        "op": "artifact_put",
-        "target": "validation_report",
-        "args": {
-          "value": "high_revise_report"
-        }
-      }
-    },
-    {
       "action_id": "section_none",
       "config": {
         "display_name": "Checking the brief...",
@@ -1446,7 +1005,7 @@
         {
           "option_id": "quick",
           "label": "Quick",
-          "hint": "One step, straight from your message",
+          "hint": "Notes and a draft in one go",
           "envelope": {
             "highest_tier": "local_only",
             "destinations": [
@@ -1455,15 +1014,9 @@
           }
         },
         {
-          "option_id": "low",
-          "label": "Light",
-          "hint": "A brief first, then a draft",
-          "envelope": {}
-        },
-        {
           "option_id": "medium",
           "label": "Careful",
-          "hint": "Checked and drafted again if needed",
+          "hint": "The usual way: notes, then a draft",
           "envelope": {}
         },
         {

@@ -42,11 +42,12 @@
 //   set_device_visibility(persona_id, focus_id, device, level)
 //       items.id=952 (decisions.id=964): the device's privacy level, "normal",
 //       "sensitive" or "private" (owned_entity_store::set_owned_visibility; it
-//       applies to future outside requests, conductor::device_seeding). A change to a
-//       STRICTER level first stops the Focus's live runs, like a purge, and refuses
-//       with nothing changed if one ignores the stop (runs_still_running); a run
-//       parked before any change is refused at its resume by the seed pin. Built on
-//       recommendation (items.id=952 D1: A for a looser level, B for a stricter one).
+//       applies to future outside requests, conductor::device_seeding). A STRICTER
+//       level is written at once, under a stop of the Focus's live runs
+//       (writer_gate::hold_focus_stop): nothing is waited for, and a run that is slow
+//       to stop never undoes or refuses the save. A stopped run sends nothing more
+//       (spend::gate). A run parked before any change is refused at its resume by the
+//       seed pin. A looser level stops nothing.
 // NOT in R1 (decisions.id=891 plan): archiving a device, creating one by hand,
 // per-case or per-change delete, and editing the case and change parts of the
 // sheet.
@@ -64,6 +65,7 @@
 // three), runs_still_running, catalogue_unavailable.
 // Anything else is a store error's own text.
 
+use crate::persistence::held_fact_store::{self, HeldView};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -137,6 +139,10 @@ pub struct DeviceSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct DeviceFact {
+    /// The fact row id, for release_held_fact.
+    pub id: String,
+    /// items.id=973: set when this fact is never sent to an online service.
+    pub held: Option<HeldView>,
     pub field_name: String,
     pub label: String,
     pub category: String,
@@ -265,6 +271,7 @@ fn owned_err(e: OwnedEntityError) -> String {
         OwnedEntityError::Value(ValueError::UnknownField) => "unknown_field".to_owned(),
         OwnedEntityError::Value(_) => "invalid_value".to_owned(),
         OwnedEntityError::Catalogue(_) => "catalogue_unavailable".to_owned(),
+        OwnedEntityError::NotSaved(kind) => format!("fact_not_saved:{kind}"),
         other => other.to_string(),
     }
 }
@@ -410,6 +417,8 @@ pub(crate) async fn get_device_sheet_for_session(
                 label: def.label.clone(),
                 category: def.category.clone(),
                 kept_out: kept_out(level, def),
+                held: held_fact_store::view(&f.field_name, &f.value, f.restricted),
+                id: f.id,
                 field_name: f.field_name,
                 value: f.value,
                 recorded_at: f.created_at,
@@ -556,18 +565,20 @@ pub(crate) async fn set_device_fact_for_session(
     device: &str,
     field: &str,
     value: &str,
+    not_one: bool,
 ) -> Result<DeviceFact, String> {
     require_persona(pool, user_id, persona_id).await?;
     require_focus_id(focus_id)?;
     let mut db = open_dbs(user_id, persona_id, key_hex).await?;
     let entity_id = resolve(&mut db, focus_id, device).await?;
-    owned::put_owned_fact(
+    owned::put_owned_fact_judged(
         &mut db.personal,
         focus_id,
         persona_id,
         &entity_id,
         field,
         value,
+        Some(not_one),
     )
     .await
     .map_err(owned_err)?;
@@ -588,6 +599,8 @@ pub(crate) async fn set_device_fact_for_session(
         label: def.label.clone(),
         category: def.category.clone(),
         kept_out: kept_out(owned::PrivacyLevel::of(&entity), def),
+        held: held_fact_store::view(&fact.field_name, &fact.value, fact.restricted),
+        id: fact.id,
         field_name: fact.field_name,
         value: fact.value,
         recorded_at: fact.created_at,
@@ -613,11 +626,9 @@ pub(crate) async fn clear_device_fact_for_session(
     Ok(())
 }
 
-/// items.id=952: set the device's privacy level. `wait` is how long the Focus's live
-/// runs get to end when the level becomes stricter (the command passes
-/// entity_purge::RUN_STOP_WAIT; tests shorten it). Setting the level it already has
-/// changes nothing and stops nothing.
-#[allow(clippy::too_many_arguments)] // the session, the Persona, the Focus, the device, the level and the wait, as in the purge bodies
+/// items.id=952: set the device's privacy level. A stricter level is written while
+/// the Focus's runs are held stopped; this waits for no run. Setting the level it
+/// already has changes nothing and stops nothing.
 pub(crate) async fn set_device_visibility_for_session(
     pool: &sqlx::SqlitePool,
     user_id: &str,
@@ -626,7 +637,6 @@ pub(crate) async fn set_device_visibility_for_session(
     focus_id: &str,
     device: &str,
     level: &str,
-    wait: Duration,
 ) -> Result<DeviceSummary, String> {
     require_persona(pool, user_id, persona_id).await?;
     require_focus_id(focus_id)?;
@@ -639,19 +649,33 @@ pub(crate) async fn set_device_visibility_for_session(
             .map_err(owned_err)?;
         (entity_id, owned::PrivacyLevel::of(&entity))
     };
-    // D1 B: a live pass seeded the device at the old level and would keep using it,
-    // so a stricter level stops the Focus's live runs first. A looser one (D1 A) only
-    // applies to future requests.
-    if level > current {
-        entity_purge::stop_focus_runs(user_id, persona_id, focus_id, wait)
-            .await
-            .map_err(purge_err)?;
-    }
+    // A live pass seeded the device at the old level and would keep using it, so a
+    // stricter level is written under a stop of the Focus's runs (asked, never
+    // awaited). A looser one only applies to future requests.
     let mut db = open_dbs(user_id, persona_id, key_hex).await?;
+    let hold = (level > current)
+        .then(|| crate::auth::writer_gate::hold_focus_stop(user_id, persona_id, focus_id));
     let entity = owned::set_owned_visibility(&mut db.personal, focus_id, &entity_id, level)
         .await
         .map_err(owned_err)?;
-    summarize(&mut db, focus_id, &entity).await
+    drop(hold);
+    // The level is saved: a failure to read the rest of the summary must not be
+    // reported as a failed save.
+    Ok(match summarize(&mut db, focus_id, &entity).await {
+        Ok(summary) => summary,
+        Err(e) => {
+            log::warn!("device_library: the level was saved, the summary was not read: {e}");
+            DeviceSummary {
+                handle: handles::entity_handle(focus_id, &entity.id),
+                display_name: entity.display_name.clone(),
+                privacy_level: owned::PrivacyLevel::of(&entity).into(),
+                subject_class: None,
+                fact_count: 0,
+                open_case_count: 0,
+                created_at: entity.created_at.clone(),
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +816,7 @@ pub async fn rename_device(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 #[specta::specta]
 pub async fn set_device_fact(
@@ -800,6 +825,7 @@ pub async fn set_device_fact(
     device: String,
     field: String,
     value: String,
+    not_one: bool,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<DeviceFact, String> {
@@ -817,6 +843,7 @@ pub async fn set_device_fact(
         &device,
         &field,
         &value,
+        not_one,
     )
     .await
 }
@@ -850,8 +877,7 @@ pub async fn clear_device_fact(
 
 /// items.id=952: sets the device's privacy level ("normal", "sensitive" or
 /// "private") for future outside requests. A stricter level stops the Focus's live
-/// runs first (up to a minute); Err("runs_still_running") means one ignored the stop
-/// and NOTHING was changed: try again.
+/// runs as it is saved and waits for none of them: a slow run never refuses it.
 #[tauri::command]
 #[specta::specta]
 pub async fn set_device_visibility(
@@ -875,7 +901,6 @@ pub async fn set_device_visibility(
         &focus_id,
         &device,
         &level,
-        entity_purge::RUN_STOP_WAIT,
     )
     .await
 }
@@ -1334,6 +1359,7 @@ mod tests {
             &h,
             "firmware_version",
             " 1.0 ",
+            false,
         )
         .await
         .unwrap();
@@ -1350,6 +1376,7 @@ mod tests {
             &h,
             "firmware_version",
             "2.0",
+            false,
         )
         .await
         .unwrap();
@@ -1408,7 +1435,7 @@ mod tests {
             ),
         ] {
             let err = set_device_fact_for_session(
-                &e.pool, &e.user, &e.key, &e.persona, FOCUS, handle, field, value,
+                &e.pool, &e.user, &e.key, &e.persona, FOCUS, handle, field, value, false,
             )
             .await
             .unwrap_err();
@@ -1583,7 +1610,7 @@ mod tests {
                     .await
                     .map(|_| ()),
                 set_device_fact_for_session(
-                    &e.pool, &e.user, &e.key, persona, FOCUS, &h, "make", "x",
+                    &e.pool, &e.user, &e.key, persona, FOCUS, &h, "make", "x", false,
                 )
                 .await
                 .map(|_| ()),
@@ -1678,6 +1705,7 @@ mod tests {
             h.clone(),
             "make".to_owned(),
             "Netgear".to_owned(),
+            false,
             registry.clone(),
             pool.clone(),
         )
@@ -1722,7 +1750,7 @@ mod tests {
 
     async fn set_level(e: &Env, handle: &str, level: &str) -> Result<DeviceSummary, String> {
         set_device_visibility_for_session(
-            &e.pool, &e.user, &e.key, &e.persona, FOCUS, handle, level, SHORT,
+            &e.pool, &e.user, &e.key, &e.persona, FOCUS, handle, level,
         )
         .await
     }
@@ -1734,7 +1762,7 @@ mod tests {
         let e = env().await;
         let (_router, h) = device(&e, FOCUS, "Router", "r:1").await;
         let err = set_device_visibility_for_session(
-            &e.pool, &e.user, &e.key, &e.persona, OTHER, &h, "private", SHORT,
+            &e.pool, &e.user, &e.key, &e.persona, OTHER, &h, "private",
         )
         .await
         .unwrap_err();
@@ -1748,7 +1776,6 @@ mod tests {
             FOCUS,
             &h,
             "private",
-            SHORT,
         )
         .await
         .unwrap_err();
@@ -1814,6 +1841,7 @@ mod tests {
                 &h,
                 "serial_number",
                 "SN-2",
+                false,
             )
             .await
             .unwrap();
@@ -1826,11 +1854,12 @@ mod tests {
         );
     }
 
-    /// T9 and D1: the setter needs no consent and works in a latched chat; a stricter
-    /// level stops the Focus's live runs first and refuses with nothing changed when one
-    /// ignores the stop; a looser level stops nothing.
+    /// T9: the setter needs no consent and works in a latched chat. A stricter level is
+    /// saved at once while a live run ignores the stop it was asked for; a looser level,
+    /// and the same level again, stop nothing.
     #[tokio::test]
-    async fn the_setter_is_not_consent_gated_and_a_stricter_level_stops_live_runs_first() {
+    async fn a_stricter_level_is_saved_at_once_and_live_runs_are_asked_to_stop() {
+        use crate::auth::writer_gate::{acquire, run_stop_tokens, Kind};
         let e = env().await;
         let (_router, h) = device(&e, FOCUS, "Router", "r:1").await;
         {
@@ -1844,56 +1873,152 @@ mod tests {
             DevicePrivacyLevel::Sensitive
         );
 
-        let lease =
-            crate::auth::writer_gate::acquire(&e.user, crate::auth::writer_gate::Kind::FocusRun)
-                .unwrap();
+        let lease = acquire(&e.user, Kind::FocusRun).unwrap();
+        lease.bind_run("run-live");
         lease.bind_focus(&e.persona, FOCUS);
-        // Stricter, a run that ignores the stop: refused, nothing changed, the stop asked.
-        assert_eq!(
-            set_level(&e, &h, "private").await.unwrap_err(),
-            "runs_still_running"
-        );
-        assert!(
-            lease.stop_token().is_cancelled(),
-            "the run was asked to stop"
-        );
-        assert_eq!(
-            list(&e).await.unwrap()[0].privacy_level,
-            DevicePrivacyLevel::Sensitive
-        );
-        drop(lease);
-
-        // Looser with a live run: no stop, applies to future requests.
-        let lease =
-            crate::auth::writer_gate::acquire(&e.user, crate::auth::writer_gate::Kind::FocusRun)
-                .unwrap();
-        lease.bind_focus(&e.persona, FOCUS);
-        assert_eq!(
-            set_level(&e, &h, "normal").await.unwrap().privacy_level,
-            DevicePrivacyLevel::Normal
-        );
-        assert!(
-            !lease.stop_token().is_cancelled(),
-            "a looser level stops nothing"
-        );
-        // The same level again stops nothing either.
-        assert_eq!(
-            set_level(&e, &h, "normal").await.unwrap().privacy_level,
-            DevicePrivacyLevel::Normal
-        );
-        assert!(!lease.stop_token().is_cancelled());
-
-        // Stricter with a run that honours the stop: it ends and the level is set.
-        let stop = lease.stop_token().clone();
-        let run = tokio::spawn(async move {
-            stop.cancelled().await;
-            drop(lease);
-        });
+        // A run that never ends: the level is saved all the same.
         assert_eq!(
             set_level(&e, &h, "private").await.unwrap().privacy_level,
             DevicePrivacyLevel::Private
         );
-        run.await.unwrap();
+        assert_eq!(
+            list(&e).await.unwrap()[0].privacy_level,
+            DevicePrivacyLevel::Private
+        );
+        assert!(lease.stop_token().is_cancelled(), "asked to stop");
+        assert!(
+            lease.paid_stop_token().is_cancelled(),
+            "no further paid call"
+        );
+        assert!(run_stop_tokens(&e.user, "run-live")[0].is_cancelled());
+        // The hold ended with the command: a run that starts now is not stopped.
+        let later = acquire(&e.user, Kind::FocusRun).unwrap();
+        later.bind_focus(&e.persona, FOCUS);
+        assert!(!later.stop_token().is_cancelled());
+
+        // Looser, and the same again: nothing is stopped.
+        for _ in 0..2 {
+            assert_eq!(
+                set_level(&e, &h, "normal").await.unwrap().privacy_level,
+                DevicePrivacyLevel::Normal
+            );
+            assert!(!later.stop_token().is_cancelled());
+        }
+    }
+
+    /// items.id=952: the run the setter stopped makes no hosted request, on the real send
+    /// path (spend::gate::metered_generate against a loopback server); a run that started
+    /// after the save does.
+    #[tokio::test]
+    async fn a_run_live_at_the_save_sends_nothing_after_it() {
+        use crate::auth::writer_gate::{acquire, Kind};
+        use crate::persistence::provider_spend_store as spend_store;
+        use crate::providers::hosted_call::{CallContext, HostedRoute};
+        use crate::providers::hosted_client::{HostedClient, HostedRequest};
+        use crate::providers::loopback_test_server::{Canned, LoopbackServer};
+        use crate::spend::gate::{metered_generate, RunAttendance, SpendCall};
+
+        let e = env().await;
+        let (_router, h) = device(&e, FOCUS, "Router", "r:1").await;
+        let provider = crate::spend::fixtures::provider();
+        let models = vec![crate::spend::fixtures::model("fixture-model")];
+        let texts = vec![(
+            "fixture-model".to_owned(),
+            Some(r#"{"input_per_mtok":0,"output_per_mtok":0,"as_of":"2026-10-11","source":"curated"}"#.to_owned()),
+        )];
+        let mut conn = spend_store::open(&e.user, &e.key).await.unwrap();
+        crate::spend::consent_check::consent_to_default(
+            &mut conn,
+            crate::spend::consent_terms::CatalogRows {
+                provider: &provider,
+                models: &models,
+                pricing_texts: &texts,
+            },
+            true,
+        )
+        .await;
+        let server = LoopbackServer::start(vec![Canned::json(200, "{}")]);
+        let route = HostedRoute {
+            provider_id: "fixture-host-a".to_owned(),
+            display_name: "Fixture Host".to_owned(),
+            api_dialect: Some("openai_chat".to_owned()),
+            base_url_template: Some(format!("{}/v1", server.base())),
+            auth_scheme: Some("bearer".to_owned()),
+            extra_headers: Some(serde_json::json!({})),
+            models_path: Some("/models".to_owned()),
+            user_variables: Some(serde_json::json!([])),
+            model_id: "fixture-model".to_owned(),
+            model_status: crate::persistence::provider_store::ModelStatus::Active,
+            request_options: Some(serde_json::json!({"max_completion_tokens": 64})),
+            required_request_options: None,
+        };
+        let ctx =
+            CallContext::build_for_loopback(&route, "sk-fake", &serde_json::json!({})).unwrap();
+        let client = HostedClient::for_loopback_tests(SHORT, SHORT, 1024);
+        let request = HostedRequest {
+            system: None,
+            prompt: "hello".to_owned(),
+            temperature: None,
+            max_output_tokens: None,
+        };
+        let call = |run: &'static str| SpendCall {
+            user_id: &e.user,
+            key_hex: &e.key,
+            provider: &provider,
+            model: &models[0],
+            all_models: &models,
+            pricing_texts: &texts,
+            persona_id: Some(&e.persona),
+            focus_id: Some(FOCUS),
+            run_id: Some(run),
+            attendance: RunAttendance::Attended,
+            plan_cap_micros: None,
+        };
+
+        let live = acquire(&e.user, Kind::FocusRun).unwrap();
+        live.bind_run("run-live");
+        live.bind_focus(&e.persona, FOCUS);
+        set_level(&e, &h, "private").await.unwrap();
+        // The run ignores the stop and tries to send, more than once.
+        for _ in 0..2 {
+            metered_generate(&client, &ctx, &request, &call("run-live"), &chrono::Utc)
+                .await
+                .unwrap_err();
+        }
+        assert_eq!(server.connections(), 0, "nothing was sent");
+
+        // A run started after the save sends (and reads the new level when it seeds).
+        let later = acquire(&e.user, Kind::FocusRun).unwrap();
+        later.bind_run("run-later");
+        later.bind_focus(&e.persona, FOCUS);
+        let _ = metered_generate(&client, &ctx, &request, &call("run-later"), &chrono::Utc).await;
+        assert_eq!(server.connections(), 1, "the control run sends");
+    }
+
+    /// items.id=952: a run paused before a level change is refused at its resume: the
+    /// seed pin differs for every change, Sensitive to Private included.
+    #[tokio::test]
+    async fn every_level_change_changes_the_seed_pin() {
+        let e = env().await;
+        let (router, h) = device(&e, FOCUS, "Router", "r:1").await;
+        // A covered fact only: Sensitive and Private then seed the same values.
+        put(&e, &router, "serial_number", "SN-1").await;
+        let mut pins = Vec::new();
+        for level in ["normal", "sensitive", "private"] {
+            set_level(&e, &h, level).await.unwrap();
+            let mut db = dbs(&e).await;
+            let (_, seed) = crate::conductor::device_seeding::read_device_seeds(
+                &mut db.outputs,
+                &mut db.personal,
+                None,
+                FOCUS,
+                &["device_library_brief"],
+            )
+            .await
+            .unwrap();
+            pins.push(seed.fingerprint().unwrap());
+        }
+        assert!(pins[0] != pins[1] && pins[1] != pins[2] && pins[0] != pins[2]);
     }
 
     /// T10: the setter is never model facing: no store op, writer, block or Focus file
@@ -1957,7 +2082,7 @@ mod tests {
         .unwrap();
         assert_eq!(renamed.privacy_level, DevicePrivacyLevel::Private);
         set_device_fact_for_session(
-            &e.pool, &e.user, &e.key, &e.persona, FOCUS, &h, "make", "Acme",
+            &e.pool, &e.user, &e.key, &e.persona, FOCUS, &h, "make", "Acme", false,
         )
         .await
         .unwrap();

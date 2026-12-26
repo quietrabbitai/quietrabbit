@@ -67,6 +67,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::consent::get_pending_cross_persona_confirmations,
         commands::consent::request_chat_copy_gate3_review,
         commands::consent::submit_chat_copy_consent_decision,
+        commands::consent::record_clipboard_copy,
         // Group 3 -- Onboarding
         commands::onboarding::get_onboarding_focus_suggestions,
         commands::onboarding::submit_onboarding_persona_selection,
@@ -89,8 +90,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::library::list_outputs,
         commands::library::get_output,
         commands::library::delete_output,
-        commands::library::copy_output_to_clipboard,
-        commands::library::export_output,
+        commands::document_export::check_document_export,
+        commands::document_export::export_document,
         commands::library::archive_output,
         commands::library::restore_output,
         commands::library::update_active_document,
@@ -112,9 +113,13 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // wired items.id=229, 2026-08-09; get_session wired items.id=267,
         // 2026-08-15; record_activity wired items.id=311, 2026-08-22 --
         // none of the five are stubs now)
+        commands::auth::get_bootstrap_state,
+        commands::auth::create_account,
         commands::auth::login,
         commands::auth::logout,
         commands::auth::get_recovery_key_display,
+        commands::auth::get_recovery_phrase_status,
+        commands::auth::confirm_first_recovery_phrase,
         commands::auth::get_session,
         commands::auth::record_activity,
         // items.id=630 -- the three credential changes (data-key rotations)
@@ -129,6 +134,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::key_rotation::get_rotation_status,
         commands::key_rotation::get_damaged_data_notice,
         commands::key_rotation::dismiss_damaged_data_notice,
+        commands::persona_files::list_damaged_persona_files,
+        commands::persona_files::set_aside_damaged_persona_file,
         // Group 12 -- System
         commands::system::get_health,
         commands::system::get_capability_profile,
@@ -160,9 +167,14 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // items.id=853 -- user-driven popup close (button, Ctrl+W)
         commands::cloud_chat_pane::close_cloud_chat_popup,
         commands::cloud_chat_pane::list_pane_popups,
+        commands::cloud_chat_pane::list_unloaded_panes,
         // Group 14 -- Messages/transcript (ChatPane.tsx backing)
         commands::messages::send_message,
         commands::messages::list_messages,
+        // items.id=908: the answers to a draft check
+        commands::draft_check::answer_draft_check,
+        commands::draft_check::answer_typed_draft_check,
+        commands::draft_check::rewrite_draft_from_facts,
         // Group 15 -- Group folder sync (items.id=287, group.db 266e)
         commands::group::set_group_sync_folder,
         commands::group::get_group_sync_folder,
@@ -180,6 +192,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 23 -- History screen's Group row (items.id=404)
         commands::group::list_persona_group_ids,
         // Group 19 -- Persona share folder sync (items.id=303, decisions.id=722)
+        commands::persona_identity::get_my_sharing_code,
+        commands::persona_identity::get_contact_code_state,
+        commands::persona_identity::enter_contact_code,
         commands::persona_sync::set_persona_share_sync_folder,
         commands::persona_sync::get_persona_share_sync_folder,
         // Group 20 -- VIEW-ONLY persona share folder sync (items.id=304,
@@ -189,13 +204,20 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 21 -- Document ingestion storage model (items.id=383,
         // decisions.id=486). NOT the future ingest_document (decisions.id=
         // 491) -- see commands::ingest's own module header for why.
-        commands::ingest::store_ingested_document,
+        commands::ingest::store_ingested_document::<tauri::Wry>,
         commands::ingest::get_ingested_document_bytes,
         // Group 22 -- Persona-scoped chat history (items.id=384 slice 6,
         // decisions.id=739/740; create_chat removed items.id=546, chat
         // creation is now lazy inside commands::messages::send_message)
         commands::chats::list_chats,
         commands::chats::archive_chat,
+        commands::chat_search::search_chat_words,
+        commands::chat_search::search_chat_meaning,
+        commands::chat_search::chat_search_model_status,
+        commands::chat_search::hide_chat_search_offer,
+        commands::chat_search::open_chat_search_terms,
+        commands::model_install::download_chat_search_model,
+        commands::model_install::remove_chat_search_model,
         // Group 24 -- Local model install/management (items.id=436)
         commands::model_install::list_local_models,
         commands::model_install::install_local_model,
@@ -239,6 +261,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 29 -- Streamed chat reply cancellation (items.id=715,
         // decisions.id=874, 883)
         commands::chat_stream::cancel_chat_stream,
+        commands::chat_stream::get_reply_stream,
         // Group 30 -- API Chat: a conversation bound to one provider and model
         // (items.id=716, decisions.id=874, 875)
         commands::api_chat::create_api_chat,
@@ -328,6 +351,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::my_facts::stop_using_section,
         commands::my_facts::use_again_fact,
         commands::my_facts::use_again_section,
+        commands::my_facts::release_held_fact,
         // Group 43 -- Web Search: the card under a QR chat reply, the user's answer
         // to it, and nothing that takes an address (items.id=939, decisions.id=1007)
         commands::web_search::get_web_search_card,

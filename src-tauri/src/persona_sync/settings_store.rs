@@ -37,6 +37,9 @@ pub enum PersonaShareSyncSettingsError {
     Database(#[from] sqlx::Error),
     #[error("Validation error: {0}")]
     Validation(String),
+    /// The folder is refused; the text is the whole message.
+    #[error(transparent)]
+    Folder(#[from] crate::persistence::untrusted_folder_io::ShareFolderError),
     /// The encrypted file could not be opened (no key, epoch changed).
     #[error("{0}")]
     Keys(#[from] IntegrationKeysStoreError),
@@ -165,6 +168,7 @@ pub async fn set_persona_share_sync_folder(
             "folder_path must not be empty".to_owned(),
         ));
     }
+    crate::persistence::untrusted_folder_io::prepare_folder(folder_path).await?;
 
     let now = crate::providers::utils::now();
     let mut conn = open_integration_keys_db(user_id, key_hex).await?;
@@ -174,7 +178,8 @@ pub async fn set_persona_share_sync_folder(
             (persona_id, share_id, role, folder_path, updated_at)
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(persona_id, share_id)
-         DO UPDATE SET folder_path = excluded.folder_path, updated_at = excluded.updated_at",
+         DO UPDATE SET folder_path = excluded.folder_path, updated_at = excluded.updated_at,
+         last_content_hash = NULL",
     )
     .bind(persona_id)
     .bind(share_id)
@@ -307,6 +312,7 @@ mod tests {
 
     struct TestEnv {
         _tempdir: tempfile::TempDir,
+        folders: tempfile::TempDir,
         _lock: tokio::sync::MutexGuard<'static, ()>,
         saved_root: Option<String>,
     }
@@ -320,6 +326,15 @@ mod tests {
         }
     }
 
+    impl TestEnv {
+        /// An existing folder outside the data root.
+        fn folder(&self, name: &str) -> String {
+            let path = self.folders.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_str().unwrap().to_owned()
+        }
+    }
+
     async fn setup() -> TestEnv {
         let lock = ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
@@ -328,6 +343,7 @@ mod tests {
 
         TestEnv {
             _tempdir: tempdir,
+            folders: tempfile::tempdir().expect("failed to create tempdir"),
             _lock: lock,
             saved_root,
         }
@@ -344,14 +360,14 @@ mod tests {
 
     #[tokio::test]
     async fn set_then_get_round_trips() {
-        let _env = setup().await;
+        let env = setup().await;
         set_persona_share_sync_folder(
             USER,
             KEY,
             "persona-1",
             "share-1",
             SyncRole::Owner,
-            "/mnt/nas/family",
+            &env.folder("nas/family"),
         )
         .await
         .expect("set_persona_share_sync_folder must succeed");
@@ -360,7 +376,7 @@ mod tests {
             .await
             .expect("get must succeed")
             .expect("settings must exist after set");
-        assert_eq!(settings.folder_path, "/mnt/nas/family");
+        assert_eq!(settings.folder_path, env.folder("nas/family"));
         assert_eq!(settings.role, SyncRole::Owner);
         assert!(settings.last_synced_at.is_none());
         assert!(settings.last_pushed_at.is_none());
@@ -388,14 +404,14 @@ mod tests {
 
     #[tokio::test]
     async fn set_reconfigures_folder_path_rather_than_erroring() {
-        let _env = setup().await;
+        let env = setup().await;
         set_persona_share_sync_folder(
             USER,
             KEY,
             "persona-1",
             "share-1",
             SyncRole::Recipient,
-            "/mnt/old",
+            &env.folder("old"),
         )
         .await
         .unwrap();
@@ -405,7 +421,7 @@ mod tests {
             "persona-1",
             "share-1",
             SyncRole::Recipient,
-            "/mnt/new",
+            &env.folder("new"),
         )
         .await
         .expect("reconfiguring an already-set pair must not error");
@@ -414,19 +430,19 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(settings.folder_path, "/mnt/new");
+        assert_eq!(settings.folder_path, env.folder("new"));
     }
 
     #[tokio::test]
     async fn record_pull_result_ok_sets_last_synced_at_to_the_given_timestamp() {
-        let _env = setup().await;
+        let env = setup().await;
         set_persona_share_sync_folder(
             USER,
             KEY,
             "persona-1",
             "share-1",
             SyncRole::Recipient,
-            "/mnt/nas",
+            &env.folder("nas"),
         )
         .await
         .unwrap();
@@ -459,14 +475,14 @@ mod tests {
 
     #[tokio::test]
     async fn record_push_result_some_stamps_pushed_at_and_hash() {
-        let _env = setup().await;
+        let env = setup().await;
         set_persona_share_sync_folder(
             USER,
             KEY,
             "persona-1",
             "share-1",
             SyncRole::Owner,
-            "/mnt/nas",
+            &env.folder("nas"),
         )
         .await
         .unwrap();
@@ -484,14 +500,14 @@ mod tests {
 
     #[tokio::test]
     async fn record_push_result_none_leaves_hash_and_pushed_at_untouched() {
-        let _env = setup().await;
+        let env = setup().await;
         set_persona_share_sync_folder(
             USER,
             KEY,
             "persona-1",
             "share-1",
             SyncRole::Owner,
-            "/mnt/nas",
+            &env.folder("nas"),
         )
         .await
         .unwrap();
@@ -542,14 +558,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_path_is_not_readable_from_disk_without_the_key() {
-        let _env = setup().await;
+        let env = setup().await;
         set_persona_share_sync_folder(
             USER,
             KEY,
             "persona-1",
             "share-1",
             SyncRole::Owner,
-            "/mnt/SENTINEL-SHARE-PATH",
+            &env.folder("SENTINEL-SHARE-PATH"),
         )
         .await
         .unwrap();
@@ -581,6 +597,77 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(got.folder_path, "/mnt/SENTINEL-SHARE-PATH");
+        assert_eq!(got.folder_path, env.folder("SENTINEL-SHARE-PATH"));
+    }
+
+    /// items.id=1038: the folder must exist, and the refusal is the whole text.
+    #[tokio::test]
+    async fn set_refuses_a_folder_that_does_not_exist_and_stores_nothing() {
+        let env = setup().await;
+        let missing = format!("{}/missing", env.folder("nas"));
+        let error = set_persona_share_sync_folder(
+            USER,
+            KEY,
+            "persona-1",
+            "share-1",
+            SyncRole::Owner,
+            &missing,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Choose a folder that already exists.");
+        assert!(!std::path::Path::new(&missing).exists());
+        assert!(
+            get_persona_share_sync_settings(USER, KEY, "persona-1", "share-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn set_refuses_the_data_root_folder() {
+        let env = setup().await;
+        let data = env._tempdir.path().to_str().unwrap().to_owned();
+        let error = set_persona_share_sync_folder(
+            USER,
+            KEY,
+            "persona-1",
+            "share-1",
+            SyncRole::Owner,
+            &data,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, PersonaShareSyncSettingsError::Folder(_)));
+    }
+
+    /// NET-5: choosing a folder, the same one again included, forgets the
+    /// last content hash, so the next push writes there.
+    #[tokio::test]
+    async fn choosing_a_folder_forgets_the_content_hash() {
+        let env = setup().await;
+        for next in ["other", "other"] {
+            for folder in ["nas", next] {
+                set_persona_share_sync_folder(
+                    USER,
+                    KEY,
+                    "persona-1",
+                    "share-1",
+                    SyncRole::Owner,
+                    &env.folder(folder),
+                )
+                .await
+                .unwrap();
+                let settings = get_persona_share_sync_settings(USER, KEY, "persona-1", "share-1")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(settings.last_content_hash, None);
+                record_push_result(USER, KEY, "persona-1", "share-1", Ok(Some("abc")))
+                    .await
+                    .unwrap();
+            }
+        }
     }
 }

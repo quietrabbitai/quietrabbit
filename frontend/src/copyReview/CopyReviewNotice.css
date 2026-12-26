@@ -1,0 +1,22 @@
+/* The copy review's notices (items.id=416, 498), shared by every screen that
+ * copies saved text. index.css custom properties only. */
+
+/* items.id=416: native-copy Gate3 review UX (scanning/passed/blocked/
+   needs-review/failed) -- same treatment as send-error. */
+.copy-review__notice {
+  font-size: 14px;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.copy-review__notice--blocked,
+.copy-review__notice--failed {
+  border-color: var(--danger);
+}
+
+.copy-review__copy-now {
+  margin-left: 8px;
+}

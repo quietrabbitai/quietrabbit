@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::sync::{Mutex, RwLock};
 
@@ -136,6 +136,10 @@ fn main() {
     // at once unless this process was started as the probe.
     #[cfg(target_os = "linux")]
     quietrabbit_lib::cloud_chat_gpu_pane::sandbox::dispatch_probe_mode();
+
+    // items.id=1080: the interrupted-run recovery at sign-in takes every run
+    // left live that started before this moment.
+    quietrabbit_lib::providers::utils::record_process_start();
 
     // Audit M-9: nothing QR writes is readable by another local user. umask
     // 077 before any thread, file or child process, so the data root, the
@@ -321,6 +325,14 @@ async fn async_main() {
                     .clone();
                 app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
                     .on_key_leave(move |left| memory.clear_user(&left.user_id));
+                // items.id=1080: nor is any word of a reply sent to the window.
+                // The reply itself finishes and is saved as before (items.id=576).
+                let streams = app
+                    .state::<quietrabbit_lib::chat_stream::ChatStreamRegistry>()
+                    .inner()
+                    .clone();
+                app.state::<quietrabbit_lib::auth::registry::KeyRegistry>()
+                    .on_key_leave(move |left| streams.mute_user(&left.user_id));
                 // items.id=903: and no raise challenge outlives it either.
                 let challenges = app
                     .state::<quietrabbit_lib::conductor::document_raise::RaiseChallenges>()
@@ -350,6 +362,20 @@ async fn async_main() {
                                 .await;
                             log::info!("main: key left, {unloaded} local model unload(s) sent");
                         });
+                    });
+            }
+            // items.id=715, 1080: reply words go to the main window only.
+            {
+                let handle = app.handle().clone();
+                app.state::<quietrabbit_lib::chat_stream::ChatStreamRegistry>()
+                    .set_emitter(move |payload| {
+                        if let Err(e) = handle.emit_to(
+                            "main",
+                            quietrabbit_lib::chat_stream::MESSAGE_DELTA_EVENT,
+                            payload,
+                        ) {
+                            log::warn!("main: a reply event was not sent: {e}");
+                        }
                     });
             }
             // items.id=630: data-key rotation progress goes to the webview on
@@ -423,6 +449,38 @@ async fn async_main() {
                         // fn on a multi-thread runtime (this project's
                         // tokio dependency uses the "full" feature set,
                         // which includes rt-multi-thread).
+                        // items.id=1083: before the migration creates or
+                        // touches shared.db.
+                        let recovered = tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(
+                                quietrabbit_lib::persistence::shared_spare::recover(
+                                    &quietrabbit_lib::providers::utils::get_data_root(),
+                                ),
+                            )
+                        });
+                        use quietrabbit_lib::persistence::shared_spare::Outcome;
+                        let wrong = match recovered {
+                            Ok(Outcome::Fine | Outcome::Restored) => None,
+                            Ok(Outcome::DamagedNoSpare) => Some(
+                                "Quiet Rabbit's main file is damaged and there is no spare copy.",
+                            ),
+                            Ok(Outcome::MissingNoSpare) => Some(
+                                "Quiet Rabbit's main file is missing and there is no spare copy, \
+                                 but there are accounts on this computer.",
+                            ),
+                            Err(e) => {
+                                log::error!("main: couldn't use the spare copy: {e}");
+                                Some("Quiet Rabbit couldn't restore its main file from the spare copy.")
+                            }
+                        };
+                        if let Some(message) = wrong {
+                            abort_startup(
+                                app.handle(),
+                                message,
+                                "Don't delete anything, and ask for help.",
+                            );
+                            return Ok(());
+                        }
                         let migration_result = tokio::task::block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(
                                 quietrabbit_lib::persistence::migrations::migrate_shared_db(),
@@ -512,6 +570,11 @@ async fn async_main() {
                                 // Efficiency 1 Fix A: the key epoch check of every
                                 // store open reads through this pool.
                                 quietrabbit_lib::auth::epoch_guard::register_shared_pool(&pool);
+                                tokio::task::block_in_place(|| {
+                                    tokio::runtime::Handle::current().block_on(
+                                        quietrabbit_lib::persistence::shared_spare::refresh(&pool),
+                                    )
+                                });
                                 app.manage(pool);
                             }
                             // PROC-8: without the pool every command and sweep
@@ -1024,6 +1087,15 @@ async fn async_main() {
                 },
             );
 
+            // items.id=1098: gives past messages the vectors search by meaning
+            // compares, when nothing else runs (chat_search/indexer.rs).
+            let chat_index_handle = app.handle().clone();
+            quietrabbit_lib::task_supervision::spawn_supervised(
+                "chat_search_index",
+                true,
+                move || quietrabbit_lib::chat_search::indexer::run(chat_index_handle.clone()),
+            );
+
             Ok(())
         })
         // No Moved/Resized handling here anymore (items.id=202 real
@@ -1274,6 +1346,8 @@ async fn async_main() {
             if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() {
                 log::info!("main: RunEvent::Exit — closing panes and shutting down CEF");
                 quietrabbit_lib::cloud_chat_gpu_pane::pane_host::close_all_panes();
+                // items.id=992: the closes above are only asked for.
+                wait_for_browsers_to_close();
                 cef::shutdown();
             }
             // items.id=1012: WebKitGTK's helper processes are children of this
@@ -1319,9 +1393,9 @@ async fn async_main() {
                 .get_webview_window("main")
                 .expect("quietrabbit: main window not found on RunEvent::Ready");
             // items.id=646: with CEF unavailable there is nothing to composite,
-            // so the pane host (GLArea, wgpu) and its redraw timer are skipped.
-            // items.id=1010: a skipped host (None) gets neither the rig hooks
-            // nor the redraw timer.
+            // so the pane host (GLArea, wgpu) is skipped. items.id=1010: a
+            // skipped host (None) gets no rig hooks either. The pane host
+            // runs its own redraw timer while a pane is open (items.id=1093).
             #[cfg(target_os = "linux")]
             let open_pane_count =
                 if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() {
@@ -1332,36 +1406,15 @@ async fn async_main() {
                 } else {
                     None
                 };
-            #[cfg(target_os = "linux")]
+            // items.id=860: debug-only rig hooks (scratch runs); absent flags change
+            // nothing. DEV-ONLY: compiled out of release builds (tests/rig_gate.rs).
+            #[cfg(all(target_os = "linux", debug_assertions))]
             if let Some(open_pane_count) = open_pane_count {
-                // items.id=860: debug-only rig hooks (scratch runs); absent flags change
-                // nothing. DEV-ONLY: compiled out of release builds (tests/rig_gate.rs).
                 #[cfg(debug_assertions)]
-                quietrabbit_lib::rig_hooks::spawn_from_process_args(
-                    app_handle,
-                    open_pane_count.clone(),
-                );
-
-                // Replaces the old freeze-bug heartbeat thread (a 16ms
-                // run_on_main_thread(|| {}) loop whose entire purpose was
-                // forcing tao's own blocking GTK loop to notice a SECOND,
-                // GTK-invisible winit/Wayland connection -- see pane_host.rs's
-                // module docs on why that whole problem class no longer
-                // exists). This timeout is a real, first-class GSource on
-                // GTK's own main loop -- not a workaround for a blind spot,
-                // just the normal way to drive a periodic redraw. Gated on
-                // open_pane_count > 0 for the same on-demand-cost reason as
-                // before (items.id=223): a user who never opens Cloud Chat pays
-                // nothing here. 16ms matches the old cadence (~60fps) and
-                // CEF's own windowless_frame_rate: 60 (pane_host.rs).
-                glib::source::timeout_add_local(std::time::Duration::from_millis(16), move || {
-                    let count = open_pane_count.load(std::sync::atomic::Ordering::Relaxed);
-                    if count > 0 {
-                        quietrabbit_lib::cloud_chat_gpu_pane::pane_host::queue_draw();
-                    }
-                    glib::ControlFlow::Continue
-                });
+                quietrabbit_lib::rig_hooks::spawn_from_process_args(app_handle, open_pane_count);
             }
+            #[cfg(all(target_os = "linux", not(debug_assertions)))]
+            let _ = open_pane_count;
 
             // items.id=842: SIGINT, SIGTERM and SIGHUP leave through the
             // same path a window close does (ExitRequested, RunEvent::Exit,
@@ -1375,6 +1428,23 @@ async fn async_main() {
             install_exit_signal_handlers(app_handle.clone());
         }
     });
+}
+
+/// How long the exit waits for CEF's browsers to close (items.id=992).
+const BROWSER_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits for the browsers to close and logs the outcome, in numbers only.
+fn wait_for_browsers_to_close() {
+    let started = std::time::Instant::now();
+    let left = quietrabbit_lib::cloud_chat_gpu_pane::pane_host::wait_for_browsers_closed(
+        BROWSER_CLOSE_WAIT,
+    );
+    let ms = started.elapsed().as_millis();
+    if left == 0 {
+        log::info!("main: RunEvent::Exit — CEF browsers closed in {ms} ms");
+    } else {
+        log::warn!("main: RunEvent::Exit — {left} CEF browser(s) still open after {ms} ms");
+    }
 }
 
 /// Signals that stop the app through the normal exit path (items.id=842).
@@ -1573,6 +1643,46 @@ mod tests {
         let first_cleanup = at("quietrabbit_lib::privacy_model::runtime::cancel();");
         assert!(handler < limit && limit < off_screen && off_screen < first_cleanup);
         assert!(production.contains("display.flush();"));
+    }
+
+    /// items.id=992: the exit waits, between asking the panes to close and
+    /// shutting CEF down. A textual check of this file.
+    #[test]
+    fn the_exit_handler_waits_for_browsers_before_cef_shutdown() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("split always yields a first part");
+        let handler = production
+            .split("if let tauri::RunEvent::Exit = event {")
+            .nth(1)
+            .expect("the exit handler");
+        let at = |needle: &str| {
+            handler
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs no longer contains `{needle}`"))
+        };
+        let close = at("pane_host::close_all_panes();");
+        let wait = at("wait_for_browsers_to_close();");
+        let shutdown = at("cef::shutdown();");
+        assert!(close < wait && wait < shutdown);
+        assert!(production.contains("from_secs(2);"));
+    }
+
+    /// items.id=1080: the process start is recorded in main(), before Tauri
+    /// exists and so before any command can write a run.
+    #[test]
+    fn the_process_start_is_recorded_before_the_app_is_built() {
+        let main = include_str!("main.rs");
+        let main = &main[..main.find("#[cfg(test)]").expect("test module")];
+        let record = main
+            .find("quietrabbit_lib::providers::utils::record_process_start();")
+            .expect("main() must record the process start");
+        let builder = main
+            .find("tauri::Builder::default()")
+            .expect("the Tauri builder");
+        assert!(record < builder);
     }
 
     /// items.id=667: the single-instance plugin must be registered after both

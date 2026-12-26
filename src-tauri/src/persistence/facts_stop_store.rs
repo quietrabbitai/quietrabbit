@@ -223,6 +223,7 @@ struct Stopped {
     cross: bool,
     origin: Option<String>,
     metadata: serde_json::Value,
+    restricted: Option<i64>,
 }
 
 fn stopped_from(r: &sqlx::sqlite::SqliteRow) -> Result<Stopped, FactsViewError> {
@@ -235,6 +236,7 @@ fn stopped_from(r: &sqlx::sqlite::SqliteRow) -> Result<Stopped, FactsViewError> 
     }
     let cross: i64 = r.try_get("cross_persona_export").map_err(db)?;
     Ok(Stopped {
+        restricted: r.try_get("restricted").map_err(db)?,
         id: r.try_get("id").map_err(db)?,
         entity_id: r.try_get("entity_id").map_err(db)?,
         label: r.try_get("field_name").map_err(db)?,
@@ -252,7 +254,7 @@ fn stopped_from(r: &sqlx::sqlite::SqliteRow) -> Result<Stopped, FactsViewError> 
 
 const STOPPED_COLUMNS: &str = "id, entity_id, field_name, field_value, sensitivity, \
     abstraction_tier2, abstraction_tier3, source, source_persona_id, \
-    cross_persona_export, origin_persona_id, extra_metadata";
+    cross_persona_export, origin_persona_id, extra_metadata, restricted";
 
 /// Is a value in use for this (entity, label)?
 async fn active_exists(
@@ -276,7 +278,7 @@ async fn active_exists(
 
 /// Start a NEW active row with the stopped row's value, from now (invariant 8).
 async fn restore_row(conn: &mut SqliteConnection, s: &Stopped) -> Result<(), FactsViewError> {
-    create_entity_fact_with_policy_conn(
+    let restored = create_entity_fact_with_policy_conn(
         conn,
         s.entity_id.as_deref(),
         &s.label,
@@ -292,6 +294,16 @@ async fn restore_row(conn: &mut SqliteConnection, s: &Stopped) -> Result<(), Fac
     )
     .await
     .map_err(db)?;
+    // items.id=973: the restored value keeps the mark it was stopped with. A mark the
+    // new row inherited from a later row of the same label stays: it never goes down.
+    if s.restricted.is_some() {
+        sqlx::query("UPDATE entity_facts SET restricted = ? WHERE id = ? AND restricted IS NOT 1")
+            .bind(s.restricted)
+            .bind(&restored)
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+    }
     Ok(())
 }
 

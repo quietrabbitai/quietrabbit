@@ -20,23 +20,13 @@
 // keeps a periodic sweep from writing anything when nothing has actually
 // changed since the last push.
 //
-// DELIVERY FORMAT: unlike group.db's per-document .qrsync files (each its
-// own small SQLCipher-encrypted SQLite database, symmetric-key encrypted),
-// this module's shared-folder artifact is the raw X25519 envelope itself
-// (sharing_keypair::encrypt_to_public_key's own wire format) written
-// directly as bytes -- extension .qrshare, not .qrsync, because the format
-// genuinely differs and conflating them in the shared folder would be
-// misleading to anyone poking at it. No SQLCipher wrapper: the asymmetric
-// envelope already provides the confidentiality guarantee a shared,
-// potentially third-party-synced folder needs; wrapping it in a second,
-// symmetric-key encryption layer would add nothing. Single canonical
-// filename per share, overwritten each push (same "newer" contract as
-// group.db, via an emitted_at field inside the decrypted payload rather
-// than filesystem mtimes -- not reliable across heterogeneous NAS/cloud
-// clients). Written via a temp-file-then-rename, a small, deliberate
-// improvement over group_sync::engine's own accepted no-atomicity gap: this
-// format has no page-level integrity mechanism of its own the way a
-// SQLCipher file does, so a concurrent reader mid-write matters more here.
+// DELIVERY FORMAT: one file per share, extension .qrshare, overwritten on
+// each push. Its layout, signature and sequence number are auth::persona_update
+// (items.id=1038, decisions.id=1015): sealed under the share's own key, signed
+// by the sender, and applied only if its number is higher than the last one.
+// Not .qrsync, which is a SQLCipher database. Written and read only through
+// persistence::untrusted_folder_io: other programs can write the folder. It
+// stages into a temp file and renames.
 //
 // RECONCILIATION MODEL: reuses decisions.id=502's existing provenance
 // framework (source_registry_store::refresh_verdict_conn /
@@ -100,14 +90,18 @@ use sqlx::SqliteConnection;
 use thiserror::Error;
 use x25519_dalek::StaticSecret;
 
-use crate::auth::persona_sharing::{SharedEntityFact, SharedVoiceProfileEntry};
+use crate::auth::persona_grant;
+use crate::auth::persona_identity::IdentityError;
+use crate::auth::persona_sharing::{ShareType, SharedEntityFact, SharedVoiceProfileEntry};
+use crate::auth::persona_update::{self, UpdateKind};
 use crate::auth::registry::KeyRegistry;
-use crate::auth::sharing_keypair::{self, SharingKeypairError};
+use crate::auth::sharing_keypair::SharingKeypairError;
 use crate::persistence::entity_store::{
     self, Entity, EntityFilter, EntityUpdate, OwnerFilter, ParentFilter,
 };
 use crate::persistence::personal_store::{self, PersonalStoreError};
 use crate::persistence::source_registry_store::{self, RefreshVerdict};
+use crate::persistence::untrusted_folder_io;
 use crate::persona_sync::settings_store::{self, PersonaShareSyncSettingsError};
 
 /// Versions PersonaSyncUpdatePayload's wire shape. Deliberately a distinct
@@ -142,6 +136,8 @@ pub enum PersonaSyncError {
     Database(#[from] sqlx::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Folder(#[from] crate::persistence::untrusted_folder_io::ShareFolderError),
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("Personal store error: {0}")]
@@ -154,6 +150,9 @@ pub enum PersonaSyncError {
     PersonaSharing(#[from] crate::auth::persona_sharing::PersonaSharingError),
     #[error("Validation error: {0}")]
     Validation(String),
+    /// Shown as it is.
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
 }
 
 // ---------------------------------------------------------------------------
@@ -172,12 +171,8 @@ pub enum PersonaSyncError {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct PersonaSyncUpdatePayload {
     schema_version: String,
-    /// RFC3339 (providers::utils::now()), stamped fresh by the pusher on
-    /// every push. Compared lexicographically against the recipient's own
-    /// last_synced_at to decide "is this newer" -- filesystem mtimes are not
-    /// trustworthy across heterogeneous NAS/cloud-sync clients, same
-    /// reasoning group_sync::engine's own header gives for using
-    /// documents.updated_at instead.
+    /// RFC3339, when this was pushed. What is newer is decided by the file's
+    /// sequence number (auth::persona_update), never by a time.
     emitted_at: String,
     entities: Vec<Entity>,
     entity_facts: Vec<SharedEntityFact>,
@@ -187,39 +182,6 @@ struct PersonaSyncUpdatePayload {
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
-
-fn sync_dir(folder_path: &str, share_id: &str) -> std::path::PathBuf {
-    std::path::Path::new(folder_path)
-        .join("quietrabbit")
-        .join("persona-shares")
-        .join(share_id)
-}
-
-fn sync_file_path(folder_path: &str, share_id: &str) -> std::path::PathBuf {
-    sync_dir(folder_path, share_id).join("update.qrshare")
-}
-
-// ---------------------------------------------------------------------------
-// Envelope file I/O
-// ---------------------------------------------------------------------------
-
-/// Write `bytes` to `path` via a temp-file-then-rename, creating parent
-/// directories as needed. See this module's own header (DELIVERY FORMAT) on
-/// why this format gets atomicity group_sync::engine's own artifacts don't.
-/// items.id=657 rider (items.id=640): the one shared atomic write, which
-/// also syncs the file before the rename and the folder after it.
-async fn write_envelope_atomic(
-    path: &std::path::Path,
-    bytes: &[u8],
-) -> Result<(), PersonaSyncError> {
-    crate::persistence::ingest_blob::write_file_atomic(path, bytes)
-        .await
-        .map_err(|e| match e {
-            crate::persistence::ingest_blob::IngestBlobError::Io(io) => io,
-            other => std::io::Error::other(other.to_string()),
-        })?;
-    Ok(())
-}
 
 /// Deterministic hash of the content that would be pushed, over the same
 /// three fields the payload itself carries but excluding emitted_at (which
@@ -418,7 +380,9 @@ async fn find_source_registry_id(
 // ---------------------------------------------------------------------------
 
 /// (share_id, source_persona_id, recipient_user_id) for every accepted
-/// SYNCED share owned by a persona `user_id` owns.
+/// SYNCED share owned by a persona `user_id` owns. View-only shares are
+/// persona_view_sync's: both modules write the same file and settings row, so
+/// this one must never touch them (items.id=1038).
 async fn list_outbound_shares(
     pool: &sqlx::SqlitePool,
     user_id: &str,
@@ -428,7 +392,7 @@ async fn list_outbound_shares(
         "SELECT pps.id, pps.source_persona_id, pps.recipient_user_id
          FROM pending_persona_shares pps
          JOIN user_personas up ON up.persona_id = pps.source_persona_id
-         WHERE up.user_id = ? AND pps.status = 'accepted'",
+         WHERE up.user_id = ? AND pps.status = 'accepted' AND pps.share_type = 'synced'",
     )
     .bind(user_id)
     .fetch_all(&mut *conn)
@@ -458,7 +422,7 @@ async fn list_inbound_shares(
     let mut conn = pool.acquire().await?;
     let rows = sqlx::query(
         "SELECT id, materialized_persona_id FROM pending_persona_shares
-         WHERE recipient_user_id = ? AND status = 'accepted'
+         WHERE recipient_user_id = ? AND status = 'accepted' AND share_type = 'synced'
          AND materialized_persona_id IS NOT NULL",
     )
     .bind(recipient_user_id)
@@ -573,6 +537,19 @@ async fn push_if_changed(
         // no-op, matching group_sync::engine's own contract.
         return Ok(false);
     };
+    // Paused while the folder is not there: nothing is created, no hash.
+    untrusted_folder_io::check_folder(&settings.folder_path).await?;
+    // With whom and which Persona, from this account's own record.
+    let outgoing = persona_update::outgoing(
+        pool,
+        owner_user_id,
+        owner_personal_key_hex,
+        share_id,
+        ShareType::Synced,
+        owner_persona_id,
+        recipient_user_id,
+    )
+    .await?;
 
     let active_entities = entity_store::list_entities(
         owner_user_id,
@@ -616,14 +593,6 @@ async fn push_if_changed(
         return Ok(false);
     }
 
-    let recipient_public_key = sharing_keypair::get_public_key(pool, recipient_user_id)
-        .await?
-        .ok_or_else(|| {
-            PersonaSyncError::Validation(format!(
-                "Recipient user '{recipient_user_id}' has no registered sharing public key"
-            ))
-        })?;
-
     let payload = PersonaSyncUpdatePayload {
         schema_version: PERSONA_SYNC_UPDATE_PAYLOAD_SCHEMA_VERSION.to_owned(),
         emitted_at: crate::providers::utils::now(),
@@ -631,11 +600,12 @@ async fn push_if_changed(
         entity_facts,
         voice_profile_entries,
     };
-    let plaintext = serde_json::to_vec(&payload)?;
-    let envelope = sharing_keypair::encrypt_to_public_key(&recipient_public_key, &plaintext)?;
+    let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&payload)?);
+    let sequence =
+        persona_update::reserve_sequence(owner_user_id, owner_personal_key_hex, share_id).await?;
+    let envelope = outgoing.seal(share_id, UpdateKind::Content, sequence, &plaintext)?;
 
-    let path = sync_file_path(&settings.folder_path, share_id);
-    write_envelope_atomic(&path, &envelope).await?;
+    untrusted_folder_io::write_update(&settings.folder_path, share_id, envelope).await?;
 
     settings_store::record_push_result(
         owner_user_id,
@@ -660,7 +630,6 @@ async fn pull_all_accepted_shares(
     pool: &sqlx::SqlitePool,
     recipient_user_id: &str,
     recipient_personal_key_hex: &str,
-    sharing_private_key: &StaticSecret,
 ) {
     let shares = match list_inbound_shares(pool, recipient_user_id).await {
         Ok(s) => s,
@@ -673,12 +642,19 @@ async fn pull_all_accepted_shares(
     };
 
     for (share_id, persona_id) in shares {
+        // shared.db has it as accepted: an accept that stopped just before
+        // saying so is finished now.
+        if let Err(e) =
+            persona_grant::complete(recipient_user_id, recipient_personal_key_hex, &share_id).await
+        {
+            log::warn!("persona_sync: could not mark share={share_id} finished: {e}");
+        }
         let result = pull_if_newer(
             recipient_user_id,
             &persona_id,
             recipient_personal_key_hex,
             &share_id,
-            sharing_private_key,
+            pool,
         )
         .await;
 
@@ -707,7 +683,7 @@ async fn pull_if_newer(
     persona_id: &str,
     recipient_personal_key_hex: &str,
     share_id: &str,
-    sharing_private_key: &StaticSecret,
+    pool: &sqlx::SqlitePool,
 ) -> Result<bool, PersonaSyncError> {
     let Some(settings) = settings_store::get_persona_share_sync_settings(
         recipient_user_id,
@@ -719,33 +695,59 @@ async fn pull_if_newer(
     else {
         return Ok(false);
     };
+    untrusted_folder_io::check_folder(&settings.folder_path).await?;
+    // The folder is there again: an earlier "paused" no longer holds, and a
+    // failure below is recorded afresh.
+    if settings.last_error.is_some() {
+        settings_store::record_push_result(
+            recipient_user_id,
+            recipient_personal_key_hex,
+            persona_id,
+            share_id,
+            Ok(None),
+        )
+        .await?;
+    }
 
-    let path = sync_file_path(&settings.folder_path, share_id);
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Nobody has pushed anything yet -- not a failure.
-            return Ok(false);
-        }
-        Err(e) => return Err(e.into()),
+    let incoming = persona_update::incoming(
+        pool,
+        recipient_user_id,
+        recipient_personal_key_hex,
+        share_id,
+        ShareType::Synced,
+        Some(persona_id),
+    )
+    .await?;
+
+    let Some(bytes) = untrusted_folder_io::read_update(&settings.folder_path, share_id).await?
+    else {
+        // Nobody has pushed anything yet -- not a failure.
+        return Ok(false);
     };
 
-    let plaintext = sharing_keypair::decrypt_own_envelope(sharing_private_key, &bytes)?;
-    let payload: PersonaSyncUpdatePayload = serde_json::from_slice(&plaintext)?;
-
-    let is_newer = match &settings.last_synced_at {
-        None => true,
-        Some(last) => payload.emitted_at.as_str() > last.as_str(),
-    };
-    if !is_newer {
+    let (kind, sequence, plaintext) = incoming.open(share_id, &bytes)?;
+    if kind != UpdateKind::Content {
+        return Err(PersonaSyncError::Validation(
+            "A synced share has no revoke".to_owned(),
+        ));
+    }
+    if !incoming.is_new(sequence)? {
         return Ok(false);
     }
+    let payload: PersonaSyncUpdatePayload = serde_json::from_slice(&plaintext)?;
 
     apply_update(
         recipient_user_id,
         persona_id,
         recipient_personal_key_hex,
         &payload,
+    )
+    .await?;
+    persona_update::applied(
+        recipient_user_id,
+        recipient_personal_key_hex,
+        share_id,
+        sequence,
     )
     .await?;
 
@@ -898,6 +900,19 @@ async fn apply_update(
             if known.is_some() {
                 continue;
             }
+            // items.id=973: a value marked here is kept, not replaced by the owner's.
+            let marked: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM entity_facts
+                 WHERE field_name = ? AND entity_id IS ? AND valid_until IS NULL
+                   AND restricted = 1",
+            )
+            .bind(&fact.field_name)
+            .bind(&fact.entity_id)
+            .fetch_optional(&mut conn)
+            .await?;
+            if marked.is_some() {
+                continue;
+            }
 
             let should_apply = match &fact.entity_id {
                 None => true,
@@ -994,7 +1009,8 @@ async fn apply_update(
                     for field_name in &missing_fields {
                         sqlx::query(
                             "UPDATE entity_facts SET valid_until = ?
-                             WHERE entity_id = ? AND field_name = ? AND valid_until IS NULL",
+                             WHERE entity_id = ? AND field_name = ? AND valid_until IS NULL
+                               AND restricted IS NOT 1",
                         )
                         .bind(&now)
                         .bind(entity_id)
@@ -1056,7 +1072,8 @@ async fn apply_update(
             }
             sqlx::query(
                 "UPDATE entity_facts SET valid_until = ?
-                 WHERE entity_id IS NULL AND field_name = ? AND valid_until IS NULL",
+                 WHERE entity_id IS NULL AND field_name = ? AND valid_until IS NULL
+                   AND restricted IS NOT 1",
             )
             .bind(&now)
             .bind(&field_name)
@@ -1302,12 +1319,11 @@ async fn apply_synced_fact(
 /// logged in. Called from main.rs's existing periodic timer, alongside
 /// group_sync's own pull sweep -- same interval, no second timer.
 pub async fn run_periodic_sweep(pool: &sqlx::SqlitePool, key_registry: &KeyRegistry) {
-    let Some((user_id, personal_key_hex, sharing_private_key_bytes)) = key_registry
+    let Some((user_id, personal_key_hex)) = key_registry
         .with_key(|k| {
             (
                 k.user_id.clone(),
                 crate::auth::registry::key_hex(&k.data_key),
-                zeroize::Zeroizing::new(k.sharing_private_key),
             )
         })
         .await
@@ -1322,10 +1338,8 @@ pub async fn run_periodic_sweep(pool: &sqlx::SqlitePool, key_registry: &KeyRegis
     else {
         return;
     };
-    let sharing_private_key = StaticSecret::from(*sharing_private_key_bytes);
-
     push_all_owned_shares(pool, &user_id, &personal_key_hex).await;
-    pull_all_accepted_shares(pool, &user_id, &personal_key_hex, &sharing_private_key).await;
+    pull_all_accepted_shares(pool, &user_id, &personal_key_hex).await;
 }
 
 /// Pull every accepted inbound share once, immediately. Called right after
@@ -1338,9 +1352,8 @@ pub async fn pull_all_accepted_shares_on_login(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     personal_key_hex: &str,
-    sharing_private_key: &StaticSecret,
 ) {
-    pull_all_accepted_shares(pool, user_id, personal_key_hex, sharing_private_key).await;
+    pull_all_accepted_shares(pool, user_id, personal_key_hex).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1353,8 +1366,21 @@ mod tests {
     use crate::auth::kdf;
     use crate::auth::persona_sharing::{send_persona_share, ShareType};
     use crate::auth::sharing_keypair as sk;
+    use crate::persistence::identity_store;
     use crate::persistence::persona_store;
     use crate::test_support::ENV_MUTEX;
+
+    /// Where persistence::untrusted_folder_io puts an update; for the tests.
+    fn sync_dir(folder_path: &str, share_id: &str) -> std::path::PathBuf {
+        std::path::Path::new(folder_path)
+            .join("quietrabbit")
+            .join("persona-shares")
+            .join(share_id)
+    }
+
+    fn sync_file_path(folder_path: &str, share_id: &str) -> std::path::PathBuf {
+        sync_dir(folder_path, share_id).join("update.qrshare")
+    }
 
     struct TestEnv {
         _tempdir: tempfile::TempDir,
@@ -1440,6 +1466,54 @@ mod tests {
         (user_id, persona_id, key_hex, sharing_private_key)
     }
 
+    /// items.id=1038: neither sweep query of this module takes a view-only
+    /// share, whatever columns shared.db fills in.
+    #[tokio::test]
+    async fn the_synced_sweep_lists_no_view_only_share() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x71).await;
+        let (recipient_id, recipient_persona, recipient_key, _) =
+            make_user_with_persona(pool, "Bob", 0x72).await;
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::ViewOnly,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE pending_persona_shares SET status = 'accepted', materialized_persona_id = ?
+             WHERE id = ?",
+        )
+        .bind(&recipient_persona)
+        .bind(&share_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        assert!(list_outbound_shares(pool, &owner_id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(list_inbound_shares(pool, &recipient_id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     async fn entity_row(user_id: &str, persona_id: &str, key_hex: &str, entity_id: &str) -> Entity {
         entity_store::get_entity(user_id, persona_id, key_hex, entity_id)
             .await
@@ -1469,6 +1543,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1537,6 +1619,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1595,7 +1685,8 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key, _) =
             make_user_with_persona(pool, "Alice", 0x17).await;
-        let (recipient_id, _, _, recipient_priv) = make_user_with_persona(pool, "Bob", 0x27).await;
+        let (recipient_id, _, recipient_key, recipient_priv) =
+            make_user_with_persona(pool, "Bob", 0x27).await;
 
         entity_store::create_entity(
             &owner_id,
@@ -1610,6 +1701,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1617,6 +1716,16 @@ mod tests {
             &owner_key,
             &recipient_id,
             ShareType::Synced,
+        )
+        .await
+        .unwrap();
+
+        let recipient_persona = accept_and_provision_sync(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key,
+            &recipient_priv,
         )
         .await
         .unwrap();
@@ -1665,8 +1774,20 @@ mod tests {
         // Not just "a file exists" -- confirm it's the real payload: decrypts
         // with the recipient's own key and carries the entity just created.
         let bytes = tokio::fs::read(&final_path).await.unwrap();
-        let plaintext = sharing_keypair::decrypt_own_envelope(&recipient_priv, &bytes)
-            .expect("the written file must decrypt with the recipient's own sharing key");
+        let incoming = persona_update::incoming(
+            pool,
+            &recipient_id,
+            &recipient_key,
+            &share_id,
+            ShareType::Synced,
+            Some(&recipient_persona),
+        )
+        .await
+        .unwrap();
+        let (kind, _, plaintext) = incoming
+            .open(&share_id, &bytes)
+            .expect("the written file must open with the recipient's record of the share");
+        assert_eq!(kind, UpdateKind::Content);
         let payload: PersonaSyncUpdatePayload = serde_json::from_slice(&plaintext).unwrap();
         assert_eq!(payload.entities.len(), 1);
         assert_eq!(payload.entities[0].display_name, "Contact");
@@ -1744,6 +1865,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1819,15 +1948,9 @@ mod tests {
         .expect("push_if_changed must succeed");
         assert!(pushed);
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed");
         assert!(applied);
 
         let mut conn = personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
@@ -1877,6 +2000,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -1959,15 +2090,9 @@ mod tests {
         .expect("push_if_changed must succeed");
         assert!(pushed);
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed despite child-before-parent payload order");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed despite child-before-parent payload order");
         assert!(applied);
 
         let mut conn = personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
@@ -1994,7 +2119,7 @@ mod tests {
         let pool = &_env.pool;
         let (owner_id, owner_persona, owner_key, _) =
             make_user_with_persona(pool, "Alice", 0x13).await;
-        let (recipient_id, _, _, _) = make_user_with_persona(pool, "Bob", 0x23).await;
+        let (recipient_id, _, recipient_key, _) = make_user_with_persona(pool, "Bob", 0x23).await;
 
         entity_store::create_entity(
             &owner_id,
@@ -2008,6 +2133,14 @@ mod tests {
         )
         .await
         .unwrap();
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2081,6 +2214,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2164,15 +2305,9 @@ mod tests {
         .await
         .unwrap();
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed even when every change conflicts");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed even when every change conflicts");
         assert!(
             applied,
             "the sweep ran and recorded a newer snapshot, even though nothing was applied"
@@ -2225,6 +2360,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2309,15 +2452,9 @@ mod tests {
         .await
         .unwrap();
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed even when every change conflicts");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed even when every change conflicts");
         assert!(
             applied,
             "the sweep ran and recorded a newer snapshot, even though nothing was applied"
@@ -2376,6 +2513,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2443,15 +2588,9 @@ mod tests {
         )
         .await
         .unwrap();
-        pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .unwrap();
+        pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .unwrap();
 
         let entity = entity_row(&recipient_id, &persona_id, &recipient_key, &entity_id).await;
         assert_eq!(entity.status, "deleted_in_source");
@@ -2495,6 +2634,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2570,15 +2717,9 @@ mod tests {
         .expect("push_if_changed must succeed");
         assert!(pushed);
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed");
         assert!(applied);
 
         let mut conn = personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
@@ -2629,6 +2770,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2705,15 +2854,9 @@ mod tests {
         )
         .await
         .unwrap();
-        pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .unwrap();
+        pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .unwrap();
 
         {
             let mut conn =
@@ -2758,15 +2901,9 @@ mod tests {
         .expect("push_if_changed must succeed");
         assert!(pushed);
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed");
         assert!(applied);
 
         let mut conn = personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
@@ -2836,6 +2973,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -2925,15 +3070,9 @@ mod tests {
         .await
         .unwrap();
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed even when retirement is held back");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed even when retirement is held back");
         assert!(applied);
 
         let mut conn = personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
@@ -2987,6 +3126,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -3040,15 +3187,9 @@ mod tests {
         )
         .await
         .unwrap();
-        pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .unwrap();
+        pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .unwrap();
 
         // Owner deletes the entry entirely (personal_store::delete_voice_
         // profile_entry -- a real, if previously uncalled, hard delete) and
@@ -3077,15 +3218,9 @@ mod tests {
         .expect("push_if_changed must succeed");
         assert!(pushed);
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed");
         assert!(applied);
 
         let mut conn = personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
@@ -3126,6 +3261,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -3179,15 +3322,9 @@ mod tests {
         )
         .await
         .unwrap();
-        pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .unwrap();
+        pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .unwrap();
 
         // The recipient edits the voice profile locally -- same
         // items.id=306 guard exercised in a_local_voice_profile_edit_after_
@@ -3230,15 +3367,9 @@ mod tests {
         .await
         .unwrap();
 
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed even when retirement is held back");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed even when retirement is held back");
         assert!(applied);
 
         let mut conn = personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
@@ -3276,6 +3407,14 @@ mod tests {
         let (recipient_id, _, recipient_key, recipient_priv) =
             make_user_with_persona(pool, "Bob", 0x2b).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -3349,15 +3488,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let applied = pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .expect("pull_if_newer must succeed even with an empty owner payload");
+        let applied = pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .expect("pull_if_newer must succeed even with an empty owner payload");
         assert!(applied);
 
         let mut conn = personal_store::open_personal_db(&recipient_id, &persona_id, &recipient_key)
@@ -3388,6 +3521,14 @@ mod tests {
         let (recipient_id, _, recipient_key, recipient_priv) =
             make_user_with_persona(pool, "Bob", 0x2b).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -3497,15 +3638,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .unwrap());
+        assert!(
+            pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool,)
+                .await
+                .unwrap()
+        );
 
         assert_eq!(state(saved).await.as_deref(), Some("user_created"));
         assert_eq!(state(marked).await.as_deref(), Some("pristine"));
@@ -3522,6 +3659,14 @@ mod tests {
         let (recipient_id, _, recipient_key, recipient_priv) =
             make_user_with_persona(pool, "Bob", 0x26).await;
 
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
         let share_id = send_persona_share(
             pool,
             &owner_id,
@@ -3597,15 +3742,9 @@ mod tests {
         )
         .await
         .unwrap());
-        pull_if_newer(
-            &recipient_id,
-            &persona_id,
-            &recipient_key,
-            &share_id,
-            &recipient_priv,
-        )
-        .await
-        .unwrap();
+        pull_if_newer(&recipient_id, &persona_id, &recipient_key, &share_id, pool)
+            .await
+            .unwrap();
 
         assert!(
             entity_store::get_entity(&recipient_id, &persona_id, &recipient_key, &plain_id)
@@ -3646,7 +3785,6 @@ mod tests {
         recipient_id: String,
         persona_id: String,
         recipient_key: String,
-        recipient_priv: StaticSecret,
         share_id: String,
         _folder: tempfile::TempDir,
     }
@@ -3675,6 +3813,14 @@ mod tests {
             let (recipient_id, _, recipient_key, recipient_priv) =
                 make_user_with_persona(pool, "Bob", fills.1).await;
             seed(owner_id.clone(), owner_persona.clone(), owner_key.clone()).await;
+            crate::auth::persona_identity::check_each_other_for_test(
+                pool,
+                &owner_id,
+                &owner_key,
+                &recipient_id,
+                &recipient_key,
+            )
+            .await;
             let share_id = send_persona_share(
                 pool,
                 &owner_id,
@@ -3723,7 +3869,6 @@ mod tests {
                 recipient_id,
                 persona_id,
                 recipient_key,
-                recipient_priv,
                 share_id,
                 _folder: folder,
             }
@@ -3777,7 +3922,7 @@ mod tests {
                 &self.persona_id,
                 &self.recipient_key,
                 &self.share_id,
-                &self.recipient_priv,
+                pool,
             )
             .await
             .expect("pull must succeed"));
@@ -3860,6 +4005,33 @@ mod tests {
         pair.owner_removes("employer").await;
         pair.sync(pool).await;
         assert_eq!(pair.rows("employer").await, vec![stopped]);
+    }
+
+    // items.id=973: a detail never reaches the recipient, and a value the recipient
+    // holds on their computer only is neither replaced nor retired by the owner.
+    #[tokio::test]
+    async fn a_marked_row_is_kept_and_a_detail_is_never_sent() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let pair = SyncPair::general(pool, (0x52, 0x62)).await;
+        sqlx::query(
+            "UPDATE entity_facts SET restricted = 1
+             WHERE field_name IN ('employer', 'industry') AND valid_until IS NULL",
+        )
+        .execute(&mut pair.recipient_conn().await)
+        .await
+        .unwrap();
+
+        pair.owner_saves("employer", "Globex").await;
+        pair.owner_saves("card", "4111 1111 1111 1111").await;
+        pair.owner_saves("job_title", "Nurse").await;
+        pair.owner_removes("industry").await;
+        pair.sync(pool).await;
+
+        assert_eq!(pair.active("employer").await.unwrap().1, "Acme");
+        assert_eq!(pair.active("industry").await.unwrap().1, "Retail");
+        assert_eq!(pair.active("job_title").await.unwrap().1, "Nurse");
+        assert!(pair.rows("card").await.is_empty());
     }
 
     #[tokio::test]
@@ -4018,5 +4190,352 @@ mod tests {
                 .unwrap();
         assert_eq!(source.status, "active");
         assert_eq!(pair.active("phone").await, None);
+    }
+
+    /// items.id=1038: an update the recipient would refuse is never written,
+    /// and no hash is recorded for it, so a smaller one is sent later.
+    #[tokio::test]
+    async fn an_over_cap_push_writes_nothing_and_records_no_hash() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x73).await;
+        let (recipient_id, _, recipient_key, _) = make_user_with_persona(pool, "Bob", 0x74).await;
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::Synced,
+        )
+        .await
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        settings_store::set_persona_share_sync_folder(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+            settings_store::SyncRole::Owner,
+            folder.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        save_general(
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            "note",
+            &"x".repeat(untrusted_folder_io::MAX_SHARE_FILE_BYTES),
+        )
+        .await;
+
+        let result = push_if_changed(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &share_id,
+            &recipient_id,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(PersonaSyncError::Folder(
+                untrusted_folder_io::ShareFolderError::TooLargeToSend
+            ))
+        ));
+        assert!(!sync_file_path(folder.path().to_str().unwrap(), &share_id).exists());
+        let settings = settings_store::get_persona_share_sync_settings(
+            &owner_id,
+            &owner_key,
+            &owner_persona,
+            &share_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.last_content_hash, None);
+    }
+
+    /// items.id=1038: a folder that is gone, or an empty one standing in its
+    /// place, pauses both sides; nothing is created, no hash is recorded, and
+    /// the next sweep after it returns carries on by itself.
+    #[tokio::test]
+    async fn a_missing_folder_pauses_the_share_until_it_is_back() {
+        let env = setup().await;
+        let pool = &env.pool;
+        let (owner_id, owner_persona, owner_key, _) =
+            make_user_with_persona(pool, "Alice", 0x75).await;
+        let (recipient_id, _, recipient_key, recipient_priv) =
+            make_user_with_persona(pool, "Bob", 0x76).await;
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &owner_id,
+            &owner_key,
+            &recipient_id,
+            &recipient_key,
+        )
+        .await;
+        let share_id = send_persona_share(
+            pool,
+            &owner_id,
+            &owner_persona,
+            &owner_key,
+            &recipient_id,
+            ShareType::Synced,
+        )
+        .await
+        .unwrap();
+        let persona_id = accept_and_provision_sync(
+            pool,
+            &share_id,
+            &recipient_id,
+            &recipient_key,
+            &recipient_priv,
+        )
+        .await
+        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("disk");
+        let away = parent.path().join("away");
+        std::fs::create_dir(&folder).unwrap();
+        let folder_path = folder.to_str().unwrap();
+        for (user, key, persona, role) in [
+            (
+                &owner_id,
+                &owner_key,
+                &owner_persona,
+                settings_store::SyncRole::Owner,
+            ),
+            (
+                &recipient_id,
+                &recipient_key,
+                &persona_id,
+                settings_store::SyncRole::Recipient,
+            ),
+        ] {
+            settings_store::set_persona_share_sync_folder(
+                user,
+                key,
+                persona,
+                &share_id,
+                role,
+                folder_path,
+            )
+            .await
+            .unwrap();
+        }
+        let owner_settings = || async {
+            settings_store::get_persona_share_sync_settings(
+                &owner_id,
+                &owner_key,
+                &owner_persona,
+                &share_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let recipient_error = || async {
+            settings_store::get_persona_share_sync_settings(
+                &recipient_id,
+                &recipient_key,
+                &persona_id,
+                &share_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .last_error
+        };
+        push_all_owned_shares(pool, &owner_id, &owner_key).await;
+        let hash = owner_settings().await.last_content_hash;
+        assert!(hash.is_some());
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key).await;
+
+        std::fs::rename(&folder, &away).unwrap();
+        // With nothing changed first: the pause is noticed all the same.
+        for (empty_mount_point, changed) in [(false, false), (false, true), (true, true)] {
+            if changed {
+                save_general(&owner_id, &owner_persona, &owner_key, "note", "while away").await;
+            }
+            if empty_mount_point {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            push_all_owned_shares(pool, &owner_id, &owner_key).await;
+            pull_all_accepted_shares(pool, &recipient_id, &recipient_key).await;
+            let settings = owner_settings().await;
+            assert_eq!(settings.last_content_hash, hash);
+            for error in [settings.last_error, recipient_error().await] {
+                assert!(error.unwrap().starts_with("This share is paused"));
+            }
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::rename(&away, &folder).unwrap();
+        // With nothing new to read, the recipient's pause still ends.
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key).await;
+        assert_eq!(recipient_error().await, None);
+        push_all_owned_shares(pool, &owner_id, &owner_key).await;
+        pull_all_accepted_shares(pool, &recipient_id, &recipient_key).await;
+        let settings = owner_settings().await;
+        assert_ne!(settings.last_content_hash, hash);
+        assert_eq!(settings.last_error, None);
+        assert_eq!(recipient_error().await, None);
+    }
+
+    // --- items.id=1038: what a share may do, and which file is applied ----
+
+    impl SyncPair {
+        fn file(&self) -> std::path::PathBuf {
+            sync_file_path(self._folder.path().to_str().unwrap(), &self.share_id)
+        }
+
+        async fn push(&self, pool: &sqlx::SqlitePool) -> Result<bool, PersonaSyncError> {
+            push_if_changed(
+                pool,
+                &self.owner_id,
+                &self.owner_persona,
+                &self.owner_key,
+                &self.share_id,
+                &self.recipient_id,
+            )
+            .await
+        }
+
+        async fn pull(&self, pool: &sqlx::SqlitePool) -> Result<bool, PersonaSyncError> {
+            pull_if_newer(
+                &self.recipient_id,
+                &self.persona_id,
+                &self.recipient_key,
+                &self.share_id,
+                pool,
+            )
+            .await
+        }
+
+        async fn forget(&self, user_id: &str, key_hex: &str, table: &str) {
+            let mut keys = identity_store::open(user_id, key_hex).await.unwrap();
+            sqlx::query(&format!("DELETE FROM {table}"))
+                .execute(&mut keys)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_or_changed_update_file_is_not_applied() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let pair = SyncPair::general(pool, (0x71, 0x72)).await;
+        pair.owner_saves("employer", "Initech").await;
+        pair.sync(pool).await;
+        let older = std::fs::read(pair.file()).unwrap();
+        pair.owner_saves("employer", "Globex").await;
+        pair.sync(pool).await;
+        let newer = std::fs::read(pair.file()).unwrap();
+
+        // The same file again is nothing new.
+        assert!(!pair.pull(pool).await.unwrap());
+
+        std::fs::write(pair.file(), &older).unwrap();
+        assert_eq!(
+            pair.pull(pool).await.unwrap_err().to_string(),
+            "An older update was found for this share, so it wasn't applied."
+        );
+        assert_eq!(pair.active("employer").await.unwrap().1, "Globex");
+
+        let mut changed = newer.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(pair.file(), &changed).unwrap();
+        assert_eq!(
+            pair.pull(pool).await.unwrap_err().to_string(),
+            "An update for this share wasn't signed by Alice, so it wasn't applied."
+        );
+        assert_eq!(pair.active("employer").await.unwrap().1, "Globex");
+    }
+
+    #[tokio::test]
+    async fn a_push_goes_only_where_the_owners_own_record_says() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let pair = SyncPair::general(pool, (0x73, 0x74)).await;
+        let (other_id, _, other_key, _) = make_user_with_persona(pool, "Eve", 0x75).await;
+        // A row in shared.db pointing the share at someone else, whose code
+        // the owner even has.
+        crate::auth::persona_identity::check_each_other_for_test(
+            pool,
+            &pair.owner_id,
+            &pair.owner_key,
+            &other_id,
+            &other_key,
+        )
+        .await;
+        let redirected = push_if_changed(
+            pool,
+            &pair.owner_id,
+            &pair.owner_persona,
+            &pair.owner_key,
+            &pair.share_id,
+            &other_id,
+        )
+        .await;
+        assert!(matches!(
+            redirected,
+            Err(PersonaSyncError::Identity(IdentityError::RecordDiffers))
+        ));
+        assert!(!pair.file().exists());
+
+        // The recipient publishes another identity under the same account.
+        let theirs = identity_store::published(pool, &other_id)
+            .await
+            .unwrap()
+            .unwrap();
+        identity_store::put_published(pool, &pair.recipient_id, &theirs)
+            .await
+            .unwrap();
+        assert!(matches!(
+            pair.push(pool).await,
+            Err(PersonaSyncError::Identity(IdentityError::CodeChanged(_)))
+        ));
+        assert!(!pair.file().exists());
+
+        pair.forget(&pair.owner_id, &pair.owner_key, "persona_share_keys")
+            .await;
+        assert!(matches!(
+            pair.push(pool).await,
+            Err(PersonaSyncError::Identity(IdentityError::NoRecordToSend))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_recipient_with_no_record_of_the_share_applies_nothing() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let pair = SyncPair::general(pool, (0x76, 0x77)).await;
+        pair.owner_saves("employer", "Initech").await;
+        assert!(pair.push(pool).await.unwrap());
+        pair.forget(
+            &pair.recipient_id,
+            &pair.recipient_key,
+            "persona_share_keys",
+        )
+        .await;
+        assert!(matches!(
+            pair.pull(pool).await,
+            Err(PersonaSyncError::Identity(IdentityError::NoRecordToApply))
+        ));
     }
 }

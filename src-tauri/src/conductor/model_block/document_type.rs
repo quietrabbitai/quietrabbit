@@ -288,6 +288,8 @@ pub struct DraftPhrases {
     /// Slot: %form%.
     pub output_only: String,
     pub format_label: String,
+    /// items.id=908: said for a type with open_length, in place of the word count.
+    pub whole: String,
     /// Slots: %min_words%, %max_words%.
     pub length: String,
     pub brief_label: String,
@@ -417,6 +419,7 @@ impl Phrases {
             ("draft.latitude_free", &d.latitude_free, none),
             ("draft.output_only", &d.output_only, form),
             ("draft.format_label", &d.format_label, none),
+            ("draft.whole", &d.whole, none),
             ("draft.length", &d.length, words),
             ("draft.brief_label", &d.brief_label, none),
             ("draft.conversation_label", &d.conversation_label, none),
@@ -568,6 +571,11 @@ pub struct DocumentType {
     pub format_note: String,
     /// The shipped default of the user-facing settings.
     pub settings: Settings,
+    /// items.id=908: a letter or a note. At the type's own length the draft is
+    /// asked for a whole letter and is given no word count (a minimum made the
+    /// model invent). A length the user chose is still asked for.
+    #[serde(default)]
+    pub open_length: bool,
     /// A word range for every step of the length scale.
     pub length_words: BTreeMap<String, WordRange>,
     pub params: TypeParams,

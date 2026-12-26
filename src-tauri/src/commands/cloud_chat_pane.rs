@@ -58,7 +58,7 @@
 // this module's async Tokio context, no need to route through the
 // main-thread-only pane host at all.
 
-use crate::cloud_chat_gpu_pane::key_input::TextInput;
+use crate::cloud_chat_gpu_pane::text_input::TextInput;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -284,6 +284,14 @@ pub struct PopupOpenedPayload {
 /// waiting for an event.
 #[derive(Debug, Clone, serde::Serialize, specta::Type)]
 pub struct PopupClosedPayload {
+    pub provider_id: String,
+}
+
+/// Payload for `cloud-chat-pane-not-loaded` (items.id=1093): the pane is open
+/// but its page was not loaded, because left-over site data could not be
+/// cleared first. An event payload, hand-declared on the frontend.
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+pub struct PaneNotLoadedPayload {
     pub provider_id: String,
 }
 
@@ -863,6 +871,25 @@ pub async fn open_cloud_chat_panes(
     open_cloud_chat_panes_unguarded(provider_ids, key_registry, app_handle, pool).await
 }
 
+/// items.id=873: the row's login hosts, a snapshot for one pane. A read failure
+/// fails OPEN to an unrestricted pane (cloud_chat_gpu_pane/nav_hosts.rs), as a
+/// bad value does. A row that is not there refuses the open (items.id=1093): it
+/// was read a moment before, and a provider with no row has no rule to open
+/// under.
+async fn read_login_hosts(pool: &sqlx::SqlitePool, provider_id: &str) -> Result<String, String> {
+    match provider_store::get_login_hosts(pool, provider_id).await {
+        Ok(Some(json)) => Ok(json),
+        Ok(None) => Err("a requested provider is not in the catalog".to_string()),
+        Err(e) => {
+            log::warn!(
+                "cloud_chat_pane: could not read login_hosts for provider={provider_id}: {e} \
+                 -- opening the pane unrestricted"
+            );
+            Ok("[]".to_string())
+        }
+    }
+}
+
 /// The body of `open_cloud_chat_panes` without the session guard: for the
 /// debug-only verification rig (rig_hooks.rs), which opens panes logged out.
 pub(crate) async fn open_cloud_chat_panes_unguarded(
@@ -909,20 +936,7 @@ pub(crate) async fn open_cloud_chat_panes_unguarded(
             ));
         };
 
-        // items.id=873: the row's login hosts (a snapshot for this pane). A read
-        // failure or a bad value fails OPEN to an unrestricted pane
-        // (cloud_chat_gpu_pane/nav_hosts.rs), never refuses the open.
-        let login_hosts_json = match provider_store::get_login_hosts(&pool, &provider_id).await {
-            Ok(Some(json)) => json,
-            Ok(None) => "[]".to_string(),
-            Err(e) => {
-                log::warn!(
-                    "cloud_chat_pane: could not read login_hosts for provider={provider_id}: {e} \
-                     -- opening the pane unrestricted"
-                );
-                "[]".to_string()
-            }
-        };
+        let login_hosts_json = read_login_hosts(&pool, &provider_id).await?;
         let login_hosts =
             std::sync::Arc::new(crate::cloud_chat_gpu_pane::nav_hosts::HostSet::from_row(
                 &provider_id,
@@ -1607,9 +1621,49 @@ pub async fn list_pane_popups(
         .collect())
 }
 
+/// items.id=1093: the panes whose page was not loaded, for a view that mounts
+/// after their `cloud-chat-pane-not-loaded` events. Empty where Cloud Chat is
+/// unavailable.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_unloaded_panes(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<String>, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    if ensure_cef_available().is_err() {
+        return Ok(Vec::new());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app_handle
+        .run_on_main_thread(move || {
+            // A send error means this command is gone: nothing to tell.
+            let _ = tx.send(pane_host::unloaded());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod rail_summary_tests {
     use super::*;
+
+    /// items.id=1093: no row refuses; every seeded provider still opens.
+    #[tokio::test]
+    async fn a_provider_with_no_row_is_not_opened_and_every_seeded_one_is() {
+        let pool = seeded_pool().await;
+        assert!(read_login_hosts(&pool, "no-such-provider").await.is_err());
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM providers")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(ids.iter().any(|id| id == "gemini"));
+        for id in ids {
+            let json = read_login_hosts(&pool, &id).await.unwrap();
+            assert_eq!(json != "[]", id == "gemini", "{id}");
+        }
+    }
 
     async fn seeded_pool() -> sqlx::SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

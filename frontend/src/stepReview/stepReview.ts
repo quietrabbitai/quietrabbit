@@ -33,6 +33,11 @@
 //     "the backend has no pending review for this run" is the signal.
 //   * Answers that could not be recorded keep the review open (error phase) with the
 //     user's choices, so they can try again or refuse; nothing is sent meanwhile.
+//
+// ONE ON SCREEN, AND IT STAYS (items.id=952). A review, or its error or stuck notice,
+// that is on screen stays until the user finishes or dismisses it, or its run no
+// longer has anything to show. The others wait behind it in the order they became
+// showable (HostState.queue), so none takes over the modal the user is answering.
 import type { PendingStepReview, PendingStepReviewSpan } from '../bindings.ts'
 import type { ElementDecision } from '../cloudChatAccess/consentDecisions.ts'
 import { COPY_REVIEW_RUN_ID_PREFIX } from '../chat/copyDecisions.ts'
@@ -80,9 +85,12 @@ export interface HostState {
   runs: Record<string, RunPhase>
   /** Auto-resumes in a row, per run. Reset when a review can be shown or the run ends. */
   resumes: Record<string, number>
+  /** items.id=952: the runs with something to show, in the order they became
+   *  showable. The first is on screen. */
+  queue: string[]
 }
 
-export const INITIAL_STATE: HostState = { runs: {}, resumes: {} }
+export const INITIAL_STATE: HostState = { runs: {}, resumes: {}, queue: [] }
 
 export type HostEvent =
   | { type: 'consent_request'; runId: string }
@@ -127,12 +135,27 @@ function withRun(state: HostState, runId: string, phase: RunPhase): HostState {
 }
 
 function forget(state: HostState, runId: string): HostState {
-  return { runs: without(state.runs, runId), resumes: without(state.resumes, runId) }
+  return { ...state, runs: without(state.runs, runId), resumes: without(state.resumes, runId) }
 }
 
 const none = (state: HostState): Step => ({ state, effects: [] })
 
+/** Whether a run in this phase has something on screen. */
+function showable(phase: RunPhase | undefined): boolean {
+  return phase !== undefined && phase.phase !== 'resuming'
+}
+
 export function reduce(state: HostState, event: HostEvent): Step {
+  const step = advance(state, event)
+  if (step.state === state) return step
+  const runs = step.state.runs
+  // Those still showable keep their places; a newly showable one joins the back.
+  const kept = state.queue.filter((id) => showable(runs[id]))
+  const joined = Object.keys(runs).filter((id) => showable(runs[id]) && !kept.includes(id))
+  return { ...step, state: { ...step.state, queue: [...kept, ...joined] } }
+}
+
+function advance(state: HostState, event: HostEvent): Step {
   const current = state.runs[event.runId]
 
   switch (event.type) {
@@ -173,6 +196,7 @@ export function reduce(state: HostState, event: HostEvent): Step {
         }
         return {
           state: {
+            ...state,
             runs: { ...state.runs, [event.runId]: { phase: 'resuming', reviewId: review.review_id } },
             resumes: { ...state.resumes, [event.runId]: done + 1 },
           },
@@ -192,6 +216,7 @@ export function reduce(state: HostState, event: HostEvent): Step {
         return none(state)
       }
       return none({
+        ...state,
         runs: { ...state.runs, [event.runId]: { phase: 'review', review } },
         resumes: without(state.resumes, event.runId),
       })
@@ -279,24 +304,22 @@ export function reduce(state: HostState, event: HostEvent): Step {
     case 'recheck': {
       if (current?.phase !== 'stuck') return none(state)
       return {
-        state: {
-          runs: without(state.runs, event.runId),
-          resumes: without(state.resumes, event.runId),
-        },
+        state: forget(state, event.runId),
         effects: [{ kind: 'pull', runId: event.runId }],
       }
     }
   }
 }
 
-/** What the host shows: at most one thing at a time, the earliest run first. */
+/** What the host shows: at most one thing at a time, the first of the queue. */
 export type Shown =
   | { kind: 'modal'; runId: string; review: PendingStepReview; sending: boolean }
   | { kind: 'error'; runId: string; message: string; canRetry: boolean }
   | { kind: 'stuck'; runId: string }
 
 export function shown(state: HostState): Shown | null {
-  for (const [runId, p] of Object.entries(state.runs)) {
+  for (const runId of state.queue) {
+    const p = state.runs[runId]
     if (p.phase === 'review') return { kind: 'modal', runId, review: p.review, sending: false }
     if (p.phase === 'sending' || p.phase === 'declining') {
       return { kind: 'modal', runId, review: p.review, sending: true }

@@ -307,13 +307,13 @@ mod tests {
     }
 
     // No high_priority_trigger declared — matches every real .focus file
-    // in this repo today (writing-assistant, quick-ask, research-and-buy,
+    // in this repo today (writing-assistant, plain-chat, research-and-buy,
     // role-assessment), none of which participate in the high-priority
     // section.
     fn no_trigger_focus_def() -> FocusDefinition {
         FocusDefinition {
-            focus_id: "quick-ask".to_owned(),
-            display_name: "Quick Ask".to_owned(),
+            focus_id: "quiet-rabbit-chat".to_owned(),
+            display_name: "Quiet Rabbit Chat".to_owned(),
             description: String::new(),
             version: "1.0".to_owned(),
             max_routing_tier: ExternalAccess::LocalOnly,
@@ -429,7 +429,7 @@ mod tests {
         // Regression guard: today's four real .focus files are unaffected.
         let now = "2026-08-10T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let topic = make_topic(
-            "quick-ask",
+            "quiet-rabbit-chat",
             json!({ "departure_time": (now - Duration::days(1)).to_rfc3339() }),
         );
         assert!(!topic_is_high_priority(

@@ -7,11 +7,51 @@ paths:
 
 ## Key Architectural Decisions
 
-- Account creation order (items.id=614, 630): an account row is written only after its first per-account databases (integration_keys.db, cloud_chat_cookies.db) exist, and a failed first-run bootstrap removes users/<user_id>/ and leaves no row. A later login recreates a missing first database under the same data key.
+- Account creation order (items.id=614, 630): an account row is written only after its first per-account databases (integration_keys.db, cloud_chat_cookies.db) exist, and a failed account creation removes users/<user_id>/ and leaves no row. A later login recreates a missing first database under the same data key.
 
-- First-run Persona (items.id=685, decisions.id=867): finish_login creates "Personal" (standard) only when called with first_run (the bootstrap), when the account has none, under its writer lease and after install_session. One attempt; a failure is logged and never fails the sign-in. Never at a later sign-in: the frontend's empty-state card (navShell/persona/FirstPersonaCard.tsx) covers an account with none, and navShell/firstPersona.ts holds the once-per-load selection of an only Persona (through handleStartNewChat, never by setting the Persona alone). The seeded Focus set is provisional: compare with SEEDED_FOCUS_IDS.
+- First-run Persona (items.id=685, decisions.id=867): finish_login creates "Personal" (standard) only when called with first_run (create_account), when the account has none, under its writer lease and after install_session. One attempt; a failure is logged and never fails the sign-in. Never at a later sign-in: the frontend's empty-state card (navShell/persona/FirstPersonaCard.tsx) covers an account with none, and navShell/firstPersona.ts holds the once-per-load selection of an only Persona (through handleStartNewChat, never by setting the Persona alone). The seeded Focus set is provisional: compare with SEEDED_FOCUS_IDS.
 
 - Recovery key: BIP39 mnemonic of 256-bit recovery entropy, independent of the data key. The app stores only the derived recovery public key and the data key sealed to it; every password change, restore and new recovery phrase rotates the data key. See AUTH_MULTIUSER_ARCHITECTURE.md Sections 4.0 and 5.1.
+
+## Creating the account and confirming the phrase (items.id=637)
+- login() creates nothing: an empty install answers `no_account`. create_account makes the first
+  account only (a process lock, and an insert that refuses when a users row exists). Display names are
+  trimmed and NFC; sign-in, restore and cancel try the typed text first (user_store::find_login_user),
+  and lockout is counted under the stored name.
+- get_bootstrap_state and create_account run before sign-in (Chat-PM signed off). Nothing else about
+  accounts may be added to them.
+- CONFIRMED means integration_keys.db holds a row for the LIVE recovery public key (keys_009,
+  recovery_confirmation_store). No row, no database, a changed key: not confirmed. A failed check is
+  never read as confirmed. The store never creates the database (a restore proves the data key by
+  opening an existing one).
+- The first phrase stays in KeyRegistry until confirmed or the session ends. A wrong word check says
+  nothing about which word and counts toward no lock.
+- A new phrase and a restore by phrase record the key BEFORE rotating, under the old data key, so an
+  interrupted change finished at sign-in keeps it. Cancelling an interrupted change by phrase records
+  nothing.
+- The frontend waits behind auth/PhraseGate.tsx after every sign-in and reload. The gate is in the webview
+  only: no command refuses an unconfirmed account. The new-phrase flow is forced when there is no first
+  phrase to show.
+- NOBODY IS SHUT OUT, AND NOBODY SKIPS WHILE A PHRASE CAN BE MADE (Jason). "Open without a phrase for
+  now" appears only after a real failure at this sign-in, lasts for the session and is not counted:
+  the change refused at either step or stuck on a running task (auth/firstRun.ts isRefusal,
+  isStuckPrompt), or the check failing twice (not for a gone session or a key change under way;
+  firstRun.ts holds those backend texts). A new way for the flow to fail must be classed there.
+- While the app is open without a confirmed phrase, navShell/PhraseReminder.tsx stays at the top. It has
+  no dismiss, and it is in the layout column so the native Cloud Chat pane starts under it.
+  After a check that never answered it says so and has no button: a new phrase could replace a good one.
+- A damaged integration_keys.db is set aside and made again at sign-in and inside a restore (items.id=1083,
+  below). Its confirmation row is carried if readable; a restore records it into the new file.
+- Nothing exports, imports or syncs the table (a scan test; the salvage of a damaged keys file is the one
+  other writer). It goes with the account folder.
+
+## Password-hash cost bounds (items.id=1091)
+The cost in user_salts is read from the unencrypted shared.db, so auth/kdf.rs derive_password_key
+refuses one outside 19 MiB to 1 GiB, 2 to 10 passes, at most 16 lanes (AuthError::CostOutOfRange),
+before it allocates, and never substitutes its own. Every account was written with DEFAULT_ARGON2_*
+(64 MiB, 3, 4). Raising a default past a cap needs the cap raised; lowering one under the floor locks
+accounts out. The floor is off under cfg(test) (unit tests derive cheaply); the shipped floor is
+checked by tests/kdf_cost_bounds.rs. The cap always holds.
 
 ## Account lockout (items.id=632, decisions.id=856 and 975)
 - The policy is auth/lockout.rs: 5 counted failures in 15 minutes lock a key for 5 minutes; each further
@@ -102,6 +142,35 @@ shared.db is plaintext and writable by anything running as the user.
 - The staged MAC is checked before promotion; the read-back checks the live one. A rotation that
   staged none (promoted before shared_051) owes none, or it could never finish.
 - sharing_keypair envelopes refuse a low-order recipient or ephemeral key (was_contributory).
+
+## Damaged account files (items.id=1083)
+- Sign-in (auth/account_files.rs): a damaged integration_keys.db or cloud_chat_cookies.db is renamed
+  `<name>.damaged-e<epoch>` and made again. Pages that do not authenticate count only when another database
+  opens under the key; a structure-only failure proves the key itself. Busy, disk full and a newer schema
+  move nothing. Never tell a wrong password as damage.
+- auth/keys_salvage.rs copies what can be read, table by table, on a fresh connection each (SQLCipher answers
+  nothing more after one bad page). TABLES lists what each table may carry: never a consent, never an
+  unattended approval, only refusals of providers, no push hash. A NEW KEYS TABLE MUST BE ADDED THERE (a
+  test fails otherwise). The sharing identity (identity_key) and persona_share_keys cross together or not at
+  all: a lost record with the identity kept would let an old grant be accepted again. The set-aside file is opened read-only. `.salvage` and `.rebuild` make it
+  repeatable after a stop.
+- A restore or resume must salvage inside set_aside_damaged, before the old key is gone, and must not replace
+  a keys file that already opens under the new key.
+- What was lost is told from users/<id>/account_files.notice (codes only), merged into the damaged-data
+  notice.
+- One damaged Persona file: commands/persona_files.rs, only on the person's click. Setting personal.db aside
+  deletes its owner share rows first.
+- persistence/shared_spare.rs: instance/shared.spare.db, used only when shared.db is damaged, missing or
+  without accounts while account folders exist. Written at startup, sign-in, after a key change, and (in the
+  background, `request`) after a change that tightens something: Focus settings, collection consent, provider
+  criteria, catalog apply or rollback, group removal or re-key, view-share withdrawal. A NEW USER-DRIVEN WRITE
+  TO shared.db THAT TIGHTENS A LIMIT, CONSENT OR SHARE MUST CALL IT. A failed write keeps the old spare,
+  except after a key change (its wrap is of a dead key). A withdrawn view share is also recorded in
+  instance/shared.withdrawn before the commit and applied again on restore (with status accepted: the sweep
+  sends a withdrawal for accepted shares only). Synced shares have no withdrawal yet; one that is added
+  needs the same record. No new account is offered or made
+  while account folders exist (`account_list_lost`).
+- With nothing of a keys file readable the notice is one sentence (`settings_unreadable`), not the list.
 
 ## Files in use during a key change (items.id=798, review AUTH-7)
 - On Windows, OS errors 5, 32 and 33 (another program has the file open) are transient: the item's

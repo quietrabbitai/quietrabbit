@@ -1,0 +1,12 @@
+.error-screen {
+  margin: auto;
+  max-width: 32em;
+  padding: 24px;
+  text-align: left;
+  color: var(--text);
+}
+
+.error-screen__title {
+  font-size: var(--text-lg);
+  color: var(--heading);
+}

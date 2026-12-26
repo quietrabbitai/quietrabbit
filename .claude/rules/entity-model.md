@@ -48,6 +48,11 @@ Key facts:
   Rust code references this column first. entity_relationships is the canonical
   relationship store.
 
+## Merging duplicates keeps a fact's settings (items.id=214)
+persistence/dedup_store.rs places every stored entity_facts column in FRESH_COLUMNS, JOINED_COLUMNS
+or AS_IS_COLUMNS; a test fails when a migration adds a column that is in none. A new setting goes in
+JOINED_COLUMNS with its rule in FactSettings::join, which takes the stricter side on every point.
+
 ## My Facts: browse, stop using, use again (items.id=959, decisions.id=968, 969)
 The Library's Facts button. Add and change are items.id=961; sharing choices are the next section.
 - Code: commands/my_facts.rs (get_facts_tree, get_fact_history, search_facts, list_removed,
@@ -89,7 +94,7 @@ The Library's Facts button. Add and change are items.id=961; sharing choices are
 - Provenance words: user_confirmed, ipc, extract_confirm = "You confirmed this"; corrected,
   conversation, extracted have their own; anything else (interview, synced_share) shows none.
   Production writers set ipc (commands/personal.rs) and extract_confirm (conductor/extract.rs);
-  dedup_store's merge insert omits source, so it gets the column default interview.
+  a dedup merge keeps the source of the row it copies or joins into.
 - extra_metadata TRAP: personal_store::create_entity_fact_with_policy_conn (and so
   create_entity_fact_with_provenance*) stores the JSON text `null`, not `{}`, when no metadata is
   passed (Option<Value>::unwrap_or_default is Value::Null). json_set and json_insert on it are
@@ -129,8 +134,9 @@ The Library's Facts button. Add and change are items.id=961; sharing choices are
     active rows only).
   - LIMIT: if the owner's database goes back to an earlier state, so a row the recipient has ended
     is active there again, the recipient skips it and keeps what it has, with no error.
-  - An in-place change under the same id (dedup_store::carry_user_fields_conn writes field_value;
-    resolve_candidate had no outside caller when checked) does not sync, active row or ended.
+  - An in-place change under the same id (dedup_store::carry_user_fields_conn writes field_value,
+    sensitivity and the abstraction tiers; resolve_candidate had no outside caller when checked)
+    does not sync, active row or ended. A merge that changes a provenance column writes a new row.
   - No IPC command creates a synced share today.
 
 ### UI copy rule

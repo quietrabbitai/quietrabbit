@@ -5,27 +5,36 @@
 //   - `ChatStreamRegistry` / `ChatStream`: a CancellationToken per streaming
 //     run, owner-checked, removed on EVERY ending (follows the model-install
 //     pull registry, commands/model_install.rs);
-//   - `TauriDeltaSink`: the `message-delta` push event;
+//   - `ReplySink`: the `message-delta` push event;
 //   - the event payload types.
 //
-// The seam: a run streams only when its owner sets `FocusRun.chat_stream`
-// (items.id=716 does that for API Chat; nothing in 715 does). A run without
-// it sends `stream: false` exactly as before, and a local (Ollama) step
-// ignores it.
+// The seam: a run streams only when its owner sets `FocusRun.chat_stream`.
+// Two owners do: send_api_chat_message (items.id=716, a hosted step) and
+// send_message for a plain local chat reply (items.id=1080,
+// `register_local_reply`). Which step the stream applies to follows from
+// which of the two made it (executor::step_streams). A run without one is
+// answered whole.
 //
 // EVENT CONTRACT (hand-declared on the front end like the other push events;
 // not exported to bindings.ts):
 //   "message-delta"  { focus_run_id, action_id, seq, event }
-//     event = { type: "delta", text }          display-only text
+//     event = { type: "start" }                a local reply is being made
+//           | { type: "delta", text }          display-only text
 //           | { type: "end", outcome, personal_flagged, audit_unavailable }
+//   "start" is sent for a local reply before its model call, so the screen
+//   knows Stop applies; every "start" is followed by an "end". A retry can
+//   only come before the first word, and its "start" clears the text.
+//   The registry keeps the text so far, in memory, so a pane that opens part
+//   way can ask for it (get_reply_stream). Events go to the main window only,
+//   and to nothing while the account's key is gone.
 //   `message-content-ready` REMAINS the completion signal: it fires after the
 //   step, its gates, the output and the transcript backfill, and the
 //   refetched message is the authoritative text. A delta is never saved,
 //   never logged, and never retracted (decisions.id=883).
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use serde::Serialize;
 use specta::Type;
@@ -74,6 +83,7 @@ impl From<StreamOutcome> for StreamOutcomeWire {
 #[derive(Clone, Serialize, Type)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeltaEvent {
+    Start,
     Delta {
         text: String,
     },
@@ -100,6 +110,7 @@ impl std::fmt::Debug for MessageDeltaPayload {
             .field("action_id", &self.action_id)
             .field("seq", &self.seq);
         match &self.event {
+            DeltaEvent::Start => d.field("start", &true),
             DeltaEvent::Delta { text } => d.field("delta_len", &text.len()),
             DeltaEvent::End {
                 outcome,
@@ -114,52 +125,44 @@ impl std::fmt::Debug for MessageDeltaPayload {
     }
 }
 
+/// What a pane that opens part way through a reply is given: the words so
+/// far, and the `seq` of the next delta it has not got.
+#[derive(Clone, Serialize, Type)]
+pub struct ReplyStreamSnapshot {
+    pub text: String,
+    pub next_seq: u32,
+}
+
+/// Where events go: the main window (main.rs). Unset in a headless process.
+type Emitter = Box<dyn Fn(&MessageDeltaPayload) + Send + Sync>;
+
 // ---------------------------------------------------------------------------
 // Sink
 // ---------------------------------------------------------------------------
 
-/// Emits `message-delta` events for one step of one run.
-pub struct TauriDeltaSink {
-    handle: tauri::AppHandle<tauri::Wry>,
-    focus_run_id: String,
+/// Publishes the `message-delta` events of one step of one run.
+pub struct ReplySink {
+    stream: ChatStream,
     action_id: String,
-    next_seq: AtomicU32,
 }
 
-impl TauriDeltaSink {
-    pub fn new(
-        handle: tauri::AppHandle<tauri::Wry>,
-        focus_run_id: String,
-        action_id: String,
-    ) -> Self {
-        Self {
-            handle,
-            focus_run_id,
-            action_id,
-            next_seq: AtomicU32::new(0),
-        }
+impl ReplySink {
+    pub fn new(stream: ChatStream, action_id: String) -> Self {
+        Self { stream, action_id }
     }
 
-    fn emit(&self, seq: u32, event: DeltaEvent) {
-        use tauri::Emitter;
-        let payload = MessageDeltaPayload {
-            focus_run_id: self.focus_run_id.clone(),
-            action_id: self.action_id.clone(),
-            seq,
-            event,
-        };
-        if let Err(e) = self.handle.emit(MESSAGE_DELTA_EVENT, &payload) {
-            // The error text is the emitter's, not the reply's.
-            log::warn!("chat_stream: emit message-delta failed: {e}");
-        }
+    /// A local reply is about to be asked for.
+    pub fn start(&self) {
+        self.stream
+            .publish(&self.action_id, None, DeltaEvent::Start);
     }
 }
 
-impl StreamSink for TauriDeltaSink {
+impl StreamSink for ReplySink {
     fn delta(&self, seq: u32, text: &str) {
-        self.next_seq.store(seq.saturating_add(1), Ordering::SeqCst);
-        self.emit(
-            seq,
+        self.stream.publish(
+            &self.action_id,
+            Some(seq),
             DeltaEvent::Delta {
                 text: text.to_owned(),
             },
@@ -167,9 +170,9 @@ impl StreamSink for TauriDeltaSink {
     }
 
     fn end(&self, end: &StreamEnd) {
-        let seq = self.next_seq.load(Ordering::SeqCst);
-        self.emit(
-            seq,
+        self.stream.publish(
+            &self.action_id,
+            None,
             DeltaEvent::End {
                 outcome: end.outcome.into(),
                 personal_flagged: end.personal_flagged,
@@ -187,6 +190,14 @@ struct Entry {
     user_id: String,
     generation: u64,
     token: CancellationToken,
+    /// Some for a local chat reply: when the user's message arrived.
+    sent_at: Option<Instant>,
+    /// A step has published something: there is a reply to show.
+    started: bool,
+    /// The words published so far. Reply text: never printed.
+    text: String,
+    next_seq: u32,
+    first_words_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -195,6 +206,8 @@ struct Inner {
     /// (user_id, run_id) of recently ended streams, oldest first.
     ended: VecDeque<(String, String)>,
     next_generation: u64,
+    /// Accounts whose key has left: nothing is sent to the window for them.
+    muted: HashSet<String>,
 }
 
 /// Run id -> cancellation token for the streams in flight. Cloneable; managed
@@ -202,6 +215,7 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct ChatStreamRegistry {
     inner: Arc<Mutex<Inner>>,
+    emitter: Arc<OnceLock<Emitter>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,11 +237,81 @@ struct StreamHandle {
     user_id: String,
     run_id: String,
     generation: u64,
+    local_reply: bool,
 }
 
 impl ChatStream {
     pub fn token(&self) -> &CancellationToken {
         &self.0.token
+    }
+
+    /// Made by send_message for a local reply (items.id=1080), not by API Chat.
+    pub fn is_local_reply(&self) -> bool {
+        self.0.local_reply
+    }
+
+    /// From the user's message arriving to the first words leaving for the
+    /// screen. None for a stream that has shown nothing, or is not a local
+    /// reply.
+    pub fn first_words_ms(&self) -> Option<u64> {
+        let inner = self.0.registry.lock();
+        inner.entry(&self.0).and_then(|e| e.first_words_ms)
+    }
+
+    /// Record the event, then send it. `seq` is a delta's own number.
+    fn publish(&self, action_id: &str, seq: Option<u32>, event: DeltaEvent) {
+        let registry = &self.0.registry;
+        let (seq, muted) = {
+            let mut inner = registry.lock();
+            let muted = inner.muted.contains(&self.0.user_id);
+            let Some(entry) = inner.entry_mut(&self.0) else {
+                return;
+            };
+            match &event {
+                DeltaEvent::Start => {
+                    entry.started = true;
+                    entry.text.clear();
+                    entry.next_seq = 0;
+                }
+                DeltaEvent::Delta { text } => {
+                    entry.started = true;
+                    entry.text.push_str(text);
+                    entry.next_seq = seq.unwrap_or(0).saturating_add(1);
+                    if entry.first_words_ms.is_none() {
+                        entry.first_words_ms =
+                            entry.sent_at.map(|t| t.elapsed().as_millis() as u64);
+                    }
+                }
+                DeltaEvent::End { .. } => {}
+            }
+            (seq.unwrap_or(entry.next_seq), muted)
+        };
+        if muted {
+            return;
+        }
+        if let Some(emit) = registry.emitter.get() {
+            emit(&MessageDeltaPayload {
+                focus_run_id: self.0.run_id.clone(),
+                action_id: action_id.to_owned(),
+                seq,
+                event,
+            });
+        }
+    }
+}
+
+impl Inner {
+    /// The entry this handle made, not a newer registration of the run id.
+    fn entry(&self, handle: &StreamHandle) -> Option<&Entry> {
+        self.live
+            .get(&handle.run_id)
+            .filter(|e| e.generation == handle.generation)
+    }
+
+    fn entry_mut(&mut self, handle: &StreamHandle) -> Option<&mut Entry> {
+        self.live
+            .get_mut(&handle.run_id)
+            .filter(|e| e.generation == handle.generation)
     }
 }
 
@@ -271,7 +355,7 @@ impl ChatStreamRegistry {
     /// Register a streaming run for `user_id` and return the handle the run
     /// carries.
     pub fn register(&self, user_id: &str, run_id: &str) -> ChatStream {
-        self.register_with_token(user_id, run_id, CancellationToken::new())
+        self.register_with_token(user_id, run_id, CancellationToken::new(), None)
     }
 
     /// `register`, with the stream's token a CHILD of `parent`: tripping the
@@ -283,7 +367,48 @@ impl ChatStreamRegistry {
         run_id: &str,
         parent: &CancellationToken,
     ) -> ChatStream {
-        self.register_with_token(user_id, run_id, parent.child_token())
+        self.register_with_token(user_id, run_id, parent.child_token(), None)
+    }
+
+    /// The stream of a plain local chat reply (items.id=1080), under the
+    /// reply lease's stop token. `sent_at` is when the user's message arrived.
+    pub fn register_local_reply(
+        &self,
+        user_id: &str,
+        run_id: &str,
+        parent: &CancellationToken,
+        sent_at: Instant,
+    ) -> ChatStream {
+        self.register_with_token(user_id, run_id, parent.child_token(), Some(sent_at))
+    }
+
+    /// Send events through `emit`. Set once, at app setup.
+    pub fn set_emitter(&self, emit: impl Fn(&MessageDeltaPayload) + Send + Sync + 'static) {
+        if self.emitter.set(Box::new(emit)).is_err() {
+            log::warn!("chat_stream: the emitter was already set");
+        }
+    }
+
+    /// The account's key has left: its replies go on and are saved as before,
+    /// but no word of them is sent to the window until it is signed in again.
+    pub fn mute_user(&self, user_id: &str) {
+        self.lock().muted.insert(user_id.to_owned());
+    }
+
+    /// The words so far of `run_id`, for its owner, whose session the caller
+    /// has checked. None for an unknown run, another user's, and one with no
+    /// reply being made.
+    pub fn snapshot(&self, user_id: &str, run_id: &str) -> Option<ReplyStreamSnapshot> {
+        let mut inner = self.lock();
+        inner.muted.remove(user_id);
+        inner
+            .live
+            .get(run_id)
+            .filter(|e| e.user_id == user_id && e.started)
+            .map(|e| ReplyStreamSnapshot {
+                text: e.text.clone(),
+                next_seq: e.next_seq,
+            })
     }
 
     fn register_with_token(
@@ -291,8 +416,11 @@ impl ChatStreamRegistry {
         user_id: &str,
         run_id: &str,
         token: CancellationToken,
+        sent_at: Option<Instant>,
     ) -> ChatStream {
         let mut inner = self.lock();
+        // Only a signed-in command registers a stream.
+        inner.muted.remove(user_id);
         inner.next_generation += 1;
         let generation = inner.next_generation;
         inner.live.insert(
@@ -301,6 +429,11 @@ impl ChatStreamRegistry {
                 user_id: user_id.to_owned(),
                 generation,
                 token: token.clone(),
+                sent_at,
+                started: false,
+                text: String::new(),
+                next_seq: 0,
+                first_words_ms: None,
             },
         );
         drop(inner);
@@ -310,6 +443,7 @@ impl ChatStreamRegistry {
             user_id: user_id.to_owned(),
             run_id: run_id.to_owned(),
             generation,
+            local_reply: sent_at.is_some(),
         }))
     }
 
@@ -437,6 +571,125 @@ mod tests {
         assert_eq!(reg.live_count(), 1);
         reg.cancel("u1", "run-1").unwrap();
         assert!(new.token().is_cancelled());
+    }
+
+    fn heard(reg: &ChatStreamRegistry) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        reg.set_emitter(move |p| sink.lock().unwrap().push(serde_json::to_value(p).unwrap()));
+        events
+    }
+
+    fn a_local(reg: &ChatStreamRegistry, user: &str, run: &str) -> ChatStream {
+        reg.register_local_reply(user, run, &CancellationToken::new(), Instant::now())
+    }
+
+    fn done(outcome: StreamOutcome) -> StreamEnd {
+        StreamEnd {
+            outcome,
+            personal_flagged: false,
+            audit_unavailable: false,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_holds_the_words_so_far_for_the_owner_alone() {
+        let reg = ChatStreamRegistry::default();
+        let events = heard(&reg);
+        let stream = a_local(&reg, "u1", "r1");
+        assert!(reg.snapshot("u1", "r1").is_none(), "nothing started yet");
+        let sink = ReplySink::new(stream.clone(), "s".to_owned());
+        sink.start();
+        assert_eq!(reg.snapshot("u1", "r1").unwrap().text, "");
+        assert_eq!(stream.first_words_ms(), None);
+        sink.delta(0, "Hel");
+        sink.delta(1, "lo");
+        let snap = reg.snapshot("u1", "r1").unwrap();
+        assert_eq!((snap.text.as_str(), snap.next_seq), ("Hello", 2));
+        assert!(stream.first_words_ms().is_some());
+        assert!(reg.snapshot("u2", "r1").is_none());
+        assert!(reg.snapshot("u1", "other").is_none());
+
+        sink.end(&done(StreamOutcome::Complete));
+        let kinds: Vec<(String, u64)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["event"]["type"].as_str().unwrap().to_owned(),
+                    e["seq"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        let want = [("start", 0), ("delta", 0), ("delta", 1), ("end", 2)];
+        assert_eq!(kinds, want.map(|(k, n)| (k.to_owned(), n)));
+    }
+
+    #[test]
+    fn a_second_start_clears_the_words() {
+        let reg = ChatStreamRegistry::default();
+        let stream = a_local(&reg, "u1", "r1");
+        let sink = ReplySink::new(stream, "s".to_owned());
+        sink.start();
+        sink.delta(0, "first");
+        sink.start();
+        let snap = reg.snapshot("u1", "r1").unwrap();
+        assert_eq!((snap.text.as_str(), snap.next_seq), ("", 0));
+    }
+
+    #[test]
+    fn nothing_is_sent_while_the_key_is_gone_and_the_words_are_kept() {
+        let reg = ChatStreamRegistry::default();
+        let events = heard(&reg);
+        let sink = ReplySink::new(a_local(&reg, "u1", "r1"), "s".to_owned());
+        let other = ReplySink::new(a_local(&reg, "u2", "r2"), "s".to_owned());
+        sink.start();
+        reg.mute_user("u1");
+        sink.delta(0, "quiet");
+        sink.end(&done(StreamOutcome::Complete));
+        assert_eq!(events.lock().unwrap().len(), 1, "the start only");
+        other.start();
+        assert_eq!(events.lock().unwrap().len(), 2, "another account is heard");
+        // Another account's question does not unmute, the owner's does.
+        assert!(reg.snapshot("u2", "r1").is_none());
+        sink.delta(1, " still");
+        assert_eq!(events.lock().unwrap().len(), 2);
+        assert_eq!(reg.snapshot("u1", "r1").unwrap().text, "quiet still");
+        sink.delta(2, " here");
+        assert_eq!(events.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_words_are_gone_when_the_run_drops_its_handle() {
+        let reg = ChatStreamRegistry::default();
+        let events = heard(&reg);
+        let stream = a_local(&reg, "u1", "r1");
+        let sink = ReplySink::new(stream.clone(), "s".to_owned());
+        sink.start();
+        sink.delta(0, "words");
+        drop(stream);
+        assert_eq!(reg.live_count(), 1, "the sink still holds it");
+        drop(sink);
+        assert_eq!(reg.live_count(), 0);
+        assert!(reg.snapshot("u1", "r1").is_none());
+        assert_eq!(events.lock().unwrap().len(), 2);
+    }
+
+    /// The app sends reply words to the main window alone, and stops sending
+    /// them when the account's key leaves.
+    #[test]
+    fn the_app_sends_reply_events_to_the_main_window_and_mutes_on_key_leave() {
+        let main: String = include_str!("../main.rs").split_whitespace().collect();
+        assert!(main.contains(
+            "handle.emit_to(\"main\",quietrabbit_lib::chat_stream::MESSAGE_DELTA_EVENT,"
+        ));
+        assert!(main.contains("on_key_leave(move|left|streams.mute_user(&left.user_id))"));
+        let here = include_str!("mod.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert!(!here.contains(".emit("), "no broadcast of reply words");
     }
 
     #[test]

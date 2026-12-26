@@ -96,6 +96,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [external-steps](.claude/rules/external-steps.md) — External steps and chat history: user-turns-only external_input, API Chat rule C
 - [run-lifecycle](.claude/rules/run-lifecycle.md) — Parked-run retention, resume staleness, fail_run, guarded claim, post-output sweep, resume pin, archive hook, store sweep
 - [collection-consent](.claude/rules/collection-consent.md) — Collection consent for focus_level Focuses: state, gate, commands, audit, frontend confirm
+- [provider-consent](.claude/rules/provider-consent.md) — Consent per model: the rule, the column lists, stores, curator rules
 - [device-library](.claude/rules/device-library.md) — Focus-owned entities, device catalogue, entity writers, device seeding, hard purge, device library
 - [personal-fields](.claude/rules/personal-fields.md) — Personal fact bridge, single-pass render, local render of fields, carry scan, prompt authoring
 - [output-scan](.claude/rules/output-scan.md) — Persona context, output scan, external-step scoring, long-prompt review, Gate 3 riders
@@ -116,9 +117,18 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [cloud-chat-pane-input](.claude/rules/cloud-chat-pane-input.md) — Cloud Chat pane: paste, key strokes, input order, open failure and GPU failure, popup resync
 - [cloud-chat-pane-privacy](.claude/rules/cloud-chat-pane-privacy.md) — Cloud Chat pane: gated caches, host-only logs, origin clearing, console and Chromium log, topics and WebRTC
 - [group-sync](.claude/rules/group-sync.md) — Group sync: signed documents and manifests, versions, owner changes, removal point, limits
+- [copy-review](.claude/rules/copy-review.md) — Copying chat and Library text: shared review code, slow reviews, kept-private removal, what is not reviewed
 - [transcript-selection](.claude/rules/transcript-selection.md) — Transcript text and the Linux PRIMARY selection: release command, ownership check, limits
 - [web-search](.claude/rules/web-search.md) — Web search card: detection model and cancellation, private-detail check, approval, address, disclosure row
 - [nightly-quality](.claude/rules/nightly-quality.md) — Nightly quality pass: run conditions, limits, local judge, stored scores, no routing
+- [instruction-pieces](.claude/rules/instruction-pieces.md) — Instruction pieces of a local chat: the pick, paste rule, shipped texts, record, measurement
+- [library-models](.claude/rules/library-models.md) — User-added library models: name parser, per-user pins and model speed (keys_008)
+- [persona-share](.claude/rules/persona-share.md) — Persona shares: synced against view-only, the share folder, pause and resume, what is still open
+- [local-reply-stream](.claude/rules/local-reply-stream.md) — Local chat replies shown as written: eligibility, events, Stop, the row, times
+- [high-risk-details](.claude/rules/high-risk-details.md) — Card, ID, bank and secret details: the check, the this-computer-only mark, who must call it
+- [library-export](.claude/rules/library-export.md) — Export to Word: check and password, save window, record, .docx mapping
+- [app-shell](.claude/rules/app-shell.md) — Refused messages, right-click menu, render error screen, Library names and late imports
+- [chat-search](.claude/rules/chat-search.md) — Search of past chats: word index, search model, vectors, indexer stop rules, fixed quality set
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

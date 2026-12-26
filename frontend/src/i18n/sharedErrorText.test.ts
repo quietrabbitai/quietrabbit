@@ -79,7 +79,7 @@ function walk(dir: string): string[] {
   }
   return out
 }
-const SIGN_IN_FILES = new Set(['auth/LoginForm.tsx', 'App.tsx'])
+const SIGN_IN_FILES = new Set(['auth/CreateAccountForm.tsx', 'auth/LoginForm.tsx', 'App.tsx'])
 const unwrapped: string[] = []
 let wrapped = 0
 for (const file of walk(SRC_ROOT)) {

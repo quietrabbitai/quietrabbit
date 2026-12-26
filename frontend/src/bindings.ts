@@ -242,6 +242,11 @@ export const commands = {
 	 *  run_id that is not a copy-review key. No messages row is involved.
 	 */
 	submitChatCopyConsentDecision: (request: SubmitElementConsentDecisionRequest) => typedError<ConsentRecorded, string>(__TAURI_INVOKE("submit_chat_copy_consent_decision", { request })),
+	/**
+	 *  items.id=1089: records that reviewed text is about to go to the clipboard. The
+	 *  frontend writes the clipboard only after this succeeds.
+	 */
+	recordClipboardCopy: (personaId: string) => typedError<null, string>(__TAURI_INVOKE("record_clipboard_copy", { personaId })),
 	getOnboardingFocusSuggestions: (personas: string[]) => typedError<NotImplementedPlaceholder, string>(__TAURI_INVOKE("get_onboarding_focus_suggestions", { personas })),
 	submitOnboardingPersonaSelection: (personas: string[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_persona_selection", { personas })),
 	submitOnboardingFocusSelection: (focusSelections: NotImplementedPlaceholder[]) => typedError<string[], string>(__TAURI_INVOKE("submit_onboarding_focus_selection", { focusSelections })),
@@ -312,19 +317,11 @@ export const commands = {
 	 */
 	deleteOutput: (outputId: string, personaId: string, deepPurge: boolean | null) => typedError<null, string>(__TAURI_INVOKE("delete_output", { outputId, personaId, deepPurge })),
 	/**
-	 *  Thin IPC wrapper -- the actual system-clipboard write via
-	 *  tauri-plugin-clipboard-manager. See prepare_clipboard_copy for the real
-	 *  (tested) logic.
+	 *  The kinds of high-risk detail in the document, never a value. Empty when
+	 *  there are none.
 	 */
-	copyOutputToClipboard: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("copy_output_to_clipboard", { outputId, personaId })),
-	/**
-	 *  Fires the Library Export action (decisions.id=421/826, items.id=557):
-	 *  finalized -> potentially-stale, stamps exported_at. Same shape as
-	 *  delete_output above -- no is_protected check, matching that command's
-	 *  existing precedent for a mutating Library command (unlike the read-path
-	 *  get_output/list_outputs above, which do check it).
-	 */
-	exportOutput: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("export_output", { outputId, personaId })),
+	checkDocumentExport: (outputId: string, personaId: string) => typedError<string[], DocumentExportError>(__TAURI_INVOKE("check_document_export", { outputId, personaId })),
+	exportDocument: (outputId: string, personaId: string, password: string | null) => typedError<DocumentExported, DocumentExportError>(__TAURI_INVOKE("export_document", { outputId, personaId, password })),
 	/**
 	 *  items.id=560: archive an output (decisions.id=421: any -> archived, left out
 	 *  of the default Library view, reversible only by restore_output). The status it
@@ -394,7 +391,19 @@ export const commands = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
-	 *  Set on the finalized->potentially-stale Export transition
+	 *  The Focus the document belongs to, and the one a new version of it is
+	 *  imported into (items.id=1088). `focus_slug` is null on a document made
+	 *  here, whose Focus is its run's.
+	 */
+	home_focus_id: string,
+	/**
+	 *  The start of the chat message this output answered, to name it by
+	 *  (items.id=1088). Read on each call from the Persona's messages; null for an
+	 *  import, a run with no chat, or a chat since deleted.
+	 */
+	request_snippet: string | null,
+	/**
+	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
@@ -434,19 +443,46 @@ export const commands = {
 	 */
 	getQrHostedProviderPreferences: () => typedError<UserProviderPreference[], string>(__TAURI_INVOKE("get_qr_hosted_provider_preferences")),
 	dismissNotification: (notificationId: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_notification", { notificationId })),
+	/**
+	 *  Whether this install has an account (items.id=637).
+	 * 
+	 *  RUNS BEFORE SIGN-IN: the start screen has to choose between Create account
+	 *  and Log in, and there is no session on an install with no account. It
+	 *  answers that one bit and nothing about any account.
+	 */
+	getBootstrapState: () => typedError<BootstrapState, string>(__TAURI_INVOKE("get_bootstrap_state")),
+	/**
+	 *  Create the install's first account and sign it in (items.id=637,
+	 *  decisions.id=858). The password is the key, so it is typed twice and judged
+	 *  here (auth::password_policy) whatever the screen did.
+	 * 
+	 *  RUNS BEFORE SIGN-IN: there is nobody to sign in as yet. It refuses once any
+	 *  account exists, so on an install in use it reveals that one fact, which
+	 *  get_bootstrap_state already tells.
+	 */
+	createAccount: (displayName: string, password: string, passwordConfirmation: string) => typedError<null, string>(__TAURI_INVOKE("create_account", { displayName, password, passwordConfirmation })),
 	login: (displayName: string, password: string) => typedError<null, string>(__TAURI_INVOKE("login", { displayName, password })),
 	logout: () => typedError<null, string>(__TAURI_INVOKE("logout")),
 	/**
-	 *  Return the new account's 24-word recovery phrase for its ONE-TIME
-	 *  display (items.id=629, decisions.id=893, Architecture 8.5). The phrase is
-	 *  independent 256-bit recovery entropy generated at account creation, not
-	 *  the data key, and it is held only in KeyRegistry's pending slot: this
-	 *  command takes it, so a second call (or a call after logout) finds
-	 *  nothing. QR keeps no copy once this returns. Requires a resident session
-	 *  the same way qr_hosted::get_qr_hosted_config does; "not logged in" is the
-	 *  same error string for the same reason.
+	 *  The just-created account's 24-word recovery phrase and the word positions
+	 *  to confirm (items.id=629, 637, decisions.id=893, Architecture 8.5). The
+	 *  phrase is independent 256-bit recovery entropy generated at account
+	 *  creation, not the data key, and it is held only in KeyRegistry's pending
+	 *  slot. It can be asked for again, with the same words and positions, until
+	 *  it is confirmed; after that, or once the session ends, it is gone. QR
+	 *  never stores it. Requires a resident session.
 	 */
-	getRecoveryKeyDisplay: () => typedError<RecoveryKeyDisplay, string>(__TAURI_INVOKE("get_recovery_key_display")),
+	getRecoveryKeyDisplay: () => typedError<NewRecoveryPhrase, string>(__TAURI_INVOKE("get_recovery_key_display")),
+	/**
+	 *  Whether the signed-in account has confirmed its recovery phrase
+	 *  (items.id=637). The app asks after every sign-in and after a reload.
+	 */
+	getRecoveryPhraseStatus: () => typedError<RecoveryPhraseStatus, string>(__TAURI_INVOKE("get_recovery_phrase_status")),
+	/**
+	 *  Confirm the first recovery phrase by re-entering the asked-for words
+	 *  (items.id=637). A wrong answer changes nothing and locks nothing.
+	 */
+	confirmFirstRecoveryPhrase: (answers: WordAnswer[]) => typedError<null, string>(__TAURI_INVOKE("confirm_first_recovery_phrase", { answers })),
 	/**
 	 *  Read back the current session's identity (items.id=267), if any.
 	 *  `Ok(None)` -- not `Err` -- is the expected result on every cold app
@@ -547,6 +583,13 @@ export const commands = {
 	 */
 	getDamagedDataNotice: () => typedError<DamagedData[], KeyRotationError>(__TAURI_INVOKE("get_damaged_data_notice")),
 	dismissDamagedDataNotice: () => typedError<null, KeyRotationError>(__TAURI_INVOKE("dismiss_damaged_data_notice")),
+	/**  The damaged files of one Persona. Empty almost always. */
+	listDamagedPersonaFiles: (personaId: string) => typedError<DamagedKind[], string>(__TAURI_INVOKE("list_damaged_persona_files", { personaId })),
+	/**
+	 *  Rename one damaged file of a Persona `<name>.damaged-e<epoch>`; the next
+	 *  use makes a new one.
+	 */
+	setAsideDamagedPersonaFile: (personaId: string, kind: DamagedKind) => typedError<null, string>(__TAURI_INVOKE("set_aside_damaged_persona_file", { personaId, kind })),
 	getHealth: () => typedError<HealthResponse, string>(__TAURI_INVOKE("get_health")),
 	getCapabilityProfile: () => typedError<CapabilityProfileResponse, string>(__TAURI_INVOKE("get_capability_profile")),
 	getHardwareProfile: () => typedError<HardwareProfile, string>(__TAURI_INVOKE("get_hardware_profile")),
@@ -803,8 +846,27 @@ export const commands = {
 	 *  unavailable.
 	 */
 	listPanePopups: () => typedError<PopupOpenedPayload[], string>(__TAURI_INVOKE("list_pane_popups")),
+	/**
+	 *  items.id=1093: the panes whose page was not loaded, for a view that mounts
+	 *  after their `cloud-chat-pane-not-loaded` events. Empty where Cloud Chat is
+	 *  unavailable.
+	 */
+	listUnloadedPanes: () => typedError<string[], string>(__TAURI_INVOKE("list_unloaded_panes")),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
+	/**  The buttons of one check message, all answered in one go. */
+	answerDraftCheck: (personaId: string, contextKey: string, messageId: string, answers: CheckAnswer[], ontoNewest: boolean) => typedError<DraftCheckReply, string>(__TAURI_INVOKE("answer_draft_check", { personaId, contextKey, messageId, answers, ontoNewest })),
+	/**
+	 *  A typed message while a check is open. None when it is not an answer to it: it
+	 *  then goes on as any message does.
+	 */
+	answerTypedDraftCheck: (personaId: string, contextKey: string, text: string) => typedError<{
+	/**  The draft of that check is no longer the newest one: nothing was done. */
+	stale: boolean,
+	messages: MessageInfo[],
+} | null, string>(__TAURI_INVOKE("answer_typed_draft_check", { personaId, contextKey, text })),
+	/**  "Write it again": the next message writes the draft anew from the user's facts. */
+	rewriteDraftFromFacts: (personaId: string, contextKey: string, messageId: string) => typedError<null, string>(__TAURI_INVOKE("rewrite_draft_from_facts", { personaId, contextKey, messageId })),
 	/**
 	 *  Configure (or reconfigure) this install's folder-sync destination for a
 	 *  (persona_id, group_id) pair. Upsert -- see
@@ -899,6 +961,12 @@ export const commands = {
 	 *  to a real display name -- that's items.id=407's scope, not this one's.
 	 */
 	listPersonaGroupIds: (personaId: string) => typedError<string[], string>(__TAURI_INVOKE("list_persona_group_ids", { personaId })),
+	/**  This account's code, to give to the people it shares with. */
+	getMySharingCode: () => typedError<MySharingCode, string>(__TAURI_INVOKE("get_my_sharing_code")),
+	/**  Where the check of another account's code stands. */
+	getContactCodeState: (peerUserId: string) => typedError<ContactCodeState, string>(__TAURI_INVOKE("get_contact_code_state", { peerUserId })),
+	/**  Files the code a person typed for another account on this computer. */
+	enterContactCode: (peerUserId: string, code: string) => typedError<ContactCodeState, string>(__TAURI_INVOKE("enter_contact_code", { peerUserId, code })),
 	/**
 	 *  Configure (or reconfigure) this install's folder-sync destination for a
 	 *  (persona_id, share_id) pair. `role` is "owner" or "recipient" -- see
@@ -977,6 +1045,27 @@ export const commands = {
 	 *  implicit or bundled with create_chat -- see that command's own doc.
 	 */
 	archiveChat: (personaId: string, chatId: string) => typedError<null, string>(__TAURI_INVOKE("archive_chat", { personaId, chatId })),
+	/**  Messages of this Persona's chats that hold the words typed. */
+	searchChatWords: (personaId: string, query: string) => typedError<ChatWordResults, string>(__TAURI_INVOKE("search_chat_words", { personaId, query })),
+	/**  Messages of this Persona's chats that may mean what was typed. */
+	searchChatMeaning: (personaId: string, query: string) => typedError<ChatMeaningResults, string>(__TAURI_INVOKE("search_chat_meaning", { personaId, query })),
+	chatSearchModelStatus: () => typedError<SearchModelStatus, string>(__TAURI_INVOKE("chat_search_model_status")),
+	/**  "Not now": this account is not offered the download again. */
+	hideChatSearchOffer: () => typedError<null, string>(__TAURI_INVOKE("hide_chat_search_offer")),
+	/**  Opens a licence page in the default browser. */
+	openChatSearchTerms: (page: SearchTermsPage) => typedError<null, string>(__TAURI_INVOKE("open_chat_search_terms", { page })),
+	/**
+	 *  items.id=1098: starts the download of the search model, or returns the one
+	 *  already running. Progress comes on "task-progress" as for a local model,
+	 *  and `cancel_local_model_install` stops it. Nothing else starts it.
+	 */
+	downloadChatSearchModel: () => typedError<string, string>(__TAURI_INVOKE("download_chat_search_model")),
+	/**
+	 *  items.id=1098: removes the search model from this computer, and with it
+	 *  the signed-in account's vectors. Another account's are removed by the
+	 *  indexer when that account is next unlocked.
+	 */
+	removeChatSearchModel: () => typedError<null, string>(__TAURI_INVOKE("remove_chat_search_model")),
 	listLocalModels: () => typedError<LocalModelSummary[], string>(__TAURI_INVOKE("list_local_models")),
 	/**
 	 *  Starts a background pull and returns a `task_id` immediately -- the
@@ -1092,6 +1181,15 @@ export const commands = {
 	 */
 	cancelOauthConnect: (sessionId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_oauth_connect", { sessionId })),
 	cancelChatStream: (runId: string) => typedError<null, string>(__TAURI_INVOKE("cancel_chat_stream", { runId })),
+	/**
+	 *  The words so far of a reply being written, for a chat screen that opens part
+	 *  way through (items.id=1080). None for a run with no reply being written and
+	 *  for another user's. The words are display text: never log them.
+	 */
+	getReplyStream: (runId: string) => typedError<{
+	text: string,
+	next_seq: number,
+} | null, string>(__TAURI_INVOKE("get_reply_stream", { runId })),
 	createApiChat: (request: CreateApiChatRequest) => typedError<CreateApiChatResponse, string>(__TAURI_INVOKE("create_api_chat", { request })),
 	sendApiChatMessage: (request: SendApiChatRequest) => typedError<SendApiChatOutcome, string>(__TAURI_INVOKE("send_api_chat_message", { request })),
 	listChatDestinations: (personaId: string) => typedError<ChatDestination[], string>(__TAURI_INVOKE("list_chat_destinations", { personaId })),
@@ -1124,13 +1222,12 @@ export const commands = {
 	 */
 	purgeAllDevices: (personaId: string, focusId: string) => typedError<DevicePurgeSummary, string>(__TAURI_INVOKE("purge_all_devices", { personaId, focusId })),
 	renameDevice: (personaId: string, focusId: string, device: string, newName: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("rename_device", { personaId, focusId, device, newName })),
-	setDeviceFact: (personaId: string, focusId: string, device: string, field: string, value: string) => typedError<DeviceFact, string>(__TAURI_INVOKE("set_device_fact", { personaId, focusId, device, field, value })),
+	setDeviceFact: (personaId: string, focusId: string, device: string, field: string, value: string, notOne: boolean) => typedError<DeviceFact, string>(__TAURI_INVOKE("set_device_fact", { personaId, focusId, device, field, value, notOne })),
 	clearDeviceFact: (personaId: string, focusId: string, device: string, field: string) => typedError<null, string>(__TAURI_INVOKE("clear_device_fact", { personaId, focusId, device, field })),
 	/**
 	 *  items.id=952: sets the device's privacy level ("normal", "sensitive" or
 	 *  "private") for future outside requests. A stricter level stops the Focus's live
-	 *  runs first (up to a minute); Err("runs_still_running") means one ignored the stop
-	 *  and NOTHING was changed: try again.
+	 *  runs as it is saved and waits for none of them: a slow run never refuses it.
 	 */
 	setDeviceVisibility: (personaId: string, focusId: string, device: string, level: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("set_device_visibility", { personaId, focusId, device, level })),
 	getHandoffState: (personaId: string, contextKey: string, focusId: string) => typedError<HandoffState, string>(__TAURI_INVOKE("get_handoff_state", { personaId, contextKey, focusId })),
@@ -1183,8 +1280,8 @@ export const commands = {
 	getDocumentSources: (personaId: string, contextKey: string, focusId: string) => typedError<DocumentSourcesView, string>(__TAURI_INVOKE("get_document_sources", { personaId, contextKey, focusId })),
 	requestDocumentCeilingRaise: (personaId: string, contextKey: string, focusId: string, target: ExternalAccess) => typedError<RaiseChallengeView, string>(__TAURI_INVOKE("request_document_ceiling_raise", { personaId, contextKey, focusId, target })),
 	confirmDocumentCeilingRaise: (token: string, acknowledged: boolean) => typedError<DocumentRaiseView, string>(__TAURI_INVOKE("confirm_document_ceiling_raise", { token, acknowledged })),
-	getSharedLogSummary: (personaId: string, window: SharedLogWindow, utcOffsetMinutes: number, focusId: string | null, providerId: string | null) => typedError<SharedLogSummary, string>(__TAURI_INVOKE("get_shared_log_summary", { personaId, window, utcOffsetMinutes, focusId, providerId })),
-	getSharedLogGroupItems: (personaId: string, day: string, focusId: string, utcOffsetMinutes: number, providerId: string | null) => typedError<SharedLogItem[], string>(__TAURI_INVOKE("get_shared_log_group_items", { personaId, day, focusId, utcOffsetMinutes, providerId })),
+	getSharedLogSummary: (personaId: string, window: SharedLogWindow, focusId: string | null, providerId: string | null) => typedError<SharedLogSummary, string>(__TAURI_INVOKE("get_shared_log_summary", { personaId, window, focusId, providerId })),
+	getSharedLogGroupItems: (personaId: string, day: string, focusId: string, providerId: string | null) => typedError<SharedLogItem[], string>(__TAURI_INVOKE("get_shared_log_group_items", { personaId, day, focusId, providerId })),
 	clearConsentHistory: (personaId: string, confirm: boolean) => typedError<number, string>(__TAURI_INVOKE("clear_consent_history", { personaId, confirm })),
 	getFactsTree: (personaId: string) => typedError<FactsTree, string>(__TAURI_INVOKE("get_facts_tree", { personaId })),
 	getFactHistory: (personaId: string, factId: string) => typedError<EarlierValue[], string>(__TAURI_INVOKE("get_fact_history", { personaId, factId })),
@@ -1198,6 +1295,11 @@ export const commands = {
 	useAgainFact: (personaId: string, factId: string) => typedError<null, string>(__TAURI_INVOKE("use_again_fact", { personaId, factId })),
 	/**  Use a stopped section again. Returns how many facts came back. */
 	useAgainSection: (personaId: string, sectionId: string) => typedError<number, string>(__TAURI_INVOKE("use_again_section", { personaId, sectionId })),
+	/**
+	 *  "It isn't one" and "Allow again" (items.id=973): write the fact again as an
+	 *  ordinary one. `fact_id` is the active row. Refused for a recovery phrase.
+	 */
+	releaseHeldFact: (personaId: string, factId: string) => typedError<null, string>(__TAURI_INVOKE("release_held_fact", { personaId, factId })),
 	/**  The card waiting in this chat, if any. */
 	getWebSearchCard: (personaId: string, contextKey: string) => typedError<
 /**  Nothing private was found. */
@@ -1284,6 +1386,14 @@ export type Availability = "available" |
 /**  Not set up: the rail does not list it. */
 "hidden" | "blocked";
 
+/**
+ *  What the sign-in screen needs before anyone is signed in: whether to show
+ *  Create account or Log in. One bit, and nothing else about any account.
+ */
+export type BootstrapState = {
+	has_users: boolean,
+};
+
 export type CalibrationDto = {
 	/**  1000 = 1.0. The factor in force (neutral until enough samples). */
 	input_permille: number,
@@ -1339,8 +1449,13 @@ export type CatalogCheckDto = {
 
 export type CatalogConsentEffectDto = {
 	provider_id: string,
-	/**  `catalog.consent.model_added | model_retired | cost_class_changed`. */
+	/**
+	 *  `catalog.consent.model_added | model_retired | cost_class_changed |
+	 *  price_increased`.
+	 */
 	reasons: string[],
+	/**  Models whose use waits for a new agreement after this change. */
+	asks_models: string[],
 };
 
 export type CatalogPreviewDto = {
@@ -1419,6 +1534,37 @@ export type ChatInfo = {
 	model_id: string | null,
 };
 
+export type ChatMeaningResults = {
+	state: MeaningState,
+	hits: ChatSearchHit[],
+	/**  Messages that have vectors, of those that should. */
+	ready: number,
+	total: number,
+};
+
+export type ChatSearchHit = {
+	chat: ChatInfo,
+	message_id: string,
+	/**  "user" or "assistant". */
+	sender: string,
+	created_at: string,
+	excerpt: string,
+};
+
+export type ChatWordResults = {
+	hits: ChatSearchHit[],
+	/**  False when no message held every word, so these hold some of them. */
+	every_word: boolean,
+};
+
+/**  One answer, about the item at `index` of the check's list. */
+export type CheckAnswer = {
+	index: number,
+	choice: Choice,
+	/**  With `Value` only. */
+	value: string | null,
+};
+
 /**  What happened to the key check. */
 export type CheckState = 
 /**  The provider accepted the key; `last_verified_at` is set. */
@@ -1430,6 +1576,16 @@ export type CheckState =
 "Unavailable" | 
 /**  The check could not be completed and the user chose to save anyway. */
 "Inconclusive";
+
+export type Choice = 
+/**  What the draft says is right. */
+"keep" | 
+/**  What the user wrote is right. */
+"yours" | 
+/**  Take it out. */
+"remove" | 
+/**  The user gives the right value. */
+"value";
 
 export type ClipboardOffer = {
 	state: ClipboardState,
@@ -1556,6 +1712,13 @@ export type ConsentResult = {
 	cap_limit_id: string | null,
 };
 
+export type ContactCodeState = {
+	/**  unchecked, waiting, trusted, mismatch, changed or key_not_signed. */
+	state: string,
+	/**  Why nothing can be shared yet, as it is shown. None when trusted. */
+	message: string | null,
+};
+
 export type ContextDto = {
 	/**  Tokens as a decimal string; None when not known. */
 	tokens: string | null,
@@ -1636,7 +1799,18 @@ export type DamagedData = {
 /**  What a damaged database or document held. No path or id. */
 export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins" | 
 /**  A saved result's file (a document no key opens). R29-3, items.id=1047. */
-"saved_result_files";
+"saved_result_files" | 
+/**
+ *  The keys database was set aside and made again (items.id=1083). The
+ *  kinds below say what of it did not come across.
+ */
+"settings_file" | "consents_asked_again" | "choices_again" | "keys_lost" | "limits_lost" | "usage_low" | "names_lost" | "folders_lost" | "other_settings_lost" | 
+/**  shared.db was replaced by its spare copy. */
+"main_file_restored" | 
+/**  The keys database was made again and nothing of the old one was read. */
+"settings_unreadable" | 
+/**  The sharing identity, checked codes or share keys did not all cross. */
+"sharing_lost";
 
 /**  What the user can do about a reason. */
 export type DestinationFix = "install_model" | "enable_model" | "add_key" | "choose_model" | "raise_ceiling" | "raise_limit";
@@ -1700,6 +1874,10 @@ export type DeviceChange = {
 };
 
 export type DeviceFact = {
+	/**  The fact row id, for release_held_fact. */
+	id: string,
+	/**  items.id=973: set when this fact is never sent to an online service. */
+	held: HeldView | null,
 	field_name: string,
 	label: string,
 	category: string,
@@ -1787,6 +1965,15 @@ export type DisclosedAttributes = {
 	disclosures: string[],
 };
 
+export type DocumentExportError = { code: "not_logged_in" } | { code: "not_found" } | { code: "imported" } | { code: "no_text" } | { code: "password_required"; kinds: string[] } | { code: "invalid_credentials" } | { code: "account_locked"; retry_after_secs: number } | { code: "rotation_in_progress" } | { code: "busy" } | { code: "attempt_not_saved" } | { code: "session_ended" } | { code: "name_taken"; name: string } | { code: "write_failed" } | { code: "internal" };
+
+export type DocumentExported = {
+	/**  False when the user closed the save window. */
+	saved: boolean,
+	/**  Whether the Library shows the document as exported. */
+	marked: boolean,
+};
+
 /**
  *  The user's label for a document. Closed, held here and not as a SQL CHECK (see
  *  outputs_020.sql); a round-trip test keeps ALL and the text together.
@@ -1845,6 +2032,12 @@ export type DocumentSourceView = {
 export type DocumentSourcesView = {
 	focus_id: string,
 	sources: DocumentSourceView[],
+};
+
+export type DraftCheckReply = {
+	/**  The draft of that check is no longer the newest one: nothing was done. */
+	stale: boolean,
+	messages: MessageInfo[],
 };
 
 /**
@@ -1977,6 +2170,11 @@ export type FactView = {
 	 *  Persona is bridged as this Persona's own (items.id=960).
 	 */
 	copied_in: boolean,
+	/**
+	 *  items.id=973: set when this fact is left out of online services, shares
+	 *  and other Personas.
+	 */
+	held: HeldView | null,
 };
 
 export type FactsTree = {
@@ -2237,6 +2435,14 @@ export type HealthResponse = {
 	privacy_filter: PrivacyFilterStatus,
 };
 
+/**  Why a shown fact stays on this computer, for a screen. Never the value. */
+export type HeldView = {
+	/**  A kind id of restricted_fact_kinds.json, or None when only the mark says so. */
+	kind: string | null,
+	/**  False for a recovery phrase: no "It isn't one". */
+	releasable: boolean,
+};
+
 /**
  *  Why a credential change did not happen (or did not finish). Frontend-safe:
  *  no path, id or secret in any variant.
@@ -2487,6 +2693,13 @@ export type LocalModelSummary = {
 	hardware_requirement: string | null,
 };
 
+/**  Whether a search by meaning could be made. */
+export type MeaningState = "ok" | 
+/**  The search model is not installed. The screen offers it. */
+"no_model" | 
+/**  The local AI did not answer. */
+"unavailable";
+
 export type MemberStatusView = "invited" | "active" | "removed";
 
 export type MessageInfo = {
@@ -2516,6 +2729,10 @@ export type MessageInfo = {
 	/**  items.id=716: the provider and model that produced an API Chat reply. */
 	provider_id: string | null,
 	model_id: string | null,
+	/**  items.id=908: "text", or "fact_check" for a draft check message. */
+	kind: string,
+	/**  items.id=908: a check message's state (CheckRecord as JSON). */
+	check_json: string | null,
 };
 
 export type ModeAlternativeView = {
@@ -2542,6 +2759,14 @@ export type ModelPriceDto = {
 	is_free: boolean,
 	/**  The user's own price is in force. */
 	overridden: boolean,
+};
+
+export type MySharingCode = {
+	code: string,
+	/**  Shown to a person before they share. */
+	sharing_notice: string,
+	/**  Set when this account had another code before. */
+	code_changed_notice: string | null,
 };
 
 /**
@@ -2581,7 +2806,7 @@ export type NewRecoveryPhrase = {
  *  longer uses this placeholder -- four of the original five remain unbuilt.
  * 
  *  UPDATE (items.id=229, 2026-08-09): auth::get_recovery_key_display also
- *  stopped using this placeholder (commands::auth::RecoveryKeyDisplay) --
+ *  stopped using this placeholder (it returns a real type) --
  *  it was never one of the original five (it started using this type later,
  *  in commit dddc086/items.id=205, after this doc comment was written), so
  *  its removal doesn't change the "four of five" count above.
@@ -2678,7 +2903,19 @@ export type OutputInfo = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
-	 *  Set on the finalized->potentially-stale Export transition
+	 *  The Focus the document belongs to, and the one a new version of it is
+	 *  imported into (items.id=1088). `focus_slug` is null on a document made
+	 *  here, whose Focus is its run's.
+	 */
+	home_focus_id: string,
+	/**
+	 *  The start of the chat message this output answered, to name it by
+	 *  (items.id=1088). Read on each call from the Persona's messages; null for an
+	 *  import, a run with no chat, or a chat since deleted.
+	 */
+	request_snippet: string | null,
+	/**
+	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
@@ -3245,6 +3482,12 @@ export type Recommendation = {
 export type RecordConsentRequest = {
 	provider_id: string,
 	action: ConsentAction,
+	/**
+	 *  The model the screen showed (items.id=731). Absent: the account's chosen
+	 *  model, else the one this account follows, else the catalog default, as
+	 *  `get_provider_disclosure` picks it.
+	 */
+	model_id: string | null,
 	/**  Required for `consent`: the `attributes_hash` the screen displayed. */
 	attributes_hash: string | null,
 	/**
@@ -3254,13 +3497,15 @@ export type RecordConsentRequest = {
 	cap: CapChoice | null,
 };
 
-/**
- *  One-time recovery mnemonic display. Never persisted anywhere past this
- *  response -- QR holds no copy of `mnemonic` or the entropy it was derived
- *  from once this call returns (Section 5/8.5 invariant).
- */
-export type RecoveryKeyDisplay = {
-	mnemonic: string,
+/**  Where the signed-in account stands with its recovery phrase (items.id=637). */
+export type RecoveryPhraseStatus = {
+	/**  The live recovery key was confirmed. False: ask before the app opens. */
+	confirmed: boolean,
+	/**
+	 *  The first phrase of a just-created account is still in memory, so it
+	 *  can be shown. False and unconfirmed: a new phrase has to be made.
+	 */
+	first_phrase_available: boolean,
 };
 
 export type ReenterStepRequest = {
@@ -3316,6 +3561,15 @@ export type RemovedSection = {
 	 */
 	fact_count: number,
 	stopped_at: string,
+};
+
+/**
+ *  What a pane that opens part way through a reply is given: the words so
+ *  far, and the `seq` of the next delta it has not got.
+ */
+export type ReplyStreamSnapshot = {
+	text: string,
+	next_seq: number,
 };
 
 /**
@@ -3484,6 +3738,25 @@ export type SavedProviderKey = {
 
 export type ScopeKind = "all" | "provider" | "persona" | "focus";
 
+/**  Whether search by meaning can be had on this computer. */
+export type SearchModelState = "installed" | "not_installed" | "downloading" | 
+/**  The local AI could not be asked. */
+"unavailable";
+
+export type SearchModelStatus = {
+	state: SearchModelState,
+	/**  The running download, to follow its progress. */
+	task_id: string | null,
+	/**  This account answered "Not now". */
+	offer_hidden: boolean,
+};
+
+/**
+ *  A licence page of the search model. The screen names one; the addresses
+ *  are held here.
+ */
+export type SearchTermsPage = "terms" | "prohibited_use";
+
 export type SectionView = {
 	id: string,
 	entity_type: string,
@@ -3568,8 +3841,8 @@ export type SendMessageRequest = {
 	 *  Threaded straight into SubmitFocusRunRequest — previously hardcoded to
 	 *  vec![] here, which silently omitted every legitimate cross-Persona
 	 *  export on every QR Chat message (decisions.id=815's rescoping of this
-	 *  item). No is_quick_ask branch: decisions.id=815 holds Quick Ask to the
-	 *  identical standard as a named Focus run.
+	 *  item). decisions.id=815: a plain chat is
+	 *  held to the identical standard as a named Focus run.
 	 */
 	confirmed_cross_persona_fact_ids: string[],
 };
@@ -3646,8 +3919,8 @@ export type SharedLogFocus = {
 	id: string,
 	/**  None when the Focus cannot be resolved: the view says "A Focus". */
 	name: string | null,
-	/**  True for quick-ask, shown as "Quick chat". */
-	quick_chat: boolean,
+	/**  True for plain chat, shown as "Quiet Rabbit Chat" (it has no focuses row). */
+	plain_chat: boolean,
 };
 
 export type SharedLogGroup = {
@@ -3662,6 +3935,10 @@ export type SharedLogGroup = {
 	choices: number,
 	/**  Background checks, shown only under "Show background checks". */
 	background: number,
+	/**  items.id=1089: reviewed copies to the clipboard. */
+	copies: number,
+	/**  items.id=1051: documents saved to a file. */
+	saved: number,
 };
 
 export type SharedLogItem = {
@@ -3682,6 +3959,8 @@ export type SharedLogItem = {
 	 *  this view shows.
 	 */
 	search: string | null,
+	/**  The name of a saved file (items.id=1051), no folder. */
+	file_name: string | null,
 };
 
 export type SharedLogLabel = {
@@ -3702,6 +3981,8 @@ export type SharedLogMonth = {
 	runs: number,
 	sends: number,
 	kept_back: number,
+	copies: number,
+	saved: number,
 	groups: SharedLogGroup[],
 };
 
@@ -3731,7 +4012,7 @@ export type SharedLogSummary = {
 	cleared_on: string | null,
 };
 
-export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden";
+export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied" | "saved";
 
 export type SharedLogWindow = "last30" | "last7" | "everything";
 
