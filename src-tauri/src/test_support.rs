@@ -266,14 +266,59 @@ pub mod procs {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
 
+    /// Writes an executable file for a test to start. A child process does the
+    /// writing, never this one (items.id=1101): another test thread that forks
+    /// while this process has a program open for writing hands the descriptor
+    /// to its child until that child's exec, and starting the program in that
+    /// window fails with ETXTBSY ("text file busy").
+    pub fn write_executable(dst: &Path, contents: impl AsRef<[u8]>) {
+        use std::io::Write;
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", r#"cat > "$1""#, "sh"])
+            .arg(dst)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("run /bin/sh");
+        writer
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(contents.as_ref())
+            .expect("feed the writer");
+        let status = writer.wait().expect("wait for the writer");
+        assert!(status.success(), "could not write {dst:?}: {status}");
+        make_executable(dst);
+    }
+
+    /// Copies an executable for a test to start, with `cp` for the reason given
+    /// on [`write_executable`].
+    pub fn copy_executable(src: impl AsRef<Path>, dst: &Path) {
+        let src = src.as_ref();
+        let status = Command::new("cp")
+            .arg(src)
+            .arg(dst)
+            .status()
+            .expect("run `cp`");
+        assert!(
+            status.success(),
+            "could not copy {src:?} to {dst:?}: {status}"
+        );
+        make_executable(dst);
+    }
+
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("could not make {path:?} executable: {e}"));
+    }
+
     /// A copy of the system executable `system_exe` under the file name
     /// `name` in `dir`. Not for `sleep` or `sh`: Apple silicon kills a copy of
     /// a system binary as it starts (see [`named_sleeper`]).
     #[cfg(target_os = "linux")]
     pub fn named_copy(dir: &Path, system_exe: &str, name: &str) -> PathBuf {
         let dst = dir.join(name);
-        std::fs::copy(system_exe, &dst)
-            .unwrap_or_else(|e| panic!("could not copy {system_exe} to {dst:?}: {e}"));
+        copy_executable(system_exe, &dst);
         dst
     }
 
@@ -303,7 +348,6 @@ int main(int argc, char **argv) {
     /// because a copy of `/bin/sleep` or `/bin/sh` does not run on Apple
     /// silicon (items.id=700).
     pub fn named_sleeper(dir: &Path, name: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         static BINARY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         let binary = BINARY.get_or_init(|| {
             let build = tempfile::tempdir().expect("tempdir for the sleeper");
@@ -319,9 +363,7 @@ int main(int argc, char **argv) {
             std::fs::read(&out).expect("read the sleeper")
         });
         let dst = dir.join(name);
-        std::fs::write(&dst, binary).unwrap_or_else(|e| panic!("could not write {dst:?}: {e}"));
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| panic!("could not make {dst:?} executable: {e}"));
+        write_executable(&dst, binary);
         dst
     }
 
@@ -331,7 +373,7 @@ int main(int argc, char **argv) {
     pub fn spawn_ready(cmd: &mut Command) -> Child {
         use std::io::BufRead;
         cmd.env("QR_SLEEPER_READY", "1").stdout(Stdio::piped());
-        let mut child = spawn_retry(cmd);
+        let mut child = cmd.spawn().expect("failed to spawn test child");
         let mut line = String::new();
         std::io::BufReader::new(child.stdout.take().expect("piped stdout"))
             .read_line(&mut line)
@@ -397,22 +439,6 @@ int main(int argc, char **argv) {
                 let _ = c.wait();
             }
         }
-    }
-
-    /// `spawn()`, retried while the kernel answers ETXTBSY ("text file
-    /// busy"): another test thread that forked while this test still had the
-    /// freshly written copy open for writing holds that descriptor until its
-    /// own exec, and executing the copy in that window fails.
-    pub fn spawn_retry(cmd: &mut Command) -> Child {
-        for _ in 0..50 {
-            match cmd.spawn() {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                other => return other.expect("failed to spawn test child"),
-            }
-        }
-        cmd.spawn().expect("failed to spawn test child")
     }
 
     /// A running process whose exe is `program` (from [`named_sleeper`]), in

@@ -193,7 +193,7 @@ fn exe_name(exe: &std::path::Path) -> Option<String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::procs::copy_executable;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
@@ -202,8 +202,7 @@ mod tests {
     /// all their children have this process as parent.
     fn copy_as(dir: &std::path::Path, program: &str, name: &str) -> std::path::PathBuf {
         let target = dir.join(name);
-        std::fs::copy(program, &target).expect("copy program");
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        copy_executable(program, &target);
         target
     }
 

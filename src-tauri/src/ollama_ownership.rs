@@ -585,7 +585,7 @@ pub async fn reclaim_orphans(models_dir: &Path, qr_exe_path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::procs::{
-        dead_pid, is_effectively_dead, named_sleeper, spawn_ready, spawn_retry, spawn_sleep_stub,
+        dead_pid, is_effectively_dead, named_sleeper, spawn_ready, spawn_sleep_stub,
         start_time_of as start_time, ChildGuard,
     };
     use crate::test_support::DataRoot;
@@ -622,7 +622,7 @@ mod tests {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        ChildGuard::new(spawn_retry(&mut cmd))
+        ChildGuard::new(cmd.spawn().expect("failed to spawn test child"))
     }
 
     fn spawn_sleeper_as(
