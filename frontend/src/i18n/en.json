@@ -658,6 +658,7 @@
       "importButton": "Import new version",
       "importPending": "Importing…",
       "importSuccess": "Imported as a new version.",
+      "importElsewhereError": "An import you started on another document didn't finish: {{message}}",
       "importMissingFocusError": "This document has no Focus to import into.",
       "importDuplicateNotice": "You already imported this file ({{name}}). Nothing was imported.",
       "importDuplicateNoticeNoName": "You already imported this file. Nothing was imported.",

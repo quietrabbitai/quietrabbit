@@ -31,10 +31,10 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
 import { commands, type OutputInfo } from '../bindings'
 import { DocumentRow, getDocumentDisplayName } from './DocumentRow'
-import { latestReads } from '../lib/reads'
+import { latestReads, type ReadToken } from '../lib/reads'
 import './LibraryPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
-import { importOutcome } from './importOutcome.ts'
+import { importOutcome, importReport } from './importOutcome.ts'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
 import { CopyReviewModal } from '../copyReview/CopyReviewModal'
@@ -206,6 +206,28 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     path: string
   } | null>(null)
 
+  // items.id=1088: an import belongs to the selection it was started on. One that
+  // ends after that selection is left reports above the list instead.
+  const [importReads] = useState(latestReads)
+  const [lateImport, setLateImport] = useState<{
+    personaId: string
+    status: 'error' | 'duplicate'
+    detail: string | null
+  } | null>(null)
+  const personaRef = useRef(personaId)
+  const sourceViewRef = useRef(sourceView)
+  useEffect(() => {
+    personaRef.current = personaId
+    sourceViewRef.current = sourceView
+  })
+
+  // Drops what was started for the selection being left.
+  const dropSelectionReads = useCallback(() => {
+    dropCopy()
+    importReads.cancel()
+    setLateImport(null)
+  }, [dropCopy, importReads])
+
   // items.id=573: set when a lineage link jumps across the qr_generated/
   // external_ingested toggle -- the sourceView-change effect below resets
   // selection and re-fetches `outputs` from scratch, so the actual
@@ -221,10 +243,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(null)
     setViewedOutput(null)
     setViewError(null)
-    dropCopy()
+    dropSelectionReads()
     setImportStatus(null)
     setImportError(null)
-  }, [dropCopy])
+  }, [dropSelectionReads])
 
   // items.id=558: switching Persona always lands back on the default
   // qr_generated view, per the design's own "resetting to the default
@@ -318,10 +340,10 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(openView ? 'view' : null)
     setViewedOutput(null)
     setViewError(null)
-    dropCopy()
+    dropSelectionReads()
     setImportStatus(null)
     setImportError(null)
-  }, [dropCopy])
+  }, [dropSelectionReads])
 
   // Completes a cross-sourceView lineage jump once the target is confirmed
   // present in the freshly-loaded `outputs` list (see navigateToLineageTarget
@@ -368,22 +390,33 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   // items.id=596: an exact duplicate of an earlier import in this Persona is not
   // stored unless importDuplicate is set; the pane shows a notice instead.
   const runImport = useCallback(
-    (path: string, importDuplicate: boolean) => {
+    (path: string, importDuplicate: boolean, read: ReadToken = importReads.begin()) => {
       if (selectedOutputId === null) return
       const selected = outputs.find((o) => o.id === selectedOutputId)
       const focusSlug = selected?.focus_slug ?? null
 
-      setAction('import')
-      setImportStatus('pending')
-      setImportError(null)
-      setDuplicateOf(null)
+      // items.id=1088: every status of this import goes through here.
+      const report = (status: 'pending' | 'success' | 'error' | 'duplicate', detail: string | null) => {
+        const where = importReport(status, read.stale, personaRef.current === personaId)
+        if (where === 'here') {
+          setAction('import')
+          setImportStatus(status)
+          setImportError(status === 'error' ? detail : null)
+        } else if (where === 'above' && (status === 'error' || status === 'duplicate')) {
+          setLateImport({ personaId, status, detail })
+        }
+      }
+
+      setLateImport(null)
+      if (!read.stale) setDuplicateOf(null)
+      report('pending', null)
 
       if (!selected || focusSlug === null) {
-        setImportStatus('error')
-        setImportError(t('navShell.libraryPane.importMissingFocusError'))
+        report('error', t('navShell.libraryPane.importMissingFocusError'))
         return
       }
 
+      // The file is stored and linked whatever is selected by then.
       return commands
         .storeIngestedDocument(
           personaId,
@@ -396,67 +429,68 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         )
         .then((storeResult) => {
           if (storeResult.status !== 'ok') {
-            setImportStatus('error')
-            setImportError(storeResult.error)
+            report('error', storeResult.error)
             return
           }
           const outcome = importOutcome(storeResult.data)
           if (outcome.kind === 'duplicate') {
-            setImportStatus('duplicate')
-            setDuplicateOf({
-              outputId: outcome.earlierOutputId,
-              name: outcome.earlierName,
-              path,
-            })
+            if (!read.stale) {
+              setDuplicateOf({
+                outputId: outcome.earlierOutputId,
+                name: outcome.earlierName,
+                path,
+              })
+            }
+            report('duplicate', outcome.earlierName)
             return
           }
           if (outcome.kind === 'malformed') {
-            setImportStatus('error')
-            setImportError('')
+            report('error', '')
             return
           }
           return commands
-              .updateActiveDocument(outcome.outputId, selectedOutputId,personaId)
-              .then((linkResult) => {
-                if (linkResult.status !== 'ok') {
-                  setImportStatus('error')
-                  setImportError(linkResult.error)
-                  return
-                }
-                setImportStatus('success')
-                const read = listReads.begin()
-                commands.listOutputs(personaId, null, null, null, sourceView).then((result) => {
-                  if (read.stale) return
-                  if (result.status === 'ok') setOutputs(result.data)
-                })
+            .updateActiveDocument(outcome.outputId, selectedOutputId, personaId)
+            .then((linkResult) => {
+              if (linkResult.status !== 'ok') {
+                report('error', linkResult.error)
+                return
+              }
+              report('success', null)
+              if (personaRef.current !== personaId) return
+              const list = listReads.begin()
+              commands.listOutputs(personaId, null, null, null, sourceViewRef.current).then((result) => {
+                if (list.stale) return
+                if (result.status === 'ok') setOutputs(result.data)
               })
+            })
         })
+        .catch((err: unknown) => report('error', err instanceof Error ? err.message : String(err)))
     },
-    [selectedOutputId, personaId, outputs, sourceView, t],
+    [selectedOutputId, personaId, outputs, t, importReads, listReads],
   )
 
   const handleImportClick = useCallback(() => {
     if (selectedOutputId === null) return
+    // Taken before the picker: the selection can change while it is open.
+    const read = importReads.begin()
 
     open({ multiple: false, directory: false })
       .then((path) => {
         if (path === null) return // dialog cancelled
-        return runImport(path, false)
+        return runImport(path, false, read)
       })
       .catch((err: unknown) => {
+        if (read.stale) return
         setAction('import')
         setImportStatus('error')
         setImportError(err instanceof Error ? err.message : String(err))
       })
-  }, [selectedOutputId, runImport])
+  }, [selectedOutputId, runImport, importReads])
 
   // items.id=596: "Import anyway" sends the same file again, allowing the duplicate.
   const handleImportAnyway = useCallback(() => {
     if (duplicateOf === null) return
-    Promise.resolve(runImport(duplicateOf.path, true)).catch((err: unknown) => {
-      setImportStatus('error')
-      setImportError(err instanceof Error ? err.message : String(err))
-    })
+    void runImport(duplicateOf.path, true)
   }, [duplicateOf, runImport])
 
   // items.id=558: the discoverable entry point toggles between the two
@@ -475,7 +509,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setAction(null)
     setViewedOutput(null)
     setViewError(null)
-    dropCopy()
+    dropSelectionReads()
     setImportStatus(null)
     setImportError(null)
   }
@@ -564,6 +598,17 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
               </button>
             </>
           )}
+        </p>
+      )}
+      {lateImport !== null && lateImport.personaId === personaId && (
+        <p role="alert" className="library-pane__copy-error">
+          {lateImport.status === 'error'
+            ? t('navShell.libraryPane.importElsewhereError', {
+                message: sharedErrorText(t, lateImport.detail ?? ''),
+              })
+            : lateImport.detail === null
+              ? t('navShell.libraryPane.importDuplicateNoticeNoName')
+              : t('navShell.libraryPane.importDuplicateNotice', { name: lateImport.detail })}
         </p>
       )}
       {outputs.length > 0 && (
