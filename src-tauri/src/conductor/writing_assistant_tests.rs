@@ -518,7 +518,7 @@ async fn a_go_ahead_stores_what_there_is_and_a_look_alike_does_not() {
 async fn a_one_time_chat_writes_the_draft_directly_and_stores_nothing() {
     sandbox(async {
         let p = pool().await;
-        for mode in ["low", "medium", "high"] {
+        for mode in ["medium", "high"] {
             let (def, launch) = wa_for(&p, mode, "personal_note").await;
             let chat = format!("chat-once-{mode}");
             {
@@ -1043,7 +1043,7 @@ async fn every_model_step_resolves_on_the_shipped_cells_and_parks_without_them()
             .iter()
             .map(|t| t.id.clone())
             .collect();
-        for mode in ["quick", "low", "medium", "high"] {
+        for mode in ["quick", "medium", "high"] {
             for doc in &doc_types {
                 let (def, _) = wa_for(&p, mode, doc).await;
                 for s in def.steps.iter().filter(|s| s.requirement.is_some()) {

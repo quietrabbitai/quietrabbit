@@ -159,6 +159,15 @@ impl From<sqlx::Error> for PutError {
     }
 }
 
+/// items.id=908: the Writing Assistant's "Light" mode is gone. A chat that chose it
+/// has Careful, which did the same work. The stored row is left as it is.
+fn current_value(focus_id: &str, name: &str, value: String) -> String {
+    if focus_id == "writing-assistant" && name == "launch_mode" && value == "low" {
+        return "medium".to_owned();
+    }
+    value
+}
+
 /// The stored value of each launch name of one Focus in one chat, by name. Works in
 /// a latched chat (the latch refuses writes only). A name with no row is absent.
 pub async fn read_answers(
@@ -173,7 +182,8 @@ pub async fn read_answers(
             .await
             .map_err(|e: SessionStoreError| ReadError(e.to_string()))?;
         if let Some(v) = row {
-            out.insert(name.to_owned(), v.value);
+            let value = current_value(focus_id, name, v.value);
+            out.insert(name.to_owned(), value);
         }
     }
     Ok(out)
@@ -561,5 +571,13 @@ mod tests {
         }
         // put_answers takes a ValidatedAnswers only: no other public writer.
         assert_eq!(body.matches("pub async fn put_").count(), 1);
+    }
+
+    #[test]
+    fn a_saved_choice_of_the_removed_light_mode_is_careful() {
+        let read = |focus: &str, value: &str| current_value(focus, "launch_mode", value.to_owned());
+        assert_eq!(read("writing-assistant", "low"), "medium");
+        assert_eq!(read("writing-assistant", "quick"), "quick");
+        assert_eq!(read("another-focus", "low"), "low");
     }
 }

@@ -63,10 +63,18 @@ one-document raise are built, audited and read, but can send nothing out until 9
   carry out answers: code swaps a value; the draft's local model rewords only the sentence a value
   is taken out of and the rewording is used only if accept_rewrite passes, else the sentence is
   deleted; a changed draft is a new output that supersedes the old one and a new chat message, and is
-  checked again. More than five details: one offer to write it again (the working draft is cleared).
+  checked again. A failed answer takes back what it wrote (draft_check_partly when it cannot);
+  once the new version is on screen later failures are only logged. More than five details: one offer to write it again (the working draft is cleared).
   Commands: commands/draft_check.rs. No draft or message text is logged. MEASURE:
   conductor/draft_check_measure.rs (ignored).
-- LAUNCH: launch_mode (quick, low, medium default, high; high narrows the quality floor to standard)
+- LOOPS (items.id=908, conductor/loop_guard.rs): a local cb-12/13/14 reply with 3 or more repeated
+  sentences (4 words or more, one in five) is asked once more at temperature 0.7, and if it still
+  loops is cut before the first repeat, with a closing for letters and notes. Measured on
+  llama3.2:3b draft prompts: 6 of 144 looped as written, 0 at 0.7 or repeat_penalty 1.15, 6 at 1.3.
+- LAUNCH: launch_mode (quick, medium default, high; high narrows the quality floor to standard.
+  "Light" (low) was removed by items.id=908: a chat's stored `low` is read as medium in
+  launch_answer_store::current_value, the one reader; document_type_preferences.launch_mode in
+  personal.db could hold it too and has no production reader)
   is the only guarded launch slot (constraint 5); document_type (six shipped types, personal_note
   default) changes the expansion, never a guard. The rows name essay_section (no sender or context
   fields) and the run's type replaces it, so sender details and writer background are not supplied

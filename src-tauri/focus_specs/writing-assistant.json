@@ -1014,12 +1014,6 @@
           }
         },
         {
-          "option_id": "low",
-          "label": "Light",
-          "hint": "A brief first, then a draft",
-          "envelope": {}
-        },
-        {
           "option_id": "medium",
           "label": "Careful",
           "hint": "The usual way: notes, then a draft",
