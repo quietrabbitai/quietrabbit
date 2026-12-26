@@ -1,4 +1,4 @@
--- messages_008.sql
+-- messages_011.sql
 --
 -- items.id=908: the check of a draft against what the user wrote speaks in the
 -- chat as a message of its own, written by code.
@@ -19,5 +19,5 @@ ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
 ALTER TABLE messages ADD COLUMN check_json TEXT;
 
 INSERT OR IGNORE INTO schema_version (version, applied_at, description)
-VALUES (8, datetime('now'),
+VALUES (11, datetime('now'),
     'items.id=908: messages.kind and messages.check_json for the draft check message');

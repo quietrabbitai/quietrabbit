@@ -4,7 +4,7 @@
 // component for both (items.id=501 slice 3 removed the gate3Track flag, the
 // only behavioral difference, along with the per-reply review it fed).
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { SearchCard } from '../webSearch/SearchCard'
 import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
@@ -22,6 +22,9 @@ import {
   isIncompleteReply,
   findInFlightAssistantMessage,
 } from './lateReplyRecovery'
+import { CONTINUE_MESSAGE, continuableReplyId } from './continueReply'
+import { PLAIN_CHAT_FOCUS_ID } from './plainChat'
+import { openAtMessage, requestToServe } from './openAtMessage'
 import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
 import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
@@ -72,9 +75,6 @@ export interface ChatPaneProps {
   userId: string
   personaId: string
   focusId: string
-  /** Lets the caller compute MiddleZone's isGenerating prop for real,
-   *  replacing today's hardcoded false at both call sites. */
-  onGenerating?: (isGenerating: boolean) => void
   /** items.id=359 (decisions.id=731): when true, renders only a minimal
    *  floor -- QR's mark, the latest assistant response as a snippet, and
    *  the existing entry bar below (kept mounted and focusable either
@@ -188,7 +188,6 @@ export function ChatPane({
   userId,
   personaId,
   focusId,
-  onGenerating,
   collapsed = false,
   onExpand,
   onCopyModalOpenChange,
@@ -339,14 +338,10 @@ export function ChatPane({
   // reply row) nothing is being replaced any more.
   const resumingNow = resuming !== null && resuming.runId === activeRunId ? resuming : null
 
-  useEffect(() => {
-    onGenerating?.(isGenerating)
-  }, [isGenerating, onGenerating])
-
   // items.id=939: leaving a chat ends its web search card and any detection.
   useEffect(
     () => () => {
-      if (focusId === 'quick-ask') void commands.dismissWebSearch(personaId, contextKey)
+      if (focusId === PLAIN_CHAT_FOCUS_ID) void commands.dismissWebSearch(personaId, contextKey)
     },
     [personaId, contextKey, focusId],
   )
@@ -577,7 +572,7 @@ export function ChatPane({
       // live view that then visibly collapses down to just the final
       // step's content the moment the run completes and this re-fetches.
       // Currently a latent-only concern for this item's own two call
-      // sites (both "quick-ask", a single-step Focus, so there's only
+      // sites (both plain chat, a single-step Focus, so there's only
       // ever one step_content event to begin with) but a real mismatch
       // for any future multi-step Focus wired through ChatPane.
       // R1 crisis-handling floor (items.id=297): crisis_resource_block is
@@ -930,6 +925,16 @@ export function ChatPane({
     chatReads,
   ])
 
+  // items.id=1079: the button under a reply that reached its length limit or was
+  // stopped. It leaves with the press, so focus goes to the message box: the next
+  // thing to type, and Stop is the next stop after it.
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const continuableId = continuableReplyId(messages, isGenerating || sending)
+  const handleContinue = () => {
+    inputRef.current?.focus()
+    handleSend(CONTINUE_MESSAGE)
+  }
+
   // items.id=1080: stop the reply being written. What was read is kept.
   const handleStop = useCallback((runId: string) => {
     setStoppingRunId(runId)
@@ -1049,6 +1054,25 @@ export function ChatPane({
     if (!el) return
     if (followEndRef.current) el.scrollTop = el.scrollHeight
   }, [collapsed, messages, shownContent])
+
+  // items.id=1098: a search result opened this chat at one message. Declared
+  // after the two follow effects above, so it has the last word on where the
+  // transcript stands once the message is there.
+  const messageRequest = useSyncExternalStore(openAtMessage.subscribe, openAtMessage.current)
+  const [foundMessageId, setFoundMessageId] = useState<string | null>(null)
+  useEffect(() => {
+    if (collapsed) return
+    const serve = requestToServe(messageRequest, contextKey, messages)
+    if (!serve) return
+    const row = Array.from(
+      messageListRef.current?.querySelectorAll<HTMLLIElement>('li[data-message-id]') ?? [],
+    ).find((li) => li.dataset.messageId === serve.messageId)
+    if (!row) return
+    followEndRef.current = false
+    row.scrollIntoView({ block: 'center' })
+    setFoundMessageId(serve.messageId)
+    openAtMessage.done(serve)
+  }, [collapsed, contextKey, messages, messageRequest])
 
   // items.id=939: the web search card under the transcript shortens it, which
   // would hide the end of the reply. A transcript that was at its end stays there.
@@ -1479,6 +1503,7 @@ export function ChatPane({
                   key={m.id}
                   className={`chat-pane__message chat-pane__message--${m.sender}`}
                   data-message-id={m.id}
+                  data-found={m.id === foundMessageId ? '' : undefined}
                 >
                   {version && (
                     <span className="chat-pane__incomplete-note">
@@ -1526,13 +1551,21 @@ export function ChatPane({
                     <span className="chat-pane__incomplete-note">
                       {m.reply_status === 'cancelled'
                         ? t('navShell.chat.replyStoppedPartway')
-                        : t('navShell.chat.replyIncomplete')}
+                        : m.reply_status === 'truncated'
+                          ? t('navShell.chat.replyLengthLimit')
+                          : t('navShell.chat.replyIncomplete')}
                     </span>
                   )}
                 </li>
               )
             })}
           </ul>
+          {/* items.id=1079: after the list, so a copied selection never holds its label. */}
+          {continuableId !== null && (
+            <button type="button" className="chat-pane__continue" onClick={handleContinue}>
+              {t('navShell.chat.continueButton')}
+            </button>
+          )}
           {copyState.phase !== 'idle' && copyState.source === 'native' && (
             <CopyReviewNotice review={copyReview} />
           )}
@@ -1668,7 +1701,7 @@ export function ChatPane({
       )}
       {/* items.id=939: web search, the QR chat only. Its key drops the card
           when the chat changes or a message is sent. */}
-      {focusId === 'quick-ask' && !collapsed && (
+      {focusId === PLAIN_CHAT_FOCUS_ID && !collapsed && (
         <SearchCard
           key={`${personaId}:${contextKey}:${searchRound}`}
           personaId={personaId}
@@ -1686,6 +1719,7 @@ export function ChatPane({
           {t('navShell.chat.inputLabel')}
         </label>
         <textarea
+          ref={inputRef}
           id={`chat-pane-input-${contextKey}`}
           className="chat-pane__input"
           rows={inputRows(draft)}

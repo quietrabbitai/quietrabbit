@@ -10,14 +10,19 @@
 // reviews, 2026-08-16; amended by decisions.id=918, 2026-10-25): X25519 for
 // key agreement, HKDF-SHA256 for all subkey derivation, ChaCha20-Poly1305 for
 // the envelope AEAD. This module's envelopes stay confidentiality-only: the
-// recipient can decrypt, and nothing here proves who sent one. That line is
-// unchanged. What decisions.id=918 added is sender authenticity for group sync
-// artifacts and for group invitation and rotation envelopes ONLY, as Ed25519
-// signatures made by auth::group_signing with a per-Persona, per-group,
-// per-epoch key derived from the DEK (auth::subkeys::derive_signing_seed). It
-// is a layer beside this one, never inside the X25519 or HKDF steps here, and
-// it claims only that a holder of that key signed those bytes: not freshness,
-// not that the content is good, and not confidentiality from other members. Bare primitives, no crypto_box/hpke wrapper -- matches this
+// recipient can decrypt, and nothing here proves who sent one. Sender proof is
+// a layer beside this one, never inside the X25519 or HKDF steps here. Two
+// things have it, as Ed25519 signatures: group sync artifacts and group
+// envelopes (decisions.id=918, a key per Persona, per group, per epoch,
+// derived from the DEK by auth::subkeys::derive_signing_seed), and persona
+// share grants, updates and revokes plus the binding of an account's sharing
+// key (decisions.id=1015, one random identity key per account,
+// auth::persona_identity, trusted after a person checked its code once). A
+// signature claims only that a holder of that key signed those bytes: not
+// freshness beyond the stated sequence, not that the content is good, and not
+// confidentiality from others who can read them.
+//
+// Bare primitives, no crypto_box/hpke wrapper -- matches this
 // codebase's existing minimal-dependency style (see the argon2 comment in
 // Cargo.toml). The raw X25519 scalar/DH output is NEVER used directly as key
 // material anywhere in this module -- always through an HKDF step first (see
@@ -181,8 +186,8 @@ fn derive_envelope_aead_key(
 /// Encrypt `plaintext` to `recipient_public_key` (raw 32-byte X25519 public
 /// key -- what a user_sharing_keys.public_key_hex row decodes to). Returns
 /// the serialized envelope (see module header for the wire format). The
-/// caller needs no keypair of its own -- per decisions.id=677 there is no
-/// sender-authenticity requirement, only that the recipient can decrypt.
+/// caller needs no keypair of its own: the envelope proves no sender (see the
+/// module header for where one is proven).
 /// This is the primitive items.id=284 calls to encrypt a group's symmetric
 /// key to an invitation recipient.
 pub fn encrypt_to_public_key(

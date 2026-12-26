@@ -60,7 +60,7 @@ pub struct MessageRecord {
     /// History is rebuilt from it, so a decided span is never sent or asked
     /// about again. None everywhere else.
     pub outbound_content: Option<String>,
-    /// items.id=908 (messages_008.sql): KIND_TEXT or KIND_FACT_CHECK.
+    /// items.id=908 (messages_011.sql): KIND_TEXT or KIND_FACT_CHECK.
     pub kind: String,
     /// items.id=908: a check message's state as JSON, None on a text row.
     pub check_json: Option<String>,
@@ -398,6 +398,19 @@ pub async fn save_version_message(
     Ok(id)
 }
 
+/// items.id=908: takes a typed answer out again when it could not be carried out:
+/// the words go back into the box.
+pub async fn delete_message(
+    conn: &mut SqliteConnection,
+    message_id: &str,
+) -> Result<(), MessageStoreError> {
+    sqlx::query("DELETE FROM messages WHERE id = ?")
+        .bind(message_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Moves a check message to the end of its chat with new words (items.id=908), so
 /// the buttons are where the user is looking.
 pub async fn repeat_check_message(
@@ -655,7 +668,7 @@ mod tests {
     // unconditionally by row_to_message_record.
     const MESSAGES_SCHEMA_V7: &str = include_str!("../../schema/messages_007.sql");
     // items.id=908: kind and check_json are read the same way.
-    const MESSAGES_SCHEMA_V8: &str = include_str!("../../schema/messages_008.sql");
+    const MESSAGES_SCHEMA_V11: &str = include_str!("../../schema/messages_011.sql");
 
     async fn test_db() -> SqliteConnection {
         let mut conn = SqliteConnectOptions::new()
@@ -671,7 +684,7 @@ mod tests {
             .chain(parse_statements(MESSAGES_SCHEMA_V5))
             .chain(parse_statements(MESSAGES_SCHEMA_V6))
             .chain(parse_statements(MESSAGES_SCHEMA_V7))
-            .chain(parse_statements(MESSAGES_SCHEMA_V8))
+            .chain(parse_statements(MESSAGES_SCHEMA_V11))
         {
             sqlx::query(&stmt)
                 .execute(&mut conn)
@@ -1133,7 +1146,7 @@ mod tests {
         }
         assert_eq!(
             messages_applied_versions(&mut conn).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
         );
 
         // Every old row loads through the real read path, other columns intact.
@@ -1204,7 +1217,7 @@ mod tests {
         assert!(!cols.contains(&"reviewed_at_risk_rating".to_owned()));
         assert_eq!(
             messages_applied_versions(&mut conn).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
         );
         conn.close().await.expect("close must succeed");
 
@@ -1215,7 +1228,7 @@ mod tests {
             assert_eq!(messages_columns(&mut conn).await, cols);
             assert_eq!(
                 messages_applied_versions(&mut conn).await,
-                vec![1, 2, 3, 4, 5, 6, 7, 8]
+                vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
             );
             conn.close().await.expect("close must succeed");
         }

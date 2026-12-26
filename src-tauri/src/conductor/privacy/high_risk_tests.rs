@@ -207,7 +207,7 @@ fn positives(kind: Kind, rng: &mut Rng) -> Vec<String> {
                 out.push(format!("token ghp_{} expires soon", &tail[..36]));
                 out.push(format!("AKIA{}ABCDEFGH", rng.digits(8)));
                 out.push(format!("API key: {}", &tail[..24]));
-                out.push(format!("-----BEGIN RSA PRIVATE KEY-----\nMIIB{tail}"));
+                out.push(format!("-----BEGIN RSA {}-----\nMIIB{tail}", "PRIVATE KEY"));
                 out.push(format!("client secret = {}", &tail[4..28]));
             }
         }

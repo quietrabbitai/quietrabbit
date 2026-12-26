@@ -89,6 +89,9 @@ pub const FIRST_OUTPUT_WAIT: Duration = Duration::from_secs(900);
 /// taken to have stopped (NET-3). There is no limit on the whole reply.
 pub const STALL_WAIT: Duration = Duration::from_secs(60);
 
+/// The whole of one embed call, a cold load included.
+const EMBED_WAIT: Duration = Duration::from_secs(120);
+
 /// Review R34-3: the most reply text a streamed local reply may put together,
 /// the same as a hosted reply's cap (hosted_client MAX_RESPONSE_BYTES). There
 /// is still no time limit on the whole reply (NET-3); this bounds its memory.
@@ -935,7 +938,9 @@ impl OllamaClient {
             );
             return Err(OllamaModelError::CloudModelRefused);
         }
-        if !crate::providers::curated_models::is_curated_local_model_tag(tag) {
+        if !crate::providers::curated_models::is_curated_local_model_tag(tag)
+            && tag != crate::providers::curated_models::SEARCH_MODEL_TAG
+        {
             log::warn!(
                 "ollama_client: refusing to pull '{tag}': not in the curated local model set \
                  (items.id=856, decisions.id=840)"
@@ -1095,6 +1100,45 @@ impl OllamaClient {
         }
     }
 
+    /// items.id=1098: one vector per input, from the sidecar's `/api/embed`.
+    /// The model must have its pinned digest. `truncate: false`, so an input
+    /// past the model's length is refused and not silently cut. The inputs are
+    /// the user's text: neither they nor a response body are logged or
+    /// returned in an error. Dropping the future closes the request.
+    pub async fn embed(&self, tag: &str, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let Some(base) = trusted_base_url() else {
+            return Err(EmbedError::Unavailable);
+        };
+        match self.check_pinned_digest(&base, tag).await {
+            PinCheck::Matches => {}
+            PinCheck::NotInstalled => return Err(EmbedError::NotInstalled),
+            _ => return Err(EmbedError::Unavailable),
+        }
+        let resp = self
+            .client
+            .post(format!("{base}/api/embed"))
+            .timeout(EMBED_WAIT)
+            .json(&serde_json::json!({ "model": tag, "input": inputs, "truncate": false }))
+            .send()
+            .await
+            .map_err(|_| EmbedError::Unavailable)?;
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            return Err(EmbedError::Refused);
+        }
+        if !resp.status().is_success() {
+            return Err(EmbedError::Unavailable);
+        }
+        #[derive(serde::Deserialize)]
+        struct Embeddings {
+            embeddings: Vec<Vec<f32>>,
+        }
+        let body: Embeddings = resp.json().await.map_err(|_| EmbedError::Unavailable)?;
+        if body.embeddings.len() != inputs.len() {
+            return Err(EmbedError::Unavailable);
+        }
+        Ok(body.embeddings)
+    }
+
     /// Delete a locally installed model via `/api/delete`.
     ///
     /// Uses HTTP `DELETE`, not `POST` — confirmed live against the
@@ -1232,6 +1276,19 @@ impl OllamaClient {
         unloaded += self.unload_loaded_models().await;
         unloaded
     }
+}
+
+/// Why [`OllamaClient::embed`] gave no vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EmbedError {
+    #[error("the search model is not installed")]
+    NotInstalled,
+    /// The sidecar could not be asked, or answered something else.
+    #[error("the local AI did not answer")]
+    Unavailable,
+    /// An input the model does not take (too long).
+    #[error("the local AI refused the input")]
+    Refused,
 }
 
 /// Errors from `pull_model`/`delete_model`. Deliberately NOT

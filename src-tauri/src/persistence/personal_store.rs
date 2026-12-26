@@ -1050,17 +1050,13 @@ pub async fn list_active_fact_values(
 }
 
 // ---------------------------------------------------------------------------
-// items.id=406 (decisions.id=756) -- Privacy Guardian Persona-scoped
-// standing preference ("remember this for [Persona]", opt-in, off by
-// default). Deliberately its own encrypted table (pf_standing_preferences,
-// personal_008.sql) rather than personas.extra_metadata (shared.db,
-// UNENCRYPTED) -- see that migration's header for why: a fact-linked
-// preference can be pinned to a specific email/phone/person, unlike floor
-// consent's bare abstraction_tier integer.
+// items.id=406, items.id=1089 (decisions.id=1013) -- remembered privacy answers
+// (pf_remembered_answers, personal_017.sql). In the encrypted personal.db, not
+// personas.extra_metadata (shared.db, unencrypted): an answer can name a
+// specific email, phone or person.
 // ---------------------------------------------------------------------------
 
-/// A standing preference previously saved for this persona+fact, as read
-/// back for silent Persona-scoped reapplication.
+/// A remembered answer, as read back to be applied without asking.
 #[derive(Debug, Clone)]
 pub struct StandingPreference {
     pub decision: String,
@@ -1068,31 +1064,62 @@ pub struct StandingPreference {
     pub user_modified_text: Option<String>,
 }
 
-/// Persona-scoped prior-decision query (decisions.id=756's opt-in tier):
-/// has the user explicitly chosen to always apply the same decision to this
-/// fact for this Persona, in ANY conversation? Takes priority over the
-/// conversation-scoped `consent_decisions` lookup when both exist -- it's
-/// the more deliberate, explicit choice. `None` -- including on a
-/// gracefully-degraded empty `key_hex` -- means "no standing preference,
-/// fall through to conversation-scoped or ask", never a privacy-loosening
+/// Where the reviewed text is going (decisions.id=1013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination<'a> {
+    /// One online provider.
+    Provider(&'a str),
+    /// The clipboard: where it goes from there is unknown.
+    Copy,
+    /// A review that names no destination and sends nothing itself.
+    Unnamed,
+}
+
+/// Who a remembered release is for. keep_private ignores it: it counts everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RememberScope<'a> {
+    Provider(&'a str),
+    /// All online services. Copies are not covered.
+    Online,
+    Copy,
+}
+
+/// The Persona's remembered answer for `fact_key` at `destination`, or None (ask,
+/// or fall through to this conversation's answers). Keep private first; then the
+/// provider's own answer; then the one for all online services. A copy uses only
+/// keep private and copy answers. An empty `key_hex` is None, never a looser
 /// default.
-pub async fn find_standing_preference(
+pub async fn find_remembered_answer(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
     fact_key: &str,
+    destination: Destination<'_>,
 ) -> Result<Option<StandingPreference>, PersonalStoreError> {
     if key_hex.is_empty() {
         return Ok(None);
     }
+    let (first, provider_id, second) = match destination {
+        Destination::Provider(id) => ("provider", id, "online"),
+        Destination::Copy => ("copy", "", "copy"),
+        Destination::Unnamed => ("online", "", "online"),
+    };
     let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
-
     let row = sqlx::query(
         "SELECT decision, suggestion_text, user_modified_text
-         FROM pf_standing_preferences WHERE persona_id = ? AND fact_key = ?",
+           FROM pf_remembered_answers
+          WHERE persona_id = ?1 AND fact_key = ?2
+            AND (scope = 'everywhere'
+                 OR (scope = ?3 AND provider_id = ?4)
+                 OR (scope = ?5 AND provider_id = ''))
+          ORDER BY CASE scope WHEN 'everywhere' THEN 0 WHEN ?3 THEN 1 ELSE 2 END
+          LIMIT 1",
     )
     .bind(persona_id)
     .bind(fact_key)
+    .bind(first)
+    .bind(provider_id)
+    .bind(second)
     .fetch_optional(&mut conn)
     .await?;
 
@@ -1106,11 +1133,76 @@ pub async fn find_standing_preference(
     }
 }
 
-/// Writes (or replaces -- UNIQUE(persona_id, fact_key), matching D5-152's
-/// own "reconfigure rather than error" precedent) a standing preference.
-/// Called only from the explicit, off-by-default "remember this for
-/// [Persona]" affordance (ElementDecision.save_for_persona) -- never
-/// silently, never as a side effect of ordinary review.
+/// Saves an answer the user chose to remember. Called only from that explicit,
+/// off-by-default choice. keep_private replaces every other answer for the fact; a
+/// release removes a keep_private; one for all online services also removes the
+/// single-provider ones (the newest choice wins). One transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn remember_answer(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    fact_key: &str,
+    category: &str,
+    decision: &str,
+    suggestion_text: Option<&str>,
+    user_modified_text: Option<&str>,
+    detail_text: Option<&str>,
+    scope: RememberScope<'_>,
+) -> Result<(), PersonalStoreError> {
+    let (scope, provider_id) = match (decision, scope) {
+        ("keep_private", _) => ("everywhere", ""),
+        (_, RememberScope::Provider(id)) => ("provider", id),
+        (_, RememberScope::Online) => ("online", ""),
+        (_, RememberScope::Copy) => ("copy", ""),
+    };
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    let mut tx = sqlx::Connection::begin(&mut conn).await?;
+    let superseded = match scope {
+        "everywhere" => "scope <> 'everywhere'",
+        "online" => "scope IN ('everywhere', 'provider')",
+        _ => "scope = 'everywhere'",
+    };
+    sqlx::query(&format!(
+        "DELETE FROM pf_remembered_answers
+          WHERE persona_id = ? AND fact_key = ? AND {superseded}"
+    ))
+    .bind(persona_id)
+    .bind(fact_key)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO pf_remembered_answers
+             (id, persona_id, fact_key, category, scope, provider_id, decision,
+              suggestion_text, user_modified_text, detail_text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(persona_id, fact_key, scope, provider_id) DO UPDATE SET
+             category = excluded.category,
+             decision = excluded.decision,
+             suggestion_text = excluded.suggestion_text,
+             user_modified_text = excluded.user_modified_text,
+             detail_text = COALESCE(excluded.detail_text, detail_text),
+             created_at = excluded.created_at",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(persona_id)
+    .bind(fact_key)
+    .bind(category)
+    .bind(scope)
+    .bind(provider_id)
+    .bind(decision)
+    .bind(suggestion_text)
+    .bind(user_modified_text)
+    .bind(detail_text)
+    .bind(crate::providers::utils::now())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Test shorthand: remember for all online services.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn write_standing_preference(
     user_id: &str,
@@ -1122,33 +1214,82 @@ pub async fn write_standing_preference(
     suggestion_text: Option<&str>,
     user_modified_text: Option<&str>,
 ) -> Result<(), PersonalStoreError> {
-    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
-    let id = uuid::Uuid::new_v4().to_string();
-    let now = crate::providers::utils::now();
-
-    sqlx::query(
-        "INSERT INTO pf_standing_preferences
-             (id, persona_id, fact_key, category, decision, suggestion_text,
-              user_modified_text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(persona_id, fact_key) DO UPDATE SET
-             category = excluded.category,
-             decision = excluded.decision,
-             suggestion_text = excluded.suggestion_text,
-             user_modified_text = excluded.user_modified_text,
-             created_at = excluded.created_at",
+    remember_answer(
+        user_id,
+        persona_id,
+        key_hex,
+        fact_key,
+        category,
+        decision,
+        suggestion_text,
+        user_modified_text,
+        None,
+        RememberScope::Online,
     )
-    .bind(&id)
+    .await
+}
+
+/// Test shorthand: what a review that names no destination would apply.
+#[cfg(test)]
+pub async fn find_standing_preference(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    fact_key: &str,
+) -> Result<Option<StandingPreference>, PersonalStoreError> {
+    find_remembered_answer(user_id, persona_id, key_hex, fact_key, Destination::Unnamed).await
+}
+
+/// Fills the text of a saved answer that has none (one carried over by
+/// personal_017), the next time its detail is seen.
+pub async fn note_answer_detail(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    fact_key: &str,
+    detail_text: &str,
+) -> Result<(), PersonalStoreError> {
+    if key_hex.is_empty() {
+        return Ok(());
+    }
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    sqlx::query(
+        "UPDATE pf_remembered_answers SET detail_text = ?
+          WHERE persona_id = ? AND fact_key = ? AND detail_text IS NULL",
+    )
+    .bind(detail_text)
     .bind(persona_id)
     .bind(fact_key)
-    .bind(category)
-    .bind(decision)
-    .bind(suggestion_text)
-    .bind(user_modified_text)
-    .bind(&now)
     .execute(&mut conn)
     .await?;
+    Ok(())
+}
 
+/// Removes the remembered answers about an owned entity's facts (`field` narrows
+/// it to one), BEFORE the facts themselves are deleted: the answer holds the
+/// fact's text.
+pub async fn forget_answers_about_entity(
+    conn: &mut sqlx::SqliteConnection,
+    entity_id: &str,
+    field: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let facts: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, field_name, CAST(field_value AS TEXT) FROM entity_facts
+          WHERE entity_id = ?1 AND (?2 IS NULL OR field_name = ?2)",
+    )
+    .bind(entity_id)
+    .bind(field)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, name, value) in facts {
+        sqlx::query("DELETE FROM pf_remembered_answers WHERE fact_key IN (?, ?)")
+            .bind(format!("entity_facts:{id}"))
+            .bind(crate::conductor::device_seeding::device_fact_key(
+                entity_id, &name, &value,
+            ))
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1610,9 +1751,8 @@ pub struct FloorConsentPreference {
 }
 
 /// Write the preference on a connection the caller holds, replacing any
-/// earlier one. Used by the "remember this" decision and by persona-share
-/// accept (which carries the sender's preference to the new Persona).
-pub(crate) async fn set_floor_consent_preference_conn(
+/// earlier one. Used by the "remember this" decision.
+async fn set_floor_consent_preference_conn(
     conn: &mut SqliteConnection,
     pref: &FloorConsentPreference,
 ) -> Result<(), PersonalStoreError> {
@@ -2366,6 +2506,99 @@ mod tests {
         }
     }
 
+    // -- items.id=1089: scope, destination and what replaces what ------------
+
+    const R_KEY: &str = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
+
+    async fn r_put(decision: &str, scope: RememberScope<'_>) {
+        remember_answer(
+            "r-user",
+            "r-persona",
+            R_KEY,
+            "fact",
+            "private_email",
+            decision,
+            None,
+            None,
+            Some("a@example.com"),
+            scope,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// What applies at provider p1, provider p2, a copy and an unnamed review.
+    async fn r_seen() -> [Option<String>; 4] {
+        let mut out: [Option<String>; 4] = Default::default();
+        for (slot, to) in out.iter_mut().zip([
+            Destination::Provider("p1"),
+            Destination::Provider("p2"),
+            Destination::Copy,
+            Destination::Unnamed,
+        ]) {
+            *slot = find_remembered_answer("r-user", "r-persona", R_KEY, "fact", to)
+                .await
+                .unwrap()
+                .map(|p| p.decision);
+        }
+        out
+    }
+
+    fn want(v: [&str; 4]) -> [Option<String>; 4] {
+        v.map(|d| (!d.is_empty()).then(|| d.to_owned()))
+    }
+
+    #[tokio::test]
+    async fn a_remembered_answer_applies_only_where_it_was_given_for() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        const R: &str = "release_original";
+        const G: &str = "generalize";
+        const K: &str = "keep_private";
+
+        r_put(R, RememberScope::Provider("p1")).await;
+        assert_eq!(r_seen().await, want([R, "", "", ""]), "one provider");
+
+        r_put(G, RememberScope::Copy).await;
+        assert_eq!(r_seen().await, want([R, "", G, ""]), "copies apart");
+
+        r_put(K, RememberScope::Provider("p2")).await;
+        assert_eq!(
+            r_seen().await,
+            want([K, K, K, K]),
+            "keep private everywhere"
+        );
+
+        r_put(R, RememberScope::Online).await;
+        assert_eq!(
+            r_seen().await,
+            want([R, R, "", R]),
+            "a release ends keep private; all online services is not copies"
+        );
+
+        r_put(G, RememberScope::Provider("p1")).await;
+        assert_eq!(
+            r_seen().await,
+            want([G, R, "", R]),
+            "the provider's own wins"
+        );
+
+        r_put(R, RememberScope::Online).await;
+        assert_eq!(
+            r_seen().await,
+            want([R, R, "", R]),
+            "all online services replaces the single-provider answers"
+        );
+
+        if let Some(v) = saved_root {
+            std::env::set_var("QR_DATA_ROOT", v);
+        } else {
+            std::env::remove_var("QR_DATA_ROOT");
+        }
+    }
+
     #[tokio::test]
     async fn standing_preference_write_replaces_not_duplicates() {
         // UNIQUE(persona_id, fact_key) + ON CONFLICT DO UPDATE -- matches
@@ -2421,7 +2654,7 @@ mod tests {
             .await
             .unwrap();
         let count: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM pf_standing_preferences WHERE persona_id = ? AND fact_key = ?",
+            "SELECT COUNT(*) FROM pf_remembered_answers WHERE persona_id = ? AND fact_key = ?",
         )
         .bind(persona_id)
         .bind("hash-xyz")

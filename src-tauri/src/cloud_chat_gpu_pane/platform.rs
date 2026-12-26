@@ -17,8 +17,9 @@
 //!   those. `ingest_pending` runs once per frame, `draw_into` once per target.
 //! - **Install.** A constructor of its own that returns a
 //!   `PaneHost::new(surface, app_handle)`.
-//! - **Redraw.** Calling `tick` and drawing when asked (`request_redraw`), and
-//!   a periodic redraw while `open_pane_count` is above zero.
+//! - **Redraw.** Calling `tick` and drawing when asked (`request_redraw`). The
+//!   shared host asks periodically itself while a pane is open, through
+//!   `run_on_main_every` (items.id=1093).
 //! - **Lifecycle** (main.rs, bootstrap.rs): CEF initialisation and its message
 //!   pump, the profile directory, quit, signals, and the order at exit
 //!   (`close_all_panes` before `cef::shutdown`).
@@ -50,8 +51,10 @@ pub(super) struct NativeMenu {
     /// Where to open, in view pixels of the content area.
     pub(super) x: i32,
     pub(super) y: i32,
-    /// Label and CEF command, in order. Never empty.
-    pub(super) items: Vec<(&'static str, MenuId)>,
+    /// Label and command, in order. Never empty. A label is literal text: it can
+    /// hold a host name, so the platform must not read a mark in it (`_` in GTK,
+    /// `&` in Windows) as a shortcut.
+    pub(super) items: Vec<(String, MenuId)>,
     /// Call exactly once: the chosen command, or `None` for a menu that was
     /// dismissed or could not be shown.
     pub(super) choose: Rc<dyn Fn(Option<MenuId>)>,

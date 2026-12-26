@@ -860,6 +860,38 @@ mod tests {
         .expect("save_ingested_output must succeed in test setup")
     }
 
+    /// items.id=1079: a document filed under the old Quick Ask id takes its
+    /// protection from that id's settings row, and a missing row reads as not
+    /// protected. The upgrade moves both.
+    #[tokio::test]
+    async fn a_protected_document_of_the_old_focus_stays_hidden_after_the_upgrade() {
+        use crate::persistence::migrations::parse_statements;
+        let _env = setup().await;
+        sqlx::query("DELETE FROM focus_settings WHERE focus_id != 'research-and-buy'")
+            .execute(&_env.pool)
+            .await
+            .unwrap();
+        let output_id =
+            seed_ingested_output_for_focus_slug(&_env.pool, "quick-ask", "protected").await;
+
+        for stmt in parse_statements(include_str!("../../schema/shared_057.sql")) {
+            sqlx::query(&stmt).execute(&_env.pool).await.unwrap();
+        }
+        let mut conn = output_store::open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        for stmt in parse_statements(include_str!("../../schema/outputs_022.sql")) {
+            sqlx::query(&stmt).execute(&mut conn).await.unwrap();
+        }
+
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        populate_registry(&registry, USER_ID, MASTER_KEY).await;
+        let pool = app.state::<sqlx::SqlitePool>();
+        let result = get_output(output_id, PERSONA_ID.to_owned(), registry, pool).await;
+        assert_eq!(result.unwrap_err(), "not_found");
+    }
+
     #[tokio::test]
     async fn get_output_blocks_ingested_document_filed_under_a_protected_focus() {
         let _env = setup().await;

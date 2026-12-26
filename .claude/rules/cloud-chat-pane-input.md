@@ -63,6 +63,24 @@ paths:
 - A popup opens no popup: CEF's default was a native window sharing the first
   popup's client. A new tab from a click still goes to the system browser.
 
+### Redraw timer (items.id=1093)
+- The pane host redraws every 16 ms only while a pane is open (`RedrawTimer`, pane_host.rs); with
+  none, the main thread does not wake for Cloud Chat. Each redraw runs `tick` and the panes' begin
+  frames, so a pane with no timer freezes.
+- `RedrawTimer::pane_opened` is the only place the open-pane count goes up. Do not count a pane open
+  any other way (a test scans for it).
+
+### Right-click link (items.id=1093)
+- A right-click on a link adds "Open {host} in your browser", first in the menu. Only what
+  `nav_hosts::openable` accepts gets it (`ExternalLink::of`, the one gate). The page stays.
+- The host is shown in ASCII (punycode). Past 71 characters the START is cut: one label, its dot and
+  a suffix such as `.co.uk` always fit.
+- The URL stays in Rust (never to the frontend) and is never logged: host only.
+- `menu_choice` (pane_host.rs) is what an answered menu does; only the entry's own command opens.
+  It is `MenuId::USER_FIRST`, never passed to CEF.
+- A `NativeMenu` label is literal text: no platform may read `_` or `&` in it as a shortcut.
+- A link that loads in the same page is unchanged; there is no "Copy link" (not in Release 1).
+
 ### Failures
 - A missing libGLESv2 or libEGL, or a wgpu setup error or panic, in the GLArea's
   realize handler turns Cloud Chat off (`mark_pane_host_skipped`) and hides the

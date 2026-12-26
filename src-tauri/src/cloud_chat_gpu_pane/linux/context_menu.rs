@@ -149,3 +149,17 @@ fn present_context_menu(window: &gtk::gdk::Window, rect_x: i32, rect_y: i32, spe
         None,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    /// items.id=1093: a label can hold a host name, so GTK must show it as
+    /// written. `with_label` does; `with_mnemonic` would take `_` as a mark.
+    #[test]
+    fn menu_labels_are_shown_literally() {
+        let src = include_str!("context_menu.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        assert!(production.contains("gtk::MenuItem::with_label(label)"));
+        assert!(!production.contains("mnemonic"));
+        assert!(!production.contains("use_underline"));
+    }
+}

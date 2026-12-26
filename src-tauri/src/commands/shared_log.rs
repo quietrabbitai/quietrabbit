@@ -44,7 +44,10 @@ use crate::persistence::shared_log_read::{
 };
 
 /// The Focus whose display name is "Quick chat" (CloudChatAccessPane's hardcoded id).
-const QUICK_ASK: &str = "quick-ask";
+const PLAIN_CHAT: &str = crate::persistence::persona_store::PLAIN_CHAT_FOCUS_ID;
+/// items.id=1079: plain chat's id before the rename. History rows are never
+/// rewritten (consent_audit_records), so it still names plain chat.
+const RETIRED_PLAIN_CHAT: &str = "quick-ask";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -86,8 +89,8 @@ pub struct SharedLogFocus {
     pub id: String,
     /// None when the Focus cannot be resolved: the view says "A Focus".
     pub name: Option<String>,
-    /// True for quick-ask, shown as "Quick chat".
-    pub quick_chat: bool,
+    /// True for plain chat, shown as "Quiet Rabbit Chat" (it has no focuses row).
+    pub plain_chat: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -103,6 +106,8 @@ pub struct SharedLogGroup {
     pub choices: u32,
     /// Background checks, shown only under "Show background checks".
     pub background: u32,
+    /// items.id=1089: reviewed copies to the clipboard.
+    pub copies: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -112,6 +117,7 @@ pub struct SharedLogMonth {
     pub runs: u32,
     pub sends: u32,
     pub kept_back: u32,
+    pub copies: u32,
     pub groups: Vec<SharedLogGroup>,
 }
 
@@ -140,6 +146,7 @@ pub enum SharedLogTag {
     KeptBack,
     Choice,
     Hidden,
+    Copied,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -192,7 +199,7 @@ impl Lookups {
         SharedLogFocus {
             id: id.to_owned(),
             name: self.focus_names.get(id).cloned(),
-            quick_chat: id == QUICK_ASK,
+            plain_chat: id == PLAIN_CHAT || id == RETIRED_PLAIN_CHAT,
         }
     }
 
@@ -233,11 +240,16 @@ struct Acc {
     kept_back: u32,
     choices: u32,
     background: u32,
+    copies: u32,
 }
+
+/// items.id=1089: the group copies are listed under. A copy belongs to no run.
+/// sharedLogFormat.ts COPY_GROUP_ID (keep in sync by hand).
+pub const COPY_GROUP_ID: &str = "clipboard-copy";
 
 impl Acc {
     fn visible(&self) -> bool {
-        self.sends > 0 || self.kept_back > 0 || self.choices > 0
+        self.sends > 0 || self.kept_back > 0 || self.choices > 0 || self.copies > 0
     }
 }
 
@@ -270,6 +282,9 @@ fn focus_of<'a>(raw: &'a SharedLogRaw, run_id: &str) -> &'a str {
     if is_review_run(raw, run_id) {
         return crate::api_chat::API_CHAT_FOCUS_ID;
     }
+    if run_id.starts_with(crate::conductor::clipboard_copy::COPY_RUN_ID_PREFIX) {
+        return COPY_GROUP_ID;
+    }
     raw.run_focus.get(run_id).map(String::as_str).unwrap_or("")
 }
 
@@ -299,7 +314,8 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
             }
         }
         let acc = map.entry((a.day.clone(), focus.to_owned())).or_default();
-        if !a.focus_run_id.is_empty() {
+        // A copy is not a run.
+        if !a.focus_run_id.is_empty() && tag != Tag::Copied {
             acc.runs.insert(a.focus_run_id.clone());
         }
         let n = clamp_u32(a.rows);
@@ -317,6 +333,7 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
             // A reapplied choice is shown as an item and is not a send.
             Tag::Sent => {}
             Tag::Choice => acc.choices += n,
+            Tag::Copied => acc.copies += n,
         }
     }
     // One send per (run, action): the counting rule is deck::action_outcome.
@@ -384,6 +401,7 @@ fn group_of(day: &str, focus: &str, acc: &Acc, lk: &Lookups) -> SharedLogGroup {
         kept_back: acc.kept_back,
         choices: acc.choices,
         background: acc.background,
+        copies: acc.copies,
     }
 }
 
@@ -431,6 +449,7 @@ pub(crate) fn build_summary(
                 runs: clamp_u32(runs.len() as i64),
                 sends: gs.iter().map(|(g, _)| g.sends).sum(),
                 kept_back: gs.iter().map(|(g, _)| g.kept_back).sum(),
+                copies: gs.iter().map(|(g, _)| g.copies).sum(),
                 groups: gs.into_iter().map(|(g, _)| g).collect(),
             }
         })
@@ -507,6 +526,7 @@ fn wire_tag(t: Tag) -> SharedLogTag {
         Tag::KeptBack => SharedLogTag::KeptBack,
         Tag::Choice => SharedLogTag::Choice,
         Tag::Hidden => SharedLogTag::Hidden,
+        Tag::Copied => SharedLogTag::Copied,
     }
 }
 
@@ -921,6 +941,19 @@ pub async fn clear_consent_history(
 
 #[cfg(test)]
 mod tests {
+    /// items.id=1079: history rows keep the old id and still read as plain chat.
+    #[test]
+    fn both_plain_chat_ids_are_named_as_plain_chat() {
+        let lookups = Lookups {
+            focus_names: HashMap::new(),
+            providers: HashMap::new(),
+        };
+        for id in ["quiet-rabbit-chat", "quick-ask"] {
+            assert!(lookups.focus(id).plain_chat, "{id}");
+        }
+        assert!(!lookups.focus("writing-assistant").plain_chat);
+    }
+
     use super::*;
     use crate::persistence::migrations::parse_statements;
     use crate::persistence::output_store::API_SEND_REVIEW_RUN_ID_PREFIX;
@@ -1054,7 +1087,7 @@ mod tests {
             ],
             run_focus: HashMap::from([
                 ("r1".to_owned(), "writing-assistant".to_owned()),
-                ("r2".to_owned(), "quick-ask".to_owned()),
+                ("r2".to_owned(), "quiet-rabbit-chat".to_owned()),
                 ("r3".to_owned(), "writing-assistant".to_owned()),
                 ("r5".to_owned(), "writing-assistant".to_owned()),
             ]),
@@ -1073,7 +1106,7 @@ mod tests {
     #[test]
     fn groups_are_one_row_per_day_and_focus_with_counts() {
         let s = build_summary(&raw(), &lookups(), SharedLogWindow::Last30, today(), &NONE);
-        // 11-20: writing-assistant and quick-ask. 11-19 is background only: dropped.
+        // 11-20: writing-assistant and plain-chat. 11-19 is background only: dropped.
         let days: Vec<(&str, &str)> = s
             .groups
             .iter()
@@ -1082,7 +1115,7 @@ mod tests {
         assert_eq!(
             days,
             vec![
-                ("2026-11-20", "quick-ask"),
+                ("2026-11-20", "quiet-rabbit-chat"),
                 ("2026-11-20", "writing-assistant")
             ]
         );
@@ -1100,8 +1133,12 @@ mod tests {
         assert_eq!(wa.providers.len(), 1);
         assert_eq!(wa.providers[0].name.as_deref(), Some("Provider A"));
         assert_eq!(wa.providers[0].mode, SharedLogMode::Web);
-        let q = s.groups.iter().find(|g| g.focus.id == "quick-ask").unwrap();
-        assert!(q.focus.quick_chat && q.focus.name.is_none());
+        let q = s
+            .groups
+            .iter()
+            .find(|g| g.focus.id == "quiet-rabbit-chat")
+            .unwrap();
+        assert!(q.focus.plain_chat && q.focus.name.is_none());
         // An unresolved provider has no name.
         assert_eq!(q.providers[0].name, None);
     }
@@ -1161,7 +1198,7 @@ mod tests {
     #[test]
     fn a_focus_filter_narrows_and_the_options_stay_whole() {
         let f = Filters {
-            focus_id: Some("quick-ask"),
+            focus_id: Some("quiet-rabbit-chat"),
             provider_id: None,
         };
         let s = build_summary(&raw(), &lookups(), SharedLogWindow::Last30, today(), &f);
@@ -2003,7 +2040,7 @@ mod tests {
             let run = format!("run-{}", i / 5);
             run_focus.insert(
                 run.clone(),
-                ["writing-assistant", "quick-ask", "research-and-buy"][i % 3].to_owned(),
+                ["writing-assistant", "quiet-rabbit-chat", "research-and-buy"][i % 3].to_owned(),
             );
             if i % 4 < 2 {
                 // Sends: a plain one and a reviewed one, one action each.
@@ -2259,6 +2296,64 @@ mod tests {
             Err("nothing_to_clear".to_owned())
         );
         assert_eq!(counts(&e, &e.persona).await, (0, 1, 3));
+    }
+
+    /// items.id=1089: each recorded copy is listed although its tier is 1, under
+    /// its own group, with no send and no run, and not under a provider filter.
+    #[tokio::test]
+    async fn every_recorded_copy_is_listed_and_counted_as_neither_a_send_nor_a_run() {
+        let e = env().await;
+        for _ in 0..2 {
+            crate::persistence::disclosure_log_store::write_one(
+                &e.user,
+                &e.persona,
+                &e.key,
+                crate::conductor::clipboard_copy::entry(),
+            )
+            .await
+            .unwrap();
+        }
+        let summary = async |provider: Option<&str>| {
+            summary_for_session(
+                &e.pool,
+                &e.user,
+                &e.key,
+                &e.persona,
+                SharedLogWindow::Everything,
+                0,
+                None,
+                provider,
+            )
+            .await
+            .unwrap()
+        };
+        let all = summary(None).await;
+        assert!(all.has_any);
+        assert_eq!(all.groups.len(), 1);
+        let g = &all.groups[0];
+        assert_eq!(g.focus.id, COPY_GROUP_ID);
+        assert_eq!((g.copies, g.sends, g.runs, g.kept_back), (2, 0, 0, 0));
+        assert!(summary(Some("duckduckgo")).await.groups.is_empty());
+
+        let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let items = items_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            &day,
+            COPY_GROUP_ID,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_eq!(item.sentence, "took.copied");
+            assert_eq!(item.tag, SharedLogTag::Copied);
+            assert!(item.shared.is_empty() && item.kept_back.is_empty());
+        }
     }
 
     /// The ruling's end-to-end case, on real encrypted files: an in-force grant and an

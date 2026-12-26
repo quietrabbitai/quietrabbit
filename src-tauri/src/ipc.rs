@@ -67,6 +67,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::consent::get_pending_cross_persona_confirmations,
         commands::consent::request_chat_copy_gate3_review,
         commands::consent::submit_chat_copy_consent_decision,
+        commands::consent::record_clipboard_copy,
         // Group 3 -- Onboarding
         commands::onboarding::get_onboarding_focus_suggestions,
         commands::onboarding::submit_onboarding_persona_selection,
@@ -132,6 +133,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::key_rotation::get_rotation_status,
         commands::key_rotation::get_damaged_data_notice,
         commands::key_rotation::dismiss_damaged_data_notice,
+        commands::persona_files::list_damaged_persona_files,
+        commands::persona_files::set_aside_damaged_persona_file,
         // Group 12 -- System
         commands::system::get_health,
         commands::system::get_capability_profile,
@@ -163,6 +166,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // items.id=853 -- user-driven popup close (button, Ctrl+W)
         commands::cloud_chat_pane::close_cloud_chat_popup,
         commands::cloud_chat_pane::list_pane_popups,
+        commands::cloud_chat_pane::list_unloaded_panes,
         // Group 14 -- Messages/transcript (ChatPane.tsx backing)
         commands::messages::send_message,
         commands::messages::list_messages,
@@ -187,6 +191,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 23 -- History screen's Group row (items.id=404)
         commands::group::list_persona_group_ids,
         // Group 19 -- Persona share folder sync (items.id=303, decisions.id=722)
+        commands::persona_identity::get_my_sharing_code,
+        commands::persona_identity::get_contact_code_state,
+        commands::persona_identity::enter_contact_code,
         commands::persona_sync::set_persona_share_sync_folder,
         commands::persona_sync::get_persona_share_sync_folder,
         // Group 20 -- VIEW-ONLY persona share folder sync (items.id=304,
@@ -203,6 +210,13 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // creation is now lazy inside commands::messages::send_message)
         commands::chats::list_chats,
         commands::chats::archive_chat,
+        commands::chat_search::search_chat_words,
+        commands::chat_search::search_chat_meaning,
+        commands::chat_search::chat_search_model_status,
+        commands::chat_search::hide_chat_search_offer,
+        commands::chat_search::open_chat_search_terms,
+        commands::model_install::download_chat_search_model,
+        commands::model_install::remove_chat_search_model,
         // Group 24 -- Local model install/management (items.id=436)
         commands::model_install::list_local_models,
         commands::model_install::install_local_model,

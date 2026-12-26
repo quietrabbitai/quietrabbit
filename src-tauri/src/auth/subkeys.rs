@@ -476,6 +476,14 @@ mod tests {
             "defines connect_options_encrypted, opens nothing",
         ),
         (
+            "auth/keys_salvage.rs",
+            "items.id=1083: is handed the keys db's key, which its callers derive",
+        ),
+        (
+            "auth/keys_salvage_tests.rs",
+            "items.id=1083 tests: temporary files under fixed keys, no account",
+        ),
+        (
             "group_sync/engine_657_tests.rs",
             "items.id=657 test: reads a sync file's stored journal mode with the group key, no account",
         ),

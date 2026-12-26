@@ -309,6 +309,14 @@ async fn a_fresh_installs_shared_db_contains_no_names_types_paths_or_labels() {
     )
     .await
     .unwrap();
+    crate::auth::persona_identity::check_each_other_for_test(
+        &pool,
+        &alice.user_id,
+        &alice.key_hex,
+        &bob.user_id,
+        &bob.key_hex,
+    )
+    .await;
     persona_sharing::send_persona_share(
         &pool,
         &alice.user_id,

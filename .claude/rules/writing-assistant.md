@@ -20,8 +20,8 @@ paths:
   - "src-tauri/src/conductor/fact_check*.rs"
   - "src-tauri/src/conductor/draft_check_measure.rs"
   - "src-tauri/src/commands/draft_check*.rs"
-  - "src-tauri/schema/shared_057.sql"
-  - "src-tauri/schema/messages_008.sql"
+  - "src-tauri/schema/shared_060.sql"
+  - "src-tauri/schema/messages_011.sql"
   - "frontend/src/chat/DraftCheck.tsx"
   - "frontend/src/chat/draftCheckRules.ts"
 ---
@@ -31,7 +31,7 @@ An end-stage Focus made only of blocks and configuration. Every step is LOCAL in
 EXTERNAL_MODEL_BLOCKS_ALLOWED is false (items.id=913), so the document privacy flag and the
 one-document raise are built, audited and read, but can send nothing out until 913.
 - SOURCE OF TRUTH: src-tauri/focus_specs/writing-assistant.json, validated through the real
-  loader and emitted by focus_dev as schema/shared_057.sql (items.id=908; before it shared_056.sql, (data only, DELETE then INSERT, with hand-appended capability cells at its
+  loader and emitted by focus_dev as schema/shared_060.sql (items.id=908; before it shared_056.sql, (data only, DELETE then INSERT, with hand-appended capability cells at its
   end). The earlier shared_048.sql removed
   the shared_038 rows, the external draft_writing step that named {user_input} among them). Edit the
   spec and emit again; the drift test checks the header hash. The .focus file is display metadata
@@ -58,7 +58,7 @@ one-document raise are built, audited and read, but can send nothing out until 9
   with what the user gave: all their messages in the chat, the notes when they were shown (never in
   quick), chosen Library sources, and values they kept or typed. A reply of the assistant never
   counts. Not sure means silent: unclear dates (3/4), one capitalised word opening a sentence or
-  line. fact_check_chat.rs writes ONE message (messages_008: kind fact_check, check_json), never a
+  line. fact_check_chat.rs writes ONE message (messages_011: kind fact_check, check_json), never a
   model; no model reads it (messages::window drops it). fact_check_answer.rs and fact_check_apply.rs
   carry out answers: code swaps a value; the draft's local model rewords only the sentence a value
   is taken out of and the rewording is used only if accept_rewrite passes, else the sentence is

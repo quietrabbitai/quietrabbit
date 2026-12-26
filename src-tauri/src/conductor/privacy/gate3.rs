@@ -78,6 +78,7 @@ use tauri::Emitter;
 use uuid::Uuid;
 
 use crate::conductor::tokens::ExternalAccess;
+use crate::persistence::personal_store::Destination;
 
 use super::{
     allowed_answers::{admit_remembered, Admission, AllowedAnswers, Remembered},
@@ -147,6 +148,29 @@ pub struct SourceSpan {
     pub suggestion: Option<String>,
     pub allowed: AllowedAnswers,
     pub fact_key: Option<String>,
+    /// items.id=1089: the details joined into this span, the Privacy Filter's
+    /// among them; else empty. A keep-private saved for any of them keeps all of it.
+    pub members: Vec<SourceMember>,
+}
+
+/// One detail inside a joined span. Debug never prints the text.
+#[derive(Clone)]
+pub struct SourceMember {
+    pub label: String,
+    pub text: String,
+    pub fact_key: Option<String>,
+}
+
+/// items.id=1089: the key prefix of a joined span. It groups identical joined texts
+/// in one review; it is never remembered.
+pub const JOINED_KEY_PREFIX: &str = "joined:";
+
+/// The identity of a span joined from details of which none covers all of it.
+pub fn joined_key(text: &str) -> String {
+    format!(
+        "{JOINED_KEY_PREFIX}{}",
+        fact_identity::fact_hash("joined", &text.to_lowercase())
+    )
 }
 
 /// items.id=924: the source span that raised `e` (same offsets and label), if any.
@@ -175,22 +199,103 @@ impl std::fmt::Debug for SourceSpan {
     }
 }
 
-/// The filter's spans with the source spans added: a filter span that overlaps any
-/// source span is dropped (the source span covers that text, and overlapping spans
-/// could not be applied), the rest are kept, ordered by start.
+/// The filter's spans with the source spans added, ordered by start, and the source
+/// spans as they now stand.
+///
+/// items.id=1089: a filter span that overlaps a source span is never dropped (that
+/// sent its uncovered part unasked). Inside a source span it is covered. Otherwise
+/// the two are joined: a filter span that covers the whole keeps its identity, with
+/// the source details as members; a partial overlap is one joined span.
 fn merge_source_spans(
+    content_text: &str,
     filter_spans: Vec<PfEntityDecoded>,
     source_spans: &[SourceSpan],
-) -> Vec<PfEntityDecoded> {
-    let overlaps = |e: &PfEntityDecoded| {
-        source_spans
+) -> (Vec<PfEntityDecoded>, Vec<SourceSpan>) {
+    let ranges: Vec<(usize, usize)> = source_spans
+        .iter()
+        .map(|s| (s.entity.start_byte, s.entity.end_byte))
+        .chain(filter_spans.iter().map(|e| (e.start_byte, e.end_byte)))
+        .collect();
+    let mut entities = Vec::new();
+    let mut sources = Vec::new();
+    for cluster in crate::conductor::carry_scan::clusters(&ranges) {
+        let from_source: Vec<&SourceSpan> = cluster
+            .members
             .iter()
-            .any(|s| e.start_byte < s.entity.end_byte && s.entity.start_byte < e.end_byte)
-    };
-    let mut out: Vec<PfEntityDecoded> = filter_spans.into_iter().filter(|e| !overlaps(e)).collect();
-    out.extend(source_spans.iter().map(|s| s.entity.clone()));
-    out.sort_by_key(|e| (e.start_byte, e.end_byte));
-    out
+            .filter_map(|&i| source_spans.get(i))
+            .collect();
+        let from_filter: Vec<&PfEntityDecoded> = cluster
+            .members
+            .iter()
+            .filter_map(|&i| {
+                i.checked_sub(source_spans.len())
+                    .and_then(|j| filter_spans.get(j))
+            })
+            .collect();
+        if from_source.is_empty() {
+            entities.extend(from_filter.into_iter().cloned());
+            continue;
+        }
+        let whole =
+            |e: &PfEntityDecoded| e.start_byte == cluster.start && e.end_byte == cluster.end;
+        // The filter's details stay members whatever the span's shape: a
+        // keep-private saved for one of them must still be found.
+        let found = from_filter.iter().map(|e| SourceMember {
+            label: e.label.clone(),
+            text: e.span_text.clone(),
+            fact_key: None,
+        });
+        // One source span covers everything: the filter adds nothing to what is
+        // asked.
+        if from_source.len() == 1 && whole(&from_source[0].entity) {
+            let mut source = from_source[0].clone();
+            source.members.extend(found);
+            entities.push(source.entity.clone());
+            sources.push(source);
+            continue;
+        }
+        let covering = from_filter.iter().find(|e| whole(e));
+        let text = content_text
+            .get(cluster.start..cluster.end)
+            .unwrap_or_default()
+            .to_owned();
+        let label =
+            covering.map_or_else(|| from_source[0].entity.label.clone(), |e| e.label.clone());
+        let entity = PfEntityDecoded {
+            start_byte: cluster.start,
+            end_byte: cluster.end,
+            score: from_filter.iter().fold(1.0_f32, |m, e| m.min(e.score)),
+            label: label.clone(),
+            span_text: text.clone(),
+        };
+        let mut members = Vec::new();
+        for s in &from_source {
+            if s.members.is_empty() {
+                members.push(SourceMember {
+                    label: s.entity.label.clone(),
+                    text: s.entity.span_text.clone(),
+                    fact_key: s.fact_key.clone(),
+                });
+            } else {
+                members.extend(s.members.iter().cloned());
+            }
+        }
+        members.extend(found);
+        sources.push(SourceSpan {
+            entity: entity.clone(),
+            suggestion: covering.and_then(|e| generalization_suggestion(&e.label)),
+            allowed: from_source
+                .iter()
+                .fold(AllowedAnswers::ALL, |a, s| a.meet(s.allowed)),
+            fact_key: match covering {
+                Some(_) => None,
+                None => Some(joined_key(&text)),
+            },
+            members,
+        });
+        entities.push(entity);
+    }
+    (entities, sources)
 }
 
 // ---------------------------------------------------------------------------
@@ -247,7 +352,7 @@ pub async fn gate3<L: DisclosureLogger>(
     severity_authoritative: bool,
     // items.id=406 (decisions.id=756/757): identity needed to open
     // outputs.db/personal.db for the fact-identity persistence cascade
-    // (prior-decision query, pf_fact_mentions, pf_standing_preferences).
+    // (prior-decision query, pf_fact_mentions, pf_remembered_answers).
     // Neither was available inside gate3 before this -- only inside the
     // DisclosureLogger passed in as `logger`, which stays scoped to just
     // disclosure_log writes. Both real call sites (request_chat_copy_gate3_review
@@ -733,7 +838,8 @@ async fn gate3_with_pf<L: DisclosureLogger>(
     // items.id=933 (M2): the spans raised by source join the filter's spans here,
     // before the partition, so they are settled, asked and removed exactly as the
     // filter's are.
-    let entities = merge_source_spans(entities, source_spans);
+    let (entities, merged_sources) = merge_source_spans(content_text, entities, source_spans);
+    let source_spans = merged_sources.as_slice();
 
     // items.id=406 (decisions.id=756/757): partition entities into those
     // with an already-made prior decision (silently reapplied, still
@@ -974,6 +1080,104 @@ async fn resolve_fact_key(
     }
 }
 
+/// items.id=1089: where this review's text goes. The copy review is known by its
+/// run key, which the server mints; every other review by the provider it named.
+fn destination_of<'a>(focus_run_id: &str, provider: Option<&'a str>) -> Destination<'a> {
+    if focus_run_id.starts_with(crate::persistence::output_store::COPY_REVIEW_RUN_ID_PREFIX) {
+        Destination::Copy
+    } else {
+        provider.map_or(Destination::Unnamed, Destination::Provider)
+    }
+}
+
+/// The Persona's saved answer for `fact_key` at `destination`. items.id=1089: for
+/// a slash date of unknown order, a keep-private saved under either ISO reading
+/// counts too.
+async fn saved_answer(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    fact_key: &str,
+    entity: &PfEntityDecoded,
+    destination: Destination<'_>,
+) -> Result<
+    Option<crate::persistence::personal_store::StandingPreference>,
+    crate::persistence::personal_store::PersonalStoreError,
+> {
+    use crate::persistence::personal_store::find_remembered_answer;
+    let found = find_remembered_answer(user_id, persona_id, key_hex, fact_key, destination).await?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    for other in fact_identity::both_date_readings(&entity.label, &entity.span_text) {
+        let found =
+            find_remembered_answer(user_id, persona_id, key_hex, &other, destination).await?;
+        if found.as_ref().is_some_and(|f| is_keep_private(&f.decision)) {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// items.id=1089: true when a saved answer or an answer of this run keeps any of
+/// `members` private. A failed lookup counts as no (the span is then asked).
+async fn any_member_kept_private(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    members: &[SourceMember],
+    prior_mentions: &[coref::PfFactMention],
+) -> bool {
+    for m in members {
+        let entity = PfEntityDecoded {
+            start_byte: 0,
+            end_byte: m.text.len(),
+            score: 1.0,
+            label: m.label.clone(),
+            span_text: m.text.clone(),
+        };
+        let key = match &m.fact_key {
+            Some(k) => k.clone(),
+            None => {
+                match resolve_fact_key(user_id, persona_id, key_hex, &entity, prior_mentions).await
+                {
+                    Some((k, _)) => k,
+                    None => continue,
+                }
+            }
+        };
+        if let Ok(Some(p)) = saved_answer(
+            user_id,
+            persona_id,
+            key_hex,
+            &key,
+            &entity,
+            Destination::Unnamed,
+        )
+        .await
+        {
+            if is_keep_private(&p.decision) {
+                return true;
+            }
+        }
+        if let Ok(Some(p)) = crate::persistence::output_store::find_consent_decision_for_fact(
+            user_id,
+            persona_id,
+            key_hex,
+            focus_run_id,
+            &key,
+        )
+        .await
+        {
+            if is_keep_private(&p.decision) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// True if `decision` is the blocking choice ("nothing leaves for this
 /// fact"). Matches the string values write_element_consent_decisions_conn
 /// and this module's own auto-reapply writer both use.
@@ -985,24 +1189,110 @@ fn is_keep_private(decision: &str) -> bool {
 /// came from.
 type PriorAnswer = (String, Option<String>, Option<String>, Remembered);
 
-/// items.id=1035: what a remembered release may do for a call to `provider`.
-/// `answers` are the user's own answers for the fact in this run, newest first,
-/// with the provider each was given for. The newest one given for `provider`
-/// applies. Without one, only a standing preference from an earlier run (the run
-/// has no answer of its own for the fact) still applies: it stores no provider
-/// (audit L-19, open).
+/// What was answered before for this fact. In order (items.id=1089): keep private,
+/// saved or given in this run; the user's answer in this run for this destination;
+/// the saved answer for it; a saved answer this run already reapplied.
+/// items.id=1035: a release given in this run goes only to the provider it was
+/// given for. A lookup that fails means ask.
+async fn prior_answer(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    fact_key: &str,
+    entity: &PfEntityDecoded,
+    destination: Destination<'_>,
+) -> Option<PriorAnswer> {
+    let saved =
+        match saved_answer(user_id, persona_id, key_hex, fact_key, entity, destination).await {
+            Ok(found) => found,
+            Err(e) => {
+                log::warn!("gate3: saved-answer query failed, treating as unresolved: {e}");
+                return None;
+            }
+        };
+    let saved: Option<PriorAnswer> = saved.map(|p| {
+        (
+            p.decision,
+            p.suggestion_text,
+            p.user_modified_text,
+            Remembered::Standing,
+        )
+    });
+    if let Some(p) = saved.as_ref().filter(|p| is_keep_private(&p.0)) {
+        if let Err(e) = crate::persistence::personal_store::note_answer_detail(
+            user_id,
+            persona_id,
+            key_hex,
+            fact_key,
+            &entity.span_text,
+        )
+        .await
+        {
+            log::warn!("gate3: could not record the kept detail's text: {e}");
+        }
+        return Some(p.clone());
+    }
+
+    let run = match crate::persistence::output_store::find_consent_decision_for_fact(
+        user_id,
+        persona_id,
+        key_hex,
+        focus_run_id,
+        fact_key,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("gate3: conversation-scoped prior-decision query failed: {e}");
+            return saved;
+        }
+    };
+    // items.id=924: a row of this run the user did not write (an auto-reapplied
+    // one) is a remembered decision, not the user's answer.
+    let run: Option<PriorAnswer> = run.map(|p| {
+        let origin = if p.user_written {
+            Remembered::ThisRun
+        } else {
+            Remembered::Standing
+        };
+        (p.decision, p.suggestion_text, p.user_modified_text, origin)
+    });
+    let run = match (destination, run) {
+        (Destination::Provider(to), Some(p)) if !is_keep_private(&p.0) => {
+            match crate::persistence::output_store::list_user_answers_for_fact(
+                user_id,
+                persona_id,
+                key_hex,
+                focus_run_id,
+                fact_key,
+            )
+            .await
+            {
+                Ok(answers) => release_for_provider(answers, to),
+                Err(e) => {
+                    log::warn!("gate3: run-answer query failed, asking again: {e}");
+                    return None;
+                }
+            }
+        }
+        (_, run) => run,
+    };
+    match run {
+        Some(p) if p.3 == Remembered::ThisRun => Some(p),
+        run => saved.or(run),
+    }
+}
+
+/// The newest of the user's answers in this run that was given for `provider`.
 fn release_for_provider(
     answers: Vec<(
         Option<String>,
         crate::persistence::output_store::PriorFactDecision,
     )>,
     provider: &str,
-    from_preference: bool,
-    prior: PriorAnswer,
 ) -> Option<PriorAnswer> {
-    if from_preference && answers.is_empty() {
-        return Some(prior);
-    }
     answers
         .into_iter()
         .find(|(given_for, _)| given_for.as_deref() == Some(provider))
@@ -1144,13 +1434,11 @@ async fn partition_with_rule<L: DisclosureLogger>(
             }
         };
 
-        // items.id=1035: set when the answer below is the Persona's standing
-        // preference, not a decision of this run.
-        let mut from_preference = false;
+        let destination = destination_of(focus_run_id, provider);
         let prior_decision = match &fact_key {
             None => None,
             // items.id=923 (F1): forced-High content. Only the user's answer to
-            // this review settles a span; no standing preference is consulted.
+            // this review settles a span; no saved answer is consulted.
             Some(fk) if forced_high => {
                 match crate::persistence::output_store::find_review_answer_for_fact(
                     user_id,
@@ -1179,87 +1467,17 @@ async fn partition_with_rule<L: DisclosureLogger>(
                 }
             }
             Some(fk) => {
-                // Persona-scoped standing preference takes priority over the
-                // conversation-scoped decision when both exist -- it's the
-                // more deliberate, explicit choice (decisions.id=756).
-                match crate::persistence::personal_store::find_standing_preference(
-                    user_id, persona_id, key_hex, fk,
-                )
-                .await
-                {
-                    Ok(Some(pref)) => Some((
-                        {
-                            from_preference = true;
-                            pref.decision
-                        },
-                        pref.suggestion_text,
-                        pref.user_modified_text,
-                        Remembered::Standing,
-                    )),
-                    Ok(None) => {
-                        match crate::persistence::output_store::find_consent_decision_for_fact(
-                            user_id,
-                            persona_id,
-                            key_hex,
-                            focus_run_id,
-                            fk,
-                        )
-                        .await
-                        {
-                            // items.id=924: a row of this run the user did not
-                            // write (an auto-reapplied one) is a remembered
-                            // standing decision, not the user's answer.
-                            Ok(Some(prior)) => Some((
-                                prior.decision,
-                                prior.suggestion_text,
-                                prior.user_modified_text,
-                                if prior.user_written {
-                                    Remembered::ThisRun
-                                } else {
-                                    Remembered::Standing
-                                },
-                            )),
-                            Ok(None) => None,
-                            Err(e) => {
-                                log::warn!(
-                                    "gate3: conversation-scoped prior-decision query failed, \
-                                     treating as unresolved: {e}"
-                                );
-                                None
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "gate3: standing-preference query failed, treating as unresolved: {e}"
-                        );
-                        None
-                    }
-                }
-            }
-        };
-
-        // items.id=1035 (decisions.id=866 point 1): a remembered release goes only
-        // to the provider it was given for. Keep private carries to any provider.
-        let prior_decision = match (provider, &fact_key, prior_decision) {
-            (Some(to), Some(fk), Some(p)) if !forced_high && !is_keep_private(&p.0) => {
-                match crate::persistence::output_store::list_user_answers_for_fact(
+                prior_answer(
                     user_id,
                     persona_id,
                     key_hex,
                     focus_run_id,
                     fk,
+                    &entity,
+                    destination,
                 )
                 .await
-                {
-                    Ok(answers) => release_for_provider(answers, to, from_preference, p),
-                    Err(e) => {
-                        log::warn!("gate3: run-answer query failed, asking again: {e}");
-                        None
-                    }
-                }
             }
-            (_, _, p) => p,
         };
 
         // M-8 (handoff 4 task 10): coreference merged this span with a different
@@ -1288,6 +1506,24 @@ async fn partition_with_rule<L: DisclosureLogger>(
         // may do (allowed_answers::admit_remembered): applied, applied as keep
         // private (no release allowed), or not applied and the span asked again.
         let allowed = allowed_of(&entity, source_spans);
+        // items.id=1089: a joined span holding a detail the user keeps private is
+        // kept private whole. Never under forced-High, where only the user's answer
+        // to this review settles a span (and no source span reaches it).
+        let member_keeps_private = !forced_high
+            && any_member_kept_private(
+                user_id,
+                persona_id,
+                key_hex,
+                focus_run_id,
+                source_of(&entity, source_spans).map_or(&[], |s| s.members.as_slice()),
+                &prior_mentions,
+            )
+            .await;
+        let prior_decision = if member_keeps_private {
+            Some(("keep_private".to_owned(), None, None, Remembered::Standing))
+        } else {
+            prior_decision
+        };
         let prior_decision = prior_decision.and_then(|(decision, suggestion, modified, origin)| {
             match admit_remembered(
                 allowed,
@@ -1326,7 +1562,10 @@ async fn partition_with_rule<L: DisclosureLogger>(
 
                 // Best-effort audit row -- disclosure_log above is the
                 // fatal-path write; a failure here doesn't block the gate.
-                if let Some(fk) = &fact_key {
+                // items.id=1089: not when a member decided. The row is filed
+                // under the whole span's key, and would keep the outer value
+                // private where the kept detail is not in it.
+                if let Some(fk) = fact_key.as_ref().filter(|_| !member_keeps_private) {
                     if let Err(e) =
                         crate::persistence::output_store::write_auto_reapplied_consent_decision(
                             user_id,
@@ -1779,7 +2018,7 @@ mod tests {
             &logger,
             "chat-copy",
             "copy-run",
-            "Quick Ask",
+            "Quiet Rabbit Chat",
             "copy-run",
             "My SSN is 078-05-1120",
             1,
@@ -2054,7 +2293,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2127,6 +2366,66 @@ mod tests {
         }
     }
 
+    // items.id=1089: a keep-private saved under one reading of a slash date (the
+    // old month-first key) still counts; a release saved there does not.
+    #[tokio::test]
+    async fn an_old_date_key_keeps_private_and_never_releases() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let (user_id, persona_id, run) = ("date-user", "date-persona", "run-date");
+        crate::persistence::output_store::test_seed_focus_run(
+            user_id,
+            persona_id,
+            TEST_KEY_HEX,
+            run,
+            "quiet-rabbit-chat",
+        )
+        .await
+        .expect("seed focus_run");
+
+        for (saved, text, settled) in [
+            ("keep_private", "03/04/2026", true),
+            ("release_original", "05/06/2026", false),
+        ] {
+            let iso = if settled { "2026-03-04" } else { "2026-05-06" };
+            crate::persistence::personal_store::write_standing_preference(
+                user_id,
+                persona_id,
+                TEST_KEY_HEX,
+                &expected_fact_key("private_date", iso),
+                "private_date",
+                saved,
+                None,
+                None,
+            )
+            .await
+            .expect("write");
+            let outcome = partition_by_prior_decision(
+                &TestLogger::new(),
+                user_id,
+                persona_id,
+                TEST_KEY_HEX,
+                "step-1",
+                run,
+                1,
+                vec![entity_with("private_date", text)],
+            )
+            .await
+            .expect("partition");
+            assert_eq!(outcome.needs_review.is_empty(), settled, "{saved}");
+            if settled {
+                assert_eq!(outcome.auto_resolved[0].decision, "keep_private");
+            }
+        }
+
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+    }
+
     #[tokio::test]
     async fn only_conversation_scoped_decision_is_also_reapplied() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
@@ -2145,7 +2444,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2216,7 +2515,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2286,7 +2585,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2358,7 +2657,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2444,7 +2743,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2531,7 +2830,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2613,7 +2912,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -2703,7 +3002,7 @@ mod tests {
             F_PERSONA,
             TEST_KEY_HEX,
             F_RUN,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run");
@@ -2968,7 +3267,7 @@ mod tests {
             "user_modified_text": null,
             "category": "private_email",
             "fact_key": fact_key,
-            "save_for_persona": remember,
+            "remember": if remember { "this" } else { "no" },
         }])
         .to_string();
         crate::persistence::output_store::write_element_consent_decisions(
@@ -3034,6 +3333,82 @@ mod tests {
         };
     }
 
+    /// items.id=1089: a remembered release from an EARLIER conversation is for the
+    /// provider it was given for (the row is what a later run reads).
+    #[tokio::test]
+    async fn a_remembered_release_from_an_earlier_run_is_for_one_provider() {
+        use crate::persistence::personal_store::{find_remembered_answer, Destination};
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        f_seed_run().await;
+        p_answer(F_ACTION, "prov-a", "release_original", true).await;
+        for (to, want) in [
+            (Destination::Provider("prov-a"), true),
+            (Destination::Provider("prov-b"), false),
+            (Destination::Copy, false),
+            (Destination::Unnamed, false),
+        ] {
+            let found = find_remembered_answer(F_USER, F_PERSONA, TEST_KEY_HEX, &p_fact_key(), to)
+                .await
+                .unwrap();
+            assert_eq!(found.is_some(), want, "{to:?}");
+        }
+    }
+
+    /// items.id=1089: the copy review is told apart by its own run key and uses
+    /// only keep private and copy answers.
+    #[tokio::test]
+    async fn a_copy_uses_only_keep_private_and_copy_answers() {
+        use crate::persistence::output_store::COPY_REVIEW_RUN_ID_PREFIX;
+        use crate::persistence::personal_store::{remember_answer, RememberScope};
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        f_seed_run().await;
+        let copy_run = format!("{COPY_REVIEW_RUN_ID_PREFIX}t");
+        for (decision, scope, want) in [
+            ("release_original", RememberScope::Online, None),
+            ("generalize", RememberScope::Provider("prov-a"), None),
+            (
+                "release_original",
+                RememberScope::Copy,
+                Some("release_original"),
+            ),
+            ("keep_private", RememberScope::Online, Some("keep_private")),
+        ] {
+            remember_answer(
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                &p_fact_key(),
+                "private_email",
+                decision,
+                None,
+                None,
+                None,
+                scope,
+            )
+            .await
+            .expect("saved");
+            let o = partition_with_rule(
+                &TestLogger::new(),
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                F_ACTION,
+                &copy_run,
+                3,
+                vec![entity_with("private_email", F_EMAIL)],
+                false,
+                KeptPrivate::RemovesSpans,
+                &[],
+                None,
+            )
+            .await
+            .expect("partition");
+            assert_eq!(settled_as(&o), want, "{decision} {scope:?}");
+        }
+    }
+
     /// The hand-off review between Focus steps names no provider (the next
     /// step's model isn't chosen yet), so what was answered there is not
     /// carried to a hosted provider: the step review asks again, remembered or
@@ -3052,7 +3427,7 @@ mod tests {
                 "user_modified_text": null,
                 "category": "private_email",
                 "fact_key": p_fact_key(),
-                "save_for_persona": remember,
+                "remember": if remember { "this" } else { "no" },
             }])
             .to_string();
             crate::persistence::output_store::write_element_consent_decisions(
@@ -3165,6 +3540,7 @@ mod tests {
             suggestion: Some("[email address]".to_owned()),
             allowed,
             fact_key: None,
+            members: vec![],
         }
     }
 
@@ -3335,6 +3711,7 @@ mod tests {
             suggestion: Some("[serial number]".to_owned()),
             allowed: AllowedAnswers::ALL,
             fact_key: Some(key.clone()),
+            members: vec![],
         };
         let flagged = SourceSpan {
             allowed: AllowedAnswers::NO_STANDING_RELEASE,
@@ -3453,6 +3830,7 @@ mod tests {
             suggestion: None,
             allowed: AllowedAnswers::NO_RELEASE,
             fact_key: None,
+            members: vec![],
         };
         assert!(build_consent_spans(&[(e, None)], 1, 3, &[other])[0]
             .allowed
@@ -3725,7 +4103,7 @@ mod tests {
             .nth(1)
             .and_then(|r| r.split("\n}\n").next())
             .unwrap();
-        assert!(user.contains(".bind(d.save_for_persona as i64)"));
+        assert!(user.contains(".bind((d.remember != RememberChoice::No) as i64)"));
         assert!(!user.contains("original_text"));
         let auto = src
             .split("pub async fn write_auto_reapplied_consent_decision(")
@@ -3807,7 +4185,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             focus_run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");
@@ -4027,6 +4405,7 @@ mod tests {
             suggestion: suggestion.map(str::to_owned),
             allowed: Default::default(),
             fact_key: None,
+            members: vec![],
         }
     }
 
@@ -4040,23 +4419,307 @@ mod tests {
         }
     }
 
-    /// A filter span overlapping a source span is dropped; the others are kept and the
-    /// result is ordered by start.
+    /// items.id=1089: a filter span that overlaps a source span is joined with it,
+    /// never dropped, so none of it leaves unasked. Others are kept, ordered by start.
     #[test]
-    fn source_spans_merge_before_the_partition_and_win_an_overlap() {
-        let merged = merge_source_spans(
-            vec![
-                filter_span(30, 40, "private_person"),
-                filter_span(3, 9, "private_address"),
-            ],
-            &[source(5, "Leeds", None)],
-        );
-        let got: Vec<(usize, &str)> = merged
+    fn source_spans_merge_before_the_partition_and_lose_nothing() {
+        let text = "To Dana Okafor, Northfield Dental. Also Mo.";
+        let at = |needle: &str| text.find(needle).expect("present");
+        // Partial overlap: the filter's name runs into the employer.
+        let employer = source(at("Northfield"), "Northfield Dental", None);
+        let person = filter_span(at("Dana"), at(" Dental"), "private_person");
+        let other = filter_span(at("Mo"), at("Mo") + 2, "private_person");
+        let (merged, sources) =
+            merge_source_spans(text, vec![other, person], std::slice::from_ref(&employer));
+        let got: Vec<&str> = merged
             .iter()
-            .map(|e| (e.start_byte, e.label.as_str()))
+            .map(|e| &text[e.start_byte..e.end_byte])
             .collect();
-        assert_eq!(got, [(5, CARRIED_FIELD_CATEGORY), (30, "private_person")]);
-        assert_eq!(merge_source_spans(vec![], &[]).len(), 0);
+        assert_eq!(got, ["Dana Okafor, Northfield Dental", "Mo"]);
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0]
+            .fact_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with(JOINED_KEY_PREFIX)));
+        assert_eq!(sources[0].members.len(), 2);
+
+        // A filter span that covers the source keeps its own label and identity.
+        let whole = filter_span(at("Dana"), at(". Also"), "private_address");
+        let (merged, sources) =
+            merge_source_spans(text, vec![whole], std::slice::from_ref(&employer));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].label, "private_address");
+        assert_eq!(sources[0].fact_key, None);
+        assert_eq!(sources[0].members.len(), 2);
+
+        // A filter span inside the source span adds nothing to what is asked, and
+        // is still a detail whose keep-private is looked up.
+        let inside = filter_span(at("Dental"), at("Dental") + 6, "private_person");
+        let (merged, sources) =
+            merge_source_spans(text, vec![inside], std::slice::from_ref(&employer));
+        assert_eq!(merged[0].label, CARRIED_FIELD_CATEGORY);
+        assert_eq!((merged.len(), sources[0].members.len()), (1, 1));
+
+        assert_eq!(merge_source_spans(text, vec![], &[]).0.len(), 0);
+    }
+
+    // items.id=1089: a joined span holding a detail the user keeps private is kept
+    // private whole; without that answer it is asked, under one joined key.
+    #[tokio::test]
+    async fn a_joined_span_with_a_kept_private_member_is_kept_private() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        let tempdir = tempfile::tempdir().expect("failed to create tempdir");
+        std::env::set_var("QR_DATA_ROOT", tempdir.path());
+        let (user_id, persona_id, run) = ("join-user", "join-persona", "run-join");
+        crate::persistence::output_store::test_seed_focus_run(
+            user_id,
+            persona_id,
+            TEST_KEY_HEX,
+            run,
+            "quiet-rabbit-chat",
+        )
+        .await
+        .expect("seed focus_run");
+
+        let text = "mail kingston@example.com now";
+        let email = filter_span(5, 25, "private_email");
+        let email = PfEntityDecoded {
+            span_text: text[5..25].to_owned(),
+            ..email
+        };
+        let city = source(5, "kingston", None);
+        let (entities, sources) = merge_source_spans(text, vec![email], &[city]);
+
+        let partition = || async {
+            partition_with_rule(
+                &TestLogger::new(),
+                user_id,
+                persona_id,
+                TEST_KEY_HEX,
+                "step-1",
+                run,
+                1,
+                entities.clone(),
+                false,
+                KeptPrivate::RemovesSpans,
+                &sources,
+                None,
+            )
+            .await
+            .expect("partition")
+        };
+        assert_eq!(partition().await.needs_review.len(), 1);
+
+        // The city alone is kept private (its key is the mention's cascade key).
+        crate::persistence::personal_store::write_standing_preference(
+            user_id,
+            persona_id,
+            TEST_KEY_HEX,
+            "device_fact:city",
+            CARRIED_FIELD_CATEGORY,
+            "keep_private",
+            None,
+            None,
+        )
+        .await
+        .expect("write");
+        let mut sources = sources.clone();
+        sources[0].members[0].fact_key = Some("device_fact:city".to_owned());
+        let outcome = partition_with_rule(
+            &TestLogger::new(),
+            user_id,
+            persona_id,
+            TEST_KEY_HEX,
+            "step-1",
+            run,
+            1,
+            entities.clone(),
+            false,
+            KeptPrivate::RemovesSpans,
+            &sources,
+            None,
+        )
+        .await
+        .expect("partition");
+        assert!(outcome.needs_review.is_empty());
+        assert_eq!(outcome.auto_resolved[0].decision, "keep_private");
+        assert_eq!(
+            (
+                outcome.auto_resolved[0].start_byte,
+                outcome.auto_resolved[0].end_byte
+            ),
+            (5, 25)
+        );
+
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+    }
+
+    // items.id=1089: a filter detail inside a saved value, or running into it. Its
+    // keep-private keeps the whole span, a remembered release of the outer value
+    // notwithstanding; with no saved answer it adds no question.
+    #[tokio::test]
+    async fn a_kept_private_filter_detail_keeps_the_saved_value_around_it() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        f_seed_run().await;
+        let text = "Ship to desk ana@example.com or sam@example.org today";
+        let saved_value = "desk ana@example.com or sam";
+        let detail = |needle: &str, label: &str| {
+            let start = text.find(needle).expect("present");
+            PfEntityDecoded {
+                span_text: needle.to_owned(),
+                ..filter_span(start, start + needle.len(), label)
+            }
+        };
+        let outer = SourceSpan {
+            fact_key: Some("device_fact:address".to_owned()),
+            ..source(8, saved_value, None)
+        };
+        let partition = |filter: Vec<PfEntityDecoded>| {
+            let (entities, sources) =
+                merge_source_spans(text, filter, std::slice::from_ref(&outer));
+            async move {
+                partition_with_rule(
+                    &TestLogger::new(),
+                    F_USER,
+                    F_PERSONA,
+                    TEST_KEY_HEX,
+                    "step-1",
+                    F_RUN,
+                    1,
+                    entities,
+                    false,
+                    KeptPrivate::RemovesSpans,
+                    &sources,
+                    None,
+                )
+                .await
+                .expect("partition")
+            }
+        };
+        let answers = |o: &PartitionOutcome| {
+            (
+                o.needs_review.len(),
+                o.auto_resolved
+                    .iter()
+                    .map(|s| (s.decision.clone(), s.start_byte, s.end_byte))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let save = |key: String, category: &'static str, decision: &'static str| async move {
+            crate::persistence::personal_store::write_standing_preference(
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                &key,
+                category,
+                decision,
+                None,
+                None,
+            )
+            .await
+            .expect("write");
+        };
+        save(
+            "device_fact:address".to_owned(),
+            CARRIED_FIELD_CATEGORY,
+            "release_original",
+        )
+        .await;
+        let inside = detail("ana@example.com", "private_email");
+        let overlap = detail("sam@example.org", "private_email");
+        let released = (0, vec![("release_original".to_owned(), 8, 35)]);
+
+        // No answer saved for the inner detail: the release applies, no question.
+        assert_eq!(answers(&partition(vec![inside.clone()]).await), released);
+
+        save(
+            expected_fact_key("private_email", "ana@example.com"),
+            "private_email",
+            "keep_private",
+        )
+        .await;
+        assert_eq!(
+            answers(&partition(vec![inside]).await),
+            (0, vec![("keep_private".to_owned(), 8, 35)])
+        );
+        // That keep-private is the inner detail's: none is filed under the outer
+        // value's key, where it would keep the value private on its own.
+        let filed = crate::persistence::output_store::find_consent_decision_for_fact(
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            F_RUN,
+            "device_fact:address",
+        )
+        .await
+        .expect("query")
+        .expect("the release was filed");
+        assert_eq!(filed.decision, "release_original");
+        assert_eq!(answers(&partition(vec![]).await), released);
+
+        // Running past the saved value: asked while nothing is saved for it, then
+        // kept private whole.
+        assert_eq!(partition(vec![overlap.clone()]).await.needs_review.len(), 1);
+        save(
+            expected_fact_key("private_email", "sam@example.org"),
+            "private_email",
+            "keep_private",
+        )
+        .await;
+        assert_eq!(
+            answers(&partition(vec![overlap]).await),
+            (0, vec![("keep_private".to_owned(), 8, 47)])
+        );
+
+        // A keep-private given in this run, nothing saved, counts the same.
+        let given = "desk ana@example.com";
+        crate::persistence::output_store::write_auto_reapplied_consent_decision(
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            F_RUN,
+            "keep_private",
+            None,
+            None,
+            "private_email",
+            &expected_fact_key("private_email", given),
+            given,
+        )
+        .await
+        .expect("row");
+        assert_eq!(
+            answers(&partition(vec![detail(given, "private_email")]).await),
+            (0, vec![("keep_private".to_owned(), 8, 35)])
+        );
+
+        // Forced High is as it was: no member's answer settles the span.
+        let (entities, sources) = merge_source_spans(
+            text,
+            vec![detail("ana@example.com", "private_email")],
+            std::slice::from_ref(&outer),
+        );
+        let forced = partition_with_rule(
+            &TestLogger::new(),
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            "step-1",
+            F_RUN,
+            1,
+            entities,
+            true,
+            KeptPrivate::RemovesSpans,
+            &sources,
+            None,
+        )
+        .await
+        .expect("partition");
+        assert_eq!(answers(&forced), (1, vec![]));
     }
 
     /// A carried span is asked with its own label and suggestion (the field's
@@ -4190,7 +4853,7 @@ mod tests {
     /// Scan: only the outbound review's scanner passes source spans; every other gate3
     /// call passes none.
     #[test]
-    fn only_the_outbound_review_passes_source_spans() {
+    fn only_the_outbound_and_copy_reviews_pass_source_spans() {
         fn production(src: &str) -> String {
             src.split("#[cfg(test)]\nmod tests {")
                 .next()
@@ -4212,7 +4875,13 @@ mod tests {
             assert!(!calls.is_empty(), "{name}");
             for c in calls {
                 let args = c.split(".await").next().unwrap();
-                assert!(args.contains("&[],"), "{name}: {args}");
+                // items.id=1089: the copy review passes the saved details.
+                let want = if name == "consent.rs" {
+                    "&saved,"
+                } else {
+                    "&[],"
+                };
+                assert!(args.contains(want), "{name}: {args}");
                 assert!(!args.contains("source_spans"), "{name}");
             }
         }
@@ -4419,7 +5088,7 @@ mod tests {
             persona_id,
             TEST_KEY_HEX,
             run_id,
-            "quick-ask",
+            "quiet-rabbit-chat",
         )
         .await
         .expect("seed focus_run must succeed");

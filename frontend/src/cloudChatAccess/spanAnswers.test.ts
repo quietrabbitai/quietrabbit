@@ -3,11 +3,12 @@
 import assert from 'node:assert/strict'
 import {
   ALL_ANSWERS,
+  canRemember,
   allowedOf,
   editCarriesOriginal,
   releaseAvailable,
   rememberReleaseAvailable,
-  saveForPersonaFor,
+  rememberChoiceFor,
 } from './spanAnswers.ts'
 
 const span = (allowed?: { release: boolean; standing_release: boolean }) => ({
@@ -21,16 +22,16 @@ assert.deepEqual(allowedOf(span()), ALL_ANSWERS)
 assert.equal(releaseAvailable(span()), true)
 assert.equal(rememberReleaseAvailable(span()), true)
 assert.equal(editCarriesOriginal(span(), 'PF2ABC3D'), false)
-assert.equal(saveForPersonaFor(span(), 'release_original', true), true)
+assert.equal(rememberChoiceFor(span(), 'release_original', true, 'this'), 'this')
 
 // A span the server restricts to a live release (an access-credential field; the serial
 // number is not one since decisions.id=956): release offered, remembering it is not.
 const liveOnly = span({ release: true, standing_release: false })
 assert.equal(releaseAvailable(liveOnly), true)
 assert.equal(rememberReleaseAvailable(liveOnly), false)
-assert.equal(saveForPersonaFor(liveOnly, 'release_original', true), false)
-assert.equal(saveForPersonaFor(liveOnly, 'generalize', true), true)
-assert.equal(saveForPersonaFor(liveOnly, 'keep_private', true), true)
+assert.equal(rememberChoiceFor(liveOnly, 'release_original', true, 'this'), 'no')
+assert.equal(rememberChoiceFor(liveOnly, 'generalize', true, 'this'), 'this')
+assert.equal(rememberChoiceFor(liveOnly, 'keep_private', true, 'this'), 'this')
 
 // A span with no release (a never value that reached the review, D1).
 const never = span({ release: false, standing_release: false })
@@ -51,5 +52,19 @@ assert.equal(editCarriesOriginal(span({ release: true, standing_release: true })
 }
 
 // No fact key or not ticked: never saved.
-assert.equal(saveForPersonaFor({ ...span(), fact_key: null }, 'generalize', true), false)
-assert.equal(saveForPersonaFor(span(), 'generalize', false), false)
+assert.equal(rememberChoiceFor({ ...span(), fact_key: null }, 'generalize', true, 'this'), 'no')
+assert.equal(rememberChoiceFor(span(), 'generalize', false, 'this'), 'no')
+
+// items.id=1089: a span joined from overlapping details is never remembered.
+{
+  const joined = { original_text: 'x', fact_key: 'joined:abc' }
+  assert.equal(canRemember(joined), false)
+  assert.equal(rememberChoiceFor(joined, 'keep_private', true, 'this'), 'no')
+  assert.equal(canRemember(span()), true)
+}
+
+// items.id=1089: the narrower or wider choice travels; keep private has no scope.
+assert.equal(rememberChoiceFor(span(), 'generalize', true, 'all'), 'all')
+assert.equal(rememberChoiceFor(span(), 'release_original', true, 'all'), 'all')
+assert.equal(rememberChoiceFor(span(), 'keep_private', true, 'all'), 'this')
+assert.equal(rememberChoiceFor(span(), 'generalize', false, 'all'), 'no')

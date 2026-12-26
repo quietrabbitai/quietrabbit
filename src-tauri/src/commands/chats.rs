@@ -49,7 +49,7 @@ pub struct ChatInfo {
     pub model_id: Option<String>,
 }
 
-fn to_chat_info(
+pub(crate) fn to_chat_info(
     r: chat_store::ChatRecord,
     binding: Option<&chat_binding_store::ChatBinding>,
 ) -> ChatInfo {
