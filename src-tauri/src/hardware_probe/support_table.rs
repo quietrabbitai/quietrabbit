@@ -23,6 +23,12 @@
 //   - Unusable only with direct evidence of non-support.
 //   - Unknown  for everything else. An engine treats Unusable AND Unknown as
 //     CPU; Unknown is never an error.
+// Apple (items.id=609, ruled 2026-12-19): Ollama 0.40.19's GPU docs
+// (docs/gpu.mdx at the v0.40.19 tag, read 2026-12-26: "Ollama supports GPU
+// acceleration on Apple devices via the Metal API") are the evidence for
+// Apple Silicon, Metal family apple7 (M1) and newer. Docs evidence, NOT
+// measured on the pinned bundle (items.id=701). Intel Macs carry no
+// architecture, so they are Unknown (D3).
 // Direct "Unusable" evidence today:
 //   - NVIDIA compute capability below 5.0 (the docs' stated floor).
 // AMD targets absent from both lists are Unknown, not Unusable: Vulkan may
@@ -50,6 +56,19 @@ const AMD_ROCM_LISTED: &[&str] = &[
 /// its ROCm path crashed on this card without HSA_OVERRIDE_GFX_VERSION
 /// (items.id=583, 2026-11-13), so a ROCm pack must not inherit this verdict.
 const AMD_TESTED_VULKAN: &[&str] = &["gfx1032"];
+
+/// The oldest Metal family read as Apple Silicon (M1). Kept equal to
+/// apple_parse::APPLE_SILICON_MIN_FAMILY by a test.
+const APPLE_MIN_FAMILY: u32 = 7;
+
+/// "apple8" -> 8. Digits only after the prefix.
+fn parse_apple_family(arch: &str) -> Option<u32> {
+    let digits = arch.strip_prefix("apple")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
 
 /// Minimum NVIDIA compute capability (major, minor) per the Ollama docs.
 const NVIDIA_MIN_CC: (u32, u32) = (5, 0);
@@ -82,8 +101,11 @@ pub fn usability(vendor: GpuVendor, architecture: Option<&str>) -> OllamaUsabili
                 OllamaUsability::Unknown
             }
         }
-        // Intel (Vulkan), Apple (Metal, items.id=609) and others: no
-        // verified evidence encoded here yet.
+        GpuVendor::Apple => match parse_apple_family(arch) {
+            Some(n) if n >= APPLE_MIN_FAMILY => OllamaUsability::Usable,
+            _ => OllamaUsability::Unknown,
+        },
+        // Intel (Vulkan) and others: no verified evidence encoded here yet.
         _ => OllamaUsability::Unknown,
     }
 }
@@ -132,6 +154,34 @@ mod tests {
             OllamaUsability::Unknown
         );
         assert_eq!(usability(GpuVendor::Amd, None), OllamaUsability::Unknown);
+    }
+
+    #[test]
+    fn apple_silicon_from_apple7_is_usable_and_anything_else_unknown() {
+        for arch in ["apple7", "apple8", "apple9", "apple10", "apple11"] {
+            assert_eq!(
+                usability(GpuVendor::Apple, Some(arch)),
+                OllamaUsability::Usable,
+                "{arch}"
+            );
+        }
+        for arch in ["apple6", "apple", "apple7x", "applе7", "m1", "sm_86"] {
+            assert_eq!(
+                usability(GpuVendor::Apple, Some(arch)),
+                OllamaUsability::Unknown,
+                "{arch}"
+            );
+        }
+        assert_eq!(usability(GpuVendor::Apple, None), OllamaUsability::Unknown);
+        // An Apple-looking architecture on another vendor is not read.
+        assert_eq!(
+            usability(GpuVendor::Intel, Some("apple8")),
+            OllamaUsability::Unknown
+        );
+        assert_eq!(
+            APPLE_MIN_FAMILY,
+            crate::hardware_probe::apple_parse::APPLE_SILICON_MIN_FAMILY
+        );
     }
 
     #[test]

@@ -72,9 +72,11 @@
 //     (decisions.id=853: not a ranking), so the UI shows no badge on a tied
 //     entry.
 //
-// NOT HANDLED: an integrated GPU Usable by Ollama (unified memory) reports
-// no vram_mb, so it takes the CPU path here until the macOS/Windows probe
-// items (608/609) define how its shared memory should be sized.
+// UNIFIED MEMORY (items.id=609, ruled 2026-12-19): Apple Silicon reports
+// Metal's working-set budget as vram_mb, so it takes the GPU path here with
+// no branch of its own. A Windows or Linux integrated GPU reports no vram_mb
+// and is not Usable on Windows (items.id=608, D2), so it stays on the CPU
+// path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -641,6 +643,30 @@ mod tests {
             has_key: false,
             hosted: None,
         }
+    }
+
+    /// items.id=609 T4: an Apple Silicon row as apple_parse builds it
+    /// (integrated, Usable, vram_mb = Metal's budget) takes the GPU path; a
+    /// Windows integrated row as dxgi_parse builds it (Unknown, no vram_mb)
+    /// stays on the RAM path.
+    #[test]
+    fn unified_memory_takes_the_gpu_path_and_a_windows_integrated_gpu_does_not() {
+        let apple = GpuInfo {
+            vendor: GpuVendor::Apple,
+            architecture: Some("apple8".into()),
+            ..gpu(OllamaUsability::Usable, Some(21_474), true)
+        };
+        let p = profile(32_000, Some(apple));
+        let c = local("local-a", Some(1), RamClass::Medium, 6_000);
+        assert_eq!(local_fit(&p, &c), Some(Fit::Comfortable));
+        let tight = local("local-b", Some(1), RamClass::Medium, 20_000);
+        assert_eq!(local_fit(&p, &tight), Some(Fit::Tight));
+        let windows_igpu = GpuInfo {
+            vendor: GpuVendor::Intel,
+            ..gpu(OllamaUsability::Unknown, None, true)
+        };
+        let p = profile(16_000, Some(windows_igpu));
+        assert_eq!(local_fit(&p, &c), Some(Fit::Slow));
     }
 
     /// A free, clean, recommendable hosted candidate.

@@ -414,6 +414,20 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+# items.id=609: the Metal device read (hardware_probe/macos.rs). All three are
+# already in Cargo.lock through wgpu-hal, cef and objc2-quartz-core (objc2 0.6.4,
+# objc2-foundation 0.3.2, objc2-metal 0.3.2), so the lock gains no package.
+# NSEnumerator is what NSArray::iter needs. MIT.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSEnumerator",
+    "NSString",
+] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice"] }
+
 # items.id=1038: the persona-share folder is written by other programs, so it is
 # read and written through open directory handles (openat, renameat, statat)
 # with no unsafe code of ours. std has no such calls and libc, named above, only
