@@ -1453,13 +1453,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn early_exiting_binary_fails_fast() {
-        use std::os::unix::fs::PermissionsExt;
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let root = DataRoot::isolated();
         let dir = root.path();
         let script = dir.join("qr-ollama");
-        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::procs::write_executable(&script, "#!/bin/sh\nexit 1\n");
 
         let mut sidecar = OllamaSidecar::with_ports(vec![free_port()]);
         let started = std::time::Instant::now();
@@ -1500,14 +1498,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_group_is_recorded_at_spawn_before_it_is_ready() {
-        use std::os::unix::fs::PermissionsExt;
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let root = DataRoot::isolated();
         let dir = root.path();
         // Alive for a moment, never ready (no listener), then gone.
         let script = dir.join("qr-ollama");
-        std::fs::write(&script, "#!/bin/sh\nsleep 1\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::procs::write_executable(&script, "#!/bin/sh\nsleep 1\n");
 
         let mut sidecar = OllamaSidecar::with_ports(vec![free_port()]);
         let port = sidecar.ports[0];
@@ -1644,13 +1640,10 @@ mod tests {
     /// alive without ever listening. Its pid is also its process group id.
     #[cfg(unix)]
     fn write_silent_stub(path: &Path, launches: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(
+        crate::test_support::procs::write_executable(
             path,
             format!("#!/bin/sh\necho $$ >> '{}'\nsleep 30\n", launches.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     /// Kill guards for every group the silent stub started (read back from
@@ -1671,16 +1664,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_sidecar_output_goes_to_its_log_file() {
-        use std::os::unix::fs::PermissionsExt;
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let root = DataRoot::isolated();
         let script = root.path().join("qr-ollama");
-        std::fs::write(
+        crate::test_support::procs::write_executable(
             &script,
             "#!/bin/sh\necho to-stdout-$OLLAMA_HOST\necho to-stderr >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let ports = vec![free_port(), free_port()];
         let mut sidecar = OllamaSidecar::with_ports(ports.clone());
         let models = root.path().join("ollama_models");
@@ -1784,7 +1774,7 @@ mod tests {
         let bundled = BundledOllama::under(resource_dir);
         std::fs::create_dir_all(bundled.binary.parent().unwrap()).unwrap();
         std::fs::create_dir_all(bundled.runner.parent().unwrap()).unwrap();
-        std::fs::copy(binary, &bundled.binary).unwrap();
+        crate::test_support::procs::copy_executable(binary, &bundled.binary);
         if let Some(mode) = runner_mode {
             std::fs::write(&bundled.runner, "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(&bundled.runner, std::fs::Permissions::from_mode(mode))
@@ -2410,7 +2400,6 @@ mod tests {
     /// Needs `python3`; the test fails loudly if it is missing, never skips.
     #[cfg(unix)]
     fn write_stub_server(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let probe = std::process::Command::new("python3")
             .arg("--version")
             .output();
@@ -2420,7 +2409,7 @@ mod tests {
              `qr-ollama serve` that really binds OLLAMA_HOST); install python3"
         );
         let script = dir.join("qr-ollama");
-        std::fs::write(
+        crate::test_support::procs::write_executable(
             &script,
             r#"#!/usr/bin/env python3
 import os, sys
@@ -2456,9 +2445,7 @@ except OSError as e:
     sys.exit(1)
 server.serve_forever()
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         script
     }
 
