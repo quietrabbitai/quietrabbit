@@ -1,7 +1,8 @@
 //! items.id=939: the private-detail check of a search before it is offered. Spans
-//! come from the Privacy Filter and from an exact match of the user's saved
-//! values. Only those are caught: a health topic with no name or number is not
-//! flagged, which is why the user always sees the exact text.
+//! come from the Privacy Filter, from an exact match of the user's saved values
+//! and (items.id=1087) from the fixed high-risk patterns. Only those are caught: a
+//! health topic with no name or number is not flagged, which is why the user
+//! always sees the exact text.
 //!
 //! It fails closed in every build, debug included: with no filter, a failed or
 //! timed-out call, or a span that does not fit the text, nothing is offered.
@@ -11,6 +12,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::conductor::carry_scan::occurrences;
+use crate::conductor::privacy::high_risk;
 use crate::conductor::privacy::privacy_filter::{self, ChunkedOutcome, PfEntityDecoded};
 use crate::conductor::privacy::PF_TIMEOUT_SECS;
 
@@ -102,7 +104,8 @@ struct Cut {
     word: Option<&'static str>,
 }
 
-/// Check `query` (already clean) against the filter's spans and the saved values.
+/// Check `query` (already clean) against the filter's spans, the saved values and
+/// the high-risk patterns.
 pub async fn check(
     query: &str,
     saved_values: &[String],
@@ -133,6 +136,15 @@ pub async fn check(
                 word: Some(SAVED_VALUE_WORD),
             });
         }
+    }
+    // items.id=1087: after the classifier, so a missing or failed filter still
+    // offers nothing. A search is a short line, so this stays on this thread.
+    for hit in high_risk::locate(query) {
+        cuts.push(Cut {
+            start: hit.start,
+            end: hit.end,
+            word: None,
+        });
     }
     if cuts.is_empty() {
         return Ok(Checked::Plain(query.to_owned()));
@@ -182,7 +194,10 @@ fn cleaned(query: &str, mut cuts: Vec<Cut>) -> Option<String> {
     if !usable {
         return None;
     }
-    super::address::clean_query(&tidy(&out)).ok()
+    // items.id=1087: a removal can join two halves into a detail again.
+    super::address::clean_query(&tidy(&out))
+        .ok()
+        .filter(|text| high_risk::locate(text).is_empty())
 }
 
 /// Remove the space the padding put before punctuation ("a person 's").
@@ -313,7 +328,10 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(got, Checked::Sensitive { cleaned: None, .. }));
+        let Checked::Sensitive { cleaned, .. } = &got else {
+            panic!("sensitive");
+        };
+        assert_eq!(cleaned.as_deref(), None);
     }
 
     #[tokio::test]
@@ -321,6 +339,66 @@ pub(crate) mod tests {
         for error in [CheckError::NotReady, CheckError::Failed] {
             assert_eq!(check("weather", &[], &Fake(Err(error))).await, Err(error));
         }
+    }
+
+    // items.id=1087: the fixed patterns, whatever the filter finds. Invented and
+    // published test values only.
+    #[tokio::test]
+    async fn a_high_risk_detail_makes_the_search_sensitive_and_leaves_the_cleaned_text() {
+        let cases = [
+            (
+                "why was card 4111 1111 1111 1111 declined",
+                vec![],
+                "why was card declined",
+            ),
+            (
+                "renew passport number 123456789 online",
+                vec![],
+                "renew passport number online",
+            ),
+            // The filter's span covers part of it: all of it goes.
+            (
+                "why was card 4111 1111 1111 1111 declined",
+                vec![("1111 1111", "account_number")],
+                "why was card declined",
+            ),
+            (
+                "why was card 4111 1111 1111 1111 declined",
+                vec![("card 4111", "private_person")],
+                "why was declined",
+            ),
+        ];
+        for (query, spans, want) in cases {
+            let got = check(query, &[], &Fake(Ok(spans.clone()))).await.unwrap();
+            assert_eq!(
+                got,
+                Checked::Sensitive {
+                    as_written: query.to_owned(),
+                    cleaned: Some(want.to_owned()),
+                },
+                "{query} {spans:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_number_in_a_search_is_not_flagged() {
+        let query = "track order number 4111 1111 1111 1111";
+        let got = check(query, &[], &Fake(Ok(vec![]))).await.unwrap();
+        assert_eq!(got, Checked::Plain(query.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn no_cleaned_text_that_would_still_hold_one() {
+        // Taking the middle out joins the two ends into a card number again.
+        let query = "4111 1111 zebra 1111 1111 help";
+        let got = check(query, &[], &Fake(Ok(vec![("zebra", "secret")])))
+            .await
+            .unwrap();
+        let Checked::Sensitive { cleaned, .. } = &got else {
+            panic!("sensitive");
+        };
+        assert_eq!(cleaned.as_deref(), None);
     }
 
     #[test]
