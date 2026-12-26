@@ -390,3 +390,134 @@ async fn a_one_time_chat_gets_its_new_version_without_storing_a_working_draft() 
     })
     .await;
 }
+
+/// Everything a failed answer must leave as it was.
+async fn state() -> (
+    Vec<(String, String, Option<String>)>,
+    Option<String>,
+    Vec<(String, Option<String>)>,
+) {
+    (
+        documents().await,
+        working_draft().await,
+        rows()
+            .await
+            .into_iter()
+            .map(|m| (m.content, m.check_json))
+            .collect(),
+    )
+}
+
+fn typed_value(value: &str) -> CheckAnswer {
+    CheckAnswer {
+        index: 0,
+        choice: Choice::Value,
+        value: Some(value.to_owned()),
+    }
+}
+
+/// "The draft is as it was" has to be true: a longer value that would push the
+/// working draft over its limit is refused before anything is written.
+#[tokio::test]
+async fn a_change_too_long_for_the_working_draft_writes_nothing() {
+    sandbox(async {
+        let (check, pool) = drafted(true).await;
+        let mut conn = output_store::open_outputs_db(USER, PERSONA, KEY)
+            .await
+            .unwrap();
+        let full = format!(
+            "{DRAFT}{}",
+            "x".repeat(pass_artifact_store::ARTIFACT_MAX_BYTES - DRAFT.len() - 2)
+        );
+        pass_artifact_store::put_artifact(
+            &mut conn,
+            &ArtifactWrite {
+                context_key: CHAT,
+                focus_id: FOCUS_ID,
+                kind: ArtifactKind::WorkingDraft,
+                content: &full,
+                written_by_run: "run-1",
+                expected_version: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        let before = state().await;
+        let done = answer(
+            &chat(),
+            &pool,
+            &check,
+            &[typed_value("13 September 2026")],
+            false,
+            no_model,
+        )
+        .await;
+        assert!(matches!(done, Err(ApplyError::Store(_))), "{done:?}");
+        assert_eq!(state().await, before);
+    })
+    .await;
+}
+
+/// The new version is taken back when the chat cannot show it.
+#[tokio::test]
+async fn a_version_the_chat_cannot_show_is_taken_back() {
+    sandbox(async {
+        let (check, pool) = drafted(true).await;
+        let mut conn = message_store::open_messages_db(USER, PERSONA, KEY)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER no_version BEFORE INSERT ON messages
+             WHEN NEW.sender = 'assistant' AND NEW.kind = 'text'
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let before = state().await;
+        let done = answer(
+            &chat(),
+            &pool,
+            &check,
+            &[a(0, Choice::Yours)],
+            false,
+            no_model,
+        )
+        .await;
+        assert!(matches!(done, Err(ApplyError::Store(_))), "{done:?}");
+        assert_eq!(state().await, before);
+    })
+    .await;
+}
+
+/// Once the new version is on screen the change is made: a record that cannot be
+/// saved afterwards is not reported as "nothing changed".
+#[tokio::test]
+async fn a_failure_after_the_version_is_shown_still_reports_the_change() {
+    sandbox(async {
+        let (check, pool) = drafted(true).await;
+        let mut conn = message_store::open_messages_db(USER, PERSONA, KEY)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER no_record BEFORE UPDATE OF check_json ON messages
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let done = answer(
+            &chat(),
+            &pool,
+            &check,
+            &[a(0, Choice::Yours)],
+            false,
+            no_model,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done, Applied::Done { new_version: true });
+        assert_eq!(documents().await.len(), 2);
+    })
+    .await;
+}

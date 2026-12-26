@@ -26,7 +26,7 @@ export function DraftCheck({
   const { t } = useTranslation()
   const [chosen, setChosen] = useState<Record<number, CheckAnswer | undefined>>({})
   const [sending, setSending] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const [failed, setFailed] = useState<string | null>(null)
   // The answers of a check whose draft is no longer the newest, waiting for Yes.
   const [late, setLate] = useState<CheckAnswer[] | null>(null)
 
@@ -38,12 +38,12 @@ export function DraftCheck({
 
   const send = (answers: CheckAnswer[], ontoNewest: boolean) => {
     setSending(true)
-    setFailed(false)
+    setFailed(null)
     void commands
       .answerDraftCheck(personaId, contextKey, row.id, answers, ontoNewest)
       .then((result) => {
         if (result.status === 'error') {
-          setFailed(true)
+          setFailed(result.error)
         } else if (result.data.stale) {
           setLate(answers)
         } else {
@@ -175,11 +175,11 @@ export function DraftCheck({
             <div className="draft-check__choices">
               {button(t('navShell.chat.draftCheck.writeAgain'), () => {
                 setSending(true)
-                setFailed(false)
+                setFailed(null)
                 void commands
                   .rewriteDraftFromFacts(personaId, contextKey, row.id)
                   .then((result) => {
-                    if (result.status === 'error') setFailed(true)
+                    if (result.status === 'error') setFailed(result.error)
                     else onWriteAgain()
                   })
                   .finally(() => setSending(false))
@@ -209,9 +209,11 @@ export function DraftCheck({
           </div>
         </div>
       )}
-      {failed && (
+      {failed !== null && (
         <p role="alert" className="chat-pane__send-error">
-          {t('navShell.chat.draftCheck.failed')}
+          {failed === 'draft_check_partly'
+            ? t('navShell.chat.draftCheck.partly')
+            : t('navShell.chat.draftCheck.failed')}
         </p>
       )}
     </div>

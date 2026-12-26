@@ -48,6 +48,9 @@ pub enum ApplyError {
     NothingToChange,
     #[error("store: {0}")]
     Store(String),
+    /// A write failed and what had been written could not be taken back.
+    #[error("left_behind")]
+    LeftBehind,
 }
 
 fn store<E: std::fmt::Display>(e: E) -> ApplyError {
@@ -134,13 +137,8 @@ where
         .find(|m| m.id == message_id)
         .and_then(record_of)
         .ok_or(ApplyError::NoOpenCheck)?;
-    let stale = match record.state {
-        CheckState::Open => false,
-        CheckState::Superseded => true,
-        CheckState::Answered => return Err(ApplyError::NoOpenCheck),
-    };
-    if stale && !onto_newest {
-        return Ok(Applied::Stale);
+    if record.state == CheckState::Answered {
+        return Err(ApplyError::NoOpenCheck);
     }
 
     let mut outputs = crate::persistence::output_store::open_outputs_db(
@@ -150,6 +148,18 @@ where
     )
     .await
     .map_err(store)?;
+    // A check of a superseded document is late, whatever its own record says.
+    let superseded: Option<String> =
+        sqlx::query_scalar("SELECT superseded_by FROM outputs WHERE id = ?")
+            .bind(&record.output_id)
+            .fetch_optional(&mut outputs)
+            .await
+            .map_err(store)?
+            .flatten();
+    let stale = record.state == CheckState::Superseded || superseded.is_some();
+    if stale && !onto_newest {
+        return Ok(Applied::Stale);
+    }
     let artifact = pass_artifact_store::get_artifact(
         &mut outputs,
         chat.context_key,
@@ -190,43 +200,57 @@ where
         .await
         .map_err(store)?;
     let new_output = if changed {
-        let id = save_version(chat, &draft, &content).await?;
-        if let Some(a) = &artifact {
-            // A long document holds the section the message showed; anything
-            // else holds the draft itself.
-            let whole = if a.content.contains(&draft.content) {
+        // A long document holds the section the message showed; anything else
+        // holds the draft itself.
+        let whole = artifact.as_ref().map(|a| {
+            if a.content.contains(&draft.content) {
                 a.content.replacen(&draft.content, &content, 1)
             } else {
                 plan(&a.content, &record, answers).apply(&a.content, &[])
-            };
-            pass_artifact_store::put_artifact(
-                &mut outputs,
-                &ArtifactWrite {
-                    context_key: chat.context_key,
-                    focus_id: FOCUS_ID,
-                    kind: ArtifactKind::WorkingDraft,
-                    content: &whole,
-                    written_by_run: &draft.focus_run_id,
-                    expected_version: Some(a.version),
-                },
-            )
-            .await
-            .map_err(store)?;
+            }
+        });
+        // Everything that can be refused is checked before the first write.
+        if content.trim().is_empty() {
+            return Err(ApplyError::Store("the new version is empty".to_owned()));
+        }
+        if let Some(whole) = &whole {
+            pass_artifact_store::validate_content(whole).map_err(ApplyError::Store)?;
+        }
+        let mut change = Change {
+            chat,
+            previous: &draft,
+            id: uuid::Uuid::new_v4().to_string(),
+            replaced: None,
+        };
+        // The stores are three writes in two databases. A failure takes back
+        // what was written, so that "as it was" stays true.
+        if let (Some(a), Some(whole)) = (&artifact, &whole) {
+            if *whole != a.content {
+                put_draft(&mut outputs, chat, whole, &draft.focus_run_id, a.version).await?;
+                change.replaced = Some(a);
+            }
         }
         let note = VersionNote {
-            output_id: id.clone(),
+            output_id: change.id.clone(),
             version: version_of(&history, &draft.output_id) + 1,
             changed: steps.changed.clone(),
         };
-        message_store::save_version_message(
-            &mut messages,
-            chat.context_key,
-            &content,
-            &serde_json::to_string(&note).map_err(store)?,
-        )
-        .await
-        .map_err(store)?;
-        Some(id)
+        let written = async {
+            save_version(chat, &draft, &content, &change.id).await?;
+            message_store::save_version_message(
+                &mut messages,
+                chat.context_key,
+                &content,
+                &serde_json::to_string(&note).map_err(store)?,
+            )
+            .await
+            .map_err(store)
+        }
+        .await;
+        if let Err(e) = written {
+            return Err(change.take_back(&mut outputs, e).await);
+        }
+        Some(change.id)
     } else {
         None
     };
@@ -241,47 +265,134 @@ where
     {
         record.state = CheckState::Answered;
     }
-    fact_check_chat::save_record(&mut messages, message_id, &record)
+    let saved = fact_check_chat::save_record(&mut messages, message_id, &record)
         .await
-        .map_err(store)?;
+        .map_err(store);
+    let Some(id) = new_output else {
+        saved?;
+        return Ok(Applied::Done { new_version: false });
+    };
+    // From here the new version is on screen: the change is made, and a later
+    // failure is not reported as if it were not.
+    if saved.is_err() {
+        log::warn!("draft check: the answers were not recorded");
+    }
+    if recheck(chat, pool, &mut outputs, &record, &id, &content)
+        .await
+        .is_err()
+    {
+        log::warn!("draft check: a new version was not checked");
+    }
+    Ok(Applied::Done { new_version: true })
+}
 
-    if let Some(id) = new_output {
-        let library = crate::conductor::library_sources::read_for_pass(
-            &mut outputs,
-            pool,
-            chat.user_id,
-            chat.persona_id,
-            chat.key_hex,
+/// Checks the new version of a draft.
+async fn recheck(
+    chat: &ChatRef<'_>,
+    pool: &sqlx::SqlitePool,
+    outputs: &mut SqliteConnection,
+    record: &CheckRecord,
+    output_id: &str,
+    content: &str,
+) -> Result<(), ApplyError> {
+    let library = crate::conductor::library_sources::read_for_pass(
+        outputs,
+        pool,
+        chat.user_id,
+        chat.persona_id,
+        chat.key_hex,
+        chat.context_key,
+        FOCUS_ID,
+    )
+    .await
+    .map_err(store)?;
+    let notes = if record.notes_shown {
+        pass_artifact_store::get_artifact(
+            outputs,
             chat.context_key,
             FOCUS_ID,
+            ArtifactKind::ContentBrief,
         )
         .await
-        .map_err(store)?;
-        let notes = if record.notes_shown {
-            pass_artifact_store::get_artifact(
-                &mut outputs,
-                chat.context_key,
-                FOCUS_ID,
-                ArtifactKind::ContentBrief,
-            )
-            .await
-            .map_err(store)?
-        } else {
-            None
+        .map_err(store)?
+    } else {
+        None
+    };
+    fact_check_chat::post(
+        chat,
+        output_id,
+        content,
+        notes.as_ref().map(|n| n.content.as_str()),
+        &library.texts().collect::<Vec<_>>(),
+    )
+    .await
+    .map_err(store)?;
+    Ok(())
+}
+
+async fn put_draft(
+    outputs: &mut SqliteConnection,
+    chat: &ChatRef<'_>,
+    content: &str,
+    written_by_run: &str,
+    expected_version: i64,
+) -> Result<(), ApplyError> {
+    pass_artifact_store::put_artifact(
+        outputs,
+        &ArtifactWrite {
+            context_key: chat.context_key,
+            focus_id: FOCUS_ID,
+            kind: ArtifactKind::WorkingDraft,
+            content,
+            written_by_run,
+            expected_version: Some(expected_version),
+        },
+    )
+    .await
+    .map_err(store)?;
+    Ok(())
+}
+
+/// A change being written, and what it takes to undo it.
+struct Change<'a> {
+    chat: &'a ChatRef<'a>,
+    previous: &'a Draft,
+    /// The new document's id.
+    id: String,
+    /// The working draft as it was, once it has been replaced.
+    replaced: Option<&'a pass_artifact_store::PassArtifact>,
+}
+
+impl Change<'_> {
+    /// The error to report: `cause`, or LeftBehind when not all could be undone.
+    async fn take_back(&self, outputs: &mut SqliteConnection, cause: ApplyError) -> ApplyError {
+        let document = crate::persistence::output_store::retract_version(
+            self.chat.user_id,
+            self.chat.persona_id,
+            self.chat.key_hex,
+            &self.id,
+            &self.previous.output_id,
+        )
+        .await;
+        let working = match self.replaced {
+            Some(a) => {
+                put_draft(
+                    outputs,
+                    self.chat,
+                    &a.content,
+                    &a.written_by_run,
+                    a.version + 1,
+                )
+                .await
+            }
+            None => Ok(()),
         };
-        fact_check_chat::post(
-            chat,
-            &id,
-            &content,
-            notes.as_ref().map(|n| n.content.as_str()),
-            &library.texts().collect::<Vec<_>>(),
-        )
-        .await
-        .map_err(store)?;
+        if document.is_ok() && working.is_ok() {
+            cause
+        } else {
+            ApplyError::LeftBehind
+        }
     }
-    Ok(Applied::Done {
-        new_version: changed,
-    })
 }
 
 /// The reply to a typed answer that does not say which. The check, `message_id`,
@@ -358,9 +469,15 @@ pub async fn forget_draft(chat: &ChatRef<'_>, message_id: &str) -> Result<(), Ap
         .await
         .map_err(store)?;
     record.state = CheckState::Answered;
-    fact_check_chat::save_record(&mut messages, message_id, &record)
+    // The draft is already set aside: a record that cannot be saved is not
+    // reported as if it were not.
+    if fact_check_chat::save_record(&mut messages, message_id, &record)
         .await
-        .map_err(store)
+        .is_err()
+    {
+        log::warn!("draft check: the answers were not recorded");
+    }
+    Ok(())
 }
 
 /// Saves `content` as the document that supersedes `draft`, scanned as any output
@@ -369,7 +486,8 @@ async fn save_version(
     chat: &ChatRef<'_>,
     draft: &Draft,
     content: &str,
-) -> Result<String, ApplyError> {
+    id: &str,
+) -> Result<(), ApplyError> {
     use crate::persistence::output_store::{
         save_output_with_metadata, update_active_document, OutputCreationMetadata,
     };
@@ -389,7 +507,6 @@ async fn save_version(
     )
     .await
     .map_err(store)?;
-    let id = uuid::Uuid::new_v4().to_string();
     save_output_with_metadata(
         chat.user_id,
         chat.persona_id,
@@ -398,7 +515,7 @@ async fn save_version(
         &draft.output_type,
         content,
         &draft.sensitivity,
-        Some(&id),
+        Some(id),
         Some(&scan),
         &OutputCreationMetadata::default(),
     )
@@ -408,12 +525,11 @@ async fn save_version(
         chat.user_id,
         chat.persona_id,
         chat.key_hex,
-        &id,
+        id,
         &draft.output_id,
     )
     .await
-    .map_err(store)?;
-    Ok(id)
+    .map_err(store)
 }
 
 #[cfg(test)]

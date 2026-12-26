@@ -105,3 +105,40 @@ async fn a_typed_message_answers_only_when_it_is_an_answer() {
         None => std::env::remove_var("QR_DATA_ROOT"),
     }
 }
+
+/// An answer that fails puts the words back in the box, so they are not left in
+/// the chat as well.
+#[tokio::test]
+async fn a_typed_answer_that_fails_is_not_left_in_the_chat() {
+    let _lock = crate::test_support::ENV_MUTEX.lock().await;
+    let saved = std::env::var("QR_DATA_ROOT").ok();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::env::set_var("QR_DATA_ROOT", dir.path());
+
+    let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+    let chat = chat();
+    message_store::save_message(
+        "u",
+        "p",
+        KEY,
+        "chat-1",
+        "user",
+        "It broke on 3 March.",
+        None,
+    )
+    .await
+    .unwrap();
+    // A check of a document that is not there: carrying an answer out fails.
+    post(&chat, "gone", DRAFT, None, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    let before = said().await;
+    assert!(typed(&chat, &pool, "3 March").await.is_err());
+    assert_eq!(said().await, before);
+
+    match saved {
+        Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+        None => std::env::remove_var("QR_DATA_ROOT"),
+    }
+}

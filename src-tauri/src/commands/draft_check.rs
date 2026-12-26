@@ -17,6 +17,8 @@ const REWORD_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Why an answer did nothing, as the pane words it.
 const FAILED: &str = "draft_check_failed";
+/// A change was only partly taken back.
+const PARTLY: &str = "draft_check_partly";
 
 #[derive(Debug, Serialize, specta::Type)]
 pub struct DraftCheckReply {
@@ -76,7 +78,11 @@ async fn apply(
         .await
         .map_err(|e| {
             log::warn!("draft check: an answer was not carried out: {e}");
-            FAILED.to_owned()
+            match e {
+                fact_check_apply::ApplyError::LeftBehind => PARTLY,
+                _ => FAILED,
+            }
+            .to_owned()
         })
 }
 
@@ -178,7 +184,7 @@ async fn typed(chat: &ChatRef<'_>, pool: &sqlx::SqlitePool, text: &str) -> Resul
         return Ok(false);
     }
     // The user's words are saved first: a value they typed is theirs.
-    message_store::save_message(
+    let words = message_store::save_message(
         chat.user_id,
         chat.persona_id,
         chat.key_hex,
@@ -189,15 +195,28 @@ async fn typed(chat: &ChatRef<'_>, pool: &sqlx::SqlitePool, text: &str) -> Resul
     )
     .await
     .map_err(|e| e.to_string())?;
-    match answers {
-        Some(answers) => {
-            apply(chat, pool, &last.id, &answers, false).await?;
+    let done = match answers {
+        Some(answers) => apply(chat, pool, &last.id, &answers, false).await.map(drop),
+        None => fact_check_apply::say_not_followed(chat, &last.id, &record)
+            .await
+            .map_err(|e| {
+                log::warn!("draft check: the check was not shown again: {e}");
+                FAILED.to_owned()
+            }),
+    };
+    if let Err(code) = done {
+        // The pane puts the words back in the box, so they are not left here too.
+        let removed = async {
+            let mut conn =
+                message_store::open_messages_db(chat.user_id, chat.persona_id, chat.key_hex)
+                    .await?;
+            message_store::delete_message(&mut conn, &words.id).await
         }
-        None => {
-            fact_check_apply::say_not_followed(chat, &last.id, &record)
-                .await
-                .map_err(|e| e.to_string())?;
+        .await;
+        if removed.is_err() {
+            log::warn!("draft check: a typed answer was left in the chat");
         }
+        return Err(code);
     }
     Ok(true)
 }
