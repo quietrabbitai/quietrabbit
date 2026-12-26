@@ -9,10 +9,80 @@
 //! Nothing changes a Persona's type after it is made, so a copy cannot hold a
 //! looser type than the registry did.
 
-use sqlx::{Connection, Row};
+use sqlx::{ConnectOptions, Connection, Row, SqliteConnection};
 
+use crate::auth::subkeys::{self, DbPurpose};
 use crate::persistence::persona_registry_store::{self as registry, PersonaRegistryEntry};
 use crate::persistence::personal_store;
+use crate::providers::utils::connect_options_encrypted;
+
+/// Whether the copy already says what `entry` says. Read-only and without a
+/// migration run, so that a facts file with nothing to change is not written
+/// to. Anything that stops the read answers `false`, and `copy` deals with it.
+async fn is_current(user_id: &str, key_hex: &str, entry: &PersonaRegistryEntry) -> bool {
+    peek(user_id, key_hex, &entry.persona_id)
+        .await
+        .is_ok_and(|found| found.as_ref() == Some(entry))
+}
+
+async fn peek(
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+) -> Result<Option<PersonaRegistryEntry>, String> {
+    crate::auth::epoch_guard::ensure_current(user_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let path = facts_file(user_id, persona_id)?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let key = subkeys::db_key_hex(user_id, key_hex, DbPurpose::Personal, persona_id)
+        .map_err(|e| e.to_string())?;
+    let mut conn = connect_options_encrypted(&path, &key)
+        .map_err(|e| e.to_string())?
+        .create_if_missing(false)
+        .read_only(true)
+        .connect()
+        .await
+        .map_err(|e| e.to_string())?;
+    let found = select(&mut conn, persona_id).await;
+    conn.close().await.map_err(|e| e.to_string())?;
+    found
+}
+
+fn facts_file(user_id: &str, persona_id: &str) -> Result<std::path::PathBuf, String> {
+    Ok(
+        crate::persistence::path_segment::persona_dir(user_id, persona_id)
+            .map_err(|e| e.to_string())?
+            .join("personal.db"),
+    )
+}
+
+async fn select(
+    conn: &mut SqliteConnection,
+    persona_id: &str,
+) -> Result<Option<PersonaRegistryEntry>, String> {
+    let row = sqlx::query(
+        "SELECT display_name, persona_type, color, created_at
+         FROM persona_label WHERE persona_id = ?",
+    )
+    .bind(persona_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let text = |name| row.try_get::<String, _>(name).map_err(|e| e.to_string());
+    Ok(Some(PersonaRegistryEntry {
+        persona_id: persona_id.to_owned(),
+        display_name: text("display_name")?,
+        persona_type: text("persona_type")?,
+        color: row.try_get("color").map_err(|e| e.to_string())?,
+        created_at: text("created_at")?,
+    }))
+}
 
 /// Write the copy of `entry`.
 pub async fn copy(
@@ -45,35 +115,15 @@ pub async fn read(
     key_hex: &str,
     persona_id: &str,
 ) -> Result<Option<PersonaRegistryEntry>, String> {
-    let path = crate::persistence::path_segment::persona_dir(user_id, persona_id)
-        .map_err(|e| e.to_string())?
-        .join("personal.db");
-    if !path.is_file() {
+    if !facts_file(user_id, persona_id)?.is_file() {
         return Ok(None);
     }
     let mut conn = personal_store::open_personal_db(user_id, persona_id, key_hex)
         .await
         .map_err(|e| e.to_string())?;
-    let row = sqlx::query(
-        "SELECT display_name, persona_type, color, created_at
-         FROM persona_label WHERE persona_id = ?",
-    )
-    .bind(persona_id)
-    .fetch_optional(&mut conn)
-    .await
-    .map_err(|e| e.to_string())?;
+    let found = select(&mut conn, persona_id).await;
     conn.close().await.map_err(|e| e.to_string())?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let text = |name| row.try_get::<String, _>(name).map_err(|e| e.to_string());
-    Ok(Some(PersonaRegistryEntry {
-        persona_id: persona_id.to_owned(),
-        display_name: text("display_name")?,
-        persona_type: text("persona_type")?,
-        color: row.try_get("color").map_err(|e| e.to_string())?,
-        created_at: text("created_at")?,
-    }))
+    found
 }
 
 /// Bring the registry and the copies of this account's Personas into step: a
@@ -108,6 +158,7 @@ async fn try_reconcile(
             .await
             .map_err(|e| e.to_string())?;
         let done = match known {
+            Some(entry) if is_current(user_id, key_hex, &entry).await => Ok(()),
             Some(entry) => copy(user_id, key_hex, &entry).await,
             None => match read(user_id, key_hex, persona_id).await {
                 Ok(Some(entry)) => registry::insert_conn(&mut keys, &entry)

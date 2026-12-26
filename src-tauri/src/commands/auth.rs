@@ -1131,6 +1131,11 @@ async fn install_session(
     // items.id=1083: before anything lists a Persona.
     crate::persistence::persona_label_store::reconcile(pool, user_id, &personal_key_hex_for_sync)
         .await;
+    log::info!(
+        "finish_login: Persona names took {} ms for user={user_id}",
+        phase_started.elapsed().as_millis()
+    );
+    let phase_started = std::time::Instant::now();
     // items.id=1038: the other accounts on this computer read this account's
     // identity and current sharing key from shared.db.
     if let Err(e) = crate::auth::persona_identity::publish(

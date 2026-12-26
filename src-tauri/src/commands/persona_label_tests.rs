@@ -188,3 +188,80 @@ async fn the_registry_wins_over_an_older_copy() {
         .unwrap();
     assert_eq!(copy, Some(now));
 }
+
+/// The sign-in step, with nothing to change, does not write to the facts file.
+/// (Other steps of a sign-in open it too, for their own reasons.)
+#[tokio::test]
+async fn a_step_with_nothing_to_change_leaves_the_facts_file_as_it_was() {
+    let (account, persona) = named().await;
+    let path = personal(&account, &persona);
+    // Work the earlier sign-in left running may still be writing: wait for the
+    // file to hold still.
+    let wal = super::damaged_file_tests::sidecar(&path, "-wal");
+    let state = || {
+        let pending = std::fs::metadata(&wal).map_or(0, |m| m.len());
+        (std::fs::read(&path).unwrap(), pending)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last = state();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let now = state();
+        if now == last && now.1 == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the file keeps changing"
+        );
+        last = now;
+    }
+    let before = std::fs::read(&path).unwrap();
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let hex = key_hex(&account.dek);
+    persona_label_store::reconcile(&account.env.pool, &account.user_id, &hex).await;
+    assert!(
+        std::fs::read(&path).unwrap() == before,
+        "the facts file was written"
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        written
+    );
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+}
+
+/// What the step costs. Run by hand:
+/// `cargo test --lib -- --ignored --nocapture names_step_cost`.
+#[tokio::test]
+#[ignore = "a measurement, not a check"]
+async fn names_step_cost() {
+    let account = Account::new().await;
+    account.sign_in(PASSWORD).await.unwrap();
+    let hex = key_hex(&account.dek);
+    for count in [1usize, 10] {
+        let have: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_personas")
+            .fetch_one(&account.env.pool)
+            .await
+            .unwrap();
+        for n in have as usize..count {
+            crate::persistence::persona_store::create_persona(
+                &account.env.pool,
+                &format!("6f1c2b9e-4d3a-4c1e-9b7f-0a5e8d2c1b{n:02}"),
+                "P",
+                "standard",
+                &account.user_id,
+                &hex,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        for turn in ["first", "second", "third"] {
+            crate::persistence::migrations::forget_migrated_files_of_user(&account.user_id);
+            let started = std::time::Instant::now();
+            persona_label_store::reconcile(&account.env.pool, &account.user_id, &hex).await;
+            println!("{count} Persona(s), {turn}: {:?}", started.elapsed());
+        }
+    }
+}
