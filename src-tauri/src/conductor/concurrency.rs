@@ -37,8 +37,11 @@
 //   restarted. items.id=624: the inference slot is therefore taken through
 //   inference_slot(), whose InferenceSlotGuard releases it on Drop (also while a
 //   panic unwinds). acquire_inference_slot/release_inference_slot stay as the
-//   guard's building blocks. The run slot keeps the bare pair: nothing in the
-//   app takes a run slot (only tests call acquire_run_slot).
+//   guard's building blocks. items.id=651 (COND2-4, run-slot half): the run slot
+//   is taken the same way, through run_slot(), whose RunSlotGuard releases it on
+//   Drop, so no exit path, dropped future or panic can leak it. Nothing in the app
+//   takes a run slot yet; a source test pins that no code outside this file calls
+//   acquire_run_slot or release_run_slot, so the first caller takes the guard.
 //
 // interactive_wait_count:
 //   Informational only (Layer 4 signal). Intentionally non-deterministic —
@@ -196,6 +199,20 @@ impl ConductorScheduler {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Take a run execution slot for `run_id`, released when the guard drops (also
+    /// while a panic unwinds or when the future holding it is dropped). None on
+    /// timeout (resource contention), as acquire_run_slot's false.
+    pub async fn run_slot(&self, run_id: &str, priority: PathPriority) -> Option<RunSlotGuard<'_>> {
+        if self.acquire_run_slot(run_id, priority).await {
+            Some(RunSlotGuard {
+                scheduler: self,
+                run_id: run_id.to_owned(),
+            })
+        } else {
+            None
         }
     }
 
@@ -372,9 +389,123 @@ impl Drop for InferenceSlotGuard<'_> {
     }
 }
 
+/// A held run slot (items.id=651). Releases it on Drop.
+#[must_use = "dropping the guard releases the run slot at once"]
+pub struct RunSlotGuard<'a> {
+    scheduler: &'a ConductorScheduler,
+    run_id: String,
+}
+
+impl Drop for RunSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.scheduler.release_run_slot(&self.run_id);
+    }
+}
+
 impl Default for ConductorScheduler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod run_slot_guard_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A scheduler with one run slot and a short wait, so a held slot shows.
+    fn one_slot() -> ConductorScheduler {
+        let mut s = ConductorScheduler::new();
+        s.run_slots = tokio::sync::Semaphore::new(1);
+        s.run_slot_timeout = Duration::from_millis(150);
+        s
+    }
+
+    async fn run_slot_is_free(s: &ConductorScheduler) -> bool {
+        match s.run_slot("probe", PathPriority::Interactive).await {
+            Some(guard) => {
+                drop(guard);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_run_slot_blocks_and_dropping_the_guard_frees_it() {
+        let s = one_slot();
+        let guard = s
+            .run_slot("r1", PathPriority::Background)
+            .await
+            .expect("free");
+        assert!(!run_slot_is_free(&s).await, "the one slot is held");
+        assert!(s.state.lock().unwrap().active_runs.contains_key("r1"));
+        drop(guard);
+        assert!(run_slot_is_free(&s).await);
+        assert!(s.state.lock().unwrap().active_runs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_holding_the_run_slot_frees_it() {
+        let s = Arc::new(one_slot());
+        let inner = Arc::clone(&s);
+        let task = tokio::spawn(async move {
+            let _guard = inner.run_slot("r-panics", PathPriority::Background).await;
+            panic!("the run panicked while it held its slot");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(
+            run_slot_is_free(&s).await,
+            "the unwinding guard released it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_future_frees_the_run_slot() {
+        let s = Arc::new(one_slot());
+        let inner = Arc::clone(&s);
+        let task = tokio::spawn(async move {
+            let _guard = inner.run_slot("r-aborted", PathPriority::Background).await;
+            std::future::pending::<()>().await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run_slot_is_free(&s).await);
+        task.abort();
+        let _ = task.await;
+        assert!(
+            run_slot_is_free(&s).await,
+            "aborting the task dropped the guard"
+        );
+    }
+
+    /// Only the guard calls the bare pair, so the first caller in the app cannot
+    /// forget the release.
+    #[test]
+    fn no_code_outside_this_file_takes_or_releases_a_run_slot_by_hand() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![root];
+        let mut found = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs")
+                    || path.file_name().unwrap() == "concurrency.rs"
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for needle in ["acquire_run_slot(", "release_run_slot("] {
+                    if text.contains(needle) {
+                        found.push(format!("{}: {needle}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:?}");
     }
 }
 
