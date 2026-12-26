@@ -129,28 +129,55 @@ pub fn sentence_around(text: &str, span: &Range<usize>) -> Range<usize> {
     start + lead..end
 }
 
-/// Whether a model's rewording of `sentence` without `said` may be used: it is one
-/// line, not much longer, no longer says it, states nothing the sentence did not,
-/// and keeps every other fact and name of it.
-pub fn accept_rewrite(sentence: &str, rewrite: &str, said: &str) -> bool {
-    let lower = rewrite.to_lowercase();
-    let gone = said.to_lowercase();
+/// Whether a model's rewording of `sentence` without the values of `said` may be
+/// used: it is one line, not much longer, holds no part of a removed value (the day
+/// without its month, the hour of a time, one word of a name), states nothing the
+/// rest of the sentence did not, and keeps every other fact and name of it.
+pub fn accept_rewrite<S: AsRef<str>>(sentence: &str, rewrite: &str, said: &[S]) -> bool {
     if rewrite.trim().is_empty()
         || rewrite.contains('\n')
         || rewrite.chars().count() > sentence.chars().count() + 20
-        || lower.contains(&gone)
-        || !fact_check::check(rewrite, &[sentence]).is_empty()
     {
         return false;
     }
-    let dropped = fact_check::missing(rewrite, &[sentence]);
-    if dropped.iter().any(|d| !gone.contains(&d.to_lowercase())) {
+    // Everything below is judged against the sentence with the values cut out, so a
+    // removed value supports nothing.
+    let without = cut_out(sentence, said);
+    let count = |all: &[String], part: &String| all.iter().filter(|t| *t == part).count();
+    let (now, rest) = (fact_check::tokens(rewrite), fact_check::tokens(&without));
+    let residue = said
+        .iter()
+        .flat_map(|s| fact_check::parts(s.as_ref()))
+        .any(|p| count(&now, &p) > count(&rest, &p));
+    if residue
+        || !fact_check::check(rewrite, &[&without]).is_empty()
+        || !fact_check::missing(rewrite, &[&without]).is_empty()
+    {
         return false;
     }
-    fact_check::check(sentence, &[])
+    let lower = rewrite.to_lowercase();
+    fact_check::check(&without, &[])
         .iter()
-        .filter(|f| f.kind == FactKind::Name && !gone.contains(&f.said.to_lowercase()))
+        .filter(|f| f.kind == FactKind::Name)
         .all(|f| lower.contains(&f.said.to_lowercase()))
+}
+
+/// `sentence` with every place of every value of `said` replaced by an empty
+/// placeholder, which the check reads as nothing.
+fn cut_out<S: AsRef<str>>(sentence: &str, said: &[S]) -> String {
+    let mut cuts: Vec<(Range<usize>, String)> = Vec::new();
+    for said in said.iter().map(AsRef::as_ref) {
+        let mut found = places(sentence, said);
+        if found.is_empty() {
+            // A name opening the sentence is not one the check reads on its own.
+            found = sentence
+                .match_indices(said)
+                .map(|(i, m)| i..i + m.len())
+                .collect();
+        }
+        cuts.extend(found.into_iter().map(|r| (r, "[]".to_owned())));
+    }
+    replace_spans(sentence, cuts)
 }
 
 /// A sentence a value has to come out of.
