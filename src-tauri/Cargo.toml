@@ -405,6 +405,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+# items.id=608: the DXGI adapter walk (hardware_probe/windows.rs). DXGI is COM,
+# which windows-sys does not wrap, so this is the `windows` crate. 0.62.2 is
+# already in Cargo.lock through wgpu-hal, gpu-allocator, sysinfo and cef, so the
+# lock gains no package. MIT OR Apache-2.0.
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 # items.id=1038: the persona-share folder is written by other programs, so it is
 # read and written through open directory handles (openat, renameat, statat)

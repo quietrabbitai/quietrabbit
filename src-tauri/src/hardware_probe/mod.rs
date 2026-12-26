@@ -77,15 +77,19 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
+// The Windows reader's rules, compiled for tests on every OS (items.id=608).
+#[cfg(any(windows, test))]
+mod dxgi_parse;
 #[cfg(target_os = "linux")]
 mod linux;
-// Only the Linux backend uses these so far; they stay compiled everywhere so
-// the Windows backend can reuse them (items.id=608). Unused, not dead, off
-// Linux (items.id=798).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// The Linux and Windows backends use these; they stay compiled everywhere.
+// Unused, not dead, elsewhere (items.id=798).
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod nvml;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod support_table;
+#[cfg(windows)]
+mod windows;
 
 const CACHE_KEY_PROFILE: &str = "hardware_profile_json";
 const CACHE_KEY_DETECTED_AT: &str = "hardware_profile_detected_at";
@@ -257,9 +261,9 @@ pub struct BackendReading {
     pub gaps: Vec<GpuReadingGap>,
 }
 
-/// Per-OS GPU backend. Linux is implemented (items.id=606); Windows
-/// (items.id=608) and macOS (items.id=609) implement this and replace the
-/// no-op backend below. Backends return only what they can verify, plus a gap
+/// Per-OS GPU backend. Linux (items.id=606) and Windows (items.id=608, DXGI
+/// and NVML) are implemented; macOS (items.id=609) implements this and
+/// replaces the no-op backend below. Backends return only what they can verify, plus a gap
 /// for what they could not read; vendors they miss fall back to a
 /// wgpu-derived Unknown entry.
 pub trait GpuBackend {
@@ -270,9 +274,9 @@ pub trait GpuBackend {
 /// supplies presence-only entries with usable_by_ollama = Unknown, and the
 /// reading is not Complete when an adapter was seen (so it is not cached for
 /// good, and a build with a reader re-detects).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 struct NoopBackend;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl GpuBackend for NoopBackend {
     fn probe(&self, hints: &[AdapterHint]) -> BackendReading {
         noop_reading(hints)
@@ -280,7 +284,7 @@ impl GpuBackend for NoopBackend {
 }
 
 /// NoopBackend's reading, platform-neutral so Linux tests cover it.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 fn noop_reading(hints: &[AdapterHint]) -> BackendReading {
     BackendReading {
         gpus: Vec::new(),
@@ -296,13 +300,17 @@ fn noop_reading(hints: &[AdapterHint]) -> BackendReading {
 fn platform_backend() -> impl GpuBackend {
     linux::LinuxBackend
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn platform_backend() -> impl GpuBackend {
+    windows::WindowsBackend
+}
+#[cfg(not(any(target_os = "linux", windows)))]
 fn platform_backend() -> impl GpuBackend {
     NoopBackend
 }
 
 /// Decimal megabytes, matching ram_mb's unit. None if it overflows u32.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn bytes_to_mb(bytes: u64) -> Option<u32> {
     u32::try_from(bytes / 1_000_000).ok()
 }
