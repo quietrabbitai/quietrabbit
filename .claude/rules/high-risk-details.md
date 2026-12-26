@@ -47,6 +47,13 @@ Kind::may_be_denied, and import_sensitivity (J8).
   openings), so Export to Word's warning gains only those; held() judges a saved fact by label as before.
 - Recovery phrase: 12 to 24 list words with a correct checksum, or a run of 12 or more beside
   "recovery", "seed", "mnemonic" or "phrase". Card security code: card wording only.
+- SPACES (items.id=1087). Inside a number every white space that ends no line counts like a plain space
+  (is_inline_space; the groups of one number may mix them). '\n', VT, FF, NEL, U+2028 and U+2029 are line
+  breaks (UAX 14 breaks a line at each): one per gap between groups; '\r' is the other half of CRLF. A US
+  number wants both separators alike (dash, space or line break). A PIN stays on its line and a tab or
+  '\r' ends it. NOT widened (all outside a number): a passphrase wants a plain space or tab between its
+  words, a naming label of several words ASCII white space, "_" or "-", and "is" or "was" a plain space on
+  both sides.
 - LINEAR TIME: every rule looks a bounded distance. Never walk to the end of the text from a match.
 
 ### Reviews of outgoing text (items.id=1087 part one, decisions.id=1012 addendum of 2026-12-26)

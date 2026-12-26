@@ -407,7 +407,22 @@ fn has_word(hay: &str, needle: &str) -> bool {
     })
 }
 
-/// Whether two words belong to one written number: spaces, a dash, at most one
+/// A character that ends a line: '\n' and the others Unicode breaks a line at (UAX
+/// 14, BK and NL: vertical tab, form feed, NEL, line and paragraph separator).
+/// '\r' is not one: it is the other half of "\r\n".
+fn is_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// White space that ends no line. It counts like a plain space (items.id=1087).
+fn is_inline_space(c: char) -> bool {
+    c.is_whitespace() && !is_line_break(c)
+}
+
+/// Whether two words belong to one written number: white space, a dash, at most one
 /// line break, nothing else.
 fn joins(gap: &str) -> bool {
     // The longest joining gap is six characters of up to three bytes.
@@ -420,8 +435,8 @@ fn joins(gap: &str) -> bool {
     for c in gap.chars() {
         chars += 1;
         match c {
-            ' ' | '\t' | '\u{a0}' | '\u{202f}' | '\r' => {}
-            '\n' => breaks += 1,
+            c if is_line_break(c) => breaks += 1,
+            c if c.is_whitespace() => {}
             '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' => dashes += 1,
             _ => return false,
         }
@@ -781,13 +796,14 @@ fn unmarked(word: &str) -> &str {
 }
 
 /// Where a PIN that starts at `at` ends: one group of digits, more groups of the
-/// same size one space apart, or four or more digits written as words. `direct`
+/// same size one space (of any sort but a tab) apart, or four or more digits written as words. `direct`
 /// (no ':' or "is" before it) takes one group only.
 fn pin_end(text: &str, at: usize, direct: bool) -> Option<usize> {
     let tail = window(text, at, at + VALUE_READ);
-    let line = &tail[..tail.find(['\n', '\r', '\t']).unwrap_or(tail.len())];
-    let mut parts = line.split(' ');
-    let token = parts.next()?;
+    // A tab is the next cell of a table.
+    let cut = |c: char| is_line_break(c) || matches!(c, '\r' | '\t');
+    let line = &tail[..tail.find(cut).unwrap_or(tail.len())];
+    let token = line.split(char::is_whitespace).next()?;
     let is_word = |w: &str| DIGIT_WORDS.iter().any(|d| d.eq_ignore_ascii_case(w));
     let spelled = is_word(unmarked(token));
     let first = unmarked(token);
@@ -799,7 +815,12 @@ fn pin_end(text: &str, at: usize, direct: bool) -> Option<usize> {
     let mut end = at + first.len();
     let mut more = unmarked(token) == token && !direct && (spelled || matches!(size, 1 | 2 | 4));
     while more {
-        let Some(next) = parts.next() else { break };
+        // `more` is set only when the word ends at the white space after it.
+        let mut after = line[end - at..].chars();
+        let Some(space) = after.next() else { break };
+        let Some(next) = after.as_str().split(char::is_whitespace).next() else {
+            break;
+        };
         let word = unmarked(next);
         let same = if spelled {
             is_word(word)
@@ -811,7 +832,7 @@ fn pin_end(text: &str, at: usize, direct: bool) -> Option<usize> {
             break;
         }
         digits += add;
-        end += 1 + word.len();
+        end += space.len_utf8() + word.len();
         more = word == next;
     }
     let single = !spelled && (4..=8).contains(&size) && digits == size;
@@ -830,11 +851,12 @@ enum Secret {
 /// connector a value counts only if it holds a letter and a digit, or four digits.
 fn password_straight_after(text: &str, lower: &str, label_end: usize) -> Option<usize> {
     let tail = window(lower, label_end, label_end + VALUE_READ);
-    let mut rest = tail.trim_start_matches([' ', '\t']);
+    let mut rest = tail.trim_start_matches(is_inline_space);
     rest = rest.strip_prefix("to ").unwrap_or(rest);
     let at = label_end + tail.len() - rest.len();
+    // The value starts at `at` itself: a token on a later line is not it.
     let token = window(text, at, label_end + VALUE_READ)
-        .split_whitespace()
+        .split(char::is_whitespace)
         .next()?
         .trim_end_matches(['.', ',', ';', ')', '"', '\'', '!', '?']);
     let digits = token.bytes().filter(u8::is_ascii_digit).count();
@@ -1052,9 +1074,18 @@ fn us_ssn_at(text: &str, start: usize, end: usize) -> Option<usize> {
     let area = group(start, end, 3)?;
     let (s2, e2) = next_word(t, end)?;
     let (s3, e3) = next_word(t, e2)?;
-    let (first, second) = (&text[end..s2], &text[e2..s3]);
-    // The two separators are the same: a dash, a space or a line break.
-    if first != second || !matches!(first, "-" | " " | "\n") {
+    // The two separators are alike: a dash, a space of any sort or a line break.
+    let separator = |gap: &str| {
+        let mut chars = gap.chars();
+        match (chars.next(), chars.next()) {
+            (Some('-'), None) => Some('-'),
+            (Some(c), None) if is_line_break(c) => Some('\n'),
+            (Some(c), None) if c.is_whitespace() => Some(' '),
+            _ => None,
+        }
+    };
+    let first = separator(&text[end..s2])?;
+    if separator(&text[e2..s3]) != Some(first) {
         return None;
     }
     let middle = group(s2, e2, 2)?;
@@ -1553,11 +1584,7 @@ fn is_secret_text(kind: Kind) -> bool {
 
 /// What may stand inside one written number.
 fn is_spacing(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t' | '\r' | '\n' | '\u{a0}' | '\u{202f}' | '-' | '\u{2010}'
-            ..='\u{2013}' | '.' | '/'
-    )
+    c.is_whitespace() || matches!(c, '-' | '\u{2010}'..='\u{2013}' | '.' | '/')
 }
 
 /// A text with its spacing taken out (numbers) or evened (words), and where each of
