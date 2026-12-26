@@ -278,6 +278,7 @@ function ChatHistoryAction({
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const searching = query.trim() !== ''
+  const [footer, setFooter] = useState<HTMLDivElement | null>(null)
 
   // Handoff 4 task 16 (FE-4): a refetch on chat activity can overtake an
   // earlier one; only the newest list is shown.
@@ -336,6 +337,7 @@ function ChatHistoryAction({
         query={query}
         onQueryChange={setQuery}
         onOpen={onResumeChat}
+        footer={footer}
       />
       {isDamagedFileText(error) && (
         <p className="history-screen__empty">{t('screenErrors.hiddenWhileDamaged')}</p>
@@ -366,6 +368,7 @@ function ChatHistoryAction({
           ))}
         </ul>
       )}
+      <div ref={setFooter} className="history-screen__chat-foot" />
     </div>
   )
 }

@@ -156,8 +156,34 @@
   color: var(--text);
 }
 
-/* items.id=1088 */
+/* items.id=1098: an open document takes the place of the list. */
+.library-pane__list[hidden] {
+  display: none;
+}
+
+/* Not a scroll box of its own, so the bar holds to the screen that scrolls. */
+.library-pane__view {
+  overflow: visible;
+}
+
+/* items.id=1088, 1098: Close stays in reach in a long document. */
+.library-pane__view-bar {
+  position: sticky;
+  /* Over the 8px padding of .history-screen, or text shows above the bar. */
+  top: -8px;
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 4px;
+  background: var(--surface);
+}
+
 .library-pane__close {
-  float: right;
-  margin: 0 0 4px 8px;
+  align-self: flex-end;
+}
+
+/* items.id=1098: BroughtIntoView.tsx. */
+.library-pane__under-row {
+  scroll-margin-block: 8px;
 }

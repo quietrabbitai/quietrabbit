@@ -49,7 +49,17 @@
   background: var(--surface);
   display: flex;
   flex-direction: column;
-  min-height: 0;
+  /* As tall as what it holds: the screen around it scrolls. */
+  flex-shrink: 0;
+}
+
+.history-screen__chat-foot {
+  display: flex;
+  flex-direction: column;
+}
+
+.history-screen__chat-foot:not(:empty) {
+  margin-top: 8px;
 }
 
 .history-screen__notice,
