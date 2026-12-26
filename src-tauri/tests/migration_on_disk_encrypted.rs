@@ -149,8 +149,8 @@ async fn test_migration_pipeline_wrong_key_cannot_read_migrated_file() {
 // moved out of shared.db. Same framework-level assertions as above, run for
 // each prefix: apply on a real encrypted file, reopen under the key and find
 // the version bookkeeping durable, re-run as a no-op, and refuse a wrong key.
-// "MAX(version) == applied" needs contiguous versions from 1, which both
-// prefixes have.
+// The recorded version is at least the number applied: a manifest may have a
+// gap.
 async fn migrate_prefix_on_encrypted_file(prefix: &str) {
     common::init_sqlcipher(); // items.id=802
     let temp_file = NamedTempFile::new().unwrap();
@@ -183,7 +183,7 @@ async fn migrate_prefix_on_encrypted_file(prefix: &str) {
             .fetch_one(&mut conn)
             .await
             .expect("schema_version must be readable after reopening");
-        assert_eq!(version.0 as u32, applied, "{prefix}: persisted version");
+        assert!(version.0 as u32 >= applied, "{prefix}: persisted version");
         let second = run_migrations(&mut conn, prefix, Some(KEY_HEX))
             .await
             .expect("re-running migrations must succeed");

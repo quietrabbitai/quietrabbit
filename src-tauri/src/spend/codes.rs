@@ -106,6 +106,8 @@ pub enum Code {
     // -- a call was stopped or parked before any network traffic --------------
     BlockConsentRequired,
     BlockReconsentRequired,
+    /// items.id=731: a model in use costs more than what was agreed.
+    BlockPriceIncreased,
     BlockPriceUnknown,
     BlockCapRequired,
     BlockLimitReached,
@@ -231,6 +233,7 @@ impl Code {
         Code::WarnModelDeprecated,
         Code::BlockConsentRequired,
         Code::BlockReconsentRequired,
+        Code::BlockPriceIncreased,
         Code::BlockPriceUnknown,
         Code::BlockCapRequired,
         Code::BlockLimitReached,
@@ -290,6 +293,7 @@ impl Code {
             Code::WarnModelDeprecated => "warning.model_deprecated",
             Code::BlockConsentRequired => "spend_block.consent_required",
             Code::BlockReconsentRequired => "spend_block.reconsent_required",
+            Code::BlockPriceIncreased => "spend_block.price_increased",
             Code::BlockPriceUnknown => "spend_block.price_unknown",
             Code::BlockCapRequired => "spend_block.cap_required",
             Code::BlockLimitReached => "spend_block.limit_reached",
@@ -383,6 +387,7 @@ mod tests {
             "warning.model_deprecated",
             "spend_block.consent_required",
             "spend_block.reconsent_required",
+            "spend_block.price_increased",
             "spend_block.price_unknown",
             "spend_block.cap_required",
             "spend_block.limit_reached",
@@ -434,10 +439,10 @@ mod tests {
     /// this length check keeps the two in step.
     #[test]
     fn all_lists_every_variant() {
-        // 17 warnings + 11 blocks + 6 API Chat stops + 2 resolver stops + 1 plan
+        // 17 warnings + 12 blocks + 6 API Chat stops + 2 resolver stops + 1 plan
         // stop + 5 step review codes + 1 promotion stop + 1 cost basis + 3 price
         // states + 3 limit states + 4 consent states.
-        assert_eq!(Code::ALL.len(), 54);
+        assert_eq!(Code::ALL.len(), 55);
     }
 
     #[test]

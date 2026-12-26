@@ -187,6 +187,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_010.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 11,
+        sql: include_str!("../../schema/keys_011.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -4696,8 +4701,9 @@ mod tests {
         // items.id=1061: keys_008.sql added an eighth (user-added library models
         // and model speed). items.id=637: keys_009.sql added a ninth (confirmed
         // recovery phrases). items.id=1038: keys_010.sql added a tenth (sharing
-        // identity, checked codes, share keys).
-        assert_eq!(result.expect("migration must apply cleanly"), 10);
+        // identity, checked codes, share keys). items.id=731: keys_011.sql an
+        // eleventh (consent per model).
+        assert_eq!(result.expect("migration must apply cleanly"), 11);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -5124,9 +5130,19 @@ mod tests {
     #[tokio::test]
     async fn keys_006_applies_on_top_of_a_keys_005_database() {
         let mut conn = make_test_conn().await;
-        let latest = run_migrations(&mut conn, "keys", None).await.unwrap();
+        let _ = run_migrations(&mut conn, "keys", None).await.unwrap();
 
         // Back to the shape of version 5: everything above it undone.
+        exec_all(
+            &mut conn,
+            &[
+                "ALTER TABLE provider_consent DROP COLUMN consented_document",
+                "ALTER TABLE provider_consent DROP COLUMN model_id",
+                "DROP TABLE model_baseline",
+                "DROP TABLE model_followed",
+            ],
+        )
+        .await;
         for table in [
             "user_local_models",
             "model_speed",
@@ -5157,9 +5173,14 @@ mod tests {
         .await
         .unwrap();
 
+        // Counted from the manifest, so a gap in the numbers does not matter.
+        let above_five = get_migration_steps("keys")
+            .iter()
+            .filter(|step| step.version > 5)
+            .count();
         assert_eq!(
             run_migrations(&mut conn, "keys", None).await.unwrap(),
-            latest - 5
+            above_five as u32
         );
         for table in [
             "persona_registry",

@@ -242,6 +242,10 @@ pub struct ConsentRow {
     pub consented_at: String,
     pub revoked_at: Option<String>,
     pub no_cap_confirmed: bool,
+    /// What was agreed (spend::consent_terms). None on a row written before
+    /// keys version 11.
+    pub consented_document: Option<String>,
+    pub model_id: Option<String>,
 }
 
 fn row_to_consent(r: &sqlx::sqlite::SqliteRow) -> Result<ConsentRow, sqlx::Error> {
@@ -252,6 +256,8 @@ fn row_to_consent(r: &sqlx::sqlite::SqliteRow) -> Result<ConsentRow, sqlx::Error
         consented_at: r.try_get("consented_at")?,
         revoked_at: r.try_get("revoked_at")?,
         no_cap_confirmed: r.try_get::<i64, _>("no_cap_confirmed")? != 0,
+        consented_document: r.try_get("consented_document")?,
+        model_id: r.try_get("model_id")?,
     })
 }
 
@@ -268,7 +274,8 @@ pub async fn consent_standing_conn(
     provider_id: &str,
 ) -> Result<ConsentStanding, SpendStoreError> {
     let row = sqlx::query(
-        "SELECT id, provider_id, attributes_hash, consented_at, revoked_at, no_cap_confirmed
+        "SELECT id, provider_id, attributes_hash, consented_at, revoked_at, no_cap_confirmed,
+                consented_document, model_id
          FROM provider_consent
          WHERE provider_id = ? AND revoked_at IS NULL
          ORDER BY consented_at DESC, rowid DESC LIMIT 1",
@@ -288,32 +295,166 @@ pub async fn consent_standing_conn(
     })
 }
 
+/// Append one consent. The hash is taken here, of the text that is stored, so
+/// the two can never disagree.
 pub async fn insert_consent_conn(
     conn: &mut SqliteConnection,
     provider_id: &str,
-    attributes_hash: &str,
+    model_id: &str,
+    document: &str,
     no_cap_confirmed: bool,
     now: DateTime<Utc>,
 ) -> Result<String, SpendStoreError> {
-    if provider_id.trim().is_empty() || attributes_hash.trim().is_empty() {
+    if provider_id.trim().is_empty() || model_id.trim().is_empty() || document.trim().is_empty() {
         return Err(validation(
-            "consent needs a provider and an attributes hash",
+            "consent needs a provider, a model and what was shown",
         ));
     }
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO provider_consent
-            (id, provider_id, attributes_hash, consented_at, revoked_at, no_cap_confirmed)
-         VALUES (?, ?, ?, ?, NULL, ?)",
+            (id, provider_id, attributes_hash, consented_at, revoked_at, no_cap_confirmed,
+             consented_document, model_id)
+         VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
     )
     .bind(&id)
     .bind(provider_id)
-    .bind(attributes_hash)
+    .bind(crate::spend::consent_terms::hash_text(document))
     .bind(ledger_timestamp(now))
     .bind(i64::from(no_cap_confirmed))
+    .bind(document)
+    .bind(model_id)
     .execute(&mut *conn)
     .await?;
     Ok(id)
+}
+
+/// One consent row's stored agreement (spend::consent_terms judges it).
+#[derive(Debug, Clone)]
+pub struct Agreement {
+    pub attributes_hash: String,
+    pub document: Option<String>,
+}
+
+/// Every live (not revoked) consent of the provider, newest first: each one's
+/// hash and stored document.
+pub async fn live_agreements_conn(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+) -> Result<Vec<Agreement>, SpendStoreError> {
+    let rows = sqlx::query(
+        "SELECT attributes_hash, consented_document FROM provider_consent
+         WHERE provider_id = ? AND revoked_at IS NULL
+         ORDER BY consented_at DESC, rowid DESC",
+    )
+    .bind(provider_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(Agreement {
+                attributes_hash: r.try_get("attributes_hash")?,
+                document: r.try_get("consented_document")?,
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Model baselines and the followed model (items.id=731)
+// ---------------------------------------------------------------------------
+
+pub async fn get_baseline_conn(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Option<String>, SpendStoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT document FROM model_baseline WHERE provider_id = ? AND model_id = ?",
+    )
+    .bind(provider_id)
+    .bind(model_id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// Record what a model looked like when the user EXPLICITLY agreed to it. This
+/// is the only write that may move a baseline.
+pub async fn set_baseline_conn(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+    model_id: &str,
+    document: &str,
+    now: DateTime<Utc>,
+) -> Result<(), SpendStoreError> {
+    sqlx::query(
+        "INSERT INTO model_baseline (provider_id, model_id, document, recorded_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (provider_id, model_id) DO UPDATE SET
+            document = excluded.document, recorded_at = excluded.recorded_at",
+    )
+    .bind(provider_id)
+    .bind(model_id)
+    .bind(document)
+    .bind(ledger_timestamp(now))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Record a model's first covered use or choice. An existing baseline is left
+/// as it is, so no use can move what a later change is compared with.
+pub async fn add_baseline_conn(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+    model_id: &str,
+    document: &str,
+    now: DateTime<Utc>,
+) -> Result<(), SpendStoreError> {
+    sqlx::query(
+        "INSERT INTO model_baseline (provider_id, model_id, document, recorded_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (provider_id, model_id) DO NOTHING",
+    )
+    .bind(provider_id)
+    .bind(model_id)
+    .bind(document)
+    .bind(ledger_timestamp(now))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The model a user with no selection stays on at this provider.
+pub async fn get_followed_model_conn(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+) -> Result<Option<String>, SpendStoreError> {
+    Ok(
+        sqlx::query_scalar("SELECT model_id FROM model_followed WHERE provider_id = ?")
+            .bind(provider_id)
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
+}
+
+pub async fn set_followed_model_conn(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+    model_id: &str,
+    now: DateTime<Utc>,
+) -> Result<(), SpendStoreError> {
+    sqlx::query(
+        "INSERT INTO model_followed (provider_id, model_id, set_at) VALUES (?, ?, ?)
+         ON CONFLICT (provider_id) DO UPDATE SET
+            model_id = excluded.model_id, set_at = excluded.set_at",
+    )
+    .bind(provider_id)
+    .bind(model_id)
+    .bind(ledger_timestamp(now))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Revoke: stamps `revoked_at` on every not-yet-revoked row of the provider.
@@ -332,6 +473,12 @@ pub async fn revoke_consent_conn(
     .bind(provider_id)
     .execute(&mut *conn)
     .await?;
+    // A revoked provider starts again: no old baseline may cover a model after
+    // the next consent.
+    sqlx::query("DELETE FROM model_baseline WHERE provider_id = ?")
+        .bind(provider_id)
+        .execute(&mut *conn)
+        .await?;
     Ok(r.rows_affected())
 }
 
@@ -1398,13 +1545,14 @@ mod tests {
                 .unwrap();
             assert!(none.current.is_none() && !none.any_row);
 
-            insert_consent_conn(&mut conn, "fixture-host-a", "hash-1", false, t0)
+            insert_consent_conn(&mut conn, "fixture-host-a", "m", "doc-1", false, t0)
                 .await
                 .unwrap();
             insert_consent_conn(
                 &mut conn,
                 "fixture-host-a",
-                "hash-2",
+                "m",
+                "doc-2",
                 true,
                 t0 + Duration::seconds(5),
             )
@@ -1414,11 +1562,14 @@ mod tests {
                 .await
                 .unwrap();
             let cur = s.current.unwrap();
-            assert_eq!(cur.attributes_hash, "hash-2");
+            assert_eq!(
+                cur.attributes_hash,
+                crate::spend::consent_terms::hash_text("doc-2")
+            );
             assert!(cur.no_cap_confirmed);
 
             // Another provider is unaffected by a revoke.
-            insert_consent_conn(&mut conn, "fixture-host-b", "hash-b", false, t0)
+            insert_consent_conn(&mut conn, "fixture-host-b", "m", "doc-b", false, t0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1444,7 +1595,8 @@ mod tests {
             insert_consent_conn(
                 &mut conn,
                 "fixture-host-a",
-                "hash-3",
+                "m",
+                "doc-3",
                 false,
                 t0 + Duration::seconds(20),
             )
@@ -1453,7 +1605,10 @@ mod tests {
             let again = consent_standing_conn(&mut conn, "fixture-host-a")
                 .await
                 .unwrap();
-            assert_eq!(again.current.unwrap().attributes_hash, "hash-3");
+            assert_eq!(
+                again.current.unwrap().attributes_hash,
+                crate::spend::consent_terms::hash_text("doc-3")
+            );
         })
         .await;
     }
@@ -1941,6 +2096,68 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some());
+        })
+        .await;
+    }
+
+    /// items.id=731: a baseline moves only by an explicit consent, a use never
+    /// moves it, and revoking forgets it.
+    #[tokio::test]
+    async fn baselines_followed_model_and_agreements() {
+        with_conn(|mut conn| async move {
+            let now = utc(2026, 12, 25, 9, 0);
+            let c = &mut conn;
+            add_baseline_conn(c, "p", "m", r#"{"a":1}"#, now)
+                .await
+                .unwrap();
+            add_baseline_conn(c, "p", "m", r#"{"a":2}"#, now)
+                .await
+                .unwrap();
+            assert_eq!(
+                get_baseline_conn(c, "p", "m").await.unwrap().as_deref(),
+                Some(r#"{"a":1}"#)
+            );
+            set_baseline_conn(c, "p", "m", r#"{"a":3}"#, now)
+                .await
+                .unwrap();
+            set_baseline_conn(c, "q", "m", r#"{"a":4}"#, now)
+                .await
+                .unwrap();
+            assert_eq!(
+                get_baseline_conn(c, "p", "m").await.unwrap().as_deref(),
+                Some(r#"{"a":3}"#)
+            );
+            assert_eq!(get_followed_model_conn(c, "p").await.unwrap(), None);
+            set_followed_model_conn(c, "p", "m", now).await.unwrap();
+            set_followed_model_conn(c, "p", "n", now).await.unwrap();
+            assert_eq!(
+                get_followed_model_conn(c, "p").await.unwrap().as_deref(),
+                Some("n")
+            );
+
+            // An old row, as version 10 and below wrote it.
+            sqlx::query(
+                "INSERT INTO provider_consent (id, provider_id, attributes_hash, consented_at) \
+                 VALUES ('old', 'p', 'h-old', '2026-01-01T00:00:00Z')",
+            )
+            .execute(&mut *c)
+            .await
+            .unwrap();
+            let agreements = live_agreements_conn(c, "p").await.unwrap();
+            assert_eq!(agreements.len(), 1);
+            assert_eq!(agreements[0].attributes_hash, "h-old");
+            assert_eq!(agreements[0].document, None);
+            let row = consent_standing_conn(c, "p")
+                .await
+                .unwrap()
+                .current
+                .unwrap();
+            assert_eq!((row.consented_document, row.model_id), (None, None));
+
+            revoke_consent_conn(c, "p", now).await.unwrap();
+            assert!(live_agreements_conn(c, "p").await.unwrap().is_empty());
+            assert_eq!(get_baseline_conn(c, "p", "m").await.unwrap(), None);
+            assert!(get_baseline_conn(c, "q", "m").await.unwrap().is_some());
         })
         .await;
     }
