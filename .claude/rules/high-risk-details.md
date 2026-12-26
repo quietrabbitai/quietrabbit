@@ -26,7 +26,8 @@ paths:
 Export to Word calls check_document and reads kinds() (items.id=1051, library-export.md); saved facts call
 held() (below); gate3 and the web search check call locate() (below); imports have none yet. PURE (no I/O,
 no model, no log); Findings holds counts only, never a value or a position. locate() gives positions from
-the same scan (never stored or logged; a test holds its counts equal to check_document's). Callers: check_fact(label, value), check_document(text),
+the same scan (never stored or logged; a test holds its counts equal to check_document's). Entry points:
+check_fact(label, value), check_document(text), locate(text),
 Findings::treatment(route) (one exhaustive match over route and class, so no class can be forgotten),
 Kind::may_be_denied, and import_sensitivity (J8).
 - Number shapes (card: Luhn, brand prefix and that brand's length; IBAN: country length and mod 97; US
@@ -54,6 +55,9 @@ Kind::may_be_denied, and import_sensitivity (J8).
   as before. Off the Privacy Filter path (dev build, no handle) a hit blocks (Check 2c).
 - Web search: every hit is removed from the cleaned text; a cleaned text that would still hold one is not
   offered. "As written" still sends it, and disclosure_log.search_query then keeps it (web-search.md).
+- TIME (release-level, 2026-12-26): scan 3 ms at 128 KiB, 20 ms at 1 MB (letters). A review of 128 KiB
+  without the filter: 2 ms with no hit, 60 ms with 20, 0.6 s with 200 (database lookups per span). Over
+  128 KiB the Privacy Filter path still refuses.
 - outgoing_review_tests.rs pins every gate3 caller and every Privacy Filter call. A new one goes there.
 - NOT CHECKED: API Chat history replayed from earlier turns, and replies; a turn's own review is the only one.
 
