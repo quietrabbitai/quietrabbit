@@ -580,4 +580,23 @@ mod tests {
         assert_eq!(read("writing-assistant", "quick"), "quick");
         assert_eq!(read("another-focus", "low"), "low");
     }
+
+    #[tokio::test]
+    async fn a_stored_light_mode_is_read_as_careful() {
+        let mut conn = mem_outputs_conn().await;
+        sqlx::query(
+            "INSERT INTO session_variables
+               (context_key, focus_id, name, value, version, written_by_run, created_at, updated_at)
+             VALUES (?, 'writing-assistant', 'launch_mode', 'low', 1, ?, 'now', 'now')",
+        )
+        .bind(CHAT)
+        .bind(WRITTEN_BY)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let got = read_answers(&mut conn, CHAT, "writing-assistant")
+            .await
+            .unwrap();
+        assert_eq!(got["launch_mode"], "medium");
+    }
 }
