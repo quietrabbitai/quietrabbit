@@ -137,6 +137,14 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
     await performLogin(displayName, submitted)
   }
 
+  // items.id=1088: an error from before the other screen is not about what comes next.
+  const backToLogin = () => {
+    setFailure(null)
+    setError(null)
+    setSwitched(null)
+    setMode('login')
+  }
+
   if (mode === 'checking') {
     return <p>{t('auth.checkingSession')}</p>
   }
@@ -183,7 +191,7 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
     return (
       <RestoreAccessForm
         initialDisplayName={displayName}
-        onBack={() => setMode('login')}
+        onBack={backToLogin}
       />
     )
   }
@@ -192,9 +200,9 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
     return (
       <InterruptedChangeScreen
         displayName={displayName}
-        onSignInWithNewPassword={() => setMode('login')}
+        onSignInWithNewPassword={backToLogin}
         onUseRecoveryPhrase={() => setMode('restore')}
-        onBack={() => setMode('login')}
+        onBack={backToLogin}
       />
     )
   }
