@@ -10,6 +10,7 @@
 set -euo pipefail
 
 WORKFLOWS=(.github/workflows/tauri-ci.yml .github/workflows/linux-release.yml
+  .github/workflows/security-advisories.yml
   .github/workflows/platform-ci.yml)
 
 check() {

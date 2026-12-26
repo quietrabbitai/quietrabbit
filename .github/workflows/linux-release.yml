@@ -210,6 +210,7 @@ jobs:
             python3 scripts/cef/check_package.py --self-test --work-dir "$WORK/selftest-cef"
             python3 scripts/cef/fetch_cef.py --self-test --work-dir "$WORK/selftest-fetch-cef"
             python3 scripts/cef/check_chromium_currency.py --self-test
+            .github/scripts/ci-advisories.sh self-test
             python3 scripts/cef/record_pin.py --self-test --work-dir "$WORK/selftest-record-pin"
             python3 scripts/ggml/check_package.py --self-test --work-dir "$WORK/selftest-ggml"
             python3 scripts/release/path_remap.py --self-test
@@ -239,6 +240,18 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-29
         with:
           toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
+
+      # items.id=1092: the scheduled advisory check (security-advisories.yml),
+      # again before the long build, because GitHub pauses a schedule after 60
+      # days without repository activity. The pinned, checksummed cargo-deny,
+      # a database fetched by this run, yanked crates denied. Needs github.com
+      # (the release download and RustSec's advisory-db); it fails closed.
+      - name: Check our components for known security problems
+        if: matrix.leg != 'tests'
+        run: |
+          .github/scripts/ci-advisories.sh install "$WORK/cargo-deny"
+          .github/scripts/ci-advisories.sh check "$WORK/cargo-deny/cargo-deny" 2>&1 \
+            | tee "$REPORTS/check-advisories.txt"
 
       - name: Install Node 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -316,6 +329,9 @@ jobs:
       # built like the app, not the shipped file.
       # The variable is for this step alone: with it set, the backend directory
       # test fails if its debug-only gate is ever lost.
+      # items.id=1092: --locked on every cargo command here and in the app build
+      # below, so a Cargo.lock that no longer matches Cargo.toml stops the job
+      # instead of being re-resolved; the step after the bundle checks the file.
       - name: Release tests
         if: matrix.leg == 'tests'
         working-directory: src-tauri
@@ -323,13 +339,13 @@ jobs:
           PRIVACY_FILTER_BACKEND_DIR_DEV: /nonexistent/release-test
         run: |
           LD_LIBRARY_PATH="$PRIVACY_FILTER_LIB_DIR/ggml/src" \
-            cargo test --release --lib -- release_ 2>&1 | tee "$REPORTS/release-tests.txt"
+            cargo test --release --locked --lib -- release_ 2>&1 | tee "$REPORTS/release-tests.txt"
           # A filter that matches nothing also passes.
           grep -qE '^test result: ok\. [1-9][0-9]* passed' "$REPORTS/release-tests.txt"
           # One run and one report each, so that each must pass some tests.
           for target in sqlcipher_linkage migration_on_disk_encrypted; do
             LD_LIBRARY_PATH="$PRIVACY_FILTER_LIB_DIR/ggml/src" \
-              cargo test --release --test "$target" 2>&1 | tee "$REPORTS/release-$target.txt"
+              cargo test --release --locked --test "$target" 2>&1 | tee "$REPORTS/release-$target.txt"
             grep -qE '^test result: ok\. [1-9][0-9]* passed' "$REPORTS/release-$target.txt"
           done
           df -h /
@@ -337,7 +353,7 @@ jobs:
       - name: Build the app
         if: matrix.leg != 'tests'
         run: |
-          cargo tauri build --no-bundle
+          cargo tauri build --no-bundle -- --locked
           df -h /
 
       # Before the bundler runs: it rewrites three bytes of linuxdeploy, and
@@ -368,6 +384,14 @@ jobs:
           unshare --net cargo tauri bundle --verbose --bundles "$BUNDLES" \
             2>&1 | tee "$REPORTS/bundle.txt"
           df -h /
+
+      # items.id=1092: nothing above may have rewritten Cargo.lock. `cargo tauri
+      # build` passes the arguments after `--` to `cargo build`. `cargo tauri
+      # bundle` takes none: it runs only `cargo metadata --no-deps`, which does
+      # not resolve dependencies (tauri-cli 2.11.2 source), offline. Every leg.
+      - name: Check that Cargo.lock is unchanged
+        if: ${{ !cancelled() }}
+        run: git diff --exit-code -- src-tauri/Cargo.lock
 
       # Tauri's .rpm owns only the resource root, so removing it would leave the
       # folders below. Rebuilt under the same name BEFORE the checks, which then
