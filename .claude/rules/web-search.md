@@ -26,9 +26,10 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
   writes nothing). It is aborted by a new message (send_message, send_api_chat_message, submit_focus_run,
   resume_run), a left or archived chat, every lock (idle_timeout::lock_session) and writer_gate::begin_drain.
   An epoch counter stops a late detection from starting or publishing. A new lock or clear path must call it.
-- CHECK (check.rs). Privacy Filter spans plus every current entity_facts value. Fails closed in debug
+- CHECK (check.rs). Privacy Filter spans, every current entity_facts value and the high-risk patterns
+  (high-risk-details.md). Fails closed in debug
   builds too: no filter, a failure or unreadable values give a one-line notice and nothing to send. Only
-  the filter's types and saved values are caught (a health topic with no name is not), and a saved
+  the filter's types, saved values and the patterns are caught (a health topic with no name is not), and a saved
   value under 4 characters is not matched (carry_scan::MIN_VALUE_CHARS).
 - CEILING. focus_settings(persona, quiet-rabbit-chat).max_permitted_tier. local_only or unreadable: one line, no
   search; checked again at open. The .focus max_routing_tier is not read here (it would forbid all).

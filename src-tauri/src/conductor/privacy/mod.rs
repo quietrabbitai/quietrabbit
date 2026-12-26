@@ -12,6 +12,8 @@ pub mod gate3;
 pub mod high_risk;
 pub mod logger;
 pub mod output_scan;
+#[cfg(test)]
+mod outgoing_review_tests;
 pub mod privacy_filter;
 pub mod types;
 
