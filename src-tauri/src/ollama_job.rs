@@ -135,7 +135,7 @@ fn start_suspended_in(cmd: &mut Command, job: HANDLE) -> io::Result<Child> {
 
 /// Resumes the threads of a process created suspended. `std` gives no handle to
 /// the main thread, so it is found in a snapshot of all threads.
-fn resume(pid: u32) -> io::Result<()> {
+pub(crate) fn resume(pid: u32) -> io::Result<()> {
     // SAFETY: no pointer arguments.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if raw == INVALID_HANDLE_VALUE {

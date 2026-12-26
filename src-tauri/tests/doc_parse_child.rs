@@ -9,10 +9,16 @@
 //   - small /bin/sh scripts standing in for the child, to pin the kill, wait,
 //     cap, environment, descriptor and limit behaviour that a parser cannot
 //     show on demand.
-// Linux only, like the limits (Windows and macOS are items.id=838).
-#![cfg(target_os = "linux")]
+// Linux, macOS and Windows (items.id=838). The real-child tests run on all
+// three: on Windows the memory limit is the child's Job Object and a kill is an
+// exit status, on macOS it is the child's capped allocator. The script tests
+// need /bin/sh (unix); those that read /proc or `ulimit -v` are Linux only.
+// Windows and macOS are compile-checked only until the items.id=700 runners
+// run this file.
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use std::io::Write as _;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -35,6 +41,7 @@ fn app_command(kind: DocumentKind) -> ParseCommand {
     ParseCommand::executable(PathBuf::from(APP), kind)
 }
 
+#[cfg(unix)]
 fn sh(script: &str) -> ParseCommand {
     ParseCommand {
         program: PathBuf::from("/bin/sh"),
@@ -42,6 +49,7 @@ fn sh(script: &str) -> ParseCommand {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sh_with_arg(script: &str, arg: &std::path::Path) -> ParseCommand {
     let mut c = sh(script);
     c.args.push(arg.into());
@@ -222,6 +230,7 @@ fn xml_bomb_docx() -> Vec<u8> {
 // ---- helpers ---------------------------------------------------------------
 
 /// True once `pid` is gone or only a zombie awaiting its parent.
+#[cfg(target_os = "linux")]
 fn process_gone(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -232,6 +241,7 @@ fn process_gone(pid: i32) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn wait_gone(pid: i32) -> bool {
     for _ in 0..100 {
         if process_gone(pid) {
@@ -242,6 +252,7 @@ async fn wait_gone(pid: i32) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
 async fn read_pid(path: &std::path::Path) -> Option<i32> {
     for _ in 0..100 {
         if let Ok(s) = std::fs::read_to_string(path) {
@@ -261,10 +272,17 @@ async fn hostile(kind: DocumentKind, bytes: Vec<u8>) {
     let took = started.elapsed();
     assert!(took < WALL, "took {took:?}, the wall clock is {WALL:?}");
     match result {
-        // Killed by a signal: the memory cap's abort. A clean refusal (Exit)
-        // would also leave no text, but would not show the cap works, so the
-        // valid-file round trips above are what keep these fixtures honest.
+        // Killed by a signal: the memory cap's abort (RLIMIT_AS on Linux, the
+        // capped allocator on macOS). A clean refusal (Exit) would also leave
+        // no text, but would not show the cap works, so the valid-file round
+        // trips above are what keep these fixtures honest.
+        #[cfg(unix)]
         Err(ParseFailure::Signal(_)) => {}
+        // Windows: the job's memory limit fails the allocation and the abort
+        // ends the process with an NTSTATUS code (negative as i32), never one
+        // of the child's own codes (items.id=838).
+        #[cfg(windows)]
+        Err(ParseFailure::Exit(code)) if code < 0 => {}
         other => panic!("expected the memory cap to kill the child, got {other:?}"),
     }
 }
@@ -331,6 +349,7 @@ async fn an_xml_bomb_docx_is_stopped_by_the_memory_cap() {
 
 // ---- the parent's own behaviour, with a script for a child -----------------
 
+#[cfg(unix)]
 #[tokio::test]
 async fn text_from_the_child_is_returned() {
     let got = extract_in_child(
@@ -342,6 +361,29 @@ async fn text_from_the_child_is_returned() {
     assert_eq!(got, Ok("hello".to_owned()));
 }
 
+/// items.id=838: the parent always appends the memory cap pair, after the
+/// command's own arguments, on every OS. The macOS child arms its allocator
+/// from it and refuses without it; this pins the half the parent owns.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_parent_always_passes_the_memory_cap_last() {
+    let limits = limits(WALL, 1000);
+    // With `sh -c script`, the first argument after the script is $0.
+    let got = extract_in_child(
+        &sh("cat >/dev/null; printf '%s %s %s' \"$0\" \"$1\" \"$#\""),
+        b"x",
+        limits,
+    )
+    .await;
+    let want = format!(
+        "{} {} 1",
+        quietrabbit_lib::doc_parse::MEMORY_CAP_ARG,
+        limits.memory_bytes
+    );
+    assert_eq!(got, Ok(want));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn the_child_receives_exactly_the_bytes_on_stdin() {
     let got = extract_in_child(&sh("cat"), b"round trip", limits(WALL, 1000)).await;
@@ -358,6 +400,7 @@ async fn a_spawn_failure_is_a_spawn_failure_not_a_signal() {
     assert!(matches!(got, Err(ParseFailure::Spawn(_))), "{got:?}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_nonzero_exit_is_a_failure() {
     let got = extract_in_child(
@@ -369,6 +412,7 @@ async fn a_nonzero_exit_is_a_failure() {
     assert_eq!(got, Err(ParseFailure::Exit(3)));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn non_utf8_output_is_a_failure() {
     let got = extract_in_child(
@@ -380,6 +424,7 @@ async fn non_utf8_output_is_a_failure() {
     assert_eq!(got, Err(ParseFailure::NotUtf8));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn output_over_the_cap_is_oversize_and_the_child_is_killed() {
     let dir = tempfile::tempdir().unwrap();
@@ -394,6 +439,7 @@ async fn output_over_the_cap_is_oversize_and_the_child_is_killed() {
     assert!(wait_gone(pid).await, "the oversize child is still running");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_hung_child_is_killed_at_the_wall_clock() {
     let dir = tempfile::tempdir().unwrap();
@@ -411,6 +457,7 @@ async fn a_hung_child_is_killed_at_the_wall_clock() {
     assert!(wait_gone(pid).await, "the hung child is still running");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_whole_process_group_dies_not_just_the_child() {
     let dir = tempfile::tempdir().unwrap();
@@ -425,6 +472,7 @@ async fn the_whole_process_group_dies_not_just_the_child() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dropping_the_future_kills_and_reaps_the_child() {
     let dir = tempfile::tempdir().unwrap();
@@ -442,6 +490,7 @@ async fn dropping_the_future_kills_and_reaps_the_child() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_child_gets_the_limits_and_no_environment() {
     // SAFETY-adjacent: a name no other test or code reads.
@@ -459,6 +508,7 @@ async fn the_child_gets_the_limits_and_no_environment() {
     assert_eq!(lines, ["3145728", "0", "7", "clean", "/"], "got {got:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn descriptors_above_stderr_do_not_reach_the_child() {
     let file = std::fs::File::open("/etc/hostname").unwrap();
@@ -476,4 +526,71 @@ async fn descriptors_above_stderr_do_not_reach_the_child() {
     // SAFETY: closes the descriptor created above.
     unsafe { libc::close(leaked) };
     assert_eq!(got, Ok("clean\n".to_owned()));
+}
+
+// ---- items.id=838: the limits on Windows and macOS --------------------------
+
+/// macOS: the CPU limit and the core limit are set by the parent, the memory
+/// cap is the child's (it does not show in `ulimit -v`), and no environment
+/// variable reaches the child.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_mac_child_gets_the_cpu_and_core_limits_and_no_environment() {
+    std::env::set_var("QR_TEST_DOC_PARSE_SECRET", "hunter2");
+    let l = ParseLimits {
+        cpu_secs: 7,
+        ..limits(WALL, 1000)
+    };
+    let script = "cat >/dev/null; ulimit -c; ulimit -t; \
+                  if [ -n \"${QR_TEST_DOC_PARSE_SECRET+x}\" ]; then echo leaked; else echo clean; fi; pwd";
+    let got = extract_in_child(&sh(script), b"x", l).await.unwrap();
+    let lines: Vec<&str> = got.lines().collect();
+    assert_eq!(lines, ["0", "7", "clean", "/"], "got {got:?}");
+}
+
+/// macOS: a parse-mode start without the cap refuses to read the document.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_mac_child_refuses_to_parse_without_a_cap() {
+    let status = std::process::Command::new(APP)
+        .args([quietrabbit_lib::doc_parse::PARSE_ARG, "pdf"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("spawn");
+    assert_eq!(status.code(), Some(quietrabbit_lib::doc_parse::EXIT_USAGE));
+}
+
+/// Windows: a hung child is ended at the wall clock by the job.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_hung_windows_child_is_killed_at_the_wall_clock() {
+    let command = ParseCommand {
+        program: PathBuf::from("cmd.exe"),
+        args: vec!["/c".into(), "ping -n 60 127.0.0.1 >NUL".into()],
+    };
+    let started = Instant::now();
+    let got = extract_in_child(&command, b"x", limits(Duration::from_secs(1), 1000)).await;
+    let took = started.elapsed();
+    assert_eq!(got, Err(ParseFailure::Timeout));
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+}
+
+/// Windows: the child is in a job with one process allowed, so a child that
+/// tries to start another fails (cmd.exe cannot run ping).
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_child_cannot_start_another_process() {
+    let command = ParseCommand {
+        program: PathBuf::from("cmd.exe"),
+        args: vec![
+            "/c".into(),
+            "ping -n 1 127.0.0.1 >NUL && echo ran || echo refused".into(),
+        ],
+    };
+    let got = extract_in_child(&command, b"x", limits(WALL, 1000)).await;
+    assert!(
+        !matches!(&got, Ok(text) if text.contains("ran")),
+        "the inner process ran: {got:?}"
+    );
 }
