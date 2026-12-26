@@ -62,7 +62,9 @@ async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; dat
 /// were removed as dead (zero live callers), so the split no longer has
 /// anything to gate; back to one function.
 pub fn specta_builder() -> Builder<tauri::Wry> {
-    command_builder().typed_error_impl(TYPED_ERROR)
+    command_builder()
+        .typed_error_impl(TYPED_ERROR)
+        .constant("SUPPORT_ADDRESS", crate::support::SUPPORT_ADDRESS)
 }
 
 fn command_builder() -> Builder<tauri::Wry> {

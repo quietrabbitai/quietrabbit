@@ -13,7 +13,7 @@
       "submitting": "Creating your account…",
       "failed": "Couldn't create your account: {{message}}",
       "noAccount": "There is no account on this computer yet. Create one.",
-      "listLost": "Quiet Rabbit found accounts on this computer but can't read its list of them. Don't delete anything, and ask for help.",
+      "listLost": "Quiet Rabbit found accounts on this computer but can't read its list of them. Don't delete anything. For help, write to {{contact}}.",
       "checkFailed": "Quiet Rabbit couldn't check whether an account exists: {{message}}",
       "tryAgain": "Try again",
       "errors": {

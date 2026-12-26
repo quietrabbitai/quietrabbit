@@ -1313,6 +1313,9 @@ export const commands = {
 	dismissWebSearch: (personaId: string, contextKey: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_web_search", { personaId, contextKey })),
 };
 
+/* Constants */
+export const SUPPORT_ADDRESS = "hello@quietrabbit.ai" as const;
+
 /* Types */
 export type ActiveBoardResponse = {
 	topics: TopicInfo[],
