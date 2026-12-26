@@ -3,9 +3,9 @@
 // items.id=957 units 2 and 3 (decisions.id=967, 434, 944): the IPC surface of the
 // "What QR shared" view. Read only, except clear_consent_history.
 //
-//   get_shared_log_summary(persona_id, window, utc_offset_minutes, focus_id,
+//   get_shared_log_summary(persona_id, window, focus_id,
 //                          provider_id)        one row per (day, Focus) group
-//   get_shared_log_group_items(persona_id, day, focus_id, utc_offset_minutes,
+//   get_shared_log_group_items(persona_id, day, focus_id,
 //                          provider_id)        the items of ONE group, opened
 //   clear_consent_history(persona_id, confirm) the user-initiated purge of consent
 //                          records only (unit 3): the one WRITE here
@@ -40,7 +40,7 @@ use crate::persistence::consent_history_purge as deletion;
 use crate::persistence::output_store::{API_SEND_REVIEW_FOCUS_ID, API_SEND_REVIEW_RUN_ID_PREFIX};
 use crate::persistence::provider_store::ProviderMode;
 use crate::persistence::shared_log_read::{
-    self as read, ConsentRowView, ProviderInfo, SharedLogRaw,
+    self as read, ConsentRowView, DayRule, ProviderInfo, SharedLogRaw,
 };
 
 /// The Focus whose display name is "Quick chat" (CloudChatAccessPane's hardcoded id).
@@ -678,9 +678,14 @@ pub(crate) fn build_items(
 // Session bodies
 // ---------------------------------------------------------------------------
 
-fn local_today(offset_minutes: i32) -> NaiveDate {
-    let m = offset_minutes.clamp(-14 * 60, 14 * 60);
-    (chrono::Utc::now() + Duration::minutes(i64::from(m))).date_naive()
+fn local_today(days: DayRule) -> NaiveDate {
+    match days {
+        DayRule::Local => chrono::Local::now().date_naive(),
+        DayRule::Fixed(minutes) => {
+            let m = minutes.clamp(-14 * 60, 14 * 60);
+            (chrono::Utc::now() + Duration::minutes(i64::from(m))).date_naive()
+        }
+    }
 }
 
 fn parse_day(day: &str) -> Result<NaiveDate, String> {
@@ -717,12 +722,13 @@ pub(crate) async fn summary_for_session(
     key_hex: &str,
     persona_id: &str,
     window: SharedLogWindow,
-    utc_offset_minutes: i32,
+    days: impl Into<DayRule>,
     focus_id: Option<&str>,
     provider_id: Option<&str>,
 ) -> Result<SharedLogSummary, String> {
     crate::commands::collection_consent::require_persona(pool, user_id, persona_id).await?;
-    let raw = read::load_raw(user_id, persona_id, key_hex, None, utc_offset_minutes)
+    let days = days.into();
+    let raw = read::load_raw(user_id, persona_id, key_hex, None, days)
         .await
         .map_err(|e| e.to_string())?;
     let (focuses, providers) = ids_of_raw(&raw);
@@ -738,7 +744,7 @@ pub(crate) async fn summary_for_session(
         &raw,
         &lk,
         window,
-        local_today(utc_offset_minutes),
+        local_today(days),
         &Filters {
             focus_id,
             provider_id,
@@ -754,25 +760,20 @@ pub(crate) async fn items_for_session(
     persona_id: &str,
     day: &str,
     focus_id: &str,
-    utc_offset_minutes: i32,
+    days: impl Into<DayRule>,
     provider_id: Option<&str>,
 ) -> Result<Vec<SharedLogItem>, String> {
     crate::commands::collection_consent::require_persona(pool, user_id, persona_id).await?;
     let date = parse_day(day)?;
+    let days = days.into();
     // One day of slack either side of the UTC window covers any local offset.
     let since = format!(
         "{}T00:00:00+00:00",
         (date - Duration::days(1)).format("%Y-%m-%d")
     );
-    let raw = read::load_raw(
-        user_id,
-        persona_id,
-        key_hex,
-        Some(&since),
-        utc_offset_minutes,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let raw = read::load_raw(user_id, persona_id, key_hex, Some(&since), days)
+        .await
+        .map_err(|e| e.to_string())?;
     let run_ids: Vec<String> = raw
         .aggregates
         .iter()
@@ -798,7 +799,7 @@ pub(crate) async fn items_for_session(
         crate::persistence::personal_store::open_personal_db(user_id, persona_id, key_hex)
             .await
             .map_err(|e| e.to_string())?;
-    let details = read::disclosure_details(&mut personal, &run_ids, utc_offset_minutes)
+    let details = read::disclosure_details(&mut personal, &run_ids, days)
         .await
         .map_err(|e| e.to_string())?;
     drop(personal);
@@ -835,7 +836,6 @@ pub(crate) async fn items_for_session(
 pub async fn get_shared_log_summary(
     persona_id: String,
     window: SharedLogWindow,
-    utc_offset_minutes: i32,
     focus_id: Option<String>,
     provider_id: Option<String>,
     key_registry: State<'_, KeyRegistry>,
@@ -852,7 +852,7 @@ pub async fn get_shared_log_summary(
         &key_hex,
         &persona_id,
         window,
-        utc_offset_minutes,
+        DayRule::Local,
         focus_id.as_deref(),
         provider_id.as_deref(),
     )
@@ -865,7 +865,6 @@ pub async fn get_shared_log_group_items(
     persona_id: String,
     day: String,
     focus_id: String,
-    utc_offset_minutes: i32,
     provider_id: Option<String>,
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
@@ -882,7 +881,7 @@ pub async fn get_shared_log_group_items(
         &persona_id,
         &day,
         &focus_id,
-        utc_offset_minutes,
+        DayRule::Local,
         provider_id.as_deref(),
     )
     .await
