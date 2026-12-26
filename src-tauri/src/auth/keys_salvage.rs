@@ -38,9 +38,9 @@ enum Carry {
     Set(&'static [(&'static str, &'static str)]),
 }
 
-/// In an order that keeps foreign keys satisfied.
 const CONFIRMATION_TABLE: &str = "recovery_confirmations";
 
+/// In an order that keeps foreign keys satisfied.
 const TABLES: &[(&str, Carry)] = &[
     ("integration_keys", Carry::All),
     ("provider_consent", Carry::Nothing),
