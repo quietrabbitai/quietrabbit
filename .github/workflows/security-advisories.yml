@@ -1,0 +1,57 @@
+# Security advisories in our Rust components (items.id=1092).
+#
+# cargo deny's advisory check, against a RustSec database fetched by this run,
+# every day and by hand. Pull requests run cargo deny too (tauri-ci.yml, lint),
+# but only when someone pushes: an advisory published against a crate we
+# already lock would wait for the next push. This run reports it within a day,
+# to the people who watch the repository's Actions.
+#
+# .github/scripts/ci-advisories.sh does the work: it installs the pinned,
+# checksummed cargo-deny, deletes any cached database, denies yanked crates
+# (pull requests only warn) and fails when the fetch fails. Its header says why.
+#
+# A separate workflow, as cef-currency.yml is: it is scheduled, and it builds
+# nothing. Scheduled workflows run only from the default branch and GitHub
+# pauses them after 60 days without repository activity, so the release
+# workflow runs the same check before it builds: a paused schedule cannot let
+# a release ship past a known advisory. Run it by hand with workflow_dispatch.
+name: Security advisories
+
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Must equal rust-toolchain.toml (ci-toolchain-drift.sh checks it). The
+  # advisory check reads the dependency graph through `cargo metadata`.
+  CI_RUST_TOOLCHAIN: "1.97.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust (CI_RUST_TOOLCHAIN, see rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-29
+        with:
+          toolchain: ${{ env.CI_RUST_TOOLCHAIN }}
+
+      - name: Self-test of the advisory check
+        run: .github/scripts/ci-advisories.sh self-test
+
+      - name: Install the pinned cargo-deny (size and SHA-256 checked)
+        run: .github/scripts/ci-advisories.sh install "$RUNNER_TEMP/cargo-deny"
+
+      - name: Fail on a known advisory or a yanked crate, against a fresh database
+        run: .github/scripts/ci-advisories.sh check "$RUNNER_TEMP/cargo-deny/cargo-deny"

@@ -208,11 +208,11 @@ closed under items.id=586: a
 `double_must_use` lint against `#[async_trait]`-generated methods, new
 or tightened on a newer stable, failed CI on pre-existing code the same
 day a local `cargo clippy -- -D warnings` run passed clean). The version is
-in four places: rust-toolchain.toml, tauri-ci.yml, linux-release.yml and
-platform-ci.yml.
-.github/scripts/ci-toolchain-drift.sh compares all four in `lint` (items.id=645;
-its self-test runs in `package-scripts`), and the release guards compare the last
-two on a tag. Bump them together, deliberately, and re-run the full local gate
+in five places: rust-toolchain.toml, tauri-ci.yml, linux-release.yml,
+security-advisories.yml and platform-ci.yml.
+.github/scripts/ci-toolchain-drift.sh compares all five in `lint` (items.id=645;
+its self-test runs in `package-scripts`), and the release guards compare
+linux-release.yml with rust-toolchain.toml on a tag. Bump them together, deliberately, and re-run the full local gate
 above (including clippy -D warnings) before pushing a bump.
 
 CI supply chain (items.id=645):
@@ -222,7 +222,7 @@ CI supply chain (items.id=645):
 - .github/dependabot.yml proposes action updates monthly, minor and patch in one
   PR. A bump in linux-release.yml is proven only by a release tag.
   dtolnay/rust-toolchain is ignored (an untagged master commit): move it by hand,
-  in both workflows. Cargo and npm are not listed.
+  in every workflow that uses it. Cargo and npm are not listed.
 - tauri-ci.yml, linux-release.yml and privacy-model-release.yml set a read-only
   token at the top; only the model release's publish job asks for more.
 - deny.toml denies any registry but crates.io and any git source; `allow-git` is
@@ -231,6 +231,22 @@ CI supply chain (items.id=645):
   `npm ci`. --include=prod is required: frontend/.npmrc's include=dev overrides
   --omit=dev. A new advisory can turn the job red with nothing changed. Dev
   dependencies are not audited.
+
+Known security problems in the Rust components (items.id=1092):
+- security-advisories.yml runs daily and by hand (not a required check), and both
+  release package legs run the same .github/scripts/ci-advisories.sh before the
+  build. It installs cargo-deny 0.22.2 (size and SHA-256; bump it together with
+  cargo-deny-action in tauri-ci.yml, which runs that version), deletes the cached
+  advisory database, and fails on an advisory, a yanked crate or a failed fetch.
+- A yanked crate only WARNS on pull requests (deny.toml keeps the default) and
+  FAILS the daily run and a release (`--deny yanked`). The fix is
+  `cargo update -p <crate>`.
+- deny.toml sets `unmaintained = "all"`: a new notice on any crate in the graph,
+  indirect ones included, turns `lint` red until it is reviewed.
+- `check` deletes $CARGO_HOME/advisory-dbs (default ~/.cargo): run it locally with
+  CARGO_HOME set to a scratch folder. `ci-advisories.sh self-test` needs no network.
+- The release's cargo test and app build take --locked
+  (`cargo tauri build -- --locked`), and each leg then fails if Cargo.lock changed.
 
 Dev-only paths must be flagged in a comment where added and tracked for
 removal before release: find_focus_file's compile-time CARGO_MANIFEST_DIR path

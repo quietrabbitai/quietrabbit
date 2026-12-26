@@ -67,6 +67,14 @@ feature-depth = 1
 #db-path = "$CARGO_HOME/advisory-dbs"
 # The url(s) of the advisory databases to use
 #db-urls = ["https://github.com/rustsec/advisory-db"]
+# items.id=1092: which crates an "unmaintained" advisory is reported for.
+# cargo-deny 0.22's default is "workspace": only crates the app depends on
+# directly. With it, 12 of the ignores below matched nothing (cargo deny warned
+# "advisory was not encountered" for each, checked 2026-12-26), and a new
+# notice against any crate we reach through another would pass unseen. "all"
+# is what the list was reviewed for: every crate in the graph. Today every
+# notice it reports is one of the ignores below, so nothing new fails.
+unmaintained = "all"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 #
@@ -111,22 +119,36 @@ ignore = [
     # as unmaintained (RUSTSEC advisory-db issue #2414). None have CVEs;
     # all are pulled transitively via urlpattern -> tauri-utils, which is
     # tauri's own crate, not something quietrabbit depends on directly.
-    { id = "RUSTSEC-2025-0075", reason = "unmaintained: unic-char-range, pulled by urlpattern -> tauri-utils 2.9.3. No CVE; open-i18n/rust-unic project-wide unmaintained notice. No upgrade path until tauri-utils drops urlpattern or urlpattern moves off unic-*." },
+    # Rechecked 2026-12-26 (items.id=1092, crates.io): the lock has tauri-utils
+    # 2.9.3, which requires urlpattern ^0.3 (0.3.0 uses unic-ucd-ident).
+    # urlpattern 0.6.0 uses icu_properties instead of unic-*, and tauri-utils
+    # 2.10.0 and later require urlpattern ^0.6, so a tauri upgrade that brings
+    # tauri-utils 2.10 or later removes all five. `cargo update -p tauri` alone
+    # stops at 2.11.6; a plain `cargo update` (dry run) moves tauri to 2.12.7 and
+    # tauri-utils to 2.10.4 and removes them. That is a tauri upgrade, not a
+    # change to this file.
+    { id = "RUSTSEC-2025-0075", reason = "unmaintained: unic-char-range, pulled by urlpattern 0.3.0 -> tauri-utils 2.9.3. No CVE; open-i18n/rust-unic project-wide unmaintained notice. urlpattern 0.6 has left unic-* and tauri-utils 2.10+ requires it (crates.io, 2026-12-26), so the path is a tauri upgrade (tauri 2.12 in the lock), not a change to this list." },
     { id = "RUSTSEC-2025-0080", reason = "unmaintained: unic-common, same urlpattern -> tauri-utils chain as RUSTSEC-2025-0075 above." },
     { id = "RUSTSEC-2025-0081", reason = "unmaintained: unic-char-property, same urlpattern -> tauri-utils chain as RUSTSEC-2025-0075 above." },
     { id = "RUSTSEC-2025-0098", reason = "unmaintained: unic-ucd-version, same urlpattern -> tauri-utils chain as RUSTSEC-2025-0075 above." },
     { id = "RUSTSEC-2025-0100", reason = "unmaintained: unic-ucd-ident, same urlpattern -> tauri-utils chain as RUSTSEC-2025-0075 above." },
 
     # --- specta (tauri-specta's IPC type-generation layer) ---
-    { id = "RUSTSEC-2024-0436", reason = "unmaintained: paste, pulled by specta 2.0.0-rc.25 (tauri-specta's own dependency, used for IPC TypeScript type export). No CVE, build-time proc-macro only, no upgrade path until specta moves off paste." },
+    # Rechecked 2026-12-26 (items.id=1092, crates.io): specta 2.0.0-rc.25 (the
+    # lock) depends on paste; rc.29, the newest, does not. Moving off it means a
+    # specta and tauri-specta bump together, not a cargo update (the
+    # requirement is the exact pre-release).
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained: paste, pulled by specta 2.0.0-rc.25 (tauri-specta's own dependency, used for IPC TypeScript type export). No CVE, build-time proc-macro only, specta 2.0.0-rc.29 no longer depends on paste (crates.io, 2026-12-26): the path is a specta and tauri-specta bump, not a cargo update." },
 
     # --- pdf-extract (items.id=386 PDF/.docx upload-time text extraction) ---
     # RUSTSEC-2026-0192: ttf-parser is unmaintained (no CVE), reached via
-    # pdf-extract 0.12.0 -> lopdf 0.42.0 -> ttf-parser 0.25.1. All three are
-    # the newest published versions of their crate (`cargo update --dry-run`
-    # on each locks 0 packages) -- pdf-extract 0.12.0 itself pins
-    # lopdf = "^0.42", which excludes lopdf's current 0.45.0. Notably, lopdf
-    # 0.45.0 has already dropped ttf-parser in favor of an optional
+    # pdf-extract 0.12.0 -> lopdf 0.42.0 -> ttf-parser 0.25.1. Rechecked
+    # 2026-12-26 (items.id=1092, crates.io): pdf-extract 0.12.0 is NOT the
+    # newest; 0.12.1 (2026-09-16) is, and `cargo update -p pdf-extract` would
+    # lock it. It changes nothing here: 0.12.1 still requires lopdf "^0.42",
+    # 0.42.0 is the only 0.42 release, and ttf-parser 0.25.1 is ttf-parser's
+    # newest. The pin excludes lopdf 0.45.0 and later (0.48.0 is the newest).
+    # Notably, lopdf 0.45.0 has already dropped ttf-parser in favor of an optional
     # skrifa-based font_embedding feature -- skrifa being the exact crate
     # this advisory recommends -- so this will most likely resolve on its
     # own the day pdf-extract cuts a release that bumps its own lopdf pin;
@@ -147,7 +169,7 @@ ignore = [
     # just this comment): drop this entry once pdf-extract ships a release
     # whose own lopdf pin reaches 0.45+, OR immediately if RUSTSEC files an
     # actual vulnerability (not merely "unmaintained") against ttf-parser.
-    { id = "RUSTSEC-2026-0192", reason = "unmaintained: ttf-parser, reached via pdf-extract 0.12.0 -> lopdf 0.42.0 (items.id=386). All three are newest-published; pdf-extract's own lopdf=\"^0.42\" pin excludes lopdf 0.45.0, which has already moved off ttf-parser onto skrifa (this advisory's own recommended alternative) -- no cargo-update path exists today. UNLIKE every other entry above, this crate is NOT confirmed unreachable and is NOT build-time-only: ttf-parser executes on every user-uploaded PDF via ingest.rs's extract_document_text(). This is a forward-looking risk acceptance (advisory is 'unmaintained', not a disclosed CVE), not a proven-safe case. Revisit (tracked on items.id=502) if pdf-extract ships a lopdf-0.45+-compatible release, or if RUSTSEC files an actual vulnerability against ttf-parser." },
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained: ttf-parser, reached via pdf-extract 0.12.0 -> lopdf 0.42.0 (items.id=386). pdf-extract 0.12.1 is the newest (not 0.12.0, rechecked 2026-12-26) and keeps the same lopdf=\"^0.42\" pin, which excludes lopdf 0.45.0 and later, which has already moved off ttf-parser onto skrifa (this advisory's own recommended alternative) -- no cargo-update path exists today. UNLIKE every other entry above, this crate is NOT confirmed unreachable and is NOT build-time-only: ttf-parser executes on every user-uploaded PDF via ingest.rs's extract_document_text(). This is a forward-looking risk acceptance (advisory is 'unmaintained', not a disclosed CVE), not a proven-safe case. Revisit (tracked on items.id=502) if pdf-extract ships a lopdf-0.45+-compatible release, or if RUSTSEC files an actual vulnerability against ttf-parser." },
 
     # --- tauri-plugin-single-instance 2.4.5 -> zbus 5 (items.id=667, decisions.id=863) ---
     # All three are the same notice (RUSTSEC-2026-0370/0371/0372): zvariant,
@@ -164,13 +186,25 @@ ignore = [
     # and is not an option here. Runtime-reachable but only on the D-Bus
     # session-bus path (Linux, release builds, the single-instance handoff).
     #
+    # Rechecked 2026-12-26 (items.id=1092, crates.io): every plugin release up
+    # to the newest, 2.5.5, and 3.0.0-alpha.3 still requires zbus "^5.9", so
+    # moving to tauri 2.12 and plugin 2.5.x alone would NOT remove these three.
+    # Only a plugin release on zbus 6 does, and none exists yet.
+    #
     # Revisit trigger (Chat-PM records it on items.id=503's scope): drop all three
-    # entries when tauri moves to 2.12 or later and the plugin can move to its
-    # zbus 6 release, or immediately if RUSTSEC files an actual vulnerability
+    # entries when a plugin release on zbus 6 exists and QR can take it (2.5.x
+    # needs tauri 2.12), or immediately if RUSTSEC files an actual vulnerability
     # (not merely "unmaintained") against any of these crates.
-    { id = "RUSTSEC-2026-0370", reason = "unmaintained: zvariant 5.15.1, merged into zbus 6; reached only via tauri-plugin-single-instance 2.4.5 -> zbus 5.19.0 (items.id=667). The plugin pins zbus 5 and its 2.5.x line needs tauri 2.12, so there is no cargo-update path. Informational, no CVE. Revisit (items.id=503): drop when tauri >= 2.12 and the plugin can move to zbus 6." },
+    { id = "RUSTSEC-2026-0370", reason = "unmaintained: zvariant 5.15.1, merged into zbus 6; reached only via tauri-plugin-single-instance 2.4.5 -> zbus 5.19.0 (items.id=667). The plugin pins zbus 5, and so do all its releases up to 2.5.5 (which need tauri 2.12) and 3.0.0-alpha.3 (crates.io, 2026-12-26), so there is no upgrade path yet. Informational, no CVE. Revisit (items.id=503): drop when a plugin release on zbus 6 exists and QR can take it." },
     { id = "RUSTSEC-2026-0371", reason = "unmaintained: zbus_names 4.3.5, merged into zbus 6; same tauri-plugin-single-instance 2.4.5 -> zbus 5.19.0 chain as RUSTSEC-2026-0370 above. Informational, no CVE." },
     { id = "RUSTSEC-2026-0372", reason = "unmaintained: zvariant_derive 5.15.1, derive macros now provided by zbus 6; same tauri-plugin-single-instance 2.4.5 -> zbus 5.19.0 -> zvariant chain as RUSTSEC-2026-0370 above. Informational, no CVE." },
+
+    # --- chrono 0.4.45 (a direct dependency, items.id=928) ---
+    # RUSTSEC-2026-0543: chrono is unmaintained. The advisory lists no patched
+    # version, so chrono 0.4.46 (2026-12-10, newer than the lock's 0.4.45) does
+    # not resolve it either. This entry used to stand, by mistake, between the
+    # libsqlite3-sys comment below and its entry (items.id=1092 moved it here).
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained: chrono 0.4.45, a DIRECT dependency (about 97 uses in 60 files under src-tauri/src); no CVE and no safe upgrade: the advisory lists no patched version, so the newer 0.4.46 (2026-12-10) does not resolve it either (crates.io and RustSec, rechecked 2026-12-26). Recommended alternatives are jiff or time; migrating is out of scope here and is tracked on items.id=928, which is also where this entry is revisited. Parsing exposure: chrono only parses fixed, strict formats (DateTime::parse_from_rfc3339 and NaiveDate::parse_from_str with %Y-%m-%d) of timestamps QR wrote into its own databases, a price document's as_of date (spend/price.rs) and the dates of a provider catalog body (provider_catalog/apply.rs parse_date, which rejects any string that is not 10 bytes first); no call parses a user-typed or network-supplied free-form date outside those, and there is no from_rfc2822, no custom strftime pattern and no parse of chat or document text. Unlike the ttf-parser entry above this is not a parser of uploaded files. Accepted as a forward-looking maintenance risk, not a proven-safe case." },
 
     # --- libsqlite3-sys 0.30.1 (sqlx 0.8.6) ---
     # RUSTSEC-2026-0459: SQLite before 3.54.0 can return uninitialized
@@ -191,9 +225,10 @@ ignore = [
     #   file written where QR opens it.
     #
     # Revisit trigger: drop this entry when sqlx moves to 0.9 (sqlx 0.8.6 pins
-    # libsqlite3-sys 0.30.x). Remove the development-build text when the
+    # libsqlite3-sys 0.30.x; the advisory is patched in libsqlite3-sys 0.39.0
+    # and later). sqlx 0.9.1 is out (2026-11-18, crates.io, rechecked
+    # 2026-12-26); moving to it is a Cargo.toml change for its own item. Remove the development-build text when the
     # development machine's package reaches SQLCipher 4.20.0 or later.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained: chrono 0.4.45, a DIRECT dependency (about 97 uses in 60 files under src-tauri/src); no CVE and no safe upgrade (0.4.45 is the newest release). Recommended alternatives are jiff or time; migrating is out of scope here and is tracked on items.id=928, which is also where this entry is revisited. Parsing exposure: chrono only parses fixed, strict formats (DateTime::parse_from_rfc3339 and NaiveDate::parse_from_str with %Y-%m-%d) of timestamps QR wrote into its own databases, a price document's as_of date (spend/price.rs) and the dates of a provider catalog body (provider_catalog/apply.rs parse_date, which rejects any string that is not 10 bytes first); no call parses a user-typed or network-supplied free-form date outside those, and there is no from_rfc2822, no custom strftime pattern and no parse of chat or document text. Unlike the ttf-parser entry above this is not a parser of uploaded files. Accepted as a forward-looking maintenance risk, not a proven-safe case." },
     { id = "RUSTSEC-2026-0459", reason = "SQLite before 3.54.0 can return uninitialized page-cache memory for a database opened with a sibling -wal of a different page size. The advisory matches the libsqlite3-sys crate version, not the library the app links. CI and Linux releases link the pinned SQLCipher 4.21.0 (SQLite 3.54.1), which has the fix. A development build links the system's library and stays exposed while that is older than SQLite 3.54.0 (Garuda: 4.18.0, SQLite 3.53.4). Drop this entry when sqlx moves to 0.9. Remove the development-build sentence when Garuda's package reaches 4.20.0 or later." },
 
     # --- age 0.12.1 (items.id=966, decisions.id=972) ---
