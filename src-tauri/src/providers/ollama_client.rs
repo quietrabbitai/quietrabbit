@@ -16,14 +16,15 @@
 //! reading the prompt) and [`STALL_WAIT`] between lines after it. A slow
 //! machine that keeps producing tokens is never cut off.
 //!
-//! Every inference call sends `"think": false` (items.id=1100): a model that
+//! Every generate and chat call sends `"think": false` (items.id=1100): a model that
 //! thinks before it answers can otherwise spend its whole `num_predict` on
 //! hidden thinking and return an empty reply. On the bundled Ollama (0.40.19,
 //! server/routes.go) the field is refused only when true for a model without
 //! thinking; false is accepted for every model and turns thinking off where the
 //! model allows it, so it is sent always, with no `/api/show` lookup. Ollama
 //! puts any thinking text in its own `thinking` field, which nothing here
-//! reads: only `response` and `message.content` become reply text.
+//! reads: only `response` and `message.content` become reply text. `embed`
+//! writes no text and sends no such field.
 //!
 //! `generate_streamed` (items.id=1080) is the same call with each piece also
 //! handed to a `StreamSink` as it arrives, and a token that stops it. The
