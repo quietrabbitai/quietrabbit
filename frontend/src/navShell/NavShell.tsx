@@ -175,7 +175,8 @@ export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
       )}
       {navState.activePersonaId && (
         <DamagedPersonaFiles
-          key={navState.activePersonaId}
+          // Its own key: two siblings with the same one leave elements behind.
+          key={`damaged-${navState.activePersonaId}`}
           personaId={navState.activePersonaId}
         />
       )}
@@ -232,7 +233,7 @@ export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
           Persona switch); it hides the native Cloud Chat pane itself while it shows. */}
       {navState.activePersonaId && (
         <StepReviewHost
-          key={navState.activePersonaId}
+          key={`review-${navState.activePersonaId}`}
           personaId={navState.activePersonaId}
         />
       )}
