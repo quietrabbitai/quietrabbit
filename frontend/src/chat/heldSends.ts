@@ -26,8 +26,10 @@ const startsWithBlock = (draft: string, text: string): boolean =>
 const above = (text: string, below: string): string => (below === '' ? text : `${text}\n${below}`)
 
 function place(c: Composer, text: string, away: boolean): Composer {
-  // Still in the box (it was never cleared): nothing to add.
-  if (c.draft.trim() === text || c.draft.startsWith(`${text}\n`)) return c
+  // Still in the box (it was never cleared): nothing to add, but it is marked so
+  // that it stays with its Persona.
+  const draft = c.draft.trim() === text ? text : c.draft
+  if (startsWithBlock(draft, text)) return { ...c, draft, placed: { persona: c.persona, text, away } }
   const earlier = c.placed && startsWithBlock(c.draft, c.placed.text) ? c.placed.text : null
   return {
     ...c,

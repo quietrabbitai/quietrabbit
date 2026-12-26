@@ -22,6 +22,13 @@ assert.equal(refused(typed(composer('A'), 'hello\nmore'), 'A', 'hello', false).d
 // A longer message that merely starts with the same letters is something else.
 assert.equal(refused(typed(composer('A'), 'hello there'), 'A', 'hello', false).draft, 'hello\nhello there')
 
+// Never cleared (typed on before the send took it): it still stays with its Persona.
+for (const box of ['hello', 'hello ', 'hello\nmore']) {
+  const kept = shownAs(refused(typed(composer('A'), box), 'A', 'hello', false), 'B')
+  assert.equal(kept.draft, box === 'hello\nmore' ? 'more' : '', JSON.stringify(box))
+  assert.equal(shownAs(kept, 'A').draft, box === 'hello\nmore' ? 'hello\nmore' : 'hello')
+}
+
 // Left for another chat of the same Persona: back at once, and said.
 c = refused(sent('hello'), 'A', 'hello', true)
 assert.equal(c.draft, 'hello')
