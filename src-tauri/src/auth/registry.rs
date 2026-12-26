@@ -50,6 +50,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::auth::export_password_slot::{ExportCheckGuard, ExportPasswordSlot, HeldExportPassword};
 use crate::auth::kdf;
+use crate::providers::pin_set;
 
 /// Hex-encode a resident master key for use as a store's `key_hex: &str`
 /// parameter (e.g. the SQLCipher PRAGMA key value). Shared implementation --
@@ -197,6 +198,10 @@ impl KeyRegistry {
         let new_user = new_value.user_id.clone();
         // A new sign-in, of any account, holds no earlier export password.
         self.export_password.discard();
+        // Nor any added-model pins: the sign-in reads them again (items.id=1061).
+        if let Some(user_id) = &previous_user {
+            pin_set::drop_user(user_id);
+        }
         *guard = Some(new_value);
         // A same-account replace (a rotation swapping in the new key) is not a
         // key leaving: the account is still the one signed in.
@@ -206,6 +211,16 @@ impl KeyRegistry {
                 reason: KeyLeaveReason::UserChanged,
             });
         }
+    }
+
+    /// Empty the process's holder of added-model pins and open it for
+    /// `user_id` (items.id=1061, providers::pin_set). None unless that
+    /// account's key is in the slot. Under the slot lock, so no clear or
+    /// replace can fall between the check and the ticket.
+    pub(crate) async fn open_user_pins(&self, user_id: &str) -> Option<pin_set::Ticket> {
+        let guard = self.slot.lock().await;
+        guard.as_ref().filter(|k| k.user_id == user_id)?;
+        Some(pin_set::open_for(user_id))
     }
 
     /// Register `observer` to run whenever an account's key leaves the slot
@@ -270,6 +285,7 @@ impl KeyRegistry {
         let outgoing_user = guard.as_ref().map(|k| k.user_id.clone());
         if let Some(user_id) = &outgoing_user {
             crate::auth::epoch_guard::clear_resident_for(user_id);
+            pin_set::drop_user(user_id);
         }
         *guard = None;
         *self.pending_recovery.lock().await = None;

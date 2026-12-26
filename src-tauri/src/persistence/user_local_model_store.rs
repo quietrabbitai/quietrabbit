@@ -19,6 +19,9 @@
 // remove and speed all find it under any spelling, and what is returned is the
 // spelling first stored.
 //
+// The pins are read into providers::pin_set at sign-in. A new caller that
+// writes or removes a row must read them into it again.
+//
 // EVERY NAME is a LibraryModelName, on the way in and on the way out: a stored
 // name the parser would not write is not returned.
 //
@@ -181,10 +184,7 @@ pub async fn put_after_verified_pull_conn(
     if stored == pin {
         Ok(Put::AlreadyPinned)
     } else {
-        log::warn!(
-            "user_local_model_store: refused a different pin for '{}' (decisions.id=1001)",
-            model.name
-        );
+        log::warn!("user_local_model_store: refused a different pin (decisions.id=1001)");
         Err(UserLocalModelError::PinChanged)
     }
 }

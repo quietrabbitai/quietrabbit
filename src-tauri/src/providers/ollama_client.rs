@@ -78,6 +78,7 @@ use crate::auth::writer_gate;
 use crate::conductor::failure::ConductorError;
 use crate::ollama_sidecar::conn_proof::{refused_connection, ProveSidecarConnection};
 use crate::providers::hosted_stream::{sleep_until_opt, Coalescer, StreamSink};
+use crate::providers::pin_set::{self, Pin};
 use crate::providers::types::{
     ChatMessage, ContextWindowStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest,
     GenerateResponse, ModelfileVersion, ProviderHealth, ProviderStatus, RecommendedAction,
@@ -262,6 +263,11 @@ pub(crate) fn trusted_base_url() -> Option<String> {
 // ---------------------------------------------------------------------------
 // items.id=1035 (M-6): the digest pin
 // ---------------------------------------------------------------------------
+
+/// The `name` of one `/api/tags` entry.
+fn listed_name(entry: &Value) -> Option<&str> {
+    entry.get("name").and_then(Value::as_str)
+}
 
 /// What `/api/tags` says about one pinned model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -997,12 +1003,21 @@ impl OllamaClient {
     /// the model as a whole via `/api/tags`.
     pub async fn get_model_digest(&self, tag: &str) -> Option<String> {
         let base = trusted_base_url()?;
-        self.installed_digest(&base, tag).await.ok().flatten()
+        self.installed_digest(&base, tag, false)
+            .await
+            .ok()
+            .flatten()
     }
 
-    /// `Ok(Some(digest))` when `/api/tags` lists exactly `tag`, `Ok(None)`
-    /// when it does not, `Err(())` when the list could not be read.
-    async fn installed_digest(&self, base: &str, tag: &str) -> Result<Option<String>, ()> {
+    /// `Ok(Some(digest))` when `/api/tags` lists `tag`, `Ok(None)` when it
+    /// does not, `Err(())` when the list could not be read. With `any_case` a
+    /// spelling that differs only in case counts, after an exact one.
+    async fn installed_digest(
+        &self,
+        base: &str,
+        tag: &str,
+        any_case: bool,
+    ) -> Result<Option<String>, ()> {
         let url = format!("{base}/api/tags");
         let resp = self.health_client.get(&url).send().await.map_err(|_| ())?;
         if !resp.status().is_success() {
@@ -1012,7 +1027,12 @@ impl OllamaClient {
         let models = data.get("models").and_then(Value::as_array).ok_or(())?;
         Ok(models
             .iter()
-            .find(|m| m.get("name").and_then(|n| n.as_str()) == Some(tag))
+            .find(|m| listed_name(m) == Some(tag))
+            .or_else(|| {
+                models.iter().find(|m| {
+                    any_case && listed_name(m).is_some_and(|n| n.eq_ignore_ascii_case(tag))
+                })
+            })
             .and_then(|m| m.get("digest"))
             .and_then(|d| d.as_str())
             .map(str::to_owned))
@@ -1032,15 +1052,20 @@ impl OllamaClient {
     }
 
     /// items.id=1035 (M-6): whether the installed `tag` has its pinned
-    /// manifest digest, read from the sidecar at `base` now.
+    /// manifest digest, read from the sidecar at `base` now. The pin is the
+    /// app's or the signed-in account's (items.id=1061, providers::pin_set).
     pub async fn check_pinned_digest(&self, base: &str, tag: &str) -> PinCheck {
-        if crate::providers::curated_models::pinned_digest(tag).is_none() {
-            return PinCheck::NotPinned;
+        match pin_set::pin_for(tag) {
+            Some(pin) => self.check_against(base, tag, &pin).await,
+            None => PinCheck::NotPinned,
         }
-        match self.installed_digest(base, tag).await {
+    }
+
+    async fn check_against(&self, base: &str, tag: &str, pin: &Pin) -> PinCheck {
+        match self.installed_digest(base, tag, pin.any_case()).await {
             Err(()) => PinCheck::Unreadable,
             Ok(None) => PinCheck::NotInstalled,
-            Ok(Some(d)) if crate::providers::curated_models::digest_matches_pin(tag, &d) => {
+            Ok(Some(d)) if crate::providers::curated_models::digest_is(pin.digest(), &d) => {
                 PinCheck::Matches
             }
             Ok(Some(d)) => PinCheck::Mismatch(d),
@@ -1058,23 +1083,28 @@ impl OllamaClient {
         let Some(base) = trusted_base_url() else {
             return Err(OllamaModelError::SidecarUntrusted);
         };
-        match self.check_pinned_digest(&base, tag).await {
-            PinCheck::Matches => {
-                Ok(crate::providers::curated_models::pinned_digest(tag).map(str::to_owned))
-            }
-            PinCheck::Mismatch(found) => {
+        // Read once, so what is recorded is what was compared.
+        let pin = pin_set::pin_for(tag);
+        let checked = match &pin {
+            Some(pin) => self.check_against(&base, tag, pin).await,
+            None => PinCheck::NotPinned,
+        };
+        let shown = pin_set::log_name(tag);
+        match checked {
+            PinCheck::Matches => Ok(pin.map(|p| p.digest().to_owned())),
+            PinCheck::Mismatch(_) => {
                 log::warn!(
-                    "ollama_client: pulled '{tag}' has digest {found}, not the pinned one; \
-                     removing it (items.id=1035)"
+                    "ollama_client: pulled '{shown}' does not have its pinned digest; removing \
+                     it (items.id=1035)"
                 );
-                if let Err(e) = self.delete_model(tag).await {
-                    log::warn!("ollama_client: could not remove '{tag}' after the check: {e}");
+                if self.delete_model(tag).await.is_err() {
+                    log::warn!("ollama_client: could not remove '{shown}' after the check");
                 }
                 Err(OllamaModelError::DigestMismatch)
             }
             other => {
                 log::warn!(
-                    "ollama_client: pulled '{tag}' could not be checked ({other:?}); the install \
+                    "ollama_client: pulled '{shown}' could not be checked ({other:?}); the install \
                      fails and the copy is kept (items.id=1035)"
                 );
                 Err(OllamaModelError::ModelListUnreadable)
@@ -1097,15 +1127,19 @@ impl OllamaClient {
                 plain_language: "The local AI isn't responding. Please try again.".to_owned(),
             }),
             PinCheck::NotPinned => {
-                log::warn!("ollama_client: refusing '{tag}': no digest pin (items.id=1035)");
+                log::warn!(
+                    "ollama_client: refusing '{}': no digest pin (items.id=1035)",
+                    pin_set::log_name(tag)
+                );
                 Err(ConductorError::OllamaInvalidRequest {
                     plain_language: MODEL_NOT_VERIFIED.to_owned(),
                 })
             }
-            PinCheck::Mismatch(found) => {
+            PinCheck::Mismatch(_) => {
                 log::warn!(
-                    "ollama_client: refusing '{tag}': installed digest {found} is not the pinned \
-                     one (items.id=1035)"
+                    "ollama_client: refusing '{}': the installed digest is not the pinned one \
+                     (items.id=1035)",
+                    pin_set::log_name(tag)
                 );
                 Err(ConductorError::OllamaInvalidRequest {
                     plain_language: MODEL_NOT_VERIFIED.to_owned(),
@@ -1251,8 +1285,15 @@ impl OllamaClient {
                 .await;
             match sent {
                 Ok(resp) if resp.status().is_success() => unloaded += 1,
-                Ok(resp) => log::warn!("[ollama] unload of {name}: {}", resp.status()),
-                Err(e) => log::warn!("[ollama] unload of {name} failed: {e}"),
+                Ok(resp) => log::warn!(
+                    "[ollama] unload of {}: {}",
+                    pin_set::log_name(&name),
+                    resp.status()
+                ),
+                Err(e) => log::warn!(
+                    "[ollama] unload of {} failed: {e}",
+                    pin_set::log_name(&name)
+                ),
             }
         }
         unloaded
@@ -1751,6 +1792,7 @@ mod tests {
 
     // -- streamed replies (NET-3) -------------------------------------------
 
+    use crate::auth::registry::{KeyRegistry, UnlockedKey};
     use crate::providers::loopback_test_server::{Canned, LoopbackServer, StreamStep};
 
     fn line(v: serde_json::Value) -> StreamStep {
@@ -1937,6 +1979,137 @@ mod tests {
             server.captured().is_empty(),
             "nothing is asked of the sidecar"
         );
+    }
+
+    // -- items.id=1061: a model the account added ---------------------------
+
+    const ADDED_PIN: &str = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+
+    /// Signs an account in with `names` recorded at [`ADDED_PIN`]; the key
+    /// leaving is the caller's `registry.clear()`.
+    async fn signed_in_with(registry: &KeyRegistry, names: &[&str]) {
+        let user_id = uuid::Uuid::new_v4().to_string();
+        registry
+            .replace(UnlockedKey {
+                user_id: user_id.clone(),
+                data_key: [7; 32],
+                key_epoch: 1,
+                sharing_private_key: [8; 32],
+                unlocked_at: "2026-12-26T00:00:00Z".to_owned(),
+            })
+            .await;
+        let ticket = registry.open_user_pins(&user_id).await.unwrap();
+        pin_set::fill(
+            ticket,
+            names
+                .iter()
+                .map(|n| ((*n).to_owned(), ADDED_PIN.to_owned())),
+        );
+    }
+
+    /// An added model runs only with its recorded digest, also when the list
+    /// shows it under the spelling first pulled.
+    #[tokio::test]
+    async fn an_added_model_runs_only_with_its_recorded_digest() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _check = DigestCheckGuard::on();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let registry = KeyRegistry::default();
+        signed_in_with(&registry, &["mistral:7b-Q4"]).await;
+        let server = LoopbackServer::start(vec![
+            tags_listing("mistral:7b-q4", ADDED_PIN),
+            a_reply(),
+            tags_listing("mistral:7b-Q4", &"0".repeat(64)),
+        ]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let client = OllamaClient::new();
+
+        let run = client.generate(&pinned_request("mistral:7b-Q4")).await;
+        let other = client.generate(&pinned_request("mistral:7b-Q4")).await;
+        registry.clear().await;
+        let locked = client.generate(&pinned_request("mistral:7b-Q4")).await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(run.expect("the recorded digest runs").content, "ok");
+        for refused in [other, locked] {
+            assert!(
+                matches!(refused, Err(ConductorError::OllamaInvalidRequest { .. })),
+                "{refused:?}"
+            );
+        }
+        let paths: Vec<String> = server.captured().into_iter().map(|c| c.path).collect();
+        assert_eq!(paths, ["/api/tags", "/api/generate", "/api/tags"]);
+    }
+
+    /// A user row under a compiled name changes nothing.
+    #[tokio::test]
+    async fn a_compiled_name_with_a_user_row_still_needs_the_compiled_digest() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _check = DigestCheckGuard::on();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let registry = KeyRegistry::default();
+        signed_in_with(&registry, &["llama3.2:3b"]).await;
+        let server = LoopbackServer::start(vec![tags_listing("llama3.2:3b", ADDED_PIN), a_reply()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::new()
+            .generate(&pinned_request("llama3.2:3b"))
+            .await;
+        registry.clear().await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(
+            matches!(got, Err(ConductorError::OllamaInvalidRequest { .. })),
+            "{got:?}"
+        );
+        assert_eq!(server.captured().len(), 1);
+    }
+
+    /// A call made between an unlock and the end of its read is refused, and
+    /// runs once the read has landed.
+    #[tokio::test]
+    async fn a_call_before_the_pins_are_read_is_refused() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _check = DigestCheckGuard::on();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let registry = KeyRegistry::default();
+        signed_in_with(&registry, &[]).await;
+        let user_id = registry.with_key(|k| k.user_id.clone()).await.unwrap();
+        let ticket = registry.open_user_pins(&user_id).await.unwrap();
+        let server = LoopbackServer::start(vec![tags_listing("mistral:7b", ADDED_PIN), a_reply()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let client = OllamaClient::new();
+
+        let early = client.generate(&pinned_request("mistral:7b")).await;
+        assert!(server.captured().is_empty(), "nothing is asked of it");
+        pin_set::fill(ticket, [("mistral:7b".to_owned(), ADDED_PIN.to_owned())]);
+        let late = client.generate(&pinned_request("mistral:7b")).await;
+        registry.clear().await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert!(
+            matches!(early, Err(ConductorError::OllamaInvalidRequest { .. })),
+            "{early:?}"
+        );
+        assert_eq!(late.expect("the read has landed").content, "ok");
+    }
+
+    /// The check after a pull records the added model's own pin.
+    #[tokio::test]
+    async fn a_pulled_added_model_is_checked_against_its_recorded_pin() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _check = DigestCheckGuard::on();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let registry = KeyRegistry::default();
+        signed_in_with(&registry, &["mistral:7b"]).await;
+        let server = LoopbackServer::start(vec![tags_listing("mistral:7b", ADDED_PIN)]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let got = OllamaClient::new().verify_pulled_model("mistral:7b").await;
+        registry.clear().await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(got.unwrap().as_deref(), Some(ADDED_PIN));
     }
 
     /// NET-3: the same for `/api/chat`, whose lines carry `message.content`.
