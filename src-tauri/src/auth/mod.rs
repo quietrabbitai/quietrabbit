@@ -7,6 +7,7 @@
 // separation persistence/personal_store.rs already uses relative to
 // commands/personal.rs.
 
+pub mod account_files;
 pub mod data_key;
 pub mod envelope_payload;
 pub mod envelope_signing;
@@ -22,6 +23,7 @@ pub mod idle_timeout;
 pub mod kdf;
 pub mod key_rotation;
 pub mod key_rotation_io;
+pub mod keys_salvage;
 pub mod lockout;
 pub mod password_policy;
 pub mod persona_grant;

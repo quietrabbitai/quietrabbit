@@ -144,7 +144,11 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
   if (mode === 'checkFailed') {
     return (
       <div className="login-form">
-        <p role="alert">{t('auth.createAccount.checkFailed', { message: checkError })}</p>
+        <p role="alert">
+          {checkError === 'account_list_lost'
+            ? t('auth.createAccount.listLost')
+            : t('auth.createAccount.checkFailed', { message: checkError })}
+        </p>
         <button
           type="button"
           onClick={() => {

@@ -256,7 +256,7 @@ pub enum ClearOutcome {
 // Validation
 // ---------------------------------------------------------------------------
 
-fn validate_content(s: &str) -> Result<(), String> {
+pub(crate) fn validate_content(s: &str) -> Result<(), String> {
     if s.trim().is_empty() {
         return Err("artifact content must not be empty".into());
     }

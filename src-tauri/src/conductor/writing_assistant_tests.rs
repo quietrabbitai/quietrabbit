@@ -168,7 +168,7 @@ async fn run_pass_with(
     honour_limits: bool,
 ) -> Pass {
     let row_vars = row_output_vars(&def.steps);
-    let tokens = seed_pass(
+    let mut tokens = seed_pass(
         USER,
         PERSONA,
         KEY,
@@ -217,6 +217,11 @@ async fn run_pass_with(
                 .unwrap_or_else(|e| panic!("{}: {e}", step.action_id));
             if let Some((k, v)) = done.published {
                 published.insert(k, v);
+            }
+            if let Some(text) = done.stored_brief {
+                if launch.mode.as_deref() == Some("quick") {
+                    tokens.seeds.insert("content_brief".to_owned(), text);
+                }
             }
             if let Some(text) = done.reply {
                 record(&mut track, step, None, text, false);
@@ -324,7 +329,7 @@ fn clean_model(id: &str, v: &HashMap<String, String>) -> String {
     match id {
         "brief" => BRIEF_JSON.to_owned(),
         "brief_retry" => "Tell me what it is for and who it is to.".to_owned(),
-        "draft" | "draft_again" | "quick_draft" | "once_draft" => {
+        "draft" | "quick_draft" | "once_draft" => {
             "Dear Ana,\n\nThanks for the dinner on Friday. The lemon tart was the best part.\n\nWarmly"
                 .to_owned()
         }
@@ -343,7 +348,7 @@ fn clean_model(id: &str, v: &HashMap<String, String>) -> String {
         ),
         "section_draft" => format!(
             "This section is about {}.",
-            v.get("section_heading").cloned().unwrap_or_default()
+            v.get("next_section").cloned().unwrap_or_default()
         ),
         "section_voice" => v.get("section_text").cloned().unwrap_or_default(),
         other => format!("reply from {other}"),
@@ -378,96 +383,25 @@ async fn medium_mode_brief_then_draft_then_revise() {
         );
         assert!(brief.starts_with("Task: Thank Ana for hosting"), "{brief}");
 
-        // Pass 2: the draft, checked (clean: accept, no second draft), voiced, stored.
+        // Pass 2: one draft, voiced, stored (items.id=908: no second draft, no report).
         let two = run_pass(&def, &launch, chat, "r2", "Go ahead", &clean_model).await;
-        assert_eq!(
-            two.ran,
-            [
-                "draft",
-                "draft_check",
-                "draft_report",
-                "draft_voice",
-                "draft_store",
-                "draft_report_store"
-            ]
-        );
-        assert_eq!(two.track.get_output("check_verdict"), Some("accept"));
+        assert_eq!(two.ran, ["draft", "draft_voice", "draft_store"]);
         assert!(two.reply().ends_with("(voiced)"));
         let stored = artifact(chat, ArtifactKind::WorkingDraft).await.unwrap();
         assert_eq!(stored, two.reply());
-        let report = artifact(chat, ArtifactKind::ValidationReport)
+        // items.id=908: no report is written any more.
+        assert!(artifact(chat, ArtifactKind::ValidationReport)
             .await
-            .unwrap();
-        assert!(report.starts_with("Draft check: accept."), "{report}");
-        assert!(
-            !report.contains("Ana"),
-            "the report holds no draft text: {report}"
-        );
+            .is_none());
 
         // Pass 3: a change request revises the stored draft.
         let three = run_pass(&def, &launch, chat, "r3", "Mention the wine", &clean_model).await;
-        assert_eq!(
-            three.ran,
-            [
-                "revise",
-                "revise_report",
-                "revise_voice",
-                "revise_store",
-                "revise_report_store"
-            ]
-        );
+        assert_eq!(three.ran, ["revise", "revise_voice", "revise_store",]);
         assert!(three.reply().contains("P.S. Mention the wine"));
         assert_eq!(
             artifact(chat, ArtifactKind::WorkingDraft).await.unwrap(),
             three.reply()
         );
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_strict_type_regenerates_once_and_the_second_check_only_marks() {
-    sandbox(async {
-        let p = pool().await;
-        let (def, launch) = wa_for(&p, "medium", "rma_letter").await;
-        let chat = "chat-strict";
-        run_pass(&def, &launch, chat, "r1", "Return my drill", &clean_model).await;
-        // A model that invents a name and a city in every draft.
-        let inventive = |id: &str, v: &HashMap<String, String>| -> String {
-            match id {
-                "draft" | "draft_again" => {
-                    "Dear Ana,\n\nThanks for the dinner on Friday. Mr Harlow in Seattle agreed."
-                        .to_owned()
-                }
-                _ => clean_model(id, v),
-            }
-        };
-        let two = run_pass(&def, &launch, chat, "r2", "Go ahead", &inventive).await;
-        assert_eq!(two.track.get_output("check_verdict"), Some("regenerate"));
-        assert_eq!(two.ran.iter().filter(|r| *r == "draft_again").count(), 1);
-        assert!(two.ran("draft_check_again"));
-        assert_eq!(two.track.get_output("check_verdict_again"), Some("mark"));
-        // The report is on the final draft and marks it.
-        assert!(two
-            .track
-            .get_output("check_report")
-            .unwrap()
-            .starts_with("Draft check: mark."));
-        // Light mode on the same draft checks but never drafts again.
-        let (light, light_launch) = wa_for(&p, "low", "rma_letter").await;
-        let chat2 = "chat-strict-light";
-        run_pass(
-            &light,
-            &light_launch,
-            chat2,
-            "r1",
-            "Return my drill",
-            &clean_model,
-        )
-        .await;
-        let two = run_pass(&light, &light_launch, chat2, "r2", "Go ahead", &inventive).await;
-        assert_eq!(two.track.get_output("check_verdict"), Some("regenerate"));
-        assert!(!two.ran("draft_again") && !two.ran("draft_check_again"));
     })
     .await;
 }
@@ -584,7 +518,7 @@ async fn a_go_ahead_stores_what_there_is_and_a_look_alike_does_not() {
 async fn a_one_time_chat_writes_the_draft_directly_and_stores_nothing() {
     sandbox(async {
         let p = pool().await;
-        for mode in ["low", "medium", "high"] {
+        for mode in ["medium", "high"] {
             let (def, launch) = wa_for(&p, mode, "personal_note").await;
             let chat = format!("chat-once-{mode}");
             {
@@ -665,9 +599,6 @@ async fn a_correction_after_the_brief_reaches_the_first_draft() {
             prompt.contains("Friday"),
             "the brief is still there: {prompt}"
         );
-        assert_eq!(two.track.get_output("check_verdict"), Some("accept"));
-        let report = two.track.get_output("check_report").unwrap_or_default();
-        assert!(!report.contains("unsupported"), "{report}");
     })
     .await;
 }
@@ -716,7 +647,7 @@ async fn only_the_first_draft_rows_read_the_conversation_after_the_brief() {
             })
             .map(|s| s.action_id.as_str())
             .collect();
-        assert_eq!(found, ["draft", "draft_again", "section_draft"]);
+        assert_eq!(found, ["draft", "section_draft"]);
     })
     .await;
 }
@@ -746,7 +677,7 @@ async fn a_correction_reaches_each_section_of_a_high_mode_draft() {
             }
             clean_model(id, v)
         };
-        let two = run_pass(&def, &launch, chat, "r2", conversation, &model).await;
+        run_pass(&def, &launch, chat, "r2", conversation, &model).await;
         let prompt = &seen.borrow()[0];
         let label = &crate::conductor::model_block::document_type::registry()
             .unwrap()
@@ -758,8 +689,6 @@ async fn a_correction_reaches_each_section_of_a_high_mode_draft() {
             "{prompt}"
         );
         assert!(!prompt.contains("Assistant:"), "{prompt}");
-        let report = two.track.get_output("section_report").unwrap_or_default();
-        assert!(!report.contains("unsupported"), "{report}");
     })
     .await;
 }
@@ -818,23 +747,24 @@ async fn quick_mode_drafts_in_one_pass_and_then_revises() {
         let (def, launch) = wa_for(&p, "quick", "personal_note").await;
         let chat = "chat-quick";
         let one = run_pass(&def, &launch, chat, "r1", "Thank Ana", &clean_model).await;
+        // items.id=908: quick writes the notes and drafts from them in one pass.
         assert_eq!(
             one.ran,
-            ["quick_draft", "quick_check", "quick_voice", "quick_store"]
+            [
+                "brief",
+                "brief_store",
+                "draft",
+                "draft_voice",
+                "draft_store"
+            ]
         );
-        // The plain advisory check (decisions.id=963): a verdict text, no draft check.
-        assert!(one
-            .track
-            .get_output("quick_verdict")
-            .unwrap()
-            .starts_with("Quality check (advisory)"));
-        assert!(artifact(chat, ArtifactKind::ContentBrief).await.is_none());
+        assert!(artifact(chat, ArtifactKind::ContentBrief).await.is_some());
         assert_eq!(
             artifact(chat, ArtifactKind::WorkingDraft).await.unwrap(),
             one.reply()
         );
         let two = run_pass(&def, &launch, chat, "r2", "Shorter", &clean_model).await;
-        assert!(two.ran("revise") && !two.ran("quick_draft"));
+        assert!(two.ran("revise") && !two.ran("draft"));
     })
     .await;
 }
@@ -853,13 +783,7 @@ async fn high_mode_writes_one_section_per_pass_then_revises() {
             let p = run_pass(&def, &launch, chat, pass, "next", &clean_model).await;
             assert_eq!(
                 p.ran,
-                [
-                    "section_draft",
-                    "section_check",
-                    "section_voice",
-                    "section_append",
-                    "section_report_store"
-                ],
+                ["section_draft", "section_voice", "section_append"],
                 "{pass}"
             );
             assert_eq!(p.published["append_state"], "appended");
@@ -873,13 +797,7 @@ async fn high_mode_writes_one_section_per_pass_then_revises() {
         let four = run_pass(&def, &launch, chat, "r4", "Tighten it", &clean_model).await;
         assert_eq!(
             four.ran,
-            [
-                "high_revise",
-                "high_revise_report",
-                "high_revise_voice",
-                "high_revise_store",
-                "high_revise_report_store"
-            ]
+            ["high_revise", "high_revise_voice", "high_revise_store",]
         );
     })
     .await;
@@ -900,7 +818,7 @@ async fn an_append_past_the_artifact_limit_writes_nothing_and_says_so() {
         };
         let two = run_pass(&def, &launch, chat, "r2", "next", &huge).await;
         assert_eq!(two.published["append_state"], "too_long");
-        assert!(two.ran("section_too_long") && !two.ran("section_report_store"));
+        assert!(two.ran("section_too_long"));
         assert!(artifact(chat, ArtifactKind::WorkingDraft).await.is_none());
     })
     .await;
@@ -1125,7 +1043,7 @@ async fn every_model_step_resolves_on_the_shipped_cells_and_parks_without_them()
             .iter()
             .map(|t| t.id.clone())
             .collect();
-        for mode in ["quick", "low", "medium", "high"] {
+        for mode in ["quick", "medium", "high"] {
             for doc in &doc_types {
                 let (def, _) = wa_for(&p, mode, doc).await;
                 for s in def.steps.iter().filter(|s| s.requirement.is_some()) {

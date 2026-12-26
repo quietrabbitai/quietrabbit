@@ -201,9 +201,16 @@ pub fn db_path_tier3_cookies(
 /// carries the data key in plaintext (found by items.id=629's no-key-material
 /// test). Statement logging is the only thing lost on these connections.
 pub fn quiet_connect_options() -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
+    let options = SqliteConnectOptions::new()
         .log_statements(log::LevelFilter::Off)
-        .log_slow_statements(log::LevelFilter::Off, std::time::Duration::from_secs(1))
+        .log_slow_statements(log::LevelFilter::Off, std::time::Duration::from_secs(1));
+    // items.id=1083: on macOS a plain fsync does not put the data on the disk
+    // itself, so a power cut could damage a database. F_FULLFSYNC does.
+    #[cfg(target_os = "macos")]
+    let options = options
+        .pragma("fullfsync", "ON")
+        .pragma("checkpoint_fullfsync", "ON");
+    options
 }
 
 /// SqliteConnectOptions for UNENCRYPTED databases (shared.db only).

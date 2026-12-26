@@ -37,6 +37,8 @@ import {
 import { useFinalFailures } from './useFinalFailure'
 import { FinalFailureNotice } from './FinalFailureNotice'
 import { findLastCopyableReply } from './copyLastResponse'
+import { DraftCheck } from './DraftCheck'
+import { awaitsTypedAnswer, checkRecord, versionNote } from './draftCheckRules'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
 import { CopyReviewModal } from '../copyReview/CopyReviewModal'
@@ -865,6 +867,21 @@ export function ChatPane({
           setDraft((current) => (current === '' ? text : current))
           return
         }
+        // items.id=908: while a draft check is the last thing said, a typed
+        // answer to it changes the draft and starts no run.
+        if (awaitsTypedAnswer(messages)) {
+          const answered = await commands.answerTypedDraftCheck(personaId, contextKey, text)
+          if (chat.stale) return
+          if (answered.status === 'error') {
+            setSendError(answered.error)
+            setDraft((current) => (current === '' ? text : current))
+            return
+          }
+          if (answered.data) {
+            setMessages(answered.data.messages)
+            return
+          }
+        }
         const result = await commands.sendMessage({
           persona_id: personaId,
           context_key: contextKey,
@@ -897,7 +914,16 @@ export function ChatPane({
         sendGuard.end()
         setSending(false)
       })
-  }, [draft, personaId, contextKey, focusId, resolveCrossPersonaConfirmation, sendGuard, chatReads])
+  }, [
+    draft,
+    messages,
+    personaId,
+    contextKey,
+    focusId,
+    resolveCrossPersonaConfirmation,
+    sendGuard,
+    chatReads,
+  ])
 
   // items.id=1079: the button under a reply that reached its length limit or was
   // stopped. It leaves with the press, so focus goes to the message box: the next
@@ -938,7 +964,9 @@ export function ChatPane({
   // recorded in decisions.id=731). Same live-content substitution
   // liveMessageId already drives for the full transcript, so a
   // still-streaming response shows up here too, not just a finished one.
-  const lastAssistantMessage = [...messages].reverse().find((m) => m.sender === 'assistant')
+  const lastAssistantMessage = [...messages]
+    .reverse()
+    .find((m) => m.sender === 'assistant' && m.kind !== 'fact_check')
 
   // items.id=1068: a park code is never printed. The collapsed strip shows no notice,
   // so there such a row always reads "didn't finish".
@@ -1468,6 +1496,8 @@ export function ChatPane({
             {messages.map((m) => {
               const codeRow = codeRowOf(m, runStop?.runId ?? null)
               const codeText = codeRow === 'didNotFinish' ? t('navShell.chat.replyDidNotFinish') : ''
+              const check = checkRecord(m)
+              const version = versionNote(m)
               return (
                 <li
                   key={m.id}
@@ -1475,7 +1505,28 @@ export function ChatPane({
                   data-message-id={m.id}
                   data-found={m.id === foundMessageId ? '' : undefined}
                 >
-                  {noticeFor(m, { get: finalFailureOf }) && resumingNow?.runId !== m.focus_run_id ? (
+                  {version && (
+                    <span className="chat-pane__incomplete-note">
+                      {t('navShell.chat.draftCheck.version', {
+                        version: version.version,
+                        list: version.changed.join(', '),
+                        interpolation: { escapeValue: false },
+                      })}
+                    </span>
+                  )}
+                  {check ? (
+                    <DraftCheck
+                      row={m}
+                      record={check}
+                      personaId={personaId}
+                      contextKey={contextKey}
+                      busy={isGenerating || sending}
+                      onMessages={setMessages}
+                      onWriteAgain={() =>
+                        handleSend(t('navShell.chat.draftCheck.writeAgainMessage'))
+                      }
+                    />
+                  ) : noticeFor(m, { get: finalFailureOf }) && resumingNow?.runId !== m.focus_run_id ? (
                     <FinalFailureNotice
                       sentence={codeRow === null ? m.content : codeText}
                       busy={isGenerating}

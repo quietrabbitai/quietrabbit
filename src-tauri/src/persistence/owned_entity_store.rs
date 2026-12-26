@@ -46,6 +46,7 @@ use crate::conductor::device_fields::{self, FieldDef, ValueError, SUBJECT_CLASS_
 use crate::persistence::entity_store::{
     create_owned_entity_conn, get_entity_conn, Entity, EntityFilter, OwnerFilter,
 };
+use crate::persistence::held_fact_store::{self, Typed};
 use crate::persistence::personal_store::{create_entity_fact_with_policy_conn, PersonalStoreError};
 use crate::persistence::savepoint::rollback_to_and_release;
 
@@ -82,6 +83,9 @@ pub enum OwnedEntityError {
     Store(#[from] PersonalStoreError),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
+    /// decisions.id=1012 point 5: a secret or a card security code. The kind only.
+    #[error("fact_not_saved:{0}")]
+    NotSaved(&'static str),
 }
 
 /// How a find-or-create call resolved a name.
@@ -373,7 +377,7 @@ pub(crate) async fn create_subject(
         )
         .await?;
         if let (Some(value), Some(def)) = (class.as_deref(), class_def) {
-            write_fact(conn, focus, persona_id, &id, def, value).await?;
+            write_fact(conn, focus, persona_id, &id, def, value, None).await?;
         }
         Ok(id)
     }
@@ -408,31 +412,63 @@ async fn write_fact(
     entity_id: &str,
     def: &FieldDef,
     value: &str,
+    typed: Option<bool>,
 ) -> Result<(), OwnedEntityError> {
+    // items.id=973: decided before anything is written. `typed` is None for a value
+    // the app found: it may not save a detail or record consent for it
+    // (decisions.id=1012 point 3, asking first is items.id=263). Some(not_one) is
+    // the user's own form.
+    let judged = held_fact_store::judge(&def.name, value, typed == Some(true));
+    match judged {
+        Typed::NotSaved(kind) => return Err(OwnedEntityError::NotSaved(kind.id())),
+        Typed::Mark(kind) if typed.is_none() => return Err(OwnedEntityError::NotSaved(kind.id())),
+        _ => {}
+    }
     // An empty object, not None: the shared writer would store the text null.
     let metadata = if def.access_credential_flag {
         serde_json::json!({ "access_credential_flag": true })
     } else {
         serde_json::json!({})
     };
-    create_entity_fact_with_policy_conn(
-        conn,
-        Some(entity_id),
-        &def.name,
-        value,
-        &def.sensitivity,
-        // items.id=924: the conservative mapping of the field's disclosure. Nothing
-        // reads these columns for an owned fact (device_fields.rs header).
-        def.disclosure.stored_policy(),
-        def.disclosure.stored_policy(),
-        focus,
-        persona_id,
-        false,
-        None,
-        Some(metadata),
-    )
-    .await?;
-    Ok(())
+    sqlx::query("SAVEPOINT write_owned_fact")
+        .execute(&mut *conn)
+        .await?;
+    let step: Result<(), OwnedEntityError> = async {
+        let id = create_entity_fact_with_policy_conn(
+            conn,
+            Some(entity_id),
+            &def.name,
+            value,
+            &def.sensitivity,
+            // items.id=924: the conservative mapping of the field's disclosure. Nothing
+            // reads these columns for an owned fact (device_fields.rs header).
+            def.disclosure.stored_policy(),
+            def.disclosure.stored_policy(),
+            focus,
+            persona_id,
+            false,
+            None,
+            Some(metadata),
+        )
+        .await?;
+        held_fact_store::apply_conn(conn, &id, judged, focus)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        Ok(())
+    }
+    .await;
+    match step {
+        Ok(()) => {
+            sqlx::query("RELEASE write_owned_fact")
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        }
+        Err(e) => {
+            rollback_to_and_release(conn, "write_owned_fact").await;
+            Err(e)
+        }
+    }
 }
 
 /// Put one catalogued fact on one of the Focus's owned entities. The field must
@@ -447,6 +483,20 @@ pub(crate) async fn put_owned_fact(
     entity_id: &str,
     field: &str,
     value: &str,
+) -> Result<PutOutcome, OwnedEntityError> {
+    put_owned_fact_judged(conn, focus, persona_id, entity_id, field, value, None).await
+}
+
+/// `put_owned_fact` for a value the user typed (`typed` as write_fact reads it):
+/// Some(true) is their "It isn't one" (decisions.id=1012 points 4 and 5).
+pub(crate) async fn put_owned_fact_judged(
+    conn: &mut SqliteConnection,
+    focus: &str,
+    persona_id: &str,
+    entity_id: &str,
+    field: &str,
+    value: &str,
+    typed: Option<bool>,
 ) -> Result<PutOutcome, OwnedEntityError> {
     check_focus(focus)?;
     if persona_id.is_empty() {
@@ -467,7 +517,7 @@ pub(crate) async fn put_owned_fact(
     if current.as_deref() == Some(value.as_str()) {
         return Ok(PutOutcome::Unchanged);
     }
-    write_fact(conn, focus, persona_id, entity_id, def, &value).await?;
+    write_fact(conn, focus, persona_id, entity_id, def, &value, typed).await?;
     Ok(PutOutcome::Written)
 }
 
@@ -475,6 +525,9 @@ pub(crate) async fn put_owned_fact(
 /// read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveFact {
+    pub id: String,
+    /// personal_019 (items.id=973), read through high_risk::held.
+    pub restricted: Option<i64>,
     pub field_name: String,
     pub value: String,
     pub created_at: String,
@@ -491,7 +544,7 @@ pub(crate) async fn list_active_facts(
     get_owned_active(conn, focus, entity_id).await?;
     let catalogue = device_fields::registry().map_err(OwnedEntityError::Catalogue)?;
     let rows = sqlx::query(
-        "SELECT field_name, CAST(field_value AS TEXT) AS value, created_at
+        "SELECT id, restricted, field_name, CAST(field_value AS TEXT) AS value, created_at
          FROM entity_facts WHERE entity_id = ? AND valid_until IS NULL",
     )
     .bind(entity_id)
@@ -506,6 +559,8 @@ pub(crate) async fn list_active_facts(
         facts.push((
             pos,
             ActiveFact {
+                id: row.try_get("id")?,
+                restricted: row.try_get("restricted")?,
                 field_name,
                 value: row.try_get("value")?,
                 created_at: row.try_get("created_at")?,
@@ -540,6 +595,7 @@ mod tests {
             include_str!("../../schema/personal_002.sql"),
             include_str!("../../schema/personal_003.sql"),
             include_str!("../../schema/personal_011.sql"),
+            include_str!("../../schema/personal_019.sql"),
         ] {
             for stmt in parse_statements(schema) {
                 sqlx::query(&stmt)

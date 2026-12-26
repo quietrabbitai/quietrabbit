@@ -72,12 +72,14 @@ async fn test_migration_pipeline_applies_on_real_encrypted_file() {
             .await
             .expect("failed reopening encrypted database after migration");
 
-        let version: (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_version")
+        // One row a version. Not MAX(version): a shared number may be unused
+        // (59 is held for items.id=731).
+        let versions: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM schema_version")
             .fetch_one(&mut conn)
             .await
             .expect("schema_version must be readable after reopening on disk");
         assert_eq!(
-            version.0 as u32, first_pass_applied,
+            versions.0 as u32, first_pass_applied,
             "persisted schema_version must match what the first pass applied"
         );
 

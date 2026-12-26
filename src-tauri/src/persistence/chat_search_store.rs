@@ -29,9 +29,9 @@ pub struct WordHits {
 }
 
 /// The messages search reads: in a listed chat of the Persona (bound first),
-/// with text that is not an app's failure notice.
+/// with text that is not an app's failure notice or a draft check (items.id=908).
 pub(crate) const SEARCHABLE: &str = "c.persona_id = ? AND c.archived_at IS NULL \
-     AND m.is_error = 0 AND m.content <> ''";
+     AND m.is_error = 0 AND m.content <> '' AND m.kind = 'text'";
 
 /// The columns of a hit, over `messages m JOIN chats c`.
 pub(crate) const HIT_COLUMNS: &str = "m.id AS message_id, m.sender, m.content, \

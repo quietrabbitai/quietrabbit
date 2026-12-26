@@ -57,6 +57,7 @@ use std::sync::OnceLock;
 
 use tauri::State;
 
+use crate::auth::account_files::{self, AccountFile};
 use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
@@ -67,6 +68,7 @@ use crate::auth::user_store;
 use crate::commands::key_rotation::{
     answers_match, random_positions, NewRecoveryPhrase, WordAnswer,
 };
+use crate::persistence::migrations::MigrationError;
 use crate::persistence::persona_store;
 use crate::persistence::recovery_confirmation_store;
 
@@ -274,6 +276,18 @@ async fn refuse_legacy_store(pool: &sqlx::SqlitePool) -> Result<(), String> {
     }
 }
 
+/// There is no account row, yet account folders are on this computer
+/// (items.id=1083): a new account is never offered then.
+const ACCOUNT_LIST_LOST: &str = "account_list_lost";
+
+fn refuse_lost_account_list() -> Result<(), String> {
+    let root = crate::providers::utils::try_get_data_root();
+    if root.is_some_and(|r| crate::persistence::shared_spare::account_folders_exist(&r)) {
+        return Err(ACCOUNT_LIST_LOST.to_owned());
+    }
+    Ok(())
+}
+
 /// Whether this install has an account (items.id=637).
 ///
 /// RUNS BEFORE SIGN-IN: the start screen has to choose between Create account
@@ -288,6 +302,9 @@ pub async fn get_bootstrap_state(
     let has_users = user_store::has_any_users(&pool)
         .await
         .map_err(|e| e.to_string())?;
+    if !has_users {
+        refuse_lost_account_list()?;
+    }
     Ok(BootstrapState { has_users })
 }
 
@@ -365,6 +382,8 @@ async fn create_first_account(
     {
         return Err(CREATE_ACCOUNT_EXISTS.to_owned());
     }
+
+    refuse_lost_account_list()?;
 
     let salt = kdf::generate_salt().map_err(|e| e.to_string())?;
     let user_id = uuid::Uuid::new_v4().to_string();
@@ -598,9 +617,11 @@ pub async fn login(
                 // items.id=630: register the epoch BEFORE any database is
                 // opened, so its subkey is derived for the right epoch.
                 epoch_guard::set_resident(&user.id, wrapper.key_epoch);
-                if let Err(e) = establish_account_dbs(&user.id, &dek).await {
+                if let Err(answer) =
+                    establish_or_recover_account_dbs(&user.id, &dek, wrapper.key_epoch).await
+                {
                     epoch_guard::clear_resident_for(&user.id);
-                    return Err(e);
+                    return Err(answer);
                 }
                 finish_login(
                     &user.id,
@@ -797,7 +818,9 @@ async fn create_account_atomically(
     epoch_guard::set_resident(user_id, key_epoch);
 
     let result = async {
-        establish_account_dbs(user_id, &material.dek).await?;
+        establish_account_dbs(user_id, &material.dek)
+            .await
+            .map_err(|(_, e)| e.to_string())?;
 
         // items.id=289, decisions.id=677: derived once here purely to get
         // the public key for the shared.db write below (create_user_with_wrapper
@@ -850,31 +873,52 @@ async fn discard_half_built_account(user_id: &str) {
     }
 }
 
+/// establish_account_dbs at sign-in: a damaged one of the two is set aside and
+/// made again (items.id=1083), so that it never keeps the person out.
+async fn establish_or_recover_account_dbs(
+    user_id: &str,
+    dek: &[u8; kdf::MASTER_KEY_LEN],
+    key_epoch: u64,
+) -> Result<(), String> {
+    let _one = account_files::ONE_AT_A_TIME.lock().await;
+    account_files::finish_replacement(user_id, dek, key_epoch).await?;
+    // Each file is dealt with once; a settled sidecar may cost one more turn.
+    let mut tried = Vec::new();
+    loop {
+        let Err((file, e)) = establish_account_dbs(user_id, dek).await else {
+            return Ok(());
+        };
+        if tried.iter().filter(|f| **f == file).count() > 1 {
+            return Err(account_files::SIGN_IN_UNREADABLE.to_owned());
+        }
+        tried.push(file);
+        match account_files::recover(user_id, dek, key_epoch, file, &e).await {
+            account_files::Recovery::TryAgain => {}
+            account_files::Recovery::Refused(answer) => return Err(answer),
+        }
+    }
+}
+
 /// Create-or-migrate the two per-account databases every account has from
 /// its first moment (integration_keys.db, cloud_chat_cookies.db) under the
 /// DEK. Safe to repeat.
 async fn establish_account_dbs(
     user_id: &str,
     dek: &[u8; kdf::MASTER_KEY_LEN],
-) -> Result<(), String> {
+) -> Result<(), (AccountFile, MigrationError)> {
     let dek_hex = zeroize::Zeroizing::new(key_hex(dek));
     // Establishes integration_keys.db under the real key (migrate_keys_db is
     // create-or-migrate).
     crate::persistence::migrations::migrate_keys_db(user_id, &dek_hex)
         .await
-        // MigrationError's Display impl (via #[error(...)] on each
-        // variant) already produces a message -- only the Failed
-        // variant carries a plain_language field specifically,
-        // matching it alone would miss Locked/Sqlx/Io. e.to_string()
-        // via Display covers all four correctly.
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (AccountFile::Keys, e))?;
 
     // Establishes cloud_chat_cookies.db, same create-or-migrate call shape
     // as integration_keys.db just above (items.id=224 resolution,
     // decisions.id=711) -- see tier3_cookies_001.sql's own header.
     crate::persistence::migrations::migrate_tier3_cookies_db(user_id, &dek_hex)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (AccountFile::Cookies, e))?;
     Ok(())
 }
 
@@ -887,6 +931,9 @@ pub(crate) async fn finish_login(
     pool: &sqlx::SqlitePool,
     first_run: bool,
 ) -> Result<(), String> {
+    crate::persistence::shared_spare::mark_signed_in(user_id);
+    crate::persistence::shared_spare::refresh(pool).await;
+
     // items.id=778: everything below touches the account's data (interrupted-run
     // recovery, share pulls, group-key rehydration), so it holds a lease. A
     // rotation of this account under way refuses the sign-in; the callers'
@@ -1753,6 +1800,10 @@ pub async fn get_session(
 }
 
 #[cfg(test)]
+#[path = "auth_damaged_file_tests.rs"]
+mod damaged_file_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::registry::UnlockedGroupKey;
@@ -1776,11 +1827,11 @@ mod tests {
     /// 15 bytes with the id, the kernel's limit for a thread name).
     const FIXTURE_THREADS: &str = "qrfx-auth-";
 
-    struct TestEnv {
+    pub(super) struct TestEnv {
         _tempdir: tempfile::TempDir,
         _lock: tokio::sync::MutexGuard<'static, ()>,
         saved_root: Option<String>,
-        pool: sqlx::SqlitePool,
+        pub(super) pool: sqlx::SqlitePool,
     }
 
     impl Drop for TestEnv {
@@ -1796,7 +1847,7 @@ mod tests {
         }
     }
 
-    async fn setup() -> TestEnv {
+    pub(super) async fn setup() -> TestEnv {
         let lock = ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
 
@@ -1832,7 +1883,9 @@ mod tests {
     /// file (verified against tauri 2.11.x docs this session). Commands
     /// are called directly as functions, not through the IPC layer -- this
     /// tests login()/logout_core()'s own logic, not Tauri's invoke plumbing.
-    fn mock_app_with_registry(pool: sqlx::SqlitePool) -> tauri::App<tauri::test::MockRuntime> {
+    pub(super) fn mock_app_with_registry(
+        pool: sqlx::SqlitePool,
+    ) -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_app();
         app.manage(KeyRegistry::default());
         app.manage(GroupKeyRegistry::default());
@@ -2644,7 +2697,7 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    async fn do_login(
+    pub(super) async fn do_login(
         app: &tauri::App<tauri::test::MockRuntime>,
         name: &str,
         password: &str,

@@ -4,6 +4,7 @@
 // deviceLibraryApi (the real commands or the dev fake) and every device is named
 // by its handle. An answer that arrives after the user left its device changes
 // nothing on screen (items.id=952, deviceLibraryRules.ts "Late answers").
+import { notSavedKind } from '../lib/heldDetail.ts'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { DevicePrivacyLevel, DevicePurgeSummary, DeviceSheet, DeviceSummary } from '../bindings'
 import {
@@ -14,6 +15,7 @@ import {
   removeDeviceFact,
   renameOneDevice,
   saveDeviceFact,
+  releaseDeviceFact,
   setDeviceLevel,
 } from './deviceLibraryApi'
 import {
@@ -60,7 +62,10 @@ export interface DeviceLibraryController {
   open: (handle: string) => void
   back: () => void
   rename: (newName: string) => Promise<boolean>
-  saveFact: (field: string, value: string) => Promise<boolean>
+  saveFact: (field: string, value: string, notOne?: boolean) => Promise<boolean>
+  /** The value a refused save was for, so "It isn't one" can send it again. */
+  refused: { field: string; value: string; kind: string } | null
+  releaseFact: (factId: string) => Promise<boolean>
   clearFact: (field: string) => Promise<void>
   /** items.id=952: set the open device's privacy level. */
   setLevel: (level: DevicePrivacyLevel) => Promise<boolean>
@@ -86,6 +91,7 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
   const [sheetError, setSheetError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<DeviceActionError | null>(null)
+  const [refused, setRefused] = useState<DeviceLibraryController['refused']>(null)
   const [purge, setPurge] = useState<PurgeStage>({ phase: 'idle' })
   const [purged, setPurged] = useState<DevicePurgeSummary | null>(null)
   // Request tokens: an answer for a Persona, Focus or device that is no longer
@@ -201,16 +207,34 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
   )
 
   const saveFact = useCallback(
-    async (field: string, value: string) => {
+    async (field: string, value: string, notOne = false) => {
+      if (!selected) return false
+      setRefused(null)
+      return write(
+        visits.begin(selected),
+        selected,
+        () => saveDeviceFact(personaId, focusId, selected, field, value, notOne),
+        (code) => {
+          const kind = notSavedKind(code)
+          if (kind !== null) setRefused({ field, value, kind })
+          fail(code)
+        },
+      )
+    },
+    [selected, personaId, focusId, visits, write, fail],
+  )
+
+  const releaseFact = useCallback(
+    async (factId: string) => {
       if (!selected) return false
       return write(
         visits.begin(selected),
         selected,
-        () => saveDeviceFact(personaId, focusId, selected, field, value),
+        () => releaseDeviceFact(personaId, factId),
         fail,
       )
     },
-    [selected, personaId, focusId, visits, write, fail],
+    [selected, personaId, visits, write, fail],
   )
 
   const clearFact = useCallback(
@@ -311,6 +335,8 @@ export function useDeviceLibrary(personaId: string, focusId: string): DeviceLibr
     sheetError,
     busy,
     actionError,
+    refused: actionError?.kind === 'not_saved' ? refused : null,
+    releaseFact,
     purge,
     purged,
     open,

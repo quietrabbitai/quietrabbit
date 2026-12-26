@@ -694,6 +694,8 @@ pub(crate) async fn remove_member_signed(
     // goes back to the pool outside any transaction (items.id=822). It takes
     // the connection by value, so the owner lookup below acquires its own.
     end_savepoint(conn, "remove_member", result).await?;
+    // items.id=1083: an older spare would forget the departure and its new key.
+    crate::persistence::shared_spare::request(pool);
 
     // Outside the SAVEPOINT deliberately -- see this fn's own doc comment
     // (ATOMICITY) on why shared.db and GroupKeyRegistry can't be made
@@ -893,7 +895,9 @@ pub async fn rekey_group(
         queue_new_key(pool, &mut conn, group_id, recipients, sender_label, &signer).await
     }
     .await;
-    end_savepoint(conn, "rekey_group", result).await
+    end_savepoint(conn, "rekey_group", result).await?;
+    crate::persistence::shared_spare::request(pool);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

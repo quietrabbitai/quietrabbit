@@ -151,6 +151,30 @@ async fn archived_chats_failure_notices_and_empty_rows_are_not_found() {
     assert_eq!(found(&env, MINE, "walrus").await, [kept]);
 }
 
+/// items.id=908: the check of a draft is written by code and repeats words of the
+/// draft and of the user. It is neither found by words nor given a vector.
+#[tokio::test]
+async fn a_draft_check_message_is_not_searched() {
+    let env = env().await;
+    let kept = say(MINE, "chat-1", "user", "the walrus letter").await;
+    let mut conn = message_store::open_messages_db(USER, MINE, &key())
+        .await
+        .unwrap();
+    message_store::save_check_message(&mut conn, "chat-1", "The draft says walrus.", "{}")
+        .await
+        .unwrap();
+    let waiting = crate::persistence::chat_search_store::pending(&mut conn, MINE, "mark", 10)
+        .await
+        .unwrap();
+    assert_eq!(waiting.iter().map(|w| &w.0).collect::<Vec<_>>(), [&kept]);
+    let progress = crate::persistence::chat_search_store::progress(&mut conn, MINE, "mark")
+        .await
+        .unwrap();
+    assert_eq!(progress, (0, 1));
+    conn.close().await.unwrap();
+    assert_eq!(found(&env, MINE, "walrus").await, [kept]);
+}
+
 #[tokio::test]
 async fn every_word_comes_before_any_word_and_says_which_it_is() {
     let env = env().await;
@@ -211,6 +235,9 @@ async fn messages_written_before_the_index_are_indexed_by_its_migration() {
         "DROP TRIGGER message_vectors_delete",
         "DROP TRIGGER message_vectors_update",
         "DROP TABLE message_vectors",
+        // items.id=908: messages_011.sql, applied again with the two above.
+        "ALTER TABLE messages DROP COLUMN kind",
+        "ALTER TABLE messages DROP COLUMN check_json",
         "DELETE FROM schema_version WHERE version > 7",
     ] {
         run(MINE, sql).await;

@@ -90,7 +90,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::library::list_outputs,
         commands::library::get_output,
         commands::library::delete_output,
-        commands::library::export_output,
+        commands::document_export::check_document_export,
+        commands::document_export::export_document,
         commands::library::archive_output,
         commands::library::restore_output,
         commands::library::update_active_document,
@@ -133,6 +134,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::key_rotation::get_rotation_status,
         commands::key_rotation::get_damaged_data_notice,
         commands::key_rotation::dismiss_damaged_data_notice,
+        commands::persona_files::list_damaged_persona_files,
+        commands::persona_files::set_aside_damaged_persona_file,
         // Group 12 -- System
         commands::system::get_health,
         commands::system::get_capability_profile,
@@ -168,6 +171,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         // Group 14 -- Messages/transcript (ChatPane.tsx backing)
         commands::messages::send_message,
         commands::messages::list_messages,
+        // items.id=908: the answers to a draft check
+        commands::draft_check::answer_draft_check,
+        commands::draft_check::answer_typed_draft_check,
+        commands::draft_check::rewrite_draft_from_facts,
         // Group 15 -- Group folder sync (items.id=287, group.db 266e)
         commands::group::set_group_sync_folder,
         commands::group::get_group_sync_folder,
@@ -344,6 +351,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::my_facts::stop_using_section,
         commands::my_facts::use_again_fact,
         commands::my_facts::use_again_section,
+        commands::my_facts::release_held_fact,
         // Group 43 -- Web Search: the card under a QR chat reply, the user's answer
         // to it, and nothing that takes an address (items.id=939, decisions.id=1007)
         commands::web_search::get_web_search_card,
