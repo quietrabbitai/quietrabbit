@@ -2418,7 +2418,11 @@ fn only_the_users_consent_commands_call_the_setter_and_the_audit_store() {
             // (a source scan pins that it deletes consent records only). Neither is a
             // model path and neither sets the consent state.
             || rel == "persistence/shared_log_read.rs"
-            || rel == "persistence/consent_history_purge.rs";
+            || rel == "persistence/consent_history_purge.rs"
+            // items.id=973: records a detail the user typed (decisions.id=1012
+            // point 3). A value the app found is refused before this is reached
+            // (held_fact_store_tests).
+            || rel == "persistence/held_fact_store.rs";
         // Files that mod.rs includes under #[cfg(test)] only (this one included).
         let test_only = rel.ends_with("tests.rs") || rel == "test_support.rs";
         if own || test_only {

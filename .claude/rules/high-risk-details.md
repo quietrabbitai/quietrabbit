@@ -2,6 +2,10 @@
 paths:
   - "src-tauri/src/conductor/privacy/high_risk*.rs"
   - "src-tauri/block_data/restricted_fact_kinds.json"
+  - "src-tauri/src/persistence/held_fact_store*.rs"
+  - "src-tauri/schema/personal_019.sql"
+  - "frontend/src/lib/heldDetail*.ts"
+  - "frontend/src/navShell/HeldNotice.tsx"
 ---
 
 ## High-risk details check (items.id=972, decisions.id=1012)
@@ -14,10 +18,10 @@ paths:
   and price numbers: no hit.
 - Fixtures are invented: published test card and IBAN numbers, made-up values. Never a real person's.
 
-### What exists (unit U1 only)
-`conductor/privacy/high_risk.rs` with its words in `block_data/restricted_fact_kinds.json`. ONE CALLER:
-Export to Word calls check_document and reads kinds() (items.id=1051, library-export.md); treatment, facts
-and imports have none yet. PURE (no I/O, no model, no log); Findings holds counts only,
+### What exists
+`conductor/privacy/high_risk.rs` with its words in `block_data/restricted_fact_kinds.json`. CALLERS:
+Export to Word calls check_document and reads kinds() (items.id=1051, library-export.md); saved facts call
+held() (below); imports have none yet. PURE (no I/O, no model, no log); Findings holds counts only,
 never a value or a position. Callers: check_fact(label, value), check_document(text),
 Findings::treatment(route) (one exhaustive match over route and class, so no class can be forgotten),
 Kind::may_be_denied, and import_sensitivity (J8).
@@ -33,6 +37,27 @@ Kind::may_be_denied, and import_sensitivity (J8).
 - Recovery phrase: 12 to 24 list words with a correct checksum, or a run of 12 or more beside
   "recovery", "seed", "mnemonic" or "phrase". Card security code: card wording only.
 - LINEAR TIME: every rule looks a bounded distance. Never walk to the end of the text from a match.
+
+### Held back on saved facts (items.id=973, decisions.id=1012)
+- ONE TEST: high_risk::held(label, value, mark). The mark is entity_facts.restricted (personal_019):
+  empty = judged each time, 1 = this computer only, 0 = the user said it is ordinary. A recovery phrase
+  is held whatever the mark says. A trigger refuses to lower a 1. A new row for the same (entity,
+  field) inherits 1; only release_conn ("It isn't one", "Allow again") and a copy of its row write 0.
+- WRITERS of entity_facts are pinned by held_fact_store_tests (source scan). A new writer must decide
+  what the mark does. A writer that copies a row copies the mark (dedup, use again).
+- SAVING: a typed or confirmed high-risk value is saved, marked and recorded
+  (consent_audit_records, high_sensitivity_storage) in one transaction. A secret or card security code
+  is not saved (error fact_not_saved:<kind>), unless the user says it is not one (device form only).
+  A value the app found (entity_writer) is refused whole for any kind: asking first is items.id=263.
+- READERS that send: personal_fact_bridge (not_permitted at both online tiers, so local steps keep it),
+  device_seeding (disclosure never, which also changes the resume pin), load_shared_entity_facts (share,
+  sync, view sync). A sync neither replaces nor retires a recipient's row marked 1. A NEW READER THAT
+  SENDS A SAVED VALUE ANYWHERE MUST CALL held.
+- NEVER filter in the context load: fact matching in review must keep seeing held facts.
+- NOT BUILT: the check on the user's own typed or pasted text in chat and copy review (U4), "keep on
+  this computer" chosen by the user, saving a secret, Moving Day (971, 974), documents (263).
+- NOT JUDGED: section names (a fact "Number" in a section "Passport" is judged by its value and label
+  alone), device names at save time, voice profile and group facts.
 
 ### Not caught
 Labels in other languages; reworded or dotted numbers; a PIN written in pairs; "Order 4111..." or "Parcel 4111..."; a number typed on a provider's own page. Known false alarms: a number or date shortly after

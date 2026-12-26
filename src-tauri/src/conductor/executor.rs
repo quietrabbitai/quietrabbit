@@ -11511,6 +11511,7 @@ mod tests {
             source_persona_id: "persona-1".to_owned(),
             cross_persona_export: false,
             origin_persona_id: None,
+            restricted: None,
         }
     }
 

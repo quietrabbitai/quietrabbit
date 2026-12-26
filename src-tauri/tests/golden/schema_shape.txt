@@ -787,6 +787,7 @@ TABLE entity_facts
   origin_persona_id TEXT notnull=0 pk=0 default=None
   forked_from_instance_id TEXT notnull=0 pk=0 default=None
   forked_at TEXT notnull=0 pk=0 default=None
+  restricted INTEGER notnull=0 pk=0 default=None
 TABLE entity_relationships
   id TEXT notnull=0 pk=1 default=None
   from_entity_id TEXT notnull=1 pk=0 default=None

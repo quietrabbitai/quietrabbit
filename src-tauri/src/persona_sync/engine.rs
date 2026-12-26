@@ -900,6 +900,19 @@ async fn apply_update(
             if known.is_some() {
                 continue;
             }
+            // items.id=973: a value marked here is kept, not replaced by the owner's.
+            let marked: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM entity_facts
+                 WHERE field_name = ? AND entity_id IS ? AND valid_until IS NULL
+                   AND restricted = 1",
+            )
+            .bind(&fact.field_name)
+            .bind(&fact.entity_id)
+            .fetch_optional(&mut conn)
+            .await?;
+            if marked.is_some() {
+                continue;
+            }
 
             let should_apply = match &fact.entity_id {
                 None => true,
@@ -996,7 +1009,8 @@ async fn apply_update(
                     for field_name in &missing_fields {
                         sqlx::query(
                             "UPDATE entity_facts SET valid_until = ?
-                             WHERE entity_id = ? AND field_name = ? AND valid_until IS NULL",
+                             WHERE entity_id = ? AND field_name = ? AND valid_until IS NULL
+                               AND restricted IS NOT 1",
                         )
                         .bind(&now)
                         .bind(entity_id)
@@ -1058,7 +1072,8 @@ async fn apply_update(
             }
             sqlx::query(
                 "UPDATE entity_facts SET valid_until = ?
-                 WHERE entity_id IS NULL AND field_name = ? AND valid_until IS NULL",
+                 WHERE entity_id IS NULL AND field_name = ? AND valid_until IS NULL
+                   AND restricted IS NOT 1",
             )
             .bind(&now)
             .bind(&field_name)
@@ -3990,6 +4005,33 @@ mod tests {
         pair.owner_removes("employer").await;
         pair.sync(pool).await;
         assert_eq!(pair.rows("employer").await, vec![stopped]);
+    }
+
+    // items.id=973: a detail never reaches the recipient, and a value the recipient
+    // holds on their computer only is neither replaced nor retired by the owner.
+    #[tokio::test]
+    async fn a_marked_row_is_kept_and_a_detail_is_never_sent() {
+        let _env = setup().await;
+        let pool = &_env.pool;
+        let pair = SyncPair::general(pool, (0x52, 0x62)).await;
+        sqlx::query(
+            "UPDATE entity_facts SET restricted = 1
+             WHERE field_name IN ('employer', 'industry') AND valid_until IS NULL",
+        )
+        .execute(&mut pair.recipient_conn().await)
+        .await
+        .unwrap();
+
+        pair.owner_saves("employer", "Globex").await;
+        pair.owner_saves("card", "4111 1111 1111 1111").await;
+        pair.owner_saves("job_title", "Nurse").await;
+        pair.owner_removes("industry").await;
+        pair.sync(pool).await;
+
+        assert_eq!(pair.active("employer").await.unwrap().1, "Acme");
+        assert_eq!(pair.active("industry").await.unwrap().1, "Retail");
+        assert_eq!(pair.active("job_title").await.unwrap().1, "Nurse");
+        assert!(pair.rows("card").await.is_empty());
     }
 
     #[tokio::test]

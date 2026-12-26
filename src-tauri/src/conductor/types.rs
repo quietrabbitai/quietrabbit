@@ -125,6 +125,10 @@ pub struct EntityFact {
     pub source_persona_id: String,
     pub cross_persona_export: bool,
     pub origin_persona_id: Option<String>,
+    /// personal_019 (items.id=973): 1 this computer only, 0 the user said it is
+    /// ordinary, None never asked. Read through high_risk::held.
+    #[serde(default)]
+    pub restricted: Option<i64>,
 }
 
 impl EntityFact {
@@ -1028,6 +1032,7 @@ mod tests {
             source_persona_id: source_persona_id.to_owned(),
             cross_persona_export: false,
             origin_persona_id: None,
+            restricted: None,
         }
     }
 

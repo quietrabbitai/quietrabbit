@@ -1197,7 +1197,7 @@ export const commands = {
 	 */
 	purgeAllDevices: (personaId: string, focusId: string) => typedError<DevicePurgeSummary, string>(__TAURI_INVOKE("purge_all_devices", { personaId, focusId })),
 	renameDevice: (personaId: string, focusId: string, device: string, newName: string) => typedError<DeviceSummary, string>(__TAURI_INVOKE("rename_device", { personaId, focusId, device, newName })),
-	setDeviceFact: (personaId: string, focusId: string, device: string, field: string, value: string) => typedError<DeviceFact, string>(__TAURI_INVOKE("set_device_fact", { personaId, focusId, device, field, value })),
+	setDeviceFact: (personaId: string, focusId: string, device: string, field: string, value: string, notOne: boolean) => typedError<DeviceFact, string>(__TAURI_INVOKE("set_device_fact", { personaId, focusId, device, field, value, notOne })),
 	clearDeviceFact: (personaId: string, focusId: string, device: string, field: string) => typedError<null, string>(__TAURI_INVOKE("clear_device_fact", { personaId, focusId, device, field })),
 	/**
 	 *  items.id=952: sets the device's privacy level ("normal", "sensitive" or
@@ -1270,6 +1270,11 @@ export const commands = {
 	useAgainFact: (personaId: string, factId: string) => typedError<null, string>(__TAURI_INVOKE("use_again_fact", { personaId, factId })),
 	/**  Use a stopped section again. Returns how many facts came back. */
 	useAgainSection: (personaId: string, sectionId: string) => typedError<number, string>(__TAURI_INVOKE("use_again_section", { personaId, sectionId })),
+	/**
+	 *  "It isn't one" and "Allow again" (items.id=973): write the fact again as an
+	 *  ordinary one. `fact_id` is the active row. Refused for a recovery phrase.
+	 */
+	releaseHeldFact: (personaId: string, factId: string) => typedError<null, string>(__TAURI_INVOKE("release_held_fact", { personaId, factId })),
 	/**  The card waiting in this chat, if any. */
 	getWebSearchCard: (personaId: string, contextKey: string) => typedError<
 /**  Nothing private was found. */
@@ -1821,6 +1826,10 @@ export type DeviceChange = {
 };
 
 export type DeviceFact = {
+	/**  The fact row id, for release_held_fact. */
+	id: string,
+	/**  items.id=973: set when this fact is never sent to an online service. */
+	held: HeldView | null,
 	field_name: string,
 	label: string,
 	category: string,
@@ -2107,6 +2116,11 @@ export type FactView = {
 	 *  Persona is bridged as this Persona's own (items.id=960).
 	 */
 	copied_in: boolean,
+	/**
+	 *  items.id=973: set when this fact is left out of online services, shares
+	 *  and other Personas.
+	 */
+	held: HeldView | null,
 };
 
 export type FactsTree = {
@@ -2365,6 +2379,14 @@ export type HealthResponse = {
 	 *  pool). Ready / Downloading / Verifying / Unavailable{reason}.
 	 */
 	privacy_filter: PrivacyFilterStatus,
+};
+
+/**  Why a shown fact stays on this computer, for a screen. Never the value. */
+export type HeldView = {
+	/**  A kind id of restricted_fact_kinds.json, or None when only the mark says so. */
+	kind: string | null,
+	/**  False for a recovery phrase: no "It isn't one". */
+	releasable: boolean,
 };
 
 /**

@@ -305,9 +305,11 @@ assert.ok(flat.includes('factLine(section.facts, false)'))
 // The line mark is the pure rule over the same block, and shows both approved words.
 assert.ok(
   flat.includes(
-    'const partly = isPartlyShared(sharingBlock(fact, inGeneral, sharing.load))',
+    'fact.held === null && isPartlyShared(sharingBlock(fact, inGeneral, sharing.load))',
   ),
 )
+// items.id=973: a detail held on this computer has no sharing choices to mark or show.
+assert.ok(flat.includes('{fact.held === null ? ( <FactSharing') || flat.includes('{fact.held === null ? (<FactSharing'))
 assert.ok(flat.includes('{partly && ('))
 assert.ok(flat.includes("title={t('navShell.facts.sharing.partlyTitle')}"))
 assert.ok(flat.includes("{t('navShell.facts.sharing.partly')}"))

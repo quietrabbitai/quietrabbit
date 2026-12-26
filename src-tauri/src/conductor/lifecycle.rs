@@ -7768,6 +7768,7 @@ mod tests {
             source_persona_id: source_persona_id.to_owned(),
             cross_persona_export,
             origin_persona_id: origin_persona_id.map(|s| s.to_owned()),
+            restricted: None,
         }
     }
 

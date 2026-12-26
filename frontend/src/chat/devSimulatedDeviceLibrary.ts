@@ -145,6 +145,8 @@ export class SimulatedDeviceLibrary {
       value: d.facts.get(f.field_name) ?? '',
       recorded_at: '2026-01-02T00:00:00Z',
       kept_out: keptOutAt(d.level, f.field_name),
+      id: `sim-${f.field_name}`,
+      held: null,
     }))
     return ok({
       device: this.summary(d),
@@ -226,6 +228,8 @@ export class SimulatedDeviceLibrary {
       value: v,
       recorded_at: '2026-04-01T00:00:00Z',
       kept_out: keptOutAt(d.level, def.field_name),
+      id: `sim-${def.field_name}`,
+      held: null,
     })
   }
 

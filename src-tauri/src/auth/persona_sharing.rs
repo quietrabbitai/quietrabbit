@@ -61,6 +61,7 @@
 // QUERY STYLE: runtime sqlx::query() / sqlx::QueryBuilder only -- no
 // query!() macros, matching the rest of this codebase.
 
+use crate::conductor::privacy::high_risk;
 use crate::persistence::savepoint::{end_savepoint, rollback_to_and_release};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -244,7 +245,7 @@ pub(crate) async fn load_shared_entity_facts(
     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
         "SELECT id, entity_id, field_name, field_value, sensitivity,
          abstraction_tier2, abstraction_tier3, source, valid_from,
-         created_at, extra_metadata
+         created_at, extra_metadata, restricted
          FROM entity_facts
          WHERE valid_until IS NULL AND cross_persona_export = 0
          AND (entity_id IS NULL",
@@ -263,6 +264,13 @@ pub(crate) async fn load_shared_entity_facts(
 
     let mut facts = Vec::with_capacity(rows.len());
     for r in rows {
+        // items.id=973 (decisions.id=1012 point 2): a detail or secret never goes
+        // to another person or Persona. My Facts says so on the fact itself.
+        let label: String = r.try_get("field_name")?;
+        let value: String = r.try_get("field_value")?;
+        if high_risk::held(&label, &value, r.try_get("restricted")?).is_some() {
+            continue;
+        }
         let metadata_json: String = r.try_get("extra_metadata")?;
         let extra_metadata: serde_json::Value =
             serde_json::from_str(&metadata_json).unwrap_or(serde_json::json!({}));
