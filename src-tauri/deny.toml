@@ -67,6 +67,14 @@ feature-depth = 1
 #db-path = "$CARGO_HOME/advisory-dbs"
 # The url(s) of the advisory databases to use
 #db-urls = ["https://github.com/rustsec/advisory-db"]
+# items.id=1092: which crates an "unmaintained" advisory is reported for.
+# cargo-deny 0.22's default is "workspace": only crates the app depends on
+# directly. With it, 12 of the ignores below matched nothing (cargo deny warned
+# "advisory was not encountered" for each, checked 2026-12-26), and a new
+# notice against any crate we reach through another would pass unseen. "all"
+# is what the list was reviewed for: every crate in the graph. Today every
+# notice it reports is one of the ignores below, so nothing new fails.
+unmaintained = "all"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 #
