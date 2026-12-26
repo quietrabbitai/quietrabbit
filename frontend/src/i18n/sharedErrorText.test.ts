@@ -43,9 +43,14 @@ assert.equal(
   sharedErrorText(t, 'friction_gate_nonce_invalid'),
   'This confirmation has expired. Save your change again to see it.',
 )
+assert.equal(
+  sharedErrorText(t, 'turn_saved_no_reply'),
+  "Your message was saved, but the reply could not be started. You don't need to send it again.",
+)
 assert.deepEqual([...SHARED_ERROR_CODES].sort(), [
   'friction_gate_nonce_invalid',
   'persona_lookup_unavailable',
+  'turn_saved_no_reply',
   'writing_model_needed',
 ])
 // Every listed code has copy, never the raw code.
