@@ -218,7 +218,7 @@ fn high_risk_kind(category: &str) -> Option<Kind> {
 
 /// The name in the review window and the general wording. The names are Export to
 /// Word's (en.json library.export.kind). CHAT-BRAND REVIEW: the general wording.
-fn high_risk_words(kind: Kind) -> (&'static str, &'static str) {
+pub(crate) fn high_risk_words(kind: Kind) -> (&'static str, &'static str) {
     match kind {
         Kind::CardNumber => ("Card number", "[card number]"),
         Kind::BankAccount => ("Bank account number", "[bank account number]"),

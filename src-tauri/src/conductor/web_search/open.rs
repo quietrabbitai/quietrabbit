@@ -5,7 +5,9 @@
 //! RECORDED EXCEPTION (decisions.id=1007 addendum (b)) to the rule that raw values
 //! are never written to the disclosure log: the approved search text is kept
 //! (encrypted, disclosure_log.search_query) so What QR shared can show what left.
-//! It covers that text only.
+//! It covers that text only, and not its high-risk details (items.id=1087,
+//! decisions.id=1012 addendum (10)): the record keeps each one's kind in brackets.
+//! The search itself opens unchanged. Rows written before this are not rewritten.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -14,6 +16,7 @@ use super::address::{clean_query, search_address, QueryError};
 use super::approval::{Answer, Card, Choice, Notice, Owner, Pending, WebSearchStore};
 use super::check::Classifier;
 use super::detect::{card_for, search_allowed, Sources};
+use crate::conductor::privacy::{gate3, high_risk};
 use crate::provider_credentials::opener::UrlOpener;
 
 /// The disclosure log events of a web search.
@@ -155,6 +158,37 @@ pub async fn edit(
     Ok(card)
 }
 
+/// `query` as the record keeps it: every high-risk detail replaced by the review's
+/// general words for its kind. None when the check did not run or a detail is still
+/// found afterwards, and then nothing may be stored.
+fn record_text(query: &str, find: impl Fn(&str) -> Vec<high_risk::Hit>) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut text = query.to_owned();
+        // A second round catches what a replacement joined together.
+        for _ in 0..3 {
+            let mut hits = find(&text);
+            if hits.is_empty() {
+                return Some(text);
+            }
+            hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
+            let mut out = String::new();
+            let mut at = 0;
+            for hit in hits {
+                if hit.start >= at {
+                    out.push_str(&text[at..hit.start]);
+                    out.push_str(gate3::high_risk_words(hit.kind).1);
+                }
+                at = at.max(hit.end);
+            }
+            out.push_str(&text[at..]);
+            text = out;
+        }
+        None
+    }))
+    .ok()
+    .flatten()
+}
+
 /// The app's log: one disclosure_log row in the Persona's encrypted personal.db.
 pub struct DbSearchLog<'a> {
     pub user_id: &'a str,
@@ -170,13 +204,20 @@ impl SearchLog for DbSearchLog<'_> {
         query: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + 'a>> {
         Box::pin(async move {
+            // Here, at the one writer, so no caller can forget it.
+            let kept = match query {
+                Some(q) => Some(record_text(q, high_risk::locate).ok_or_else(|| {
+                    log::warn!("web search: the text could not be checked, so no row is written")
+                })?),
+                None => None,
+            };
             crate::persistence::disclosure_log_store::write_web_search(
                 self.user_id,
                 self.persona_id,
                 self.key_hex,
                 run_id,
                 event_type,
-                query,
+                kept.as_deref(),
             )
             .await
             .map_err(|_| log::warn!("web search: the disclosure row could not be written"))
@@ -415,6 +456,43 @@ pub(crate) mod tests {
             rig.events.lock().unwrap()[0],
             format!("row websearch_opened_private {PROTECTED}")
         );
+    }
+
+    // items.id=1087: what the record keeps of a search.
+    #[test]
+    fn the_record_keeps_every_other_word_as_sent() {
+        for (sent, kept) in [
+            (
+                "card 4111-1111-1111-1111 and 5555555555554444 declined?",
+                "card [card number] and [card number] declined?",
+            ),
+            (
+                "  order number 4111111111111111  ",
+                "  order number 4111111111111111  ",
+            ),
+            ("caf\u{e9} opening hours", "caf\u{e9} opening hours"),
+            (
+                "is password: Rm4!vexed9 safe",
+                "is password: [password] safe",
+            ),
+        ] {
+            assert_eq!(record_text(sent, high_risk::locate).as_deref(), Some(kept));
+        }
+    }
+
+    #[test]
+    fn a_check_that_cannot_run_records_nothing() {
+        let broken = |_: &str| -> Vec<high_risk::Hit> { panic!("no check") };
+        assert_eq!(record_text("card 4111111111111111", broken), None);
+        // A check that finds the same thing again after masking keeps nothing.
+        let stubborn = |_: &str| {
+            vec![high_risk::Hit {
+                kind: high_risk::Kind::Pin,
+                start: 0,
+                end: 1,
+            }]
+        };
+        assert_eq!(record_text("abc", stubborn), None);
     }
 
     #[tokio::test]

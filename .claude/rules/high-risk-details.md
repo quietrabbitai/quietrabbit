@@ -54,7 +54,8 @@ Kind::may_be_denied, and import_sensitivity (J8).
 - FAILS AS BEFORE: the patterns run after Check 1b and a filter failure, timeout or length refusal blocks
   as before. Off the Privacy Filter path (dev build, no handle) a hit blocks (Check 2c).
 - Web search: every hit is removed from the cleaned text; a cleaned text that would still hold one is not
-  offered. "As written" still sends it, and disclosure_log.search_query then keeps it (web-search.md).
+  offered. "As written" still sends it; the record (disclosure_log.search_query) keeps the kind in
+  brackets in its place (web_search/open.rs record_text, decisions.id=1012 addendum (10)).
 - TIME (release-level, 2026-12-26): scan 3 ms at 128 KiB, 20 ms at 1 MB (letters). A review of 128 KiB
   without the filter: 2 ms with no hit, 60 ms with 20, 0.6 s with 200 (database lookups per span). Over
   128 KiB the Privacy Filter path still refuses.

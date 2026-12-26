@@ -2968,4 +2968,54 @@ mod tests {
             }
         }
     }
+
+    // items.id=1087 (decisions.id=1012 addendum (10)): a search sent as written
+    // keeps no high-risk detail in the record.
+    #[tokio::test]
+    async fn a_high_risk_detail_is_masked_in_the_search_record() {
+        use crate::conductor::web_search::open::{DbSearchLog, SearchLog, EVENT_OPENED_PRIVATE};
+        let e = env().await;
+        let log = DbSearchLog {
+            user_id: &e.user,
+            persona_id: &e.persona,
+            key_hex: &e.key,
+        };
+        log.record(
+            "run-m",
+            EVENT_OPENED_PRIVATE,
+            Some("why was card 4111 1111 1111 1111 declined, my passport number is 123456789"),
+        )
+        .await
+        .unwrap();
+
+        let all = summary_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            SharedLogWindow::Everything,
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let items = items_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            &day,
+            &all.groups[0].focus.id,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            items[0].search.as_deref(),
+            Some("why was card [card number] declined, my passport number is [passport number]")
+        );
+    }
 }
