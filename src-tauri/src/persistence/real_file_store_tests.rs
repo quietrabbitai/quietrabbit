@@ -27,7 +27,9 @@ use crate::persistence::entity_store::{
     create_entity, get_entity, list_entities, retire_entity, update_entity, EntityFilter,
     EntityUpdate, OwnerFilter, ParentFilter,
 };
-use crate::persistence::personal_store::{create_entity_fact_with_policy_conn, open_personal_db};
+use crate::persistence::personal_store::{
+    create_entity_fact_with_policy_conn, open_personal_db, save_personal_field,
+};
 use crate::persistence::source_registry_store::{
     apply_source_update, get_source, import_record, list_record_ids_for_source, list_sources,
     mark_source_imported, register_source, set_source_status, RefreshVerdict,
@@ -991,4 +993,31 @@ async fn a_merge_that_needs_a_new_row_is_whole_or_not_at_all() {
         .len(),
         1
     );
+}
+
+// items.id=973 (decisions.id=1012 points 3 and 5): the typed save, on a real file.
+#[tokio::test]
+async fn a_typed_card_is_saved_marked_and_recorded_and_a_password_is_not_saved() {
+    let _env = DataRoot::new().await;
+    let save = |name: &'static str, value: &'static str| {
+        save_personal_field(
+            USER, PERSONA, KEY, name, value, "personal", "user", "self", "pass", "pass", "ipc",
+            None,
+        )
+    };
+    let err = save("password", "Rm4!vexed99").await.unwrap_err();
+    assert_eq!(err.to_string(), "fact_not_saved:password");
+    let id = save("card", "4111 1111 1111 1111").await.unwrap();
+    let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
+    let rows: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT id, restricted FROM entity_facts")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![(id, Some(1))]);
+    let events: Vec<String> = sqlx::query_scalar("SELECT event_type FROM consent_audit_records")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(events, ["high_sensitivity_storage"]);
 }
