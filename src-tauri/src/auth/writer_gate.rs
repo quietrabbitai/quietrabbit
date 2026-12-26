@@ -1761,7 +1761,8 @@ mod tests {
         let ipc = std::fs::read_to_string(src_dir().join("ipc.rs")).unwrap();
         let start = ipc.find("collect_commands![").unwrap();
         let end = start + ipc[start..].find("])").unwrap();
-        let re = regex::Regex::new(r"commands::(\w+)::(\w+),").unwrap();
+        // A generic command is registered with its runtime (`name::<tauri::Wry>`).
+        let re = regex::Regex::new(r"commands::(\w+)::(\w+)(?:::<[\w:]+>)?,").unwrap();
         let registered: Vec<(String, String)> = re
             .captures_iter(&ipc[start..end])
             .map(|c| (c[1].to_owned(), c[2].to_owned()))
@@ -1770,6 +1771,11 @@ mod tests {
             registered.len() > 100,
             "ipc.rs parse found only {} commands",
             registered.len()
+        );
+
+        assert!(
+            registered.contains(&("ingest".to_owned(), "store_ingested_document".to_owned())),
+            "a command registered with its runtime is scanned too"
         );
 
         let mut unleased = Vec::new();
@@ -1852,7 +1858,8 @@ mod tests {
                     continue;
                 };
                 let needle = format!("commands::{module}::{},", &c[1]);
-                if !ipc.contains(&needle) {
+                let generic = format!("commands::{module}::{}::<tauri::Wry>,", &c[1]);
+                if !ipc.contains(&needle) && !ipc.contains(&generic) {
                     missing.push(format!("{module}::{}", &c[1]));
                 }
             }
