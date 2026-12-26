@@ -1626,6 +1626,16 @@ fn record_migrated(path: &Path, prefix: &str, key_hex: Option<&str>) {
     }
 }
 
+/// Whether an open of `path` succeeded in this process since the user's files
+/// were last forgotten.
+#[cfg(test)]
+pub(crate) fn migrated_this_run_for_test(path: &Path) -> bool {
+    migrated_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(path)
+}
+
 /// Efficiency 1 Fix A: forget every file under this user's tree (users/{user_id}/),
 /// so the next open of each migrates it again. Key rotation calls it when it starts
 /// and when it ends, whatever the outcome.
