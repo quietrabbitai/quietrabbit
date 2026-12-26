@@ -21,7 +21,8 @@ Library screen after Chat History (HistoryScreen.tsx). Placeholder copy under na
   withheld. Only routing_tier > 1 rows are read, plus the named tier-1 events of COPIES below. (2) outputs.db focus_runs.id -> focus_id for the
   DISTINCT runs only (chunks of 500), (3) shared.db provider name and mode and Focus display name. The view
   loads from the summary and never pages every row; a group's items load on open. Days are the user's local
-  days (the caller passes the UTC offset). fields_abstracted is read ONLY as json_each keys: no field VALUE
+  days (items.id=1088: DayRule::Local is SQLite's 'localtime', so each row takes the offset in force on
+  its own date; the webview sends no offset; DayRule::Fixed is for tests). fields_abstracted is read ONLY as json_each keys: no field VALUE
   leaves the store (sentinel test plus a source scan), with ONE named exception: search_query, the text of a
   web search the user approved (items.id=939, decisions.id=1007; .claude/rules/web-search.md). The cost is per-row JSON work (a created_at index did
   not help, so none exists); see MEASURED below. A real month is a few hundred rows.

@@ -52,6 +52,7 @@ use tauri::State;
 
 use crate::auth::registry::{key_hex, KeyRegistry};
 use crate::persistence::focus_settings_store;
+use crate::persistence::message_store;
 use crate::persistence::output_store;
 
 /// Whether the Focus owning `focus_id` is in 'protected' profile, per
@@ -101,10 +102,35 @@ pub struct OutputInfo {
     pub document_relationship: String,
     pub parent_output_id: Option<String>,
     pub superseded_by: Option<String>,
+    /// The start of the chat message this output answered, to name it by
+    /// (items.id=1088). Read on each call from the Persona's messages; null for an
+    /// import, a run with no chat, or a chat since deleted.
+    pub request_snippet: Option<String>,
     /// Set on the finalized->potentially-stale Export transition
     /// (decisions.id=421/826), cleared on return. Library's "Exported:
     /// [date][time]" label (items.id=557) is sourced from this field.
     pub exported_at: Option<String>,
+}
+
+/// Fills `request_snippet`. A messages file that cannot be read leaves the names
+/// to the outputs' own text rather than failing the Library.
+async fn with_requests(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    mut outputs: Vec<OutputInfo>,
+) -> Vec<OutputInfo> {
+    let run_ids: Vec<String> = outputs.iter().map(|o| o.focus_run_id.clone()).collect();
+    if run_ids.is_empty() {
+        return outputs;
+    }
+    if let Ok(found) = message_store::request_snippets(user_id, persona_id, key_hex, &run_ids).await
+    {
+        for output in &mut outputs {
+            output.request_snippet = found.get(&output.focus_run_id).cloned();
+        }
+    }
+    outputs
 }
 
 fn to_output_info(record: output_store::OutputRecord) -> OutputInfo {
@@ -124,6 +150,7 @@ fn to_output_info(record: output_store::OutputRecord) -> OutputInfo {
         document_relationship: record.document_relationship,
         parent_output_id: record.parent_output_id,
         superseded_by: record.superseded_by,
+        request_snippet: None,
         exported_at: record.exported_at,
     }
 }
@@ -225,7 +252,7 @@ pub async fn list_outputs(
         }
     }
 
-    Ok(visible)
+    Ok(with_requests(&user_id, &persona_id, &key_hex_str, visible).await)
 }
 
 /// Enforces focus_settings.focus_profile visibility -- an output owned by a
@@ -262,7 +289,11 @@ pub async fn get_output(
         return Err("not_found".to_string());
     }
 
-    Ok(to_output_info(record))
+    let info = vec![to_output_info(record)];
+    with_requests(&user_id, &persona_id, &key_hex_str, info)
+        .await
+        .pop()
+        .ok_or_else(|| "not_found".to_string())
 }
 
 /// Forward set of `output_id` -- every row that names it as predecessor
@@ -304,7 +335,7 @@ pub async fn list_forward_links(
         }
     }
 
-    Ok(visible)
+    Ok(with_requests(&user_id, &persona_id, &key_hex_str, visible).await)
 }
 
 /// Backward link for an `update`-type row -- the row it superseded, if any
@@ -345,7 +376,10 @@ pub async fn get_predecessor(
             if is_protected(&pool, &persona_id, visibility_focus_id(&record)).await? {
                 Ok(None)
             } else {
-                Ok(Some(to_output_info(record)))
+                let info = vec![to_output_info(record)];
+                Ok(with_requests(&user_id, &persona_id, &key_hex_str, info)
+                    .await
+                    .pop())
             }
         }
     }

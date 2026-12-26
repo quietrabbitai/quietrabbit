@@ -393,6 +393,12 @@ export const commands = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
+	 *  The start of the chat message this output answered, to name it by
+	 *  (items.id=1088). Read on each call from the Persona's messages; null for an
+	 *  import, a run with no chat, or a chat since deleted.
+	 */
+	request_snippet: string | null,
+	/**
 	 *  Set on the finalized->potentially-stale Export transition
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
@@ -2815,6 +2821,12 @@ export type OutputInfo = {
 	document_relationship: string,
 	parent_output_id: string | null,
 	superseded_by: string | null,
+	/**
+	 *  The start of the chat message this output answered, to name it by
+	 *  (items.id=1088). Read on each call from the Persona's messages; null for an
+	 *  import, a run with no chat, or a chat since deleted.
+	 */
+	request_snippet: string | null,
 	/**
 	 *  Set on the finalized->potentially-stale Export transition
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:

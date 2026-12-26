@@ -1,0 +1,26 @@
+---
+paths:
+  - "frontend/src/App.tsx"
+  - "frontend/src/main.tsx"
+  - "frontend/src/ErrorBoundary.tsx"
+  - "frontend/src/lib/contextMenu.ts"
+  - "frontend/src/chat/heldSends.ts"
+  - "frontend/src/library/**"
+  - "src-tauri/src/commands/library.rs"
+---
+
+## Small screen rules (items.id=1088)
+- MESSAGE BOX (chat/heldSends.ts). A refused message goes ABOVE what the box holds, and only while the
+  Persona it was sent from is shown; unedited, it leaves the box again on a Persona change (typed text
+  follows, decisions.id=1016). Every change of the box goes through this module.
+- RIGHT-CLICK (release builds). The webview's edit menu only on an enabled, writable text input or
+  textarea; blocked everywhere else (items.id=542).
+- RENDER ERROR. ErrorBoundary wraps App. createRoot's error callbacks log one fixed line: never an error
+  object or message, which can hold personal text. Its window.location.reload() is the one allowed use of
+  `location` (noUntrustedMarkup.test.ts).
+- LIBRARY NAMES (library/documentName.ts). File name, else the first words of the request, else of the text,
+  else "Untitled"; never output_type. The request is OutputInfo.request_snippet, read on each call from
+  messages.db (the user turn before the reply of the output's run, "Continue" skipped). Personal text:
+  never stored or logged.
+- LIBRARY IMPORT. An import that ends after its selection was left reports above the list (same Persona)
+  and re-lists the view now shown (importOutcome.ts importReport).

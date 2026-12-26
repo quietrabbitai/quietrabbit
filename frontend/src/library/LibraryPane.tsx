@@ -30,7 +30,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
 import { commands, type OutputInfo } from '../bindings'
-import { DocumentRow, getDocumentDisplayName } from './DocumentRow'
+import { DocumentRow, getDocumentLinkName } from './DocumentRow'
 import { latestReads, type ReadToken } from '../lib/reads'
 import './LibraryPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
@@ -142,7 +142,7 @@ function LineageLinks({
           onClick={() => onNavigate(lineage.backward as OutputInfo, openView)}
         >
           {t('navShell.libraryPane.lineageBackwardLink', {
-            name: getDocumentDisplayName(lineage.backward, t),
+            name: getDocumentLinkName(lineage.backward, t),
           })}
         </button>
       )}
@@ -154,7 +154,7 @@ function LineageLinks({
           onClick={() => onNavigate(target, openView)}
         >
           {t('navShell.libraryPane.lineageForwardLink', {
-            name: getDocumentDisplayName(target, t),
+            name: getDocumentLinkName(target, t),
           })}
         </button>
       ))}
