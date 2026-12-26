@@ -526,3 +526,48 @@ async fn a_partly_readable_keys_file_keeps_the_list_of_losses() {
     assert!(told.contains(&K::ConsentsAskedAgain), "{told:?}");
     assert!(!told.contains(&K::SettingsUnreadable), "{told:?}");
 }
+
+/// The phrase gate is told that the record was lost with the file, so that it
+/// does not say the person never confirmed; a new confirmation ends that.
+#[tokio::test]
+async fn a_confirmation_lost_with_the_file_is_said_to_be_lost() {
+    let account = Account::new().await;
+    let status = || async {
+        super::get_recovery_phrase_status(
+            account.app.state::<KeyRegistry>(),
+            account.app.state::<sqlx::SqlitePool>(),
+        )
+        .await
+        .unwrap()
+    };
+    account.sign_in(PASSWORD).await.unwrap();
+    assert!(!status().await.confirmation_lost, "nothing was lost");
+    account.app.state::<KeyRegistry>().clear().await;
+    account.closed().await;
+
+    break_first_page(&account.keys());
+    account.sign_in(PASSWORD).await.unwrap();
+    let after = status().await;
+    assert!(!after.confirmed && after.confirmation_lost);
+    // The notice is dismissed and the person signs in again: still so.
+    crate::commands::key_rotation::dismiss_damaged_data_notice(
+        account.app.state::<KeyRegistry>(),
+        account.app.state::<sqlx::SqlitePool>(),
+    )
+    .await
+    .unwrap();
+    assert!(status().await.confirmation_lost);
+
+    let public = account
+        .app
+        .state::<KeyRegistry>()
+        .with_key(|k| (k.user_id.clone(), k.data_key, k.key_epoch))
+        .await
+        .unwrap();
+    crate::persistence::recovery_confirmation_store::record(
+        &public.0, &public.1, public.2, &[7u8; 32],
+    )
+    .await
+    .unwrap();
+    assert!(!status().await.confirmation_lost);
+}

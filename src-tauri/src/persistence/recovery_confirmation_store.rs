@@ -84,6 +84,8 @@ pub async fn record(
     .execute(&mut conn)
     .await?;
     conn.close().await?;
+    // items.id=1083: a confirmation is on record again.
+    crate::auth::keys_salvage::forget_confirmation_lost(user_id);
     Ok(())
 }
 

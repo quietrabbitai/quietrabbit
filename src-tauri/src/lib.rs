@@ -50,6 +50,7 @@ pub mod retry_wait;
 #[cfg(debug_assertions)]
 pub mod rig_hooks;
 pub mod spend;
+pub mod support;
 pub mod task_progress;
 pub mod task_supervision;
 #[cfg(all(test, target_os = "linux"))]

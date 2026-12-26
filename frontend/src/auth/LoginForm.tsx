@@ -22,7 +22,7 @@
 
 import { useEffect, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { commands } from '../bindings'
+import { commands, SUPPORT_ADDRESS } from '../bindings'
 import { CreateAccountForm } from './CreateAccountForm'
 import { finishSignIn } from './finishSignIn'
 import { LOGIN_NO_ACCOUNT } from './firstRun'
@@ -154,7 +154,7 @@ export function LoginForm({ onLoggedIn }: LoginFormProps) {
       <div className="login-form">
         <p role="alert">
           {checkError === 'account_list_lost'
-            ? t('auth.createAccount.listLost')
+            ? t('auth.createAccount.listLost', { contact: SUPPORT_ADDRESS })
             : t('auth.createAccount.checkFailed', { message: checkError })}
         </p>
         <button

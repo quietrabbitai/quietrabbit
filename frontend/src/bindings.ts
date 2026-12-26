@@ -4,6 +4,7 @@ import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 
 /** Commands */
 export const commands = {
+	noteHiddenError: (kind: HiddenErrorKind, sqliteCode: number | null) => typedError<null, string>(__TAURI_INVOKE("note_hidden_error", { kind, sqliteCode })),
 	submitFocusRun: (request: SubmitFocusRunRequest) => typedError<SubmitFocusRunResponse, string>(__TAURI_INVOKE("submit_focus_run", { request })),
 	getRunOutput: (runId: string, personaId: string) => typedError<GetRunOutputResponse, string>(__TAURI_INVOKE("get_run_output", { runId, personaId })),
 	/**
@@ -1312,6 +1313,9 @@ export const commands = {
 	dismissWebSearch: (personaId: string, contextKey: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_web_search", { personaId, contextKey })),
 };
 
+/* Constants */
+export const SUPPORT_ADDRESS = "hello@quietrabbit.ai" as const;
+
 /* Types */
 export type ActiveBoardResponse = {
 	topics: TopicInfo[],
@@ -2443,6 +2447,8 @@ export type HeldView = {
 	releasable: boolean,
 };
 
+export type HiddenErrorKind = "damaged" | "internal";
+
 /**
  *  Why a credential change did not happen (or did not finish). Frontend-safe:
  *  no path, id or secret in any variant.
@@ -3506,6 +3512,11 @@ export type RecoveryPhraseStatus = {
 	 *  can be shown. False and unconfirmed: a new phrase has to be made.
 	 */
 	first_phrase_available: boolean,
+	/**
+	 *  Unconfirmed because a damaged settings file lost the record, not
+	 *  because the person never confirmed (items.id=1083).
+	 */
+	confirmation_lost: boolean,
 };
 
 export type ReenterStepRequest = {
@@ -4315,12 +4326,14 @@ export type WritersChoice = "ask" | "finish_first" | "stop_and_save";
 export type ZoomDirection = "In" | "Out" | "Reset";
 
 /* Tauri Specta runtime */
+import { commandError } from "./lib/commandError.ts";
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {
     try {
         return { status: "ok", data: await result };
     } catch (e) {
         if (e instanceof Error) throw e;
-        return { status: "error", error: e as any };
+        return { status: "error", error: commandError(e) as any };
     }
 }
+
 

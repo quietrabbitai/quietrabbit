@@ -171,6 +171,14 @@ shared.db is plaintext and writable by anything running as the user.
   needs the same record. No new account is offered or made
   while account folders exist (`account_list_lost`).
 - With nothing of a keys file readable the notice is one sentence (`settings_unreadable`), not the list.
+- Persona names: persistence/persona_label_store.rs keeps a second copy of name, type and colour in each
+  Persona's personal.db (personal_020). persona_registry stays the authority; the copy is read only for a
+  Persona with no registry row, at sign-in and after personal.db is set aside, then `names` is in the notice
+  only if some stayed lost. Only that file names the table (test), so nothing carries it off the computer.
+  Nothing changes a Persona's type today. WHOEVER ADDS A RENAME OR TYPE CHANGE MUST WRITE THE COPY TOO, and
+  must not let an older copy restore a looser type.
+- No raw database or file-system text reaches a screen: bindings' typedError goes through
+  frontend/src/lib/commandError.ts; a `catch` of a thrown error uses `thrownText`.
 
 ## Files in use during a key change (items.id=798, review AUTH-7)
 - On Windows, OS errors 5, 32 and 33 (another program has the file open) are transient: the item's

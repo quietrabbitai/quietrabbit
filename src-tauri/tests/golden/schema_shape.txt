@@ -844,6 +844,12 @@ TABLE persona_floor_consent
   abstraction_tier INTEGER notnull=0 pk=0 default=None
   consent_timestamp TEXT notnull=1 pk=0 default=None
   consent_version TEXT notnull=1 pk=0 default=None
+TABLE persona_label
+  persona_id TEXT notnull=0 pk=1 default=None
+  display_name TEXT notnull=1 pk=0 default=None
+  persona_type TEXT notnull=1 pk=0 default=None
+  color TEXT notnull=0 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
 TABLE pf_remembered_answers
   id TEXT notnull=1 pk=1 default=None
   persona_id TEXT notnull=1 pk=0 default=None

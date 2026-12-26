@@ -13,10 +13,12 @@ import {
   countsAsFailedCheck,
   createErrorSuffix,
   gateView,
+  newPhraseIntro,
   isRefusal,
   isStuckPrompt,
   offersSkipAfterFailedChecks,
   phraseReminder,
+  unconfirmedPhrase,
   LOGIN_NO_ACCOUNT,
   NO_PENDING_PHRASE,
   TRIES_BEFORE_SHOWING_AGAIN,
@@ -31,10 +33,13 @@ const en = JSON.parse(read('..', 'i18n', 'en.json')) as {
 }
 
 // -- the gate --------------------------------------------------------------
-assert.equal(gateView({ confirmed: true, first_phrase_available: false }), 'open')
-assert.equal(gateView({ confirmed: true, first_phrase_available: true }), 'open')
-assert.equal(gateView({ confirmed: false, first_phrase_available: true }), 'firstPhrase')
-assert.equal(gateView({ confirmed: false, first_phrase_available: false }), 'newPhrase')
+assert.equal(gateView({ confirmed: true, first_phrase_available: false, confirmation_lost: false }), 'open')
+assert.equal(gateView({ confirmed: true, first_phrase_available: true, confirmation_lost: false }), 'open')
+assert.equal(gateView({ confirmed: false, first_phrase_available: true, confirmation_lost: false }), 'firstPhrase')
+assert.equal(gateView({ confirmed: false, first_phrase_available: false, confirmation_lost: false }), 'newPhrase')
+// items.id=1083: a record lost with a damaged file is not "you never confirmed".
+assert.equal(newPhraseIntro({ confirmed: false, first_phrase_available: false, confirmation_lost: false }), 'never')
+assert.equal(newPhraseIntro({ confirmed: false, first_phrase_available: false, confirmation_lost: true }), 'settingsDamaged')
 
 // -- wrong words: the words come back, nothing else happens ----------------
 let tries = 0
@@ -126,6 +131,13 @@ assert.ok(flow.includes('if (stuck) onRefused?.()'), 'a stuck task')
 // -- the reminder ----------------------------------------------------------
 assert.equal(phraseReminder('confirmed'), null)
 assert.equal(phraseReminder('none'), 'missing')
+// A record lost with a damaged file is not "you have none": it has its own
+// state from the gate to the line at the top.
+const lost = { confirmed: false, first_phrase_available: false, confirmation_lost: true }
+assert.equal(unconfirmedPhrase(lost), 'lost')
+assert.equal(unconfirmedPhrase({ ...lost, confirmation_lost: false }), 'none')
+assert.equal(phraseReminder('lost'), 'lost')
+assert.ok(read('PhraseGate.tsx').includes('knownUnconfirmed.current = unconfirmedPhrase(result.data)'))
 // A failed check is never a confirmation, and never offers to replace a phrase.
 assert.equal(phraseReminder('unknown'), 'unchecked')
 
@@ -139,13 +151,16 @@ const reminder = read('..', 'navShell', 'PhraseReminder.tsx')
 assert.ok(!/dismiss\w*\(|onClose|return null|setFilled\(false\)/i.test(reminder))
 assert.ok(reminder.includes('<output>') && !reminder.includes('role="alert"'))
 assert.ok(read('..', 'App.tsx').includes('phraseReminder={phraseReminder(phrase)}'))
-assert.match(reminder, /\{kind === 'missing' && \(\s*<button[^>]*onClick=\{onMakeOne\}/)
-assert.match(reminder, /kind === 'missing'\s*\? t\('auth\.phraseReminder\.text'\)\s*: t\('auth\.phraseReminder\.unchecked'\)/)
+assert.match(reminder, /\{kind !== 'unchecked' && \(\s*<button[^>]*onClick=\{onMakeOne\}/)
+for (const key of ['text', 'lost', 'unchecked']) {
+  assert.ok(reminder.includes(`t('auth.phraseReminder.${key}')`), key)
+}
 
 // -- what the sign-in screen says after a new phrase -----------------------
 const changed = 'recovery_phrase_changed'
 assert.equal(shownLockReason(changed, 'phraseGate', 'unknown'), 'recovery_phrase_set')
 assert.equal(shownLockReason(changed, 'loggedIn', 'none'), 'recovery_phrase_set')
+assert.equal(shownLockReason(changed, 'loggedIn', 'lost'), 'recovery_phrase_set')
 assert.equal(shownLockReason(changed, 'loggedIn', 'confirmed'), changed)
 assert.equal(shownLockReason(changed, 'loggedIn', 'unknown'), changed)
 assert.equal(shownLockReason('idle', 'phraseGate', 'none'), 'idle')

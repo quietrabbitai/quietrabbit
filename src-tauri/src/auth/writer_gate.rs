@@ -1510,6 +1510,7 @@ mod tests {
     /// Registered IPC commands that take the session's KeyRegistry but do not
     /// take a lease, each with the reason it is safe (or required) to skip.
     const COMMAND_EXEMPT: &[(&str, &str)] = &[
+        ("screen_errors::note_hidden_error", SESSION_CHECK_ONLY),
         (
             "document_export::check_document_export",
             "items.id=1051: reads one document under a lease taken in document_export::load.",

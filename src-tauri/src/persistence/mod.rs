@@ -48,6 +48,7 @@ pub mod path_segment;
 #[cfg(test)]
 mod path_segment_tests;
 pub mod persona_import_alias_store;
+pub mod persona_label_store;
 pub mod persona_registry_store;
 pub mod persona_store;
 pub mod personal_store;

@@ -84,6 +84,9 @@ pub struct RecoveryPhraseStatus {
     /// The first phrase of a just-created account is still in memory, so it
     /// can be shown. False and unconfirmed: a new phrase has to be made.
     pub first_phrase_available: bool,
+    /// Unconfirmed because a damaged settings file lost the record, not
+    /// because the person never confirmed (items.id=1083).
+    pub confirmation_lost: bool,
 }
 
 /// `confirm_first_recovery_phrase`: the words were not the ones asked for. It
@@ -1125,6 +1128,14 @@ async fn install_session(
     let install_started = std::time::Instant::now();
     let phase_started = std::time::Instant::now();
     let personal_key_hex_for_sync = key_hex(&data_key);
+    // items.id=1083: before anything lists a Persona.
+    crate::persistence::persona_label_store::reconcile(pool, user_id, &personal_key_hex_for_sync)
+        .await;
+    log::info!(
+        "finish_login: Persona names took {} ms for user={user_id}",
+        phase_started.elapsed().as_millis()
+    );
+    let phase_started = std::time::Instant::now();
     // items.id=1038: the other accounts on this computer read this account's
     // identity and current sharing key from shared.db.
     if let Err(e) = crate::auth::persona_identity::publish(
@@ -1729,6 +1740,7 @@ pub async fn get_recovery_phrase_status(
     Ok(RecoveryPhraseStatus {
         confirmed,
         first_phrase_available,
+        confirmation_lost: !confirmed && crate::auth::keys_salvage::confirmation_was_lost(&user_id),
     })
 }
 
@@ -1802,6 +1814,10 @@ pub async fn get_session(
 #[cfg(test)]
 #[path = "auth_damaged_file_tests.rs"]
 mod damaged_file_tests;
+
+#[cfg(test)]
+#[path = "persona_label_tests.rs"]
+mod persona_label_tests;
 
 #[cfg(test)]
 mod tests {

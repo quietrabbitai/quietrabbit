@@ -35,3 +35,11 @@ assert.deepEqual(
 )
 
 console.log('damagedDataLines.test.ts: all assertions passed')
+
+// items.id=1083 (hand check): the app centres its text, so the list says left
+// for itself; and the floating notice stays above the corner button.
+{
+  const css = fs.readFileSync(new URL('./DamagedData.css', import.meta.url), 'utf8')
+  assert.match(css, /\.damaged-data \{[^}]*text-align: left;/)
+  assert.match(css, /\.damaged-data--notice \{[^}]*bottom: 56px;/)
+}
