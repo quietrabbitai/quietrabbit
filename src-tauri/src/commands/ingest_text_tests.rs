@@ -29,6 +29,7 @@ struct Env {
 impl Drop for Env {
     fn drop(&mut self) {
         crate::ollama_sidecar::force_trust_for_test(false);
+        PARSE_IN_PROCESS.store(false, std::sync::atomic::Ordering::SeqCst);
         match &self.saved_root {
             Some(v) => std::env::set_var("QR_DATA_ROOT", v),
             None => std::env::remove_var("QR_DATA_ROOT"),
@@ -42,6 +43,7 @@ impl Env {
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("QR_DATA_ROOT", dir.path());
+        PARSE_IN_PROCESS.store(true, std::sync::atomic::Ordering::SeqCst);
         let pool = crate::test_support::memory_pool_with_persona(USER, PERSONA).await;
         let app = crate::test_support::mock_app_with_registry(pool.clone());
         app.manage(OllamaClient::new());
@@ -214,4 +216,104 @@ async fn utf_8_is_mirrored_as_before() {
     assert_eq!(env.text(&id).await.as_deref(), Some("made up café"));
     assert_eq!(env.state(&id).await, None);
     assert!(env.notices().await.is_empty());
+}
+
+const PDF_NO_TEXT: &str = r#"{"kind":"pdf_no_text"}"#;
+
+/// A PDF with one page for each content stream.
+fn pdf(pages: &[String]) -> Vec<u8> {
+    let n = pages.len();
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+    ];
+    for (i, content) in pages.iter().enumerate() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> \
+             /MediaBox [0 0 200 200] /Contents {} 0 R >>",
+            5 + 2 * i
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, obj) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f\r\n", objects.len() + 1).as_bytes(),
+    );
+    for off in &offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n\r\n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn line(text: &str) -> String {
+    format!("BT /F1 12 Tf 100 10 Td ({text}) Tj ET")
+}
+
+/// A page that draws something and writes nothing, as a scanner's does.
+fn picture() -> String {
+    "q 100 0 0 100 0 0 cm Q".to_owned()
+}
+
+#[tokio::test]
+async fn a_pdf_with_no_text_says_so() {
+    let env = Env::new().await;
+    let numbered: Vec<String> = (1..=12).map(|n| line(&n.to_string())).collect();
+    for (name, pages) in [
+        ("scan.pdf", vec![picture(), picture()]),
+        ("blank.PDF", vec![line("   ")]),
+        ("numbered.pdf", numbered),
+    ] {
+        let id = env.import(name, &pdf(&pages)).await;
+        assert_eq!(
+            env.state(&id).await.as_deref(),
+            Some(output_store::TEXT_STATE_PDF_NO_TEXT),
+            "{name}: {:?}",
+            env.text(&id).await
+        );
+    }
+    assert_eq!(env.notices().await, [PDF_NO_TEXT; 3]);
+}
+
+#[tokio::test]
+async fn a_pdf_with_little_text_says_nothing() {
+    let env = Env::new().await;
+    for (name, text) in [
+        ("word.pdf", "Hi"),
+        ("sum.pdf", "Total 4"),
+        ("price.pdf", "12.50"),
+    ] {
+        let id = env.import(name, &pdf(&[line(text), picture()])).await;
+        assert_eq!(env.state(&id).await, None, "{name}");
+    }
+    // Only a PDF: a text file of numbers is what its writer put there.
+    let id = env.import("numbers.txt", b"1 2 3").await;
+    assert_eq!(env.state(&id).await, None);
+    assert!(env.notices().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_pdf_that_cannot_be_parsed_keeps_its_notice() {
+    let env = Env::new().await;
+    let id = env.import("broken.pdf", b"not a pdf at all").await;
+    assert_eq!(env.state(&id).await, None);
+    assert_eq!(env.text(&id).await, None);
+    assert_eq!(env.notices().await, [r#"{"kind":"extracted_text"}"#]);
 }

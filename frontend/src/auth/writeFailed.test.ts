@@ -23,6 +23,7 @@ assert.equal(writeFailedSuffix('extracted_text'), 'extractedText')
 assert.equal(writeFailedSuffix('image_unreadable'), 'imageUnreadable')
 assert.equal(writeFailedSuffix('text_encoding'), 'textEncoding')
 assert.equal(writeFailedSuffix('image_waiting'), 'imageWaiting')
+assert.equal(writeFailedSuffix('pdf_no_text'), 'pdfNoText')
 for (const kind of ['something_new', '', 'toString', '__proto__']) {
   assert.equal(writeFailedSuffix(kind), 'generic', kind)
 }
@@ -37,4 +38,14 @@ const en = JSON.parse(fs.readFileSync(path.join(here, '..', 'i18n', 'en.json'), 
 for (const suffix of allWriteFailedSuffixes()) {
   assert.equal(typeof en.auth.writeFailed[suffix], 'string', `auth.writeFailed.${suffix} is missing`)
 }
+// items.id=1090: View says why a document shows no text, whatever stands in it:
+// a PDF with no readable text can hold page numbers.
+const pane = fs.readFileSync(path.join(here, '..', 'library', 'LibraryPane.tsx'), 'utf8')
+assert.match(pane, /\{viewedOutput && viewedOutput\.text_state !== null && \(/)
+const states = (
+  JSON.parse(fs.readFileSync(path.join(here, '..', 'i18n', 'en.json'), 'utf8')) as {
+    navShell: { libraryPane: { textState: Record<string, string> } }
+  }
+).navShell.libraryPane.textState
+assert.equal(typeof states.pdf_no_text, 'string')
 console.log('writeFailed.test.ts: all assertions passed')

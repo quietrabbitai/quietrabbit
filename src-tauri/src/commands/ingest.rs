@@ -207,6 +207,13 @@ impl Mirror {
     }
 }
 
+/// items.id=1090: a PDF that was parsed and holds no readable text. One that
+/// could not be parsed has no mirror, and is not this.
+pub(crate) fn is_pdf_without_text(filename: &str, mirror: Option<&str>) -> bool {
+    document_kind(Path::new(filename)) == Some(DocumentKind::Pdf)
+        && mirror.is_some_and(doc_parse::has_no_readable_text)
+}
+
 /// items.id=1090: the mirror of a text file. UTF-8, or UTF-16 that says so
 /// with its byte order mark; None for anything else. Nothing is guessed: every
 /// byte string is "valid" in an 8-bit encoding such as Windows-1252, so one
@@ -403,7 +410,8 @@ fn say_if_image_reader_is_missing<R: tauri::Runtime>(app_handle: tauri::AppHandl
 /// never fails the upload: any failure (a corrupt or encrypted file, a crash,
 /// the memory cap, the timeout, text over the size cap) gives `Mirror::Absent`
 /// plus the reason, and the caller tells the user once the document is stored.
-/// A scanned PDF that parses to empty text is a success, not a failure.
+/// A scanned PDF that parses to empty text is a success, not a failure
+/// ([`is_pdf_without_text`]).
 async fn extract_mirror(path: &Path, bytes: &Arc<Vec<u8>>) -> Extraction {
     let Some(kind) = document_kind(path) else {
         return Extraction {
@@ -423,10 +431,18 @@ async fn extract_mirror(path: &Path, bytes: &Arc<Vec<u8>>) -> Extraction {
     }
 }
 
+#[cfg(test)]
+static PARSE_IN_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Linux: the parser runs in a child process of this binary under a memory cap,
 /// a CPU limit and a wall-clock kill (doc_parse.rs, items.id=837).
 #[cfg(target_os = "linux")]
 async fn extract_text(kind: DocumentKind, bytes: &Arc<Vec<u8>>) -> Result<String, String> {
+    // A test binary has no parse mode to start.
+    #[cfg(test)]
+    if PARSE_IN_PROCESS.load(std::sync::atomic::Ordering::SeqCst) {
+        return doc_parse::parse_document_text(kind, bytes).map_err(|e| e.to_string());
+    }
     doc_parse::extract_in_child(
         &doc_parse::ParseCommand::this_executable(kind),
         bytes,
@@ -595,6 +611,15 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
         }
     }
 
+    let pdf_no_text = is_pdf_without_text(&original_filename, extraction.mirror.view(&bytes));
+    let text_state = if ocr_eligible {
+        Some(output_store::TEXT_STATE_IMAGE_PENDING)
+    } else if encoding_unread {
+        Some(output_store::TEXT_STATE_ENCODING)
+    } else {
+        pdf_no_text.then_some(output_store::TEXT_STATE_PDF_NO_TEXT)
+    };
+
     let output_id = uuid::Uuid::new_v4().to_string();
     persist_ingested_document(
         &user_id,
@@ -609,11 +634,7 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
         &original_filename,
         &bytes,
         extraction.mirror.view(&bytes),
-        if ocr_eligible {
-            Some(output_store::TEXT_STATE_IMAGE_PENDING)
-        } else {
-            encoding_unread.then_some(output_store::TEXT_STATE_ENCODING)
-        },
+        text_state,
     )
     .await?;
 
@@ -631,6 +652,10 @@ pub async fn store_ingested_document<R: tauri::Runtime>(
 
     if encoding_unread {
         crate::write_failure::notice(&app_handle, crate::write_failure::Lost::TextEncoding);
+    }
+
+    if pdf_no_text {
+        crate::write_failure::notice(&app_handle, crate::write_failure::Lost::PdfNoText);
     }
 
     // items.id=1090: the row is marked as waiting, and image_text.rs alone

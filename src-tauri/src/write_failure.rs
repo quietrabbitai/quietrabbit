@@ -49,6 +49,9 @@ pub enum Lost {
     /// items.id=1090: not lost, only waiting: an imported image whose text is
     /// read once the image reader is installed ([`notice`]).
     ImageWaiting,
+    /// items.id=1090: not lost, not there: an imported PDF with no readable
+    /// text, which may be a scan ([`notice`]).
+    PdfNoText,
 }
 
 impl Lost {
@@ -64,6 +67,7 @@ impl Lost {
             Lost::ImageText => "image_unreadable",
             Lost::TextEncoding => "text_encoding",
             Lost::ImageWaiting => "image_waiting",
+            Lost::PdfNoText => "pdf_no_text",
         }
     }
 }
@@ -243,6 +247,7 @@ mod tests {
             Lost::ImageText,
             Lost::TextEncoding,
             Lost::ImageWaiting,
+            Lost::PdfNoText,
         ];
         let names: std::collections::BTreeSet<&str> = kinds.iter().map(|k| k.as_str()).collect();
         assert_eq!(names.len(), kinds.len(), "no two kinds share a name");
