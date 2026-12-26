@@ -35,6 +35,7 @@ import { latestReads, type ReadToken } from '../lib/reads'
 import './LibraryPane.css'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 import { importOutcome, importReport } from './importOutcome.ts'
+import { escapeClosesView } from './viewClose.ts'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
 import { CopyReviewModal } from '../copyReview/CopyReviewModal'
@@ -356,6 +357,17 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     setPendingLineageTarget(null)
   }, [outputs, pendingLineageTarget, applyLineageSelection])
 
+  // items.id=1088: back to the list, at the row the document was opened from.
+  const paneRef = useRef<HTMLElement>(null)
+  const closeView = useCallback(() => {
+    setAction(null)
+    setViewedOutput(null)
+    setViewError(null)
+    const row = paneRef.current?.querySelector<HTMLElement>(`[data-output-id="${selectedOutputId}"]`)
+    row?.scrollIntoView({ block: 'nearest' })
+    row?.focus()
+  }, [selectedOutputId])
+
   // 'Copy document': the stored text, read fresh, then the review.
   const handleCopy = useCallback(() => {
     if (selectedOutputId === null) return
@@ -554,7 +566,16 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
       : 'navShell.libraryPane.viewLibraryLink'
 
   return (
-    <div className="library-pane">
+    <section
+      className="library-pane"
+      aria-label={t('navShell.libraryPane.listHeading')}
+      ref={paneRef}
+      onKeyDown={(e) => {
+        if (!escapeClosesView(e.key, action, copyState.phase)) return
+        e.preventDefault()
+        closeView()
+      }}
+    >
       <div className="library-pane__heading-row">
         <h2 className="library-pane__heading">
           {t(
@@ -656,7 +677,11 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
       )}
 
       {action === 'view' && (
-        <div className="library-pane__action-pane">
+        // Focusable, so a click on the text keeps the keyboard in the pane.
+        <div className="library-pane__action-pane" tabIndex={-1}>
+          <button type="button" className="library-pane__close" onClick={closeView}>
+            {t('navShell.libraryPane.closeView')}
+          </button>
           {(viewedLineage.backward !== null || viewedLineage.forward.length > 0) && (
             <div className="library-pane__document-header">
               <LineageLinks lineage={viewedLineage} onNavigate={navigateToLineageTarget} openView={true} />
@@ -718,6 +743,6 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         review={copyReview}
         labels={{ focusContext: t('copyReview.focusContext') }}
       />
-    </div>
+    </section>
   )
 }

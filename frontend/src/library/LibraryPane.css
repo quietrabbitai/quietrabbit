@@ -142,3 +142,9 @@
   background: var(--surface);
   color: var(--text);
 }
+
+/* items.id=1088 */
+.library-pane__close {
+  float: right;
+  margin: 0 0 4px 8px;
+}

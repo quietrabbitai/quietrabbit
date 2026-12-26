@@ -659,6 +659,7 @@
       "itemLabel": "{{type}} -- {{date}}",
       "detailLoadError": "Could not load this output: {{message}}",
       "viewButton": "View",
+      "closeView": "Close",
       "copyButton": "Copy document",
       "importButton": "Import new version",
       "importPending": "Importing…",

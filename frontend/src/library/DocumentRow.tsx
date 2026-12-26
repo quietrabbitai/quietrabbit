@@ -139,6 +139,7 @@ export function DocumentRow({
       type="button"
       className="document-row document-row--interactive"
       data-selected={selected ? '' : undefined}
+      data-output-id={output.id}
       onClick={onSelect}
     >
       <span className="document-row__name">{name}</span>
