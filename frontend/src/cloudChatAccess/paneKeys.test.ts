@@ -59,16 +59,20 @@ send(after(0, 2))
 await new Promise<void>((done) => send(async () => done()))
 assert.deepEqual(order, [1, 2])
 
-// Both hit layers go through these, for keys, clicks, moves and the wheel.
+// Keys, composed text, clicks, moves and the wheel all go through the one
+// queue, from both hit layers and their text field.
 const here = path.dirname(fileURLToPath(import.meta.url))
 for (const file of ['PaneHitLayer.tsx', 'PopupHitLayer.tsx']) {
   const src = fs.readFileSync(path.join(here, file), 'utf8')
-  assert.match(src, /keyDownStrokes\(/, file)
-  assert.match(src, /keyUpStrokes\(/, file)
   const forwards = src.match(/commands\.forward\w+\(/g) ?? []
   const queued = src.match(/sendInput\(\(\) =>\s*commands\.forward\w+\(/g) ?? []
   assert.ok(forwards.length >= 4, file)
   assert.equal(queued.length, forwards.length, `${file}: an input call skips the queue`)
 }
+// The text field picks between the pane's and the popup's command inside one
+// queued call, for keys and for composed text.
+const field = fs.readFileSync(path.join(here, 'PaneTextTarget.tsx'), 'utf8')
+assert.equal((field.match(/commands\.forward\w+\(/g) ?? []).length, 4)
+assert.equal((field.match(/sendInput\(\(\) =>\s*popup\s*\?\s*commands\.forward/g) ?? []).length, 2)
 
 console.log('paneKeys: all assertions passed')

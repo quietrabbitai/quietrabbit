@@ -676,6 +676,8 @@ export function CloudChatAccessPane({
       ? { [activeProviderId]: popupRects[activeProviderId] }
       : {}
 
+  const providerNames = Object.fromEntries(providers.map((p) => [p.id, p.name]))
+
   // items.id=501 slice 1: see the empty-persona body below.
   const handleEmptyPersonaBodyActivate = () => {
     if (dominant === 'cloudChat') {
@@ -691,11 +693,11 @@ export function CloudChatAccessPane({
       data-dominant={dominant}
       data-floor={floor ? '' : undefined}
     >
-      <PaneHitLayer rects={paneRects} />
+      <PaneHitLayer rects={paneRects} labels={providerNames} covered={Object.keys(activePopupRects)} />
       {/* items.id=234: mounted AFTER PaneHitLayer -- DOM source order alone
           resolves popup-vs-parent-pane hit-test precedence in any
           overlapping region (see PopupHitLayer's own doc). */}
-      <PopupHitLayer popups={activePopupRects} />
+      <PopupHitLayer popups={activePopupRects} labels={providerNames} />
 
       <div
         className="cloud-chat-access-pane__qr"

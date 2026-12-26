@@ -11,25 +11,26 @@
 // landed on it over the forward_pane_mouse_click/_move/_wheel/_key IPC
 // commands.
 //
-// Keyboard forwarding (items.id=332): the tabIndex/.focus() below, already
-// in place before keyboard support existed (see onPointerDown), is what
-// gives this div real DOM focus to receive onKeyDown/onKeyUp from -- no
-// separate focus wiring needed. See forward_pane_key's own doc
-// (commands/cloud_chat_pane.rs) for what is sent about a key.
+// Keyboard (items.id=332, 1076): a pointer-down here gives the keyboard to the
+// pane's PaneTextTarget, which forwards keys and composed text.
 
-import { useCallback, useEffect, useRef } from 'react'
+import { Fragment, useCallback, useEffect, useRef } from 'react'
 import {
   commands,
   type PaneEventModifiers,
   type PaneMouseButton,
-  type ZoomDirection,
 } from '../bindings'
 import { sendInput } from './inputQueue'
-import { keyDownStrokes, keyUpStrokes, type PaneKeyStroke } from './paneKeys'
+import { zoomDirectionForKey } from './paneKeys'
+import { PaneTextTarget, type PaneTextHandle } from './PaneTextTarget'
 import type { PanePixelRect } from './paneLayout'
 
 export interface PaneHitLayerProps {
   rects: Record<string, PanePixelRect>
+  /** Provider names, for the text field's accessible name. */
+  labels: Record<string, string>
+  /** items.id=1076: panes under an open popup, which takes over from them. */
+  covered: string[]
 }
 
 /** Matches pane_host.rs's own `PIXELS_PER_SCROLL_UNIT` (the GDK-path
@@ -72,43 +73,7 @@ function domButton(button: number): PaneMouseButton | null {
 
 const PROVIDER_ID_ATTR = 'data-provider-id'
 
-/** items.id=332: DOM `KeyboardEvent.keyCode` is deprecated but still
- *  populated by every engine following the long-standing web-platform
- *  convention of matching Windows virtual-key codes -- exactly what CEF's
- *  `KeyEvent::windows_key_code` expects regardless of platform. See
- *  `forward_pane_key`'s own doc (commands/cloud_chat_pane.rs); the physical key
- *  goes along as DOM `code` (items.id=1076). Which events a key sends is
- *  paneKeys.ts. */
-function forwardKeys(providerId: string, strokes: PaneKeyStroke[], modifiers: PaneEventModifiers) {
-  for (const { type, keyCode, code, character } of strokes) {
-    sendInput(() => commands.forwardPaneKey(providerId, type, keyCode, code, character, modifiers))
-  }
-}
-
-/** items.id=364: Ctrl+=/Ctrl+-/Ctrl+0 are intercepted here rather than
- *  forwarded to CEF as ordinary keys -- a Chrome-runtime CEF browser has no
- *  window chrome of its own to bind these as a zoom accelerator (that's
- *  normally a browser-UI concern), so this app applies the zoom itself via
- *  `adjustPaneZoom` (see `ZoomDirection`'s own doc, commands/cloud_chat_pane.rs).
- *  `'='`/`'+'` both map to zoom-in since the physical key that types '+' on
- *  a US layout requires Shift, and browsers report that combo's `e.key` as
- *  `'+'`, not `'='`. */
-function zoomDirectionForKey(e: KeyboardEvent): ZoomDirection | null {
-  if (!e.ctrlKey) return null
-  switch (e.key) {
-    case '=':
-    case '+':
-      return 'In'
-    case '-':
-      return 'Out'
-    case '0':
-      return 'Reset'
-    default:
-      return null
-  }
-}
-
-export function PaneHitLayer({ rects }: PaneHitLayerProps) {
+export function PaneHitLayer({ rects, labels, covered }: PaneHitLayerProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null)
 
   // Coalesces pointermove to at most one forwarded event per animation
@@ -145,6 +110,7 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
   // Last button pressed per pane that hasn't seen its matching pointerup
   // yet -- used to synthesize a balanced release if the pointer is instead
   // cancelled (see onPointerCancel).
+  const textTargets = useRef<Record<string, PaneTextHandle | null>>({})
   const lastButtonDown = useRef<Record<string, { button: PaneMouseButton; detail: number }>>({})
 
   const scheduleMove = useCallback(
@@ -193,6 +159,13 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
     ))
   }, [])
 
+  // A provider id is a plain slug, so a comma-joined key is a stable
+  // dependency.
+  const coveredIds = covered.join(',')
+  useEffect(() => {
+    for (const providerId of coveredIds.split(',')) textTargets.current[providerId]?.finish()
+  }, [coveredIds])
+
   // Wheel needs a real (non-passive) native listener, not React's onWheel:
   // React registers wheel (and touchstart/touchmove) handlers as passive by
   // default, silently making preventDefault() a no-op -- and preventDefault
@@ -219,14 +192,13 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
   return (
     <div ref={wrapperRef} style={{ position: 'fixed', inset: 0, pointerEvents: 'none' }}>
       {Object.entries(rects).map(([providerId, rect]) => (
+        <Fragment key={providerId}>
         <div
-          key={providerId}
           // Invisible input-forwarding surface, not a UI control -- the
           // role only satisfies jsx-a11y/no-static-element-interactions
           // (items.id=588) and has no effect on event dispatch.
           role="presentation"
           {...{ [PROVIDER_ID_ATTR]: providerId }}
-          tabIndex={-1}
           style={{
             position: 'absolute',
             left: rect.left,
@@ -236,11 +208,14 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
             pointerEvents: 'auto',
             touchAction: 'none',
           }}
+          onMouseDown={(e) => e.preventDefault()}
           onPointerDown={(e) => {
             const button = domButton(e.nativeEvent.button)
             if (button === null) return
             e.currentTarget.setPointerCapture(e.pointerId)
-            e.currentTarget.focus()
+            // items.id=1076: the textarea takes the keyboard, and ends any
+            // composition BEFORE the click goes.
+            textTargets.current[providerId]?.pointerDown(e.nativeEvent.offsetX, e.nativeEvent.offsetY)
             const detail = e.nativeEvent.detail || 1
             flushPendingMove(providerId)
             lastButtonDown.current[providerId] = { button, detail }
@@ -321,20 +296,23 @@ export function PaneHitLayer({ rects }: PaneHitLayerProps) {
               domModifiers(e.nativeEvent),
             )
           }}
-          onKeyDown={(e) => {
-            e.preventDefault()
-            const zoomDirection = zoomDirectionForKey(e.nativeEvent)
-            if (zoomDirection) {
-              void commands.adjustPaneZoom(providerId, zoomDirection)
-              return
-            }
-            forwardKeys(providerId, keyDownStrokes(e.nativeEvent), domModifiers(e))
+        />
+        <PaneTextTarget
+          ref={(handle) => {
+            textTargets.current[providerId] = handle
           }}
-          onKeyUp={(e) => {
-            e.preventDefault()
-            forwardKeys(providerId, keyUpStrokes(e.nativeEvent), domModifiers(e))
+          providerId={providerId}
+          popup={false}
+          label={labels[providerId] ?? providerId}
+          left={rect.left}
+          top={rect.top}
+          intercept={(e) => {
+            const zoomDirection = zoomDirectionForKey(e)
+            if (zoomDirection) void commands.adjustPaneZoom(providerId, zoomDirection)
+            return zoomDirection !== null
           }}
         />
+        </Fragment>
       ))}
     </div>
   )

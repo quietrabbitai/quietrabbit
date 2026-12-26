@@ -758,4 +758,11 @@ assert.equal(
   `\n${allFailures.length} CSS/i18n/sign-in consistency failure(s):\n` + allFailures.map((f) => `  - ${f}`).join('\n'),
 )
 
+// items.id=1076: without it a text box with a placeholder scrolls sideways at a
+// text scale other than 1. npm test has no layout engine to show it.
+assert.match(
+  fs.readFileSync(path.join(SRC_ROOT, 'index.css'), 'utf8'),
+  /^textarea::placeholder \{\s*max-width: 100%;\s*\}/m,
+)
+
 console.log('styleAndI18nConsistency.test.ts: all assertions passed')
