@@ -312,8 +312,10 @@ async fn insert_shared_rows(
         // Seed focus_settings for this persona (see SEEDED_FOCUS_IDS doc
         // comment) -- Open profile defaults matching shared_001.sql's
         // original seed: bidirectional, shared, privacy_tier=2,
-        // max_permitted_tier='anonymous_required' (items.id=529: string-
-        // native storage, formerly numeric 2), focus_profile='open'.
+        // focus_profile='open'. max_permitted_tier is each Focus's own
+        // default user ceiling (items.id=762, tier_manifest::
+        // default_user_ceiling; all are still 'anonymous_required', the
+        // string-native form of the old numeric 2, items.id=529).
         // Inserted on the same `conn` inside this savepoint (not via
         // focus_settings_store::create_focus_settings, which would acquire
         // a separate pooled connection -- shared.db enforces
@@ -325,10 +327,11 @@ async fn insert_shared_rows(
                  (persona_id, focus_id, context_flow, library_visibility,
                   privacy_tier, max_permitted_tier, focus_profile, voice_override,
                   created_at, updated_at)
-                 VALUES (?, ?, 'bidirectional', 'shared', 2, 'anonymous_required', 'open', NULL, ?, ?)",
+                 VALUES (?, ?, 'bidirectional', 'shared', 2, ?, 'open', NULL, ?, ?)",
             )
             .bind(persona_id)
             .bind(focus_id)
+            .bind(crate::conductor::tier_manifest::default_user_ceiling(focus_id).as_str())
             .bind(created_at)
             .bind(created_at)
             .execute(&mut *conn)
@@ -750,6 +753,60 @@ mod tests {
 
     /// items.id=661: names and types are readable only through the encrypted
     /// registry, never from the shared.db rows.
+    /// items.id=762 C2: a new Persona's focus_settings rows take each Focus's own
+    /// default user ceiling (tier_manifest::default_user_ceiling). Every shipped
+    /// value equals the old literal, so the seed is proved with the test
+    /// override: the old literal ignores it.
+    #[tokio::test]
+    async fn a_new_persona_takes_each_focus_default_user_ceiling() {
+        use crate::conductor::tier_manifest::{default_user_ceiling, test_override};
+        use crate::conductor::tokens::ExternalAccess;
+        let _lock = ENV_MUTEX.lock().await;
+        let tempdir = tempfile::tempdir().unwrap();
+        let (_root, pool) = one_user_pool(tempdir.path()).await;
+
+        create_persona_for_test(&pool, "p-1", "One", "standard", "u1", None)
+            .await
+            .unwrap();
+        let guard = test_override::set("writing-assistant", ExternalAccess::LocalOnly);
+        create_persona_for_test(&pool, "p-2", "Two", "standard", "u1", None)
+            .await
+            .unwrap();
+        drop(guard);
+
+        let rows = |persona: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT focus_id, max_permitted_tier FROM focus_settings
+                     WHERE persona_id = ? ORDER BY focus_id",
+                )
+                .bind(persona)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let mut want: Vec<(String, String)> = SEEDED_FOCUS_IDS
+            .iter()
+            .map(|id| (id.to_string(), default_user_ceiling(id).as_str().to_owned()))
+            .collect();
+        want.sort();
+        assert_eq!(rows("p-1").await, want, "no default changes value");
+        assert!(want.iter().all(|(_, t)| t == "anonymous_required"));
+
+        let second = rows("p-2").await;
+        assert!(second.contains(&("writing-assistant".to_owned(), "local_only".to_owned())));
+        assert_eq!(
+            second
+                .iter()
+                .filter(|(_, t)| t == "anonymous_required")
+                .count(),
+            SEEDED_FOCUS_IDS.len() - 1,
+            "only the overridden Focus moved"
+        );
+    }
+
     #[tokio::test]
     async fn names_and_types_live_only_in_the_registry() {
         let _lock = ENV_MUTEX.lock().await;
