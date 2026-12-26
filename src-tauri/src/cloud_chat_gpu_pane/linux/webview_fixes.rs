@@ -78,6 +78,44 @@ fn mouse_backforward_mousedown_js(event: &gtk::gdk::EventButton, held: u8) -> St
     )
 }
 
+/// One entry of the right-click menu of QR's own webview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuEntry {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    Inspect,
+}
+
+/// items.id=1088: the entries for one right-click; none means no menu.
+///
+/// `proposed` is how many items WebKit put in its menu before QR changed it.
+/// It is 0 when the page refused the menu (`preventDefault`, lib/contextMenu.ts).
+/// WebKit sends the signal all the same, with the hit test and the place of the
+/// last right-click the page let through, so a right-click anywhere after one in
+/// a text box brought that box's menu back. `selection` and `editable` mean
+/// nothing then.
+///
+/// A release build gives no menu outside a box that can be typed in, so no Copy
+/// there: Copy outside those boxes has to go through the copy review.
+fn menu_entries(proposed: u32, selection: bool, editable: bool, release: bool) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    if proposed == 0 || (release && !editable) {
+        return entries;
+    }
+    if selection {
+        entries.push(MenuEntry::Copy);
+    }
+    if editable {
+        entries.extend([MenuEntry::Cut, MenuEntry::Paste, MenuEntry::SelectAll]);
+    }
+    if !release {
+        entries.push(MenuEntry::Inspect);
+    }
+    entries
+}
+
 /// FIX (items.id=227, 2026-08-08): tauri-runtime-wry installs a
 /// button-press-event AND a touch-event handler directly on this webview
 /// widget during webview creation itself (tauri-runtime-wry-2.11.2/src/
@@ -183,37 +221,38 @@ pub(super) fn fix_webview_click_handlers(webview_widget: &gtk::Widget) -> bool {
         // Copy/Cut/Paste/Select-All/Inspect-Element implementations),
         // so no `connect_activate`/`execute_editing_command` wiring is
         // needed, unlike the hand-built `gtk::Menu` items.id=379 needed
-        // for the CEF case. Returns `false` (not handled) so WebKit
-        // still displays/positions/dismisses its own menu exactly as
-        // it already does today -- only its item list changes. Back/
-        // Forward/Stop/Reload are dropped unconditionally (this is a
+        // for the CEF case. Returns `false` (not handled) when there are
+        // entries, so WebKit still displays/positions/dismisses its own
+        // menu, and `true` when there are none, so it shows nothing.
+        // Back/Forward/Stop/Reload are dropped unconditionally (this is a
         // single-page app, no page-navigation model applies); Inspect
         // Element is debug-only, matching this codebase's existing
         // dev-only-surface convention (ipc.rs's specta_builder,
-        // commands/messages.rs, commands/consent.rs).
+        // commands/messages.rs, commands/consent.rs). Which entries each
+        // place gets is `menu_entries`.
         webview.connect_context_menu(|_webview, menu, _event, hit_test_result| {
+            use webkit2gtk::ContextMenuAction as Action;
+            // Read before remove_all: the empty menu is what tells.
+            let proposed = menu.n_items();
+            let entries = menu_entries(
+                proposed,
+                hit_test_result.context_is_selection(),
+                hit_test_result.context_is_editable(),
+                !cfg!(debug_assertions),
+            );
             menu.remove_all();
-            if hit_test_result.context_is_selection() {
+            for entry in &entries {
                 menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                    webkit2gtk::ContextMenuAction::Copy,
+                    match entry {
+                        MenuEntry::Copy => Action::Copy,
+                        MenuEntry::Cut => Action::Cut,
+                        MenuEntry::Paste => Action::Paste,
+                        MenuEntry::SelectAll => Action::SelectAll,
+                        MenuEntry::Inspect => Action::InspectElement,
+                    },
                 ));
             }
-            if hit_test_result.context_is_editable() {
-                menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                    webkit2gtk::ContextMenuAction::Cut,
-                ));
-                menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                    webkit2gtk::ContextMenuAction::Paste,
-                ));
-                menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                    webkit2gtk::ContextMenuAction::SelectAll,
-                ));
-            }
-            #[cfg(debug_assertions)]
-            menu.append(&webkit2gtk::ContextMenuItem::from_stock_action(
-                webkit2gtk::ContextMenuAction::InspectElement,
-            ));
-            false
+            entries.is_empty()
         });
 
         webview_widget.add_events(
@@ -248,4 +287,56 @@ pub(super) fn fix_webview_click_handlers(webview_widget: &gtk::Widget) -> bool {
         );
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MenuEntry::{Copy, Cut, Inspect, Paste, SelectAll};
+    use super::{menu_entries, MenuEntry};
+
+    const NONE: [MenuEntry; 0] = [];
+
+    /// items.id=1088: WebKit's menu is empty when the page refused it, and the
+    /// hit test is then the one of an earlier right-click.
+    #[test]
+    fn a_menu_the_page_refused_gets_no_entry() {
+        for release in [true, false] {
+            for selection in [true, false] {
+                for editable in [true, false] {
+                    assert_eq!(menu_entries(0, selection, editable, release), NONE);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_build_has_a_menu_only_in_a_text_box() {
+        assert_eq!(menu_entries(9, false, true, true), [Cut, Paste, SelectAll]);
+        assert_eq!(
+            menu_entries(7, true, true, true),
+            [Copy, Cut, Paste, SelectAll]
+        );
+        assert_eq!(menu_entries(3, true, false, true), NONE);
+        assert_eq!(menu_entries(3, false, false, true), NONE);
+    }
+
+    #[test]
+    fn a_debug_build_keeps_copy_and_inspect() {
+        assert_eq!(menu_entries(3, false, false, false), [Inspect]);
+        assert_eq!(menu_entries(3, true, false, false), [Copy, Inspect]);
+        assert_eq!(
+            menu_entries(9, true, true, false),
+            [Copy, Cut, Paste, SelectAll, Inspect]
+        );
+    }
+
+    /// The count read after `remove_all` is always 0: no menu anywhere.
+    #[test]
+    fn the_proposed_items_are_counted_before_they_are_removed() {
+        let src = include_str!("webview_fixes.rs");
+        let handler = &src[src.find(concat!(".connect_context", "_menu(|")).unwrap()..];
+        let count = handler.find(concat!("menu.n_", "items()")).unwrap();
+        let removal = handler.find(concat!("menu.remove", "_all()")).unwrap();
+        assert!(count < removal);
+    }
 }
