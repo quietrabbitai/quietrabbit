@@ -60,4 +60,10 @@ assert.equal(pane.match(/dropSelectionReads\(\)/g)?.length, 3)
 assert.ok(!pane.includes('commands.listOutputs(personaId, null, null, null, sourceView).then((result) => {\n                  if'))
 assert.ok(pane.includes('commands.listOutputs(personaId, null, null, null, sourceViewRef.current)'))
 
+// Only leaving the selection makes an import stale: starting another one, or
+// cancelling its picker, does not leave the first at "Importing…".
+assert.equal(pane.match(/importReads\.begin\(\)/g)?.length, 1)
+assert.match(pane, /selectionRead\.current \?\?= importReads\.begin\(\)/)
+assert.match(pane, /importReads\.cancel\(\)\s*selectionRead\.current = null/)
+
 console.log('importOutcome.test.ts: ok')

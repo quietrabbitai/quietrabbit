@@ -215,6 +215,13 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
     status: 'error' | 'duplicate'
     detail: string | null
   } | null>(null)
+  // One token per selection, not per import: a second import of the same
+  // document does not silence the first.
+  const selectionRead = useRef<ReadToken | null>(null)
+  const importRead = useCallback(
+    () => (selectionRead.current ??= importReads.begin()),
+    [importReads],
+  )
   const personaRef = useRef(personaId)
   const sourceViewRef = useRef(sourceView)
   useEffect(() => {
@@ -226,6 +233,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   const dropSelectionReads = useCallback(() => {
     dropCopy()
     importReads.cancel()
+    selectionRead.current = null
     setLateImport(null)
   }, [dropCopy, importReads])
 
@@ -402,7 +410,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
   // items.id=596: an exact duplicate of an earlier import in this Persona is not
   // stored unless importDuplicate is set; the pane shows a notice instead.
   const runImport = useCallback(
-    (path: string, importDuplicate: boolean, read: ReadToken = importReads.begin()) => {
+    (path: string, importDuplicate: boolean, read: ReadToken = importRead()) => {
       if (selectedOutputId === null) return
       const selected = outputs.find((o) => o.id === selectedOutputId)
       const focusSlug = selected?.focus_slug ?? null
@@ -478,13 +486,13 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         })
         .catch((err: unknown) => report('error', err instanceof Error ? err.message : String(err)))
     },
-    [selectedOutputId, personaId, outputs, t, importReads, listReads],
+    [selectedOutputId, personaId, outputs, t, importRead, listReads],
   )
 
   const handleImportClick = useCallback(() => {
     if (selectedOutputId === null) return
     // Taken before the picker: the selection can change while it is open.
-    const read = importReads.begin()
+    const read = importRead()
 
     open({ multiple: false, directory: false })
       .then((path) => {
@@ -497,7 +505,7 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
         setImportStatus('error')
         setImportError(err instanceof Error ? err.message : String(err))
       })
-  }, [selectedOutputId, runImport, importReads])
+  }, [selectedOutputId, runImport, importRead])
 
   // items.id=596: "Import anyway" sends the same file again, allowing the duplicate.
   const handleImportAnyway = useCallback(() => {
