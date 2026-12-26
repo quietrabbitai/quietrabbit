@@ -337,6 +337,7 @@ function ChatHistoryAction({
         query={query}
         onQueryChange={setQuery}
         onOpen={onResumeChat}
+        fileDamaged={isDamagedFileText(error)}
         footer={footer}
       />
       {isDamagedFileText(error) && (
