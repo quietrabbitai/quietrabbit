@@ -317,13 +317,11 @@ export const commands = {
 	 */
 	deleteOutput: (outputId: string, personaId: string, deepPurge: boolean | null) => typedError<null, string>(__TAURI_INVOKE("delete_output", { outputId, personaId, deepPurge })),
 	/**
-	 *  Fires the Library Export action (decisions.id=421/826, items.id=557):
-	 *  finalized -> potentially-stale, stamps exported_at. Same shape as
-	 *  delete_output above -- no is_protected check, matching that command's
-	 *  existing precedent for a mutating Library command (unlike the read-path
-	 *  get_output/list_outputs above, which do check it).
+	 *  The kinds of high-risk detail in the document, never a value. Empty when
+	 *  there are none.
 	 */
-	exportOutput: (outputId: string, personaId: string) => typedError<null, string>(__TAURI_INVOKE("export_output", { outputId, personaId })),
+	checkDocumentExport: (outputId: string, personaId: string) => typedError<string[], DocumentExportError>(__TAURI_INVOKE("check_document_export", { outputId, personaId })),
+	exportDocument: (outputId: string, personaId: string, password: string | null) => typedError<DocumentExported, DocumentExportError>(__TAURI_INVOKE("export_document", { outputId, personaId, password })),
 	/**
 	 *  items.id=560: archive an output (decisions.id=421: any -> archived, left out
 	 *  of the default Library view, reversible only by restore_output). The status it
@@ -393,7 +391,7 @@ export const commands = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
-	 *  Set on the finalized->potentially-stale Export transition
+	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
@@ -573,6 +571,13 @@ export const commands = {
 	 */
 	getDamagedDataNotice: () => typedError<DamagedData[], KeyRotationError>(__TAURI_INVOKE("get_damaged_data_notice")),
 	dismissDamagedDataNotice: () => typedError<null, KeyRotationError>(__TAURI_INVOKE("dismiss_damaged_data_notice")),
+	/**  The damaged files of one Persona. Empty almost always. */
+	listDamagedPersonaFiles: (personaId: string) => typedError<DamagedKind[], string>(__TAURI_INVOKE("list_damaged_persona_files", { personaId })),
+	/**
+	 *  Rename one damaged file of a Persona `<name>.damaged-e<epoch>`; the next
+	 *  use makes a new one.
+	 */
+	setAsideDamagedPersonaFile: (personaId: string, kind: DamagedKind) => typedError<null, string>(__TAURI_INVOKE("set_aside_damaged_persona_file", { personaId, kind })),
 	getHealth: () => typedError<HealthResponse, string>(__TAURI_INVOKE("get_health")),
 	getCapabilityProfile: () => typedError<CapabilityProfileResponse, string>(__TAURI_INVOKE("get_capability_profile")),
 	getHardwareProfile: () => typedError<HardwareProfile, string>(__TAURI_INVOKE("get_hardware_profile")),
@@ -1746,7 +1751,18 @@ export type DamagedData = {
 /**  What a damaged database or document held. No path or id. */
 export type DamagedKind = "chat_history" | "personal_facts" | "saved_results" | "focus_notes" | "topic_state" | "shared_copy" | "saved_connections" | "cloud_chat_sign_ins" | 
 /**  A saved result's file (a document no key opens). R29-3, items.id=1047. */
-"saved_result_files";
+"saved_result_files" | 
+/**
+ *  The keys database was set aside and made again (items.id=1083). The
+ *  kinds below say what of it did not come across.
+ */
+"settings_file" | "consents_asked_again" | "choices_again" | "keys_lost" | "limits_lost" | "usage_low" | "names_lost" | "folders_lost" | "other_settings_lost" | 
+/**  shared.db was replaced by its spare copy. */
+"main_file_restored" | 
+/**  The keys database was made again and nothing of the old one was read. */
+"settings_unreadable" | 
+/**  The sharing identity, checked codes or share keys did not all cross. */
+"sharing_lost";
 
 /**  What the user can do about a reason. */
 export type DestinationFix = "install_model" | "enable_model" | "add_key" | "choose_model" | "raise_ceiling" | "raise_limit";
@@ -1899,6 +1915,15 @@ export type DisclosedAttributes = {
 	 */
 	model_overrides: string[],
 	disclosures: string[],
+};
+
+export type DocumentExportError = { code: "not_logged_in" } | { code: "not_found" } | { code: "imported" } | { code: "no_text" } | { code: "password_required"; kinds: string[] } | { code: "invalid_credentials" } | { code: "account_locked"; retry_after_secs: number } | { code: "rotation_in_progress" } | { code: "busy" } | { code: "attempt_not_saved" } | { code: "session_ended" } | { code: "name_taken"; name: string } | { code: "write_failed" } | { code: "internal" };
+
+export type DocumentExported = {
+	/**  False when the user closed the save window. */
+	saved: boolean,
+	/**  Whether the Library shows the document as exported. */
+	marked: boolean,
 };
 
 /**
@@ -2820,7 +2845,7 @@ export type OutputInfo = {
 	parent_output_id: string | null,
 	superseded_by: string | null,
 	/**
-	 *  Set on the finalized->potentially-stale Export transition
+	 *  Set when the document was last saved to a file (items.id=1051)
 	 *  (decisions.id=421/826), cleared on return. Library's "Exported:
 	 *  [date][time]" label (items.id=557) is sourced from this field.
 	 */
@@ -3836,6 +3861,8 @@ export type SharedLogGroup = {
 	background: number,
 	/**  items.id=1089: reviewed copies to the clipboard. */
 	copies: number,
+	/**  items.id=1051: documents saved to a file. */
+	saved: number,
 };
 
 export type SharedLogItem = {
@@ -3856,6 +3883,8 @@ export type SharedLogItem = {
 	 *  this view shows.
 	 */
 	search: string | null,
+	/**  The name of a saved file (items.id=1051), no folder. */
+	file_name: string | null,
 };
 
 export type SharedLogLabel = {
@@ -3877,6 +3906,7 @@ export type SharedLogMonth = {
 	sends: number,
 	kept_back: number,
 	copies: number,
+	saved: number,
 	groups: SharedLogGroup[],
 };
 
@@ -3906,7 +3936,7 @@ export type SharedLogSummary = {
 	cleared_on: string | null,
 };
 
-export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied";
+export type SharedLogTag = "sent" | "kept_back" | "choice" | "hidden" | "copied" | "saved";
 
 export type SharedLogWindow = "last30" | "last7" | "everything";
 

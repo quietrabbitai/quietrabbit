@@ -19,7 +19,9 @@ paths:
 - Fixtures are invented: published test card and IBAN numbers, made-up values. Never a real person's.
 
 ### What exists
-`conductor/privacy/high_risk.rs` with its words in `block_data/restricted_fact_kinds.json`. PURE (no I/O, no model, no log); Findings holds counts only,
+`conductor/privacy/high_risk.rs` with its words in `block_data/restricted_fact_kinds.json`. CALLERS:
+Export to Word calls check_document and reads kinds() (items.id=1051, library-export.md); saved facts call
+held() (below); imports have none yet. PURE (no I/O, no model, no log); Findings holds counts only,
 never a value or a position. Callers: check_fact(label, value), check_document(text),
 Findings::treatment(route) (one exhaustive match over route and class, so no class can be forgotten),
 Kind::may_be_denied, and import_sensitivity (J8).

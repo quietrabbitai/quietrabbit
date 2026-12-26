@@ -152,7 +152,7 @@ const at = (p: string): string => {
 }
 const chat = 'navShell.chat'
 
-// Both delete confirmations say what they delete: what QuietRabbit recorded about
+// Both delete confirmations say what they delete: what Quiet Rabbit recorded about
 // the device(s): facts, tickets and configuration changes.
 for (const key of [`${chat}.devices.confirmBody`, `${chat}.collectionConsent.manage.deleteAll.confirmBody`]) {
   const text = at(key)
@@ -193,7 +193,7 @@ for (const key of deleteCopy) {
 // The consent text's delete promise carries the approved wording.
 assert.equal(
   at(`${chat}.collectionConsent.promise.delete_device_and_linked_data`),
-  'You can delete a device and what QuietRabbit recorded about it (its facts, tickets and configuration changes).',
+  'You can delete a device and what Quiet Rabbit recorded about it (its facts, tickets and configuration changes).',
 )
 
 // A refusal because a chat is still going is a retry message, in both places.

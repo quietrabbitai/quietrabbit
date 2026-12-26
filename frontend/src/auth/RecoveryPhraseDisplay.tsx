@@ -36,6 +36,9 @@ export interface RecoveryPhraseDisplayProps {
   onConfirm: (answers: WordAnswer[]) => void
   /** Leave without confirming. */
   onCancel: () => void
+  /** Go back from the confirm step to the words (items.id=1083 rider). Only
+   *  where the backend may still show them; without it there is no button. */
+  onShowAgain?: () => void
   /** Text of the confirm button (differs between callers). */
   submitLabel: string
   /** A confirm is in flight: everything is disabled. */
@@ -57,6 +60,7 @@ export function RecoveryPhraseDisplay({
   onWordsHidden,
   onConfirm,
   onCancel,
+  onShowAgain,
   submitLabel,
   busy,
   confirmExtra,
@@ -96,6 +100,9 @@ export function RecoveryPhraseDisplay({
           ))}
         </ol>
         <p className="recovery-phrase__text">{text?.warning ?? t('auth.recoveryPhrase.showWarning')}</p>
+        <p className="recovery-phrase__text">
+          {t('auth.recoveryPhrase.checkFollows', { count: confirmPositions.length })}
+        </p>
         <div className="recovery-phrase__buttons">
           <button type="button" onClick={onCancel} disabled={busy}>
             {text?.cancel ?? t('auth.recoveryPhrase.cancel')}
@@ -136,6 +143,11 @@ export function RecoveryPhraseDisplay({
         <button type="button" onClick={onCancel} disabled={busy}>
           {text?.cancel ?? t('auth.recoveryPhrase.cancel')}
         </button>
+        {onShowAgain && (
+          <button type="button" onClick={onShowAgain} disabled={busy}>
+            {t('auth.recoveryPhrase.showAgain')}
+          </button>
+        )}
         <button
           type="submit"
           disabled={busy || confirmDisabled || !answersComplete(confirmPositions, entered)}

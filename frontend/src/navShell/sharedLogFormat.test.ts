@@ -45,6 +45,7 @@ const group = (over: Partial<SharedLogGroup> = {}): SharedLogGroup => ({
   kept_back: 0,
   choices: 0,
   copies: 0,
+  saved: 0,
   background: 0,
   ...over,
 })
@@ -88,11 +89,11 @@ assert.match(
 
 // Months and days.
 assert.equal(
-  monthSummary({ month: '2026-10', runs: 2, sends: 1, kept_back: 0, copies: 0 }, t),
+  monthSummary({ month: '2026-10', runs: 2, sends: 1, kept_back: 0, copies: 0, saved: 0 }, t),
   'October 2026: 2 runs · 1 send · nothing kept back',
 )
 assert.equal(
-  monthSummary({ month: '2026-09', runs: 1, sends: 0, kept_back: 0, copies: 0 }, t),
+  monthSummary({ month: '2026-09', runs: 1, sends: 0, kept_back: 0, copies: 0, saved: 0 }, t),
   'September 2026: 1 run · nothing sent · nothing kept back',
 )
 assert.equal(dayLabel('2026-11-20'), 'Friday 20 Nov')
@@ -116,6 +117,7 @@ const sent: SharedLogItem = {
   document_type: null,
   summary: null,
   search: null,
+  file_name: null,
 }
 assert.equal(
   itemSentence(sent, t),
@@ -165,3 +167,16 @@ assert.equal(dayCount([group({ sends: 0 }), onlyCopies], t), '1 Focus · 2 copie
 assert.equal(sentenceKey('took.copied'), 'navShell.shared.sentence.tookCopied')
 
 console.log('sharedLogFormat.test.ts: all assertions passed')
+
+// items.id=1051: a saved file is listed by name and never reads as nothing left.
+const onlySaved = group({
+  focus: { id: 'file-export', name: null, plain_chat: false },
+  runs: 0,
+  sends: 0,
+  providers: [],
+  saved: 2,
+})
+assert.equal(groupSummary(onlySaved, t), 'Saved files: 2 files saved')
+assert.equal(dayCount([onlySaved], t), '2 files saved')
+assert.equal(dayCount([group({ sends: 0 }), onlySaved, onlyCopies], t), '1 Focus · 2 copies · 2 files saved')
+assert.equal(sentenceKey('took.savedWord'), 'navShell.shared.sentence.tookSavedWord')

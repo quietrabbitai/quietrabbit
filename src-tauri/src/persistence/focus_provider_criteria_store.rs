@@ -337,6 +337,9 @@ async fn write_criteria(
         .await?;
     }
 
+    // items.id=1083: an older spare would let back in what this shuts out.
+    crate::persistence::shared_spare::request(pool);
+
     get_criteria(pool, focus_id)
         .await?
         .ok_or_else(|| FocusProviderCriteriaStoreError::NotFound(focus_id.to_owned()))

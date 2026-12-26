@@ -90,7 +90,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::library::list_outputs,
         commands::library::get_output,
         commands::library::delete_output,
-        commands::library::export_output,
+        commands::document_export::check_document_export,
+        commands::document_export::export_document,
         commands::library::archive_output,
         commands::library::restore_output,
         commands::library::update_active_document,
@@ -133,6 +134,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::key_rotation::get_rotation_status,
         commands::key_rotation::get_damaged_data_notice,
         commands::key_rotation::dismiss_damaged_data_notice,
+        commands::persona_files::list_damaged_persona_files,
+        commands::persona_files::set_aside_damaged_persona_file,
         // Group 12 -- System
         commands::system::get_health,
         commands::system::get_capability_profile,

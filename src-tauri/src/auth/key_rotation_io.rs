@@ -1024,14 +1024,8 @@ async fn verify_rekeyed(
 /// new key, beside the original. `classify` ignores it and its sidecars.
 const SET_ASIDE_MARK: &str = ".damaged-e";
 
-/// Keep `path`, which no later key will open, under another name beside it,
-/// with its sidecars. Safe to repeat: a file already moved is left alone. The
-/// sidecars go first, so a crash between the renames never leaves a journal
-/// where a new database could pick it up.
-pub fn set_aside(path: &Path, epoch: u64) -> std::io::Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
+/// The name `path` would be set aside under: never over an earlier one.
+pub fn aside_path(path: &Path, epoch: u64) -> PathBuf {
     let named = |n: u32| {
         let mut p = path.as_os_str().to_owned();
         p.push(format!("{SET_ASIDE_MARK}{epoch}"));
@@ -1040,18 +1034,32 @@ pub fn set_aside(path: &Path, epoch: u64) -> std::io::Result<()> {
         }
         PathBuf::from(p)
     };
-    // Never over an earlier one.
     let mut n = 1;
     while named(n).exists() {
         n += 1;
     }
-    let aside = named(n);
-    for (from, to) in sidecar_paths(path).iter().zip(sidecar_paths(&aside)) {
+    named(n)
+}
+
+/// Rename `path` and its sidecars to `aside` (from `aside_path`). The sidecars
+/// go first, so a crash between the renames never leaves a journal where a new
+/// database could pick it up.
+pub fn set_aside_to(path: &Path, aside: &Path) -> std::io::Result<()> {
+    for (from, to) in sidecar_paths(path).iter().zip(sidecar_paths(aside)) {
         if from.exists() {
             std::fs::rename(from, to)?;
         }
     }
-    std::fs::rename(path, &aside)
+    std::fs::rename(path, aside)
+}
+
+/// Keep `path`, which no later key will open, under another name beside it,
+/// with its sidecars. Safe to repeat: a file already moved is left alone.
+pub fn set_aside(path: &Path, epoch: u64) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    set_aside_to(path, &aside_path(path, epoch))
 }
 
 /// Re-key one database file from `old_key_hex` to `new_key_hex` and verify it

@@ -25,7 +25,9 @@ paths:
   integration_keys.db (keys_010), never derived from the data key, so password, phrase and restore
   leave it. auth/persona_identity.rs publishes it in shared.db with a signed binding of the sharing
   key; a key is used only after its code was typed (8 groups of 4 hex) and only the pinned one. A
-  database set aside loses identity, contacts and share keys together: a new code, shares made again.
+  database set aside keeps identity and share keys only if both can be read whole (items.id=1083,
+  auth/keys_salvage.rs); otherwise both go: a new code, shares made again. Checked codes are kept when
+  readable.
 - A GRANT (auth/persona_grant.rs, payload version 2.0) is signed and carries the share's own key K.
   Both accept paths go through persona_grant::open. No consent is carried or applied.
 - ACCEPT ORDER, both paths: content, then the recipient's record, then shared.db, then

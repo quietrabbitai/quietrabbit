@@ -70,6 +70,7 @@ pub mod session_store;
 mod shared_db_privacy_tests;
 pub mod shared_db_residual;
 pub mod shared_log_read;
+pub mod shared_spare;
 pub mod source_registry_store;
 pub mod sqlcipher_guard;
 pub mod step_review_store;

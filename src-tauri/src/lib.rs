@@ -14,6 +14,7 @@ pub mod conductor;
 pub mod core_limit;
 pub mod data_dir_mode;
 pub mod doc_parse;
+pub mod docx_export;
 pub mod exit_deadline;
 pub mod final_failure;
 pub mod group_sync;

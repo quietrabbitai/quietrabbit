@@ -30,6 +30,7 @@ import './NavShell.css'
 import { commands, type PersonaInfo, type PrivacyFilterStatus } from '../bindings'
 import { AccountSecurityScreen } from '../auth/AccountSecurityScreen'
 import { PhraseReminder } from './PhraseReminder'
+import { DamagedPersonaFiles } from './DamagedPersonaFiles'
 import type { PhraseReminderKind } from '../auth/firstRun'
 import type { SignOutNotice } from '../auth/rotationErrors'
 import { StepReviewHost } from '../stepReview/StepReviewHost'
@@ -170,6 +171,12 @@ export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
         <PhraseReminder
           kind={phraseReminder}
           onMakeOne={() => setAccountSecurityOpen('recoveryPhrase')}
+        />
+      )}
+      {navState.activePersonaId && (
+        <DamagedPersonaFiles
+          key={navState.activePersonaId}
+          personaId={navState.activePersonaId}
         />
       )}
       {personaError && (
