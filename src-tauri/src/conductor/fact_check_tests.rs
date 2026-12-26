@@ -203,3 +203,73 @@ fn a_value_ends_before_the_punctuation_after_it() {
 fn a_plural_greeting_is_not_a_name() {
     assert!(check("Dear Sirs,\n\nPlease repair it.", &["Please repair it."]).is_empty());
 }
+
+/// items.id=908: how often, said another way, is the same fact.
+#[test]
+fn once_twice_and_three_times_are_the_numbers_they_say() {
+    for (draft, user) in [
+        (
+            "It did not come on two separate days.",
+            "The bus did not come twice.",
+        ),
+        ("It failed on two separate occasions.", "It failed twice."),
+        (
+            "In two instances it did not arrive.",
+            "It did not arrive twice.",
+        ),
+        ("It failed two times.", "It failed twice."),
+        ("It failed on three occasions.", "It failed thrice."),
+        ("It failed one time.", "It failed once."),
+        ("It failed three times.", "It failed three."),
+    ] {
+        assert!(
+            check(draft, &[user]).is_empty(),
+            "{draft:?} {:?}",
+            check(draft, &[user])
+        );
+    }
+    // A number the user did not give stays one.
+    for (draft, user) in [
+        ("I have two dogs.", "I was charged twice."),
+        ("I waited two weeks.", "I was charged twice."),
+        ("It failed two times.", "It failed."),
+        ("It failed on two occasions.", "It failed three times."),
+        ("It failed three times.", "It failed twice."),
+        ("I paid £2.", "I was charged twice."),
+        ("I rang one time.", "Call me when you can."),
+    ] {
+        assert_eq!(check(draft, &[user]).len(), 1, "{draft:?}");
+    }
+}
+
+#[test]
+fn a_count_of_times_said_as_one_word_is_not_missing() {
+    assert!(missing("It happened twice.", &["It happened two times."]).is_empty());
+    assert_eq!(
+        missing("It happened.", &["It happened two times."]),
+        ["two times"]
+    );
+}
+
+/// items.id=908: the words a letter greets a stranger with are not a name.
+#[test]
+fn a_greeting_word_is_not_a_name() {
+    for draft in [
+        "Dear Neighbours,",
+        "Hi Neighbors,",
+        "Dear Person Reading This,",
+        "To the Person Reading,",
+    ] {
+        assert!(check(draft, &["Write a note."]).is_empty(), "{draft:?}");
+    }
+    // Outside a greeting the same words are read as before, and a name in one is
+    // still a name.
+    for draft in [
+        "I watch Neighbours every day.",
+        "Dear Quennell,",
+        "Dear Person Quennell,",
+        "I spoke to Person Reading.",
+    ] {
+        assert_eq!(check(draft, &["Write a note."]).len(), 1, "{draft:?}");
+    }
+}

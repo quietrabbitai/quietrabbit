@@ -298,7 +298,11 @@ mod run {
             let text = |k: &str| row[k].as_str().unwrap().to_owned();
             let (id, request, draft) = (text("id"), text("request"), text("draft"));
             let allowed = [request.as_str()];
-            let base = check(&draft, &allowed).len();
+            let unchanged = check(&draft, &allowed);
+            for f in &unchanged {
+                println!("BASE {id} {}: {}", row["sample"], f.said);
+            }
+            let base = unchanged.len();
             let mut seed = |class: &'static str, changed: String, what: String| {
                 let caught = check(&changed, &allowed).len() > base;
                 let t = tally.entry(class).or_default();

@@ -195,6 +195,15 @@ const NOT_NAMES: &[&str] = &[
     "all",
 ];
 
+/// What a greeting calls someone who has no name ("Dear Person Reading This").
+const GREETED: &[&str] = &[
+    "neighbours",
+    "neighbors",
+    "person reading",
+    "person reading this",
+];
+const GREETINGS: &[&str] = &["dear ", "hi ", "hello ", "to "];
+
 /// Words that do not name a street ("2 days on the way").
 const NOT_STREET: &[&str] = &[
     "a", "an", "the", "of", "on", "in", "to", "by", "my", "for", "and", "or", "at", "is", "it",
@@ -327,6 +336,8 @@ struct Patterns {
     placeholder: Regex,
     list_marker: Regex,
     capitals: Regex,
+    frequency: Regex,
+    occasions: Regex,
 }
 
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
@@ -368,6 +379,11 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         placeholder: re(r"\[[^\]\n]*\]|\{[^}\n]*\}|<[^>\n]*>"),
         list_marker: re(r"(?m)^[ \t]*\d{1,2}[.)][ \t]"),
         capitals: re(r"\b\p{Lu}[\p{L}'’\-]*(?:[ \t]+(?:(?:of|and|the)[ \t]+)?\p{Lu}[\p{L}'’\-]*)*"),
+        frequency: re(r"(?i)\b(once|twice|thrice)\b"),
+        // What follows a number that says how often something happened.
+        occasions: re(
+            r"(?i)^[\s-]+(?:(?:separate|different)\s+(?:occasions?|instances?|times|days?|nights?|weeks?)|occasions?|instances?)\b",
+        ),
     }
 });
 
@@ -653,6 +669,15 @@ fn names(draft: &str, s: &Scan<'_>, known: &HashSet<String>) -> Vec<Fact> {
             if opens && words.len() == 1 && line.trim() != first.1 {
                 continue;
             }
+            let greeting = head.trim_end();
+            let called = words
+                .iter()
+                .map(|(_, w)| w.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if GREETINGS.iter().any(|g| greeting.starts_with(g)) && GREETED.contains(&&*called) {
+                continue;
+            }
             let span = at + first.0..at + last.0 + last.1.len();
             let mut end = span.end;
             for possessive in ["'s", "’s"] {
@@ -704,6 +729,18 @@ fn supports(said: &Value, have: &Value) -> bool {
         (Value::Text(a), Value::Text(b)) => a == b || a.contains(b) || b.contains(a),
         _ => false,
     }
+}
+
+/// How often, for each "once", "twice" or "thrice" of a text, in hundredths.
+fn frequencies(text: &str) -> impl Iterator<Item = i64> + '_ {
+    PATTERNS
+        .frequency
+        .find_iter(text)
+        .map(|m| match m.as_str().to_ascii_lowercase().as_str() {
+            "once" => 100,
+            "twice" => 200,
+            _ => 300,
+        })
 }
 
 fn distance(a: &str, b: &str) -> usize {
@@ -770,6 +807,7 @@ fn replaced<'a>(said: &Fact, have: &[(Fact, &'a str)], stated: &[Fact]) -> Optio
 pub fn check(draft: &str, allowed: &[&str]) -> Vec<Finding> {
     let have = user_facts(allowed);
     let known: HashSet<String> = allowed.iter().flat_map(|t| words_of(t)).collect();
+    let often: HashSet<i64> = allowed.iter().flat_map(|t| frequencies(t)).collect();
     let s = scan(draft);
     let found_names = names(draft, &s, &known);
     let mut said: Vec<Fact> = s.out.clone();
@@ -777,8 +815,18 @@ pub fn check(draft: &str, allowed: &[&str]) -> Vec<Finding> {
     said.sort_by_key(|f| f.span.start);
     let mut out: Vec<Finding> = Vec::new();
     for f in &said {
-        let supported = !matches!(f.value, Value::Name(_))
-            && have.iter().any(|(h, _)| supports(&f.value, &h.value));
+        // The user's "twice" is the draft's "two times" or "two separate days",
+        // and no other two.
+        let how_often = match f.value {
+            Value::Count(n, "time") => often.contains(&n),
+            Value::Number(n) => {
+                often.contains(&n) && PATTERNS.occasions.is_match(&draft[f.span.end..])
+            }
+            _ => false,
+        };
+        let supported = how_often
+            || !matches!(f.value, Value::Name(_))
+                && have.iter().any(|(h, _)| supports(&f.value, &h.value));
         if supported {
             continue;
         }
@@ -802,6 +850,7 @@ pub fn check(draft: &str, allowed: &[&str]) -> Vec<Finding> {
 /// out: too often said another way.
 pub fn missing(draft: &str, given: &[&str]) -> Vec<String> {
     let stated = scan(draft).out;
+    let often: HashSet<i64> = frequencies(draft).collect();
     let mut out: Vec<String> = Vec::new();
     for text in given {
         let mut facts = scan(text).out;
@@ -818,9 +867,11 @@ pub fn missing(draft: &str, given: &[&str]) -> Vec<String> {
                     | FactKind::Code
             );
             // Either way round: the draft's "14" supports the user's "14 days".
-            let there = stated
-                .iter()
-                .any(|d| supports(&d.value, &f.value) || supports(&f.value, &d.value));
+            let said_in_a_word = matches!(f.value, Value::Count(n, "time") if often.contains(&n));
+            let there = said_in_a_word
+                || stated
+                    .iter()
+                    .any(|d| supports(&d.value, &f.value) || supports(&f.value, &d.value));
             let words = text[f.span.clone()].to_owned();
             if wanted && !there && !out.contains(&words) {
                 out.push(words);
