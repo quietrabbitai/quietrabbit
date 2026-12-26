@@ -63,6 +63,10 @@ pub enum ReconcileOutcome {
 }
 
 /// Whether the sidecar's list shows `tag` as a model QR may use.
+///
+/// The compiled pins only, not providers::pin_set (items.id=1061): the rows
+/// flagged here are in shared.db, which every account reads, and an account's
+/// added models are never rows there.
 fn listed_state(tag: &str, tags: &[TagEntry]) -> Result<(), NotInstalledBecause> {
     if is_cloud_model_tag(tag) {
         return Err(NotInstalledBecause::CloudTag);

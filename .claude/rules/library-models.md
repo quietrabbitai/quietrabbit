@@ -1,14 +1,15 @@
 ---
 paths:
   - "src-tauri/src/providers/library_model_name.rs"
+  - "src-tauri/src/providers/pin_set*.rs"
   - "src-tauri/src/persistence/user_local_model_store*.rs"
   - "src-tauri/schema/keys_008.sql"
 ---
 
 ## User-added library models (items.id=1040, decisions.id=1001)
-Built (items.id=1061, B1 and B2): the name parser and the per-user store. NOTHING CALLS
-EITHER. Not built: the pin set the pin checks read (B0, providers/pin_set.rs), the manifest
-fetch, pull, preview, listing, removal of the blob and any screen (items.id=1062 to 1066).
+Built (items.id=1061): the name parser, the per-user store and the pin set the pin checks
+read. NOTHING WRITES A ROW, so no added model exists yet. Not built: the manifest fetch,
+pull, preview, listing, removal of the blob and any screen (items.id=1062 to 1066).
 
 ### Names
 - providers/library_model_name.rs is the only way to make a LibraryModelName, so anything
@@ -25,6 +26,24 @@ fetch, pull, preview, listing, removal of the blob and any screen (items.id=1062
 - The curated OCR model is namespaced and is refused here: reach it through OCR_MODEL_TAG.
 - A refusal logs its kind and the input's byte length, never the input (a pasted URL or
   key must not reach the log).
+
+### The pin set (providers/pin_set.rs)
+- pin_for(tag) is what every pin check asks. A compiled pin wins: a name the app has a pin
+  for, in any spelling, never reads a user row, and only the app's own spelling has a pin.
+  SEARCH_MODEL_TAG is such a name although the parser accepts it.
+- The signed-in account's pins are one process holder. commands/auth.rs install_session
+  reads them after the key is in the registry. KeyRegistry clear() and replace() empty it
+  under the slot lock, and only KeyRegistry::open_user_pins (same lock) gives the ticket a
+  fill needs, so a read that ends after a lock is dropped. Never open or fill it elsewhere.
+- Not filled, or a failed read: compiled pins only. A new caller that writes or removes a
+  row (Add model, remove) must load the pins again.
+- A run that goes on after a lock finds no added pin from then on, so its later calls to an
+  added model are refused.
+- A user's model name is never logged: a line that can see one uses pin_set::log_name. Only
+  ollama_client's pin and unload lines do today; items.id=1062 must check every line that
+  prints a model id before an added model can be chosen.
+- Outside the set, on purpose: pull_model's allowed names, the resolver, the recommendation
+  engine, fallbacks, local_model_reconcile (shared.db rows), and meaning.rs's mark.
 
 ### Store (keys_008.sql, integration_keys.db)
 - Both key columns are COLLATE NOCASE: one pin and one speed per model, first spelling kept.
