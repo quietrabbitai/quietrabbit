@@ -5,8 +5,10 @@
 #
 #   ci-coverage.sh run <out dir>     cargo llvm-cov over plain `cargo test` (every
 #                                    target, as the local gate runs it), then the
-#                                    summary and the 25 files with the most
-#                                    uncovered lines, in <out dir>
+#                                    summary, the 25 files with the most
+#                                    uncovered lines, coverage.json and the HTML
+#                                    report (html/), in <out dir>. The workflow
+#                                    uploads those four, not test-output.txt
 #   ci-coverage.sh check [file]      requires coverage.yml to stay what the item
 #                                    allows: schedule and workflow_dispatch only,
 #                                    contents: read, no secrets, every action
@@ -46,6 +48,8 @@ with open(sys.argv[2], "w") as out:
         out.write(f"{unc:9d} {cnt:6d} {pct:8.1f}  {name}\n")
 print(open(sys.argv[2]).read())
 PY
+  # The same data again as HTML, in <out>/html; no test runs.
+  cargo llvm-cov report --html --output-dir "$out"
 }
 
 check() {

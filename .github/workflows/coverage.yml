@@ -4,8 +4,10 @@
 # is never a required check, and it has no secrets and only read access.
 # .github/scripts/ci-coverage.sh self-test (run by tauri-ci.yml's
 # package-scripts job on every pull request) keeps it that way. The summary and
-# the 25 files with the most uncovered lines go to the run's step summary;
-# nothing is uploaded.
+# the 25 files with the most uncovered lines go to the run's step summary. Those
+# two, the HTML report and coverage.json are uploaded as one artifact, kept 14
+# days: coverage of this public repository's source, and nothing else (no build
+# output, test data or environment).
 #
 # The build environment is tauri-ci.yml's `check` job's (apt packages, the
 # FTS5 SQLCipher build, the pinned CEF), restored from the same caches but never
@@ -120,6 +122,20 @@ jobs:
       - name: Coverage of plain cargo test
         working-directory: src-tauri
         run: ../.github/scripts/ci-coverage.sh run "$RUNNER_TEMP/coverage"
+
+      # Named files only, never the whole folder: test-output.txt is in it.
+      - name: Upload the coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-report
+          path: |
+            ${{ runner.temp }}/coverage/html
+            ${{ runner.temp }}/coverage/coverage.json
+            ${{ runner.temp }}/coverage/summary.txt
+            ${{ runner.temp }}/coverage/top25-uncovered.txt
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Summary
         if: always()

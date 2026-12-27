@@ -110,7 +110,9 @@ CI (.github/workflows/tauri-ci.yml) splits the gate over parallel jobs: `lint` (
 
 COVERAGE (items.id=672): .github/workflows/coverage.yml runs cargo llvm-cov (pinned) over plain `cargo test`
 on Mondays 06:17 UTC and by hand (`gh workflow run coverage.yml --ref main`). It gates nothing; results are in
-the run's step summary. It must never run on a pull request or push, name a secret or get a write permission:
+the run's step summary and in the `coverage-report` artifact (HTML report, coverage.json, summary.txt, the top 25
+list; 14 days; public source only, upload nothing else). A failed test stops the script before the reports, so
+such a run has no artifact. It must never run on a pull request or push, name a secret or get a write permission:
 `ci-coverage.sh self-test` and `check`, in the required `package-scripts` job, hold that. It mirrors the `check`
 job's apt list, SQLCipher and CEF steps and only restores their caches, so change them together; its
 CI_RUST_TOOLCHAIN is in ci-toolchain-drift.sh. Branches behind the Privacy Filter library or a display show as
