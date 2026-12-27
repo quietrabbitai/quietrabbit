@@ -49,14 +49,17 @@ PY
 }
 
 check() {
-  local file=$1 failures=0 triggers bad
+  local file=$1 failures=0 triggers bad code
   fail() { echo "  $1"; failures=$((failures + 1)); }
   [ -f "$file" ] || { echo "  $file is missing"; return 1; }
+  # The file without comments and quotes: a comment after `write`, or a quoted
+  # key or value, must not hide it from the patterns below.
+  code=$(sed -E 's/(^|[[:space:]])#.*$/\1/' "$file" | tr -d "\"'")
   # The trigger block: only schedule and workflow_dispatch.
-  triggers=$(awk '/^on:/{on=1; next} on && /^[^ #]/{exit} on && /^  [a-z_]+:/{sub(/:.*/,""); sub(/^ +/,""); print}' "$file" | sort | tr '\n' ' ')
+  triggers=$(awk '/^on:/{on=1; next} on && /^[^ #]/{exit} on && /^  [a-z_]+:/{sub(/:.*/,""); sub(/^ +/,""); print}' <<<"$code" | sort | tr '\n' ' ')
   [ "$triggers" = "schedule workflow_dispatch " ] || fail "triggers are '$triggers', want schedule and workflow_dispatch"
-  if grep -q 'secrets\.' "$file"; then fail "it names a secret"; fi
-  if grep -Eq '(write-all|:[[:space:]]*write[[:space:]]*$)' "$file"; then fail "it asks for a write permission"; fi
+  if grep -Eq 'secrets[[:space:]]*(\.|\[|:[[:space:]]*inherit)' "$file"; then fail "it names a secret"; fi
+  if grep -Eq '(write-all|:[[:space:]]*write[[:space:]]*([,}]|$))' <<<"$code"; then fail "it asks for a write permission"; fi
   grep -Eq '^permissions:' "$file" || fail "no top-level permissions block"
   grep -Eq '^[[:space:]]+contents: read' "$file" || fail "contents: read is not set"
   bad=$(grep -E '^[[:space:]]*-?[[:space:]]*uses:' "$file" | grep -Ev 'uses: [^@ ]+@[0-9a-f]{40}( |$)' || true)
@@ -95,6 +98,10 @@ self_test() {
   expect "a push trigger is caught" fail '/^  workflow_dispatch:/a\  push:'
   expect "a secret is caught" fail '$a\# ${{ secrets.TOKEN }}'
   expect "a write permission is caught" fail 's/contents: read/contents: write/'
+  expect "a quoted push trigger is caught" fail '/^  workflow_dispatch:/a\  "push":'
+  expect "a secret by index is caught" fail '$a\# ${{ secrets["TOKEN"] }}'
+  expect "a write permission with a comment is caught" fail 's/^permissions:$/permissions:\n  issues: write # why/'
+  expect "a write permission in braces is caught" fail 's/^permissions:$/permissions:\n  x: {issues: write}/'
   expect "an action on a tag is caught" fail '0,/uses: actions\/checkout@[0-9a-f]*/s//uses: actions\/checkout@v4/'
   echo "self-test: $cases cases, $failures failure(s)"
   [ "$failures" -eq 0 ]
