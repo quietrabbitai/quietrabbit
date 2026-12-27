@@ -24,7 +24,8 @@ paths:
 - THE SCAN (copyReview/savedTextScan.test.ts): every .tsx file stands in one list: guarded, drawn
   inside a guarded screen, unselectable (with its class), a named exception with its reason, or no
   saved text. A new file fails until listed. It does not notice a "no saved text" file that starts
-  to show some.
+  to show some. A guarded file never writes the clipboard itself: a selection can reach past
+  its element, so every copy its guard takes is reviewed.
 - ONE COPY, ONE REVIEW: the device library sits inside ChatPane. useCopyGestures leaves a copy event
   another guard has already taken, which reviews the whole selection.
 - HELD FACTS (items.id=1087). Every saved fact kept on this computer (high_risk::held) that stands in

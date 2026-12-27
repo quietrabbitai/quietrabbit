@@ -62,7 +62,7 @@ const INSIDE: Record<string, string> = {
 const UNSELECTABLE: Record<string, [string, string[]]> = {
   // A Library document's name is the first words of the request.
   'library/DocumentRow.tsx': ['library/DocumentRow.css', ['document-row__name']],
-  'chat/ChatHistoryList.tsx': ['chat/ChatHistoryList.css', ['chat-history-list__item-title']],
+  'navShell/HistoryScreen.tsx': ['chat/ChatHistoryList.css', ['chat-history-list__item-title']],
   'navShell/ActiveBoardPane.tsx': ['navShell/ActiveBoardPane.css', ['active-board-pane__card-title']],
   'navShell/ChatSearch.tsx': ['navShell/ChatSearch.css', ['chat-search__hit', 'chat-search__chat']],
 }
@@ -105,6 +105,7 @@ const NO_SAVED_TEXT = [
   'auth/TypedSecret.tsx', // unselectable by its own stylesheet
   'auth/WriteFailedNotice.tsx',
   'auth/WritersPrompt.tsx',
+  'chat/ChatHistoryList.tsx', // the toggle button only
   'chat/CollectionConsentConfirm.tsx',
   'chat/CollectionConsentManage.tsx',
   'chat/CollectionConsentSection.tsx',
@@ -127,7 +128,6 @@ const NO_SAVED_TEXT = [
   'navShell/DamagedPersonaFiles.tsx',
   'navShell/FocusSettingsControls.tsx',
   'navShell/FocusSettingsPane.tsx',
-  'navShell/HistoryScreen.tsx',
   'navShell/NavShell.tsx',
   'navShell/persona/FirstPersonaCard.tsx',
   'navShell/persona/PersonaBox.tsx',
@@ -178,6 +178,8 @@ function problems(files: string[], text: (path: string) => string): string[] {
     if (!wired.test(code)) out.push(`${file}: the guards are not wired`)
     if (!code.includes('useCopyReview(')) out.push(`${file}: no copy review`)
     if (!code.includes(g.run)) out.push(`${file}: a native copy is not reviewed`)
+    // A selection can reach past the guarded element: no copy goes around the review.
+    if (code.includes('clipboard.writeText')) out.push(`${file}: writes the clipboard itself`)
     if (!code.includes('<CopyReviewModal')) out.push(`${file}: no review window`)
   }
   for (const [file, screen] of Object.entries(INSIDE)) {
@@ -216,6 +218,11 @@ for (const [path, from] of [
   ['library/DocumentRow.css', '  -webkit-user-select: none;\n  user-select: none;\n'],
 ]) {
   assert.ok(problems(files, changed(path, from, '')).length > 0, `${path} without ${from}`)
+}
+
+for (const path of Object.keys(GUARDED)) {
+  const direct = changed(path, 'useCopyReview(', 'navigator.clipboard.writeText(text); useCopyReview(')
+  assert.equal(problems(files, direct).length, 1, `${path} writing the clipboard`)
 }
 
 console.log('savedTextScan.test.ts: all assertions passed')
