@@ -35,6 +35,7 @@
 // proven against commands/auth.rs::verify_integration_keys_db, which
 // isolated the exact failure via a standalone diagnostic test).
 
+use crate::conductor::privacy::held_copy::FactMarkRow;
 use crate::persistence::held_fact_store::{self, Typed};
 use crate::persistence::savepoint::rollback_to_and_release;
 use std::path::PathBuf;
@@ -1041,6 +1042,41 @@ pub async fn load_entity_facts_for_context(
     }
 
     Ok(facts)
+}
+
+/// items.id=1087: every entity_facts row of this Persona with its hold mark, ended
+/// rows and Focus-owned entities' rows included. For the copy review only.
+pub async fn list_fact_marks(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<FactMarkRow>, PersonalStoreError> {
+    if key_hex.is_empty() {
+        return Err(PersonalStoreError::Decryption(PersonalDBDecryptionError {
+            plain_language: "Your session has expired. Please log in again.".to_owned(),
+        }));
+    }
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    let rows = sqlx::query(
+        "SELECT id, entity_id, field_name, CAST(field_value AS TEXT) AS field_value,
+                restricted, valid_until IS NULL AS active, created_at
+         FROM entity_facts",
+    )
+    .fetch_all(&mut conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(FactMarkRow {
+            id: row.try_get("id")?,
+            entity_id: row.try_get("entity_id")?,
+            field_name: row.try_get("field_name")?,
+            value: row.try_get("field_value")?,
+            restricted: row.try_get("restricted")?,
+            active: row.try_get::<i64, _>("active")? != 0,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+    Ok(out)
 }
 
 /// Every current fact value of this Persona (items.id=939): what a web search is
