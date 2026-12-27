@@ -982,7 +982,7 @@ pub async fn begin_new_recovery_phrase(
     // items.id=1091: wrapped before anything can return.
     let password = Zeroizing::new(password);
     // items.id=638: the session guard, before anything else.
-    crate::auth::session::require_session(&key_registry)
+    let session = crate::auth::session::require_session(&key_registry)
         .await
         .map_err(|_| KeyRotationError::NotLoggedIn)?;
     authorise_session_change(&key_registry, &pool, &password).await?;
@@ -993,6 +993,7 @@ pub async fn begin_new_recovery_phrase(
     let confirm_positions = random_positions()?;
     key_registry
         .set_pending_new_phrase(NewPhraseSlot {
+            user_id: session.user_id().to_owned(),
             entropy,
             confirm_positions: confirm_positions.clone(),
             failed_confirmations: 0,
@@ -1145,7 +1146,7 @@ async fn confirm_new_recovery_phrase_inner(
 
     // Check the words before anything else is spent.
     let verdict = key_registry
-        .with_pending_new_phrase(|slot| {
+        .with_pending_new_phrase(&resident.user_id, |slot| {
             let correct = answers_match(slot, &answers);
             if !correct {
                 slot.failed_confirmations += 1;
@@ -1166,7 +1167,7 @@ async fn confirm_new_recovery_phrase_inner(
 
     authorise_session_change(key_registry, pool, &password).await?;
     let entropy = key_registry
-        .with_pending_new_phrase(|slot| slot.entropy.clone())
+        .with_pending_new_phrase(&resident.user_id, |slot| slot.entropy.clone())
         .await
         .ok_or(KeyRotationError::NoPendingPhrase)?;
 
@@ -1980,10 +1981,7 @@ mod tests {
         async fn assert_nothing_resident(&self, user_id: &str, old_key: &str) {
             assert!(self.registry().user_id().await.is_none(), "registry key");
             assert!(
-                self.registry()
-                    .with_pending_new_phrase(|_| ())
-                    .await
-                    .is_none(),
+                self.registry().take_pending_new_phrase().await.is_none(),
                 "pending phrase slot"
             );
             assert_eq!(epoch_guard::resident_epoch(user_id), None, "resident epoch");

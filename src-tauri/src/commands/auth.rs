@@ -412,13 +412,14 @@ async fn create_first_account(
     // Held until the phrase is confirmed or the session ends.
     key_registry
         .set_pending_recovery(NewPhraseSlot {
+            user_id: user_id.clone(),
             entropy: material.recovery_entropy.clone(),
             confirm_positions,
             failed_confirmations: 0,
         })
         .await;
 
-    finish_login(
+    let signed_in = finish_login(
         &user_id,
         *material.dek,
         key_epoch,
@@ -427,7 +428,13 @@ async fn create_first_account(
         pool,
         true,
     )
-    .await
+    .await;
+    // items.id=1091 (163 F1): no session holds the words, so they go. The
+    // account's next sign-in asks for a new phrase (items.id=630).
+    if signed_in.is_err() {
+        drop(key_registry.take_pending_recovery().await);
+    }
+    signed_in
 }
 
 /// Tests' way in: create the account on an empty install (any password), else
@@ -957,7 +964,8 @@ pub(crate) async fn finish_login(
     // key already installed and no session row for the idle check to find).
     // The callers registered this account's key epoch (items.id=630) before
     // calling in, so a failure here also drops that registration. A pending
-    // recovery phrase, set by the bootstrap branch, is left for the retry.
+    // recovery phrase, set by the bootstrap branch, is dropped by that branch
+    // (items.id=1091, 163 F1).
     let mut conn = match pool.acquire().await {
         Ok(conn) => conn,
         Err(e) => {
@@ -1674,13 +1682,13 @@ pub async fn get_recovery_key_display(
     key_registry: State<'_, KeyRegistry>,
 ) -> Result<NewRecoveryPhrase, String> {
     // items.id=638: the session guard, before anything else.
-    crate::auth::session::require_session(&key_registry).await?;
+    let session = crate::auth::session::require_session(&key_registry).await?;
     if !key_registry.is_occupied().await {
         return Err("not logged in".to_owned());
     }
 
     let (mnemonic, confirm_positions) = key_registry
-        .with_pending_recovery(|slot| {
+        .with_pending_recovery(session.user_id(), |slot| {
             (
                 data_key::mnemonic_from_entropy(&slot.entropy),
                 slot.confirm_positions.clone(),
@@ -1740,7 +1748,10 @@ pub async fn get_recovery_phrase_status(
     let confirmed = recovery_confirmation_store::is_confirmed(&user_id, &dek, epoch, &public)
         .await
         .map_err(|e| e.to_string())?;
-    let first_phrase_available = key_registry.with_pending_recovery(|_| ()).await.is_some();
+    let first_phrase_available = key_registry
+        .with_pending_recovery(&user_id, |_| ())
+        .await
+        .is_some();
     Ok(RecoveryPhraseStatus {
         confirmed,
         first_phrase_available,
@@ -1760,7 +1771,7 @@ pub async fn confirm_first_recovery_phrase(
     let _lease = crate::auth::writer_gate::command(&key_registry).await?;
     let (user_id, dek, epoch, stored) = resident_recovery_key(&key_registry, &pool).await?;
     let (correct, public) = key_registry
-        .with_pending_recovery(|slot| {
+        .with_pending_recovery(&user_id, |slot| {
             (
                 answers_match(slot, &answers),
                 *data_key::derive_recovery_keypair(&slot.entropy, &user_id)
@@ -3675,6 +3686,71 @@ mod tests {
         assert!(
             get_recovery_key_display(registry.clone()).await.is_ok(),
             "the retry shows the first-run recovery phrase"
+        );
+    }
+
+    /// items.id=1091 (163 F1, task 163's test): the rows are written, the
+    /// session row fails. Nobody is signed in, so the recovery entropy (the
+    /// secret that opens the account) must not stay in the process.
+    #[tokio::test]
+    async fn a_failed_first_sign_in_after_the_rows_leaves_no_recovery_phrase() {
+        let env = setup().await;
+        let app = mock_app_with_registry(env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        sqlx::query(
+            "CREATE TRIGGER fail_session BEFORE INSERT ON auth_sessions
+             BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END",
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+        assert!(do_login(&app, "Alice", "pw").await.is_err());
+        assert!(
+            user_store::has_any_users(&env.pool).await.unwrap(),
+            "precondition: the rows were written before the session row"
+        );
+        assert!(!registry.is_occupied().await, "nobody is signed in");
+        assert!(
+            registry.take_pending_recovery().await.is_none(),
+            "the recovery phrase is still held with no session"
+        );
+    }
+
+    /// items.id=1091 (163 F1): a first phrase held for another account is not
+    /// shown, not offered and not confirmed for the one signed in.
+    #[tokio::test]
+    async fn the_first_phrase_is_read_only_by_its_own_account() {
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        do_login(&app, "Alice", "pw").await.unwrap();
+        let shown = get_recovery_key_display(registry.clone()).await.unwrap();
+        let answers = words_at(&shown);
+        assert_eq!(phrase_status(&app).await, (false, true));
+
+        // The same words, held as another account's.
+        let entropy = registry
+            .take_pending_recovery()
+            .await
+            .map(|slot| (slot.entropy.clone(), slot.confirm_positions.clone()))
+            .unwrap();
+        registry
+            .set_pending_recovery(NewPhraseSlot {
+                user_id: "another-account".to_owned(),
+                entropy: entropy.0,
+                confirm_positions: entropy.1,
+                failed_confirmations: 0,
+            })
+            .await;
+        assert_eq!(
+            get_recovery_key_display(registry.clone()).await.err(),
+            Some(RECOVERY_NO_PENDING_PHRASE.to_owned())
+        );
+        assert_eq!(phrase_status(&app).await, (false, false));
+        assert_eq!(
+            confirm(&app, answers).await,
+            Err(RECOVERY_NO_PENDING_PHRASE.to_owned())
         );
     }
 

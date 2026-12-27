@@ -182,6 +182,10 @@ pub struct KeyRegistry {
 
 /// The shown-but-unconfirmed new recovery phrase.
 pub struct NewPhraseSlot {
+    /// The account the phrase opens (items.id=1091, 163 F1). Read only for
+    /// that account: [`KeyRegistry::with_pending_recovery`] and
+    /// [`KeyRegistry::with_pending_new_phrase`] answer None for any other.
+    pub user_id: String,
     pub entropy: zeroize::Zeroizing<[u8; kdf::MASTER_KEY_LEN]>,
     /// 1-based word positions the user must re-enter to confirm.
     pub confirm_positions: Vec<u32>,
@@ -202,6 +206,8 @@ impl KeyRegistry {
         if let Some(user_id) = &previous_user {
             pin_set::drop_user(user_id);
         }
+        // Nor another account's recovery phrase (items.id=1091, 163 F1).
+        self.drop_pending_phrases_not_of(&new_user).await;
         *guard = Some(new_value);
         // A same-account replace (a rotation swapping in the new key) is not a
         // key leaving: the account is still the one signed in.
@@ -381,17 +387,33 @@ impl KeyRegistry {
         self.export_password.is_holding()
     }
 
+    /// Empty both phrase slots unless they hold `user_id`'s phrase.
+    async fn drop_pending_phrases_not_of(&self, user_id: &str) {
+        for slot in [&self.pending_recovery, &self.pending_new_phrase] {
+            let mut slot = slot.lock().await;
+            if slot.as_ref().is_some_and(|s| s.user_id != user_id) {
+                *slot = None;
+            }
+        }
+    }
+
     /// Hold a new recovery phrase for confirmation, replacing any earlier one.
     pub async fn set_pending_new_phrase(&self, slot: NewPhraseSlot) {
         *self.pending_new_phrase.lock().await = Some(slot);
     }
 
-    /// Run a closure on the pending new phrase, if any (it stays in place).
-    pub async fn with_pending_new_phrase<F, R>(&self, f: F) -> Option<R>
+    /// Run a closure on `user_id`'s pending new phrase, if any (it stays in
+    /// place). None when the slot holds another account's.
+    pub async fn with_pending_new_phrase<F, R>(&self, user_id: &str, f: F) -> Option<R>
     where
         F: FnOnce(&mut NewPhraseSlot) -> R,
     {
-        self.pending_new_phrase.lock().await.as_mut().map(f)
+        self.pending_new_phrase
+            .lock()
+            .await
+            .as_mut()
+            .filter(|s| s.user_id == user_id)
+            .map(f)
     }
 
     /// Take the pending new phrase out, leaving nothing behind.
@@ -404,12 +426,18 @@ impl KeyRegistry {
         *self.pending_recovery.lock().await = Some(slot);
     }
 
-    /// Run a closure on the unconfirmed first phrase, if any (it stays).
-    pub async fn with_pending_recovery<F, R>(&self, f: F) -> Option<R>
+    /// Run a closure on `user_id`'s unconfirmed first phrase, if any (it
+    /// stays). None when the slot holds another account's.
+    pub async fn with_pending_recovery<F, R>(&self, user_id: &str, f: F) -> Option<R>
     where
         F: FnOnce(&NewPhraseSlot) -> R,
     {
-        self.pending_recovery.lock().await.as_ref().map(f)
+        self.pending_recovery
+            .lock()
+            .await
+            .as_ref()
+            .filter(|s| s.user_id == user_id)
+            .map(f)
     }
 
     /// Drop the first phrase: it is confirmed.
@@ -648,6 +676,62 @@ mod tests {
             sharing_private_key: sharing_private_key.to_bytes(),
             unlocked_at: "2026-01-01T00:00:00Z".to_owned(),
         }
+    }
+
+    fn phrase_of(user_id: &str) -> NewPhraseSlot {
+        NewPhraseSlot {
+            user_id: user_id.to_owned(),
+            entropy: zeroize::Zeroizing::new([7; kdf::MASTER_KEY_LEN]),
+            confirm_positions: vec![1, 2, 3],
+            failed_confirmations: 0,
+        }
+    }
+
+    /// items.id=1091 (163 F1): each pending phrase answers only its account.
+    #[tokio::test]
+    async fn a_pending_phrase_is_read_only_for_its_own_account() {
+        let registry = KeyRegistry::default();
+        registry.set_pending_recovery(phrase_of("a")).await;
+        registry.set_pending_new_phrase(phrase_of("a")).await;
+        assert!(registry.with_pending_recovery("b", |_| ()).await.is_none());
+        assert!(registry
+            .with_pending_new_phrase("b", |_| ())
+            .await
+            .is_none());
+        assert!(registry.with_pending_recovery("a", |_| ()).await.is_some());
+        assert!(registry
+            .with_pending_new_phrase("a", |_| ())
+            .await
+            .is_some());
+    }
+
+    /// items.id=1091 (163 F1): a sign-in of another account empties both
+    /// pending slots, whether or not a key was resident; the same account's
+    /// replace (a rotation) keeps its own.
+    #[tokio::test]
+    async fn a_sign_in_of_another_account_drops_both_pending_phrases() {
+        let registry = KeyRegistry::default();
+        registry.set_pending_recovery(phrase_of("a")).await;
+        registry.set_pending_new_phrase(phrase_of("a")).await;
+        registry.replace(make_key("a", 1)).await;
+        registry.replace(make_key("a", 2)).await;
+        assert!(registry.with_pending_recovery("a", |_| ()).await.is_some());
+        assert!(registry
+            .with_pending_new_phrase("a", |_| ())
+            .await
+            .is_some());
+
+        registry.replace(make_key("b", 3)).await;
+        assert!(registry.take_pending_recovery().await.is_none());
+        assert!(registry.take_pending_new_phrase().await.is_none());
+
+        // Left by a first sign-in that failed: no key resident.
+        let registry = KeyRegistry::default();
+        registry.set_pending_recovery(phrase_of("a")).await;
+        registry.set_pending_new_phrase(phrase_of("a")).await;
+        registry.replace(make_key("b", 3)).await;
+        assert!(registry.take_pending_recovery().await.is_none());
+        assert!(registry.take_pending_new_phrase().await.is_none());
     }
 
     #[tokio::test]
