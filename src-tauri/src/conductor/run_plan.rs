@@ -831,7 +831,7 @@ pub fn mode_alternatives(
             .map_err(|_| "not_computable")
             .and_then(|resolved| {
                 let mut copy = def.clone();
-                run_settings::reexpand(&mut copy, &resolved).map_err(|_| "not_computable")?;
+                run_settings::reexpand(&mut copy, &resolved, None).map_err(|_| "not_computable")?;
                 Ok((copy, resolved))
             });
         let alt = match computed {

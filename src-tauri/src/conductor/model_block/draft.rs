@@ -116,7 +116,7 @@ pub(crate) fn expand(
     let BlockSpec::Draft(spec) = &parsed.spec else {
         return Err("cb-12: expand called on another block's row".to_owned());
     };
-    let reg = registry()?;
+    let reg = input.types()?;
     let (t, settings) = resolve_type(&spec.document_type, input, reg)?;
     let p = &reg.phrases.draft;
     let length = *t.length_words.get(&settings.length).ok_or_else(|| {
@@ -263,6 +263,7 @@ mod tests {
                 external_allowed,
                 document_type: None,
                 envelope_override: None,
+                registry: None,
             },
         )
     }
@@ -511,6 +512,7 @@ mod tests {
                 external_allowed: false,
                 document_type: None,
                 envelope_override: None,
+                registry: None,
             },
         )
         .unwrap();
@@ -530,6 +532,7 @@ mod tests {
                 external_allowed: false,
                 document_type: None,
                 envelope_override: None,
+                registry: None,
             },
         )
         .is_err());

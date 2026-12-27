@@ -79,7 +79,7 @@ async fn wa_for(
     .into_iter()
     .collect();
     let resolved = resolve(config.as_ref(), &stored, None, reg).unwrap();
-    reexpand(&mut def, &resolved).unwrap();
+    reexpand(&mut def, &resolved, None).unwrap();
     (def, resolved.resolution)
 }
 
@@ -1319,6 +1319,134 @@ async fn a_cover_letter_is_asked_who_it_is_for_only_when_no_place_is_named_and_o
             let (word, _) = put("chat-other", "rma_letter", blank, &[named]).await;
             assert_eq!(word, "need_recipient");
         }
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1105: the writing profile.
+// ---------------------------------------------------------------------------
+
+async fn wa_with_profile(pool: &sqlx::SqlitePool, mode: &str, doc: &str) -> FocusDefinition {
+    use crate::conductor::writing_profile::{profiles, registry_for};
+    let profile = profiles().first();
+    let mut def = load_focus_definition_from_db(pool, FOCUS)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = read_validated(pool, FOCUS, registry().unwrap())
+        .await
+        .unwrap();
+    let stored: StoredAnswers = [
+        ("launch_mode".to_owned(), mode.to_owned()),
+        ("document_type".to_owned(), doc.to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let types = registry_for(profile).unwrap();
+    let resolved = resolve(config.as_ref(), &stored, None, types).unwrap();
+    reexpand(&mut def, &resolved, profile).unwrap();
+    def
+}
+
+/// The draft prompt the app builds is the one that was tested: its fixed text
+/// stands, in order, in the prompt saved from the round 2 run of that type.
+#[tokio::test]
+async fn the_profile_builds_the_tested_draft_prompts() {
+    let saved: HashMap<String, String> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/item1105_round2_draft_prompts.json"
+    ))
+    .unwrap();
+    assert_eq!(saved.len(), 6);
+    sandbox(async {
+        let p = pool().await;
+        let slot = regex::Regex::new(r"\{[a-z0-9_]+\}").unwrap();
+        for (doc, prompt) in &saved {
+            let def = wa_with_profile(&p, "medium", doc).await;
+            let step = def.steps.iter().find(|s| s.action_id == "draft").unwrap();
+            let mut at = 0;
+            for (i, fixed) in slot.split(&step.prompt_template).enumerate() {
+                let found = prompt[at..]
+                    .find(fixed)
+                    .unwrap_or_else(|| panic!("{doc}: not in the tested prompt: {fixed:?}"));
+                assert!(i > 0 || found == 0, "{doc}: the prompt starts differently");
+                at += found + fixed.len();
+            }
+        }
+    })
+    .await;
+}
+
+/// Every mode and type loads with the profile, every model row runs on its
+/// model, and without a profile no row names one.
+#[tokio::test]
+async fn the_profile_puts_every_model_row_on_its_model() {
+    sandbox(async {
+        let p = pool().await;
+        for mode in ["quick", "medium", "high"] {
+            for t in &registry().unwrap().types {
+                let with = wa_with_profile(&p, mode, &t.id).await;
+                let models = |d: &FocusDefinition| {
+                    d.steps
+                        .iter()
+                        .filter_map(|s| s.requirement.as_ref())
+                        .map(|r| r.local_model.clone())
+                        .collect::<Vec<_>>()
+                };
+                assert!(!models(&with).is_empty());
+                assert!(models(&with)
+                    .iter()
+                    .all(|m| m.as_deref() == Some("gemma4:12b")));
+                let (without, _) = wa_for(&p, mode, &t.id).await;
+                assert!(models(&without).iter().all(Option::is_none));
+            }
+        }
+    })
+    .await;
+}
+
+/// Not downloaded, turned off, a smaller card or another Focus: today's behaviour.
+#[tokio::test]
+async fn the_profile_applies_only_when_everything_holds() {
+    use crate::conductor::writing_profile::for_pass;
+    sandbox(async {
+        let p = pool().await;
+        let cache = |vram: u32| {
+            serde_json::to_string(&crate::conductor::writing_profile::tests::computer(
+                vram, 32000,
+            ))
+            .unwrap()
+        };
+        let set = |sql: &'static str, value: String| {
+            let p = p.clone();
+            async move { sqlx::query(sql).bind(value).execute(&p).await.unwrap() }
+        };
+        let put = "INSERT OR REPLACE INTO instance_config (key, value) \
+                   VALUES ('hardware_profile_json', ?)";
+        sqlx::query(put)
+            .bind(cache(8589))
+            .execute(&p)
+            .await
+            .unwrap();
+        assert!(for_pass(&p, FOCUS).await.is_none(), "not downloaded");
+        let row = "UPDATE providers SET installed = 1 WHERE id = ?";
+        set(row, "ollama:gemma4:12b".to_owned()).await;
+        assert!(for_pass(&p, FOCUS).await.is_some());
+        assert!(for_pass(&p, "tech-support").await.is_none());
+        sqlx::query(put)
+            .bind(cache(6000))
+            .execute(&p)
+            .await
+            .unwrap();
+        assert!(for_pass(&p, FOCUS).await.is_none(), "smaller card");
+        sqlx::query(put)
+            .bind(cache(8589))
+            .execute(&p)
+            .await
+            .unwrap();
+        let off = "UPDATE providers SET qr_disabled_by_user = 1 WHERE id = ?";
+        set(off, "ollama:gemma4:12b".to_owned()).await;
+        assert!(for_pass(&p, FOCUS).await.is_none(), "turned off");
     })
     .await;
 }

@@ -1007,6 +1007,7 @@ fn a_block_that_reads_the_request_is_refused_any_hosted_range() {
                 external_allowed: true,
                 document_type: None,
                 envelope_override: None,
+                registry: None,
             },
         )
         .unwrap_err();
@@ -1039,6 +1040,7 @@ fn a_model_block_that_allows_hosted_api_names_neither_user_input_nor_persona_con
                     external_allowed: true,
                     document_type: None,
                     envelope_override: None,
+                    registry: None,
                 },
             )
         };
@@ -1095,6 +1097,7 @@ fn a_model_block_that_allows_hosted_api_names_neither_user_input_nor_persona_con
                     external_allowed: false,
                     document_type: None,
                     envelope_override: None,
+                    registry: None,
                 },
             )
             .is_ok());
@@ -1197,6 +1200,7 @@ fn an_empty_override_is_the_identity_and_the_focus_ceiling_only_narrows_every_ex
                     external_allowed: false,
                     document_type: None,
                     envelope_override: None,
+                    registry: None,
                 },
             )
             .unwrap();
@@ -1987,7 +1991,7 @@ async fn a_row_guard_survives_the_re_expansion() {
         registry().unwrap(),
     )
     .unwrap();
-    crate::conductor::run_settings::reexpand(def, &resolved).unwrap();
+    crate::conductor::run_settings::reexpand(def, &resolved, None).unwrap();
     let step = def
         .steps
         .iter()

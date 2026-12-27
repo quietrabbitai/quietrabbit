@@ -91,7 +91,7 @@ pub(crate) fn expand(
     let BlockSpec::Elicit(spec) = &parsed.spec else {
         return Err("pc-03: expand called on another block's row".to_owned());
     };
-    let reg = registry()?;
+    let reg = input.types()?;
     let (t, _settings) = resolve_type(&spec.document_type, input, reg)?;
     let p = &reg.phrases.elicit;
     let mut lines = vec![
@@ -163,6 +163,7 @@ mod tests {
                 external_allowed: false,
                 document_type: None,
                 envelope_override: None,
+                registry: None,
             },
         )
     }
@@ -214,6 +215,7 @@ mod tests {
                 external_allowed: true,
                 document_type: None,
                 envelope_override: None,
+                registry: None,
             },
         )
         .unwrap_err();

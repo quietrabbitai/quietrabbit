@@ -96,3 +96,4 @@ pub mod visibility;
 pub mod web_search;
 #[cfg(test)]
 mod writing_assistant_tests;
+pub mod writing_profile;

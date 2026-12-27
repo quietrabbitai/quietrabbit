@@ -1051,6 +1051,7 @@ pub(crate) async fn load_focus_definition_from_db(
                                     crate::conductor::model_block::EXTERNAL_MODEL_BLOCKS_ALLOWED,
                                 document_type: None,
                                 envelope_override: None,
+                                registry: None,
                             },
                         )
                         .map_err(fail)?;
@@ -2471,10 +2472,13 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .map_err(LifecycleError::LaunchAnswers)?,
             None => None,
         };
-        let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), registry)
+        // items.id=1105: the wording and the model of this pass, decided together.
+        let profile = crate::conductor::writing_profile::for_pass(&self.pool, &self.focus_id).await;
+        let types = crate::conductor::writing_profile::registry_for(profile).map_err(fail)?;
+        let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), types)
             .map_err(|e| fail(e.to_string()))?;
         let def = self.focus_def.as_mut().expect("load() just set focus_def");
-        reexpand(def, &resolved).map_err(|e| fail(e.to_string()))?;
+        reexpand(def, &resolved, profile).map_err(|e| fail(e.to_string()))?;
         self.launch = resolved.resolution;
         Ok(())
     }

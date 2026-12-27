@@ -56,6 +56,7 @@ use crate::conductor::launch_config::{
     LaunchConfig, LaunchQuestion, SLOT_DOCUMENT_TYPE, SLOT_LAUNCH_MODE,
 };
 use crate::conductor::lifecycle::FocusDefinition;
+use crate::conductor::model_block::config::Destination;
 use crate::conductor::model_block::config::EnvelopeOverride;
 use crate::conductor::model_block::document_type::{
     resolve_settings, Registry, Settings, SettingsPatch,
@@ -201,7 +202,22 @@ fn question_value(q: &LaunchQuestion, stored: &StoredAnswers) -> Result<String, 
 /// step in place and keeps the row's guards and schedule trigger (LOAD set them
 /// after the first expansion). Every envelope change goes through tighten() inside
 /// the block's own finish().
-pub fn reexpand(def: &mut FocusDefinition, resolved: &Resolved) -> Result<(), ResolveError> {
+pub fn reexpand(
+    def: &mut FocusDefinition,
+    resolved: &Resolved,
+    profile: Option<&crate::conductor::writing_profile::WritingProfile>,
+) -> Result<(), ResolveError> {
+    let registry = match profile {
+        None => None,
+        Some(p) => Some(
+            crate::conductor::writing_profile::registry_for(Some(p)).map_err(|message| {
+                ResolveError::Expand {
+                    step: p.id.clone(),
+                    message,
+                }
+            })?,
+        ),
+    };
     let ceiling = def.max_routing_tier;
     let origins = def.model_origins.clone();
     for origin in &origins {
@@ -211,6 +227,7 @@ pub fn reexpand(def: &mut FocusDefinition, resolved: &Resolved) -> Result<(), Re
             resolved.resolution.document_type.as_deref(),
             resolved.resolution.settings.as_ref(),
             resolved.mode_envelope.as_ref(),
+            registry,
         )
         .map_err(|message| ResolveError::Expand {
             step: origin.action_id.clone(),
@@ -227,6 +244,12 @@ pub fn reexpand(def: &mut FocusDefinition, resolved: &Resolved) -> Result<(), Re
             });
         };
         let mut new = new;
+        // items.id=1105: the model goes on with the wording, in one place.
+        if let (Some(p), Some(req)) = (profile, new.requirement.as_mut()) {
+            if req.range.destinations.contains(&Destination::Local) {
+                req.local_model = Some(p.model_tag.clone());
+            }
+        }
         // items.id=903: the slot's list is already the MERGED one (the block's own
         // required-input clauses, then the row's), so it is kept whole. The fresh
         // expansion's clauses depend only on the spec's variable names, which a
@@ -298,6 +321,7 @@ fn expand_origin(
     document_type: Option<&str>,
     settings: Option<&Settings>,
     envelope: Option<&EnvelopeOverride>,
+    registry: Option<&Registry>,
 ) -> Result<crate::conductor::tokens::ActionDefinition, String> {
     let spec = model_block_spec(&origin.stable_id)
         .ok_or_else(|| format!("block '{}' is not a model block", origin.stable_id))?;
@@ -310,6 +334,7 @@ fn expand_origin(
             external_allowed: EXTERNAL_MODEL_BLOCKS_ALLOWED,
             document_type,
             envelope_override: envelope,
+            registry,
         },
     )
 }
@@ -344,7 +369,7 @@ pub fn trial_expand(
     for origin in origins {
         for t in &types {
             for (mode, envelope) in &modes {
-                expand_origin(origin, ceiling, *t, None, *envelope).map_err(|e| {
+                expand_origin(origin, ceiling, *t, None, *envelope, None).map_err(|e| {
                     format!(
                         "Focus '{}' step '{}' cannot be expanded for document type {} and mode {}: {e}",
                         config.focus_id,
@@ -695,7 +720,7 @@ mod tests {
         let o = origin();
         let mut ok_count = 0;
         for ceiling in [ExternalAccess::LocalOnly, ExternalAccess::AnonymousRequired] {
-            let base = expand_origin(&o, ceiling, None, None, None).unwrap();
+            let base = expand_origin(&o, ceiling, None, None, None, None).unwrap();
             let base_req = base.requirement.unwrap();
             for tier in &tiers {
                 for d in &dests {
@@ -706,7 +731,8 @@ mod tests {
                             destinations: d.clone(),
                             declared_inputs: None,
                         };
-                        let Ok(step) = expand_origin(&o, ceiling, None, None, Some(&over)) else {
+                        let Ok(step) = expand_origin(&o, ceiling, None, None, Some(&over), None)
+                        else {
                             continue; // refused: nothing widened
                         };
                         ok_count += 1;
@@ -746,17 +772,18 @@ mod tests {
             declared_inputs: Some(vec!["content_brief".to_owned()]),
             ..Default::default()
         };
-        let e = expand_origin(&o, c, None, None, Some(&drop_input)).unwrap_err();
+        let e = expand_origin(&o, c, None, None, Some(&drop_input), None).unwrap_err();
         assert!(e.contains("remove a declared input"), "{e}");
         let none_left = EnvelopeOverride {
             destinations: Some(vec![Destination::HostedApi]),
             ..Default::default()
         };
-        let e = expand_origin(&o, c, None, None, Some(&none_left)).unwrap_err();
+        let e = expand_origin(&o, c, None, None, Some(&none_left), None).unwrap_err();
         assert!(e.contains("no destination"), "{e}");
         // An identity override changes nothing.
-        let base = expand_origin(&o, c, None, None, None).unwrap();
-        let same = expand_origin(&o, c, None, None, Some(&EnvelopeOverride::default())).unwrap();
+        let base = expand_origin(&o, c, None, None, None, None).unwrap();
+        let same =
+            expand_origin(&o, c, None, None, Some(&EnvelopeOverride::default()), None).unwrap();
         assert_eq!(base.prompt_template, same.prompt_template);
         assert_eq!(base.requirement, same.requirement);
     }
@@ -765,15 +792,15 @@ mod tests {
     fn the_selected_type_and_settings_replace_the_rows_own() {
         let o = origin();
         let c = ExternalAccess::LocalOnly;
-        let own = expand_origin(&o, c, None, None, None).unwrap();
-        let other = expand_origin(&o, c, Some("creative_story"), None, None).unwrap();
+        let own = expand_origin(&o, c, None, None, None, None).unwrap();
+        let other = expand_origin(&o, c, Some("creative_story"), None, None, None).unwrap();
         assert_ne!(own.prompt_template, other.prompt_template);
         let mut s = reg().document_type("rma_letter").unwrap().settings.clone();
         s.length = "long".to_owned();
-        let long = expand_origin(&o, c, Some("rma_letter"), Some(&s), None).unwrap();
+        let long = expand_origin(&o, c, Some("rma_letter"), Some(&s), None, None).unwrap();
         assert_ne!(own.prompt_template, long.prompt_template);
         // An unknown type is an error, never a silent fall-back to the row's own.
-        assert!(expand_origin(&o, c, Some("no_such_type"), None, None).is_err());
+        assert!(expand_origin(&o, c, Some("no_such_type"), None, None, None).is_err());
     }
 
     // -- nothing launch-related reaches the spend or review code (Q3) -------------

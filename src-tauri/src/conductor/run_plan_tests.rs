@@ -42,6 +42,7 @@ pub(crate) fn requirement(
         },
         class_preference: None,
         rewrites: None,
+        local_model: None,
     }
 }
 

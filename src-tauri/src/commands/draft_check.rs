@@ -29,6 +29,7 @@ pub struct DraftCheckReply {
 
 /// One sentence, on the local model that wrote the draft.
 async fn reword(model: String, prompt: String) -> Option<String> {
+    let num_ctx = crate::conductor::writing_profile::context_for(&model).unwrap_or(4096);
     let request = GenerateRequest {
         provider_id: None,
         model_id: model,
@@ -39,7 +40,9 @@ async fn reword(model: String, prompt: String) -> Option<String> {
         options: Some(GenerateOptions {
             temperature: 0.0,
             top_p: 0.9,
-            num_ctx: 4096,
+            // items.id=1105: the drafting model keeps its own window, so this
+            // call does not make Ollama load it again.
+            num_ctx,
             num_predict: 200,
         }),
     };

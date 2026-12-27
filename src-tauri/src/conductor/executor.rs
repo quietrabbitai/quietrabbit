@@ -2247,6 +2247,14 @@ async fn select_model_for_block(
         local_allowed,
         hosted_allowed,
     } = crate::conductor::model_resolver_input::reach(req, ctx.effective_access);
+    // items.id=1105: a pass with a writing profile runs on its model. The wording
+    // in the prompt was chosen for it, so no other model takes its place.
+    if let (true, Some(model)) = (local_allowed, req.local_model.as_ref()) {
+        return Ok(BlockSelection {
+            selected: SelectedModel::local(model.clone()),
+            fallbacks: Vec::new(),
+        });
+    }
     let fixed_tokens = fixed_prompt_tokens(ctx);
     let est_output = ctx
         .step
@@ -3527,7 +3535,7 @@ pub(crate) async fn get_context_window(
         "llama3.2:3b" => 4096,
         "llama3.1:8b" => 8192,
         "qwen2.5:7b" => 8192,
-        _ => 2048,
+        _ => crate::conductor::writing_profile::context_for(model_id).unwrap_or(2048),
     }
 }
 
@@ -9288,6 +9296,7 @@ mod tests {
             },
             class_preference: None,
             rewrites: None,
+            local_model: None,
         }
     }
 
