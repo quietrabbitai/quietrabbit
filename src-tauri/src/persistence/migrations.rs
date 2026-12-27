@@ -1817,6 +1817,26 @@ async fn run_migrations_with_steps(
         }
     }
 
+    // items.id=1083 (180-F1): these are the first reads of the file, so a file
+    // damaged badly enough fails here, before run_pending's check.
+    let locked = open_steps(conn, db_path.is_some())
+        .await
+        .map_err(|e| damaged_if_corrupt(e, prefix, db_path))?;
+    if !locked {
+        return Err(MigrationError::Locked);
+    }
+
+    let result = run_pending(conn, prefix, db_path, steps).await;
+    release_lock(conn).await;
+    result
+}
+
+/// The journal mode, the busy timeout, the lock table and the lock. False when
+/// the lock is held by another process.
+async fn open_steps(
+    conn: &mut SqliteConnection,
+    path_locked: bool,
+) -> Result<bool, MigrationError> {
     let network_storage = std::env::var("QR_NETWORK_STORAGE")
         .map(|v| v.to_lowercase() == "true")
         .unwrap_or(false);
@@ -1837,15 +1857,33 @@ async fn run_migrations_with_steps(
 
     bootstrap_lock_table(conn).await?;
 
-    // db_path is Some only for migrate_db_file, which holds the file's
-    // path_lock for the whole call.
-    if !acquire_lock_with_retry(conn, db_path.is_some()).await? {
-        return Err(MigrationError::Locked);
-    }
+    // path_locked: only migrate_db_file passes a path, and it holds the
+    // file's path_lock for the whole call.
+    acquire_lock_with_retry(conn, path_locked).await
+}
 
-    let result = run_pending(conn, prefix, db_path, steps).await;
-    release_lock(conn).await;
-    result
+/// SQLite's primary result code of `e`, if it is a database error.
+fn sqlite_primary_code(e: &MigrationError) -> Option<i32> {
+    let MigrationError::Sqlx(sqlx::Error::Database(db)) = e else {
+        return None;
+    };
+    db.code()?.parse::<i32>().ok().map(|code| code & 0xff)
+}
+
+/// items.id=1083 (180-F1): SQLITE_CORRUPT (11) raised while the file is first
+/// read is the damaged-file answer, recorded as a failed check like the one
+/// run_pending gives, and its text goes to the log only. Code 11 only, never
+/// SQLITE_NOTADB (26): a wrong key gives 26 on the first read too, and a wrong
+/// key must never look like damage (account_files::diagnose tells them apart).
+fn damaged_if_corrupt(e: MigrationError, prefix: &str, db_path: Option<&Path>) -> MigrationError {
+    if sqlite_primary_code(&e) != Some(11) {
+        return e;
+    }
+    log::warn!("migrations: {prefix} is damaged, found before any version: {e}");
+    if let Some(path) = db_path {
+        record_integrity_result(path, false);
+    }
+    damaged_file(prefix)
 }
 
 /// A table this codebase has retired but which a v1 schema file still
@@ -9722,3 +9760,7 @@ mod item_1079_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "migrations_damaged_open_tests.rs"]
+mod damaged_open_tests;
