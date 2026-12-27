@@ -25,6 +25,9 @@
 //!   (so the rig can look at the popup target first) and calls `close_cloud_chat_popup`.
 //! - `--qr-rig-hang-exit` (no value): the main thread stops for good at the start of the exit
 //!   cleanup, so a run can see the time limit force the exit (items.id=1020).
+//! - `--qr-rig-pane-page=<url>`: every Cloud Chat pane opened loads this page in place of its
+//!   provider's (items.id=1076: a made-up sign-in page for checking passwords by hand,
+//!   scripts/rig/pane-test-page.py). Only an `http://127.0.0.1:` address is taken.
 //!
 //! Arguments, not environment variables, because `scratch-run.sh` unsets every `QR_*` variable
 //! and already passes app arguments through. Absent flags change nothing: unknown arguments
@@ -51,6 +54,7 @@ pub(crate) const CLOSE_POPUP_FLAG: &str = "--qr-rig-close-popup-after-ms";
 pub(crate) const SHOW_PANE_FLAG: &str = "--qr-rig-show-pane";
 pub(crate) const HIDE_AFTER_FLAG: &str = "--qr-rig-hide-after-ms";
 pub(crate) const HANG_EXIT_FLAG: &str = "--qr-rig-hang-exit";
+pub(crate) const PANE_PAGE_FLAG: &str = "--qr-rig-pane-page";
 
 /// How long one shown pane stays before the next is shown.
 const SHOW_DWELL: Duration = Duration::from_secs(5);
@@ -79,6 +83,7 @@ pub struct RigOptions {
     pub hide_after: Option<Duration>,
     pub close_popup_after: Option<Duration>,
     pub hang_exit: bool,
+    pub pane_page: Option<String>,
 }
 
 impl RigOptions {
@@ -130,6 +135,13 @@ where
                     opts.close_popup_after = Some(hold);
                 }
             }
+            PANE_PAGE_FLAG => {
+                if value.starts_with("http://127.0.0.1:") {
+                    opts.pane_page = Some(value.to_string());
+                } else {
+                    log::warn!("rig_hooks: {flag} takes an http://127.0.0.1: address, ignored");
+                }
+            }
             f if f.starts_with("--qr-rig-") => {
                 log::warn!("rig_hooks: unknown rig flag `{f}`, ignored");
             }
@@ -149,6 +161,11 @@ pub fn hang_exit_if_asked() {
     loop {
         std::thread::park();
     }
+}
+
+/// The page every pane loads in place of its provider's, if one was asked for.
+pub fn pane_page() -> Option<String> {
+    parse(std::env::args().skip(1)).pane_page
 }
 
 /// The flag's value as a provider id, or `None` with a warning.
@@ -306,6 +323,24 @@ async fn open_until_every_pane_exists(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pane_page_is_taken_from_this_computer_only() {
+        let page = |value: &str| parse([format!("{PANE_PAGE_FLAG}={value}")]).pane_page;
+        assert_eq!(
+            page("http://127.0.0.1:8765/").as_deref(),
+            Some("http://127.0.0.1:8765/")
+        );
+        for other in [
+            "https://example.com/",
+            "http://127.0.0.1.example.com/",
+            "http://localhost:8765/",
+            "file:///tmp/page.html",
+            "",
+        ] {
+            assert_eq!(page(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn no_rig_flag_means_nothing_is_asked() {

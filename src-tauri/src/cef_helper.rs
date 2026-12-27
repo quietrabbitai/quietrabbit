@@ -12,15 +12,25 @@
 #[cfg(target_os = "linux")]
 #[path = "cloud_chat_gpu_pane/command_line.rs"]
 mod command_line;
+// items.id=1076: says what kind of box has the focus. CEF and std only.
+#[cfg(target_os = "linux")]
+#[path = "cloud_chat_gpu_pane/page_field.rs"]
+mod page_field;
 
 #[cfg(target_os = "linux")]
 mod helper {
     use cef::{args::Args, *};
 
     wrap_app! {
-        struct HelperAppBuilder;
+        struct HelperAppBuilder {
+            field: super::page_field::PageField,
+        }
 
         impl App {
+            fn render_process_handler(&self) -> Option<cef::RenderProcessHandler> {
+                Some(super::page_field::handler(&self.field))
+            }
+
             fn on_before_command_line_processing(
                 &self,
                 _process_type: Option<&cef::CefStringUtf16>,
@@ -38,7 +48,7 @@ mod helper {
         // Must be the first CEF call (cloud_chat_gpu_pane::bootstrap).
         let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
         let args = Args::new();
-        let mut app = HelperAppBuilder::new();
+        let mut app = HelperAppBuilder::new(Default::default());
         let code = cef::execute_process(
             Some(args.as_main_args()),
             Some(&mut app),

@@ -7,6 +7,7 @@
 //! the text already stands in the box there.
 
 use gtk::gdk::prelude::*;
+use gtk::prelude::{IMContextExt, IMMulticontextExt, WidgetExt};
 use webkit2gtk::{InputMethodContextExt, WebViewExt};
 
 /// GDK's type name for an X11 display, XWayland included.
@@ -33,8 +34,47 @@ pub fn restore_on_x11(window: &tauri::WebviewWindow) {
     }
 }
 
+/// Whether the input path carries the mark that a box is a password box, from
+/// the id of the GTK input method in use. XIM has no such mark: over it Fcitx
+/// composes what is typed into a password box (seen with Pinyin, items.id=1076).
+/// An id that cannot be told counts as XIM.
+fn marks_passwords(input_method: Option<&str>) -> bool {
+    input_method.is_some_and(|id| !id.is_empty() && id != "xim")
+}
+
+/// Asks GTK which input method this window's text goes through, the same choice
+/// the webview's own input context gets, and answers on `tell`. Main thread.
+pub fn ask_if_passwords_are_marked(
+    window: &tauri::WebviewWindow,
+    tell: impl FnOnce(bool) + Send + 'static,
+) -> tauri::Result<()> {
+    window.with_webview(|webview| {
+        let context = gtk::IMMulticontext::new();
+        context.set_client_window(webview.inner().window().as_ref());
+        let id = context.context_id();
+        context.set_client_window(None::<&gtk::gdk::Window>);
+        tell(marks_passwords(id.as_deref()));
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_named_input_method_other_than_xim_marks_passwords() {
+        for marked in [
+            "fcitx",
+            "fcitx5",
+            "ibus",
+            "wayland",
+            "gtk-im-context-simple",
+        ] {
+            assert!(super::marks_passwords(Some(marked)), "{marked}");
+        }
+        for unmarked in [Some("xim"), Some(""), None] {
+            assert!(!super::marks_passwords(unmarked), "{unmarked:?}");
+        }
+    }
+
     #[test]
     fn preedit_is_restored_on_x11_only() {
         assert!(super::wants_preedit("GdkX11Display"));

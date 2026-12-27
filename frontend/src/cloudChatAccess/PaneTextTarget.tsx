@@ -1,15 +1,18 @@
-// items.id=1076: the hidden textarea a Cloud Chat pane or popup is typed into.
-// CEF draws off screen, so the input method needs a real text field in QR's own
-// webview. It holds only the text being composed, is emptied after each commit,
-// and sits where CEF says the composition ends. What its events send is
-// paneText.ts.
+// items.id=1076: what a Cloud Chat pane or popup is typed into. CEF draws off
+// screen, so the input method needs a real field in QR's own webview. There are
+// three, and the kind of the focused box in the page says which has the
+// keyboard: a textarea (ordinary), a password box (sensitive or unknown), and,
+// where the input path carries no password mark, a bare element that no input
+// method works on. They hold only the text being composed, are emptied after
+// each commit, and sit where CEF says the composition ends. What their events
+// send, and which is used, is paneText.ts.
 
-import { useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent, type Ref } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type Ref, type SyntheticEvent, type CompositionEvent as ReactCompositionEvent } from 'react'
 import { listen } from '@tauri-apps/api/event'
-import { commands, type PaneEventModifiers, type TextInput } from '../bindings'
+import { commands, type PaneEventModifiers, type PaneFieldKindPayload, type TextInput } from '../bindings'
 import { sendInput } from './inputQueue'
 import type { PaneKeyStroke } from './paneKeys'
-import { caretSpot, createPaneTyping } from './paneText'
+import { caretSpot, createPaneTyping, type PaneField } from './paneText'
 
 export interface PaneTextHandle {
   /** Call before the pointer-down is forwarded, with its position from the
@@ -46,8 +49,27 @@ function domModifiers(e: KeyboardEvent): PaneEventModifiers {
   return { shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey }
 }
 
-function typingFor(providerId: string, popup: boolean) {
+/** The move, filled in once the fields exist: the typing is made before. */
+function createMover() {
+  let move: (to: PaneField) => void = () => {}
+  return {
+    set(next: (to: PaneField) => void) {
+      move = next
+    },
+    run: (to: PaneField) => move(to),
+  }
+}
+
+/** Empties the field an event came from. */
+function clear(e: SyntheticEvent) {
+  const from = e.target as HTMLInputElement
+  if (from.value) from.value = ''
+}
+
+function typingFor(providerId: string, popup: boolean, field: (to: PaneField) => void) {
   return createPaneTyping<PaneEventModifiers>({
+    field,
+    later: (run) => void setTimeout(run, 0),
     key({ type, keyCode, code, character }: PaneKeyStroke, modifiers) {
       sendInput(() =>
         popup
@@ -64,9 +86,26 @@ function typingFor(providerId: string, popup: boolean) {
 }
 
 export function PaneTextTarget({ providerId, popup, label, left, top, intercept, ref }: PaneTextTargetProps) {
-  const field = useRef<HTMLTextAreaElement>(null)
+  const textRef = useRef<HTMLTextAreaElement>(null)
+  const passwordRef = useRef<HTMLInputElement>(null)
+  const noneRef = useRef<HTMLDivElement>(null)
+  const element = useCallback(
+    (which: PaneField): HTMLElement | null =>
+      ({ text: textRef, password: passwordRef, none: noneRef })[which].current,
+    [],
+  )
+  // How a move is done, set once the fields exist.
+  const [mover] = useState(createMover)
   // One per pane or popup: the hit layers key this component by provider id.
-  const [typing] = useState(() => typingFor(providerId, popup))
+  const [typing] = useState(() => typingFor(providerId, popup, mover.run))
+  useLayoutEffect(() => {
+    mover.set((to) => {
+      const had = [textRef, passwordRef, noneRef].some((r) => r.current === document.activeElement)
+      if (textRef.current) textRef.current.value = ''
+      if (passwordRef.current) passwordRef.current.value = ''
+      if (had) element(to)?.focus({ preventScroll: true })
+    })
+  }, [mover, element])
   const [spot, setSpot] = useState({ x: 0, y: 0, height: 16 })
 
   useImperativeHandle(
@@ -75,12 +114,39 @@ export function PaneTextTarget({ providerId, popup, label, left, top, intercept,
       pointerDown(x, y) {
         typing.pointerDown()
         setSpot({ x, y, height: 16 })
-        field.current?.focus({ preventScroll: true })
+        element(typing.field())?.focus({ preventScroll: true })
       },
       finish: typing.pointerDown,
     }),
-    [typing],
+    [typing, element],
   )
+
+  // What kind of box has the focus: listen first, then ask what it is now, so
+  // that nothing falls between. Until both answer, the keyboard is where no
+  // input method can use it.
+  useEffect(() => {
+    let cancelled = false
+    let unlisten: (() => void) | undefined
+    void listen<PaneFieldKindPayload>('cloud-chat-field-kind', (event) => {
+      const said = event.payload
+      if (said.provider_id === providerId && said.popup === popup) typing.heard(said)
+    }).then(async (fn) => {
+      if (cancelled) {
+        fn()
+        return
+      }
+      unlisten = fn
+      const now = await commands.paneFieldKind(providerId, popup)
+      if (!cancelled && now.status === 'ok') typing.heard(now.data)
+    })
+    void commands.panePasswordRoute().then((answer) => {
+      if (!cancelled && answer.status === 'ok') typing.route(answer.data)
+    })
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [providerId, popup, typing])
 
   // A pane or popup that is gone has no listener left, so a late caret is
   // dropped.
@@ -104,64 +170,70 @@ export function PaneTextTarget({ providerId, popup, label, left, top, intercept,
   // Removing a focused element does not reliably blur it.
   useEffect(() => () => typing.leave(), [typing])
 
-  const clear = () => {
-    if (field.current) field.current.value = ''
+  /** Only the field that has the keyboard is heard: the one a move leaves may
+   *  still commit what it held, and its blur is not a leave. */
+  const heardFrom =
+    <E extends SyntheticEvent>(handle: (e: E) => void) =>
+    (e: E) => {
+      if ((e.target as HTMLElement).dataset.field === typing.field()) handle(e)
+    }
+
+  const shared = {
+    'aria-label': label,
+    tabIndex: -1,
+    spellCheck: false,
+    autoCorrect: 'off',
+    autoCapitalize: 'off',
+    style: {
+      position: 'absolute',
+      left: typeof left === 'number' ? left + spot.x : `calc(${left} + ${spot.x}px)`,
+      top: typeof top === 'number' ? top + spot.y : `calc(${top} + ${spot.y}px)`,
+      width: 1,
+      height: spot.height,
+      padding: 0,
+      border: 0,
+      outline: 'none',
+      resize: 'none',
+      overflow: 'hidden',
+      opacity: 0,
+      pointerEvents: 'none',
+    } as const,
+    onKeyDown: heardFrom((e: KeyboardEvent) => {
+      if (intercept?.(e.nativeEvent)) {
+        e.preventDefault()
+        return
+      }
+      if (typing.keyDown(e.nativeEvent, domModifiers(e))) e.preventDefault()
+    }),
+    onKeyUp: heardFrom((e: KeyboardEvent) => {
+      e.preventDefault()
+      typing.keyUp(e.nativeEvent, domModifiers(e))
+    }),
+    onCompositionStart: heardFrom(() => typing.compositionStart()),
+    onCompositionUpdate: heardFrom((e: ReactCompositionEvent) => typing.compositionUpdate(e.data)),
+    onCompositionEnd: heardFrom((e: ReactCompositionEvent) => {
+      typing.compositionEnd(e.data)
+      // Not on an empty end: the input method may still be entering the text.
+      if (e.data !== '') clear(e)
+    }),
+    onInput: heardFrom((e: SyntheticEvent) => {
+      const { inputType, data, isComposing } = e.nativeEvent as InputEvent
+      typing.input(inputType, data, isComposing)
+      // Only this type: emptying the field mid-composition stops the input
+      // method from composing (recorded with Fcitx 5).
+      if (inputType === 'insertText' && !isComposing) clear(e)
+    }),
+    onBlur: heardFrom(() => typing.leave()),
+    // The webview offers its edit menu on any field (items.id=1088), and the
+    // Menu key would open it on this unseen one.
+    onContextMenu: (e: SyntheticEvent) => e.preventDefault(),
   }
 
   return (
-    <textarea
-      ref={field}
-      aria-label={label}
-      tabIndex={-1}
-      rows={1}
-      wrap="off"
-      spellCheck={false}
-      autoCorrect="off"
-      autoCapitalize="off"
-      autoComplete="off"
-      style={{
-        position: 'absolute',
-        left: typeof left === 'number' ? left + spot.x : `calc(${left} + ${spot.x}px)`,
-        top: typeof top === 'number' ? top + spot.y : `calc(${top} + ${spot.y}px)`,
-        width: 1,
-        height: spot.height,
-        padding: 0,
-        border: 0,
-        outline: 'none',
-        resize: 'none',
-        overflow: 'hidden',
-        opacity: 0,
-        pointerEvents: 'none',
-      }}
-      onKeyDown={(e) => {
-        if (intercept?.(e.nativeEvent)) {
-          e.preventDefault()
-          return
-        }
-        if (typing.keyDown(e.nativeEvent, domModifiers(e))) e.preventDefault()
-      }}
-      onKeyUp={(e) => {
-        e.preventDefault()
-        typing.keyUp(e.nativeEvent, domModifiers(e))
-      }}
-      onCompositionStart={typing.compositionStart}
-      onCompositionUpdate={(e) => typing.compositionUpdate(e.data)}
-      onCompositionEnd={(e) => {
-        typing.compositionEnd(e.data)
-        // Not on an empty end: the input method may still be entering the text.
-        if (e.data !== '') clear()
-      }}
-      onInput={(e) => {
-        const { inputType, data, isComposing } = e.nativeEvent as InputEvent
-        typing.input(inputType, data, isComposing)
-        // Only this type: emptying the field mid-composition stops the input
-        // method from composing (recorded with Fcitx 5).
-        if (inputType === 'insertText' && !isComposing) clear()
-      }}
-      onBlur={typing.leave}
-      // The webview offers its edit menu on any textarea (items.id=1088), and
-      // the Menu key would open it on this unseen one.
-      onContextMenu={(e) => e.preventDefault()}
-    />
+    <>
+      <textarea ref={textRef} data-field="text" rows={1} wrap="off" autoComplete="off" {...shared} />
+      <input ref={passwordRef} data-field="password" type="password" autoComplete="off" {...shared} />
+      <div ref={noneRef} data-field="none" role="application" {...shared} />
+    </>
   )
 }

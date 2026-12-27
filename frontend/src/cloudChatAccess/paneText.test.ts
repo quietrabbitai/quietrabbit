@@ -125,9 +125,14 @@ const RECORDED: Record<string, readonly Recorded[]> = {
  *  composed text as its step. */
 function typing() {
   const sent: string[] = []
+  /** Where the keyboard was moved, and what waits for the event to end. */
+  const moves: string[] = []
+  const later: (() => void)[] = []
   const t = createPaneTyping<null>({
     key: (s) => sent.push(`${{ RawKeyDown: 'D', Char: 'C', KeyUp: 'U' }[s.type]}:${s.code}`),
     text: (s) => sent.push('text' in s ? `${s.step}:${s.text}` : s.step),
+    field: (f) => moves.push(f),
+    later: (f) => later.push(f),
   })
   const key = (k: string, keyCode: number, code: string, composing = false) => ({
     key: k,
@@ -138,7 +143,9 @@ function typing() {
   return {
     ...t,
     sent,
+    moves,
     take: () => sent.splice(0),
+    run: () => later.splice(0).forEach((f) => f()),
     down: (k: string, keyCode: number, code: string, composing = false) =>
       t.keyDown(key(k, keyCode, code, composing), null),
     up: (k: string, keyCode: number, code: string, composing = false) =>
@@ -146,8 +153,16 @@ function typing() {
   }
 }
 
-function play(name: string): string[] {
+/** Typing into a box the page process has called ordinary. */
+function ordinary() {
   const t = typing()
+  t.heard({ kind: 'ordinary', seq: 1 })
+  t.moves.splice(0)
+  return t
+}
+
+function play(name: string): string[] {
+  const t = ordinary()
   for (const [e, a, b, c, d] of RECORDED[name]) {
     if (e === 'kd') t.down(a as string, b as number, c as string, d === 1)
     else if (e === 'ku') t.up(a as string, b as number, c as string, d === 1)
@@ -196,7 +211,7 @@ for (const [name, expected] of Object.entries(EXPECTED)) assert.deepEqual(play(n
 // GTK's own dead keys and Compose (recorded without an input method): the
 // compositionend is empty and the text comes by insertText.
 {
-  const t = typing()
+  const t = ordinary()
   t.compositionStart()
   t.compositionUpdate('\u00b4')
   t.compositionEnd('')
@@ -207,7 +222,7 @@ for (const [name, expected] of Object.entries(EXPECTED)) assert.deepEqual(play(n
 // An input method still composing at a pointer-down: Finish goes first, and
 // what it reports afterwards enters nothing again, in either order.
 for (const endText of ['ni', '']) {
-  const t = typing()
+  const t = ordinary()
   t.compositionStart()
   t.compositionUpdate('ni')
   t.pointerDown()
@@ -227,7 +242,7 @@ for (const endText of ['ni', '']) {
 
 // Losing the keyboard ends a composition the same way, and forgets held keys.
 {
-  const t = typing()
+  const t = ordinary()
   t.down('Shift', 16, 'ShiftLeft')
   t.compositionStart()
   t.compositionUpdate('ni')
@@ -239,7 +254,7 @@ for (const endText of ['ni', '']) {
 
 // Nothing composing: a pointer-down and a blur send nothing.
 {
-  const t = typing()
+  const t = ordinary()
   t.pointerDown()
   t.leave()
   assert.deepEqual(t.sent, [])
@@ -247,7 +262,7 @@ for (const endText of ['ni', '']) {
 
 // Only input type insertText enters text.
 {
-  const t = typing()
+  const t = ordinary()
   for (const type of ['insertFromPaste', 'insertFromDrop', 'insertLineBreak', 'insertCompositionText', 'insertFromComposition', 'deleteContentBackward']) {
     t.input(type, 'x', false)
   }
@@ -281,6 +296,181 @@ for (const endText of ['ni', '']) {
   assert.deepEqual(t.take(), ['D:ShiftLeft', 'U:ShiftLeft'])
 }
 
+// -- the kind of the focused box (items.id=1076) ------------------------------
+// At mount nothing is known: no field an input method can use has the keyboard.
+{
+  const t = typing()
+  assert.equal(t.field(), 'none')
+  t.route('field')
+  assert.equal(t.field(), 'password', 'unknown is sensitive')
+  t.heard({ kind: 'sensitive', seq: 0 })
+  assert.equal(t.field(), 'password')
+  t.heard({ kind: 'ordinary', seq: 3 })
+  assert.equal(t.field(), 'text')
+  t.heard({ kind: 'sensitive', seq: 4 })
+  assert.equal(t.field(), 'password')
+  assert.deepEqual(t.moves, ['password', 'text', 'password'])
+}
+// Until the input path is known it is taken to carry no password mark.
+{
+  const t = typing()
+  t.heard({ kind: 'ordinary', seq: 1 })
+  t.heard({ kind: 'sensitive', seq: 2 })
+  assert.equal(t.field(), 'none')
+}
+// An answer that arrives after a newer event, or twice, changes nothing.
+{
+  const t = typing()
+  t.route('field')
+  t.heard({ kind: 'sensitive', seq: 9 })
+  t.heard({ kind: 'ordinary', seq: 8 })
+  t.heard({ kind: 'ordinary', seq: 9 })
+  assert.equal(t.field(), 'password')
+  t.heard({ kind: 'ordinary', seq: 10 })
+  t.heard({ kind: 'sensitive', seq: 2 })
+  assert.equal(t.field(), 'text')
+}
+// Over XIM a sensitive box gets no field, and an ordinary one the textarea.
+{
+  const t = typing()
+  t.route('off')
+  assert.equal(t.field(), 'none')
+  t.heard({ kind: 'ordinary', seq: 1 })
+  assert.equal(t.field(), 'text')
+  t.heard({ kind: 'sensitive', seq: 2 })
+  assert.equal(t.field(), 'none')
+  assert.deepEqual(t.moves, ['text', 'none'])
+}
+// The route may answer after the kind.
+{
+  const t = typing()
+  t.heard({ kind: 'ordinary', seq: 5 })
+  assert.equal(t.field(), 'text')
+  t.route('field')
+  assert.equal(t.field(), 'text')
+}
+// Sensitive: no composing step reaches the page, only the finished character.
+// Fcitx in a password box reports the half-typed accent as a dot.
+for (const route of ['field', 'off'] as const) {
+  const t = typing()
+  t.route(route)
+  t.compositionStart()
+  t.compositionUpdate('\u2022')
+  t.input('insertCompositionText', '\u2022', true)
+  t.compositionEnd('\u00e9')
+  t.input('insertFromComposition', '\u00e9', false)
+  assert.deepEqual(t.take(), ['Commit:\u00e9'])
+  // GTK's own dead keys: an empty end, then the character.
+  t.compositionStart()
+  t.compositionUpdate('\u00b4')
+  t.compositionEnd('')
+  t.input('insertText', '\u00f3', false)
+  assert.deepEqual(t.take(), ['Commit:\u00f3'])
+  // Escape after a dead key leaves nothing, and there is nothing to cancel.
+  t.compositionStart()
+  t.compositionUpdate('\u2022')
+  t.compositionEnd('')
+  assert.deepEqual(t.take(), [])
+  // A click or a blur with a half-typed accent sends nothing, then or later.
+  t.compositionStart()
+  t.compositionUpdate('\u2022')
+  t.pointerDown()
+  t.compositionEnd('\u00b4')
+  t.input('insertText', '\u00b4', false)
+  assert.deepEqual(t.take(), [])
+}
+// A move to the password box ends the composition first, keeping its text, and
+// what the input method then says of it enters nothing again.
+{
+  const t = ordinary()
+  t.route('field')
+  t.compositionStart()
+  t.compositionUpdate('ni')
+  t.heard({ kind: 'sensitive', seq: 2 })
+  assert.equal(t.field(), 'password')
+  assert.deepEqual(t.take(), ['Compose:ni', 'Finish'])
+  t.compositionEnd('ni')
+  t.input('insertText', 'ni', false)
+  assert.deepEqual(t.take(), [])
+  // The first character in the new field is heard, with or without a composition.
+  t.compositionStart()
+  t.compositionUpdate('\u2022')
+  t.compositionEnd('\u00e9')
+  assert.deepEqual(t.take(), ['Commit:\u00e9'])
+}
+// ... also when nothing is said of the old one at all.
+{
+  const t = ordinary()
+  t.route('field')
+  t.compositionStart()
+  t.compositionUpdate('ni')
+  t.heard({ kind: 'sensitive', seq: 2 })
+  t.take()
+  t.input('insertText', '\u3002', false)
+  assert.deepEqual(t.take(), ['Commit:\u3002'])
+}
+// A half-typed accent holds the move to the textarea until it is finished, so
+// the character is not lost.
+{
+  const t = typing()
+  t.route('field')
+  t.compositionStart()
+  t.compositionUpdate('\u2022')
+  t.heard({ kind: 'ordinary', seq: 2 })
+  assert.equal(t.field(), 'password')
+  t.compositionEnd('\u00e9')
+  assert.deepEqual(t.sent, ['Commit:\u00e9'])
+  assert.equal(t.field(), 'password', 'not inside the event')
+  t.run()
+  assert.equal(t.field(), 'text')
+  assert.deepEqual(t.sent, ['Commit:\u00e9'])
+}
+{
+  // GTK's own dead keys: the character follows the empty end.
+  const t = typing()
+  t.route('field')
+  t.compositionStart()
+  t.compositionUpdate('\u00b4')
+  t.heard({ kind: 'ordinary', seq: 2 })
+  t.compositionEnd('')
+  assert.equal(t.field(), 'password')
+  t.input('insertText', '\u00e9', false)
+  t.run()
+  assert.equal(t.field(), 'text')
+  assert.deepEqual(t.sent, ['Commit:\u00e9'])
+}
+// A key down before the report and up after it goes up once, and so does one
+// held in the password box when the report brings the textarea back.
+{
+  const t = ordinary()
+  t.route('field')
+  t.down('Tab', 9, 'Tab')
+  t.heard({ kind: 'sensitive', seq: 2 })
+  t.up('Tab', 9, 'Tab')
+  assert.deepEqual(t.take(), ['D:Tab', 'U:Tab'])
+  t.down('a', 65, 'KeyA')
+  t.heard({ kind: 'ordinary', seq: 3 })
+  t.up('a', 65, 'KeyA')
+  assert.deepEqual(t.take(), ['D:KeyA', 'C:KeyA', 'U:KeyA'])
+}
+// Over XIM, keys are forwarded from the unmarked element as they come.
+{
+  const t = typing()
+  t.route('off')
+  assert.equal(t.down('a', 65, 'KeyA'), true)
+  t.up('a', 65, 'KeyA')
+  assert.deepEqual(t.take(), stroke('KeyA'))
+}
+// A click says nothing of the box: it leaves the kind as it was.
+{
+  const t = ordinary()
+  t.route('field')
+  t.pointerDown()
+  t.leave()
+  assert.equal(t.field(), 'text')
+  assert.deepEqual(t.moves, [])
+}
+
 // The app's own keys are not sent (PaneHitLayer intercepts them).
 for (const [k, direction] of [['=', 'In'], ['+', 'In'], ['-', 'Out'], ['0', 'Reset']] as const) {
   assert.equal(zoomDirectionForKey({ ctrlKey: true, key: k }), direction)
@@ -298,11 +488,27 @@ assert.deepEqual(caretSpot(box, 1.25), { x: 96, y: 32, height: 24 })
 const here = path.dirname(fileURLToPath(import.meta.url))
 const read = (file: string) => fs.readFileSync(path.join(here, file), 'utf8')
 const field = read('PaneTextTarget.tsx')
-for (const attribute of ['spellCheck={false}', 'autoCorrect="off"', 'autoComplete="off"', 'aria-label={label}']) {
+for (const attribute of ['spellCheck: false', "autoCorrect: 'off'", 'autoComplete="off"', "'aria-label': label"]) {
   assert.ok(field.includes(attribute), attribute)
 }
 // No edit menu of the webview's own on the unseen field.
-assert.match(field, /onContextMenu=\{\(e\) => e\.preventDefault\(\)\}/)
+assert.match(field, /onContextMenu: \(e: [^)]*\) => e\.preventDefault\(\)/)
+// Three places for the keyboard, one password box among them; all the same.
+assert.match(field, /<textarea ref=\{textRef\} data-field="text" [^>]*\{\.\.\.shared\}/)
+assert.match(field, /<input ref=\{passwordRef\} data-field="password" type="password" [^>]*\{\.\.\.shared\}/)
+assert.match(field, /<div ref=\{noneRef\} data-field="none" [^>]*\{\.\.\.shared\}/)
+// Only the field that has the keyboard is heard: the one a move leaves may
+// still commit, and its blur is not a leave.
+for (const handler of ['onKeyDown', 'onKeyUp', 'onCompositionStart', 'onCompositionUpdate', 'onCompositionEnd', 'onInput', 'onBlur']) {
+  assert.match(field, new RegExp(`${handler}: heardFrom\\(`), handler)
+}
+assert.match(field, /if \(\(e\.target as HTMLElement\)\.dataset\.field === typing\.field\(\)\) handle\(e\)/)
+// A move never takes the keyboard from anywhere else in the app.
+assert.match(field, /if \(had\) element\(to\)\?\.focus\(\{ preventScroll: true \}\)/)
+// Listening starts before the kind is asked for, and pane and popup are apart.
+assert.match(field, /listen<PaneFieldKindPayload>\('cloud-chat-field-kind'[\s\S]*commands\.paneFieldKind\(providerId, popup\)/)
+assert.match(field, /said\.provider_id === providerId && said\.popup === popup/)
+assert.match(field, /commands\.panePasswordRoute\(\)/)
 // Zoom: an intercepted key returns before it is forwarded.
 assert.match(field, /if \(intercept\?\.\(e\.nativeEvent\)\) \{\s*e\.preventDefault\(\)\s*return\s*\}\s*if \(typing\.keyDown/)
 assert.match(read('PaneHitLayer.tsx'), /intercept=\{\(e\) => \{\s*const zoomDirection = zoomDirectionForKey\(e\)/)

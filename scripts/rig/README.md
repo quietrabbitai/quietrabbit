@@ -46,6 +46,13 @@ Everything here is for scratch runs only. Nothing in it reads or writes the real
 
 All CDP scripts take `--port N` (else `RIG_CDP_PORT`, else 9222) and print names and counts only.
 
+### pane-test-page.py: a made-up page in a Cloud Chat pane (items.id=1076)
+
+`python3 scripts/rig/pane-test-page.py` serves a made-up page with a text box, a password box with
+an eye button and a popup, on 127.0.0.1:8765. Start a debug app with
+`-- --qr-rig-pane-page=http://127.0.0.1:8765/` and every Cloud Chat pane loads it instead of its
+provider. A release build has no such flag.
+
 ### scratch-run.sh: isolated scratch run
 
 ```
