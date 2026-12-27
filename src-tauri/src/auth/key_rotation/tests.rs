@@ -4147,3 +4147,6 @@ async fn a_resume_after_the_successor_was_made_makes_no_second_one() {
     fx.resume_with_new_password().await.unwrap();
     assert_eq!(group_state().await, (1, 2, 2));
 }
+
+// handoff 28 task 213: a test that catches a mutation no other test noticed.
+include!("mutation_guard_213_tests.rs");
