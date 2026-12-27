@@ -283,3 +283,12 @@ the registry, mark the row applied. Which key group.db is under is found by open
   and `apply_roster` checks it before anything else. See group-sync.md.
 - Step 8 (items.id=659): list_group_members and set_group_member_verified (auth/group_member_view.rs). Fingerprint
   check is display only and local. See group-sync.md.
+
+## Known answers for the stored formats (items.id=1005)
+- src-tauri/tests/crypto_known_answers.rs pins the sharing keypair, the v1 and v2 envelopes, the recovery
+  keypair, its MAC and seal, group signing, and one stock-age Moving Day file (tests/fixtures/crypto_kat/).
+  Every value came from another implementation. NEVER regenerate one from this code: a red test means a stored
+  or exchanged value would change, and users would be locked out of it. Run it before any bump of age,
+  x25519-dalek, curve25519-dalek, ed25519-dalek, hkdf, sha2 or chacha20poly1305.
+- Not pinned there: the items.id=1038 formats (identity code, sharing-key binding, persona share grant and
+  update file) and the group signed formats (envelope_signing, group_sync/signed_files).
