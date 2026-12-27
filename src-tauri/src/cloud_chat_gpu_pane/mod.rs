@@ -156,6 +156,9 @@ mod command_line;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg(debug_assertions)]
 mod diag;
+// items.id=1076: what kind of box has the focus in a pane's page.
+#[cfg(target_os = "linux")]
+pub mod field_kind;
 #[cfg(target_os = "linux")]
 pub mod gl_loader;
 #[cfg(target_os = "linux")]
@@ -169,6 +172,8 @@ pub mod live_browsers;
 #[cfg(target_os = "linux")]
 pub mod mailbox;
 pub mod nav_hosts;
+// Registered by bootstrap.rs on every platform; qr-cef-helper includes it too.
+pub mod page_field;
 mod pane_command;
 #[cfg(target_os = "linux")]
 pub mod pane_host;

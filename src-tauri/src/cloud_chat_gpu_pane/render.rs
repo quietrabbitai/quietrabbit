@@ -46,6 +46,7 @@ use cef::ImplContextMenuParams;
 use wgpu::util::DeviceExt;
 
 use crate::cloud_chat_gpu_pane::cache_gate::GatedCache;
+use crate::cloud_chat_gpu_pane::field_kind::{self, FieldSurface};
 use crate::cloud_chat_gpu_pane::linux::gl_target::{
     capture_accelerated_paint, DupedAcceleratedPaintInfo,
 };
@@ -569,6 +570,7 @@ pub fn forget_pane(key: &PaneKey, generation: u64) {
     remove_pane_texture(key);
     PANE_PENDING_PAINT.retire(key, generation);
     PANE_SELECTED_TEXT.retire(key, generation);
+    field_kind::forget(key, false, generation);
 }
 
 /// The same for a popup, keyed by its parent pane, however it closed: the
@@ -579,6 +581,7 @@ pub fn forget_popup(key: &PaneKey, generation: u64) {
     remove_popup_texture(key);
     POPUP_PENDING_PAINT.retire(key, generation);
     POPUP_SELECTED_TEXT.retire(key, generation);
+    field_kind::forget(key, true, generation);
 }
 
 /// Drops every pane's and popup's not-yet-drawn paint and selected text, and
@@ -1208,9 +1211,21 @@ wrap_client! {
         context_menu_handler: ContextMenuHandler,
         request_handler: RequestHandler,
         display_handler: DisplayHandler,
+        field: FieldSurface,
     }
 
     impl Client {
+        // items.id=1076: what the page process says about the focused box.
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            self.field.on_message(frame, message) as _
+        }
+
         fn render_handler(&self) -> Option<cef::RenderHandler> {
             Some(self.render_handler.clone())
         }
@@ -1251,6 +1266,7 @@ impl ClientBuilder {
     ) -> Client {
         // The nav scope carries this pane's own key.
         let pane_key = nav.pane_key().clone();
+        let field = field_surface(&app_handle, &pane_key, false, render_handler.generation());
         Self::new(
             RenderHandlerBuilder::build(render_handler),
             LifeSpanHandlerBuilder::build(PaneLifeSpanHandler::new(
@@ -1262,13 +1278,18 @@ impl ClientBuilder {
                 nav.clone(),
                 load_signals.page_loaded.clone(),
             )),
-            LoadHandlerBuilder::build(PaneLoadHandler::new(pane_key.clone(), load_signals)),
+            LoadHandlerBuilder::build(PaneLoadHandler::new(
+                pane_key.clone(),
+                load_signals,
+                field.clone(),
+            )),
             ContextMenuHandlerBuilder::build(PaneContextMenuHandler::new(
                 pane_key,
                 context_menu_tx,
             )),
-            RequestHandlerBuilder::build(nav, true),
+            RequestHandlerBuilder::build(nav, true, field.clone()),
             ConsoleSilencer::new(),
+            field,
         )
     }
 }
@@ -1288,9 +1309,21 @@ wrap_client! {
         context_menu_handler: ContextMenuHandler,
         request_handler: RequestHandler,
         display_handler: DisplayHandler,
+        field: FieldSurface,
     }
 
     impl Client {
+        // items.id=1076: what the page process says about the focused box.
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            self.field.on_message(frame, message) as _
+        }
+
         fn render_handler(&self) -> Option<cef::RenderHandler> {
             Some(self.render_handler.clone())
         }
@@ -1329,6 +1362,7 @@ impl PopupClientBuilder {
         context_menu_tx: std::sync::mpsc::Sender<ContextMenuRequested>,
         nav: PaneNav,
         page_loaded_tx: std::sync::mpsc::Sender<PaneKey>,
+        field: FieldSurface,
     ) -> Client {
         Self::new(
             PopupRenderHandlerBuilder::build(render_handler),
@@ -1336,13 +1370,15 @@ impl PopupClientBuilder {
             PopupLoadHandlerBuilder::build(PopupLoadHandler {
                 pane_key: parent_key.clone(),
                 page_loaded_tx,
+                field: field.clone(),
             }),
             PopupContextMenuHandlerBuilder::build(PopupContextMenuHandler::new(
                 parent_key,
                 context_menu_tx,
             )),
-            RequestHandlerBuilder::build(nav, false),
+            RequestHandlerBuilder::build(nav, false, field.clone()),
             ConsoleSilencer::new(),
+            field,
         )
     }
 }
@@ -1512,6 +1548,7 @@ wrap_request_handler! {
     pub(crate) struct RequestHandlerBuilder {
         nav: PaneNav,
         gate_main_frame: bool,
+        field: FieldSurface,
     }
 
     impl RequestHandler {
@@ -1549,6 +1586,17 @@ wrap_request_handler! {
             if self.nav.main_frame_target(frame, &url, is_redirect != 0) { 1 } else { 0 }
         }
 
+        // items.id=1076: with the page process gone, the box is not known.
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            _status: TerminationStatus,
+            _error_code: ::std::os::raw::c_int,
+            _error_string: Option<&CefString>,
+        ) {
+            self.field.reset();
+        }
+
         fn on_open_urlfrom_tab(
             &self,
             _browser: Option<&mut Browser>,
@@ -1568,8 +1616,12 @@ wrap_request_handler! {
 }
 
 impl RequestHandlerBuilder {
-    pub(crate) fn build(nav: PaneNav, gate_main_frame: bool) -> cef::RequestHandler {
-        Self::new(nav, gate_main_frame)
+    pub(crate) fn build(
+        nav: PaneNav,
+        gate_main_frame: bool,
+        field: FieldSurface,
+    ) -> cef::RequestHandler {
+        Self::new(nav, gate_main_frame, field)
     }
 }
 
@@ -1751,6 +1803,12 @@ wrap_life_span_handler! {
                     self.handler.context_menu_tx.clone(),
                     self.handler.nav.clone(),
                     self.handler.page_loaded_tx.clone(),
+                    field_surface(
+                        &self.handler.app_handle,
+                        &self.handler.pane_key,
+                        true,
+                        generation,
+                    ),
                 ));
             }
 
@@ -1777,6 +1835,29 @@ impl LifeSpanHandlerBuilder {
     pub(crate) fn build(handler: PaneLifeSpanHandler) -> cef::LifeSpanHandler {
         Self::new(handler)
     }
+}
+
+/// items.id=1076: one browser's focused-box kind, told to the frontend.
+fn field_surface(
+    app_handle: &tauri::AppHandle,
+    pane_key: &PaneKey,
+    popup: bool,
+    generation: u64,
+) -> FieldSurface {
+    use tauri::Emitter;
+    let app_handle = app_handle.clone();
+    FieldSurface::new(
+        pane_key.clone(),
+        popup,
+        generation,
+        Arc::new(move |payload| {
+            if let Err(e) = app_handle.emit("cloud-chat-field-kind", payload) {
+                log::warn!(
+                    "cloud_chat_gpu_pane::render: failed to emit cloud-chat-field-kind: {e}"
+                );
+            }
+        }),
+    )
 }
 
 /// items.id=1076: tells the frontend where the composed text ends.
@@ -1933,11 +2014,17 @@ impl PopupLifeSpanHandlerBuilder {
 pub struct PaneLoadHandler {
     pane_key: PaneKey,
     signals: LoadSignals,
+    /// items.id=1076: reset by a new page.
+    field: FieldSurface,
 }
 
 impl PaneLoadHandler {
-    fn new(pane_key: PaneKey, signals: LoadSignals) -> Self {
-        Self { pane_key, signals }
+    fn new(pane_key: PaneKey, signals: LoadSignals, field: FieldSurface) -> Self {
+        Self {
+            pane_key,
+            signals,
+            field,
+        }
     }
 }
 
@@ -2020,6 +2107,8 @@ wrap_load_handler! {
             frame: Option<&mut cef::Frame>,
             _transition_type: cef::TransitionType,
         ) {
+            let mut frame = frame;
+            self.handler.field.on_load_start(frame.as_deref_mut());
             let is_main = frame.map(|f| f.is_main() != 0).unwrap_or(false);
             if is_main {
                 let key = &self.handler.pane_key;
@@ -2057,6 +2146,8 @@ pub struct PopupLoadHandler {
     pane_key: PaneKey,
     /// items.id=1006: the popup's one signal. It has no popup-close sender.
     page_loaded_tx: std::sync::mpsc::Sender<PaneKey>,
+    /// items.id=1076: reset by a new page.
+    field: FieldSurface,
 }
 
 wrap_load_handler! {
@@ -2105,6 +2196,8 @@ wrap_load_handler! {
             frame: Option<&mut cef::Frame>,
             _transition_type: cef::TransitionType,
         ) {
+            let mut frame = frame;
+            self.handler.field.on_load_start(frame.as_deref_mut());
             signal_main_frame_load(frame, &self.handler.pane_key, &self.handler.page_loaded_tx);
         }
     }

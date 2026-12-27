@@ -1,6 +1,8 @@
 ---
 paths:
   - "src-tauri/src/cloud_chat_gpu_pane/key_input.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/page_field.rs"
+  - "src-tauri/src/cloud_chat_gpu_pane/field_kind.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/pane_host.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/render.rs"
   - "src-tauri/tests/cef_popup_frames.rs"
@@ -79,6 +81,21 @@ paths:
   follows the textarea.
 - xdotool in a nested Xwayland loses held modifiers (a focused div too): it
   cannot test chords.
+
+### Kind of the focused box (items.id=1076)
+- `cloud-chat-field-kind` (provider id, popup flag, `ordinary` or `sensitive`, `seq`) says what the
+  focused box in the page is; `pane_field_kind` answers the same for a view mounted later. Of the two,
+  the higher `seq` wins. NOT YET USED by the frontend: sensitive boxes are still typed into the hidden
+  textarea until that is built.
+- Sensitive: a password box, `autocomplete` current-password, new-password or one-time-code, a box
+  that was a password box earlier in the page (the eye button), anything not editable, and unknown.
+  A plain text or tel box that takes a code cannot be told apart.
+- What the page process may read is a rule: cloud-chat-pane-privacy.md.
+- CEF behaviour (158, tests/cef_field_kind.rs): the focus callback runs for cross-site frames, closed
+  shadow roots and popups. It is silent when a focused box changes type, when the page is left, and
+  when a focused cross-site frame is removed. The main frame's "nothing focused" can arrive after a
+  child frame's box. A click in the box that already has the focus says nothing.
+- The virtual-keyboard request cannot replace it: a password box and a text box both report DEFAULT.
 
 ### Frame pacing and popups inside popups (items.id=1076)
 - A popup is paced by CEF (`render::configure_popup`), a pane by QR

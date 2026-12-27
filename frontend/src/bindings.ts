@@ -859,6 +859,11 @@ export const commands = {
 	 *  unavailable.
 	 */
 	listUnloadedPanes: () => typedError<string[], string>(__TAURI_INVOKE("list_unloaded_panes")),
+	/**
+	 *  items.id=1076: the kind now, for a view that mounts after the last
+	 *  `cloud-chat-field-kind` event.
+	 */
+	paneFieldKind: (providerId: string, popup: boolean) => typedError<PaneFieldKindPayload, string>(__TAURI_INVOKE("pane_field_kind", { providerId, popup })),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
 	/**  The buttons of one check message, all answered in one go. */
@@ -2204,6 +2209,13 @@ export type FactsTree = {
 	fact_count: number,
 };
 
+/**
+ *  items.id=1076: what kind of box has the focus in a pane's or popup's page.
+ *  `Sensitive` is a password or sign-in code box, and also whenever it is not
+ *  known.
+ */
+export type FieldKind = "ordinary" | "sensitive";
+
 export type Fit = "comfortable" | "tight" | "slow";
 
 /**
@@ -2977,6 +2989,17 @@ export type PaneEventModifiers = {
 	ctrl: boolean,
 	alt: boolean,
 	meta: boolean,
+};
+
+/**
+ *  items.id=1076: `cloud-chat-field-kind` event payload. Of two for one pane
+ *  or popup, the higher `seq` is the newer.
+ */
+export type PaneFieldKindPayload = {
+	provider_id: string,
+	popup: boolean,
+	kind: FieldKind,
+	seq: number,
 };
 
 /**

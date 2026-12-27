@@ -187,6 +187,7 @@ fn command_builder() -> Builder<tauri::Wry> {
         commands::cloud_chat_pane::close_cloud_chat_popup,
         commands::cloud_chat_pane::list_pane_popups,
         commands::cloud_chat_pane::list_unloaded_panes,
+        commands::cloud_chat_pane::pane_field_kind,
         // Group 14 -- Messages/transcript (ChatPane.tsx backing)
         commands::messages::send_message,
         commands::messages::list_messages,

@@ -262,6 +262,26 @@ pub enum ZoomDirection {
     Reset,
 }
 
+/// items.id=1076: what kind of box has the focus in a pane's or popup's page.
+/// `Sensitive` is a password or sign-in code box, and also whenever it is not
+/// known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    Ordinary,
+    Sensitive,
+}
+
+/// items.id=1076: `cloud-chat-field-kind` event payload. Of two for one pane
+/// or popup, the higher `seq` is the newer.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct PaneFieldKindPayload {
+    pub provider_id: String,
+    pub popup: bool,
+    pub kind: FieldKind,
+    pub seq: u32,
+}
+
 /// items.id=234: `cloud-chat-popup-opened` event payload -- emitted the moment
 /// `pane_host.rs`'s `drain_popup_requests` resolves and inserts a new
 /// `PopupState` (immediately, not gated on the popup's first paint, so the
@@ -1643,6 +1663,31 @@ pub async fn list_unloaded_panes(
         })
         .map_err(|e| e.to_string())?;
     rx.await.map_err(|e| e.to_string())
+}
+
+/// items.id=1076: the kind now, for a view that mounts after the last
+/// `cloud-chat-field-kind` event.
+#[tauri::command]
+#[specta::specta]
+pub async fn pane_field_kind(
+    provider_id: String,
+    popup: bool,
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+) -> Result<PaneFieldKindPayload, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    #[cfg(target_os = "linux")]
+    return Ok(crate::cloud_chat_gpu_pane::field_kind::current(
+        &provider_id,
+        popup,
+    ));
+    #[cfg(not(target_os = "linux"))]
+    Ok(PaneFieldKindPayload {
+        provider_id,
+        popup,
+        kind: FieldKind::Sensitive,
+        seq: 0,
+    })
 }
 
 #[cfg(test)]
