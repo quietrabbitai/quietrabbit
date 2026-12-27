@@ -70,6 +70,7 @@ pub mod reentry;
 pub mod resume_pin;
 pub mod resume_staleness;
 pub(crate) mod routing_tier_yaml;
+pub mod run_duration;
 pub mod run_park;
 pub mod run_plan;
 pub mod run_retention;

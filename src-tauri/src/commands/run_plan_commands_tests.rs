@@ -353,6 +353,37 @@ async fn a_chat_gets_the_plan_of_its_model_block_focus_and_nothing_is_written() 
     assert_eq!(e.memory.offer_count(), 0);
 }
 
+/// items.id=1064 P2: the plan says how long the run may take once the chosen model's
+/// speed is measured, and "not measured yet" before.
+#[tokio::test]
+async fn the_plan_carries_a_duration_from_the_users_measured_speed() {
+    let e = env().await;
+    let p = plan(&e, Some(CHAT)).await.unwrap();
+    assert_eq!(p.duration.status, "not_measured_yet");
+    assert_eq!(p.duration.not_measured_steps, 1);
+    assert_eq!(p.duration.low_seconds, None);
+    let model = p.steps[0].answer.model_id.clone().expect("a local pick");
+
+    // 40 reply tokens in 2 s: 20 a second.
+    let figures = crate::providers::model_speed::OllamaFigures {
+        eval_count: Some(40),
+        eval_duration_ns: Some(2_000_000_000),
+        prompt_eval_count: Some(0),
+        prompt_eval_duration_ns: Some(0),
+        load_duration_ns: Some(0),
+    };
+    crate::providers::model_speed::record(&e.user, &e.key, &model, &figures).await;
+    let p = plan(&e, Some(CHAT)).await.unwrap();
+    assert_eq!(p.duration.status, "measured", "{:?}", p.duration);
+    // Each planned step writes up to its output limit at 20 tokens a second.
+    let (low, high) = (
+        p.duration.low_seconds.unwrap(),
+        p.duration.high_seconds.unwrap(),
+    );
+    assert!(low > 0 && low <= high, "{:?}", p.duration);
+    assert_eq!(p.duration.not_measured_steps, 0);
+}
+
 #[tokio::test]
 async fn the_digest_is_the_one_the_run_recomputes() {
     let e = env().await;

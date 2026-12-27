@@ -32,6 +32,10 @@ generic Focus screen (items.id=902), a revoke control, a view of an existing app
   worst_case), the dearest reachable path, at list price for every paid tier (PlanIncluded too).
   More than MAX_PATHS is plan_too_many_paths and no plan is offered. The module names no model or provider id and holds
   ids, closed words and numbers only (scans pin both).
+- DURATION (items.id=1064 P2, conductor/run_duration.rs, pure): get_run_plan's RunPlanView.duration
+  is measured (whole seconds, low to high), not_measured_yet (with the count of steps) or
+  no_model_step, from the user's model speeds read in the command (never in compute(), and
+  never in the digest). Planned steps only, at their output limit; a load per model change.
 - THE DIGEST (tag rp1, SHA-256) is STRUCTURE ONLY: the Focus, the document profile, per reachable
   planned step its destinations, highest tier, quality range and hosted_possible, whether manual
   hand-off is listed, and any pins. Not prices, readiness, installed models, the resolver's answer

@@ -246,6 +246,9 @@ pub struct PlanStep {
     pub hosted_possible: bool,
     pub answer: ResolverAnswer,
     pub offers: Vec<Offer>,
+    /// The most output tokens the step may write: its num_predict, else the executor's
+    /// default (items.id=1064 P2, conductor/run_duration.rs). Not in the digest.
+    pub predicted_output_tokens: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -557,6 +560,9 @@ fn plan_step(
                 est_cost_micros: 0,
             },
             offers: Vec::new(),
+            // items.id=1064 P2 joined at handoff 29: the same prediction as
+            // every other step.
+            predicted_output_tokens: num_predict(step).unwrap_or(DEFAULT_STEP_OUTPUT_TOKENS),
         };
     }
     let resolve_for = |candidates: &[Candidate]| {
@@ -631,6 +637,7 @@ fn plan_step(
         hosted_possible: hosted_allowed,
         answer,
         offers,
+        predicted_output_tokens: num_predict(step).unwrap_or(DEFAULT_STEP_OUTPUT_TOKENS),
     }
 }
 

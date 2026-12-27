@@ -3802,6 +3802,17 @@ export type RotationStatus = {
 	last_outcome: LastRotationOutcome,
 };
 
+/**  conductor::run_duration's answer for the plan with no pins. */
+export type RunDurationView = {
+	/**  measured, not_measured_yet or no_model_step. */
+	status: string,
+	/**  Whole seconds, the low end rounded down and the high end up. None unless measured. */
+	low_seconds: number | null,
+	high_seconds: number | null,
+	/**  Reachable steps with no measured speed (status not_measured_yet). */
+	not_measured_steps: number,
+};
+
 export type RunParkView = {
 	run_id: string,
 	action_id: string,
@@ -3858,6 +3869,8 @@ export type RunPlanView = {
 	steps: PlanStepView[],
 	strategies: StrategyView[],
 	alternatives: ModeAlternativeView[],
+	/**  How long the run may take, from the user's measured speeds (items.id=1064 P2). */
+	duration: RunDurationView,
 };
 
 export type SaveKeyRequest = {
