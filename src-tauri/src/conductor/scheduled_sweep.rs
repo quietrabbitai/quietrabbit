@@ -39,6 +39,22 @@ use crate::persistence::output_store::{list_due_scheduled_focus_runs, OutputStor
 use crate::persistence::persona_store::list_persona_ids_for_user;
 use crate::providers::utils::now;
 
+/// items.id=651 COND1-6 (task 200 F6): one resumed run of the sweep, awaited in a
+/// task of its own. A panic in it is logged and `on_panic` finishes the run as
+/// failed (and a chat placeholder with the generic failure), as for the detached
+/// run spawns; the sweep goes on with the next run.
+pub(crate) async fn supervise_swept_run<Fut>(
+    run: Fut,
+    on_panic: crate::commands::execution::PanickedRun,
+) -> crate::task_supervision::RunEnd
+where
+    Fut: std::future::Future<Output = Result<(), crate::conductor::lifecycle::LifecycleError>>
+        + Send
+        + 'static,
+{
+    crate::task_supervision::supervise_run("swept_run", run, move || on_panic.finish()).await
+}
+
 /// One sweep tick. Called on an interval by main.rs's spawn_supervised
 /// loop -- the loop itself lives there, matching every other periodic
 /// checker's split (idle_timeout_check, group_persona_sync_sweep).
@@ -164,35 +180,63 @@ pub async fn run_periodic_sweep(
                 );
                 continue;
             }
-            let result = run.resume_execution().await;
-            // items.id=888 (F7): the guarded claim lost (a user resumed or cancelled the
-            // run since this tick read it). This tick wrote nothing; the winner owns the
-            // run and its chat reply, so there is nothing to finalize here.
-            if matches!(
-                result,
-                Err(crate::conductor::lifecycle::LifecycleError::ResumeRaced)
-            ) {
-                log::info!("scheduled_sweep: run '{focus_run_id}' was claimed elsewhere, skipped");
-                continue;
-            }
-            if let Err(e) = &result {
-                log::warn!(
-                    "scheduled_sweep: resume_execution failed for run '{focus_run_id}': {e}"
-                );
-            }
-            // items.id=587: this sweep resumes ANY due run regardless of
-            // origin (a chat's run that parked on a schedule_trigger, or a
-            // Board/Topic-originated one) -- finalize_chat_reply is a safe
-            // no-op when focus_run_id has no owning messages.db row, so it's
-            // always correct to call it here too, same as resume_run's own
-            // IPC handler now does.
-            crate::commands::messages::finalize_chat_reply(
-                &user_id,
-                &persona_id,
-                &key_hex_str,
-                &focus_run_id,
-                &result,
-                run.app_handle.as_ref(),
+            // items.id=651 COND1-6 (task 200 F6): the resumed run is supervised like
+            // the three detached run spawns, so a panic in it ends the run failed and
+            // finishes its chat placeholder, instead of leaving the claimed run
+            // 'running' (and the bubble empty) until the next login and unwinding the
+            // whole tick. The sweep still waits for each run before the next.
+            let on_panic = crate::commands::execution::PanickedRun {
+                user_id: user_id.clone(),
+                persona_id: persona_id.clone(),
+                key_hex: key_hex_str.clone(),
+                run_id: focus_run_id.clone(),
+                epoch: run.lease.as_ref().and_then(|l| l.pinned_epoch()),
+                chat: true,
+                app_handle: run.app_handle.clone(),
+            };
+            let bg_user_id = user_id.clone();
+            let bg_persona_id = persona_id.clone();
+            let bg_key_hex = key_hex_str.clone();
+            let bg_run_id = focus_run_id.clone();
+            supervise_swept_run(
+                async move {
+                    let result = run.resume_execution().await;
+                    // items.id=888 (F7): the guarded claim lost (a user resumed or
+                    // cancelled the run since this tick read it). This tick wrote
+                    // nothing; the winner owns the run and its chat reply, so there is
+                    // nothing to finalize here.
+                    if matches!(
+                        result,
+                        Err(crate::conductor::lifecycle::LifecycleError::ResumeRaced)
+                    ) {
+                        log::info!(
+                            "scheduled_sweep: run '{bg_run_id}' was claimed elsewhere, skipped"
+                        );
+                        return Ok(());
+                    }
+                    if let Err(e) = &result {
+                        log::warn!(
+                            "scheduled_sweep: resume_execution failed for run '{bg_run_id}': {e}"
+                        );
+                    }
+                    // items.id=587: this sweep resumes ANY due run regardless of
+                    // origin (a chat's run that parked on a schedule_trigger, or a
+                    // Board/Topic-originated one) -- finalize_chat_reply is a safe
+                    // no-op when focus_run_id has no owning messages.db row, so it's
+                    // always correct to call it here too, same as resume_run's own
+                    // IPC handler now does.
+                    crate::commands::messages::finalize_chat_reply(
+                        &bg_user_id,
+                        &bg_persona_id,
+                        &bg_key_hex,
+                        &bg_run_id,
+                        &result,
+                        run.app_handle.as_ref(),
+                    )
+                    .await;
+                    result.map(|_| ())
+                },
+                on_panic,
             )
             .await;
         }

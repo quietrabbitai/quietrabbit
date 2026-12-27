@@ -1565,7 +1565,11 @@ mod tests {
     fn every_spawn_site_records_the_runs_own_lease_epoch() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sites = 0;
-        for file in ["commands/execution.rs", "commands/messages.rs"] {
+        for file in [
+            "commands/execution.rs",
+            "commands/messages.rs",
+            "conductor/scheduled_sweep.rs",
+        ] {
             let text = std::fs::read_to_string(root.join(file)).unwrap();
             let prod = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
             let mut at = 0;
@@ -1590,7 +1594,48 @@ mod tests {
                 "{file} reads the user-wide pin"
             );
         }
-        assert_eq!(sites, 3, "the three detached spawn sites");
+        assert_eq!(
+            sites, 4,
+            "the three detached spawn sites and the sweep's resume (task 200 F6)"
+        );
+    }
+
+    /// items.id=651 COND1-6 (task 200 F6): a run the scheduled sweep resumes is
+    /// supervised too. A panic in it ends the run failed (it was left 'running'
+    /// until the next login, and the panic unwound the whole sweep tick).
+    #[tokio::test]
+    async fn a_swept_run_that_panics_ends_failed() {
+        let _root = DataRoot::new().await;
+        let user = "panic-swept";
+        seed_run(user, "run-1", "running", 0).await;
+        let end = crate::conductor::scheduled_sweep::supervise_swept_run(
+            async {
+                panicking_run().map_err(crate::conductor::lifecycle::LifecycleError::LaunchAnswers)
+            },
+            panicked(user, "run-1", false),
+        )
+        .await;
+        assert!(matches!(end, crate::task_supervision::RunEnd::Panicked(_)));
+        assert_eq!(status_of(user, "run-1").await, "failed");
+    }
+
+    /// Task 200 F6: the sweep resumes every run through supervise_swept_run, never
+    /// bare.
+    #[test]
+    fn the_sweep_resumes_its_runs_supervised() {
+        let src = include_str!("../conductor/scheduled_sweep.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let tick = prod
+            .split("pub async fn run_periodic_sweep(")
+            .nth(1)
+            .expect("the tick");
+        let supervised = tick.find("supervise_swept_run(").expect("supervised");
+        let resume = tick.find(".resume_execution()").expect("the resume");
+        assert!(
+            supervised < resume,
+            "the resume is inside the supervised future"
+        );
+        assert_eq!(tick.matches(".resume_execution()").count(), 1);
     }
 
     /// A lost run id is not an error: nothing to finish.
