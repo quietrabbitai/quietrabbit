@@ -58,6 +58,9 @@ pub mod task_supervision;
 mod test_harness;
 #[cfg(test)]
 pub mod test_support;
+// handoff 28 task 212: tests that catch privacy mutations no other test noticed.
+#[cfg(test)]
+mod mutation_guard_212_tests;
 pub mod webkit_children;
 #[cfg(target_os = "linux")]
 pub mod webview_preedit;
