@@ -1,6 +1,8 @@
 // The one password input (items.id=777): a masked field with an eye button that
-// toggles it to plain text. Used for every password input in the app, so none
-// can forget the toggle or the reset.
+// shows the text underneath. The box itself stays a password box while shown
+// (items.id=1076): a text box would let an input method learn the password.
+// Used for every password input of the sign-in and account screens, so none can
+// forget the toggle or the reset.
 //
 // The field is controlled by its parent; this component keeps only whether the
 // text is currently shown. That flag is never persisted, logged or sent
@@ -10,8 +12,10 @@
 // owns the layout; the eye button has its own accessible name and pressed state.
 
 import './PasswordField.css'
-import { useEffect, useRef, useState, type InputHTMLAttributes } from 'react'
+import { useEffect, useId, useRef, useState, type InputHTMLAttributes } from 'react'
 import { useTranslation } from 'react-i18next'
+import { TypedSecret } from './TypedSecret'
+import { typedView } from './typedSecretRules.ts'
 
 export type PasswordFieldProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type'> & {
   id: string
@@ -54,30 +58,36 @@ export function PasswordField({ className, disabled, ...inputProps }: PasswordFi
 
   // A disabled field (a submit in flight) always shows masked.
   const revealed = shown && !disabled
+  const typedId = `${useId()}-typed`
+  const view = revealed ? typedView(String(inputProps.value ?? ''), 'password', false) : null
 
   return (
-    <span className="password-field">
-      <input
-        {...inputProps}
-        ref={inputRef}
-        type={revealed ? 'text' : 'password'}
-        className={className}
-        disabled={disabled}
-        autoCapitalize="none"
-        autoCorrect="off"
-        spellCheck={false}
-      />
-      <button
-        type="button"
-        className="password-field__toggle"
-        aria-label={t('auth.passwordField.show')}
-        aria-pressed={revealed}
-        aria-controls={inputProps.id}
-        disabled={disabled}
-        onClick={() => setShown((value) => !value)}
-      >
-        <EyeIcon crossed={revealed} />
-      </button>
-    </span>
+    <>
+      <span className="password-field">
+        <input
+          {...inputProps}
+          ref={inputRef}
+          type="password"
+          aria-details={view ? typedId : undefined}
+          className={className}
+          disabled={disabled}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+        />
+        <button
+          type="button"
+          className="password-field__toggle"
+          aria-label={t('auth.passwordField.show')}
+          aria-pressed={revealed}
+          aria-controls={inputProps.id}
+          disabled={disabled}
+          onClick={() => setShown((value) => !value)}
+        >
+          <EyeIcon crossed={revealed} />
+        </button>
+      </span>
+      <TypedSecret id={typedId} label={t('auth.typedSecret.password')} view={view} />
+    </>
   )
 }

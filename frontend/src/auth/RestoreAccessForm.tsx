@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 import { commands, type KeyRotationError } from '../bindings'
 import { NewPasswordHint } from './NewPasswordHint'
 import { PasswordField } from './PasswordField'
+import { RecoveryWordsField } from './RecoveryWordsField'
 import { validateNewPassword } from './passwordRules'
 import { joinWords, looksLikePhrase, PHRASE_WORD_COUNT, splitWords } from './recoveryWords'
 import { RotationErrorText } from './RotationErrorText'
@@ -125,15 +126,10 @@ export function RestoreAccessForm({ initialDisplayName, onBack }: RestoreAccessF
 
       <div className="restore-access-form__field">
         <label htmlFor="restore-phrase">{t('auth.restore.phraseLabel')}</label>
-        <textarea
+        <RecoveryWordsField
           id="restore-phrase"
           value={phrase}
-          onChange={(event) => setPhrase(event.target.value)}
-          rows={4}
-          autoComplete="off"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
+          onValueChange={setPhrase}
           disabled={submitting}
           required
         />
