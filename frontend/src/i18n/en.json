@@ -72,6 +72,11 @@
     "passwordField": {
       "show": "Show password"
     },
+    "typedSecret": {
+      "words": "Words typed so far",
+      "word": "Word as typed",
+      "password": "Password as typed"
+    },
     "passwordRules": {
       "rule": "At least {{min}} characters. A phrase of a few words works well.",
       "count": "{{count}} of {{min}} characters",

@@ -3,6 +3,7 @@ paths:
   - "src-tauri/src/auth/**"
   - "src-tauri/src/commands/auth.rs"
   - "src-tauri/src/commands/key_rotation.rs"
+  - "frontend/src/auth/**"
 ---
 
 ## Key Architectural Decisions
@@ -283,3 +284,24 @@ the registry, mark the row applied. Which key group.db is under is found by open
   and `apply_roster` checks it before anything else. See group-sync.md.
 - Step 8 (items.id=659): list_group_members and set_group_member_verified (auth/group_member_view.rs). Fingerprint
   check is display only and local. See group-sync.md.
+
+## Boxes that take a secret (items.id=1076, Jason 2026-12-26)
+- Recovery words and passwords are typed into `<input type="password">` only. It is the one mark every webview
+  maps itself; a textarea or text box tells the input method nothing, and WebKitGTK hands it the whole box
+  content (seen with Fcitx 5). A password box cannot be unmasked by CSS, so what is shown is written
+  under it (TypedSecret.tsx). Never switch the type to show text.
+- Recovery words: RecoveryWordsField.tsx only (the 24-word boxes and the word check). Words show while typed,
+  numbered; one word of the check has no number. PasswordField.tsx: the eye button shows the text under the box.
+- In the 24-word box Enter ends the word and never submits (people press it between words); the word check keeps
+  Enter.
+- Nothing shows under a disabled box. No live region and no `aria-describedby` on that text (`aria-details`),
+  not selectable, it wraps.
+- Paste and drop into the recovery box are put in by the field (typedSecretRules.pasteInto): line breaks, tabs
+  and unusual spaces become one space, and a space is added beside a word. Never leave a line break to the webview.
+- auth/secretFields.test.ts scans every input and textarea under src; a new box under auth/ that is not a
+  password box needs a line in NOT_SECRET.
+- The group names `auth.typedSecret.*` are placeholder wording, Chat-BRAND's.
+- Limits: an input method may ignore the mark; XIM carries none (the AppImage's input path is not checked);
+  on a Wayland session without GTK_IM_MODULE, GTK 3 sends surrounding text for a password box too (read in
+  source), marked sensitive. Windows, macOS, IBus and screen readers are not verified. Passwords typed in
+  Cloud Chat panes are NOT covered (their hidden textarea, PaneTextTarget).
