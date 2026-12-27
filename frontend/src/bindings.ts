@@ -1343,6 +1343,10 @@ export const commands = {
 	getDocumentTypeSettings: (personaId: string, documentType: string) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("get_document_type_settings", { personaId, documentType })),
 	saveDocumentTypeAdjustment: (personaId: string, documentType: string, patch: SettingsPatch) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("save_document_type_adjustment", { personaId, documentType, patch })),
 	clearDocumentTypeAdjustment: (personaId: string, documentType: string) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("clear_document_type_adjustment", { personaId, documentType })),
+	listCustomDocumentTypes: (personaId: string) => typedError<CustomDocumentTypeView[], string>(__TAURI_INVOKE("list_custom_document_types", { personaId })),
+	createCustomDocumentType: (personaId: string, baseId: string, name: string, settings: Settings, contextFields: string[], sender: SenderField[]) => typedError<CustomDocumentTypeView, string>(__TAURI_INVOKE("create_custom_document_type", { personaId, baseId, name, settings, contextFields, sender })),
+	renameCustomDocumentType: (personaId: string, id: string, name: string) => typedError<CustomDocumentTypeView, string>(__TAURI_INVOKE("rename_custom_document_type", { personaId, id, name })),
+	deleteCustomDocumentType: (personaId: string, id: string) => typedError<null, string>(__TAURI_INVOKE("delete_custom_document_type", { personaId, id })),
 };
 
 /* Constants */
@@ -1823,6 +1827,16 @@ export type CreatePersonaRequest = {
 
 export type CreatePersonaResponse = {
 	persona_id: string,
+};
+
+/**  One custom document type as the panel shows it. */
+export type CustomDocumentTypeView = {
+	id: string,
+	name: string,
+	based_on: string,
+	settings: Settings,
+	context_fields: string[],
+	sender: SenderField[],
 };
 
 /**  One line of the damaged-data list. */
@@ -3978,6 +3992,12 @@ export type SendMessageRequest = {
 	 */
 	confirmed_cross_persona_fact_ids: string[],
 };
+
+/**
+ *  A sender detail a document type may receive (addendum 3 e). The block names
+ *  the declared-input variable that carries them; the type says which it wants.
+ */
+export type SenderField = "name" | "address" | "email" | "phone" | "date";
 
 /**
  *  The current session's user identity, for get_session (items.id=267).

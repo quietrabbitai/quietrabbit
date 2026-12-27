@@ -191,6 +191,97 @@ async fn each_refusal_has_its_own_code() {
         .unwrap();
 }
 
+/// items.id=905 series B: custom types through the commands.
+#[tokio::test]
+async fn custom_types_through_the_commands_and_their_codes() {
+    let e = env().await;
+    let base = registry()
+        .unwrap()
+        .document_type("cover_letter")
+        .unwrap()
+        .clone();
+    let req = NewCustomType {
+        base_id: "cover_letter",
+        name: "Short cover letter",
+        settings: base.settings.clone(),
+        context_fields: vec!["job_title".to_owned()],
+        sender: vec![SenderField::Name],
+    };
+    let made = create_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &req)
+        .await
+        .unwrap();
+    assert_eq!(made.based_on, "cover_letter");
+    assert_eq!(made.context_fields, vec!["job_title".to_owned()]);
+    assert_eq!(
+        list_custom_document_types_for_session(&e.pool, &e.user, &e.key, &e.persona)
+            .await
+            .unwrap(),
+        vec![made.clone()]
+    );
+    assert_eq!(
+        create_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &req)
+            .await
+            .unwrap_err(),
+        "name_taken"
+    );
+    let wider = NewCustomType {
+        name: "Wider",
+        context_fields: vec!["salary".to_owned()],
+        ..req.clone()
+    };
+    assert_eq!(
+        create_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &wider)
+            .await
+            .unwrap_err(),
+        "widens_base"
+    );
+    let unnamed = NewCustomType {
+        name: " ",
+        ..req.clone()
+    };
+    assert_eq!(
+        create_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &unnamed)
+            .await
+            .unwrap_err(),
+        "invalid_name"
+    );
+    let renamed = rename_custom_document_type_for_session(
+        &e.pool, &e.user, &e.key, &e.persona, &made.id, "Brief",
+    )
+    .await
+    .unwrap();
+    assert_eq!(renamed.name, "Brief");
+    assert_eq!(
+        rename_custom_document_type_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            "cover_letter",
+            "Mine",
+        )
+        .await
+        .unwrap_err(),
+        "not_found"
+    );
+    delete_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &made.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        delete_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &made.id)
+            .await
+            .unwrap_err(),
+        "not_found"
+    );
+    let stranger = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        list_custom_document_types_for_session(&e.pool, &e.user, &e.key, &stranger)
+            .await
+            .unwrap_err(),
+        crate::auth::session::PERSONA_NOT_FOUND
+    );
+}
+
 #[test]
 fn every_error_code_has_a_placeholder_key_in_en_json() {
     let json: serde_json::Value =

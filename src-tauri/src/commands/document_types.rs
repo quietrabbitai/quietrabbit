@@ -9,6 +9,14 @@
 //   save_document_type_adjustment  checked against the scales; an empty patch clears
 //   clear_document_type_adjustment
 //
+// SERIES B (custom document types, decisions.id=946 point 7):
+//   list_custom_document_types     the Persona's custom types, by name
+//   create_custom_document_type    from a SHIPPED type: a name, the settings, and the
+//                                  context and sender fields to keep (a subset only)
+//   rename_custom_document_type    custom ids only: a shipped id is not_found
+//   delete_custom_document_type    custom ids only
+// Runs do not read custom types yet (not built in this series).
+//
 // Every command takes the user and key from the unlocked session, the Persona id a
 // canonical id of that user, and the work in a *_for_session body tested directly.
 // A write takes the writer gate first.
@@ -16,7 +24,8 @@
 // ERROR CODES (ERROR_CODES, each with a placeholder key documentType.error.<code> in
 // the frontend's en.json; wording is Chat-BRAND's): persona_not_found, not_found
 // (no such document type), invalid_settings (a step not on its scale), unreadable
-// (the saved adjustment cannot be read; clearing it is the way out),
+// (the saved adjustment cannot be read; clearing it is the way out), name_taken,
+// invalid_name, widens_base (a custom type can only leave fields out),
 // document_type_unavailable (any other failure; no detail). No code or log line holds
 // a value from a request.
 
@@ -27,18 +36,25 @@ use tauri::State;
 use crate::auth::registry::KeyRegistry;
 use crate::commands::persona::session_user_and_key;
 use crate::conductor::model_block::document_type::{
-    registry, resolve_settings, Settings, SettingsPatch,
+    registry, resolve_settings, DocumentType, SenderField, Settings, SettingsPatch,
+};
+use crate::persistence::custom_document_type_store::{
+    create_custom_type, delete_custom_type, list_custom_types, rename_custom_type, CustomTypeError,
+    NewCustomType,
 };
 use crate::persistence::document_type_settings_store::{
     clear_adjustment, get_adjustment, put_adjustment, DocumentTypeSettingsError,
 };
 
 /// Every error string this module returns.
-pub const ERROR_CODES: [&str; 5] = [
+pub const ERROR_CODES: [&str; 8] = [
     "persona_not_found",
     "not_found",
     "invalid_settings",
     "unreadable",
+    "name_taken",
+    "invalid_name",
+    "widens_base",
     "document_type_unavailable",
 ];
 
@@ -69,6 +85,45 @@ fn store_error(e: DocumentTypeSettingsError) -> String {
             "unreadable".to_owned()
         }
         other => unavailable("store", other),
+    }
+}
+
+fn custom_error(e: CustomTypeError) -> String {
+    match e {
+        CustomTypeError::NotFound => "not_found".to_owned(),
+        CustomTypeError::NameTaken => "name_taken".to_owned(),
+        CustomTypeError::WidensBase(_) => "widens_base".to_owned(),
+        CustomTypeError::Invalid(m) if m == "name" => "invalid_name".to_owned(),
+        CustomTypeError::Invalid(_) => "invalid_settings".to_owned(),
+        CustomTypeError::Unreadable(m) => {
+            log::warn!("document_types: a custom document type cannot be read: {m}");
+            "unreadable".to_owned()
+        }
+        other => unavailable("custom store", other),
+    }
+}
+
+/// One custom document type as the panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct CustomDocumentTypeView {
+    pub id: String,
+    pub name: String,
+    pub based_on: String,
+    pub settings: Settings,
+    pub context_fields: Vec<String>,
+    pub sender: Vec<SenderField>,
+}
+
+impl CustomDocumentTypeView {
+    fn of(t: DocumentType) -> Self {
+        Self {
+            id: t.id,
+            name: t.name,
+            based_on: t.based_on.unwrap_or_default(),
+            settings: t.settings,
+            context_fields: t.context_fields,
+            sender: t.sender,
+        }
     }
 }
 
@@ -149,6 +204,141 @@ pub async fn clear_document_type_adjustment(
         &document_type,
     )
     .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_custom_document_types(
+    persona_id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<Vec<CustomDocumentTypeView>, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    list_custom_document_types_for_session(&pool, &user_id, &key_hex, &persona_id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+#[allow(clippy::too_many_arguments)]
+pub async fn create_custom_document_type(
+    persona_id: String,
+    base_id: String,
+    name: String,
+    settings: Settings,
+    context_fields: Vec<String>,
+    sender: Vec<SenderField>,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<CustomDocumentTypeView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    let req = NewCustomType {
+        base_id: &base_id,
+        name: &name,
+        settings,
+        context_fields,
+        sender,
+    };
+    create_custom_document_type_for_session(&pool, &user_id, &key_hex, &persona_id, &req).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn rename_custom_document_type(
+    persona_id: String,
+    id: String,
+    name: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<CustomDocumentTypeView, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    rename_custom_document_type_for_session(&pool, &user_id, &key_hex, &persona_id, &id, &name)
+        .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_custom_document_type(
+    persona_id: String,
+    id: String,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<(), String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    delete_custom_document_type_for_session(&pool, &user_id, &key_hex, &persona_id, &id).await
+}
+
+pub(crate) async fn list_custom_document_types_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+) -> Result<Vec<CustomDocumentTypeView>, String> {
+    require_persona(pool, user_id, persona_id).await?;
+    let reg = registry().map_err(|e| unavailable("registry", e))?;
+    let types = list_custom_types(user_id, persona_id, key_hex, reg)
+        .await
+        .map_err(custom_error)?;
+    Ok(types.into_iter().map(CustomDocumentTypeView::of).collect())
+}
+
+pub(crate) async fn create_custom_document_type_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    req: &NewCustomType<'_>,
+) -> Result<CustomDocumentTypeView, String> {
+    require_persona(pool, user_id, persona_id).await?;
+    let reg = registry().map_err(|e| unavailable("registry", e))?;
+    create_custom_type(user_id, persona_id, key_hex, reg, req)
+        .await
+        .map(CustomDocumentTypeView::of)
+        .map_err(custom_error)
+}
+
+pub(crate) async fn rename_custom_document_type_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    id: &str,
+    name: &str,
+) -> Result<CustomDocumentTypeView, String> {
+    require_persona(pool, user_id, persona_id).await?;
+    let reg = registry().map_err(|e| unavailable("registry", e))?;
+    rename_custom_type(user_id, persona_id, key_hex, reg, id, name)
+        .await
+        .map(CustomDocumentTypeView::of)
+        .map_err(custom_error)
+}
+
+pub(crate) async fn delete_custom_document_type_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    id: &str,
+) -> Result<(), String> {
+    require_persona(pool, user_id, persona_id).await?;
+    delete_custom_type(user_id, persona_id, key_hex, id)
+        .await
+        .map_err(custom_error)
 }
 
 pub(crate) async fn get_document_type_settings_for_session(

@@ -1402,6 +1402,9 @@
       "not_found": "That kind of document is not available.",
       "invalid_settings": "One of those settings is not available for this kind of document.",
       "unreadable": "Your saved settings for this kind of document can't be read. Reset them to the defaults to go on.",
+      "name_taken": "You already have a kind of document with that name.",
+      "invalid_name": "Give it a name of up to 80 characters.",
+      "widens_base": "A kind of document you make can only leave out details, not add them.",
       "document_type_unavailable": "Couldn't save the settings. Try again in a moment."
     }
   }
