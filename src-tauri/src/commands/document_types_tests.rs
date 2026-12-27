@@ -320,3 +320,88 @@ fn the_commands_raise_nothing_and_approve_nothing() {
         assert!(!code.contains(banned), "{banned}");
     }
 }
+
+/// Task 200 F2: a name the type rule refuses (a % marker, a brace) is
+/// invalid_name on a create AND on a rename. Before, a rename stored it and every
+/// later list of the Persona's custom types failed as unreadable; a create gave
+/// invalid_settings.
+#[tokio::test]
+async fn a_name_the_type_rule_refuses_is_invalid_name_and_breaks_nothing() {
+    let e = env().await;
+    let base = registry()
+        .unwrap()
+        .document_type("cover_letter")
+        .unwrap()
+        .clone();
+    let req = NewCustomType {
+        base_id: "cover_letter",
+        name: "Short cover letter",
+        settings: base.settings.clone(),
+        context_fields: vec!["job_title".to_owned()],
+        sender: vec![SenderField::Name],
+    };
+    let made = create_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &req)
+        .await
+        .unwrap();
+    for bad in ["100% formal", "My {letter}", "Notes }"] {
+        assert_eq!(
+            rename_custom_document_type_for_session(
+                &e.pool, &e.user, &e.key, &e.persona, &made.id, bad,
+            )
+            .await
+            .unwrap_err(),
+            "invalid_name",
+            "{bad}"
+        );
+        let named = NewCustomType {
+            name: bad,
+            ..req.clone()
+        };
+        assert_eq!(
+            create_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &named)
+                .await
+                .unwrap_err(),
+            "invalid_name",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        list_custom_document_types_for_session(&e.pool, &e.user, &e.key, &e.persona)
+            .await
+            .unwrap(),
+        vec![made],
+        "the list still reads"
+    );
+}
+
+/// Task 200 F2: the limit of custom types has its own code, not invalid_settings.
+#[tokio::test]
+async fn the_limit_of_custom_types_has_its_own_code() {
+    use crate::persistence::custom_document_type_store::MAX_CUSTOM_TYPES;
+    let e = env().await;
+    let base = registry()
+        .unwrap()
+        .document_type("cover_letter")
+        .unwrap()
+        .clone();
+    let names: Vec<String> = (0..=MAX_CUSTOM_TYPES)
+        .map(|i| format!("Type {i}"))
+        .collect();
+    for (i, name) in names.iter().enumerate() {
+        let req = NewCustomType {
+            base_id: "cover_letter",
+            name,
+            settings: base.settings.clone(),
+            context_fields: Vec::new(),
+            sender: Vec::new(),
+        };
+        let got =
+            create_custom_document_type_for_session(&e.pool, &e.user, &e.key, &e.persona, &req)
+                .await;
+        if i < MAX_CUSTOM_TYPES {
+            got.unwrap();
+        } else {
+            assert_eq!(got.unwrap_err(), "too_many");
+        }
+    }
+}

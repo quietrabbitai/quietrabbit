@@ -25,7 +25,8 @@
 // the frontend's en.json; wording is Chat-BRAND's): persona_not_found, not_found
 // (no such document type), invalid_settings (a step not on its scale), unreadable
 // (the saved adjustment cannot be read; clearing it is the way out), name_taken,
-// invalid_name, widens_base (a custom type can only leave fields out),
+// invalid_name, widens_base (a custom type can only leave fields out), too_many
+// (the Persona keeps the most custom types it may),
 // document_type_unavailable (any other failure; no detail). No code or log line holds
 // a value from a request.
 
@@ -47,7 +48,7 @@ use crate::persistence::document_type_settings_store::{
 };
 
 /// Every error string this module returns.
-pub const ERROR_CODES: [&str; 8] = [
+pub const ERROR_CODES: [&str; 9] = [
     "persona_not_found",
     "not_found",
     "invalid_settings",
@@ -55,6 +56,7 @@ pub const ERROR_CODES: [&str; 8] = [
     "name_taken",
     "invalid_name",
     "widens_base",
+    "too_many",
     "document_type_unavailable",
 ];
 
@@ -93,6 +95,7 @@ fn custom_error(e: CustomTypeError) -> String {
         CustomTypeError::NotFound => "not_found".to_owned(),
         CustomTypeError::NameTaken => "name_taken".to_owned(),
         CustomTypeError::WidensBase(_) => "widens_base".to_owned(),
+        CustomTypeError::TooMany => "too_many".to_owned(),
         CustomTypeError::Invalid(m) if m == "name" => "invalid_name".to_owned(),
         CustomTypeError::Invalid(_) => "invalid_settings".to_owned(),
         CustomTypeError::Unreadable(m) => {

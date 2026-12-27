@@ -47,9 +47,12 @@ pub enum CustomTypeError {
     /// The request would add a field its base does not receive.
     #[error("widens its base: {0}")]
     WidensBase(String),
-    /// A name or a setting that does not check, or too many types.
+    /// A name or a setting that does not check.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// The Persona already keeps MAX_CUSTOM_TYPES custom types (task 200 F2).
+    #[error("too many custom types")]
+    TooMany,
     /// A stored row that does not read or does not check against its base.
     #[error("a custom document type cannot be read: {0}")]
     Unreadable(String),
@@ -60,10 +63,16 @@ fn new_id() -> String {
     format!("c_{}", &hex[..12])
 }
 
-/// A trimmed name of 1 to MAX_NAME_CHARS characters with no control character.
+/// A trimmed name of 1 to MAX_NAME_CHARS characters with no control character,
+/// that the type rule takes as authored text (no braces, no % marker): a name the
+/// rule refuses would make the row unreadable on every later read (task 200 F2).
 fn clean_name(name: &str) -> Result<String, CustomTypeError> {
     let n = name.trim();
-    if n.is_empty() || n.chars().count() > MAX_NAME_CHARS || n.chars().any(char::is_control) {
+    if n.is_empty()
+        || n.chars().count() > MAX_NAME_CHARS
+        || n.chars().any(char::is_control)
+        || crate::conductor::model_block::document_type::check_text("name", n, &[]).is_err()
+    {
         return Err(CustomTypeError::Invalid("name".to_owned()));
     }
     Ok(n.to_owned())
@@ -229,7 +238,7 @@ pub async fn create_custom_type(
         .fetch_one(&mut conn)
         .await?;
     if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_CUSTOM_TYPES {
-        return Err(CustomTypeError::Invalid("too many custom types".to_owned()));
+        return Err(CustomTypeError::TooMany);
     }
     let now = crate::providers::utils::now();
     sqlx::query(
