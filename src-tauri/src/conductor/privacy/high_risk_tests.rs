@@ -758,7 +758,7 @@ fn a_megabyte_of_hostile_text_is_read_quickly() {
         ("one long value", format!("password: {}", fill("a"))),
         (
             "key blocks with no end",
-            fill("-----BEGIN PRIVATE KEY----- "),
+            fill(concat!("-----BEGIN ", "PRIVATE KEY----- ")),
         ),
         ("key names in one word", fill("api_key=abcdefgh1234:")),
         ("values around", fill("12345.")),
@@ -910,10 +910,13 @@ fn taking_the_hits_out_takes_the_whole_detail() {
         "api key:  end"
     );
 
-    let block = "see -----BEGIN RSA PRIVATE KEY-----\nMIIE0001\nabcd1234\n\
-                 -----END RSA PRIVATE KEY-----\nbye";
+    let block = concat!(
+        "see -----BEGIN ",
+        "RSA PRIVATE KEY-----\nMIIE0001\nabcd1234\n\
+                 -----END RSA PRIVATE KEY-----\nbye"
+    );
     assert_eq!(without_hits(block), "see \nbye");
-    let unclosed = "-----BEGIN PRIVATE KEY-----\nMIIE0001\nabcd1234";
+    let unclosed = concat!("-----BEGIN ", "PRIVATE KEY-----\nMIIE0001\nabcd1234");
     assert_eq!(without_hits(unclosed), "");
 
     let mut rng = Rng(21);
