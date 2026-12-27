@@ -38,6 +38,19 @@ const PERSONA: &str = "store-192-persona";
 const KEY: &str = "1920192019201920192019201920192019201920192019201920192019201921";
 const OTHER_KEY: &str = "6666666666666666666666666666666666666666666666666666666666666666";
 
+/// task 199: another key is refused BY THE KEY, as SQLCipher says it ("file is
+/// not a database"), not by any other error on the way (as
+/// session_case_tests.rs checks it).
+fn refused_by_the_key<T, E: std::fmt::Display>(result: Result<T, E>) {
+    match result {
+        Ok(_) => panic!("another key must not open the file"),
+        Err(e) => assert!(
+            e.to_string().contains("not a database"),
+            "refused for another reason: {e}"
+        ),
+    }
+}
+
 /// Points QR_DATA_ROOT at a fresh directory for one test and restores it.
 struct DataRoot {
     _lock: tokio::sync::MutexGuard<'static, ()>,
@@ -127,9 +140,7 @@ async fn search_finds_by_name_and_alias_in_the_encrypted_file() {
         .await
         .unwrap()
         .is_empty());
-    assert!(search_entities(USER, PERSONA, OTHER_KEY, "rye", &recipes())
-        .await
-        .is_err());
+    refused_by_the_key(search_entities(USER, PERSONA, OTHER_KEY, "rye", &recipes()).await);
 }
 
 #[tokio::test]
@@ -197,6 +208,15 @@ async fn an_edit_and_a_tombstone_reach_the_file_and_the_real_checks_take_them() 
         Some(RefreshVerdict::Conflict),
         "the edit reached the file"
     );
+    // task 199: an edit marks only its own record. A record nobody edited is
+    // still pristine in the file, so a refresh still takes the source's change.
+    assert_eq!(
+        refresh_verdict(USER, PERSONA, KEY, &records[0])
+            .await
+            .unwrap(),
+        Some(RefreshVerdict::AutoAccept),
+        "an edit marks only the record edited"
+    );
     assert_eq!(
         refresh_verdict(USER, PERSONA, KEY, &mine).await.unwrap(),
         Some(RefreshVerdict::Ignore),
@@ -263,9 +283,7 @@ async fn a_saved_file_reaches_the_encrypted_log_with_its_name() {
         .contains("word_export"));
     drop(conn);
     assert!(!root.in_clear("Letter to the landlord 192"));
-    assert!(write_file_export(USER, PERSONA, OTHER_KEY, "x.docx")
-        .await
-        .is_err());
+    refused_by_the_key(write_file_export(USER, PERSONA, OTHER_KEY, "x.docx").await);
 }
 
 #[tokio::test]
@@ -292,12 +310,8 @@ async fn another_key_cannot_open_outputs_and_an_output_is_not_on_disk_in_clear()
         .await
         .unwrap()
         .is_some());
-    assert!(
-        output_store::open_outputs_db(USER, PERSONA, OTHER_KEY)
-            .await
-            .is_err(),
-        "another key cannot open outputs.db"
-    );
+    // another key cannot open outputs.db
+    refused_by_the_key(output_store::open_outputs_db(USER, PERSONA, OTHER_KEY).await);
     assert!(
         !root.in_clear(marker),
         "the text is not in any file in clear"
