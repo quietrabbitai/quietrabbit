@@ -7,6 +7,10 @@
 //   create_custom_type_from_output  a custom type with the kind of document and the
 //                                  settings a finished document was written with
 //
+// SERIES C (task 202, the local preview, conductor::document_preview):
+//   preview_document_type          a short draft of a fixed sample with the given
+//                                  settings, on this computer only; stores nothing
+//
 // SERIES A (saved adjustments, layer 2 of every run's settings):
 //   get_document_type_settings     the shipped default, the saved adjustment and
 //                                  what they resolve to
@@ -33,6 +37,8 @@
 // (the Persona keeps the most custom types it may), no_document_type (the finished
 // document was not written as a kind of document), settings_changed (its chat's
 // settings changed after it was written, so they are not the ones it used),
+// no_local_model (no model on this computer can write the preview), preview_cancelled
+// (a newer preview started),
 // document_type_unavailable (any other failure; no detail). No code or log line holds
 // a value from a request.
 
@@ -54,7 +60,7 @@ use crate::persistence::document_type_settings_store::{
 };
 
 /// Every error string this module returns.
-pub const ERROR_CODES: [&str; 11] = [
+pub const ERROR_CODES: [&str; 13] = [
     "persona_not_found",
     "not_found",
     "invalid_settings",
@@ -65,6 +71,8 @@ pub const ERROR_CODES: [&str; 11] = [
     "too_many",
     "no_document_type",
     "settings_changed",
+    "no_local_model",
+    "preview_cancelled",
     "document_type_unavailable",
 ];
 
@@ -551,6 +559,89 @@ pub(crate) async fn create_custom_type_from_output_for_session(
         .await
         .map(CustomDocumentTypeView::of)
         .map_err(custom_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn preview_document_type(
+    persona_id: String,
+    document_type: String,
+    settings: Settings,
+    key_registry: State<'_, KeyRegistry>,
+    pool: State<'_, sqlx::SqlitePool>,
+) -> Result<String, String> {
+    // items.id=638: a canonical Persona id that the session's account belongs to.
+    let persona_session = crate::auth::session::require_session(&key_registry).await?;
+    crate::auth::session::require_persona_of(&pool, persona_session.user_id(), &persona_id).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key_hex) = session_user_and_key(&key_registry).await?;
+    let model = crate::conductor::document_preview::OllamaPreview {
+        pool: pool.inner().clone(),
+    };
+    preview_document_type_for_session(
+        &pool,
+        &user_id,
+        &key_hex,
+        &persona_id,
+        &document_type,
+        &settings,
+        &model,
+    )
+    .await
+}
+
+/// items.id=905 series C (task 202): the preview of `document_type` (shipped, or the
+/// Persona's custom type) with `settings`. The custom type is read only for its
+/// base and the fields it keeps; nothing else of the Persona is read, and nothing
+/// is stored (conductor::document_preview).
+pub(crate) async fn preview_document_type_for_session(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex: &str,
+    persona_id: &str,
+    document_type: &str,
+    settings: &Settings,
+    model: &dyn crate::conductor::document_preview::PreviewModel,
+) -> Result<String, String> {
+    use crate::conductor::document_preview::{
+        pick_local_model, render, write_preview, PreviewError, PreviewType,
+    };
+    require_persona(pool, user_id, persona_id).await?;
+    let reg = registry().map_err(|e| unavailable("registry", e))?;
+    reg.scales
+        .check_settings(settings)
+        .map_err(|_| "invalid_settings".to_owned())?;
+    let custom = match reg.document_type(document_type) {
+        Some(_) => None,
+        None => Some(
+            crate::persistence::custom_document_type_store::get_custom_type(
+                user_id,
+                persona_id,
+                key_hex,
+                reg,
+                document_type,
+            )
+            .await
+            .map_err(custom_error)?,
+        ),
+    };
+    let t = custom
+        .as_ref()
+        .unwrap_or_else(|| reg.document_type(document_type).expect("shipped"));
+    let base = reg
+        .document_type(t.based_on.as_deref().unwrap_or(&t.id))
+        .ok_or_else(|| "not_found".to_owned())?;
+    let step = render(&PreviewType::of(t, base), settings).map_err(|e| unavailable("render", e))?;
+    let model_id = pick_local_model(pool, user_id, key_hex, &step, &base.id)
+        .await
+        .map_err(|_| "no_local_model".to_owned())?;
+    write_preview(model, &model_id, &step)
+        .await
+        .map_err(|e| match e {
+            PreviewError::NoLocalModel => "no_local_model".to_owned(),
+            PreviewError::Cancelled => "preview_cancelled".to_owned(),
+            PreviewError::Failed(m) => unavailable("preview", m),
+        })
 }
 
 #[cfg(test)]

@@ -392,6 +392,7 @@ fn command_builder() -> Builder<tauri::Wry> {
         commands::document_types::rename_custom_document_type,
         commands::document_types::delete_custom_document_type,
         commands::document_types::create_custom_type_from_output,
+        commands::document_types::preview_document_type,
     ])
 }
 

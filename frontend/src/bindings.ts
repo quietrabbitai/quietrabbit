@@ -1348,6 +1348,7 @@ export const commands = {
 	renameCustomDocumentType: (personaId: string, id: string, name: string) => typedError<CustomDocumentTypeView, string>(__TAURI_INVOKE("rename_custom_document_type", { personaId, id, name })),
 	deleteCustomDocumentType: (personaId: string, id: string) => typedError<null, string>(__TAURI_INVOKE("delete_custom_document_type", { personaId, id })),
 	createCustomTypeFromOutput: (personaId: string, outputId: string, name: string) => typedError<CustomDocumentTypeView, string>(__TAURI_INVOKE("create_custom_type_from_output", { personaId, outputId, name })),
+	previewDocumentType: (personaId: string, documentType: string, settings: Settings) => typedError<string, string>(__TAURI_INVOKE("preview_document_type", { personaId, documentType, settings })),
 };
 
 /* Constants */

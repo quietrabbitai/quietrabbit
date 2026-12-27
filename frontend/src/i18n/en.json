@@ -1408,6 +1408,8 @@
       "too_many": "You can keep up to 50 kinds of document of your own. Delete one to make another.",
       "no_document_type": "That document wasn't written as a kind of document, so there is nothing to copy.",
       "settings_changed": "The settings of that chat changed after the document was written, so they can't be copied from it.",
+      "no_local_model": "There is no model on this computer that can write the preview yet.",
+      "preview_cancelled": "A newer preview replaced this one.",
       "document_type_unavailable": "Couldn't save the settings. Try again in a moment."
     }
   }

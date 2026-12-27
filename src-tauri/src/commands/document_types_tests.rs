@@ -553,3 +553,60 @@ async fn a_custom_type_from_a_finished_document_copies_its_settings() {
         "settings_changed"
     );
 }
+
+/// items.id=905 series C (task 202): the preview command. With no local model on
+/// this computer (the test data root has none) it says so and asks no model; an
+/// unknown type is not_found and an off-scale setting invalid_settings.
+#[tokio::test]
+async fn the_preview_needs_a_local_model_and_checks_its_input() {
+    use crate::conductor::document_preview::PreviewModel;
+    struct Never;
+    impl PreviewModel for Never {
+        fn write<'a>(
+            &'a self,
+            _model_id: &'a str,
+            _step: &'a crate::conductor::tokens::ActionDefinition,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+        {
+            panic!("no model may be asked without a local model");
+        }
+    }
+    let e = env().await;
+    let reg = registry().unwrap();
+    let t = reg.document_type("personal_note").unwrap();
+    let got = preview_document_type_for_session(
+        &e.pool,
+        &e.user,
+        &e.key,
+        &e.persona,
+        &t.id,
+        &t.settings,
+        &Never,
+    )
+    .await;
+    assert_eq!(got.unwrap_err(), "no_local_model");
+    assert_eq!(
+        preview_document_type_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            "c_000000000000",
+            &t.settings,
+            &Never,
+        )
+        .await
+        .unwrap_err(),
+        "not_found"
+    );
+    let mut off = t.settings.clone();
+    off.tone = "furious".to_owned();
+    assert_eq!(
+        preview_document_type_for_session(
+            &e.pool, &e.user, &e.key, &e.persona, &t.id, &off, &Never,
+        )
+        .await
+        .unwrap_err(),
+        "invalid_settings"
+    );
+}
