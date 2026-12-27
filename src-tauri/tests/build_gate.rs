@@ -1467,3 +1467,83 @@ fn every_windows_executable_gets_the_common_controls_manifest() {
     assert!(build.contains("WindowsAttributes::new_without_app_manifest()"));
     assert!(!build.contains("tauri_build::build()\n}"));
 }
+
+// items.id=650: the release profile in Cargo.toml. Thin LTO, one codegen unit and
+// a stripped binary, and NEVER panic = "abort" in any profile: the parser child
+// (doc_parse.rs), the writer gate, the registry and the providers catch panics
+// with catch_unwind, and abort would turn each caught panic into a dead process.
+// A plain text read of the manifest: no TOML crate is a dependency of this test.
+fn manifest_sections() -> Vec<(String, Vec<(String, String)>)> {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .expect("Cargo.toml reads");
+    let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            sections.push((line.trim_matches(['[', ']']).trim().to_owned(), Vec::new()));
+        } else if let (Some((key, value)), Some(last)) = (line.split_once('='), sections.last_mut())
+        {
+            last.1.push((
+                key.trim().to_owned(),
+                value.trim().trim_matches('"').to_owned(),
+            ));
+        }
+    }
+    sections
+}
+
+#[test]
+fn the_release_profile_is_thin_lto_one_unit_and_stripped() {
+    let sections = manifest_sections();
+    let release: Vec<&(String, String)> = sections
+        .iter()
+        .filter(|(name, _)| name == "profile.release")
+        .flat_map(|(_, keys)| keys)
+        .collect();
+    let get = |k: &str| {
+        release
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get("lto"), Some("thin"), "{release:?}");
+    assert_eq!(get("codegen-units"), Some("1"), "{release:?}");
+    assert_eq!(get("strip"), Some("symbols"), "{release:?}");
+}
+
+#[test]
+fn no_profile_sets_panic_abort() {
+    let sections = manifest_sections();
+    let profiles: Vec<&String> = sections
+        .iter()
+        .filter(|(name, _)| name.starts_with("profile."))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        profiles.iter().any(|n| n.as_str() == "profile.release"),
+        "the release profile is declared: {profiles:?}"
+    );
+    for (name, keys) in &sections {
+        if !name.starts_with("profile.") {
+            continue;
+        }
+        for (key, value) in keys {
+            assert!(
+                !(key == "panic" && value != "unwind"),
+                "[{name}] sets panic = {value}: catch_unwind would stop working"
+            );
+        }
+    }
+    // A cargo config beside the manifest could set it too.
+    for dir in [".cargo", "../.cargo"] {
+        for file in ["config", "config.toml"] {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir).join(file);
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                assert!(!text.contains("panic"), "{} names panic", p.display());
+            }
+        }
+    }
+}
