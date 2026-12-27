@@ -119,6 +119,24 @@ pub async fn put_adjustment(
     Ok(())
 }
 
+/// When the saved adjustment for `document_type` was last written, or None
+/// (items.id=905 task 202: a custom type made from a finished document is refused
+/// when the settings changed after it).
+pub async fn adjustment_updated_at(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    document_type: &str,
+) -> Result<Option<String>, DocumentTypeSettingsError> {
+    let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT updated_at FROM document_type_adjustments WHERE document_type = ?",
+    )
+    .bind(document_type)
+    .fetch_optional(&mut conn)
+    .await?)
+}
+
 /// Remove the saved adjustment for `document_type`. Clearing none is not an error.
 pub async fn clear_adjustment(
     user_id: &str,

@@ -405,3 +405,151 @@ async fn the_limit_of_custom_types_has_its_own_code() {
         }
     }
 }
+
+/// items.id=905 series B part 2 (task 202): a custom type from a finished document
+/// takes the kind of document and the settings its chat's run used (the stored
+/// answer, the saved adjustment, the run's change), and the base's fields. A request
+/// after the chat's settings changed is settings_changed; a document whose run has
+/// no chat is no_document_type; an unknown one not_found.
+#[tokio::test]
+async fn a_custom_type_from_a_finished_document_copies_its_settings() {
+    use crate::persistence::output_store;
+    let e = env().await;
+    let reg = registry().unwrap();
+    const WA: &str = "writing-assistant";
+    const CHAT: &str = "chat-from-output";
+    let config = crate::conductor::launch_config::read_validated(&e.pool, WA, reg)
+        .await
+        .unwrap()
+        .unwrap();
+    let q = config
+        .question_for_slot("document_type")
+        .unwrap()
+        .id
+        .clone();
+    let answer = |v: &str| crate::commands::launch::LaunchAnswerInput {
+        question_id: q.clone(),
+        value: v.to_owned(),
+    };
+    crate::commands::launch::submit_launch_answers_for_session(
+        &e.pool,
+        &e.user,
+        &e.key,
+        &e.persona,
+        CHAT,
+        WA,
+        &[answer("rma_letter")],
+        Some(r#"{"tone":"warm"}"#),
+    )
+    .await
+    .unwrap();
+    save_document_type_adjustment_for_session(
+        &e.pool,
+        &e.user,
+        &e.key,
+        &e.persona,
+        "rma_letter",
+        &SettingsPatch {
+            formality: Some("casual".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let seed = |run: &'static str, chat: Option<&'static str>| {
+        let (user, persona, key) = (e.user.clone(), e.persona.clone(), e.key.clone());
+        async move {
+            output_store::test_seed_focus_run(&user, &persona, &key, run, WA)
+                .await
+                .unwrap();
+            let mut conn = output_store::open_outputs_db(&user, &persona, &key)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE focus_runs SET context_key = ? WHERE id = ?")
+                .bind(chat)
+                .bind(run)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            output_store::save_output(
+                &user,
+                &persona,
+                &key,
+                run,
+                "document",
+                "Dear shop,",
+                "general",
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let doc = seed("run-from-output", Some(CHAT)).await;
+    let made = create_custom_type_from_output_for_session(
+        &e.pool,
+        &e.user,
+        &e.key,
+        &e.persona,
+        &doc,
+        "My returns letter",
+    )
+    .await
+    .unwrap();
+    let base = reg.document_type("rma_letter").unwrap();
+    assert_eq!(made.based_on, "rma_letter");
+    assert_eq!(made.name, "My returns letter");
+    assert_eq!(made.settings.tone, "warm", "the run's change");
+    assert_eq!(made.settings.formality, "casual", "the saved adjustment");
+    assert_eq!(made.settings.pacing, base.settings.pacing);
+    assert_eq!(made.sender, base.sender);
+
+    // A run with no chat, and an unknown document.
+    let lone = seed("run-no-chat", None).await;
+    assert_eq!(
+        create_custom_type_from_output_for_session(
+            &e.pool, &e.user, &e.key, &e.persona, &lone, "Other"
+        )
+        .await
+        .unwrap_err(),
+        "no_document_type"
+    );
+    assert_eq!(
+        create_custom_type_from_output_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            "no-such-output",
+            "Other"
+        )
+        .await
+        .unwrap_err(),
+        "not_found"
+    );
+
+    // The chat's change moved after the document: its settings are not copied.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    crate::commands::launch::submit_launch_answers_for_session(
+        &e.pool,
+        &e.user,
+        &e.key,
+        &e.persona,
+        CHAT,
+        WA,
+        &[answer("rma_letter")],
+        Some(r#"{"tone":"firm"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        create_custom_type_from_output_for_session(
+            &e.pool, &e.user, &e.key, &e.persona, &doc, "Later"
+        )
+        .await
+        .unwrap_err(),
+        "settings_changed"
+    );
+}

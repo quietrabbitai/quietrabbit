@@ -1406,6 +1406,8 @@
       "invalid_name": "Give it a name of up to 80 characters, without %, { or }.",
       "widens_base": "A kind of document you make can only leave out details, not add them.",
       "too_many": "You can keep up to 50 kinds of document of your own. Delete one to make another.",
+      "no_document_type": "That document wasn't written as a kind of document, so there is nothing to copy.",
+      "settings_changed": "The settings of that chat changed after the document was written, so they can't be copied from it.",
       "document_type_unavailable": "Couldn't save the settings. Try again in a moment."
     }
   }

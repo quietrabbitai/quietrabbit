@@ -95,6 +95,8 @@ const PRE_EXISTING_ORPHAN_KEYS: string[] = [
   'documentType.error.invalid_name', // same (series B)
   'documentType.error.widens_base', // same (series B)
   'documentType.error.too_many', // same (task 200 F2)
+  'documentType.error.no_document_type', // same (task 202)
+  'documentType.error.settings_changed', // same (task 202)
   'documentType.error.document_type_unavailable', // same
   'document.raise_error.persona_not_found', // items.id=903: the codes of the one-document ceiling raise commands; the screen that shows them is items.id=912
   'document.raise_error.invalid_focus_id', // same
