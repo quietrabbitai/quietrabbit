@@ -95,6 +95,9 @@ pub struct MessageInfo {
     pub kind: String,
     /// items.id=908: a check message's state (CheckRecord as JSON).
     pub check_json: Option<String>,
+    /// items.id=1105: a Writing Assistant draft. The screen stands the
+    /// check-this line under it.
+    pub is_draft: bool,
 }
 
 /// Push event payload for "message-content-ready" (items.id=320). Emitted
@@ -140,6 +143,7 @@ fn to_message_info(r: message_store::MessageRecord) -> MessageInfo {
         model_id: r.model_id,
         kind: r.kind,
         check_json: r.check_json,
+        is_draft: r.is_draft,
     }
 }
 
@@ -1125,6 +1129,7 @@ mod tests {
             outbound_content: None,
             kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
             check_json: None,
+            is_draft: false,
         }
     }
 
@@ -2305,6 +2310,7 @@ mod tests {
             outbound_content: None,
             kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
             check_json: None,
+            is_draft: false,
         };
         let info = to_message_info(record);
         assert!(info.personal_flagged);
@@ -2338,6 +2344,7 @@ mod check_message_history_tests {
             outbound_content: None,
             kind: kind.to_owned(),
             check_json: None,
+            is_draft: false,
         };
         let mut history = vec![row("user", "first", message_store::KIND_TEXT)];
         history.extend(

@@ -31,6 +31,7 @@ import { useCallback, useEffect, useRef, useState, useLayoutEffect } from 'react
 import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
 import { commands, type OutputInfo } from '../bindings'
+import { DraftNote } from '../chat/DraftNote'
 import { DocumentRow, getDocumentLinkName } from './DocumentRow'
 import { latestReads, type ReadToken } from '../lib/reads'
 import './LibraryPane.css'
@@ -816,6 +817,9 @@ export function LibraryPane({ userId, personaId }: LibraryPaneProps) {
               {viewedOutput.content}
             </pre>
           )}
+          {viewedOutput?.source === 'qr_generated' &&
+            viewedOutput.home_focus_id === 'writing-assistant' &&
+            viewedOutput.content !== null && <DraftNote />}
         </div>
       )}
       {/* A chosen document that the list does not hold keeps its panels. */}

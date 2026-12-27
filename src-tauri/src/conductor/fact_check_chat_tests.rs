@@ -19,6 +19,7 @@ fn row(sender: &str, content: &str) -> MessageRecord {
         outbound_content: None,
         kind: KIND_TEXT.to_owned(),
         check_json: None,
+        is_draft: false,
     }
 }
 

@@ -1363,5 +1363,8 @@
     "fileDamaged": "This file is damaged and can't be opened.",
     "somethingWentWrong": "Something went wrong on this computer. Try again.",
     "hiddenWhileDamaged": "Nothing can be shown here while this file is damaged."
+  },
+  "draftNote": {
+    "checkAboutYou": "This draft may add things about you, your reasons or your feelings. Check them before you use it."
   }
 }

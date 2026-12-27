@@ -2786,6 +2786,11 @@ export type MessageInfo = {
 	kind: string,
 	/**  items.id=908: a check message's state (CheckRecord as JSON). */
 	check_json: string | null,
+	/**
+	 *  items.id=1105: a Writing Assistant draft. The screen stands the
+	 *  check-this line under it.
+	 */
+	is_draft: boolean,
 };
 
 export type ModeAlternativeView = {

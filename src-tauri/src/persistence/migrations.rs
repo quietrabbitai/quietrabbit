@@ -242,6 +242,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/messages_011.sql"),
     },
     SchemaFile {
+        prefix: "messages",
+        version: 12,
+        sql: include_str!("../../schema/messages_012.sql"),
+    },
+    SchemaFile {
         prefix: "outputs",
         version: 1,
         sql: include_str!("../../schema/outputs_001.sql"),

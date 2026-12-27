@@ -5236,6 +5236,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
         }
 
+        self.mark_the_draft().await;
         self.check_the_draft(&output_id).await;
 
         self._output_id = Some(output_id.clone());
@@ -5254,15 +5255,48 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         })
     }
 
-    /// The reply of this pass, when it is a Writing Assistant draft that was
-    /// written whole: the last step on the track is one of the voice rows, which
-    /// close every drafting path, handed on unchanged or not.
-    fn written_draft(&self) -> Option<&str> {
+    /// Whether the reply of this pass is a Writing Assistant draft, cut off or
+    /// not: the last step on the track is one of the voice rows, which close
+    /// every drafting path, handed on unchanged or not.
+    fn drafted(&self) -> Option<&crate::conductor::types::TaskStep> {
         if self.focus_id != "writing-assistant" || self.crisis_floor_triggered {
             return None;
         }
         let step = self.task_track.as_ref()?.steps().last()?;
-        (step.action_id.ends_with("_voice") && !step.truncated).then_some(step.content.as_str())
+        step.action_id.ends_with("_voice").then_some(step)
+    }
+
+    /// items.id=1105: the check-this line stands under every draft. Best effort:
+    /// the draft stands either way.
+    async fn mark_the_draft(&self) {
+        let (Some(_), Some(key_hex), Some(run_id)) = (
+            self.drafted(),
+            self.key_hex.as_deref(),
+            self.focus_run_id.as_deref(),
+        ) else {
+            return;
+        };
+        let marked = async {
+            let mut conn = crate::persistence::message_store::open_messages_db(
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+            )
+            .await?;
+            crate::persistence::message_store::mark_reply_as_draft(&mut conn, run_id).await
+        }
+        .await;
+        if let Err(e) = marked {
+            log::warn!("lifecycle: the reply was not marked as a draft: {e}");
+        }
+    }
+
+    /// The reply of this pass, when it is a Writing Assistant draft that was
+    /// written whole: the last step on the track is one of the voice rows, which
+    /// close every drafting path, handed on unchanged or not.
+    fn written_draft(&self) -> Option<&str> {
+        let step = self.drafted()?;
+        (!step.truncated).then_some(step.content.as_str())
     }
 
     /// items.id=908: compare the saved draft with what the user wrote and say in

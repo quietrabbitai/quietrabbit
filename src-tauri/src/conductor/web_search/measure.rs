@@ -230,6 +230,7 @@ async fn a_long_paste_in_the_window_on_the_bundled_sidecar() {
         outbound_content: None,
         kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
         check_json: None,
+        is_draft: false,
     };
     let line = "Opening hours 9 to 5, closed on public holidays, tickets sold at the door. ";
     for paste_chars in [8_000_usize, 16_000, 24_000, 32_000, 48_000] {

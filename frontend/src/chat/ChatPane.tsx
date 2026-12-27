@@ -40,6 +40,7 @@ import { useFinalFailures } from './useFinalFailure'
 import { FinalFailureNotice } from './FinalFailureNotice'
 import { findLastCopyableReply } from './copyLastResponse'
 import { DraftCheck } from './DraftCheck'
+import { DraftNote } from './DraftNote'
 import { awaitsTypedAnswer, checkRecord, versionNote } from './draftCheckRules'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
@@ -1567,6 +1568,9 @@ export function ChatPane({
                                 ? t('navShell.chat.replyDidNotFinish')
                                 : m.content}
                     </span>
+                  )}
+                  {m.is_draft && !m.is_error && m.content !== '' && m.id !== liveMessageId && (
+                    <DraftNote />
                   )}
                   {isIncompleteReply(m) && m.id !== liveMessageId && (
                     <span className="chat-pane__incomplete-note">

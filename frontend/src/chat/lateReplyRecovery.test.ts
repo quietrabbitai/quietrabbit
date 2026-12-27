@@ -29,6 +29,7 @@ function msg(overrides: Partial<MessageInfo>): MessageInfo {
     model_id: null,
     kind: 'text',
     check_json: null,
+    is_draft: false,
     ...overrides,
   }
 }
