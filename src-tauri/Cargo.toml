@@ -517,3 +517,18 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.zip]
 opt-level = 3
+
+# items.id=650: the release profile. Measured (handoff 25 task 171, Linux x86_64,
+# the quietrabbit binary built from scratch with release settings): thin LTO and one
+# codegen unit take the stripped binary from 55 to 44 MB and the build from 10 to 17
+# minutes, with the same peak memory (about 4.5 GB) and the same start time. strip
+# removes the symbol table, so a crash report or a panic backtrace from the shipped
+# binary shows addresses, not function names, until the release job keeps the
+# unstripped binary (or its split debug symbols) beside each release.
+# panic stays "unwind" ON PURPOSE: the parser child, the writer gate, the registry
+# and the providers catch panics with catch_unwind, which panic = "abort" would turn
+# into a process abort. tests/build_gate.rs pins all of this.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

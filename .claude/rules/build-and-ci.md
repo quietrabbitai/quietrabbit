@@ -108,6 +108,16 @@ drop an older pending push run even without cancel-in-progress (items.id=1014).
 
 CI (.github/workflows/tauri-ci.yml) splits the gate over parallel jobs: `lint` (fmt, deny, the Linux package table), `clippy`, `check` (the tests), `frontend` (items.id=787) and `package-scripts` (the .deb's scripts and AppArmor profile; linux-packaging rule file).
 
+COVERAGE (items.id=672): .github/workflows/coverage.yml runs cargo llvm-cov (pinned) over plain `cargo test`
+on Mondays 06:17 UTC and by hand (`gh workflow run coverage.yml --ref main`). It gates nothing; results are in
+the run's step summary and in the `coverage-report` artifact (HTML report, coverage.json, summary.txt, the top 25
+list; 14 days; public source only, upload nothing else). A failed test stops the script before the reports, so
+such a run has no artifact. It must never run on a pull request or push, name a secret or get a write permission:
+`ci-coverage.sh self-test` and `check`, in the required `package-scripts` job, hold that. It mirrors the `check`
+job's apt list, SQLCipher and CEF steps and only restores their caches, so change them together; its
+CI_RUST_TOOLCHAIN is in ci-toolchain-drift.sh. Branches behind the Privacy Filter library or a display show as
+uncovered by construction (items.id=451).
+
 The bundled Ollama is staged by `python3 scripts/ollama/stage_ollama.py` (see the ollama rule file; items.id=984). The test jobs never run it (debug builds and tests work without it and only warn); the Linux release job does.
 
 Release builds (`cargo build --release`, `cargo tauri build`, any profile inheriting release) fail in build.rs unless PRIVACY_FILTER_LIB_DIR is set; QR_ALLOW_RELEASE_WITHOUT_PRIVACY_FILTER=1 is the explicit local opt-out and is never for a shipped artifact (items.id=618). They also fail unless the pinned Ollama is staged, with no opt-out (items.id=984), so the local `cargo test --release` runs below need it staged too. `cargo test --release` is not a supported gate: tests rely on debug-only fallbacks (the source-tree Focus path and the legacy privacy path). Release-only behaviour is covered by tests named release_*, run by name with `cargo test --release --lib -- release_` (a substring filter, so it also runs other tests that have release_ in their name; they pass in release).
@@ -198,6 +208,15 @@ A Linux release build also fails unless it links SQLCipher and OpenSSL staticall
 A Linux release that links the Privacy Filter also fails unless the ggml libraries were built with only `$ORIGIN` search paths (binutils `readelf` needed; the privacy-filter-build rule file, items.id=998).
 
 A Linux release build also stages a stripped CEF and fails if it cannot (binutils `strip` needed; no opt-out), so the local `cargo test --release` runs above pay for it once. Debug builds and the test jobs ship no CEF. Staging, package layout, AppImage build settings and the package check: the cef-packaging rule file (items.id=996).
+
+RELEASE PROFILE (items.id=650, Cargo.toml `[profile.release]`): thin LTO, codegen-units 1, strip = "symbols".
+panic stays "unwind", in every profile: the parser child (doc_parse.rs), the writer gate, the registry and
+web_search/open.rs rely on catch_unwind, which "abort" would turn into a dead process. tests/build_gate.rs
+pins both. The stripped binary keeps .dynsym (the release checks read that) and has no .symtab, so a backtrace
+or a crash report from it shows addresses only; where each release's unstripped binary is kept is not
+decided. The release job's `cargo test --release` steps use this profile too. tauri-cli 2.11.2 patches the
+bundle type into a stripped binary (tried with a local .deb). check_macos_linkage.py reads `nm`: before a
+macOS release exists, check what stripping leaves it to see (items.id=700).
 
 The Rust toolchain is pinned (rust-toolchain.toml at repo root, version
 matched in the CI workflow's Install Rust step) rather than left on

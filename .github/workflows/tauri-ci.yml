@@ -136,6 +136,14 @@ jobs:
         timeout-minutes: 2
         run: .github/scripts/ci-toolchain-drift.sh self-test
 
+      # items.id=672: the weekly coverage workflow stays schedule and dispatch
+      # only, read-only, secret-free and pinned.
+      - name: Self-test of the coverage workflow check
+        timeout-minutes: 2
+        run: |
+          .github/scripts/ci-coverage.sh self-test
+          .github/scripts/ci-coverage.sh check
+
       # items.id=645: the release build checks OpenSSL's PGP signature. This job
       # builds no OpenSSL, so the check is proven here with keys made for it.
       - name: Self-test of the OpenSSL signature check

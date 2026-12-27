@@ -306,3 +306,12 @@ the registry, mark the row applied. Which key group.db is under is found by open
   source), marked sensitive. Windows, macOS, IBus and screen readers are not verified. Passwords typed in
   Cloud Chat panes are covered on their own, by the kind of the focused box in the page (items.id=1076,
   cloud-chat-pane-input.md "Which field has the keyboard").
+
+## Known answers for the stored formats (items.id=1005)
+- src-tauri/tests/crypto_known_answers.rs pins the sharing keypair, the v1 and v2 envelopes, the recovery
+  keypair, its MAC and seal, group signing, and one stock-age Moving Day file (tests/fixtures/crypto_kat/).
+  Every value came from another implementation. NEVER regenerate one from this code: a red test means a stored
+  or exchanged value would change, and users would be locked out of it. Run it before any bump of age,
+  x25519-dalek, curve25519-dalek, ed25519-dalek, hkdf, sha2 or chacha20poly1305.
+- Not pinned there: the items.id=1038 formats (identity code, sharing-key binding, persona share grant and
+  update file) and the group signed formats (envelope_signing, group_sync/signed_files).
