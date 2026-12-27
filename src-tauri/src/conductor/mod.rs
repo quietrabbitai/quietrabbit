@@ -33,6 +33,7 @@ pub mod fact_check;
 pub mod fact_check_answer;
 pub mod fact_check_apply;
 pub mod fact_check_chat;
+pub mod facts;
 pub mod failure;
 pub mod focus_dev;
 pub mod focus_display;
@@ -86,8 +87,6 @@ pub mod step_treatment;
 pub mod store_op;
 #[cfg(test)]
 mod store_op_tests;
-#[cfg(test)]
-mod store_seed_tests;
 pub mod store_writer;
 pub mod taint;
 #[cfg(test)]

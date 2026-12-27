@@ -510,8 +510,37 @@ impl OllamaClient {
         request: &GenerateRequest,
     ) -> Result<GenerateResponse, ConductorError> {
         let mut reply = StreamedReply::default();
-        let latency_ms = self.generate_into(request, &mut reply, None).await?;
+        let latency_ms = self.generate_into(request, &mut reply, None, None).await?;
         Ok(reply.into_response(&request.model_id, latency_ms))
+    }
+
+    /// [`Self::generate`], with Ollama asked to answer in the JSON shape `schema`
+    /// (its `format` field), for a caller that reads the reply in code
+    /// (items.id=263). `cancel` ends the call and closes the connection. A reply
+    /// cut at the output budget comes back with `CompletionStatus::Truncated`:
+    /// the caller must not read it as a whole answer.
+    pub async fn generate_structured(
+        &self,
+        request: &GenerateRequest,
+        schema: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<GenerateResponse, ConductorError> {
+        let mut reply = StreamedReply::default();
+        let ended = {
+            let call = self.generate_into(request, &mut reply, None, Some(schema));
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                ended = call => Some(ended),
+            }
+        };
+        match ended {
+            Some(Ok(latency_ms)) => Ok(reply.into_response(&request.model_id, latency_ms)),
+            Some(Err(e)) => Err(e),
+            None => Err(ConductorError::OllamaTimeout {
+                plain_language: "This was stopped.".to_owned(),
+            }),
+        }
     }
 
     /// [`Self::generate`], with each piece of the reply passed to `sink` as it
@@ -527,7 +556,7 @@ impl OllamaClient {
         let mut reply = StreamedReply::default();
         let mut shown = Coalescer::new(sink);
         let ended = {
-            let call = self.generate_into(request, &mut reply, Some(&mut shown));
+            let call = self.generate_into(request, &mut reply, Some(&mut shown), None);
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
@@ -561,6 +590,7 @@ impl OllamaClient {
         request: &GenerateRequest,
         reply: &mut StreamedReply,
         shown: Option<&mut Coalescer<'_>>,
+        format: Option<&Value>,
     ) -> Result<f64, ConductorError> {
         if is_cloud_model_tag(&request.model_id) {
             return Err(cloud_model_refusal(&request.model_id));
@@ -598,6 +628,10 @@ impl OllamaClient {
             if !images.is_empty() {
                 payload["images"] = serde_json::json!(images);
             }
+        }
+        // items.id=263: a fixed answer shape, for generate_structured only.
+        if let Some(schema) = format {
+            payload["format"] = schema.clone();
         }
 
         let url = format!("{base}/api/generate");
@@ -3810,6 +3844,57 @@ mod tests {
         ] {
             assert!(!text.contains("SECRET-PLAN"), "{text}");
         }
+    }
+
+    // -- items.id=263: an answer in a fixed shape ----------------------------
+
+    /// generate_structured sends the shape as Ollama's `format` field beside the
+    /// prompt (thinking still off); plain generate sends no `format`. A reply cut
+    /// at the output budget says so, and a cancelled call ends with nothing.
+    #[tokio::test]
+    async fn generate_structured_sends_the_shape_and_says_when_cut() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let cut = ndjson(vec![
+            piece("{\"facts\": ["),
+            line(
+                serde_json::json!({"model": "local-model", "response": "", "done": true,
+                                    "done_reason": "length"}),
+            ),
+        ]);
+        let server = LoopbackServer::start(vec![a_reply(), a_reply(), cut]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let client = OllamaClient::new();
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"facts": {"type": "array"}}});
+
+        let shaped = client
+            .generate_structured(&generate_request(), &schema, &CancellationToken::new())
+            .await;
+        let plain = client.generate(&generate_request()).await;
+        let cut = client
+            .generate_structured(&generate_request(), &schema, &CancellationToken::new())
+            .await;
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let cancelled = client
+            .generate_structured(&generate_request(), &schema, &stopped)
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(shaped.expect("a shaped reply").content, "ok");
+        assert_eq!(plain.expect("a plain reply").content, "ok");
+        assert_eq!(
+            cut.expect("a cut reply is still a reply").completion_status,
+            crate::providers::types::CompletionStatus::Truncated
+        );
+        assert!(cancelled.is_err(), "a cancelled call has no answer");
+        let sent = server.captured();
+        assert_eq!(sent.len(), 3, "the cancelled call sent nothing");
+        assert_eq!(sent[0].json()["format"], schema);
+        assert_eq!(sent[0].json()["think"], serde_json::json!(false));
+        assert!(sent[1].json().get("format").is_none(), "{}", sent[1].json());
+        assert_eq!(sent[2].json()["format"], schema);
     }
 
     /// Every inference payload in this file's code turns thinking off: each

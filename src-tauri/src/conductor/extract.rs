@@ -1,9 +1,14 @@
 // src-tauri/src/conductor/extract.rs
 //
-// Extract-and-confirm: post-execute extraction pass for the Focus Builder flow.
+// Extract-and-confirm: the store of extraction candidates and their confirm path.
+//
+// items.id=263 (decisions.id=1014 addendum 2026-12-26 (g)): the run-end extraction
+// pass that wrote these candidates (extract_candidates, a fixed llama3.2:3b reading
+// the model's own replies) is REMOVED, not corrected. Nothing writes a candidate
+// now; the store and submit_extract_confirm stay for a row an older build parked.
+// Facts are proposed by conductor::facts from the user's own words.
 //
 // Responsibilities:
-//   extract_candidates()      -- prompt llama3.2:3b, filter, classify, return candidates
 //   classify_sensitivity()    -- pattern-match field_name to sensitivity tier
 //   persist_candidates()      -- write Vec<ExtractCandidate> to extract_confirm_candidates
 //   load_pending_candidates() -- load pending rows for a run (resume / re-emit)
@@ -12,13 +17,6 @@
 //   mark_candidate_decided()  -- UPDATE status/confirmed_at/declined_at/updated_at
 //   set_persisted_at()        -- mark crash-recovery complete after personal.db write
 //   count_pending()           -- count pending rows for a run (resume routing)
-//
-// Extraction model: llama3.2:3b (quick_response slot, D6-363).
-//
-// Confidence thresholds (D6-362):
-//   < 0.6  -> discard before persist (under-identification is the non-negotiable failure mode)
-//   0.6-0.8 -> warn flag on candidate (surfaced to user with lower confidence indicator)
-//   > 0.8  -> normal
 //
 // classify_sensitivity() starter ruleset (Release 1 -- expand post-testing):
 //   medical:   field_name contains any of: health, medical, diagnosis, condition,
@@ -38,11 +36,7 @@
 //   save_personal_field() is idempotent: uniqueness key is field_name within
 //   (user_id, persona_id). Replay of the same field_name -> UPDATE, not INSERT.
 //   No duplicate rows or audit events are produced.
-//
-// Parse failure / model error -> returns Ok(vec![]) -> caller proceeds to output().
-// Never fatal. Under-identification is acceptable; over-identification is not.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use sqlx::ConnectOptions;
@@ -50,27 +44,19 @@ use sqlx::Row;
 use sqlx::SqliteConnection;
 
 use crate::persistence::personal_store::{save_personal_field, PersonalStoreError};
-use crate::providers::ollama_client::OllamaClient;
-use crate::providers::types::{GenerateOptions, GenerateRequest};
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
-/// Extraction model -- quick_response slot (D6-363).
-const EXTRACT_MODEL: &str = "llama3.2:3b";
-
-/// Confidence below this threshold -> discard before persist.
-const CONFIDENCE_SUPPRESS: f64 = 0.6;
 
 /// Confidence at or above this threshold -> normal (no warn flag).
 const CONFIDENCE_WARN_CEILING: f64 = 0.8;
 
 /// Provenance values for extract_confirm_candidates.source (decisions.id=623).
 /// CHECK-constrained in schema to exactly these three (outputs_002.sql).
-/// Historian's batch pass over Conductor-flagged turns at FocusRun-completion --
-/// the only one of the three with a live caller today (this module's own
-/// post-execute extraction pass, called from lifecycle.rs execute_full_inner()).
+/// Historian's batch pass over Conductor-flagged turns at FocusRun-completion. Its
+/// one caller, the run-end pass, is removed (items.id=263); rows an older build
+/// wrote keep it.
 pub const SOURCE_CONDUCTOR_BATCH: &str = "conductor_batch";
 /// Document ingestion's Pathway A flow (decisions.id=487/488). No live caller
 /// yet -- ingest.rs's extraction intent is explicitly unbuilt (items.id=383).
@@ -83,34 +69,7 @@ pub const SOURCE_QUICK_CLOSE: &str = "quick_close";
 // Types
 // ---------------------------------------------------------------------------
 
-/// items.id=888 (F8): whether the screen that confirms extraction candidates exists.
-/// It does not (items.id=38 builds it): nothing in the frontend listens for
-/// extract_confirm_request or calls submit_extract_confirm, so a run whose extraction
-/// pass found a candidate parked at awaiting_extract_confirm for good, holding its
-/// chat window and the extracted values. While this is false,
-/// FocusRun::execute_and_finish skips the WHOLE pass (no read of existing field names,
-/// no model call, no candidate, no park) and completes the run. items.id=38 flips it;
-/// a test pins it false until then.
-pub const EXTRACT_CONFIRM_SCREEN_BUILT: bool = false;
-
-/// items.id=914 (decisions.id=940 ruling 4, decisions.id=944 point 2): whether the
-/// generic extraction pass may run for a Focus. It runs only when the confirm screen
-/// exists AND the Focus is per_field: a focus_level Focus collects through its own
-/// close-ticket pass and skips this one. PURE and posture-only: it never reads the
-/// consent row (consent gates SAVING, not this pass), and a missing definition
-/// (`None`) counts as focus_level, the same safe direction as
-/// FocusRun::current_collection. While EXTRACT_CONFIRM_SCREEN_BUILT is false this is
-/// false for every Focus, so THE TRUTH-TABLE TEST (with `built = true`) is the live
-/// guard that items.id=38 inherits when it flips the constant.
-pub fn extraction_pass_applies(
-    screen_built: bool,
-    posture: Option<crate::persistence::focus_composition_store::CollectionPosture>,
-) -> bool {
-    use crate::persistence::focus_composition_store::CollectionPosture;
-    screen_built && posture == Some(CollectionPosture::PerField)
-}
-
-/// A single candidate returned by extract_candidates() -- not yet persisted.
+/// A single candidate, not yet persisted (persist_candidates).
 #[derive(Debug, Clone)]
 pub struct ExtractCandidate {
     pub field_name: String,
@@ -243,256 +202,12 @@ pub fn classify_sensitivity(field_name: &str) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// validate_field_name (module-local)
-// ---------------------------------------------------------------------------
-
-/// Validate that field_name is a safe snake_case identifier.
-/// First char must be a-z; remaining chars must be a-z, 0-9, or underscore.
-/// Regex crate not available (CLAUDE.md) -- use char-level validation.
-fn validate_field_name(field_name: &str) -> bool {
-    if field_name.is_empty() {
-        return false;
-    }
-    let mut chars = field_name.chars();
-    let first = chars.next().unwrap();
-    if !first.is_ascii_lowercase() {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
-// ---------------------------------------------------------------------------
-// extract_candidates
-// ---------------------------------------------------------------------------
-
-/// Run the extraction pass over step outputs for a focus run.
-///
-/// Steps:
-///   1. Concatenate step outputs with "STEP: <action_id>" separators.
-///   2. Build exclusion list from focus field_requirements + field_names
-///      of any existing personal.db rows (passed in as `excluded_fields`).
-///   3. Prompt llama3.2:3b for JSON array of extraction candidates.
-///   4. Parse response; apply confidence filter, bounds check, field_name
-///      validation, intra-response duplicate suppression, excluded suppression.
-///   5. Return filtered Vec<ExtractCandidate>. Empty vec on any error or
-///      when all candidates are filtered -- caller proceeds to output().
-///
-/// `excluded_fields`: focus field_requirements + existing personal.db field names.
-/// `step_outputs`:    Vec of (action_id, output_text) in execution order.
-/// `source`:          provenance tag for the resulting candidates -- one of
-///                     SOURCE_CONDUCTOR_BATCH/SOURCE_INGEST_PATHWAY_A/SOURCE_QUICK_CLOSE.
-pub async fn extract_candidates(
-    step_outputs: &[(String, String)],
-    excluded_fields: &[String],
-    client: &OllamaClient,
-    source: &str,
-) -> Vec<ExtractCandidate> {
-    if step_outputs.is_empty() {
-        return vec![];
-    }
-
-    // Step 1: concatenate with separators
-    let conversation_text = step_outputs
-        .iter()
-        .map(|(action_id, text)| format!("STEP: {action_id}\n{text}"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    // Step 2: build exclusion list for prompt
-    let excluded_list = if excluded_fields.is_empty() {
-        "none".to_owned()
-    } else {
-        excluded_fields.join(", ")
-    };
-
-    // Step 3: prompt
-    let prompt = format!(
-        r#"You are an information extraction assistant. Read the conversation below and identify stable personal facts about the user that are worth remembering for future sessions.
-
-Return ONLY a JSON array. Each element must have exactly these fields:
-  "field_name": a short snake_case identifier (e.g. "preferred_name", "home_city")
-  "value": the extracted fact as a plain string
-  "reason": one sentence explaining why this fact is useful to remember
-  "confidence": a number from 0.0 to 1.0 indicating how confident you are
-
-Rules:
-- Only extract facts that are stable over time (not one-off or context-specific).
-- Do NOT extract any of these fields (already known or excluded): {excluded_list}
-- Do NOT extract sensitive identifiers: passwords, account numbers, SSNs, PINs.
-- If there are no facts worth extracting, return an empty array: []
-- Return ONLY the JSON array. No explanation, no markdown, no preamble.
-
-Conversation:
-{conversation_text}
-"#
-    );
-
-    let request = GenerateRequest {
-        provider_id: None,
-        model_id: EXTRACT_MODEL.to_owned(),
-        prompt,
-        images: None,
-        task_type: "extraction".to_owned(),
-        stream: Some(false),
-        options: Some(GenerateOptions {
-            temperature: 0.2,
-            top_p: 0.90,
-            num_ctx: 4096,
-            num_predict: 1024,
-        }),
-    };
-
-    // Step 4: call model
-    let response_text = match client.generate(&request).await {
-        Ok(resp) => resp.content,
-        Err(e) => {
-            log::warn!("extract_candidates: model call failed (non-fatal): {e}");
-            return vec![];
-        }
-    };
-
-    // Step 5: parse and filter
-    parse_and_filter(&response_text, excluded_fields, source)
-}
-
-// ---------------------------------------------------------------------------
-// parse_and_filter (module-local)
-// ---------------------------------------------------------------------------
-
-fn parse_and_filter(
-    response_text: &str,
-    excluded_fields: &[String],
-    source: &str,
-) -> Vec<ExtractCandidate> {
-    // Strip markdown fences if model wrapped the JSON
-    let trimmed = response_text.trim();
-    let json_str = if trimmed.starts_with("```") {
-        trimmed
-            .lines()
-            .skip(1)
-            .take_while(|l| !l.starts_with("```"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        trimmed.to_owned()
-    };
-
-    let parsed: serde_json::Value = match serde_json::from_str(&json_str) {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("extract_candidates: JSON parse failed (non-fatal): {e}");
-            return vec![];
-        }
-    };
-
-    let arr = match parsed.as_array() {
-        Some(a) => a,
-        None => {
-            log::warn!("extract_candidates: model returned non-array JSON (non-fatal)");
-            return vec![];
-        }
-    };
-
-    let excluded_normalized: Vec<String> = excluded_fields
-        .iter()
-        .map(|f| f.trim().to_lowercase())
-        .collect();
-
-    // Intra-response duplicate suppression: track field_names accepted this pass.
-    let mut seen_this_response: HashSet<String> = HashSet::new();
-
-    let mut candidates = Vec::new();
-
-    for item in arr {
-        // Extract required fields
-        let field_name = match item.get("field_name").and_then(|v| v.as_str()) {
-            Some(s) if !s.is_empty() => s.to_owned(),
-            _ => {
-                log::debug!("extract_candidates: skipping item with missing/empty field_name");
-                continue;
-            }
-        };
-        let value = match item.get("value").and_then(|v| v.as_str()) {
-            Some(s) if !s.is_empty() => s.to_owned(),
-            _ => {
-                log::debug!("extract_candidates: skipping '{field_name}' -- empty value");
-                continue;
-            }
-        };
-        let confidence = match item.get("confidence").and_then(|v| v.as_f64()) {
-            Some(c) => c,
-            None => {
-                log::debug!("extract_candidates: skipping '{field_name}' -- missing confidence");
-                continue;
-            }
-        };
-        let reason = item
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_owned());
-
-        // Confidence bounds check (mirrors schema CHECK constraint)
-        if !(0.0..=1.0).contains(&confidence) {
-            log::debug!(
-                "extract_candidates: skipping '{field_name}' -- confidence {confidence} out of bounds"
-            );
-            continue;
-        }
-
-        // Confidence suppress threshold
-        if confidence < CONFIDENCE_SUPPRESS {
-            log::debug!(
-                "extract_candidates: suppressed '{field_name}' confidence={confidence:.2} < {CONFIDENCE_SUPPRESS}"
-            );
-            continue;
-        }
-
-        // field_name validation: snake_case only (a-z start, a-z0-9_ body)
-        if !validate_field_name(&field_name) {
-            log::debug!("extract_candidates: invalid field_name '{field_name}' -- skipping");
-            continue;
-        }
-
-        let field_normalized = field_name.to_lowercase();
-
-        // Intra-response duplicate suppression
-        if seen_this_response.contains(&field_normalized) {
-            log::debug!("extract_candidates: intra-response duplicate '{field_name}' -- skipping");
-            continue;
-        }
-
-        // Excluded field suppression (focus requirements + existing personal.db fields)
-        if excluded_normalized.contains(&field_normalized) {
-            log::debug!("extract_candidates: suppressed '{field_name}' -- matches excluded field");
-            continue;
-        }
-
-        seen_this_response.insert(field_normalized);
-
-        let sensitivity = classify_sensitivity(&field_name).to_owned();
-        let warn_flag = confidence < CONFIDENCE_WARN_CEILING;
-
-        candidates.push(ExtractCandidate {
-            field_name,
-            extracted_value: value,
-            sensitivity,
-            reason,
-            confidence,
-            warn_flag,
-            source: source.to_owned(),
-        });
-    }
-
-    candidates
-}
-
-// ---------------------------------------------------------------------------
 // persist_candidates
 // ---------------------------------------------------------------------------
 
 /// Write a Vec<ExtractCandidate> to extract_confirm_candidates in outputs.db.
 /// Returns the row ids of the inserted rows.
-/// Called by execute_full() after extract_candidates() returns non-empty.
+/// No production caller since the run-end pass was removed (items.id=263).
 pub async fn persist_candidates(
     user_id: &str,
     persona_id: &str,
@@ -818,31 +533,6 @@ pub async fn get_candidate_fields(
 mod tests {
     use super::*;
 
-    /// items.id=914: the truth table. With the screen built only a per_field Focus
-    /// runs the pass; focus_level and a missing definition skip; with the screen not
-    /// built (today) nothing runs. This test is the live guard when items.id=38 flips
-    /// EXTRACT_CONFIRM_SCREEN_BUILT.
-    #[test]
-    fn only_a_per_field_focus_runs_the_pass_and_only_with_the_screen_built() {
-        use crate::persistence::focus_composition_store::CollectionPosture::{
-            FocusLevel, PerField,
-        };
-        assert!(extraction_pass_applies(true, Some(PerField)));
-        assert!(!extraction_pass_applies(true, Some(FocusLevel)));
-        assert!(!extraction_pass_applies(true, None));
-        for posture in [Some(PerField), Some(FocusLevel), None] {
-            assert!(!extraction_pass_applies(false, posture));
-        }
-    }
-
-    #[test]
-    fn the_posture_decision_never_reads_the_consent_state() {
-        let src = include_str!("extract.rs");
-        let start = src.find("pub fn extraction_pass_applies(").unwrap();
-        let body = &src[start..src[start..].find("\n}\n").unwrap() + start];
-        assert!(!body.contains("consent"), "{body}");
-    }
-
     const PF_KEY: &str = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
     // items.id=930 stage 1: persist_confirmed_field against the real personal_001 CHECK.
@@ -910,116 +600,5 @@ mod tests {
         assert_eq!(classify_sensitivity("preferred_name"), "personal");
         assert_eq!(classify_sensitivity("home_city"), "personal");
         assert_eq!(classify_sensitivity("occupation"), "personal");
-    }
-
-    #[test]
-    fn test_validate_field_name_valid() {
-        assert!(validate_field_name("home_city"));
-        assert!(validate_field_name("preferred_name"));
-        assert!(validate_field_name("age"));
-        assert!(validate_field_name("zip_code_2"));
-    }
-
-    #[test]
-    fn test_validate_field_name_invalid() {
-        assert!(!validate_field_name(""));
-        assert!(!validate_field_name("Home_City")); // uppercase
-        assert!(!validate_field_name("home city")); // space
-        assert!(!validate_field_name("home-city")); // hyphen
-        assert!(!validate_field_name("1home")); // starts with digit
-        assert!(!validate_field_name("foo;bar")); // semicolon
-        assert!(!validate_field_name("../etc")); // path traversal
-    }
-
-    #[test]
-    fn test_parse_and_filter_confidence_suppression() {
-        let json = r#"[
-            {"field_name": "home_city", "value": "Austin", "reason": "useful", "confidence": 0.5},
-            {"field_name": "occupation", "value": "engineer", "reason": "useful", "confidence": 0.9}
-        ]"#;
-        let result = parse_and_filter(json, &[], "conductor_batch");
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].field_name, "occupation");
-    }
-
-    #[test]
-    fn test_parse_and_filter_confidence_out_of_bounds() {
-        let json = r#"[
-            {"field_name": "home_city", "value": "Austin", "reason": "r", "confidence": 1.7},
-            {"field_name": "occupation", "value": "engineer", "reason": "r", "confidence": -0.5}
-        ]"#;
-        let result = parse_and_filter(json, &[], "conductor_batch");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_parse_and_filter_excluded_fields() {
-        let json = r#"[
-            {"field_name": "home_city", "value": "Austin", "reason": "useful", "confidence": 0.9}
-        ]"#;
-        let excluded = vec!["home_city".to_owned()];
-        let result = parse_and_filter(json, &excluded, "conductor_batch");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_parse_and_filter_intra_response_dedup() {
-        let json = r#"[
-            {"field_name": "home_city", "value": "Austin", "reason": "r", "confidence": 0.9},
-            {"field_name": "home_city", "value": "Dallas", "reason": "r", "confidence": 0.85}
-        ]"#;
-        let result = parse_and_filter(json, &[], "conductor_batch");
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].extracted_value, "Austin");
-    }
-
-    #[test]
-    fn test_parse_and_filter_invalid_field_name() {
-        let json = r#"[
-            {"field_name": "bad field", "value": "x", "reason": "r", "confidence": 0.9},
-            {"field_name": "Home_City", "value": "x", "reason": "r", "confidence": 0.9}
-        ]"#;
-        let result = parse_and_filter(json, &[], "conductor_batch");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_parse_and_filter_empty_array() {
-        let result = parse_and_filter("[]", &[], "conductor_batch");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_parse_and_filter_bad_json() {
-        let result = parse_and_filter("not json at all", &[], "conductor_batch");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_warn_flag_in_band() {
-        let json = r#"[
-            {"field_name": "preferred_name", "value": "Alex", "reason": "r", "confidence": 0.7}
-        ]"#;
-        let result = parse_and_filter(json, &[], "conductor_batch");
-        assert_eq!(result.len(), 1);
-        assert!(result[0].warn_flag);
-    }
-
-    #[test]
-    fn test_no_warn_flag_above_ceiling() {
-        let json = r#"[
-            {"field_name": "home_city", "value": "Austin", "reason": "r", "confidence": 0.85}
-        ]"#;
-        let result = parse_and_filter(json, &[], "conductor_batch");
-        assert_eq!(result.len(), 1);
-        assert!(!result[0].warn_flag);
-    }
-
-    #[test]
-    fn test_parse_and_filter_strips_markdown_fences() {
-        let json = "```json\n[{\"field_name\":\"home_city\",\"value\":\"Austin\",\"reason\":\"r\",\"confidence\":0.9}]\n```";
-        let result = parse_and_filter(json, &[], "conductor_batch");
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].field_name, "home_city");
     }
 }
