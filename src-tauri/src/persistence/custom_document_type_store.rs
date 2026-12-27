@@ -6,7 +6,10 @@
 //! settings; its wording and model settings stay the base's (decision D3). Every
 //! row is checked with validate_document_type against its base when it is written
 //! AND when it is read: a row that does not read or does not check is an error,
-//! never silently skipped, so the caller fails closed.
+//! never silently skipped, so the caller fails closed. On read the base's fixed
+//! parts come from the base as this version ships it, and the kept fields are
+//! narrowed to what the base receives now (task 200 F1, on_base), so an app update
+//! that rewords a shipped type does not lock its custom types.
 //!
 //! The id is "c_" and twelve lower-case hex characters (the table's CHECK), so it
 //! is never a shipped id (shipped ids hold no "c_" prefix: pinned by test). Names
@@ -97,26 +100,52 @@ pub fn build(
     if let Some(f) = req.sender.iter().find(|f| !base.sender.contains(f)) {
         return Err(CustomTypeError::WidensBase(format!("sender field {f:?}")));
     }
+    let t = on_base(
+        base,
+        id,
+        clean_name(req.name)?,
+        req.settings.clone(),
+        &req.context_fields,
+        &req.sender,
+    );
+    validate_document_type(&t, &reg.scales, Some(base)).map_err(CustomTypeError::Invalid)?;
+    Ok(t)
+}
+
+/// A custom type as its base has it NOW, with the user's own parts: the name, the
+/// settings, and which of the base's context and sender fields it keeps (in the
+/// base's order, so a type made twice from the same choice is equal). Everything
+/// else (form, format_note, params, lengths, flags) is the base's (decision D3),
+/// so an app update that rewords a shipped type carries its custom types with it
+/// (task 200 F1). A kept field the base no longer receives is left out, and a
+/// field the base gains is not added: a custom type never receives more than its
+/// base does now.
+fn on_base(
+    base: &DocumentType,
+    id: &str,
+    name: String,
+    settings: Settings,
+    context_fields: &[String],
+    sender: &[SenderField],
+) -> DocumentType {
     let mut t = base.clone();
     t.id = id.to_owned();
-    t.name = clean_name(req.name)?;
+    t.name = name;
     t.based_on = Some(base.id.clone());
-    t.settings = req.settings.clone();
-    // Kept in the base's order, so a type made twice from the same choice is equal.
+    t.settings = settings;
     t.context_fields = base
         .context_fields
         .iter()
-        .filter(|f| req.context_fields.contains(f))
+        .filter(|f| context_fields.contains(f))
         .cloned()
         .collect();
     t.sender = base
         .sender
         .iter()
-        .filter(|f| req.sender.contains(f))
+        .filter(|f| sender.contains(f))
         .copied()
         .collect();
-    validate_document_type(&t, &reg.scales, Some(base)).map_err(CustomTypeError::Invalid)?;
-    Ok(t)
+    t
 }
 
 /// One stored row, read and checked against its base.
@@ -137,6 +166,9 @@ fn read_row(
     let base = reg
         .document_type(&based_on)
         .ok_or_else(|| CustomTypeError::Unreadable("its base is not a shipped type".to_owned()))?;
+    // Task 200 F1: the stored copy of the base's fixed parts is not read; they
+    // come from the base as this version ships it.
+    let t = on_base(base, &id, t.name, t.settings, &t.context_fields, &t.sender);
     validate_document_type(&t, &reg.scales, Some(base)).map_err(CustomTypeError::Unreadable)?;
     Ok(t)
 }

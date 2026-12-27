@@ -185,19 +185,21 @@ async fn names_bases_and_shipped_ids_are_checked() {
     ));
 }
 
+/// A stored row that does not read, or whose id or base disagrees with its
+/// column, fails closed. (A row that names a field its base does not receive is
+/// read without it: a_custom_type_never_receives_more_than_its_base_does_now.)
 #[tokio::test]
-async fn a_stored_row_that_widens_its_base_fails_closed_on_read() {
+async fn a_stored_row_that_does_not_read_fails_closed() {
     let _root = DataRoot::new().await;
     let reg = registry().unwrap();
     let t = create_custom_type(USER, PERSONA, KEY, reg, &plain_cover_letter("Tampered"))
         .await
         .unwrap();
-    let mut wider = t.clone();
-    wider.context_fields.push("employer".to_owned());
-    wider.context_fields.push("salary".to_owned());
+    let mut moved = t.clone();
+    moved.based_on = Some("personal_note".to_owned());
     let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
     sqlx::query("UPDATE custom_document_types SET definition_json = ? WHERE id = ?")
-        .bind(serde_json::to_string(&wider).unwrap())
+        .bind(serde_json::to_string(&moved).unwrap())
         .bind(&t.id)
         .execute(&mut conn)
         .await
@@ -283,4 +285,85 @@ fn only_this_store_names_the_table() {
         }
     }
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// The registry as a later app version might ship it: `edit` changes the shipped
+/// cover letter.
+fn updated_registry(edit: impl Fn(&mut DocumentType)) -> Registry {
+    let mut reg = registry().unwrap().clone();
+    let base = reg
+        .types
+        .iter_mut()
+        .find(|t| t.id == "cover_letter")
+        .unwrap();
+    edit(base);
+    reg
+}
+
+/// Task 200 F1: an app update that rewords a shipped type, or changes its model
+/// settings, does not make the custom types made from it unreadable. They read
+/// the base's fixed parts as the base now has them, and keep the user's own.
+#[tokio::test]
+async fn a_custom_type_follows_its_base_through_an_app_update() {
+    let _root = DataRoot::new().await;
+    let reg = registry().unwrap();
+    let t = create_custom_type(USER, PERSONA, KEY, reg, &plain_cover_letter("Short"))
+        .await
+        .unwrap();
+    let later = updated_registry(|b| {
+        b.format_note = "One page, three short paragraphs.".to_owned();
+        b.params.draft.temperature = 0.3;
+    });
+    let listed = list_custom_types(USER, PERSONA, KEY, &later).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let read = &listed[0];
+    assert_eq!(read.format_note, "One page, three short paragraphs.");
+    assert_eq!(read.params.draft.temperature, 0.3);
+    assert_eq!(read.name, "Short");
+    assert_eq!(read.settings, t.settings);
+    assert_eq!(read.context_fields, t.context_fields);
+    assert_eq!(read.sender, t.sender);
+    assert_eq!(
+        get_custom_type(USER, PERSONA, KEY, &later, &t.id)
+            .await
+            .unwrap(),
+        *read
+    );
+}
+
+/// Task 200 F1: a field the base no longer receives is left out of the custom
+/// type too (a custom type never receives more than its base does now), and a
+/// field the base gains is not added to it.
+#[tokio::test]
+async fn a_custom_type_never_receives_more_than_its_base_does_now() {
+    let _root = DataRoot::new().await;
+    let reg = registry().unwrap();
+    let t = create_custom_type(USER, PERSONA, KEY, reg, &plain_cover_letter("Narrow"))
+        .await
+        .unwrap();
+    assert_eq!(t.context_fields, vec!["job_title".to_owned()]);
+    let later = updated_registry(|b| {
+        b.context_fields.retain(|f| f != "job_title");
+        b.context_fields.push("new_field".to_owned());
+        b.sender.retain(|f| *f != SenderField::Date);
+    });
+    let read = get_custom_type(USER, PERSONA, KEY, &later, &t.id)
+        .await
+        .unwrap();
+    assert!(read.context_fields.is_empty(), "{:?}", read.context_fields);
+    assert_eq!(read.sender, vec![SenderField::Name]);
+    // A row written by hand with a field its base never had reads without it.
+    let mut wider = t.clone();
+    wider.context_fields.push("salary".to_owned());
+    let mut conn = open_personal_db(USER, PERSONA, KEY).await.unwrap();
+    sqlx::query("UPDATE custom_document_types SET definition_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&wider).unwrap())
+        .bind(&t.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let read = get_custom_type(USER, PERSONA, KEY, reg, &t.id)
+        .await
+        .unwrap();
+    assert_eq!(read.context_fields, vec!["job_title".to_owned()]);
 }
