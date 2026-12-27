@@ -2361,7 +2361,8 @@ mod tests {
                     .next()
             })
             .unwrap();
-        assert!(command.contains("held_fact_spans("));
+        let command: String = command.split_whitespace().collect();
+        assert!(command.contains("saved.extend(held_fact_spans("));
         assert!(command.contains("&saved,"));
     }
 

@@ -4690,6 +4690,71 @@ mod tests {
         }
     }
 
+    // items.id=1087: as for a high-risk detail, a keep-private saved for the same
+    // text under the filter's "secret" keeps a held span private.
+    #[tokio::test]
+    async fn an_earlier_keep_private_under_the_filters_label_keeps_a_held_span() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        let run = format!(
+            "{}held",
+            crate::persistence::output_store::COPY_REVIEW_RUN_ID_PREFIX
+        );
+        let text = "quiet harbour lane";
+        let canonical = fact_identity::canonicalize_fact("secret", text).expect("canonical");
+        let json = serde_json::json!([{
+            "span_id": "s",
+            "decision": "keep_private",
+            "suggestion_text": null,
+            "user_modified_text": null,
+            "category": "secret",
+            "fact_key": fact_identity::fact_hash("secret", &canonical),
+            "remember": "all",
+        }])
+        .to_string();
+        crate::persistence::output_store::write_chat_copy_consent_decisions(
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            &run,
+            &json,
+            None,
+        )
+        .await
+        .expect("answer");
+        let held = SourceSpan {
+            entity: PfEntityDecoded {
+                start_byte: 0,
+                end_byte: text.len(),
+                score: 1.0,
+                label: HELD_FACT_CATEGORY.to_owned(),
+                span_text: text.to_owned(),
+            },
+            suggestion: None,
+            allowed: AllowedAnswers::ALL,
+            fact_key: None,
+            members: Vec::new(),
+        };
+        let outcome = partition_with_rule(
+            &TestLogger::new(),
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            "chat-copy",
+            &run,
+            1,
+            vec![held.entity.clone()],
+            false,
+            KeptPrivate::RemovesSpans,
+            std::slice::from_ref(&held),
+            None,
+        )
+        .await
+        .expect("partition");
+        assert!(outcome.needs_review.is_empty());
+        assert_eq!(settled_as(&outcome), Some("keep_private"));
+    }
+
     #[test]
     fn a_pattern_kind_names_a_span_before_a_held_fact() {
         let text = "4111 1111 1111 1111";
