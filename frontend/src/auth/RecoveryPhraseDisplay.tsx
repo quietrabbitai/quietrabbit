@@ -23,6 +23,7 @@ import { useState, type FormEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { WordAnswer } from '../bindings'
 import { answersComplete, buildAnswers, wordsToShow } from './recoveryWords'
+import { RecoveryWordsField } from './RecoveryWordsField'
 
 export interface RecoveryPhraseDisplayProps {
   /** The phrase, once. The parent should drop its copy on `onWordsHidden`;
@@ -125,15 +126,11 @@ export function RecoveryPhraseDisplay({
           <label htmlFor={`recovery-phrase-word-${position}`}>
             {t('auth.recoveryPhrase.wordLabel', { position })}
           </label>
-          <input
+          <RecoveryWordsField
             id={`recovery-phrase-word-${position}`}
-            type="text"
             value={entered[position] ?? ''}
-            onChange={(event) => setEntered((prev) => ({ ...prev, [position]: event.target.value }))}
-            autoComplete="off"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
+            onValueChange={(value) => setEntered((prev) => ({ ...prev, [position]: value }))}
+            single
             disabled={busy}
           />
         </div>

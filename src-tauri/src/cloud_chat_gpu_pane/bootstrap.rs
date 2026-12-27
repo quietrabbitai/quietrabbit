@@ -30,6 +30,7 @@
 use cef::{self, args::Args, *};
 
 use super::command_line;
+use super::page_field;
 use super::sandbox;
 
 /// Runs CEF's own subprocess entry point if this invocation of the QR
@@ -425,16 +426,23 @@ pub fn initialize_cef_with_pump_setting(
 #[derive(Clone)]
 pub struct CloudChatGpuPaneApp {
     pending_work: Option<std::sync::Arc<std::sync::Mutex<Option<i64>>>>,
+    /// items.id=1076: one memory for the process; CEF asks for the handler
+    /// more than once.
+    page_field: page_field::PageField,
 }
 
 impl CloudChatGpuPaneApp {
     fn new() -> Self {
-        Self { pending_work: None }
+        Self {
+            pending_work: None,
+            page_field: Default::default(),
+        }
     }
 
     fn new_with_pump(pending_work: std::sync::Arc<std::sync::Mutex<Option<i64>>>) -> Self {
         Self {
             pending_work: Some(pending_work),
+            page_field: Default::default(),
         }
     }
 }
@@ -459,6 +467,12 @@ wrap_app! {
             self.app.pending_work.clone().map(|pending_work| {
                 BrowserProcessHandlerBuilder::build(CloudChatGpuPaneBrowserProcessHandler::new(pending_work))
             })
+        }
+
+        // items.id=1076: used where this executable is itself the page process
+        // (not Linux, whose page processes are qr-cef-helper).
+        fn render_process_handler(&self) -> Option<cef::RenderProcessHandler> {
+            Some(page_field::handler(&self.app.page_field))
         }
     }
 }

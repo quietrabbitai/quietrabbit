@@ -20,6 +20,7 @@ import { useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { commands, type KeyRotationError } from '../bindings'
 import { PasswordField } from './PasswordField'
+import { RecoveryWordsField } from './RecoveryWordsField'
 import { joinWords, looksLikePhrase, splitWords, PHRASE_WORD_COUNT } from './recoveryWords'
 import { RotationErrorText } from './RotationErrorText'
 import { beginRotationTask } from './rotationTask'
@@ -142,15 +143,10 @@ export function InterruptedChangeScreen({
           ) : (
             <div className="interrupted-change__field">
               <label htmlFor="interrupted-phrase">{t('auth.interrupted.phraseLabel')}</label>
-              <textarea
+              <RecoveryWordsField
                 id="interrupted-phrase"
                 value={phrase}
-                onChange={(event) => setPhrase(event.target.value)}
-                rows={4}
-                autoComplete="off"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
+                onValueChange={setPhrase}
                 disabled={submitting}
                 required
               />

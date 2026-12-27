@@ -39,3 +39,23 @@ paths:
   `bootstrap::out_string()` to every CEF out-parameter. Each preference is read back, and anything
   short of the value asked for is logged as an error. tests/cef_profile_preferences.rs checks both
   on real CEF. The BrowsingTopics feature switch is separate.
+
+## What the page process may read (items.id=1076, Jason 2026-12-26)
+page_field.rs is the only app code inside a provider page's process (qr-cef-helper; bootstrap.rs
+registers it where the app is its own page process). RULE:
+- It reads of the FOCUSED NODE only: whether it is an element, its form control type, its editable
+  flag, and the attributes `autocomplete`, `id`, `name`. Never a value, text, markup, address, title,
+  selection, bounds, another node or the document. It runs no script, changes nothing in the page and
+  adds no listener.
+- What leaves the page process is a message NAME (ordinary, sensitive, or left: this frame has no
+  focused node, needed to drop a late answer), with no arguments. `id`, `name` and `autocomplete`
+  never leave it and are never logged. The password boxes it remembers are held in memory and go with
+  the page's script context.
+- The app (field_kind.rs) trusts the word only to choose which hidden box is typed into. A page that
+  has taken its process over can get wrong typing help in its own pane, and nothing else: no argument
+  is read, a surface is fixed to its browser, only changes reach the frontend, at most 20 a second.
+- Unknown is sensitive. A new main-frame page and an ended page process reset to it.
+- ADDING A CALL to page_field.rs is a privacy decision: tests/pane_field_scan.rs lists every one.
+  Never use the accessibility tree, DevTools or injected script to learn about a box: each hands over
+  or exposes the page.
+

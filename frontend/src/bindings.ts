@@ -859,6 +859,16 @@ export const commands = {
 	 *  unavailable.
 	 */
 	listUnloadedPanes: () => typedError<string[], string>(__TAURI_INVOKE("list_unloaded_panes")),
+	/**
+	 *  items.id=1076: the kind now, for a view that mounts after the last
+	 *  `cloud-chat-field-kind` event.
+	 */
+	paneFieldKind: (providerId: string, popup: boolean) => typedError<PaneFieldKindPayload, string>(__TAURI_INVOKE("pane_field_kind", { providerId, popup })),
+	/**
+	 *  items.id=1076: how a sensitive box is typed on this computer. `Off` when it
+	 *  cannot be told.
+	 */
+	panePasswordRoute: () => typedError<PasswordRoute, string>(__TAURI_INVOKE("pane_password_route")),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
 	/**  The buttons of one check message, all answered in one go. */
@@ -2204,6 +2214,13 @@ export type FactsTree = {
 	fact_count: number,
 };
 
+/**
+ *  items.id=1076: what kind of box has the focus in a pane's or popup's page.
+ *  `Sensitive` is a password or sign-in code box, and also whenever it is not
+ *  known.
+ */
+export type FieldKind = "ordinary" | "sensitive";
+
 export type Fit = "comfortable" | "tight" | "slow";
 
 /**
@@ -2980,6 +2997,17 @@ export type PaneEventModifiers = {
 };
 
 /**
+ *  items.id=1076: `cloud-chat-field-kind` event payload. Of two for one pane
+ *  or popup, the higher `seq` is the newer.
+ */
+export type PaneFieldKindPayload = {
+	provider_id: string,
+	popup: boolean,
+	kind: FieldKind,
+	seq: number,
+};
+
+/**
  *  Mirrors `cef::MouseButtonType`'s 3-button model -- not reused directly
  *  since that type isn't `specta::Type`. The frontend maps a DOM
  *  `PointerEvent.button` (0/1/2) to this before sending; button values with
@@ -3032,6 +3060,13 @@ export type PaneRectFraction = {
  *  formats, never pre-formatted text.
  */
 export type ParamValue = boolean | number | string;
+
+/**
+ *  items.id=1076: where a sensitive box is typed: into a hidden password box,
+ *  or, where the input path cannot be told it is one (XIM), into no box at all,
+ *  so that no input method gets the keys.
+ */
+export type PasswordRoute = "field" | "off";
 
 /**
  *  IPC-safe projection of an entity_facts row pending cross-Persona
