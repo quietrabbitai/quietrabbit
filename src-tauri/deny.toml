@@ -296,6 +296,19 @@ ignore = [
     # the toolchain leaves stable or anything starts using ed25519-dalek or
     # Ristretto.
     { id = "RUSTSEC-2026-0620", reason = "vulnerability: curve25519-dalek AVX-512 backend scalar-multiplication bug. This ignore is for the 4.1.3 copy only, reached only via age 0.12.1 -> x25519-dalek 2.0.1; the direct copy is on the patched 5.1.0. Not reachable: in 4.x the backend needs a nightly compiler and QR builds on stable (the release job sets only --remap-path-prefix flags through scripts/release/path_remap.py, which refuses to run if RUSTFLAGS is already set; none is a cfg or target-feature flag), and the copy is used only through x25519-dalek (x-only key agreement, plus fixed-base-point public keys). No cargo-update path. Drop when an age release is on curve25519-dalek >= 5.1.0, or at once if the advisory widens beyond the AVX-512 backend (items.id=1004)." },
+
+    # --- zbus 5.19.0 via tauri-plugin-single-instance 2.4.5 ---
+    # RUSTSEC-2026-0724 (2026-12-26): zbus stops reading from the bus after a
+    # message with an unknown header field, so another program of the same login
+    # session can cut the app's connection off. Patched in zbus >= 6.9.0. No
+    # release of the plugin allows it: 2.5.5 and 3.0.0-alpha.3 still ask for
+    # zbus ^5.9 (crates.io index, read 2026-12-27).
+    # Reached only through that plugin, on Linux, in release builds (main.rs).
+    # The connection holds the one-window bus name and nothing else; no user data
+    # crosses it. Expected effect, read in the plugin's source and not tested: a
+    # second launch gets no answer and does not bring the window forward.
+    # REMOVE when a plugin release allows zbus >= 6.9.0 (items.id=1005).
+    { id = "RUSTSEC-2026-0724", reason = "denial of service: zbus 5.19.0, reached only via tauri-plugin-single-instance 2.4.5 (Linux release builds, one-window guard). Local, same login session; no user data on that connection. No plugin release allows the patched zbus >= 6.9.0 (checked 2026-12-27). Remove once one does (items.id=1005)." },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
