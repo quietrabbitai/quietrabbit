@@ -21,6 +21,7 @@
 // RULES ENFORCED HERE, not only on the screen:
 //   - The terms are the ones the screen showed (attributes_hash must equal the
 //     new document's hash now), else attributes_changed and nothing is written.
+//     This holds for keep too, so a stale keep cannot hide a newer version.
 //   - Update and accept carry an agreement over: with no live consent at the
 //     provider they are refused (the first agreement is the consent screen's).
 //   - Worse privacy needs its own tick (privacy_ticked), else
@@ -277,6 +278,11 @@ pub(crate) async fn respond_impl(
             return Err("no_such_update".to_owned());
         };
 
+        // A keep quotes the hash too: a keep on terms the screen did not show
+        // would hide that newer version for good.
+        if req.attributes_hash.as_deref() != Some(hash.as_str()) {
+            return Err("attributes_changed".to_owned());
+        }
         if req.answer == "keep" {
             if update.blocked {
                 return Err("keep_not_offered".to_owned());
@@ -298,9 +304,6 @@ pub(crate) async fn respond_impl(
             });
         }
 
-        if req.attributes_hash.as_deref() != Some(hash.as_str()) {
-            return Err("attributes_changed".to_owned());
-        }
         // An answer here carries an agreement over; it never stands in for the
         // first one, which goes through the disclosure and the consent screen.
         let agreed = store::live_agreements_conn(conn, &pid)

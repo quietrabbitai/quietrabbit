@@ -279,12 +279,13 @@ async fn keep_stays_on_the_old_model_and_is_not_asked_again() {
         using_old(&mut conn, &cat).await;
         let pid = cat.provider.id.clone();
         let before = consents(&mut conn).await;
+        let hash = cat.rows().document(&cat.models[1]).hash();
         let got = respond_impl(
             &mut conn,
             USER,
             &cat,
             &replaces,
-            &req(&cat, "keep", None, false),
+            &req(&cat, "keep", Some(hash), false),
             at(),
         )
         .await
@@ -305,17 +306,47 @@ async fn keep_stays_on_the_old_model_and_is_not_asked_again() {
 }
 
 #[tokio::test]
+async fn keep_refuses_other_terms_than_shown_and_writes_nothing() {
+    with_conn(|mut conn| async move {
+        let (cat, replaces) = catalog(DEARER);
+        using_old(&mut conn, &cat).await;
+        for hash in [None, Some("0".repeat(64))] {
+            let got = respond_impl(
+                &mut conn,
+                USER,
+                &cat,
+                &replaces,
+                &req(&cat, "keep", hash, false),
+                at(),
+            )
+            .await;
+            assert_eq!(got.unwrap_err(), "attributes_changed");
+        }
+        let left = provider_updates(&mut conn, USER, &cat, &replaces)
+            .await
+            .unwrap();
+        assert_eq!(
+            left.len(),
+            1,
+            "a stale keep must not hide the newer version"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn keep_is_refused_when_the_vendor_ended_the_old_model() {
     with_conn(|mut conn| async move {
         let (mut cat, replaces) = catalog(PAID);
         using_old(&mut conn, &cat).await;
         cat.models[0].status = crate::persistence::provider_store::ModelStatus::Retired;
+        let hash = cat.rows().document(&cat.models[1]).hash();
         let got = respond_impl(
             &mut conn,
             USER,
             &cat,
             &replaces,
-            &req(&cat, "keep", None, false),
+            &req(&cat, "keep", Some(hash), false),
             at(),
         )
         .await;
